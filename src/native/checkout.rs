@@ -283,6 +283,37 @@ pub enum Removal {
     Kept { why: String },
 }
 
+/// Settings for one git command bot-hq runs on the host in a run's
+/// worktree: no hook and no file-system monitor runs for it. The rest of the
+/// clone's configuration is left as it is.
+fn host_only(root: &Path) -> Result<Vec<OsString>> {
+    // A hooks folder that holds nothing and cannot be made to.
+    #[cfg(unix)]
+    let hooks = PathBuf::from("/dev/null");
+    #[cfg(not(unix))]
+    let hooks = {
+        let none = root.join(".no-hooks");
+        ensure!(std::fs::symlink_metadata(&none).is_err(), "{} exists; it must not", none.display());
+        none
+    };
+    #[cfg(unix)]
+    let _ = root;
+    let mut set = OsString::from("core.hooksPath=");
+    set.push(hooks.as_os_str());
+    Ok(vec!["-c".into(), set, "-c".into(), "core.fsmonitor=false".into()])
+}
+
+/// Whether `git worktree list --porcelain -z` output registers a worktree
+/// at `dest` (the same folder) on `refs/heads/<branch>`.
+fn registered_on(listed: &str, dest: &Path, branch: &str) -> bool {
+    let want = format!("refs/heads/{branch}");
+    listed.split("\0\0").any(|entry| {
+        let mut fields = entry.split('\0').filter(|f| !f.is_empty());
+        let Some(path) = fields.next().and_then(|f| f.strip_prefix("worktree ")) else { return false };
+        same_dir(Path::new(path), dest) && fields.any(|f| f.strip_prefix("branch ") == Some(want.as_str()))
+    })
+}
+
 /// Whether `dest` lies strictly under `root`, named by plain steps only.
 fn under_by_plain_steps(root: &Path, dest: &Path) -> Result<()> {
     ensure!(dest.is_absolute() && root.is_absolute(), "a run's worktree is named by an absolute path");
@@ -727,13 +758,29 @@ impl Checkouts {
         ensure!(found.as_deref().ok() == Some(base), "the native checkout has no commit {base}");
         let parent = dest.parent().context("a run's worktree has no folder above it")?;
         private_dirs_down(root, parent)?;
-        self.git(checkout, [OsStr::new("worktree"), OsStr::new("add"), OsStr::new("--quiet"), OsStr::new("-b"), OsStr::new(branch), OsStr::new("--"), dest.as_os_str(), OsStr::new(base)], LOCAL)
-            .await
-            .with_context(|| format!("making the run's worktree at {}", dest.display()))?;
+        // The checkout is made here, on the host, before any worker sandbox
+        // exists: no hook of the clone's (its own or a configured hooks
+        // folder) and no file-system monitor runs for it. The clone's other
+        // configuration stands; a checkout filter it names is the user's
+        // own (`.gitattributes` in a tree only names a driver, which the
+        // configuration must define), run as for the user's own checkout.
+        let mut args = host_only(root)?;
+        args.extend(["worktree", "add", "--quiet", "-b", branch, "--"].map(OsString::from));
+        args.push(dest.as_os_str().to_owned());
+        args.push(OsString::from(base));
+        let added = self.git(checkout, &args, LOCAL).await.with_context(|| format!("making the run's worktree at {}", dest.display()));
         let made = RunWorktree { path: dest.to_path_buf(), branch: branch.to_string(), base: base.to_string() };
-        if let Err(wrong) = self.check_run_worktree(checkout, &made).await {
-            // Made by this call and nothing in it yet: remove it again, keep the branch.
-            let _ = self.run(checkout, [OsStr::new("worktree"), OsStr::new("remove"), OsStr::new("--"), dest.as_os_str()], LOCAL).await;
+        let checked = match added {
+            Ok(_) => self.check_run_worktree(checkout, &made).await,
+            Err(failed) => Err(failed),
+        };
+        if let Err(wrong) = checked {
+            // `dest` was absent before this call, so whatever is there now was
+            // made by it: remove it again if git sees it clean (never forced),
+            // keep the branch.
+            if std::fs::symlink_metadata(dest).is_ok() {
+                let _ = self.run(checkout, [OsStr::new("worktree"), OsStr::new("remove"), OsStr::new("--"), dest.as_os_str()], LOCAL).await;
+            }
             return Err(wrong);
         }
         Ok(made)
@@ -754,18 +801,25 @@ impl Checkouts {
         Ok(())
     }
 
-    /// Remove a run's worktree at `dest` (under `root`), never with
-    /// `--force` and never its branch. A worktree with nothing pending is
-    /// removed (with the files git ignores in it, as `git worktree remove`
-    /// does: build output). One whose only pending file is its [`REPORT_FILE`], when
+    /// Remove the run's worktree at `dest` (under `root`) on the run's
+    /// `branch`, never with `--force` and never the branch. Only the
+    /// worktree the checkout itself registers at `dest` on `branch` is a
+    /// candidate; anything else there is refused and left. A worktree with
+    /// nothing pending — no change, no untracked file, no file git ignores
+    /// (build output and local settings are kept like any other file) — is
+    /// removed. One whose only pending file is its [`REPORT_FILE`], when
     /// `kept_report` is that file's exact bytes as kept elsewhere, has that
     /// file deleted and is then removed. Anything else pending keeps it,
-    /// every file in it, and says what.
-    pub async fn remove_run_worktree(&self, checkout: &Path, root: &Path, dest: &Path, kept_report: Option<&[u8]>) -> Result<Removal> {
+    /// every file in it, and says what. [`Removal::Gone`] only when nothing
+    /// at all is at `dest`.
+    pub async fn remove_run_worktree(&self, checkout: &Path, root: &Path, dest: &Path, branch: &str, kept_report: Option<&[u8]>) -> Result<Removal> {
         under_by_plain_steps(root, dest)?;
+        ensure!(run_branch_ok(branch), "{branch:?} is not a run's branch (`bhq/<name>`)");
         let _owner = self.own(checkout).await;
-        if std::fs::symlink_metadata(dest).is_err() {
-            return Ok(Removal::Gone);
+        match std::fs::symlink_metadata(dest) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Removal::Gone),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dest.display())),
         }
         no_link_on_the_way(root, dest)?;
         let top = self.git(dest, ["rev-parse", "--show-toplevel"], LOCAL).await?;
@@ -773,7 +827,17 @@ impl Checkouts {
         let common = self.git(dest, ["rev-parse", "--path-format=absolute", "--git-common-dir"], LOCAL).await?;
         let checkout_git = self.git(checkout, ["rev-parse", "--path-format=absolute", "--git-common-dir"], LOCAL).await?;
         ensure!(same_dir(Path::new(&common), Path::new(&checkout_git)), "{} is not a worktree of the native checkout; it is left as it is", dest.display());
-        let pending = self.git(dest, ["status", "--porcelain", "--untracked-files=all", "--ignored=no"], LOCAL).await?;
+        let on = self.git(dest, ["symbolic-ref", "--quiet", "HEAD"], LOCAL).await.unwrap_or_default();
+        ensure!(on == format!("refs/heads/{branch}"), "{} is not on the run's branch {branch} ({on:?}); it is left as it is", dest.display());
+        let listed = self.git(checkout, ["worktree", "list", "--porcelain", "-z"], LOCAL).await?;
+        ensure!(
+            registered_on(&listed, dest, branch),
+            "the native checkout registers no worktree at {} on {branch}; what is there is left as it is",
+            dest.display()
+        );
+        let mut status = host_only(root)?;
+        status.extend(["status", "--porcelain", "--untracked-files=all", "--ignored=traditional"].map(OsString::from));
+        let pending = self.git(dest, &status, LOCAL).await?;
         let lines: Vec<&str> = pending.lines().filter(|l| !l.is_empty()).collect();
         let mut report_removed = false;
         match lines.as_slice() {
@@ -1741,11 +1805,11 @@ mod tests {
         git(&dest, &["commit", "-q", "-m", "done"]);
         let tip = git(&dest, &["rev-parse", "HEAD"]);
 
-        assert_eq!(w.checkouts.remove_run_worktree(&checkout, &root, &dest, None).await.unwrap(), Removal::Removed { report_removed: false });
+        assert_eq!(w.checkouts.remove_run_worktree(&checkout, &root, &dest, "bhq/run-1", None).await.unwrap(), Removal::Removed { report_removed: false });
         assert!(!dest.exists());
         assert_eq!(git(&checkout, &["rev-parse", "refs/heads/bhq/run-1"]), tip, "the run's branch went with its worktree");
         // Asked again: gone, not an error.
-        assert_eq!(w.checkouts.remove_run_worktree(&checkout, &root, &dest, None).await.unwrap(), Removal::Gone);
+        assert_eq!(w.checkouts.remove_run_worktree(&checkout, &root, &dest, "bhq/run-1", None).await.unwrap(), Removal::Gone);
     }
 
     #[cfg(unix)]
@@ -1759,12 +1823,12 @@ mod tests {
         fs::write(dest.join(REPORT_FILE), "# Report\nall done\n").unwrap();
 
         // The report not kept yet, or kept with other bytes: the worktree stays, report and all.
-        assert!(matches!(w.checkouts.remove_run_worktree(&checkout, &root, &dest, None).await.unwrap(), Removal::Kept { .. }));
-        let changed = w.checkouts.remove_run_worktree(&checkout, &root, &dest, Some(b"# Report\nan older copy\n")).await.unwrap();
+        assert!(matches!(w.checkouts.remove_run_worktree(&checkout, &root, &dest, "bhq/run-1", None).await.unwrap(), Removal::Kept { .. }));
+        let changed = w.checkouts.remove_run_worktree(&checkout, &root, &dest, "bhq/run-1", Some(b"# Report\nan older copy\n")).await.unwrap();
         assert!(matches!(changed, Removal::Kept { ref why } if why.contains("changed")), "{changed:?}");
         assert!(dest.join(REPORT_FILE).exists());
 
-        let removed = w.checkouts.remove_run_worktree(&checkout, &root, &dest, Some(b"# Report\nall done\n")).await.unwrap();
+        let removed = w.checkouts.remove_run_worktree(&checkout, &root, &dest, "bhq/run-1", Some(b"# Report\nall done\n")).await.unwrap();
         assert_eq!(removed, Removal::Removed { report_removed: true });
         assert!(!dest.exists());
     }
@@ -1781,7 +1845,7 @@ mod tests {
             w.checkouts.add_run_worktree(&checkout, &root, &dest, &format!("bhq/run-{i}"), &base).await.unwrap();
             fs::write(dest.join(REPORT_FILE), report).unwrap();
             fs::write(dest.join(file), body).unwrap();
-            let kept = w.checkouts.remove_run_worktree(&checkout, &root, &dest, Some(report)).await.unwrap();
+            let kept = w.checkouts.remove_run_worktree(&checkout, &root, &dest, &format!("bhq/run-{i}"), Some(report)).await.unwrap();
             assert!(matches!(kept, Removal::Kept { ref why } if why.contains("2 pending")), "{kept:?}");
             assert_eq!(fs::read(dest.join(REPORT_FILE)).unwrap(), report, "the report went from a kept worktree");
             assert_eq!(fs::read_to_string(dest.join(file)).unwrap(), body);
@@ -1792,12 +1856,99 @@ mod tests {
         fs::write(dest.join(REPORT_FILE), report).unwrap();
         git(&dest, &["add", REPORT_FILE]);
         git(&dest, &["commit", "-q", "-m", "report"]);
-        assert_eq!(w.checkouts.remove_run_worktree(&checkout, &root, &dest, None).await.unwrap(), Removal::Removed { report_removed: false });
+        assert_eq!(w.checkouts.remove_run_worktree(&checkout, &root, &dest, "bhq/run-committed", None).await.unwrap(), Removal::Removed { report_removed: false });
         // Something that is not a worktree of the checkout is left alone.
         let stray = root.join("pilot/stray");
         fs::create_dir_all(&stray).unwrap();
         fs::write(stray.join("keep.txt"), "keep\n").unwrap();
-        assert!(w.checkouts.remove_run_worktree(&checkout, &root, &stray, None).await.is_err());
+        assert!(w.checkouts.remove_run_worktree(&checkout, &root, &stray, "bhq/stray", None).await.is_err());
         assert!(stray.join("keep.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_worktree_with_an_ignored_file_is_kept() {
+        let w = World::new();
+        let (checkout, root) = run_area(&w).await;
+        let base = w.head("native/checkouts/pilot");
+        let dest = root.join("pilot/run-1");
+        w.checkouts.add_run_worktree(&checkout, &root, &dest, "bhq/run-1", &base).await.unwrap();
+        fs::write(dest.join(".gitignore"), "out/\n.env.local\n").unwrap();
+        git(&dest, &["add", ".gitignore"]);
+        git(&dest, &["commit", "-q", "-m", "ignore"]);
+        fs::create_dir_all(dest.join("out")).unwrap();
+        fs::write(dest.join("out/deliverable.bin"), "made\n").unwrap();
+        fs::write(dest.join(".env.local"), "setting\n").unwrap();
+        assert_eq!(git(&dest, &["status", "--porcelain", "--untracked-files=all"]), "", "the files are not ignored");
+
+        let kept = w.checkouts.remove_run_worktree(&checkout, &root, &dest, "bhq/run-1", None).await.unwrap();
+        assert!(matches!(kept, Removal::Kept { ref why } if why.contains("!!")), "{kept:?}");
+        assert_eq!(fs::read_to_string(dest.join("out/deliverable.bin")).unwrap(), "made\n");
+        assert_eq!(fs::read_to_string(dest.join(".env.local")).unwrap(), "setting\n");
+
+        // With its report kept, an ignored file still keeps it.
+        fs::remove_file(dest.join(".env.local")).unwrap();
+        fs::write(dest.join(REPORT_FILE), "r\n").unwrap();
+        let kept = w.checkouts.remove_run_worktree(&checkout, &root, &dest, "bhq/run-1", Some(b"r\n")).await.unwrap();
+        assert!(matches!(kept, Removal::Kept { .. }), "{kept:?}");
+        assert!(dest.join(REPORT_FILE).exists() && dest.join("out/deliverable.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_worktree_of_the_same_clone_at_a_runs_path_is_not_removed() {
+        let w = World::new();
+        let (checkout, root) = run_area(&w).await;
+        let base = w.head("native/checkouts/pilot");
+        let (a, b) = (root.join("pilot/run-a"), root.join("pilot/run-b"));
+        w.checkouts.add_run_worktree(&checkout, &root, &a, "bhq/run-a", &base).await.unwrap();
+        w.checkouts.add_run_worktree(&checkout, &root, &b, "bhq/run-b", &base).await.unwrap();
+        assert_eq!(w.checkouts.remove_run_worktree(&checkout, &root, &a, "bhq/run-a", None).await.unwrap(), Removal::Removed { report_removed: false });
+        // Run b's worktree is moved, by hand, into run a's place.
+        fs::rename(&b, &a).unwrap();
+
+        // Asked as run a: another branch is there.
+        let as_a = w.checkouts.remove_run_worktree(&checkout, &root, &a, "bhq/run-a", None).await;
+        assert!(as_a.unwrap_err().to_string().contains("not on the run's branch"));
+        // Asked as run b at a's path: git registers run b elsewhere.
+        let as_b = w.checkouts.remove_run_worktree(&checkout, &root, &a, "bhq/run-b", None).await;
+        assert!(as_b.unwrap_err().to_string().contains("registers no worktree"));
+        assert!(a.join("README.md").exists(), "the moved worktree was removed");
+        assert!(a.join(".git").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_hook_of_the_clones_runs_when_a_run_worktree_is_made() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new();
+        let (checkout, root) = run_area(&w).await;
+        let base = w.head("native/checkouts/pilot");
+        let ran = w.path("hook-ran");
+        let hook = format!("#!/bin/sh\necho \"$0\" >> '{}'\n", ran.display());
+        // The clone's own hooks folder, and a configured one.
+        let own = checkout.join(".git/hooks/post-checkout");
+        fs::write(&own, &hook).unwrap();
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o755)).unwrap();
+        // The hook works when git runs it.
+        git(&checkout, &["checkout", "-q", "--detach"]);
+        assert!(ran.exists(), "the test's hook does not run at all");
+        fs::remove_file(&ran).unwrap();
+        git(&checkout, &["checkout", "-q", "main"]);
+        fs::remove_file(&ran).unwrap();
+
+        let dest = root.join("pilot/run-1");
+        w.checkouts.add_run_worktree(&checkout, &root, &dest, "bhq/run-1", &base).await.unwrap();
+        assert!(!ran.exists(), "a checkout hook ran on the host: {:?}", fs::read_to_string(&ran));
+
+        let configured = w.path("configured-hooks");
+        fs::create_dir_all(&configured).unwrap();
+        fs::write(configured.join("post-checkout"), &hook).unwrap();
+        fs::set_permissions(configured.join("post-checkout"), fs::Permissions::from_mode(0o755)).unwrap();
+        git(&checkout, &["config", "core.hooksPath", configured.to_str().unwrap()]);
+        w.checkouts.add_run_worktree(&checkout, &root, &root.join("pilot/run-2"), "bhq/run-2", &base).await.unwrap();
+        assert!(!ran.exists(), "a configured checkout hook ran on the host");
+        // The clone's configuration itself is as it was.
+        assert_eq!(git(&checkout, &["config", "core.hooksPath"]), configured.to_str().unwrap());
     }
 }
