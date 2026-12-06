@@ -751,8 +751,16 @@ impl Checkouts {
         ensure!(run_branch_ok(branch), "{branch:?} is not a run's branch (`bhq/<name>`)");
         ensure!(base.len() == 40 && base.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{base:?} is not a full commit id");
         under_by_plain_steps(root, dest)?;
-        ensure!(std::fs::symlink_metadata(dest).is_err(), "{} is there already; it is left as it is", dest.display());
         let _owner = self.own(checkout).await;
+        // Read only now, as the one caller working on the checkout: nothing
+        // at `dest` and no such branch, so what the add makes is this call's.
+        match std::fs::symlink_metadata(dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => bail!("{} is there already; it is left as it is", dest.display()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dest.display())),
+        }
+        let taken = self.run(checkout, ["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")], LOCAL).await?;
+        ensure!(taken.0 == Some(1) && taken.1.is_empty(), "the branch {branch} is there already; a run's branch is never reused");
         self.refuse_managed_hooks(checkout).await?;
         let found = self.git(checkout, ["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")], LOCAL).await;
         ensure!(found.as_deref().ok() == Some(base), "the native checkout has no commit {base}");
@@ -775,12 +783,12 @@ impl Checkouts {
             Err(failed) => Err(failed),
         };
         if let Err(wrong) = checked {
-            // `dest` was absent before this call, so whatever is there now was
-            // made by it: remove it again if git sees it clean (never forced),
-            // keep the branch.
-            if std::fs::symlink_metadata(dest).is_ok() {
-                let _ = self.run(checkout, [OsStr::new("worktree"), OsStr::new("remove"), OsStr::new("--"), dest.as_os_str()], LOCAL).await;
-            }
+            // `dest` and the branch were absent when this call took the
+            // checkout, and it still holds it: a worktree there on the branch
+            // is this call's. It goes only as any run's worktree goes —
+            // registered there on the branch, nothing pending, ignored files
+            // included, never forced; the branch is kept.
+            let _ = self.remove_owned(checkout, root, dest, branch, None).await;
             return Err(wrong);
         }
         Ok(made)
@@ -816,6 +824,11 @@ impl Checkouts {
         under_by_plain_steps(root, dest)?;
         ensure!(run_branch_ok(branch), "{branch:?} is not a run's branch (`bhq/<name>`)");
         let _owner = self.own(checkout).await;
+        self.remove_owned(checkout, root, dest, branch, kept_report).await
+    }
+
+    /// [`Self::remove_run_worktree`] for a caller that already owns the checkout.
+    async fn remove_owned(&self, checkout: &Path, root: &Path, dest: &Path, branch: &str, kept_report: Option<&[u8]>) -> Result<Removal> {
         match std::fs::symlink_metadata(dest) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Removal::Gone),
@@ -1950,5 +1963,32 @@ mod tests {
         assert!(!ran.exists(), "a configured checkout hook ran on the host");
         // The clone's configuration itself is as it was.
         assert_eq!(git(&checkout, &["config", "core.hooksPath"]), configured.to_str().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_adds_at_one_place_at_once_make_one_worktree_and_the_loser_removes_nothing() {
+        let w = World::new();
+        let (checkout, root) = run_area(&w).await;
+        let base = w.head("native/checkouts/pilot");
+        let dest = root.join("pilot/run-1");
+        let (one, two) = tokio::join!(
+            w.checkouts.add_run_worktree(&checkout, &root, &dest, "bhq/run-1", &base),
+            w.checkouts.add_run_worktree(&checkout, &root, &dest, "bhq/run-1b", &base),
+        );
+        let (won, lost) = match (one, two) {
+            (Ok(made), Err(e)) | (Err(e), Ok(made)) => (made, e),
+            other => panic!("not one of each: {other:?}"),
+        };
+        assert!(lost.to_string().contains("is there already"), "{lost:#}");
+        assert_eq!(git(&dest, &["rev-parse", "--abbrev-ref", "HEAD"]), won.branch);
+        assert!(dest.join("README.md").exists(), "the loser removed the winner's worktree");
+
+        // A branch already there is refused before anything is made.
+        let other = root.join("pilot/run-2");
+        let again = w.checkouts.add_run_worktree(&checkout, &root, &other, &won.branch, &base).await;
+        assert!(again.unwrap_err().to_string().contains("never reused"));
+        assert!(!other.exists());
+        assert!(dest.join("README.md").exists());
     }
 }
