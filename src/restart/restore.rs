@@ -147,13 +147,24 @@ pub(super) fn closed_warning() -> &'static str {
      closed, and stay closed until this command reports that it is done."
 }
 
-/// The copies this record kept, by their milestones: present only for a
+/// The copies this attempt kept, by their milestones: those after its own
+/// `handover-prepared` and before another attempt's. Present only for a
 /// schema-changing install that copied both databases.
-fn copy_hashes(record: &Record) -> Result<Option<(String, String)>> {
+fn copy_hashes(record: &Record, attempt: &Attempt) -> Result<Option<(String, String)>> {
     let steps = record.milestones()?;
+    let Some(start) = steps
+        .iter()
+        .position(|m| m.step == "handover-prepared" && m.detail == attempt.id)
+    else {
+        return Ok(None);
+    };
+    let own = &steps[start + 1..];
+    let own = &own[..own
+        .iter()
+        .position(|m| m.step == "handover-prepared")
+        .unwrap_or(own.len())];
     let first = |step: &str| {
-        steps
-            .iter()
+        own.iter()
             .find(|m| m.step == step)
             .and_then(|m| m.detail.split_whitespace().next())
             .map(str::to_owned)
@@ -161,9 +172,21 @@ fn copy_hashes(record: &Record) -> Result<Option<(String, String)>> {
     Ok(first("classic-backed-up").zip(first("planner-backed-up")))
 }
 
-/// Whether this record holds copies a restore could put back.
-pub(super) fn has_copies(record: &Record) -> bool {
-    matches!(copy_hashes(record), Ok(Some(_)))
+/// Whether this attempt kept copies a restore could put back.
+pub(super) fn has_copies(record: &Record, attempt: &Attempt) -> bool {
+    matches!(copy_hashes(record, attempt), Ok(Some(_)))
+}
+
+/// Create the displaced folders, each entry made durable up to the record:
+/// a moved file must never be reachable only through an unsynced entry.
+fn displaced_dirs(record: &Record, attempt: &Attempt, databases: &[Database; 2]) -> Result<()> {
+    let root = displaced_root(record, attempt);
+    for db in databases {
+        fs::create_dir_all(db.displaced_dir(record, attempt))?;
+    }
+    sync_dir(&root)?;
+    sync_dir(&record.dir)?;
+    Ok(())
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {
@@ -277,6 +300,17 @@ async fn run(
     // Every move checked before the first is made (again): a replay finds
     // a file replaced since the journal before it moves anything.
     rehearse_moves(record, attempt, &databases, &journal)?;
+    // And every file that will be (or already is) live holds its copy.
+    for (db, entry) in databases.iter().zip(&journal.entries) {
+        let published = Identity::at(&db.live)?.as_ref() == Some(&entry.staged);
+        let file = if published { db.live.clone() } else { db.staged(attempt) };
+        ensure!(
+            file_hash(&file)? == entry.sha256,
+            "{} differs from its copy",
+            file.display()
+        );
+    }
+    displaced_dirs(record, attempt, &databases)?;
     write_marker(record, attempt, local)?;
     for (db, entry) in databases.iter().zip(&journal.entries) {
         let dir = db.displaced_dir(record, attempt);
@@ -291,40 +325,22 @@ async fn run(
         sync_dir(&dir)?;
         let parent = db.live.parent().context("database has no directory")?;
         sync_dir(parent)?;
-        if Identity::at(&db.live)?.as_ref() != Some(&entry.staged) {
-            // Every file the live name had is moved: a sidecar there now was
-            // made since the journal, by something this cannot vouch for.
-            for suffix in SIDECARS {
-                let there = Database::with_suffix(&db.live, suffix);
-                ensure!(
-                    Identity::at(&there)?.is_none(),
-                    "{} appeared after the restore was journaled",
-                    there.display()
-                );
-            }
-        }
+        no_sidecar(db)?;
         step(&db.staged(attempt), &db.live, &entry.staged)?;
         sync_dir(parent)?;
         checkpoint(&format!("published {}", db.name))?;
     }
-    // Verified before anything may open them.
+    // Verified before anything may open them, and not by opening them: the
+    // bytes are those of copies whose schemas were checked before the
+    // journal, and an open could leave a sidecar a replay must refuse.
     for (db, entry) in databases.iter().zip(&journal.entries) {
+        no_sidecar(db)?;
         ensure!(
             file_hash(&db.live)? == entry.sha256,
             "{} differs from its copy after the restore",
             db.live.display()
         );
     }
-    let found = schemas(local).await?;
-    ensure!(
-        found == expected,
-        "the restored databases have schemas classic {} planner {}, not the kept build's \
-         classic {} planner {}",
-        found.0,
-        found.1,
-        expected.0,
-        expected.1
-    );
     record.mark(
         "db-restored-by-choice",
         &format!(
@@ -337,6 +353,21 @@ async fn run(
     let marker = super::instance::marker_path(local);
     fs::remove_file(&marker)?;
     sync_dir(local)?;
+    Ok(())
+}
+
+/// Every file the live name had is moved before its copy is published: a
+/// sidecar there was made since the journal, by something this cannot vouch
+/// for, and would be read with the restored file.
+fn no_sidecar(db: &Database) -> Result<()> {
+    for suffix in SIDECARS {
+        let there = Database::with_suffix(&db.live, suffix);
+        ensure!(
+            Identity::at(&there)?.is_none(),
+            "{} appeared after the restore was journaled",
+            there.display()
+        );
+    }
     Ok(())
 }
 
@@ -372,15 +403,8 @@ fn rehearse_moves(
         moves.push((db.staged(attempt), db.live.clone(), entry.staged));
         let last = moves.len() - 1;
         for (n, (from, to, identity)) in moves.into_iter().enumerate() {
-            if at(&mut view, &to)? == Some(identity) {
-                continue;
-            }
-            ensure!(
-                at(&mut view, &to)?.is_none(),
-                "{} holds a file the restore journal does not name",
-                to.display()
-            );
             if n == last {
+                // Published or not, the live name has no sidecar by now.
                 for suffix in SIDECARS {
                     let there = Database::with_suffix(&db.live, suffix);
                     ensure!(
@@ -390,6 +414,14 @@ fn rehearse_moves(
                     );
                 }
             }
+            if at(&mut view, &to)? == Some(identity) {
+                continue;
+            }
+            ensure!(
+                at(&mut view, &to)?.is_none(),
+                "{} holds a file the restore journal does not name",
+                to.display()
+            );
             match at(&mut view, &from)? {
                 Some(found) if found == identity => {
                     view.insert(from, None);
@@ -449,7 +481,7 @@ async fn prepare(
     databases: &[Database; 2],
 ) -> Result<Journal> {
     let (classic_sha, planner_sha) =
-        copy_hashes(record)?.context("this restart kept no copies of both databases")?;
+        copy_hashes(record, attempt)?.context("this restart kept no copies of both databases")?;
     for (db, sha) in databases.iter().zip([&classic_sha, &planner_sha]) {
         ensure!(
             file_hash(&db.copy)? == *sha,
@@ -477,10 +509,10 @@ async fn prepare(
         );
     }
     describe(record, local, databases, copied).await;
+    displaced_dirs(record, attempt, databases)?;
     let mut entries = Vec::new();
     for (db, sha) in databases.iter().zip([classic_sha, planner_sha]) {
         let dir = db.displaced_dir(record, attempt);
-        fs::create_dir_all(&dir)?;
         ensure!(
             fs::read_dir(&dir)?.next().is_none(),
             "{} is not empty",

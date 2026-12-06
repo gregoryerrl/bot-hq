@@ -1019,7 +1019,7 @@ async fn database_choice(
     let line = super::restore::command(record, attempt);
     let closed = super::restore::closed_warning();
     if restore {
-        if !super::restore::has_copies(record) {
+        if !super::restore::has_copies(record, attempt) {
             return Err((
                 "this restart kept no copies of both databases to put back".into(),
                 format!("Leave everything as it is and {help}."),
@@ -1053,7 +1053,7 @@ async fn database_choice(
     let cause = "the live database schemas are unconfirmed or incompatible with the kept build; \
                  the live files and verified backup are preserved"
         .to_owned();
-    if !super::restore::has_copies(record) {
+    if !super::restore::has_copies(record, attempt) {
         return Err((cause, format!("Leave everything as it is and {help}.")));
     }
     Err((
@@ -2481,6 +2481,10 @@ mod tests {
                 upgraded
             );
             assert!(f.marked("db-restored-by-choice") && !f.marked("restore-failed"));
+            for suffix in ["-wal", "-shm", "-journal"] {
+                assert!(!f.local.join(format!("bot-hq.db{suffix}")).exists(), "{at}");
+                assert!(!f.local.join(format!("native/native.db{suffix}")).exists(), "{at}");
+            }
             drop(f);
         }
     }
@@ -2567,5 +2571,79 @@ mod tests {
             .await
             .unwrap_err();
         assert!(cause.contains("kept no copies"), "{cause}");
+    }
+
+    /// A sidecar made beside a database already put back (by a build older
+    /// than the marker) stops the replay before the other database moves.
+    #[tokio::test]
+    async fn a_replay_refuses_a_sidecar_made_beside_a_published_database() {
+        let f = Fixture::adding(Some(ADDED)).await;
+        kept_for_decision(&f).await;
+        let planner = file_hash(&f.local.join("native/native.db")).unwrap();
+        restore_killed_at(&f, "published classic").await;
+        fs::write(f.local.join("bot-hq.db-wal"), b"not journaled").unwrap();
+        let error = super::super::restore::restore(&f.record, &f.attempt, &f.local, f.expected)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("bot-hq.db-wal appeared after the restore was journaled"),
+            "{error:#}"
+        );
+        assert_eq!(file_hash(&f.local.join("native/native.db")).unwrap(), planner);
+        assert!(crate::restart::instance::marker_path(&f.local).exists());
+        assert!(f.marked("restore-failed") && !f.marked("db-restored-by-choice"));
+    }
+
+    /// The copies belong to the attempt that made them: another attempt of
+    /// the same record has none to put back.
+    #[tokio::test]
+    async fn the_copies_belong_to_the_attempt_that_made_them() {
+        let f = Fixture::adding(Some(ADDED)).await;
+        kept_for_decision(&f).await;
+        assert!(super::super::restore::has_copies(&f.record, &f.attempt));
+        let other = Attempt::seal(
+            f.owner.as_ref().unwrap(),
+            &f.record,
+            Process::current().unwrap(),
+            vec![],
+            f.attempt.handover.kept_sha256.clone(),
+            f.attempt.handover.candidate_sha256.clone(),
+        )
+        .unwrap();
+        assert!(!super::super::restore::has_copies(&f.record, &other));
+        let error = super::super::restore::restore(&f.record, &other, &f.local, f.expected)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("kept no copies"), "{error:#}");
+        // The first attempt's copies still count after the second began.
+        assert!(super::super::restore::has_copies(&f.record, &f.attempt));
+    }
+
+    /// A staged copy changed in place (its size and time kept, so its
+    /// identity still matches) is found by its hash before anything moves.
+    #[tokio::test]
+    async fn a_replay_checks_the_staged_bytes_before_any_move() {
+        let f = Fixture::adding(Some(ADDED)).await;
+        kept_for_decision(&f).await;
+        let live = file_hash(&f.local.join("native/native.db")).unwrap();
+        restore_killed_at(&f, "displaced classic").await;
+        let staged = f
+            .local
+            .join(format!("native/native.db.restore-{}", f.attempt.id));
+        let modified = staged.metadata().unwrap().modified().unwrap();
+        let mut bytes = fs::read(&staged).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        let file = OpenOptions::new().write(true).open(&staged).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, &bytes, 0).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        let error = super::super::restore::restore(&f.record, &f.attempt, &f.local, f.expected)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("differs from its copy"), "{error:#}");
+        assert_eq!(file_hash(&f.local.join("native/native.db")).unwrap(), live);
+        assert!(!f.local.join("bot-hq.db").exists());
+        assert!(f.marked("restore-failed"));
     }
 }
