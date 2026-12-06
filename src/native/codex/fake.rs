@@ -47,6 +47,10 @@ pub struct State {
     pub terminal_page: usize,
     /// Empty pages, each with a cursor, the terminal list gives before its first real one.
     pub empty_terminal_pages: usize,
+    /// Interrupts and terminations are answered and change nothing.
+    pub stubborn: bool,
+    /// The threads archived, in order.
+    pub archived: Vec<String>,
     /// Every call, in order.
     pub calls: Vec<(String, Value)>,
     /// One call of this method waits: the first is told when it is reached,
@@ -212,6 +216,39 @@ impl FakeDaemon {
                 let page: Vec<Value> = t.terminals.iter().skip(start).take(page_size).map(|p| json!({"processId": p, "command": "sleep 9", "cwd": t.cwd, "itemId": "i"})).collect();
                 let next = (start + page_size < t.terminals.len()).then(|| (start + page_size).to_string());
                 json!({"data": page, "nextCursor": next})
+            }
+            "turn/interrupt" => {
+                let id = thread_id.unwrap();
+                let turn = params["turnId"].as_str().unwrap().to_string();
+                let stubborn = s.stubborn;
+                let Some(t) = s.threads.get_mut(&id) else { return Err(not_found(method, &id)) };
+                if !stubborn {
+                    if let Some(found) = t.turns.iter_mut().find(|t| t.id == turn && t.status == "inProgress") {
+                        found.status = "interrupted";
+                    }
+                    if t.turns.iter().all(|t| t.status != "inProgress") {
+                        t.status = "idle";
+                    }
+                }
+                json!({})
+            }
+            "thread/backgroundTerminals/terminate" => {
+                let id = thread_id.unwrap();
+                let process = params["processId"].as_str().unwrap().to_string();
+                let stubborn = s.stubborn;
+                let Some(t) = s.threads.get_mut(&id) else { return Err(not_found(method, &id)) };
+                let had = t.terminals.contains(&process);
+                if !stubborn {
+                    t.terminals.retain(|p| *p != process);
+                }
+                json!({"terminated": had && !stubborn})
+            }
+            "thread/archive" => {
+                let id = thread_id.unwrap();
+                let Some(t) = s.threads.get_mut(&id) else { return Err(not_found(method, &id)) };
+                t.status = "notLoaded";
+                s.archived.push(id);
+                json!({})
             }
             "thread/unsubscribe" => {
                 let id = thread_id.unwrap();

@@ -113,6 +113,20 @@ struct Row {
     cleanup_doubt: Option<String>,
 }
 
+/// How many times a stop reads the run afresh before it says it was not
+/// seen quiet, and how long it waits between two reads.
+pub const HALT_READS: usize = if cfg!(test) { 3 } else { 20 };
+pub const HALT_PAUSE: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 1 } else { 250 });
+
+/// What making a run quiet came to ([`Worker::halt`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Halted {
+    /// Seen quiet: the turns interrupted and the terminals terminated on the way.
+    Quiet { interrupted: Vec<String>, terminated: usize },
+    /// Not seen quiet, or what it is cannot be told: never success.
+    Unknown { text: String },
+}
+
 /// The refusal of a delivery whose asker may no longer ask
 /// ([`crate::native::asked::still`]): nothing was sent.
 pub const NO_LONGER_ASKED: &str = "no_longer_asked";
@@ -518,6 +532,171 @@ impl Worker<'_> {
         Ok(false)
     }
 
+    /// Make the run quiet (stop, Deliver now, a pause): under its fence,
+    /// every turn of its thread that is not over (the one on record, and any
+    /// the newest turns show) is interrupted by its exact id, and every
+    /// listed background terminal terminated; then, read afresh (for up to
+    /// [`HALT_READS`] reads, [`HALT_PAUSE`] apart), the thread is idle or not
+    /// loaded, no turn of the newest is at work, and its terminal list,
+    /// read to its end, is empty, under one daemon generation. Only that is
+    /// [`Halted::Quiet`]; anything else is [`Halted::Unknown`], never quiet.
+    /// A thread that is not loaded is resumed in `worktree` (the run's
+    /// own, proven by the caller) to have its terminals listed, unless its
+    /// rest was proven under this very daemon and nothing was sent since.
+    pub async fn halt(&self, run: i64, worktree: Option<&Path>) -> Result<Halted> {
+        let _fence = self.fences.of(run).await;
+        let row: Row = sqlx::query_as(
+            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt FROM codex_runs WHERE run_id = ?",
+        )
+        .bind(run)
+        .fetch_one(self.db.pool())
+        .await
+        .context("reading the Codex run")?;
+        let unknown = |text: String| Ok(Halted::Unknown { text });
+        let Some(thread) = row.thread_id.clone() else {
+            return match (&row.cleanup_doubt, row.dispatch_state.as_str()) {
+                (None, "none") => Ok(Halted::Quiet { interrupted: vec![], terminated: 0 }),
+                (doubt, _) => unknown(format!("the run has no thread on record, and one may exist: {}", doubt.as_deref().unwrap_or("its start is not settled"))),
+            };
+        };
+        let before = match (self.generation)() {
+            Ok(generation) => generation,
+            Err((_, why)) => return unknown(why),
+        };
+        let status = match self.status(&thread).await {
+            Ok(status) => status,
+            Err(failed) => return unknown(format!("{failed:#}")),
+        };
+        if status == ThreadStatus::NotLoaded {
+            let proven_rest = row.rested_at.is_some() && row.cleanup_doubt.is_none() && row.daemon_generation.as_deref() == Some(before.as_str());
+            if proven_rest {
+                return Ok(Halted::Quiet { interrupted: vec![], terminated: 0 });
+            }
+            let Some(worktree) = worktree else {
+                return unknown("the thread is not loaded and the run's worktree is not proven, so its terminals cannot be listed".into());
+            };
+            match self.call.call("thread/resume", protocol::thread_resume(&thread, worktree)).await {
+                Ok(answer) => match super::daemon::check_thread(&answer, worktree) {
+                    Ok(named) if named == thread => {}
+                    Ok(named) => return unknown(format!("resuming {thread} answered for {named}")),
+                    Err((_, text)) => {
+                        self.doubt(run, &format!("the resumed thread's posture was refused: {text}")).await?;
+                        return unknown(text);
+                    }
+                },
+                Err(failure) => return unknown(format!("the thread could not be resumed to list its terminals: {failure}")),
+            }
+        }
+        // Every turn not over: the one on record, and any of the newest.
+        let mut open: Vec<String> = row.active_turn.iter().cloned().collect();
+        if let Ok(page) = self.call.call("thread/turns/list", protocol::turns_list(&thread, None)).await {
+            if let Ok((turns, _)) = protocol::read_turns(&page) {
+                open.extend(turns.into_iter().filter(|turn| turn.status.ended().is_none()).map(|turn| turn.id));
+            }
+        }
+        open.sort();
+        open.dedup();
+        let mut interrupted = Vec::new();
+        for turn in &open {
+            if self.call.call("turn/interrupt", protocol::turn_interrupt(&thread, turn)).await.is_ok() {
+                interrupted.push(turn.clone());
+            }
+        }
+        let mut terminated = 0;
+        let mut cursor = None::<String>;
+        for _ in 0..protocol::MAX_PAGES {
+            let Ok(page) = self.call.call("thread/backgroundTerminals/list", protocol::terminals_list(&thread, cursor.as_deref())).await else { break };
+            let Ok((terminals, next)) = protocol::read_terminals(&page) else { break };
+            for terminal in terminals {
+                if self.call.call("thread/backgroundTerminals/terminate", protocol::terminal_terminate(&thread, &terminal.process_id)).await.is_ok() {
+                    terminated += 1;
+                }
+            }
+            match next {
+                None => break,
+                Some(next) => cursor = Some(next),
+            }
+        }
+        // Read afresh until it is quiet, or for as long as a stop is given to settle.
+        let mut last = String::new();
+        for read in 0..HALT_READS {
+            if read > 0 {
+                tokio::time::sleep(HALT_PAUSE).await;
+            }
+            let status = match self.status(&thread).await {
+                Ok(status) => status,
+                Err(failed) => {
+                    last = format!("{failed:#}");
+                    continue;
+                }
+            };
+            let at_work = match self.call.call("thread/turns/list", protocol::turns_list(&thread, None)).await.map_err(anyhow::Error::from).and_then(|page| protocol::read_turns(&page)) {
+                Ok((turns, _)) => turns.iter().any(|turn| turn.status.ended().is_none()),
+                Err(failed) => {
+                    last = format!("{failed:#}");
+                    continue;
+                }
+            };
+            if at_work || !matches!(status, ThreadStatus::Idle | ThreadStatus::NotLoaded) {
+                last = format!("the thread is {} with a turn {}at work", status.word(), if at_work { "" } else { "not " });
+                continue;
+            }
+            if status == ThreadStatus::Idle && !self.no_terminals(&thread).await? {
+                last = "a background terminal is still listed, or the list could not be read to its end".into();
+                continue;
+            }
+            let after = (self.generation)();
+            if after.as_ref().ok() != Some(&before) {
+                let why = format!("the daemon changed from {before} to {after:?} while the run was stopped; what the old one started is not listed");
+                self.doubt(run, &why).await?;
+                return unknown(why);
+            }
+            return Ok(Halted::Quiet { interrupted, terminated });
+        }
+        unknown(format!("it was told to stop, and was not seen quiet: {last}"))
+    }
+
+    /// Whether the run is quiet now, read afresh (a removal asks): its
+    /// thread idle or not loaded with no turn of the newest at work, and,
+    /// loaded, no terminal listed. `Some(why)` when it is not, or cannot be
+    /// told. A run with no thread is quiet unless one may exist.
+    pub async fn quiet_now(&self, run: i64) -> Result<Option<String>> {
+        let _fence = self.fences.of(run).await;
+        let (thread, doubt, dispatch): (Option<String>, Option<String>, String) =
+            sqlx::query_as("SELECT thread_id, cleanup_doubt, dispatch_state FROM codex_runs WHERE run_id = ?").bind(run).fetch_one(self.db.pool()).await?;
+        let Some(thread) = thread else {
+            return Ok((doubt.is_some() || dispatch != "none").then(|| "the run has no thread on record, and one may exist".to_string()));
+        };
+        let status = match self.status(&thread).await {
+            Ok(status) => status,
+            Err(failed) => return Ok(Some(format!("{failed:#}"))),
+        };
+        let at_work = match self.call.call("thread/turns/list", protocol::turns_list(&thread, None)).await.map_err(anyhow::Error::from).and_then(|page| protocol::read_turns(&page)) {
+            Ok((turns, _)) => turns.iter().any(|turn| turn.status.ended().is_none()),
+            Err(failed) => return Ok(Some(format!("{failed:#}"))),
+        };
+        if at_work || !matches!(status, ThreadStatus::Idle | ThreadStatus::NotLoaded) {
+            return Ok(Some(format!("its thread is {}, with a turn at work or waiting", status.word())));
+        }
+        if status == ThreadStatus::Idle && !self.no_terminals(&thread).await? {
+            return Ok(Some("a background terminal of its thread is listed".into()));
+        }
+        Ok(None)
+    }
+
+    /// Archive the run's thread (its removal's last step with the daemon).
+    pub async fn archive(&self, run: i64) -> Result<std::result::Result<(), String>> {
+        let _fence = self.fences.of(run).await;
+        let thread: Option<String> = sqlx::query_scalar("SELECT thread_id FROM codex_runs WHERE run_id = ?").bind(run).fetch_one(self.db.pool()).await?;
+        let Some(thread) = thread else { return Ok(Ok(())) };
+        Ok(self.call.call("thread/archive", protocol::thread_archive(&thread)).await.map(|_| ()).map_err(|failure| failure.to_string()))
+    }
+
+    async fn status(&self, thread: &str) -> Result<ThreadStatus> {
+        let read = self.call.call("thread/read", protocol::thread_read(thread)).await?;
+        protocol::read_status(&read, thread)
+    }
+
     async fn unknown(&self, run: i64, why: &str) -> Result<Observed> {
         sqlx::query("UPDATE codex_runs SET observe_error = ?, observed_at = ? WHERE run_id = ?").bind(why).bind(now()).bind(run).execute(self.db.pool()).await?;
         Ok(Observed { sight: Sight::Unknown(why.to_owned()), counted: vec![], at_rest: false })
@@ -875,6 +1054,63 @@ mod tests {
         w.daemon.end_turn(&thread, "completed");
         assert!(matches!(w.worker().deliver(11, Path::new(WT), FU, "x", None).await.unwrap(), Dispatched::Refused { code: "not_at_rest", .. }));
         assert_eq!(w.daemon.calls_of("thread/resume"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stop_interrupts_the_exact_turn_terminates_listed_terminals_and_sees_the_run_quiet() {
+        let w = World::new().await;
+        let thread = w.started().await;
+        let Dispatched::Accepted { turn } = w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap() else { panic!() };
+        w.daemon.with(|s| s.threads.get_mut(&thread).unwrap().terminals = vec!["pid-1".into(), "pid-2".into()]);
+        let halted = w.worker().halt(11, Some(Path::new(WT))).await.unwrap();
+        assert_eq!(halted, Halted::Quiet { interrupted: vec![turn.clone()], terminated: 2 });
+        let interrupt = w.daemon.with(|s| s.calls.iter().find(|(m, _)| m == "turn/interrupt").unwrap().1.clone());
+        assert_eq!(interrupt, serde_json::json!({"threadId": thread, "turnId": turn}));
+        assert!(w.worker().quiet_now(11).await.unwrap().is_none());
+        // The interrupted turn is counted as any turn end, and the run comes to rest.
+        let seen = w.worker().observe(11).await.unwrap();
+        assert_eq!((seen.counted.len(), seen.at_rest), (1, true));
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_is_not_seen_to_take_is_unknown_never_quiet() {
+        let w = World::new().await;
+        let thread = w.started().await;
+        w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap();
+        w.daemon.with(|s| s.stubborn = true);
+        assert!(matches!(w.worker().halt(11, Some(Path::new(WT))).await.unwrap(), Halted::Unknown { .. }));
+        assert!(w.worker().quiet_now(11).await.unwrap().is_some());
+        // A terminal that will not go.
+        let w = World::new().await;
+        let thread = rested(&w).await;
+        w.daemon.with(|s| {
+            s.threads.get_mut(&thread).unwrap().terminals = vec!["pid-1".into()];
+            s.stubborn = true;
+        });
+        assert!(matches!(w.worker().halt(11, Some(Path::new(WT))).await.unwrap(), Halted::Unknown { .. }));
+        // A daemon replaced meanwhile: unknown, and a doubt kept.
+        let w = World::new().await;
+        let thread = w.started().await;
+        w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let generation = move || Ok(if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { "100@boot/1.0" } else { "200@boot/2.0" }.to_string());
+        assert!(matches!(Worker { generation: &generation, ..w.worker() }.halt(11, Some(Path::new(WT))).await.unwrap(), Halted::Unknown { .. }));
+        assert!(w.field("cleanup_doubt").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_resting_thread_that_is_not_loaded_is_quiet_under_its_own_daemon_and_resumed_to_be_listed_under_another() {
+        let w = World::new().await;
+        let thread = rested(&w).await;
+        w.daemon.with(|s| s.threads.get_mut(&thread).unwrap().status = "notLoaded");
+        assert!(matches!(w.worker().halt(11, None).await.unwrap(), Halted::Quiet { .. }));
+        assert_eq!(w.daemon.calls_of("thread/resume"), 0);
+        w.replace_daemon("200@boot/2.0");
+        assert!(matches!(w.worker().halt(11, None).await.unwrap(), Halted::Unknown { .. }), "a not-loaded thread under another daemon was said quiet unlisted");
+        assert!(matches!(w.worker().halt(11, Some(Path::new(WT))).await.unwrap(), Halted::Quiet { .. }));
+        assert_eq!(w.daemon.calls_of("thread/resume"), 1);
+        w.worker().archive(11).await.unwrap().unwrap();
+        assert_eq!(w.daemon.with(|s| s.archived.clone()), [thread]);
     }
 
     #[tokio::test]

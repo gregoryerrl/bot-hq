@@ -1164,13 +1164,14 @@ impl Watcher {
             // What is counted and not yet told is told, or held, whether or not its daemon
             // answered this look: the count is the planner's own, written before.
             self.tell_codex(run).await?;
-            // A run proven at rest with a message waiting: the message is sent now. And a claim a
+            // A run proven at rest with a message waiting, or a pause's continue owed: it is sent now. And a claim a
             // delivery left open (the app stopped in it), whatever else waits and however the run
             // stands: the pump settles it first ([`Runner::pump`]).
             let (waits, open_claim): (bool, bool) = sqlx::query_as(
-                "SELECT c.rested_at IS NOT NULL AND c.cleanup_doubt IS NULL AND EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = c.run_id AND f.state = 'queued'),
+                "SELECT c.rested_at IS NOT NULL AND c.cleanup_doubt IS NULL
+                          AND (EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = c.run_id AND f.state = 'queued') OR r.resume_owed <> 0),
                         EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = c.run_id AND f.state = 'claimed')
-                   FROM codex_runs c WHERE c.run_id = ?",
+                   FROM codex_runs c JOIN runs r ON r.id = c.run_id WHERE c.run_id = ?",
             )
             .bind(run)
             .fetch_optional(self.db.pool())

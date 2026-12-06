@@ -71,6 +71,21 @@ pub fn thread_unsubscribe(thread: &str) -> Value {
     json!({"threadId": thread})
 }
 
+/// `turn/interrupt` of the exact turn `turn`.
+pub fn turn_interrupt(thread: &str, turn: &str) -> Value {
+    json!({"threadId": thread, "turnId": turn})
+}
+
+/// `thread/backgroundTerminals/terminate` of one listed process.
+pub fn terminal_terminate(thread: &str, process: &str) -> Value {
+    json!({"threadId": thread, "processId": process})
+}
+
+/// `thread/archive`.
+pub fn thread_archive(thread: &str) -> Value {
+    json!({"threadId": thread})
+}
+
 /// A thread's status as `thread/read` gives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadStatus {
