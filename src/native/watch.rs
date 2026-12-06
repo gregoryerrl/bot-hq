@@ -1137,13 +1137,14 @@ impl Watcher {
         )
         .fetch_all(self.db.pool())
         .await?;
-        let Some(workers) = self.runner.codex().cloned() else { return Ok(false) };
+        let workers = self.runner.codex().cloned();
         let mut busy = false;
         for (run, task, project, home, was) in rows {
             use crate::native::codex::runs::Sight as Codex;
-            let seen = match home.as_deref().map(Path::new) {
-                None => Codex::Unknown("the run names no worker home".into()),
-                Some(home) => match workers.open_conn(home).await {
+            let seen = match (home.as_deref().map(Path::new), &workers) {
+                (None, _) => Codex::Unknown("the run names no worker home".into()),
+                (_, None) => Codex::Unknown("this app holds no Codex worker daemons".into()),
+                (Some(home), Some(workers)) => match workers.open_conn(home).await {
                     Err((_, why)) => Codex::Unknown(why),
                     Ok(conn) => {
                         let generation = || conn.generation_now();
@@ -1154,11 +1155,13 @@ impl Watcher {
                         }
                         // A brief whose answer was lost, now seen taken: its start is settled.
                         self.runner.settle_codex_start(run).await?;
-                        self.tell_codex(run).await?;
                         observed.sight
                     }
                 },
             };
+            // What is counted and not yet told is told, or held, whether or not its daemon
+            // answered this look: the count is the planner's own, written before.
+            self.tell_codex(run).await?;
             let word = match &seen {
                 Codex::Working => Sight::Working.as_str(),
                 Codex::Waiting => "waiting",
@@ -1186,7 +1189,9 @@ impl Watcher {
 
     /// Say a Codex run's turn ends that are counted and not yet said
     /// (`turn_ends > told_turn_ends`: a count committed before a restart is
-    /// said at the next look). Said at once when the run is at rest; held
+    /// said at the next look, whether or not its daemon answers it). Said at
+    /// once when the run's rest was proven (`rested_at`, written by an
+    /// observation after the count and cleared by any dispatch); held
     /// back while work of its own may still be in flight (a turn at work, a
     /// listed terminal, a doubt about what its daemon started) until it is,
     /// or until the hold runs out ([`FollowUps::hold_turn_end`]; the look
@@ -4494,6 +4499,49 @@ mod tests {
         watcher.tick().await.unwrap();
         assert_eq!(told.lock().unwrap().as_slice(), [2], "the untold count was told at the next look, once");
         assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), (1, 1));
+    }
+
+    /// The app starts again with a Codex count committed and never told, and
+    /// the worker's daemon does not answer (down, or its home signed out):
+    /// the count is still told — at once when the run's rest was proven
+    /// before, after the bounded hold when it was not — once.
+    #[tokio::test]
+    async fn a_codex_count_left_untold_is_told_after_a_restart_though_its_daemon_does_not_answer() {
+        for rested in [false, true] {
+            let w = World::new().await;
+            let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+            let (runner, thread) = codex_run(&w, &daemons).await;
+            if !rested {
+                daemons.daemon.with(|s| s.threads.get_mut(&thread).unwrap().terminals = vec!["pid-1".into()]);
+            }
+            daemons.daemon.end_turn(&thread, "completed");
+            let silent = Watcher::new(w.db.clone(), w.list.clone(), runner.clone(), w.follow_ups.clone(), w.projects.path().join("records")).with_pace(AT_ONCE);
+            silent.tick().await.unwrap();
+            assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), (1, 0));
+            let rest: Option<String> = sqlx::query_scalar("SELECT rested_at FROM codex_runs WHERE run_id = 2").fetch_one(w.db.pool()).await.unwrap();
+            assert_eq!(rest.is_some(), rested);
+            *daemons.refuse_open.lock().unwrap() = Some(("daemon_down", "the worker daemon does not answer".into()));
+            // The next app: a fresh queue with nothing held, and a hold that has run out at once.
+            let follow_ups = FollowUps::new(w.db.clone()).holding_for(if rested { Duration::from_secs(600) } else { Duration::ZERO });
+            let (watcher, told) = telling_codex(&w, runner, follow_ups);
+            watcher.tick().await.unwrap();
+            watcher.tick().await.unwrap();
+            assert_eq!(told.lock().unwrap().as_slice(), [2], "rested {rested}: the untold count was told once");
+            assert_eq!(sqlx::query_scalar::<_, String>("SELECT sight FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), "unknown");
+        }
+        // Not rested, and the hold has not run out: held, not told.
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let (runner, thread) = codex_run(&w, &daemons).await;
+        daemons.daemon.with(|s| s.threads.get_mut(&thread).unwrap().terminals = vec!["pid-1".into()]);
+        daemons.daemon.end_turn(&thread, "completed");
+        Watcher::new(w.db.clone(), w.list.clone(), runner.clone(), w.follow_ups.clone(), w.projects.path().join("records")).with_pace(AT_ONCE).tick().await.unwrap();
+        *daemons.refuse_open.lock().unwrap() = Some(("daemon_down", "the worker daemon does not answer".into()));
+        let follow_ups = FollowUps::new(w.db.clone());
+        let (watcher, told) = telling_codex(&w, runner, follow_ups.clone());
+        watcher.tick().await.unwrap();
+        assert!(told.lock().unwrap().is_empty());
+        assert_eq!(follow_ups.held_runs(), [2], "the bounded hold was not armed from the saved count");
     }
 
     /// Run 2 of task 2 in `w`: a Codex run whose brief its daemon took on

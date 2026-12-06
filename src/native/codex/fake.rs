@@ -233,6 +233,8 @@ pub struct FakeDaemons {
     pub refuse_ready: Mutex<Option<super::daemon::Refusal>>,
     /// The worktrees `ready` attested, in order.
     pub attested: Mutex<Vec<std::path::PathBuf>>,
+    /// The refusal `open_conn` answers with, when set (a daemon down, a home signed out).
+    pub refuse_open: Mutex<Option<super::daemon::Refusal>>,
     fences: super::runs::Fences,
 }
 
@@ -249,6 +251,7 @@ impl FakeDaemons {
             generation: Arc::new(Mutex::new("100@boot/1.0".into())),
             refuse_ready: Mutex::new(None),
             attested: Mutex::new(Vec::new()),
+            refuse_open: Mutex::new(None),
             fences: Default::default(),
         }
     }
@@ -285,7 +288,12 @@ impl super::workers::Daemons for FakeDaemons {
     }
 
     fn open_conn<'a>(&'a self, _home: &'a std::path::Path) -> BoxFuture<'a, Result<Arc<dyn super::workers::Daemon>, super::daemon::Refusal>> {
-        Box::pin(async move { Ok(Arc::new(FakeConn { daemon: self.daemon.clone(), generation: self.generation.clone() }) as Arc<dyn super::workers::Daemon>) })
+        Box::pin(async move {
+            if let Some(refusal) = self.refuse_open.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            Ok(Arc::new(FakeConn { daemon: self.daemon.clone(), generation: self.generation.clone() }) as Arc<dyn super::workers::Daemon>)
+        })
     }
 
     fn fences(&self) -> &super::runs::Fences {

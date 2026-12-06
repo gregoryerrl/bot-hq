@@ -1,7 +1,10 @@
-//! The worker homes' daemons as the planner holds them: before every
-//! dispatch a new connection to the worker home's daemon, opened and checked
-//! from the start; for observations the newest such connection, while it is
-//! open and its daemon is the generation it was opened to, or else a new one.
+//! The worker homes' daemons as the planner holds them: one connection per
+//! worker home, which carries every call of the runs there (and so their
+//! threads' subscriptions) for as long as it is open and its daemon is the
+//! generation it was opened to. Before every dispatch the home and its
+//! daemon are checked from the start on a connection of their own, opened
+//! for that and closed after; the held connection carries the dispatch only
+//! when the daemon checked is the one it is connected to.
 
 use super::daemon::{self, Refusal, WorkerHome};
 use super::rpc::{Client, Incoming};
@@ -90,11 +93,13 @@ pub struct Workers {
     user_home: PathBuf,
     conns: tokio::sync::Mutex<HashMap<PathBuf, Arc<Conn>>>,
     pub fences: Fences,
+    /// How many connections were opened (for the tests).
+    opened: std::sync::atomic::AtomicUsize,
 }
 
 impl Workers {
     pub fn new(program: OsString, app_env: Vec<(OsString, OsString)>, user_home: PathBuf) -> Self {
-        Self { program, app_env, user_home, conns: Default::default(), fences: Fences::default() }
+        Self { program, app_env, user_home, conns: Default::default(), fences: Fences::default(), opened: Default::default() }
     }
 
     /// The app's own: `codex` on its PATH, its environment, its user's home.
@@ -108,17 +113,27 @@ impl Workers {
     /// account, the effective configuration for that worktree, the daemon's
     /// own settings, no remote control, no MCP server, no requirements, and
     /// the same daemon generation from the first check to the last. Asked
-    /// before every dispatch, and answered on a NEW connection, opened and
+    /// before every dispatch, and checked on a NEW connection, opened and
     /// checked from the start: nothing a check found before is trusted (a
     /// home that gained a hook file or lost its sign-in since is refused
-    /// now). The new connection replaces the one observations use.
+    /// now). What is answered is the connection held for the home when it is
+    /// still open and connected to the very daemon just checked (the same
+    /// generation, read again after the check): it carries the subscriptions
+    /// of the home's other runs, and dropping it could end them before their
+    /// own rest. Otherwise the checked connection is held from now on (the
+    /// one before, if any, was to a daemon that is gone, or had closed).
     pub async fn ready_conn(&self, home: &Path, worktree: &Path) -> Result<Arc<Conn>, Refusal> {
         let mut conns = self.conns.lock().await;
-        conns.remove(home);
-        let conn = Arc::new(self.open(home).await?);
-        Self::attest(&conn, worktree).await?;
-        conns.insert(home.to_path_buf(), conn.clone());
-        Ok(conn)
+        let checked = self.open(home).await?;
+        Self::attest(&checked, worktree).await?;
+        if let Some(held) = conns.get(home) {
+            if !held.client.is_closed() && held.generation == checked.generation && held.generation_now().is_ok() {
+                return Ok(held.clone());
+            }
+        }
+        let checked = Arc::new(checked);
+        conns.insert(home.to_path_buf(), checked.clone());
+        Ok(checked)
     }
 
     /// The connection already open to `home`'s daemon while it is still
@@ -136,6 +151,7 @@ impl Workers {
     }
 
     async fn open(&self, given: &Path) -> Result<Conn, Refusal> {
+        self.opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let home = WorkerHome::check(given, &self.user_home)?;
         let version = daemon::ensure_serving(&self.program, &home, &self.app_env).await?;
         let socket = home.socket()?;
@@ -205,23 +221,32 @@ fn drain(mut incoming: tokio::sync::mpsc::UnboundedReceiver<Incoming>) {
 mod tests {
     use super::*;
 
-    /// Against a real worker home (no model turn): every dispatch's check is
-    /// answered on a connection opened and checked anew — never the one a
-    /// check before used — and an observation then uses that newest one
-    /// while its daemon is still the generation it was opened to.
+    /// Against a real worker home (no model turn), two runs on one home:
+    /// every dispatch's check opens a connection of its own, and the
+    /// connection that carries the first run's thread (and its subscription)
+    /// is the one the second run's dispatch and every observation use; it is
+    /// never dropped while its daemon stands.
     #[tokio::test]
     #[ignore = "needs a signed-in, pinned worker home"]
-    async fn live_every_dispatch_is_checked_on_a_new_connection() {
+    async fn live_two_runs_on_one_home_share_the_held_connection_and_each_dispatch_is_checked_anew() {
+        use std::sync::atomic::Ordering;
         let home = PathBuf::from(std::env::var("BHQ_CODEX_WORKER_HOME").expect("BHQ_CODEX_WORKER_HOME"));
         let worktree = std::fs::canonicalize(std::env::var("BHQ_CODEX_WORKTREE").expect("BHQ_CODEX_WORKTREE")).unwrap();
         let workers = Workers::of_the_app().unwrap();
         let first = workers.ready_conn(&home, &worktree).await.unwrap();
+        assert_eq!(workers.opened.load(Ordering::Relaxed), 1);
+        // The first run's thread, started (and so subscribed) on the held connection.
+        let started = first.client.request("thread/start", json!({"cwd": worktree, "model": "gpt-6.2-sol"})).await.unwrap();
+        let thread = daemon::check_thread(&started, &worktree).unwrap();
         let second = workers.ready_conn(&home, &worktree).await.unwrap();
-        assert!(!Arc::ptr_eq(&first, &second), "a dispatch was checked on a connection opened before");
-        assert_eq!(first.generation, second.generation);
+        assert_eq!(workers.opened.load(Ordering::Relaxed), 2, "the second dispatch was not checked on a connection of its own");
+        assert!(Arc::ptr_eq(&first, &second), "the connection carrying the first run's thread was replaced");
+        assert!(!first.client.is_closed());
         let observed = workers.conn_of(&home).await.unwrap();
-        assert!(Arc::ptr_eq(&observed, &second));
+        assert!(Arc::ptr_eq(&observed, &first));
+        assert_eq!(workers.opened.load(Ordering::Relaxed), 2);
         assert_eq!(observed.generation_now().unwrap(), observed.generation);
-        println!("generation {}", observed.generation);
+        first.client.request("thread/unsubscribe", json!({"threadId": thread})).await.unwrap();
+        println!("generation {} thread {thread}", observed.generation);
     }
 }
