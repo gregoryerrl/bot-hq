@@ -302,10 +302,25 @@ impl BuildTree<'_> {
             manifest.profile == "release" && manifest.commit.as_deref() == Some(&self.commit),
             "candidate did not report the exact accepted clean release commit"
         );
+        // The schemas the candidate's source declared (the repository
+        // check): the installed ones, or what its schema change leaves.
+        let change = self.record.request()?.schema_change;
+        let declared = change.as_ref().map_or(
+            (installed.classic_migration, installed.planner_schema),
+            super::repository::SchemaChange::after,
+        );
         ensure!(
-            manifest.classic_migration == installed.classic_migration
-                && manifest.planner_schema == installed.planner_schema,
-            "candidate database schemas differ from the installed release"
+            (manifest.classic_migration, manifest.planner_schema) == declared,
+            "candidate database schemas ({}, {}) differ from those its source declares ({}, {})",
+            manifest.classic_migration,
+            manifest.planner_schema,
+            declared.0,
+            declared.1
+        );
+        ensure!(
+            change.is_none() || manifest.restart_protocol >= 2,
+            "candidate changes a database schema but supports only restart protocol {}",
+            manifest.restart_protocol
         );
         authorize().await?;
         probe(
@@ -900,6 +915,13 @@ echo 'built fixture'
 
     impl Fixture {
         fn new(script: &str) -> Self {
+            Self::with_change(script, None)
+        }
+
+        fn with_change(
+            script: &str,
+            schema_change: Option<crate::restart::repository::SchemaChange>,
+        ) -> Self {
             let root = tempfile::tempdir().unwrap();
             let repo = root.path().join("main checkout");
             let local = root.path().join("local");
@@ -985,7 +1007,7 @@ echo 'npm fixture'
                     request_id: None,
                     max_wait_secs: 60,
                     alarm_env: None,
-                    schema_change: None,
+                    schema_change,
                 })
                 .unwrap();
             Self {
@@ -1105,6 +1127,54 @@ echo 'npm fixture'
         f.unchanged();
     }
 
+    /// A schema change is qualified against what the source declared, and
+    /// only a candidate of the second restart protocol may carry one.
+    #[tokio::test]
+    async fn a_schema_change_needs_the_declared_schemas_and_the_second_protocol() {
+        let change = crate::restart::repository::SchemaChange {
+            classic_from: 118,
+            classic_to: 119,
+            added: vec![crate::restart::repository::AddedMigration {
+                name: "0119_example.sql".into(),
+                blob: "0".repeat(40),
+            }],
+            planner_from: 7,
+            planner_to: 7,
+        };
+        for (old, new, refusal) in [
+            ("\"planner_schema\":7}", "\"planner_schema\":7}", Some("schemas (118, 7) differ")),
+            (
+                "classic_migration\":118,\"planner_schema\":7}",
+                "classic_migration\":119,\"planner_schema\":7}",
+                Some("supports only restart protocol 1"),
+            ),
+            (
+                "classic_migration\":118,\"planner_schema\":7}",
+                "classic_migration\":119,\"planner_schema\":7,\"restart_protocol\":2}",
+                None,
+            ),
+        ] {
+            let f = Fixture::with_change(&SCRIPT.replace(old, new), Some(change.clone()));
+            let (_tx, mut cancel) = watch::channel(false);
+            let built = build_with(
+                &f.owner,
+                &f.record,
+                &f.installed,
+                &mut cancel,
+                &|| async { Ok(()) },
+                f.env(),
+            )
+            .await;
+            match refusal {
+                Some(why) => {
+                    let err = built.unwrap_err();
+                    assert!(format!("{err:#}").contains(why), "{why}: {err:#}");
+                }
+                None => assert_eq!(built.unwrap().manifest.classic_migration, 119),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn refuses_stale_commit_schema_or_bindings_before_publication() {
         for (old, new, reason) in [
@@ -1112,7 +1182,7 @@ echo 'npm fixture'
             (
                 "classic_migration\":118",
                 "classic_migration\":119",
-                "schemas differ",
+                "differ from those its source declares",
             ),
             (
                 "commit=$(git rev-parse HEAD)",

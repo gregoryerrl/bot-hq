@@ -62,10 +62,21 @@ pub struct CheckedRange {
 pub struct SchemaChange {
     pub classic_from: i64,
     pub classic_to: i64,
-    /// The added files' names under `migrations/`, in version order.
-    pub added: Vec<String>,
+    /// The added files under `migrations/`, in version order.
+    pub added: Vec<AddedMigration>,
     pub planner_from: i64,
     pub planner_to: i64,
+}
+
+/// One added migration file, pinned by its blob: the restart reads its text
+/// from the object database, where the id is the content's hash.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AddedMigration {
+    /// The file name under `migrations/`.
+    pub name: String,
+    /// The blob id at the candidate commit.
+    pub blob: String,
 }
 
 impl SchemaChange {
@@ -87,7 +98,11 @@ impl std::fmt::Display for SchemaChange {
                 "classic {} → {} (adds {})",
                 self.classic_from,
                 self.classic_to,
-                self.added.join(", ")
+                self.added
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )?;
         }
         if self.planner_to == self.planner_from {
@@ -106,7 +121,7 @@ pub fn schema_change_line(change: Option<&SchemaChange>) -> String {
 /// The version of a migration file name sqlx would run: `<digits>_<name>.sql`,
 /// a plain forward migration. A reversible pair (`.up.sql`, `.down.sql`) or
 /// any other shape is not a version.
-fn migration_version(name: &str) -> Option<i64> {
+pub(super) fn migration_version(name: &str) -> Option<i64> {
     let stem = name.strip_suffix(".sql")?;
     if stem.ends_with(".up") || stem.ends_with(".down") {
         return None;
@@ -118,6 +133,28 @@ fn migration_version(name: &str) -> Option<i64> {
         && !name.contains(['/', '\\']))
     .then(|| digits.parse().ok())
     .flatten()
+}
+
+/// The text of each added migration, read by its pinned blob id from the
+/// main checkout's object database (the id is the content's hash, and
+/// replacement objects are ignored), in the request's order.
+pub(super) async fn added_texts(repo: &Path, change: &SchemaChange) -> Result<Vec<String>> {
+    let mut texts = Vec::with_capacity(change.added.len());
+    for added in &change.added {
+        ensure!(
+            added.blob.len() >= 40 && added.blob.bytes().all(|b| b.is_ascii_hexdigit()),
+            "added migration {} has no blob id",
+            added.name
+        );
+        let bytes = read_git(repo, &["cat-file", "blob", &added.blob])
+            .await
+            .with_context(|| format!("reading added migration {}", added.name))?;
+        texts.push(
+            String::from_utf8(bytes)
+                .with_context(|| format!("added migration {} is not UTF-8", added.name))?,
+        );
+    }
+    Ok(texts)
 }
 
 /// A truncated or failed git read cannot establish that a range passes policy.
@@ -509,7 +546,7 @@ async fn added_migrations(
     installed_commit: &str,
     tip: &str,
     installed: i64,
-) -> Result<Vec<String>> {
+) -> Result<Vec<AddedMigration>> {
     let diff = read_git(
         repo,
         &[
@@ -548,13 +585,21 @@ async fn added_migrations(
             format!("added file {path} is not a forward migration <version>_<name>.sql")
         })?;
         let entry = read_git(repo, &["ls-tree", "-z", tip, "--", path]).await?;
-        ensure!(
-            entry.starts_with(b"100644 blob "),
-            "added migration {path} is not a regular file"
-        );
-        added.push((version, name.to_owned()));
+        let blob = entry
+            .strip_prefix(b"100644 blob ")
+            .and_then(|rest| rest.split(|b| *b == b'\t').next())
+            .and_then(|oid| std::str::from_utf8(oid).ok())
+            .filter(|oid| oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+            .with_context(|| format!("added migration {path} is not a regular file"))?;
+        added.push((
+            version,
+            AddedMigration {
+                name: name.to_owned(),
+                blob: blob.to_owned(),
+            },
+        ));
     }
-    added.sort();
+    added.sort_by_key(|(version, _)| *version);
     if added.is_empty() {
         return Ok(Vec::new());
     }
@@ -583,7 +628,7 @@ async fn added_migrations(
         highest == installed,
         "the installed commit's migrations end at {highest}, not at the running build's {installed}"
     );
-    for (i, (version, name)) in added.iter().enumerate() {
+    for (i, (version, AddedMigration { name, .. })) in added.iter().enumerate() {
         ensure!(
             *version == installed + 1 + i as i64,
             "added migration {name} is out of sequence: the next after {} is {}",
@@ -591,7 +636,7 @@ async fn added_migrations(
             installed + 1 + i as i64
         );
     }
-    Ok(added.into_iter().map(|(_, name)| name).collect())
+    Ok(added.into_iter().map(|(_, added)| added).collect())
 }
 
 #[cfg(test)]
@@ -979,7 +1024,13 @@ pub(crate) mod tests {
         })
         .await)
         .unwrap();
-        assert_eq!(two.added, ["0003_x.sql", "0004_y.sql"]);
+        assert_eq!(
+            two.added.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            ["0003_x.sql", "0004_y.sql"]
+        );
+        let blob = f.git(&["rev-parse", "candidate:migrations/0003_x.sql"]);
+        // The id `git hash-object` gives the text: what install reads back.
+        assert_eq!(two.added[0].blob, blob.trim());
         let raised = ok(check(&f, &installed, &base, || planner(8)).await).unwrap();
         assert_eq!(
             schema_change_line(Some(&raised)),

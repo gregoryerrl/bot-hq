@@ -2,7 +2,9 @@
 //! an alarm. All application launches use the original in-memory environment.
 use super::admission::{ReadyState, Replacement};
 use super::handover::{Attempt, Verdict};
-use super::install::{backup_planner, schemas, StagedBinary};
+use super::install::{
+    backup_classic, backup_planner, rehearsal_migrator, rehearse_classic, schemas, StagedBinary,
+};
 use super::procs::{installed_apps, retire_legacy, Process};
 use super::record::{file_hash, read_json, write_json, Owner, Record, Request};
 use anyhow::{bail, ensure, Context, Result};
@@ -407,6 +409,9 @@ impl Supervisor<'_> {
         )
         .await?;
         self.record.mark("planner-backed-up", &hash)?;
+        if let Some(change) = self.request.schema_change.clone() {
+            self.copy_and_rehearse(&change).await?;
+        }
         let before = self.record.dir.join("bot-hq.log.before");
         if self.local.join("bot-hq.log").try_exists()? {
             ensure!(!before.try_exists()?, "previous log was already retained");
@@ -416,6 +421,60 @@ impl Supervisor<'_> {
         staged.publish(&admission, &self.attempt.handover.kept_sha256)?;
         self.record.mark("swapped", &new)?;
         self.startup_window(&new, true, admission).await
+    }
+
+    /// The second protocol, with the app stopped and nothing swapped: keep
+    /// a verified copy of the classic database beside the planner's, then
+    /// run the candidate's migrations on a clone of that copy. A failure
+    /// fails the install before the swap, so the kept build relaunches on
+    /// the untouched databases.
+    async fn copy_and_rehearse(&self, change: &super::repository::SchemaChange) -> Result<()> {
+        // The added texts, by their pinned blob ids, before any copy.
+        let texts = super::repository::added_texts(&self.request.main_repo, change).await?;
+        let migrator = rehearsal_migrator(change, &texts)?;
+        let started = Instant::now();
+        let copy = backup_classic(
+            &self.local,
+            &self.record.dir.join("classic-before.db"),
+            self.expected.0,
+        )
+        .await?;
+        self.record.mark(
+            "classic-backed-up",
+            &format!(
+                "{} copy {} bytes, source {} bytes, {} ms",
+                copy.sha256,
+                copy.bytes,
+                copy.source_bytes,
+                started.elapsed().as_millis()
+            ),
+        )?;
+        if change.added.is_empty() {
+            return Ok(()); // Only the planner rises: nothing to rehearse.
+        }
+        let started = Instant::now();
+        match rehearse_classic(
+            &self.record.dir.join("classic-before.db"),
+            &self.record.dir,
+            &migrator,
+            change.classic_to,
+        )
+        .await
+        {
+            Ok(()) => self.record.mark(
+                "rehearsed",
+                &format!(
+                    "classic {} → {} in {} ms",
+                    change.classic_from,
+                    change.classic_to,
+                    started.elapsed().as_millis()
+                ),
+            ),
+            Err(error) => {
+                self.record.mark("rehearsal-failed", &format!("{error:#}"))?;
+                Err(error)
+            }
+        }
     }
 
     async fn recover(&mut self, may_restore: bool) -> Result<Child> {
@@ -1026,6 +1085,13 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
+            Self::adding(None).await
+        }
+
+        /// With `sql`, the request carries a second-protocol schema change
+        /// that adds it as migration 119, its blob written to the checkout's
+        /// object database (main itself does not move).
+        async fn adding(sql: Option<&str>) -> Self {
             let turn = FIXTURES.clone().lock_owned().await;
             let root = tempfile::tempdir().unwrap();
             let local = root.path().join(".local");
@@ -1062,6 +1128,21 @@ mod tests {
                 "fixture",
             ]);
             let head = git(&["rev-parse", "HEAD"]);
+            let schema_change = sql.map(|sql| {
+                let file = root.path().join("0119_rehearsal.sql");
+                fs::write(&file, sql).unwrap();
+                let blob = git(&["hash-object", "-w", file.to_str().unwrap()]);
+                crate::restart::repository::SchemaChange {
+                    classic_from: 118,
+                    classic_to: 119,
+                    added: vec![crate::restart::repository::AddedMigration {
+                        name: "0119_rehearsal.sql".into(),
+                        blob,
+                    }],
+                    planner_from: 7,
+                    planner_to: 7,
+                }
+            });
             for (path,sql) in [("bot-hq.db","CREATE TABLE _sqlx_migrations(version INTEGER, success INTEGER); INSERT INTO _sqlx_migrations VALUES(118,1)"),
                 ("native/native.db","PRAGMA user_version=7; CREATE TABLE sample(value); INSERT INTO sample VALUES(1)")] {
                 let mut db = SqliteConnectOptions::new().filename(local.join(path)).create_if_missing(true).connect().await.unwrap();
@@ -1088,7 +1169,7 @@ mod tests {
                     request_id: None,
                     max_wait_secs: 60,
                     alarm_env: None,
-                    schema_change: None,
+                    schema_change,
                 })
                 .unwrap();
             fs::copy(&binary, record.dir.join("bot-hq")).unwrap();
@@ -1706,6 +1787,42 @@ mod tests {
                 && f.marked("window-passed")
         );
         assert!(!Owner::is_held(&f.local).unwrap());
+    }
+
+    /// The fixture's classic database holds only a stand-in migration
+    /// table, so the real migrator cannot run on its clone: the rehearsal
+    /// fails after the copy, before anything is swapped.
+    #[tokio::test]
+    async fn a_failed_rehearsal_fails_the_install_before_the_swap() {
+        let mut f = Fixture::adding(Some("CREATE TABLE rehearsed(value);")).await;
+        let live = f.local.join("bot-hq.db");
+        let before = file_hash(&live).unwrap();
+        f.run(Some(Verdict::Go), true, &[]).await.unwrap();
+        assert_eq!(f.launches(), "old\n");
+        assert!(
+            f.marked("planner-backed-up")
+                && f.marked("classic-backed-up")
+                && f.marked("rehearsal-failed")
+                && f.marked("install-failed")
+                && f.marked("old-window-passed")
+        );
+        assert!(!f.marked("swapped") && !f.marked("rehearsed"));
+        assert_eq!(file_hash(&live).unwrap(), before);
+        assert_eq!(
+            file_hash(&f.binary).unwrap(),
+            f.attempt.handover.kept_sha256
+        );
+        let copied = detail(&f, "classic-backed-up");
+        let sha = copied.split(' ').next().unwrap();
+        assert_eq!(file_hash(&f.record.dir.join("classic-before.db")).unwrap(), sha);
+        assert!(copied.contains(" bytes, source ") && copied.ends_with(" ms"), "{copied}");
+        // The clone went with its scratch directory.
+        let left: Vec<_> = fs::read_dir(&f.record.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.starts_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[tokio::test]
