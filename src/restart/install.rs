@@ -259,6 +259,60 @@ pub(super) fn rehearsal_migrator(
     })
 }
 
+/// Confine a rehearsal connection to its own file before any migration
+/// runs on it. A migration's SQL could otherwise reach another database:
+/// `ATTACH` (and `VACUUM INTO`, which attaches its target) is refused by an
+/// attached-database limit of zero and by the authorizer, which also refuses
+/// `DETACH`, the directory pragmas and `load_extension`.
+async fn confine(conn: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
+    use libsqlite3_sys as ffi;
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    unsafe extern "C" fn authorize(
+        _: *mut c_void,
+        action: c_int,
+        first: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+        _: *const c_char,
+    ) -> c_int {
+        // SAFETY: SQLite passes a NUL-terminated string or null.
+        let name = || unsafe { (!first.is_null()).then(|| CStr::from_ptr(first)) };
+        let denied = match action {
+            ffi::SQLITE_ATTACH | ffi::SQLITE_DETACH => true,
+            ffi::SQLITE_PRAGMA => name().is_some_and(|n| {
+                n.to_bytes().eq_ignore_ascii_case(b"temp_store_directory")
+                    || n.to_bytes().eq_ignore_ascii_case(b"data_store_directory")
+            }),
+            ffi::SQLITE_FUNCTION => {
+                name().is_some_and(|n| n.to_bytes().eq_ignore_ascii_case(b"load_extension"))
+            }
+            _ => false,
+        };
+        if denied {
+            ffi::SQLITE_DENY
+        } else {
+            ffi::SQLITE_OK
+        }
+    }
+    let mut handle = conn.lock_handle().await?;
+    let db = handle.as_raw_handle().as_ptr();
+    // SAFETY: `db` is this connection's open handle, locked for the calls;
+    // the authorizer is a plain function with no user data.
+    let set = unsafe {
+        ffi::sqlite3_limit(db, ffi::SQLITE_LIMIT_ATTACHED, 0);
+        (
+            ffi::sqlite3_limit(db, ffi::SQLITE_LIMIT_ATTACHED, -1),
+            ffi::sqlite3_set_authorizer(db, Some(authorize), std::ptr::null_mut()),
+        )
+    };
+    if set != (0, ffi::SQLITE_OK) {
+        return Err(sqlx::Error::Configuration(
+            format!("rehearsal connection not confined: {set:?}").into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Run `migrator` on a clone of the verified classic copy, opened as
 /// `Storage::open` opens the live file (checksums repaired first), and
 /// require it to end at `expected` with no failed row and a passing
@@ -276,6 +330,7 @@ pub(super) async fn rehearse_classic(
     fs::copy(copy, &clone).context("cloning the classic copy")?;
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
+        .after_connect(|conn, _| Box::pin(async move { confine(conn).await }))
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(&clone)
@@ -418,6 +473,55 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{failed:#}").contains("running the migrations"), "{failed:#}");
+        // A migration cannot reach another database: a disposable sibling
+        // stays byte-for-byte unchanged, and nothing new is written beside it.
+        let other = tempfile::tempdir().unwrap();
+        let sibling = other.path().join("sibling.db");
+        {
+            let mut db = SqliteConnectOptions::new()
+                .filename(&sibling)
+                .create_if_missing(true)
+                .connect()
+                .await
+                .unwrap();
+            db.execute("CREATE TABLE t(value); INSERT INTO t VALUES (1)")
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
+        let untouched = file_hash(&sibling).unwrap();
+        let vacuumed = other.path().join("vacuumed.db");
+        for sql in [
+            format!(
+                "ATTACH DATABASE '{}' AS s; INSERT INTO s.t VALUES (2);",
+                sibling.display()
+            ),
+            format!("-- no-transaction\nVACUUM INTO '{}';", vacuumed.display()),
+            format!("-- no-transaction\nATTACH '{}' AS s;", sibling.display()),
+            "SELECT load_extension('absent');".to_owned(),
+            "PRAGMA temp_store_directory = '/tmp';".to_owned(),
+        ] {
+            let (reach, texts) = change(&sql, installed + 1);
+            let refused = rehearse_classic(
+                &copy,
+                &record,
+                &rehearsal_migrator(&reach, &texts).unwrap(),
+                installed + 1,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("running the migrations"),
+                "{sql}: {refused:#}"
+            );
+            assert_eq!(file_hash(&sibling).unwrap(), untouched, "{sql}");
+        }
+        assert!(!vacuumed.exists());
+        assert_eq!(
+            fs::read_dir(other.path()).unwrap().count(),
+            1,
+            "only the sibling, with no journal beside it"
+        );
         // Neither the copy nor the live file was written, and every clone
         // went with its scratch directory.
         assert_eq!(file_hash(&copy).unwrap(), saved.sha256);

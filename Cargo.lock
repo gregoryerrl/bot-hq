@@ -335,6 +335,7 @@ dependencies = [
  "hyper-util",
  "iana-time-zone",
  "libc",
+ "libsqlite3-sys",
  "notify-debouncer-mini",
  "portable-pty",
  "proc-macro2",
