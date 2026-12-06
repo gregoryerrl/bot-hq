@@ -1,4 +1,5 @@
 /* Disposable application used only by the Unix supervisor tests. */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -39,8 +40,35 @@ int main(int argc, char **argv) {
     const char *patience = getenv("BOT_HQ_RESTART_PATIENCE_SECS");
     fprintf(out, "%s %s\n", BUILD_NAME, patience ? patience : "-");
     if (fclose(out)) return 95;
+    const char *protocol = getenv("BOT_HQ_RESTART_PROTOCOL");
+    if (protocol) {
+        n = snprintf(path, sizeof(path), "%s/protocol", data);
+        if (n < 0 || (size_t)n >= sizeof(path)) return 93;
+        out = fopen(path, "a");
+        if (!out) return 94;
+        fprintf(out, "%s %s\n", BUILD_NAME, protocol);
+        if (fclose(out)) return 95;
+    }
+    /* Upgrade the databases as the application's opens would: the test
+       prepared the upgraded files beside them. */
+    if (getenv(MIGRATE_KEY)) {
+        const char *files[] = {".local/bot-hq.db", ".local/native/native.db"};
+        for (int i = 0; i < 2; i++) {
+            char next[4200];
+            n = snprintf(path, sizeof(path), "%s/%s", data, files[i]);
+            if (n < 0 || (size_t)n >= sizeof(path)) return 93;
+            n = snprintf(next, sizeof(next), "%s.next", path);
+            if (n < 0 || (size_t)n >= sizeof(next)) return 93;
+            if (rename(next, path) && errno != ENOENT) return 102;
+        }
+    }
     if (getenv(FAIL_KEY)) return 7;
     int r;
+    /* The admission point is reached, then the start fails. */
+    if (getenv(ADMIT_KEY)) {
+        if ((r = receipt(ready, argv[0], ",\"state\":\"admitting\""))) return r;
+        return 7;
+    }
     /* Signaling serves, the planner reports it cannot open. */
     if (getenv(DEGRADE_KEY)) {
         if ((r = receipt(ready, argv[0], ",\"state\":\"degraded\",\"why\":\"fixture planner unavailable\"")))

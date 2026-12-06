@@ -112,16 +112,25 @@ pub(crate) const READY_ENV: &str = "BOT_HQ_RESTART_READY";
 /// reports itself degraded (or, for a candidate, not ready).
 pub(crate) const PATIENCE_ENV: &str = "BOT_HQ_RESTART_PATIENCE_SECS";
 
+/// The restart protocol a supervisor launches a candidate under, when it is
+/// the second (`2`): a candidate that changes a database schema. Absent in
+/// every other launch.
+pub(crate) const PROTOCOL_ENV: &str = "BOT_HQ_RESTART_PROTOCOL";
+
 /// What a receipt says. A receipt without `state` (the first protocol) is
-/// `ready`. `serving`: signaling accepts connections and the planner has not
-/// opened yet. `degraded`: signaling serves and the planner failed or did not
-/// open within the patience; `why` says which.
+/// `ready`. `admitting`: a second-protocol launch has upgraded its databases
+/// and is about to start anything that writes on its own (its admission
+/// point); a supervisor of the first protocol reads it as no receipt.
+/// `serving`: signaling accepts connections and the planner has not opened
+/// yet. `degraded`: signaling serves and the planner failed or did not open
+/// within the patience; `why` says which.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ReadyState {
     Ready,
     Serving,
     Degraded,
+    Admitting,
 }
 
 /// What a supervised launch writes once its data home is claimed, the
@@ -210,10 +219,27 @@ impl Readiness {
         (deadline, deadline - start)
     }
 
+    /// Whether the supervisor launched this as a candidate that changes a
+    /// database schema (the second restart protocol).
+    pub fn changes_schema(&self) -> bool {
+        std::env::var(PROTOCOL_ENV).is_ok_and(|v| v == "2")
+    }
+
+    /// The admission point of a second-protocol launch: its databases are
+    /// upgraded and nothing that writes on its own has started yet.
+    pub fn announce_admitting(&self) -> Result<()> {
+        self.write(
+            ReadyState::Admitting,
+            Some(crate::native::db::SCHEMA_VERSION),
+            None,
+            None,
+        )
+    }
+
     /// Called after the planner read and the signaling connection succeeded.
     /// The mapped image must still be the file at the launched path.
     pub fn announce(&self, planner_schema: i64, signaling: std::net::SocketAddr) -> Result<()> {
-        self.write(ReadyState::Ready, Some(planner_schema), signaling, None)?;
+        self.write(ReadyState::Ready, Some(planner_schema), Some(signaling), None)?;
         if let Ok(id) = std::env::var("BOT_HQ_RESTART_ID") {
             let _ = ANNOUNCED_READY.set((id, self.path.clone()));
         }
@@ -222,7 +248,7 @@ impl Readiness {
 
     /// Signaling accepts connections; the planner has not opened yet.
     pub fn announce_serving(&self, signaling: std::net::SocketAddr) -> Result<()> {
-        self.write(ReadyState::Serving, None, signaling, None)
+        self.write(ReadyState::Serving, None, Some(signaling), None)
     }
 
     /// Signaling serves, and the planner failed or did not open in time.
@@ -233,14 +259,14 @@ impl Readiness {
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(300)
             .collect();
-        self.write(ReadyState::Degraded, None, signaling, Some(why))
+        self.write(ReadyState::Degraded, None, Some(signaling), Some(why))
     }
 
     fn write(
         &self,
         state: ReadyState,
         planner_schema: Option<i64>,
-        signaling: std::net::SocketAddr,
+        signaling: Option<std::net::SocketAddr>,
         why: Option<String>,
     ) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -255,7 +281,7 @@ impl Readiness {
                 image: self.image.clone(),
                 commit: crate::core::build_info::BuildManifest::current().commit,
                 planner_schema,
-                signaling: Some(signaling.to_string()),
+                signaling: signaling.map(|s| s.to_string()),
                 state: Some(state),
                 why,
             },
@@ -360,6 +386,41 @@ mod tests {
         super::mark_process_start();
         assert_eq!(super::process_start(), first);
         assert!(first <= std::time::Instant::now());
+    }
+
+    /// The admission point's receipt names this process and the planner
+    /// schema it opened, and no signaling yet; a supervisor of the first
+    /// protocol, whose states end at `degraded`, cannot read it as a receipt.
+    #[test]
+    fn the_admitting_receipt_is_no_receipt_to_a_first_protocol_supervisor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ready-candidate-1.json");
+        let ready = Readiness {
+            path: path.clone(),
+            image: std::env::current_exe().unwrap(),
+        };
+        ready.announce_admitting().unwrap();
+        let said: ReadyReceipt = crate::restart::record::read_json(&path).unwrap();
+        assert_eq!(said.state(), ReadyState::Admitting);
+        assert_eq!(said.pid, std::process::id());
+        assert_eq!(said.planner_schema, Some(crate::native::db::SCHEMA_VERSION));
+        assert!(said.signaling.is_none());
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        #[allow(dead_code)]
+        enum FirstProtocolState {
+            Ready,
+            Serving,
+            Degraded,
+        }
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct FirstProtocolReceipt {
+            pid: u32,
+            #[serde(default)]
+            state: Option<FirstProtocolState>,
+        }
+        assert!(crate::restart::record::read_json::<FirstProtocolReceipt>(&path).is_err());
     }
 
     use super::*;

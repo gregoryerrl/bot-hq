@@ -53,6 +53,7 @@ pub(crate) fn outcome(steps: &[Milestone]) -> Option<&Milestone> {
             | "candidate-serving-unsupervised"
             | "crashed-after-window"
             | "ended-unfinished"
+            | "schemas-unexpected"
             | "db-kept-for-decision" => last = Some(event),
             "supervisor-failed" if last.is_none() => last = Some(event),
             _ => (),
@@ -106,6 +107,23 @@ pub(crate) fn settle_orphan(local: &Path, record: &Record) -> Result<()> {
 /// still names it, the latest handover launched it as the candidate, its
 /// executable is the candidate's, and no supervisor holds the installation
 /// or still runs. The watch is not disarmed: it keeps observing.
+/// The live schemas, read from a synchronous caller (the restart
+/// housekeeping runs on a blocking thread): on a thread of its own, so no
+/// runtime is entered twice.
+fn live_schemas(local: &Path) -> Result<(i64, i64)> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(super::install::schemas(local))
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("the schema read panicked"))?
+    })
+}
+
 pub(crate) fn settle_serving_candidate(
     local: &Path,
     record: &Record,
@@ -156,6 +174,12 @@ pub(crate) fn settle_serving_candidate(
             || outcome(&record.milestones()?).is_some()
         {
             return Ok(false);
+        }
+        // A schema change settles only at the schemas it declared.
+        if let Some(change) = record.request()?.schema_change {
+            if live_schemas(local)? != change.after() {
+                return Ok(false);
+            }
         }
         record.try_mark(
             "candidate-serving-unsupervised",
@@ -343,10 +367,24 @@ mod tests {
         crate::restart::handover::Attempt,
         std::path::PathBuf,
     ) {
+        unsupervised_candidate_changing(local, None)
+    }
+
+    fn unsupervised_candidate_changing(
+        local: &Path,
+        schema_change: Option<crate::restart::repository::SchemaChange>,
+    ) -> (
+        Record,
+        crate::restart::handover::Attempt,
+        std::path::PathBuf,
+    ) {
         use crate::restart::{handover::Attempt, procs::Process, record::file_hash};
         let owner = Owner::take(local).unwrap();
         let record = owner
-            .schedule(&crate::restart::record::tests::request())
+            .schedule(&crate::restart::record::Request {
+                schema_change,
+                ..crate::restart::record::tests::request()
+            })
             .unwrap();
         let me = Process::current().unwrap();
         let attempt = Attempt::seal(
@@ -407,6 +445,47 @@ mod tests {
         // Settled: a new restart is admitted, and nothing settles it twice.
         assert!(!Owner::is_held(local.path()).unwrap());
         assert!(!settle_serving_candidate(local.path(), &record, Some(&announced)).unwrap());
+    }
+
+    /// A candidate that changes a schema settles its record only once the
+    /// live databases are at the schemas the change declared.
+    #[tokio::test]
+    async fn a_schema_changing_candidate_settles_only_at_the_declared_schemas() {
+        use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, Connection, Executor};
+        let local = tempfile::tempdir().unwrap();
+        let change = crate::restart::repository::SchemaChange {
+            classic_from: 118,
+            classic_to: 119,
+            added: vec![],
+            planner_from: 7,
+            planner_to: 8,
+        };
+        let (record, _, receipt) = unsupervised_candidate_changing(local.path(), Some(change));
+        let announced = (record.id.clone(), receipt);
+        fs::create_dir_all(local.path().join("native")).unwrap();
+        let set = |classic: i64, planner: i64| {
+            let local = local.path().to_owned();
+            async move {
+                for (path, sql) in [
+                    ("bot-hq.db", format!("DROP TABLE IF EXISTS _sqlx_migrations; CREATE TABLE _sqlx_migrations(version INTEGER, success INTEGER); INSERT INTO _sqlx_migrations VALUES({classic},1)")),
+                    ("native/native.db", format!("PRAGMA user_version={planner}")),
+                ] {
+                    let mut db = SqliteConnectOptions::new()
+                        .filename(local.join(path))
+                        .create_if_missing(true)
+                        .connect()
+                        .await
+                        .unwrap();
+                    db.execute(sql.as_str()).await.unwrap();
+                    db.close().await.unwrap();
+                }
+            }
+        };
+        set(119, 7).await;
+        assert!(!settle_serving_candidate(local.path(), &record, Some(&announced)).unwrap());
+        assert!(outcome(&record.milestones().unwrap()).is_none());
+        set(119, 8).await;
+        assert!(settle_serving_candidate(local.path(), &record, Some(&announced)).unwrap());
     }
 
     #[test]

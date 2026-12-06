@@ -138,6 +138,7 @@ pub(super) fn migration_version(name: &str) -> Option<i64> {
 /// The text of each added migration, read by its pinned blob id from the
 /// main checkout's object database (the id is the content's hash, and
 /// replacement objects are ignored), in the request's order.
+#[cfg(unix)]
 pub(super) async fn added_texts(repo: &Path, change: &SchemaChange) -> Result<Vec<String>> {
     let mut texts = Vec::with_capacity(change.added.len());
     for added in &change.added {

@@ -58,9 +58,37 @@ struct Supervisor<'a> {
     expected: (i64, i64),
     owner: Option<Owner>,
     candidate_started: bool,
+    /// What the candidate's receipt showed of its admission point (the
+    /// second protocol): the statement a kept-for-decision record carries.
+    admission: Admission,
     /// Run by a person (`restart-recover`): nothing is replaced while a
     /// build or `./start` runs in the checkout.
     manual: bool,
+}
+
+/// How far a second-protocol candidate got, by its own receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Admission {
+    /// No receipt from this launch was ever found.
+    Never,
+    /// A valid receipt from this launch, first seen at this time (UTC).
+    Reached(String),
+    /// A receipt was there, but never readable as this launch's.
+    Unconfirmed,
+}
+
+impl Admission {
+    fn statement(&self) -> String {
+        match self {
+            Self::Never => "the new build never reached the admission point (no receipt)".into(),
+            Self::Reached(at) => {
+                format!("the new build reached the admission point by {at}; writers may have run")
+            }
+            Self::Unconfirmed => {
+                "admission could not be confirmed (receipt unreadable or malformed)".into()
+            }
+        }
+    }
 }
 
 enum Instruction {
@@ -204,6 +232,10 @@ impl Supervisor<'_> {
             .env(super::admission::READY_ENV, ready)
             .env(super::admission::PATIENCE_ENV, patience.to_string())
             .env("BOT_HQ_NO_STARTUP_DIALOG", "1")
+            .envs(
+                (candidate && self.request.schema_change.is_some())
+                    .then_some((super::admission::PROTOCOL_ENV, "2")),
+            )
             .stdin(admission.into_child_input())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -243,6 +275,9 @@ impl Supervisor<'_> {
         let mut late = false;
         let mut said = None;
         loop {
+            if candidate {
+                self.note_admission(&receipt, &child)?;
+            }
             said = self.receipt(&receipt, &child)?.or(said);
             if !ready && matches!(&said, Some((ReadyState::Ready, _))) {
                 ready = true;
@@ -251,6 +286,9 @@ impl Supervisor<'_> {
                     .mark(&format!("{kind}-ready"), &child.id().to_string())?;
             }
             if let Some(status) = child.try_wait()? {
+                if candidate {
+                    self.note_admission(&receipt, &child)?;
+                }
                 self.record.mark(
                     if candidate {
                         "candidate-gone"
@@ -272,6 +310,9 @@ impl Supervisor<'_> {
                 break;
             }
             sleep(self.timing.poll.min(end.saturating_duration_since(now))).await;
+        }
+        if candidate {
+            self.note_admission(&receipt, &child)?;
         }
         // A receipt is read once; at the end the same child must still run,
         // from the very file this supervisor verified and started.
@@ -322,8 +363,46 @@ impl Supervisor<'_> {
                 return Err(self.failed_start(&mut child, kind, "replaced", why).await);
             }
         }
+        // A schema change passes only at the schemas it declared, read while
+        // the installation is still held; a failed read is unexpected too.
+        let outcome = match (outcome, &self.request.schema_change) {
+            (Ok("window-passed"), Some(change)) => match schemas(&self.local).await {
+                Ok(found) if found == change.after() => Ok("window-passed"),
+                found => {
+                    let found = found.map_or_else(
+                        |e| format!("unreadable: {e:#}"),
+                        |(c, p)| format!("classic {c} planner {p}"),
+                    );
+                    self.record.mark(
+                        "schemas-unexpected",
+                        &format!(
+                            "pid {}: the new build serves, but the live schemas are {found}, not classic {} planner {}",
+                            child.id(),
+                            change.classic_to,
+                            change.planner_to
+                        ),
+                    )?;
+                    if let Some(owner) = self.owner.take() {
+                        owner.release()?;
+                    }
+                    return Ok(child);
+                }
+            },
+            (outcome, _) => outcome,
+        };
         match outcome {
-            Ok(step) => self.record.mark(step, &child.id().to_string())?,
+            Ok(step) => {
+                let detail = match (&self.request.schema_change, step) {
+                    (Some(change), "window-passed") => format!(
+                        "{} classic {} planner {}",
+                        child.id(),
+                        change.classic_to,
+                        change.planner_to
+                    ),
+                    _ => child.id().to_string(),
+                };
+                self.record.mark(step, &detail)?
+            }
             Err(why) => {
                 // The alarm may go while exactly this process runs.
                 let process = super::procs::observe(child.id())?
@@ -367,6 +446,25 @@ impl Supervisor<'_> {
             return e;
         }
         anyhow::anyhow!("application {why} ({status})")
+    }
+
+    /// Note how far the candidate got: a valid receipt of this launch (any
+    /// state) once, else whether any receipt file was there at all.
+    fn note_admission(&mut self, receipt: &Path, child: &Child) -> Result<()> {
+        if matches!(self.admission, Admission::Reached(_)) {
+            return Ok(());
+        }
+        match receipt.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+            Ok(_) => (),
+        }
+        self.admission = if self.receipt(receipt, child)?.is_some() {
+            Admission::Reached(crate::storage::now_utc())
+        } else {
+            Admission::Unconfirmed
+        };
+        Ok(())
     }
 
     /// What the launched process itself reported, from the executable this
@@ -522,10 +620,11 @@ impl Supervisor<'_> {
             self.record.mark("restored", &old)?;
         }
         if self.candidate_started && schemas(&self.local).await.ok() != Some(self.expected) {
-            self.record.mark(
-                "db-kept-for-decision",
-                "database schemas differ from the kept build",
-            )?;
+            let mut detail = "database schemas differ from the kept build".to_owned();
+            if self.request.schema_change.is_some() && !self.manual {
+                detail = format!("{detail}; {}", self.admission.statement());
+            }
+            self.record.mark("db-kept-for-decision", &detail)?;
             bail!("kept build cannot open the current databases");
         }
         self.startup_window(&old, false, admission).await
@@ -752,6 +851,7 @@ pub(super) async fn supervise(
         expected: (build.classic_migration, build.planner_schema),
         timing: TIMING,
         candidate_started: false,
+        admission: Admission::Never,
         manual: false,
     };
     let result = job.run(|| attempt.handover.old_app.has_exited()).await;
@@ -956,6 +1056,7 @@ pub(super) async fn manual_recovery(
         expected,
         owner: Some(owner),
         candidate_started: true,
+        admission: Admission::Never,
         manual: true,
     };
     let child = match job.recover(true).await {
@@ -1005,7 +1106,10 @@ mod tests {
                     let out = Command::new("cc")
                         .arg(format!("-DBUILD_NAME=\"{name}\""))
                         .args(
-                            ["FAIL", "HANG", "REPLACE", "DEGRADE", "LATE", "SERVE"]
+                            [
+                                "FAIL", "HANG", "REPLACE", "DEGRADE", "LATE", "SERVE", "MIGRATE",
+                                "ADMIT",
+                            ]
                                 .map(|key| format!("-D{key}_KEY=\"{key}_{tag}\"")),
                         )
                         .arg(
@@ -1040,6 +1144,8 @@ mod tests {
         record: Record,
         attempt: Attempt,
         owner: Option<Owner>,
+        /// The kept build's schemas.
+        expected: (i64, i64),
         /// A `./start` launched in its own process group.
         launcher: Option<u32>,
         /// Dropped last: after the apps are reaped and the folder is gone.
@@ -1089,8 +1195,11 @@ mod tests {
         }
 
         /// With `sql`, the request carries a second-protocol schema change
-        /// that adds it as migration 119, its blob written to the checkout's
-        /// object database (main itself does not move).
+        /// that adds it as the next migration, its blob written to the
+        /// checkout's object database (main itself does not move). The
+        /// classic database is then a real one at this build's migrations,
+        /// and `bot-hq.db.next` beside it is that database upgraded, for the
+        /// fixture's `MIGRATE` to rename into place.
         async fn adding(sql: Option<&str>) -> Self {
             let turn = FIXTURES.clone().lock_owned().await;
             let root = tempfile::tempdir().unwrap();
@@ -1128,17 +1237,20 @@ mod tests {
                 "fixture",
             ]);
             let head = git(&["rev-parse", "HEAD"]);
+            let classic = if sql.is_some() {
+                crate::storage::MIGRATOR.iter().map(|m| m.version).max().unwrap()
+            } else {
+                118
+            };
             let schema_change = sql.map(|sql| {
-                let file = root.path().join("0119_rehearsal.sql");
+                let name = format!("{:04}_rehearsal.sql", classic + 1);
+                let file = root.path().join(&name);
                 fs::write(&file, sql).unwrap();
                 let blob = git(&["hash-object", "-w", file.to_str().unwrap()]);
                 crate::restart::repository::SchemaChange {
-                    classic_from: 118,
-                    classic_to: 119,
-                    added: vec![crate::restart::repository::AddedMigration {
-                        name: "0119_rehearsal.sql".into(),
-                        blob,
-                    }],
+                    classic_from: classic,
+                    classic_to: classic + 1,
+                    added: vec![crate::restart::repository::AddedMigration { name, blob }],
                     planner_from: 7,
                     planner_to: 7,
                 }
@@ -1148,6 +1260,36 @@ mod tests {
                 let mut db = SqliteConnectOptions::new().filename(local.join(path)).create_if_missing(true).connect().await.unwrap();
                 db.execute(sql).await.unwrap();
                 db.close().await.unwrap();
+            }
+            if let (Some(change), Some(sql)) = (&schema_change, sql) {
+                let live = local.join("bot-hq.db");
+                fs::remove_file(&live).unwrap();
+                let open = |path: PathBuf| async move {
+                    sqlx::sqlite::SqlitePoolOptions::new()
+                        .max_connections(1)
+                        .connect_with(
+                            SqliteConnectOptions::new()
+                                .filename(path)
+                                .create_if_missing(true),
+                        )
+                        .await
+                        .unwrap()
+                };
+                let pool = open(live.clone()).await;
+                crate::storage::MIGRATOR.run(&pool).await.unwrap();
+                pool.close().await;
+                // A migration that fails leaves no upgraded file to rename.
+                let next = local.join("bot-hq.db.next");
+                fs::copy(&live, &next).unwrap();
+                let pool = open(next.clone()).await;
+                let upgraded = super::super::install::rehearsal_migrator(change, &[sql.to_owned()])
+                    .unwrap()
+                    .run(&pool)
+                    .await;
+                pool.close().await;
+                if upgraded.is_err() {
+                    fs::remove_file(&next).unwrap();
+                }
             }
             let owner = Owner::take(&local).unwrap();
             let record = owner
@@ -1190,6 +1332,7 @@ mod tests {
                 record,
                 attempt,
                 owner: Some(owner),
+                expected: (classic, 7),
                 launcher: None,
                 _turn: turn,
             }
@@ -1228,9 +1371,10 @@ mod tests {
                 binary: self.binary.clone(),
                 env: &env,
                 timing,
-                expected: (118, 7),
+                expected: self.expected,
                 owner: self.owner.take(),
                 candidate_started: false,
+                admission: Admission::Never,
                 manual: false,
             };
             job.run(|| Ok(exited)).await
@@ -1513,6 +1657,7 @@ mod tests {
             expected: (118, 7),
             owner: f.owner.take(),
             candidate_started: true,
+            admission: Admission::Never,
             manual: true,
         };
         let error = job.recover(true).await.unwrap_err();
@@ -1787,14 +1932,18 @@ mod tests {
                 && f.marked("window-passed")
         );
         assert!(!Owner::is_held(&f.local).unwrap());
+        // (f) The first protocol: no classic copy, no protocol key, and the
+        // window's detail the pid alone.
+        assert!(!f.marked("classic-backed-up") && !f.record.dir.join("classic-before.db").exists());
+        assert_eq!(protocol(&f), "");
+        assert!(detail(&f, "window-passed").parse::<u32>().is_ok());
     }
 
-    /// The fixture's classic database holds only a stand-in migration
-    /// table, so the real migrator cannot run on its clone: the rehearsal
-    /// fails after the copy, before anything is swapped.
+    /// A migration that fails on the copy's clone fails the install after
+    /// the copy, before anything is swapped.
     #[tokio::test]
     async fn a_failed_rehearsal_fails_the_install_before_the_swap() {
-        let mut f = Fixture::adding(Some("CREATE TABLE rehearsed(value);")).await;
+        let mut f = Fixture::adding(Some("CREATE TABLE broken(")).await;
         let live = f.local.join("bot-hq.db");
         let before = file_hash(&live).unwrap();
         f.run(Some(Verdict::Go), true, &[]).await.unwrap();
@@ -1823,6 +1972,89 @@ mod tests {
             .filter(|n| n.starts_with(".tmp"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    const ADDED: &str = "CREATE TABLE rehearsed(value);";
+
+    fn protocol(f: &Fixture) -> String {
+        fs::read_to_string(f.root.path().join("protocol")).unwrap_or_default()
+    }
+
+    /// (a) The candidate migrates and is ready: the window passes, at the
+    /// schemas the change declared, after the copy and the rehearsal.
+    #[tokio::test]
+    async fn a_schema_change_passes_its_window_at_the_declared_schemas() {
+        let mut f = Fixture::adding(Some(ADDED)).await;
+        let to = f.expected.0 + 1;
+        f.run(Some(Verdict::Go), true, &["MIGRATE_NEW"]).await.unwrap();
+        assert_eq!(f.launches(), "new\n");
+        assert_eq!(protocol(&f), "new 2\n");
+        assert!(f.marked("classic-backed-up") && f.marked("rehearsed"));
+        assert_eq!(
+            detail(&f, "window-passed").split_once(' ').unwrap().1,
+            format!("classic {to} planner 7")
+        );
+        assert_eq!(schemas(&f.local).await.unwrap(), (to, 7));
+        assert!(!f.marked("schemas-unexpected") && !Owner::is_held(&f.local).unwrap());
+    }
+
+    /// (d) Ready, but the databases were never upgraded: the outcome says
+    /// so, and the window is never recorded as passed.
+    #[tokio::test]
+    async fn a_ready_candidate_at_the_old_schemas_is_recorded_unexpected() {
+        let mut f = Fixture::adding(Some(ADDED)).await;
+        f.run(Some(Verdict::Go), true, &[]).await.unwrap();
+        assert_eq!(f.launches(), "new\n");
+        assert!(f.marked("schemas-unexpected") && !f.marked("window-passed"));
+        let why = detail(&f, "schemas-unexpected");
+        assert!(
+            why.contains(&format!(
+                "live schemas are classic {} planner 7, not classic {} planner 7",
+                f.expected.0,
+                f.expected.0 + 1
+            )),
+            "{why}"
+        );
+        assert_eq!(
+            super::super::status::outcome(&f.record.milestones().unwrap())
+                .unwrap()
+                .step,
+            "schemas-unexpected"
+        );
+    }
+
+    /// (b) Upgraded, then gone before any receipt; (c) upgraded, admitting,
+    /// then gone. Either way the databases are kept for a person, with the
+    /// statement of how far the candidate got, the copies and the live files
+    /// untouched, and nothing launched on them.
+    #[tokio::test]
+    async fn a_failed_schema_change_keeps_the_databases_and_says_how_far_it_got() {
+        for (flag, said) in [
+            ("FAIL_NEW", "the new build never reached the admission point (no receipt)"),
+            ("ADMIT_NEW", "the new build reached the admission point by "),
+        ] {
+            let mut f = Fixture::adding(Some(ADDED)).await;
+            let upgraded = file_hash(&f.local.join("bot-hq.db.next")).unwrap();
+            f.run(Some(Verdict::Go), true, &["MIGRATE_NEW", flag])
+                .await
+                .unwrap_err();
+            assert_eq!(f.launches(), "new\n", "{flag}");
+            assert!(f.marked("candidate-gone") && f.marked("install-failed"), "{flag}");
+            let kept = detail(&f, "db-kept-for-decision");
+            assert!(
+                kept.starts_with("database schemas differ from the kept build; ")
+                    && kept.contains(said),
+                "{flag}: {kept}"
+            );
+            assert!(flag != "ADMIT_NEW" || kept.ends_with("; writers may have run"));
+            assert_eq!(file_hash(&f.local.join("bot-hq.db")).unwrap(), upgraded);
+            let copied = detail(&f, "classic-backed-up");
+            assert_eq!(
+                file_hash(&f.record.dir.join("classic-before.db")).unwrap(),
+                copied.split(' ').next().unwrap()
+            );
+            drop(f); // one fixture at a time
+        }
     }
 
     #[tokio::test]

@@ -342,6 +342,28 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             if interrupted > 0 {
                 tracing::warn!(interrupted, "approved gate runs the previous process was cut off in; reported, not re-run");
             }
+            // A candidate that changes a database schema (the second restart
+            // protocol) reaches its admission point here, before the first
+            // thing that writes on its own (the gate runner below; sessions
+            // and the planner come later): the classic database is upgraded
+            // (`Storage::open` above), the planner's upgrade runs now in its
+            // one transaction, and the receipt says `admitting`. Failing
+            // either ends the launch before anything was admitted.
+            #[cfg(unix)]
+            if let Some(ready) = startup_admission
+                .as_ref()
+                .and_then(|lease| lease.readiness())
+                .filter(|ready| ready.changes_schema())
+            {
+                bot_hq::native::db::NativeDb::open(&bot_hq::native::db::NativeDb::file_under(&paths.local_dir))
+                    .await
+                    .map_err(|e| e.context("upgrading the planner database before admission"))?
+                    .close()
+                    .await;
+                ready
+                    .announce_admitting()
+                    .map_err(|e| e.context("reporting the admission point"))?;
+            }
             // Windowed gates approved before their window opened run from here
             // (feedback #66a); a relaunch re-reads the due rows, so nothing is
             // re-armed by hand.
