@@ -7316,6 +7316,36 @@ mod tests {
         assert_eq!(daemons.daemon.calls_of("turn/start"), 3);
     }
 
+    /// The app stopped after claiming the only waiting message and before
+    /// anything was sent: the watcher settles that claim by itself, with
+    /// nothing else queued, and the message goes. One whose sending was not
+    /// settled becomes uncertain at the watcher's next look, with the run
+    /// not at rest.
+    #[tokio::test]
+    async fn a_lone_codex_claim_the_app_stopped_in_is_settled_by_the_watcher() {
+        let w = World::new().await;
+        let (runner, daemons, watcher, _thread) = codex_at_rest(&w).await;
+        let run: i64 = w.one("SELECT run_id FROM codex_runs").await;
+        sqlx::query("UPDATE codex_runs SET rested_at = NULL").execute(w.db.pool()).await.unwrap();
+        let (only, _) = runner.follow_up(w.task, "Only.", Actor::User).await.unwrap();
+        assert_eq!(w.queue.claim(run, Route::Resume).await.unwrap().unwrap().follow_up.tag, only);
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM follow_ups WHERE state = 'queued'").await, 0);
+        watcher.tick().await.unwrap();
+        assert_eq!(w.one::<String>("SELECT state FROM follow_ups").await, "accepted");
+        assert!(last_sent(&daemons).contains(&only));
+        // Its sending unsettled when the app stopped, and the run at work: uncertain at the next look.
+        let w = World::new().await;
+        let (runner, daemons, watcher, _thread) = codex_at_rest(&w).await;
+        let run: i64 = w.one("SELECT run_id FROM codex_runs").await;
+        sqlx::query("UPDATE codex_runs SET rested_at = NULL").execute(w.db.pool()).await.unwrap();
+        let (only, _) = runner.follow_up(w.task, "Only.", Actor::User).await.unwrap();
+        w.queue.claim(run, Route::Resume).await.unwrap().unwrap();
+        sqlx::query("UPDATE codex_runs SET dispatch_tag = ?, dispatch_state = 'sending'").bind(&only).execute(w.db.pool()).await.unwrap();
+        watcher.tick().await.unwrap();
+        assert_eq!(w.one::<String>("SELECT state FROM follow_ups").await, "uncertain");
+        assert_eq!(daemons.daemon.calls_of("turn/start"), 1);
+    }
+
     /// A Codex run's worktree is proven its own before a message sets it to
     /// work: a path saved elsewhere, or a folder replaced at the run's path,
     /// sends nothing.
