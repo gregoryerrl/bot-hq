@@ -204,7 +204,7 @@ impl WorkerHome {
     /// Elsewhere than Unix there is no socket to check: a Codex worker runs on macOS only.
     #[cfg(not(unix))]
     pub fn socket(&self) -> Result<PathBuf, Refusal> {
-        Err(refuse("worker_unsupported", "a Codex worker runs on macOS only".into()))
+        Err(refuse("worker_unsupported", "a Codex worker runs on macOS only"))
     }
 
     /// The daemon's own record of the process serving the socket.
