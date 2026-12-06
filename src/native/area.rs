@@ -560,8 +560,12 @@ impl Native {
             return Ok(None);
         };
         let of = if runtime == "codex" {
-            // A Codex worker's worktree is bot-hq's own: the one it made, as it is on record.
-            Some(report::Of { checkout: PathBuf::new(), name, own_worktree: worktree_path, codex: Some(project) })
+            // A Codex worker's worktree is bot-hq's own: the one it made, as it is on record, and
+            // read only when what is there is proven that worktree (a copy kept before is read
+            // all the same).
+            let place = self.runner.codex_worktree(&project, &name).await;
+            let own_worktree = worktree_path.filter(|_| !matches!(place, crate::native::runner::CodexPlace::NotProven(_)));
+            Some(report::Of { checkout: PathBuf::new(), name, own_worktree, codex: Some(project) })
         } else {
             // A project with no checkout on record has no worktree to name: a copy kept before is read all the same.
             checkout.map(|checkout| report::Of { checkout: PathBuf::from(checkout), name, own_worktree, codex: None })
@@ -2610,6 +2614,36 @@ mod tests {
             assert!(area.report(task + 1, run).await.unwrap().is_none());
             let _ = area.end(soon()).await;
         }
+    }
+
+    /// A Codex worker's run: a plain folder at the place of its worktree,
+    /// with a report in it, is not the worktree Git lists for the run, and
+    /// supplies no report.
+    #[tokio::test]
+    async fn a_codex_runs_report_is_not_read_from_a_folder_that_is_not_its_worktree() {
+        let w = World::new();
+        let (area, task) = w.with_a_task().await;
+        area.mark(task, "agreed", Actor::User).await.unwrap();
+        assert_eq!(area.start(task, Actor::User).await.unwrap().report.code, "started");
+        area.watching.as_ref().unwrap().stop(Duration::from_secs(2)).await.expect("the watcher stops");
+        // An earlier run of the task, a Codex worker's, over.
+        let name = "bhq-pilot-t1-r9-c0de";
+        let place = native_dir(&w.local()).join("worktrees/pilot").join(name);
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::write(place.join(report::FILE), "planted\n").unwrap();
+        let run = sqlx::query("INSERT INTO runs (task_id, name_tag, worktree_path, started_at, ended_at, runtime) VALUES (?, ?, ?, 'then', 'then', 'codex')")
+            .bind(task)
+            .bind(name)
+            .bind(place.to_string_lossy().as_ref())
+            .execute(area.db.pool())
+            .await
+            .unwrap()
+            .last_insert_rowid();
+        match area.report(task, run).await.unwrap() {
+            Some(RunReport::Unavailable(why)) => assert!(why.contains("not proven"), "{why}"),
+            other => panic!("a folder that is not the run's worktree supplied its report: {other:?}"),
+        }
+        let _ = area.end(soon()).await;
     }
 
     /// Archiving is organization only. A done task whose session goes on,

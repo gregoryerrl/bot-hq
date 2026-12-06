@@ -548,7 +548,12 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
         "unknown" => unknown_because.as_deref().is_some_and(|why| why.starts_with("row_unclear:")),
         _ => false,
     });
-    let refused = refused_on(&sight, unknown_because.as_deref(), identity_doubt.as_deref()).into_iter().map(String::from).collect();
+    // A Codex worker's run is refused by its own proofs, not by Claude Code's list: only a terminal, which it has none of.
+    let refused = if row.try_get::<String, _>("runtime")? == "codex" {
+        vec!["open".to_string()]
+    } else {
+        refused_on(&sight, unknown_because.as_deref(), identity_doubt.as_deref()).into_iter().map(String::from).collect()
+    };
     let codex = match row.try_get::<Option<i64>, _>("codex_run")? {
         None => None,
         Some(_) => Some(CodexRunView {
@@ -938,7 +943,7 @@ mod tests {
             .await
             .unwrap();
         let codex = board(&db, "pilot").await.unwrap().unwrap().tasks[0].run.clone().unwrap();
-        assert_eq!(codex.runtime, "codex");
+        assert_eq!((codex.runtime.as_str(), codex.refused.as_slice()), ("codex", ["open".to_string()].as_slice()));
         assert_eq!(
             codex.codex,
             Some(CodexRunView {

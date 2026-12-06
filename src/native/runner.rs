@@ -1031,6 +1031,17 @@ fn identity_doubt_of(listed: Option<&Lists>, run: &Run, session: &str, sight: &S
 ///
 /// A terminal whose client still runs is shown again whatever any of this
 /// says ([`Runner::open_view`]): only a new one is refused.
+/// What is at the place of a Codex run's worktree ([`Runner::codex_worktree`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexPlace {
+    /// Nothing.
+    Absent,
+    /// The run's worktree, as Git lists it and bot-hq made it.
+    Proven,
+    /// Something that is not proven the run's worktree: the words say why.
+    NotProven(String),
+}
+
 pub fn refused_on(sight: &str, unknown_because: Option<&str>, identity_doubt: Option<&str>) -> Vec<&'static str> {
     const ALL: [&str; 4] = ["deliver_now", "stop", "open", "remove"];
     fn code(kept: Option<&str>) -> Option<&str> {
@@ -1181,6 +1192,36 @@ impl Runner {
 
     /// The copies bot-hq keeps of the runs' reports: what a report is read
     /// through to be shown ([`run_report::Store::read`]).
+    /// What is at the place of the worktree of the Codex run `name` of
+    /// `project`, before its report is read or kept there: nothing, the
+    /// worktree Git lists for the run's branch, under the project's checkout
+    /// and as bot-hq made it ([`Checkouts::prove_run_worktree`]), or
+    /// something else (a folder put in its place is not read as the run's).
+    pub async fn codex_worktree(&self, project: &str, name: &str) -> CodexPlace {
+        let made = match checkout::run_worktree_under(&self.places.native_dir, project, name) {
+            Ok(made) => made,
+            Err(failed) => return CodexPlace::NotProven(format!("{failed:#}")),
+        };
+        match std::fs::symlink_metadata(&made) {
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return CodexPlace::Absent,
+            Err(failed) => return CodexPlace::NotProven(format!("the run's worktree could not be looked at ({})", failed.kind())),
+            Ok(_) => {}
+        }
+        let known = match self.project(project).await {
+            Ok(Some(known)) => known,
+            Ok(None) => return CodexPlace::NotProven("the run's project is not known".into()),
+            Err(failed) => return CodexPlace::NotProven(format!("the run's project could not be read ({failed})")),
+        };
+        let root = checkout::run_worktrees_under(&self.places.native_dir);
+        match self.checkouts.prove_run_worktree(&known.checkout_path, &root, &made, &format!("bhq/{name}")).await {
+            Ok(_) => CodexPlace::Proven,
+            Err(failed) => {
+                tracing::warn!(target: "native", project, run = name, error = %format!("{failed:#}"), "what is at a Codex run's worktree place is not proven its worktree");
+                CodexPlace::NotProven("what is at the run's worktree place is not proven the worktree Git lists for the run".into())
+            }
+        }
+    }
+
     pub fn reports(&self) -> &Arc<run_report::Store> {
         &self.reports
     }
@@ -1209,8 +1250,14 @@ impl Runner {
         let kept = match row {
             Err(failed) => return not_read(failed),
             Ok(None) => return Keep::Failed(format!("there is no run {run}")),
-            // A Codex worker's worktree is bot-hq's own, under its project's name.
-            Ok(Some((name, _, runtime, project))) if runtime == "codex" => tokio::task::spawn_blocking(move || store.keep_codex(run, &project, &name)).await,
+            // A Codex worker's worktree is bot-hq's own, under its project's name: read only once
+            // what is there is proven the worktree Git lists for the run (or nothing is there).
+            Ok(Some((name, _, runtime, project))) if runtime == "codex" => {
+                if let CodexPlace::NotProven(why) = self.codex_worktree(&project, &name).await {
+                    return Keep::NotRead(run_report::Report::Unavailable(why));
+                }
+                tokio::task::spawn_blocking(move || store.keep_codex(run, &project, &name)).await
+            }
             Ok(Some((_, None, _, _))) => return Keep::Failed("the task's project has no native checkout on record, so there is no place to look at for this run's report".into()),
             Ok(Some((name, Some(checkout), _, _))) => tokio::task::spawn_blocking(move || store.keep(run, Path::new(&checkout), &name)).await,
         };
@@ -7979,6 +8026,37 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!((kept.text.as_str(), kept.source.word()), ("what I found\n", "kept"));
+    }
+
+    /// A plain folder put at the place of a Codex run's worktree is not the
+    /// run's: its report is neither kept nor read, and the copy kept before
+    /// stays what is shown.
+    #[tokio::test]
+    async fn a_folder_in_the_place_of_a_codex_runs_worktree_does_not_supply_its_report() {
+        let w = World::new().await;
+        let (runner, _daemons, _watcher, _thread) = codex_at_rest(&w).await;
+        let (run, name): (i64, String) = sqlx::query_as("SELECT id, name_tag FROM runs").fetch_one(w.db.pool()).await.unwrap();
+        let worktree = PathBuf::from(w.one::<String>("SELECT worktree_path FROM runs").await);
+        let checkout = PathBuf::from(w.one::<String>("SELECT checkout_path FROM projects_native WHERE project = 'pilot'").await);
+        std::fs::write(worktree.join(run_report::FILE), "the run's own\n").unwrap();
+        assert_eq!(runner.codex_worktree("pilot", &name).await, CodexPlace::Proven);
+        assert!(matches!(runner.keep_report(run).await, run_report::Keep::Kept(_)));
+        // The worktree goes, and a plain folder with a report of its own takes its place.
+        git(&checkout, &["worktree", "remove", "--force", &worktree.display().to_string()]);
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(run_report::FILE), "planted\n").unwrap();
+        assert!(matches!(runner.codex_worktree("pilot", &name).await, CodexPlace::NotProven(_)));
+        assert!(matches!(runner.keep_report(run).await, run_report::Keep::NotRead(run_report::Report::Unavailable(_))));
+        let of = run_report::Of { checkout: PathBuf::new(), name: name.clone(), own_worktree: None, codex: Some("pilot".into()) };
+        let shown = match runner.reports().read(run, Some(&of)) {
+            run_report::Report::Read(text) => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((shown.text.as_str(), shown.source.word()), ("the run's own\n", "kept"));
+        // Nothing there: no report, and nothing in doubt.
+        std::fs::remove_dir_all(&worktree).unwrap();
+        assert_eq!(runner.codex_worktree("pilot", &name).await, CodexPlace::Absent);
+        assert_eq!(runner.keep_report(run).await, run_report::Keep::NoReport);
     }
 
     /// The app stopped in a removal after Git removed the run's worktree and

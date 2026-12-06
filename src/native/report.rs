@@ -321,7 +321,7 @@ pub fn read_codex(worktrees: &Path, of: &Of) -> Report {
         return Report::Unavailable("this run is not a Codex worker's".into());
     };
     let Some(recorded) = of.own_worktree.as_deref() else {
-        return Report::Unavailable("this run has no worktree on record".into());
+        return Report::Unavailable("this run has no worktree on record, or what is at its place is not proven its worktree".into());
     };
     let plain = crate::native::checkout::plain_name(project) && crate::native::checkout::plain_name(&of.name);
     if !plain || Path::new(recorded) != worktrees.join(project).join(&of.name) {

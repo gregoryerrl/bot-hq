@@ -710,6 +710,21 @@ describe("TaskPage — messages", () => {
   });
 
   // A message is for a session: the runner takes none for a run that has none yet.
+  it("offers a Codex worker's run its controls by its thread, and no terminal", async () => {
+    const codex = { thread: "019a-thread", thread_status: "idle", dispatch: "accepted", rested_at: "2026-12-06T10:00:00Z", cleanup_doubt: null, observe_error: null, removal: null };
+    const live = run({ session: null, short: null, sight: "working", runtime: "codex", codex, refused: ["open"], waiting: 1 });
+    answers({ native_task_detail: page(task({ run: live }), { runs: [{ run: live, messages: [message()], copies: [], requested: null }] }) });
+    renderPage();
+    const card = await screen.findByRole("region", { name: "The task's session" });
+    expect(within(card).getByText("Working")).toBeTruthy();
+    expect(within(card).queryByText("No session yet")).toBeNull();
+    for (const offered of ["Stop", "Deliver now"]) expect(screen.getByRole("button", { name: offered }), offered).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Remove its session…" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "A message for the session" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open its terminal" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "The session's terminal" })).toBeNull();
+  });
+
   it("offers no message box to a task whose run has no session", async () => {
     answers({ native_task_detail: page(task({ run: run({ session: null, short: null, sight: "unknown" }) })) });
     renderPage();

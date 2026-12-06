@@ -342,6 +342,24 @@ describe("what a session is seen doing now, apart from what was seen before", ()
     // A terminal whose client still runs is shown again, whatever a new one would be refused.
     expect(of({ sight: "unknown", attached: true, refused: ["deliver_now", "stop", "open"] })).toContain("open");
   });
+
+  it("offers a Codex worker's run what a session is offered, by its thread, and never a terminal", () => {
+    const codex = { thread: "019a-thread", thread_status: "idle", dispatch: "accepted", rested_at: "2026-12-06T10:00:00Z", cleanup_doubt: null, observe_error: null, removal: null };
+    const of = (over: Partial<RunView>) => actionsFor(task({ status: "running", run: run({ waiting: 1, session: null, short: null, runtime: "codex", codex, refused: ["open"], ...over }) }));
+    expect(of({ sight: "idle" })).toEqual(["message", "deliver_now", "hold", "stop", "remove"]);
+    expect(of({ sight: "working" })).not.toContain("open");
+    expect(sightWords(run({ session: null, sight: "idle", runtime: "codex", codex })).label).toBe("Idle");
+    expect(sightWords(run({ session: null, sight: "no_process", runtime: "codex", codex })).label).toBe("Not loaded");
+    expect(sightWords(run({ session: null, sight: "unknown", runtime: "codex", codex: { ...codex, observe_error: "the daemon is down" } })).detail).toBe("the daemon is down");
+    // No thread yet: nothing to reach, as a run with no session.
+    const unstarted = { ...codex, thread: null };
+    expect(of({ codex: unstarted })).toEqual(["hold"]);
+    expect(sightWords(run({ session: null, runtime: "codex", codex: unstarted })).label).toBe("No thread yet");
+    // A doubt and an unfinished removal are said.
+    const notes = sightNotes(run({ session: null, runtime: "codex", codex: { ...codex, cleanup_doubt: "the daemon changed", removal: "worktree_removing" } }));
+    expect(notes.map((note) => note.tone)).toEqual(["error", "warning"]);
+    expect(notes[0].text).toContain("the daemon changed");
+  });
 });
 
 describe("what may be done to a session by its short id, apart from what it is seen doing", () => {

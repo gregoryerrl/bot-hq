@@ -15,6 +15,7 @@
 
 import type {
   ArchiveEventView,
+  CodexRunView,
   CreatedView,
   FollowUpView,
   LibraryPushView,
@@ -269,11 +270,40 @@ export function apiErrorWords(error: string): string {
   return API_ERRORS.get(error) ?? `an API error (${error})`;
 }
 
+/** Whether the run has something to reach: a Claude Code session, or a
+ *  Codex worker's thread (a Codex run has no Claude session id). */
+export function hasSession(run: Pick<RunView, "session"> & Partial<Pick<RunView, "codex">>): boolean {
+  return run.session !== null || (run.codex != null && run.codex.thread !== null);
+}
+
+/** A Codex worker's run as bot-hq last observed its thread. */
+function codexSightWords(sight: string, codex: CodexRunView): Worded & { detail: string | null } {
+  if (codex.thread === null) {
+    return { label: "No thread yet", tone: "neutral", detail: "its Codex worker's thread has not been seen started" };
+  }
+  switch (sight) {
+    case "working":
+      return { label: "Working", tone: "primary", detail: null };
+    case "idle":
+      return { label: "Idle", tone: "neutral", detail: "its turn has ended" };
+    case "waiting":
+      return { label: "Waiting", tone: "warning", detail: "its thread waits on something within its turn" };
+    case "no_process":
+      return { label: "Not loaded", tone: "neutral", detail: "its thread is not loaded in its worker's daemon; a message loads it" };
+    case "unknown":
+      return { label: "Not known", tone: "warning", detail: codex.observe_error ?? "bot-hq has not observed its thread yet" };
+    default:
+      return { label: sight, tone: "neutral", detail: null };
+  }
+}
+
 /** The run's session as Claude Code's list showed it at bot-hq's last look:
- *  never an earlier look's word. When that is not known, what is missing. */
+ *  never an earlier look's word. When that is not known, what is missing.
+ *  A Codex worker's run: its thread as bot-hq last observed it. */
 export function sightWords(
-  run: Pick<RunView, "session" | "sight" | "waiting_for" | "unknown_because" | "refused"> & Partial<Pick<RunView, "failed_turn">>,
+  run: Pick<RunView, "session" | "sight" | "waiting_for" | "unknown_because" | "refused"> & Partial<Pick<RunView, "failed_turn" | "codex">>,
 ): Worded & { detail: string | null } {
+  if (run.codex) return codexSightWords(run.sight, run.codex);
   if (run.session === null) {
     return { label: "No session yet", tone: "neutral", detail: "its start has not been seen to arrive" };
   }
@@ -354,7 +384,8 @@ const SEEN_WORD: Record<string, string> = { ...ALIVE_WORD, no_process: "asleep, 
  * offered for it, and what still goes. Nothing for a run that has no
  * session yet.
  */
-export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_because" | "identity_doubt" | "refused"> & Partial<Pick<RunView, "failed_turn">>): Note[] {
+export function sightNotes(run: Pick<RunView, "session" | "sight" | "unknown_because" | "identity_doubt" | "refused"> & Partial<Pick<RunView, "failed_turn" | "codex">>): Note[] {
+  if (run.codex) return codexNotes(run.codex);
   if (run.session === null) return [];
   const failed = failedTurnNote(run);
   return failed ? [failed, ...sightNotesOf(run)] : sightNotesOf(run);
@@ -647,6 +678,19 @@ export type TaskAction =
   | "remove"
   | "give_up";
 
+/** What keeps a Codex worker's run back: a doubt about its commands, and a
+ *  removal that did not finish. */
+function codexNotes(codex: CodexRunView): Note[] {
+  const notes: Note[] = [];
+  if (codex.cleanup_doubt !== null) {
+    notes.push({ tone: "error", text: `A doubt stands about this Codex worker: ${codex.cleanup_doubt}. No message is sent to it, and no stop sees it quiet, while it stands.` });
+  }
+  if (codex.removal !== null) {
+    notes.push({ tone: "warning", text: "Its removal did not finish: nothing is sent to it. Remove it again to finish." });
+  }
+  return notes;
+}
+
 /** The sights a session may be running under: what a stop is offered for. */
 const MAY_RUN = ["working", "idle", "waiting", "unknown"];
 
@@ -672,7 +716,7 @@ const MAY_RUN = ["working", "idle", "waiting", "unknown"];
  */
 export function actionsFor(task: TaskView): TaskAction[] {
   const run = task.run;
-  const session = run !== null && run.session !== null;
+  const session = run !== null && hasSession(run);
   const refused = (what: string) => run !== null && run.refused.includes(what);
   const actions: TaskAction[] = [];
   const startable = run === null && (task.status === "agreed" || task.status === "running") && !task.problem;
@@ -680,7 +724,8 @@ export function actionsFor(task: TaskView): TaskAction[] {
   if (startable && task.start_request === null) actions.push("start");
   // Only a request that still waits can be cancelled: a claim is not undone.
   if (task.start_request?.state === "pending") actions.push("cancel_start");
-  if (run !== null && session && (run.attached || !refused("open"))) actions.push("open");
+  // A Codex worker has no terminal.
+  if (run !== null && session && !run.codex && (run.attached || !refused("open"))) actions.push("open");
   if (session) actions.push("message");
   if (run !== null && session && run.waiting > 0 && !run.attached && !task.hold && !refused("deliver_now")) actions.push("deliver_now");
   if (task.hold) actions.push("unhold");

@@ -388,6 +388,22 @@ describe("ProjectPlanner", () => {
     expect(within(dialog).getByText(/otherwise the message waits\.$/)).toBeTruthy();
   });
 
+  it("offers a Codex worker's run its Stop and Deliver now by its thread, and says how its thread stands", async () => {
+    const codex = { thread: "019a-thread", thread_status: "active", dispatch: "accepted", rested_at: null, cleanup_doubt: null, observe_error: null, removal: null };
+    answers({
+      native_health: ready,
+      native_tasks: board([task({ id: 3, number: 3, status: "running", run: run({ session: null, short: null, sight: "working", runtime: "codex", codex, refused: ["open"], waiting: 1 }) })]),
+      native_task_stop: { op: 9, run: 1, state: "succeeded", code: "stopped", text: "the run was stopped." },
+    });
+    renderPlanner();
+    expect(await screen.findByText("Working")).toBeTruthy();
+    expect(screen.queryByText("No session yet")).toBeNull();
+    expect(screen.getByRole("button", { name: "Deliver now" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(asked("native_task_stop")).toEqual([{ task: 3, run: 1 }]));
+  });
+
   it("asks before it delivers now, and does nothing when the answer is no", async () => {
     answers({
       native_health: ready,
