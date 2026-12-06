@@ -150,6 +150,13 @@ impl Chosen {
                 format!("The model name saved on `{label}` cannot be passed to --model."),
             ));
         }
+        // A Codex worker runs only in a worker home named on its row: never a default one.
+        if codex && row.config_dir.is_none() {
+            return Err((
+                "model_codex_home",
+                format!("`{label}` uses Codex and names no worker home. Save the worker home as the row's config folder."),
+            ));
+        }
         validate_account_folder(row.config_dir.as_deref()).map_err(|(code, why)| (code, format!("Model row `{label}`: {why}")))?;
         chosen.account_dir = row.config_dir;
         chosen.model = Some(row.model_name);

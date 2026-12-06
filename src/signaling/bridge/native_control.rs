@@ -1035,6 +1035,12 @@ mod chain {
     /// The same, with what a task's terminal client runs: a `/bin/sh`
     /// script. `None`: no client can be made.
     async fn world_with(client: Option<&'static str>) -> World {
+        world_of(client, None).await
+    }
+
+    /// The same, with the Codex worker daemons the area starts a saved
+    /// Codex row with.
+    async fn world_of(client: Option<&'static str>, codex: Option<Arc<dyn crate::native::codex::workers::Daemons>>) -> World {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let library_root = root.join("library");
@@ -1093,6 +1099,7 @@ mod chain {
             view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
             turn_ends: None,
             api_answers: None,
+            codex,
         };
         owner.begin(move |wanted| async move { Native::bring_up(config, wanted).await });
         for _ in 0..1000 {
@@ -1230,6 +1237,41 @@ mod chain {
         assert_eq!(held["run"]["model"],json!({"asked":"opus","effort_asked":"low","runs_on":{"model":"claude-haiku-5-5","effort":"max","seen_at":"2026-12-02T10:01:00.000Z"}}));
         assert_eq!(tasks.iter().find(|r|r["task"]==waiting).unwrap()["start"]["state"],"pending");
         assert!(!reply.to_string().contains("private native"));
+    }
+
+    /// A controller starts a task with a saved Codex row (`model_id`): the
+    /// run is a Codex worker's, in a worktree bot-hq made, its brief sent on
+    /// a checked thread; the task's read says so, and a stop reaches it. A
+    /// row whose model the worker daemon does not offer starts nothing.
+    #[tokio::test]
+    async fn a_controller_starts_a_task_with_a_saved_codex_row() {
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let w = world_of(None, Some(daemons.clone() as Arc<dyn crate::native::codex::workers::Daemons>)).await;
+        w.bridge.bind_native(&w.owner);
+        let home = w.dir.path().join("worker");
+        fs::create_dir(&home).unwrap();
+        for (id, model) in [("worker", "gpt-6.2-sol"), ("unlisted", "gpt-0-none")] {
+            sqlx::query("INSERT INTO models (id, display_name, model_name, claude_config_dir, runtime) VALUES (?, ?, ?, ?, 'codex')")
+                .bind(id).bind(id).bind(model).bind(home.to_str()).execute(w.storage.pool()).await.unwrap();
+        }
+        let made = w.ask(json!({"operation": "task_write", "project": "pilot", "title": "Look around", "brief": "Write REPORT.md."})).await.unwrap();
+        let task = made["answer"]["task"].as_i64().unwrap();
+        w.ask(json!({"operation": "task_mark", "project": "pilot", "task": task, "status": "agreed"})).await.unwrap();
+        let refused = w.ask(json!({"operation": "task_start", "project": "pilot", "task": task, "model_id": "unlisted"})).await.unwrap();
+        assert_eq!(refused["answer"]["code"], "model_not_listed", "{refused}");
+        assert_eq!(daemons.daemon.calls_of("thread/start"), 0);
+        let started = w.ask(json!({"operation": "task_start", "project": "pilot", "task": task, "model_id": "worker"})).await.unwrap();
+        assert_eq!((started["did"].clone(), started["answer"]["code"].clone()), (json!(true), json!("started")), "{started}");
+        let calls = daemons.daemon.with(|s| s.calls.clone());
+        assert_eq!(calls.iter().filter(|(m, _)| m == "turn/start").count(), 1);
+        assert!(calls.iter().any(|(m, p)| m == "thread/start" && p["model"] == "gpt-6.2-sol"));
+        let read = w.ask(json!({"operation": "task_read", "project": "pilot", "task": task})).await.unwrap();
+        let run = &read["answer"]["run"];
+        assert_eq!((run["runtime"].clone(), run["codex"]["dispatch"].clone()), (json!("codex"), json!("accepted")), "{read}");
+        assert!(run["codex"]["thread"].as_str().is_some_and(|thread| thread.starts_with("th-")), "{read}");
+        let stopped = w.ask(json!({"operation": "task_stop", "project": "pilot", "task": task})).await.unwrap();
+        assert_eq!(stopped["report"]["code"], "stopped", "{stopped}");
+        assert_eq!(daemons.daemon.calls_of("turn/interrupt"), 1);
     }
 
     /// A controller makes a task, agrees it, starts it, reads it, sends its

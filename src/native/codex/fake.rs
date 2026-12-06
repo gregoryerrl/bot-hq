@@ -51,6 +51,8 @@ pub struct State {
     pub stubborn: bool,
     /// The threads archived, in order.
     pub archived: Vec<String>,
+    /// The models `model/list` offers.
+    pub models: Vec<String>,
     /// Every call, in order.
     pub calls: Vec<(String, Value)>,
     /// One call of this method waits: the first is told when it is reached,
@@ -67,7 +69,10 @@ pub struct FakeDaemon {
 impl FakeDaemon {
     pub fn new() -> Self {
         let daemon = Self::default();
-        daemon.state.lock().unwrap().terminal_page = 50;
+        daemon.with(|s| {
+            s.terminal_page = 50;
+            s.models = vec!["gpt-6.2-sol".into()];
+        });
         daemon
     }
 
@@ -114,6 +119,10 @@ impl FakeDaemon {
         let thread_id = params.get("threadId").and_then(Value::as_str).map(str::to_owned);
         let not_found = |method: &str, id: &str| Failure::Rpc { method: method.into(), error: RpcError { code: -32600, message: format!("thread not found: {id}") } };
         let answer = match method {
+            "model/list" => {
+                let listed: Vec<Value> = s.models.iter().map(|name| json!({"id": name, "model": name, "displayName": name, "hidden": false})).collect();
+                json!({"data": listed, "nextCursor": null})
+            }
             "thread/start" => {
                 s.next += 1;
                 let id = format!("th-{}", s.next);

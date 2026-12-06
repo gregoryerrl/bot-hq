@@ -111,6 +111,10 @@ pub struct Config {
     /// the app's own journal for controllers (`native_api_answers`).
     /// `None`: nobody.
     pub api_answers: Option<crate::native::followups::ApiAnswersTold>,
+    /// The Codex worker homes' daemons a saved Codex row starts a run with
+    /// ([`crate::native::codex`]). `None`: a Codex row is refused
+    /// (`model_codex`), as before.
+    pub codex: Option<Arc<dyn crate::native::codex::workers::Daemons>>,
 }
 
 /// The API answers again after a turn a passing API error ended, and bot-hq
@@ -181,6 +185,8 @@ impl Config {
             view_pace: view::Pace::default(),
             turn_ends: None,
             api_answers: None,
+            // The app's own: `codex` on its PATH and its user's home (macOS and Linux).
+            codex: if cfg!(unix) { crate::native::codex::workers::Workers::of_the_app().map(|workers| Arc::new(workers) as Arc<dyn crate::native::codex::workers::Daemons>) } else { None },
         }
     }
 }
@@ -302,7 +308,11 @@ impl Native {
         }
         let places = Places { native_dir: dir.clone(), exe: config.exe, socket: dir.join("hook.sock") };
         let socket = places.socket.clone();
-        let runner = Arc::new(Runner::new(db.clone(), Arc::clone(&config.claude), config.checkouts, follow_ups.clone(), places).with_models(config.models).with_waits(config.waits));
+        let mut runner = Runner::new(db.clone(), Arc::clone(&config.claude), config.checkouts, follow_ups.clone(), places).with_models(config.models).with_waits(config.waits);
+        if let Some(codex) = config.codex {
+            runner = runner.with_codex(codex);
+        }
+        let runner = Arc::new(runner);
         // The views before anything else of the runner's is used: they give it the way to end a task's view.
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
         // A turn's end the watcher counts from a session's record is said as one the hook's
@@ -1436,6 +1446,7 @@ mod tests {
                 view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
                 turn_ends: None,
                 api_answers: None,
+                codex: None,
             }
         }
 

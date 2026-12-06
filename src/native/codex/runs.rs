@@ -794,6 +794,26 @@ impl Worker<'_> {
         })
     }
 
+    /// Whether the daemon offers `model` (`model/list`, every page, hidden
+    /// models included): `thread/start` takes a model it does not list
+    /// without a word, and the turn fails later. `Err` is what refuses the
+    /// start: the model is not listed, or the list could not be read.
+    pub async fn model_listed(&self, model: &str) -> std::result::Result<(), Refusal> {
+        let mut cursor: Option<String> = None;
+        for _ in 0..protocol::MAX_TURN_PAGES {
+            let page = self.call.call("model/list", protocol::model_list(cursor.as_deref())).await.map_err(|failed| ("model_list_failed", format!("the worker daemon's models could not be read: {failed}")))?;
+            let (names, next) = protocol::read_models(&page).map_err(|failed| ("model_list_failed", format!("{failed:#}")))?;
+            if names.iter().any(|name| name == model) {
+                return Ok(());
+            }
+            match next {
+                Some(next) => cursor = Some(next),
+                None => return Err(("model_not_listed", format!("the worker daemon does not offer the model `{model}`"))),
+            }
+        }
+        Err(("model_list_failed", "the worker daemon's model list did not end".into()))
+    }
+
     /// Whether the daemon lists `thread` among its archived threads.
     async fn archived(&self, thread: &str) -> Result<bool> {
         let answer = self.call.call("thread/list", protocol::archived_list(thread)).await?;

@@ -1547,7 +1547,7 @@ impl Runner {
         let chosen = Chosen::resolve(self.models.as_ref(), selection).await?;
         if chosen.runtime.as_deref() == Some("codex") && self.codex.is_none() {
             let label = chosen.label.as_deref().unwrap_or("the row");
-            return Err(("model_codex", format!("`{label}` uses Codex. Native tasks currently require a Claude Code model row.")));
+            return Err(("model_codex", format!("`{label}` uses Codex, and this app holds no Codex worker daemons to start it with.")));
         }
         Ok(chosen)
     }
@@ -2211,6 +2211,12 @@ impl Runner {
         sqlx::query("UPDATE codex_runs SET cli_version = ?, server_version = ? WHERE run_id = ?").bind(&cli).bind(&server).bind(run).execute(self.db.pool()).await?;
         let generation = || conn.generation_now();
         let worker = crate::native::codex::runs::Worker { db: &self.db, call: conn.call(), generation: &generation, fences: workers.fences() };
+        // The daemon takes a model it does not offer and fails at the turn: asked first.
+        if let Err((code, text)) = worker.model_listed(&model).await {
+            let _ = self.checkouts.remove_run_worktree(&checkout.path, &root, &dest, &branch, None).await;
+            self.end_run(run).await?;
+            return self.finish(op, Some(run), State::Failed, code, text).await;
+        }
         let thread = match worker.start_thread(run, &worktree, &model).await? {
             Started::Thread(thread) => thread,
             Started::Failed { code, text } => {
@@ -7510,11 +7516,12 @@ mod tests {
         let canonical = dest.canonicalize().unwrap();
         assert_eq!(daemons.attested.lock().unwrap().as_slice(), std::slice::from_ref(&canonical));
         let calls = daemons.daemon.with(|s| s.calls.clone());
-        assert_eq!(calls[0], ("thread/start".to_string(), json!({"cwd": canonical, "model": "gpt-6.2-sol"})));
-        assert_eq!(calls[1].0, "turn/start");
-        assert_eq!(calls[1].1["clientUserMessageId"], json!(format!("brief-{name}")));
-        assert!(calls[1].1["input"][0]["text"].as_str().unwrap().starts_with("Do the thing."));
-        assert_eq!(calls[1].1["effort"], "low");
+        assert_eq!(calls[0].0, "model/list", "the model is found in the daemon's list before any thread");
+        assert_eq!(calls[1], ("thread/start".to_string(), json!({"cwd": canonical, "model": "gpt-6.2-sol"})));
+        assert_eq!(calls[2].0, "turn/start");
+        assert_eq!(calls[2].1["clientUserMessageId"], json!(format!("brief-{name}")));
+        assert!(calls[2].1["input"][0]["text"].as_str().unwrap().starts_with("Do the thing."));
+        assert_eq!(calls[2].1["effort"], "low");
         let (state, versions): (String, Option<String>) = sqlx::query_as("SELECT dispatch_state, cli_version FROM codex_runs WHERE run_id = ?").bind(run).fetch_one(w.db.pool()).await.unwrap();
         assert_eq!((state.as_str(), versions.as_deref()), ("accepted", Some("0.172.0")));
         // No Claude Code command was run for it.
@@ -8234,6 +8241,29 @@ mod tests {
         w.run_under("pilot", 5, &w.path("claude").display().to_string()).await;
         assert_eq!(runner.pump(w.task).await.unwrap().code, "at_capacity");
         assert_eq!(daemons.daemon.calls_of("thread/resume"), 0);
+    }
+
+    /// A Codex row starts only in a worker home named on it, and only with
+    /// a model its worker daemon offers: neither reserves a thread, and the
+    /// worktree of a start the model stopped is gone again.
+    #[tokio::test]
+    async fn a_codex_start_needs_a_named_worker_home_and_a_model_the_daemon_offers() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let homeless = crate::native::models::ModelRow { config_dir: None, ..codex_row(&w.path("home")) };
+        let runner = w.restarted(Duration::ZERO).with_models(Arc::new(crate::native::models::FixedModels(vec![homeless]))).with_codex(daemons.clone() as Arc<dyn crate::native::codex::workers::Daemons>);
+        let refused = runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!((refused.code, refused.run), ("model_codex_home", None), "{refused:?}");
+        daemons.daemon.with(|s| s.models = vec!["gpt-other".into()]);
+        let refused = codex_runner(&w, &daemons).start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!((refused.code, refused.state), ("model_not_listed", State::Failed), "{refused:?}");
+        assert_eq!(daemons.daemon.calls_of("thread/start"), 0);
+        let worktree = PathBuf::from(w.one::<String>("SELECT worktree_path FROM runs").await);
+        assert!(!worktree.exists(), "the worktree of a start that sent nothing stayed");
+        assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 0);
+        // Offered, it starts.
+        daemons.daemon.with(|s| s.models = vec!["gpt-6.2-sol".into()]);
+        assert_eq!(codex_runner(&w, &daemons).start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().code, "started");
     }
 
     #[tokio::test]

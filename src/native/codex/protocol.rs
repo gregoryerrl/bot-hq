@@ -62,6 +62,26 @@ pub fn thread_list(worktree: &Path, cursor: Option<&str>) -> Value {
     json!({"cwd": worktree, "cursor": cursor, "limit": 50})
 }
 
+/// One page of `model/list`, hidden models included.
+pub fn model_list(cursor: Option<&str>) -> Value {
+    json!({"includeHidden": true, "cursor": cursor, "limit": 100})
+}
+
+/// One page of `model/list`: each model's `id` and `model` names, and the
+/// cursor of the next page.
+pub fn read_models(answer: &Value) -> Result<(Vec<String>, Option<String>)> {
+    let data = answer.get("data").and_then(Value::as_array).context("model/list: no data list")?;
+    let mut names = Vec::new();
+    for model in data {
+        for field in ["id", "model"] {
+            if let Some(name) = model.get(field).and_then(Value::as_str) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    Ok((names, next_cursor(answer)?))
+}
+
 /// `thread/list` of the archived threads, `thread` only.
 pub fn archived_list(thread: &str) -> Value {
     json!({"archived": true, "includedThreadIds": [thread], "limit": 1})

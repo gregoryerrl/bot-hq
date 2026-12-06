@@ -2958,8 +2958,8 @@ folder; its runs are in the Context Library's notes, not here.
   any other path.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
-  (schema 8). The planner manages this file independently of the main database.
-  A file at schema 1 through 7 is brought to 8
+  (schema 9). The planner manages this file independently of the main database.
+  A file at schema 1 through 8 is brought to 9
   when it is opened, in one transaction that only adds and then sets the
   stamp (schema 2: `runs.own_worktree`, `turn_ends`, `turn_end_at`,
   `told_turn_ends`, `told_unsure`; `driver_turns.carries`. Schema 3:
@@ -2982,13 +2982,18 @@ folder; its runs are in the Context Library's notes, not here.
   and `model_seen_at` are what the session's own record says it runs on,
   written by the watcher (NULL until the record showed a reply that the API
   answered). Prior runs keep using
-  the default account folder. All intervening upgrades and the stamp commit
-  together.
+  the default account folder. Schema 9 adds `runs.runtime` (`claude_code`,
+  the default every earlier run gets, or `codex`; fixed once written), the
+  tables `codex_runs` and `codex_turns`, one index and the triggers that keep
+  a `codex_runs` row to a Codex run (below, §A Codex worker). All intervening
+  upgrades and the stamp commit together.
   A file with tables and no stamp is not one this code made (the stamp is
   written with the tables): it is refused. A file at a schema version this
   build does not read is refused as it is, and the area is unavailable in
   that run of the app (another build that reads the same version opens it).
-  After this upgrade a build that only reads schema 7 refuses the file. The file is
+  After this upgrade a build that only reads schema 8 refuses the file: that is
+  the Codex worker's rollback boundary (going back means the copy of
+  `native.db` taken, stopped, before the upgrade). The file is
   used through up to four connections (WAL, a five-second wait for a lock). A
   change begins by taking the writer's place (`NativeDb::begin_writing`,
   `BEGIN IMMEDIATE`) and waits its turn there: a plain transaction that reads
@@ -4013,6 +4018,116 @@ folder; its runs are in the Context Library's notes, not here.
   bot-hq, and are recorded with their dates and limits in the project's
   Context Library: they are what those checks reported, and the suite does
   not repeat them.
+
+### A Codex worker (`runs.runtime = codex`; Stage B item 1, slice 1)
+
+A task can run as a Codex worker in place of a Claude Code session: a pilot,
+on Unix only (built and measured on macOS). Its design and the probe it
+rests on are in the project's Context Library
+(`stage-b/codex-worker-design.md`, `stage-b/codex-worker-probe.md`); the
+code is `src/native/codex/`, reached from the runner, the watcher, the report
+and the views by `runs.runtime`, and it names nothing outside the area (the
+classic connector `agents::codex` is copied in pattern, never imported).
+
+- **The row and the start.** A saved model row whose runtime is `codex` and
+  whose config folder names the worker's Codex home starts one
+  (`models.rs`: `model_codex_home` without a folder). The area holds the
+  daemons only where `Config::real` finds a home folder on Unix
+  (`Workers::of_the_app`); without them the start keeps the `model_codex`
+  refusal. A Codex start goes through every check a Claude start does —
+  hold, pause, capacity (a live Codex run holds a place whatever Claude's
+  list says), deferral, authority — and then: the run reserved with
+  `runtime = codex` and its `codex_runs` row; its own linked worktree,
+  `<native>/worktrees/<project>/<run>` on the branch `bhq/<run>` from the
+  checkout's base, made under the area's folder with no link on the way and
+  checked after (HEAD, branch, top, hooks, identity); the home and daemon
+  attested; the model found in the daemon's `model/list` (hidden ones
+  included; `model_not_listed`, `model_list_failed`: the worktree is removed
+  again and the run ended); `thread/start {cwd, model}` with its answer
+  checked; the thread kept; then the brief as the first turn.
+- **The daemon.** Codex's app-server daemon of the worker home, started with
+  `codex app-server daemon start` under a cleared environment (a short list
+  of the user's variables and `CODEX_HOME`) when it is not serving; bot-hq
+  never stops, restarts or updates it. JSON-RPC, one message per WebSocket
+  text frame, over the daemon's private Unix socket (`ws.rs`, `rpc.rs`);
+  never TCP. Every request the server makes is answered at once (approvals
+  declined, permissions granted nothing, everything else unsupported): a
+  worker has nobody to ask. The daemon's generation (its pid and start time,
+  `pid@boot/secs.micros`) is read before and after every observation and
+  written with every dispatch.
+- **The posture is attested, never configured.** It lives in the worker
+  home's own `config.toml` (an inline thread profile makes every turn fail,
+  and the daemon drops `-c` given at its start); bot-hq never writes that
+  file, the daemon's settings or its package. Before every dispatch, on a
+  new connection checked from the start (`workers.rs`), it refuses unless:
+  the home is canonical, the user's, signed in with ChatGPT, has no
+  `hooks.json` and is neither `~/.codex` nor `~/.codex-bot-hq`; the daemon
+  reports CLI = server = 0.172.0 (`daemon::PINNED`) from a `local-` release
+  with no auto-update file (the scheduled updater replaced the daemon during
+  the probe); the effective configuration for that worktree has the
+  `bhq-worker` profile as default (everything denied, minimal system paths
+  readable, the workspace writable, `/tmp` and `$TMPDIR` excluded),
+  approvals `never`, no web search, no project docs, no login shell, no
+  update check, no agents or memories, the core environment and thirty
+  features off; no MCP server, no remote control, no requirements; and the
+  same generation from the first check to the last. `thread/start` and
+  `thread/resume` answers are checked for that profile, the sandbox, the
+  approval policy and the canonical worktree.
+- **The worker never commits.** Under that posture `git commit` fails
+  (Git's cache under `$TMPDIR` is denied; probe P4/P5): what a worker
+  leaves is `REPORT.md` in its worktree root and uncommitted files. A
+  host-run commit is for a later slice.
+- **What is written before what is asked.** The thread is kept before any
+  turn; a dispatch is `sending` (with its tag and the daemon generation)
+  before `turn/start` leaves, then `sent`/`accepted`. A lost answer is never
+  a refusal or a success: the dispatch is `uncertain` until a later reading
+  shows the turn. A lost `thread/start` answer leaves the start uncertain
+  whatever the stored-thread list shows (a list cannot prove the start took
+  no effect).
+- **Turn ends (D1).** The watcher observes each Codex run that has not ended
+  (`thread/read`, `thread/turns/list`), between two readings of the
+  generation; an observation that straddles a change counts nothing. Each
+  terminal turn is counted once, with its receipt in `codex_turns`, in the
+  change that adds it to `runs.turn_ends`, and reaches a watching controller
+  as `native_turn_end` through the same boundary as a Claude run's
+  (`told_turn_ends`). **The count is durable; the wake is not
+  acknowledged**: `told_turn_ends` moves before the broadcast, so a crash in
+  between loses that wake, and two ends caught up at once are told as one,
+  with the newest count (accepted by the DRIVER on card `191ad074`; an
+  acknowledged outbox needs the journal, outside the border).
+- **Rest, follow-ups, Stop, Deliver now, Pause.** A run is at rest when the
+  newest turn is terminal, a fresh reading shows no active turn and the
+  daemon's background-terminal list, paged to the end, is empty; then the
+  thread is unsubscribed and `rested_at` written. A follow-up leaves only at
+  proven rest (`thread/resume`, then `turn/start` carrying the follow-up's
+  tag). Stop interrupts the exact active turn, terminates every listed
+  command (an interrupt leaves a foreground command running), and succeeds
+  only on a fresh idle reading with an empty list; otherwise it is
+  `unknown`, never success. After the daemon restarted or died its orphans
+  are not listed, so a generation change leaves the run in doubt
+  (`cleanup_doubt`) and no dispatch is sent to it. Deliver now is Stop and
+  then the dispatch, on the same thread; Pause and Resume use the existing
+  `resume_owed`.
+- **Removal.** Under a single quiet proof; `codex_runs.removal` is written
+  `worktree_removing` before the worktree is touched and fences every
+  dispatch until removal ends or the checkpoint is cleared (a retry that
+  finds the worktree whole proves quiet again). The report is kept first;
+  the worktree goes only when `REPORT.md`, byte for byte the kept copy, is
+  the only pending path (`git worktree remove`, never `--force`); anything
+  else keeps it. The branch is kept. `thread/archive` is checked against
+  the archived-thread list before and after, so a lost answer is settled;
+  the run's end and the operation's outcome commit together.
+- **Reports and views.** The live `REPORT.md` is read only from a worktree
+  proven the run's own at that moment (`Runner::codex_worktree`: `Proven`);
+  otherwise the kept copy, and keeping opens nothing. The board and
+  `task_read` show `runtime` and `codex` (thread, its status, the dispatch,
+  at rest since, a doubt, an observation error, an unfinished removal). A
+  Codex run has no terminal (`open` refused).
+- **Not yet measured** (owed to the live trial on `throwaway`): a model turn
+  under the file-layer posture on 0.172.0 (the probe's turns ran on
+  0.174.0), whether a turn survives losing its client, a forced death
+  during a turn, the context window and compaction. Disclosed gap: between
+  a successful ownership proof and the live report read.
 
 ### A classic session's controller in the planner (`app_control`, action `native`)
 
