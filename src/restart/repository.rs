@@ -442,6 +442,8 @@ async fn installed_base(
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
+            // Configuration (`diff.ignoreSubmodules`) must not hide a gitlink.
+            "--ignore-submodules=none",
             &full,
             tip,
             "--",
@@ -517,6 +519,8 @@ async fn added_migrations(
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
+            // Configuration (`diff.ignoreSubmodules`) must not hide a gitlink.
+            "--ignore-submodules=none",
             installed_commit,
             tip,
             "--",
@@ -1090,5 +1094,34 @@ pub(crate) mod tests {
             .await,
         );
         assert!(gitlink.contains("is not a regular file"), "{gitlink}");
+        // Repository configuration cannot hide the gitlink from either diff.
+        f.git(&["config", "diff.ignoreSubmodules", "all"]);
+        let hidden = refused(
+            check(&f, &installed, &base, || {
+                f.git(&[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{base},migrations/0003_module.sql"),
+                ]);
+            })
+            .await,
+        );
+        assert!(hidden.contains("is not a regular file"), "{hidden}");
+        let launcher = refused(
+            check(&f, &installed, &base, || {
+                f.git(&[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{base},start"),
+                ]);
+            })
+            .await,
+        );
+        assert!(
+            launcher.contains("unchanged start and scripts/relaunch.sh"),
+            "{launcher}"
+        );
     }
 }
