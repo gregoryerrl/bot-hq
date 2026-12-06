@@ -245,6 +245,32 @@ pub(crate) fn mark_deliberate_end(
     }
 }
 
+/// The restore a person may choose, for the latest attempt that kept copies
+/// of both databases: the exact command while the databases are kept for a
+/// decision (or a restore failed), or what a chosen restore did.
+fn restore_choice(record: &Record, steps: &[Milestone]) -> Option<Value> {
+    use super::handover::Attempt;
+    let id = &steps.iter().rev().find(|s| s.step == "handover-prepared")?.detail;
+    let dir = record.dir.join(format!("attempt-{id}"));
+    let hash = super::record::file_hash(&dir.join("handover.json")).ok()?;
+    let attempt = Attempt::open(record, id, &hash).ok()?;
+    if !super::restore::has_copies(record, &attempt) {
+        return None;
+    }
+    if let Some(done) = steps.iter().rev().find(|s| s.step == "db-restored-by-choice") {
+        return Some(json!({"state":"restored","at":done.at,"detail":done.detail}));
+    }
+    let pending = matches!(
+        outcome(steps).map(|m| m.step.as_str()),
+        Some("db-kept-for-decision" | "restore-failed")
+    );
+    pending.then(|| {
+        json!({"state":"offered","command":super::restore::command(record, &attempt),
+            "before":super::restore::closed_warning(),
+            "effect":"puts back both databases from the copies taken before the install; every change made to them since is discarded, and the files they replace are kept in the restart record"})
+    })
+}
+
 fn alarm(record: &Record, enabled: bool, steps: &[Milestone]) -> Result<Value> {
     let last = steps.iter().rev().find(|e| e.step.starts_with("alarm-"));
     let state = match last.map(|e| e.step.as_str()) {
@@ -344,7 +370,7 @@ pub(crate) fn report(local: &Path, id: Option<&str>, before: Option<usize>) -> R
         "done":terminal.is_some(),"outcome":terminal.map(|s|&s.step),"fast_forward":source_move,
         "milestones":&steps[start..end],"milestone_count":steps.len(),"next_before_step":(start>0).then_some(start),
         "app_now":{"pid":std::process::id(),"build":crate::core::build_info::build_commit()},
-        "wake":wake,"alarm":alarm(&record,request.alarm_env.is_some(),&steps)?,
+        "wake":wake,"alarm":alarm(&record,request.alarm_env.is_some(),&steps)?,"restore":restore_choice(&record,&steps),
         "logs":{"build":record.dir.join("build.log"),"supervisor":record.dir.join("supervisor.log"),"watch":record.dir.join("watch.log")},
         "recent":history.iter().take(5).map(recent).collect::<Vec<_>>() }),
     )

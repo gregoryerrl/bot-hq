@@ -2646,4 +2646,36 @@ mod tests {
         assert!(!f.local.join("bot-hq.db").exists());
         assert!(f.marked("restore-failed"));
     }
+
+    /// `restart_status` offers the exact command while the databases are
+    /// kept for a decision, and says what a chosen restore did.
+    #[tokio::test]
+    async fn restart_status_gives_the_restore_command_and_then_its_result() {
+        let f = Fixture::adding(Some(ADDED)).await;
+        kept_for_decision(&f).await;
+        let local = f.local.clone();
+        let id = f.record.id.clone();
+        let read = move || {
+            let (local, id) = (local.clone(), id.clone());
+            std::thread::spawn(move || {
+                super::super::status::report(&local, Some(&id), None).unwrap()
+            })
+            .join()
+            .unwrap()
+        };
+        let report = read();
+        assert_eq!(report["restore"]["state"], "offered");
+        assert_eq!(
+            report["restore"]["command"],
+            super::super::restore::command(&f.record, &f.attempt)
+        );
+        drop(
+            super::super::restore::restore(&f.record, &f.attempt, &f.local, f.expected)
+                .await
+                .unwrap(),
+        );
+        let report = read();
+        assert_eq!(report["restore"]["state"], "restored");
+        assert!(report["restore"].get("command").is_none());
+    }
 }

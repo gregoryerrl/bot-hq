@@ -192,6 +192,8 @@ pub(super) async fn run(record: &Record, attempt: &Attempt) -> Result<()> {
             gone,
             terminal,
             has("window-passed")
+                // The new build runs, at schemas a person must look at.
+                || has("schemas-unexpected")
                 || has("old-window-passed")
                 || has("old-ready-late")
                 || has("candidate-serving-unsupervised"),

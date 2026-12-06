@@ -174,8 +174,32 @@ pub(crate) fn halt_awaits_restart(local: &Path, session: &str, halt_id: &str) ->
 /// candidate settled the restart itself after its supervisor ended. Nothing
 /// is added on time. The sentence after this one says where main was observed.
 fn kept_build(outcome: &str, steps: &[super::record::Milestone], running: &str) -> String {
+    let said = kept_build_only(outcome, steps, running);
+    let restored = steps.iter().any(|s| s.step == "db-restored-by-choice");
+    if restored && outcome.starts_with("old-") {
+        return format!(
+            "{said} Both databases were put back from the copies taken before the install, by a \
+             person's choice (restore-copies); the files they replaced are kept in the restart record."
+        );
+    }
+    said
+}
+
+fn kept_build_only(outcome: &str, steps: &[super::record::Milestone], running: &str) -> String {
     let kept = format!(" The kept build {running} runs");
     match outcome {
+        "schemas-unexpected" => {
+            let why: String = steps
+                .iter()
+                .rev()
+                .find(|s| s.step == "schemas-unexpected")
+                .map(|s| s.detail.chars().take(300).collect())
+                .unwrap_or_default();
+            format!(
+                " The new build runs, but its databases are not at the schemas the change \
+                 declared ({why}). Look at restart_status before working on."
+            )
+        }
         "old-window-passed" => format!("{kept}; the requested commit is not installed."),
         "old-ready-late" => format!(
             "{kept}; the requested commit is not installed. Its planner opened after the startup window."
@@ -294,5 +318,21 @@ mod kept_build_tests {
             "the planner did not open: Unavailable(\"db\")",
         )];
         assert!(kept("old-degraded", &failed).contains("Unavailable"));
+        let unexpected = [step(
+            "schemas-unexpected",
+            "live schemas are classic 119 planner 9, not classic 120 planner 9",
+        )];
+        let said = kept("schemas-unexpected", &unexpected);
+        assert!(said.contains("not at the schemas the change declared (live schemas"), "{said}");
+        let restored = [
+            step("db-kept-for-decision", "database schemas differ from the kept build"),
+            step("db-restored-by-choice", "classic a planner b"),
+        ];
+        let said = kept("old-window-passed", &restored);
+        assert!(
+            said.contains("not installed") && said.contains("Both databases were put back"),
+            "{said}"
+        );
+        assert!(!kept("old-window-passed", &[]).contains("put back"));
     }
 }

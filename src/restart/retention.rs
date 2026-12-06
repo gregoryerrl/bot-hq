@@ -227,6 +227,7 @@ impl Inventory {
                             | "candidate"
                             | "bot-hq"
                             | "planner-before.db"
+                            | "classic-before.db"
                             | "bot-hq.log.before"
                             | "supervisor.log"
                             | "watch.log"
@@ -363,6 +364,16 @@ fn settled(record: &Record) -> Result<Option<Settled>> {
         return Ok(None);
     }
     if steps.iter().any(|s| s.step == "handover-unconfirmed") {
+        return Ok(None);
+    }
+    // Databases a person decided about, or must: their copies and the files
+    // a restore displaced stay until a person removes the record.
+    if steps.iter().any(|s| {
+        matches!(
+            s.step.as_str(),
+            "db-kept-for-decision" | "db-restored-by-choice" | "restore-failed" | "schemas-unexpected"
+        )
+    }) {
         return Ok(None);
     }
     let md = record.dir.symlink_metadata()?;
@@ -838,6 +849,31 @@ mod tests {
                     "manifest validation precedes any unlink"
                 );
             }
+        }
+    }
+
+    /// A schema change's classic copy retires with its settled record; a
+    /// record whose databases a person decided about, or must, never does.
+    #[test]
+    fn records_of_a_database_decision_are_never_retired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path();
+        let restored = sample(local, "old-window-passed", "delivered");
+        restored.mark("db-restored-by-choice", "classic a planner b").unwrap();
+        let failed = sample(local, "old-window-passed", "delivered");
+        failed.mark("restore-failed", "moving").unwrap();
+        let kept = sample(local, "old-window-passed", "delivered");
+        kept.mark("db-kept-for-decision", "differ").unwrap();
+        let unexpected = sample(local, "schemas-unexpected", "delivered");
+        let copied = sample(local, "window-passed", "delivered");
+        fs::write(copied.dir.join("classic-before.db"), "copy").unwrap();
+        for _ in 0..5 {
+            sample(local, "window-passed", "delivered");
+        }
+        let removed = sweep(local).unwrap();
+        assert_eq!(removed, vec![copied.id.clone()]);
+        for record in [restored, failed, kept, unexpected] {
+            assert!(record.dir.is_dir(), "{}", record.id);
         }
     }
 }

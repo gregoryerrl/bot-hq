@@ -123,6 +123,9 @@ fn compose(first: String, command: String, steps: &[Milestone]) -> String {
         "go",
         "app-gone-without-go",
         "planner-backed-up",
+        "classic-backed-up",
+        "rehearsed",
+        "rehearsal-failed",
         "swapped",
         "candidate-launched",
         "candidate-gone",
@@ -134,7 +137,10 @@ fn compose(first: String, command: String, steps: &[Milestone]) -> String {
         "old-unready",
         "old-replaced",
         "db-kept-for-decision",
+        "db-restored-by-choice",
+        "restore-failed",
         "window-passed",
+        "schemas-unexpected",
         "old-ready-late",
         "old-degraded",
         "candidate-serving-unsupervised",
@@ -519,6 +525,32 @@ pub(super) mod tests {
         )
         .unwrap();
         assert!(configured(b.path.to_str(), None).is_err());
+    }
+
+    #[test]
+    fn a_schema_change_s_steps_are_named_without_their_details() {
+        let b = Bench::new();
+        let steps: Vec<_> = [
+            "classic-backed-up",
+            "rehearsed",
+            "rehearsal-failed",
+            "schemas-unexpected",
+            "db-kept-for-decision",
+            "restore-failed",
+            "db-restored-by-choice",
+        ]
+        .iter()
+        .map(|step| Milestone {
+            step: (*step).into(),
+            at: "2026-12-03T03:00:00Z".into(),
+            detail: "private detail".into(),
+        })
+        .collect();
+        let body = message(&b.record, &b.attempt, &steps);
+        for step in &steps {
+            assert!(body.contains(&format!("03:00:00 UTC {}\n", step.step)), "{body}");
+        }
+        assert!(!body.contains("private"), "{body}");
     }
 
     #[test]
