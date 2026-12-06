@@ -827,13 +827,29 @@ impl Checkouts {
         self.remove_owned(checkout, root, dest, branch, kept_report).await
     }
 
-    /// [`Self::remove_run_worktree`] for a caller that already owns the checkout.
-    async fn remove_owned(&self, checkout: &Path, root: &Path, dest: &Path, branch: &str, kept_report: Option<&[u8]>) -> Result<Removal> {
-        match std::fs::symlink_metadata(dest) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Removal::Gone),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", dest.display())),
-        }
+    /// Prove that `dest` (under `root`) is still the run's own worktree on
+    /// its `branch` before anything is set to work in it: reached through
+    /// real folders only, its own top, a linked worktree of `checkout`
+    /// registered there on `branch`, `HEAD` on that branch, and no bot-hq
+    /// hook that git would run in it. Answers the path as the file system
+    /// names it (canonical), to be given to the worker.
+    pub async fn prove_run_worktree(&self, checkout: &Path, root: &Path, dest: &Path, branch: &str) -> Result<PathBuf> {
+        under_by_plain_steps(root, dest)?;
+        ensure!(run_branch_ok(branch), "{branch:?} is not a run's branch (`bhq/<name>`)");
+        let _owner = self.own(checkout).await;
+        std::fs::symlink_metadata(dest).with_context(|| format!("reading {}", dest.display()))?;
+        self.owned(checkout, root, dest, branch).await?;
+        self.refuse_managed_hooks(dest).await?;
+        let canonical = dest.canonicalize().with_context(|| format!("reading {}", dest.display()))?;
+        // The same folder as the one proven, named without a link: a link swapped in since is refused.
+        no_link_on_the_way(root, dest)?;
+        Ok(canonical)
+    }
+
+    /// What makes `dest` the run's own worktree of `checkout` on `branch`
+    /// ([`Self::prove_run_worktree`], [`Self::remove_run_worktree`]), for a
+    /// caller that owns the checkout and found something at `dest`.
+    async fn owned(&self, checkout: &Path, root: &Path, dest: &Path, branch: &str) -> Result<()> {
         no_link_on_the_way(root, dest)?;
         let top = self.git(dest, ["rev-parse", "--show-toplevel"], LOCAL).await?;
         ensure!(same_dir(Path::new(&top), dest), "{} is not a worktree of its own; it is left as it is", dest.display());
@@ -848,6 +864,17 @@ impl Checkouts {
             "the native checkout registers no worktree at {} on {branch}; what is there is left as it is",
             dest.display()
         );
+        Ok(())
+    }
+
+    /// [`Self::remove_run_worktree`] for a caller that already owns the checkout.
+    async fn remove_owned(&self, checkout: &Path, root: &Path, dest: &Path, branch: &str, kept_report: Option<&[u8]>) -> Result<Removal> {
+        match std::fs::symlink_metadata(dest) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Removal::Gone),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dest.display())),
+        }
+        self.owned(checkout, root, dest, branch).await?;
         let mut status = host_only(root)?;
         status.extend(["status", "--porcelain", "--untracked-files=all", "--ignored=traditional"].map(OsString::from));
         let pending = self.git(dest, &status, LOCAL).await?;

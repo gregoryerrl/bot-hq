@@ -624,6 +624,20 @@ impl FollowUps {
         Ok(now_is.map(|(state, _)| state))
     }
 
+    /// Offer `offer` of `tag` is known never to have left (nothing was sent
+    /// for it): back to the queue, in its place, the offer not counted.
+    /// `false` when that offer is no longer the open claim.
+    pub async fn put_back(&self, tag: &str, offer: i64) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE follow_ups SET state = 'queued', claim_route = NULL, claimed_at = NULL, offers = MAX(offers - 1, 0) WHERE tag = ? AND state = 'claimed' AND offers = ?",
+        )
+        .bind(tag)
+        .bind(offer)
+        .execute(self.db.pool())
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     /// Claude Code's own transcript shows the message: it arrived.
     ///
     /// If a wake carried it, that wake has arrived with it, and is settled

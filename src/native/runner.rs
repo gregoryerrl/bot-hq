@@ -3123,7 +3123,12 @@ impl Runner {
     /// twice); one whose answer was lost is uncertain until the thread shows
     /// it.
     async fn pump_codex(&self, task: &Task, run: &Run, within: Option<i64>) -> Result<Report> {
-        use crate::native::codex::runs::{Dispatched, Worker};
+        use crate::native::codex::runs::{Dispatched, Worker, NO_LONGER_ASKED};
+        // A claim an earlier delivery left open (the app stopped in it) is settled first: no
+        // later message is claimed over it, and no dispatch is made over its tag.
+        if let Some(open) = self.reconcile_codex_claims(run.id).await? {
+            return Ok(open);
+        }
         let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state = 'queued'").bind(run.id).fetch_one(self.db.pool()).await?;
         if waiting == 0 {
             return Ok(Report::nothing("nothing_waiting", "no message is waiting"));
@@ -3150,7 +3155,7 @@ impl Runner {
                 .bind(run.id)
                 .fetch_optional(self.db.pool())
                 .await?;
-        let Some((rested, doubt, dispatch, active, worktree)) = rest else {
+        let Some((rested, doubt, dispatch, active, saved)) = rest else {
             return Ok(Report::nothing("codex_unrecorded", "the Codex run has no record of its thread. The message waits"));
         };
         if let Some(doubt) = doubt {
@@ -3171,14 +3176,26 @@ impl Runner {
         let Some(workers) = self.codex.clone() else {
             return Ok(Report::nothing("model_codex", "this app holds no Codex worker daemons. The message waits"));
         };
-        let (Some(home), Some(worktree)) = (run.account_dir.clone(), worktree) else {
-            return Ok(Report::nothing("codex_unrecorded", "the Codex run names no worker home or worktree. The message waits"));
+        let Some(home) = run.account_dir.clone() else {
+            return Ok(Report::nothing("codex_unrecorded", "the Codex run names no worker home. The message waits"));
         };
-        let worktree = PathBuf::from(worktree);
+        // The run's worktree is where bot-hq made it, by its name, and proven still the run's own
+        // (registered on its branch, reached through real folders) before anything works in it.
+        let root = checkout::run_worktrees_under(&self.places.native_dir);
+        let made = checkout::run_worktree_under(&self.places.native_dir, &task.project, &run.name)?;
+        if saved.as_deref().map(Path::new) != Some(made.as_path()) {
+            return Ok(Report::nothing("worktree_not_owned", format!("the run's saved worktree is not {}, where its worktree was made. The message waits", made.display())));
+        }
+        let worktree = match self.checkouts.prove_run_worktree(&project.checkout_path, &root, &made, &format!("bhq/{}", run.name)).await {
+            Ok(worktree) => worktree,
+            Err(failed) => return Ok(Report::nothing("worktree_not_owned", format!("{failed:#}. The message waits"))),
+        };
         let conn = match workers.ready(Path::new(&home), &worktree).await {
             Ok(conn) => conn,
             Err((code, why)) => return Ok(Report::nothing(code, format!("{why}. The message waits"))),
         };
+        // Whoever asked may have lost the word to while the worker was checked.
+        crate::native::asked::still().await?;
         let Some(claimed) = self.follow_ups.claim(run.id, Route::Resume).await? else {
             return Ok(Report::nothing("nothing_waiting", "no message is waiting"));
         };
@@ -3196,6 +3213,11 @@ impl Runner {
                 self.follow_ups.accept(&tag).await?;
                 report(State::Succeeded, "delivered", format!("{tag} was sent to run {} and taken as turn {turn}", run.name))
             }
+            Dispatched::Refused { code, text } if code == NO_LONGER_ASKED => {
+                // Nothing was sent: the message waits in its place, the offer not counted.
+                self.follow_ups.put_back(&tag, claimed.offer).await?;
+                report(State::Failed, code, format!("{tag} was not sent: {text}. It waits"))
+            }
             Dispatched::Refused { code, text } => {
                 let now_is = self.follow_ups.not_delivered(&tag, claimed.offer).await?;
                 let then = match now_is.as_deref() {
@@ -3210,6 +3232,36 @@ impl Runner {
                 report(State::Unknown, "delivery_uncertain", format!("{tag} may have been sent: {text}. It is not sent again; the run's thread will show it, or it is yours to decide"))
             }
         })
+    }
+
+    /// The run's follow-ups a delivery claimed and did not settle (the app
+    /// stopped in it), settled from what the run's record says: one whose
+    /// tag the last dispatch carries and that was taken is accepted; one
+    /// whose dispatch is not settled is uncertain (it may have left), and the
+    /// message waiting behind it is held back with a report; one no dispatch
+    /// carries never left, and goes back to its place in the queue.
+    /// `Some(report)` when something keeps the next message back.
+    async fn reconcile_codex_claims(&self, run: i64) -> Result<Option<Report>> {
+        let open: Vec<(String, i64)> = sqlx::query_as("SELECT tag, offers FROM follow_ups WHERE run_id = ? AND state = 'claimed' ORDER BY id").bind(run).fetch_all(self.db.pool()).await?;
+        if open.is_empty() {
+            return Ok(None);
+        }
+        let (tag_sent, dispatch): (Option<String>, String) =
+            sqlx::query_as("SELECT dispatch_tag, dispatch_state FROM codex_runs WHERE run_id = ?").bind(run).fetch_one(self.db.pool()).await?;
+        let mut kept = None;
+        for (tag, offer) in open {
+            if tag_sent.as_deref() != Some(tag.as_str()) || dispatch == "none" {
+                // No dispatch was ever fenced for it, or its `turn/start` was refused: never sent.
+                self.follow_ups.put_back(&tag, offer).await?;
+            } else if dispatch == "accepted" {
+                self.follow_ups.accept(&tag).await?;
+            } else {
+                self.follow_ups.mark_uncertain(&tag, offer).await?;
+                let text = format!("{tag} may have been sent when the app stopped, and its thread does not show it yet; nothing more is sent until it does, or until you decide about it");
+                kept = Some(Report::nothing("delivery_unsettled", text));
+            }
+        }
+        Ok(kept)
     }
 
     /// A Codex run's last follow-up whose answer was lost, now seen taken by
@@ -7203,6 +7255,121 @@ mod tests {
         watcher.tick().await.unwrap();
         assert_eq!(state(lost).await, "accepted");
         assert_eq!(daemons.daemon.calls_of("turn/start"), 3, "a message was sent twice");
+    }
+
+    /// A Codex run at rest after its brief, under `w`: the runner, the fake
+    /// daemons, the watcher and the run's thread.
+    async fn codex_at_rest(w: &World) -> (Arc<Runner>, Arc<crate::native::codex::fake::FakeDaemons>, crate::native::watch::Watcher, String) {
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let runner = Arc::new(codex_runner(w, &daemons));
+        assert_eq!(runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().code, "started");
+        let thread = w.one::<String>("SELECT thread_id FROM codex_runs").await;
+        daemons.daemon.end_turn(&thread, "completed");
+        let watcher = crate::native::watch::Watcher::new(w.db.clone(), w.fake.clone(), runner.clone(), w.queue.clone(), w.path("records"));
+        watcher.tick().await.unwrap();
+        assert!(w.one::<Option<String>>("SELECT rested_at FROM codex_runs").await.is_some());
+        (runner, daemons, watcher, thread)
+    }
+
+    /// The text of the newest turn sent to the fake daemon.
+    fn last_sent(daemons: &crate::native::codex::fake::FakeDaemons) -> String {
+        daemons.daemon.with(|s| s.calls.iter().rev().find(|(m, _)| m == "turn/start").unwrap().1["input"][0]["text"].as_str().unwrap().to_string())
+    }
+
+    /// The app stopped in a delivery: after the claim and before anything
+    /// was sent, the message goes back to its place and goes first; after
+    /// its turn was taken and before the message was accepted, it is
+    /// accepted before the next one is sent; while its sending was not
+    /// settled, it is uncertain and nothing is sent after it.
+    #[tokio::test]
+    async fn a_codex_delivery_the_app_stopped_in_is_settled_before_the_next_message() {
+        let w = World::new().await;
+        let (runner, daemons, watcher, thread) = codex_at_rest(&w).await;
+        let state = |tag: String| {
+            let db = w.db.clone();
+            async move { sqlx::query_scalar::<_, String>("SELECT state FROM follow_ups WHERE tag = ?").bind(tag).fetch_one(db.pool()).await.unwrap() }
+        };
+        let run: i64 = w.one("SELECT run_id FROM codex_runs").await;
+        // Two messages wait; the first is claimed by a delivery the app stopped in before it sent anything.
+        sqlx::query("UPDATE codex_runs SET rested_at = NULL").execute(w.db.pool()).await.unwrap();
+        let (first, _) = runner.follow_up(w.task, "First.", Actor::User).await.unwrap();
+        let (second, _) = runner.follow_up(w.task, "Second.", Actor::User).await.unwrap();
+        assert_eq!(w.queue.claim(run, Route::Resume).await.unwrap().unwrap().follow_up.tag, first);
+        watcher.tick().await.unwrap();
+        assert_eq!((state(first.clone()).await, state(second.clone()).await), ("accepted".to_string(), "queued".to_string()));
+        assert!(last_sent(&daemons).contains(&first), "the later message went first");
+        // Its turn taken, and the app stopped before the message was accepted: accepted first, then the next goes.
+        sqlx::query("UPDATE follow_ups SET state = 'claimed' WHERE tag = ?").bind(&first).execute(w.db.pool()).await.unwrap();
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        assert_eq!((state(first.clone()).await, state(second.clone()).await), ("accepted".to_string(), "accepted".to_string()));
+        assert!(last_sent(&daemons).contains(&second));
+        assert_eq!(daemons.daemon.calls_of("turn/start"), 3);
+        // Its sending not settled when the app stopped: uncertain, and nothing more is sent.
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        sqlx::query("UPDATE follow_ups SET state = 'claimed' WHERE tag = ?").bind(&second).execute(w.db.pool()).await.unwrap();
+        sqlx::query("UPDATE codex_runs SET dispatch_state = 'sending'").execute(w.db.pool()).await.unwrap();
+        let (third, kept) = runner.follow_up(w.task, "Third.", Actor::User).await.unwrap();
+        assert_eq!(kept.code, "delivery_unsettled", "{kept:?}");
+        assert_eq!((state(second).await, state(third).await), ("uncertain".to_string(), "queued".to_string()));
+        assert_eq!(daemons.daemon.calls_of("turn/start"), 3);
+    }
+
+    /// A Codex run's worktree is proven its own before a message sets it to
+    /// work: a path saved elsewhere, or a folder replaced at the run's path,
+    /// sends nothing.
+    #[tokio::test]
+    async fn a_codex_follow_up_is_not_sent_into_a_worktree_that_is_no_longer_the_runs() {
+        let w = World::new().await;
+        let (runner, daemons, _watcher, _) = codex_at_rest(&w).await;
+        let saved: String = w.one("SELECT worktree_path FROM runs").await;
+        sqlx::query("UPDATE runs SET worktree_path = '/elsewhere'").execute(w.db.pool()).await.unwrap();
+        assert_eq!(runner.follow_up(w.task, "x", Actor::User).await.unwrap().1.code, "worktree_not_owned");
+        sqlx::query("UPDATE runs SET worktree_path = ?").bind(&saved).execute(w.db.pool()).await.unwrap();
+        // The folder at the run's path replaced by a link to another folder.
+        let other = w.path("other-folder");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::rename(&saved, w.path("moved-away")).unwrap();
+        std::os::unix::fs::symlink(&other, &saved).unwrap();
+        assert_eq!(runner.pump(w.task).await.unwrap().code, "worktree_not_owned");
+        // Or by a plain folder.
+        std::fs::remove_file(&saved).unwrap();
+        std::fs::create_dir(&saved).unwrap();
+        assert_eq!(runner.pump(w.task).await.unwrap().code, "worktree_not_owned");
+        assert_eq!((daemons.daemon.calls_of("thread/resume"), daemons.daemon.calls_of("turn/start")), (0, 1));
+        assert!(daemons.attested.lock().unwrap().len() == 1, "a replaced folder was attested");
+    }
+
+    /// Whoever asked loses the word while the delivery waits on the
+    /// daemon: nothing is sent, and the message waits in its place.
+    #[tokio::test]
+    async fn a_codex_follow_up_whose_asker_loses_the_word_mid_delivery_is_not_sent() {
+        let w = World::new().await;
+        let (runner, daemons, _watcher, _) = codex_at_rest(&w).await;
+        let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        daemons.daemon.with(|s| s.pause = Some(("thread/resume", reached.clone(), release.clone())));
+        let revoked = Arc::new(AtomicBool::new(false));
+        let may: crate::native::asked::StillMay = {
+            let revoked = revoked.clone();
+            Arc::new(move || {
+                let revoked = revoked.load(Ordering::SeqCst);
+                Box::pin(async move { if revoked { anyhow::bail!("the controller lost its grant") } else { Ok(()) } })
+            })
+        };
+        let task = w.task;
+        let sending = tokio::spawn({
+            let runner = runner.clone();
+            crate::native::asked::under(may, async move { runner.follow_up(task, "x", Actor::Controller).await })
+        });
+        reached.notified().await;
+        revoked.store(true, Ordering::SeqCst);
+        release.notify_one();
+        let (tag, report) = sending.await.unwrap().unwrap();
+        assert_eq!((report.state, report.code), (State::Failed, "no_longer_asked"), "{report:?}");
+        assert_eq!(daemons.daemon.calls_of("turn/start"), 1, "sent after the asker lost the word");
+        let (state, offers): (String, i64) = sqlx::query_as("SELECT state, offers FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((state.as_str(), offers), ("queued", 0));
     }
 
     /// What keeps a Claude wake back keeps a Codex delivery back: a paused

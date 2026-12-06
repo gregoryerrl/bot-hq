@@ -113,6 +113,10 @@ struct Row {
     cleanup_doubt: Option<String>,
 }
 
+/// The refusal of a delivery whose asker may no longer ask
+/// ([`crate::native::asked::still`]): nothing was sent.
+pub const NO_LONGER_ASKED: &str = "no_longer_asked";
+
 /// The mark a follow-up's text carries ([`crate::native::hook`]), by which
 /// its turn is known when the daemon kept no `clientId`; a brief has none.
 pub fn mark_of(tag: &str) -> String {
@@ -211,6 +215,10 @@ impl Worker<'_> {
     /// Anything refused before `turn/start` sent nothing.
     pub async fn deliver(&self, run: i64, worktree: &Path, tag: &str, text: &str, effort: Option<&str>) -> Result<Dispatched> {
         let _fence = self.fences.of(run).await;
+        // Whoever asked may have lost the word to while the fence was waited for.
+        if let Err(refused) = crate::native::asked::still().await {
+            return Ok(Dispatched::Refused { code: NO_LONGER_ASKED, text: format!("{refused:#}") });
+        }
         let row: Row = sqlx::query_as(
             "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt FROM codex_runs WHERE run_id = ?",
         )
@@ -256,6 +264,10 @@ impl Worker<'_> {
         let after = (self.generation)();
         if after.as_ref().ok() != Some(&before) {
             return refused("daemon_replaced", format!("the daemon changed from {before} to {after:?} while the run was checked; nothing was sent"));
+        }
+        // And asked again at the last moment: the resume and the reads were waited on.
+        if let Err(no_longer) = crate::native::asked::still().await {
+            return refused(NO_LONGER_ASKED, format!("{no_longer:#}"));
         }
         self.send_turn(run, &thread, tag, text, effort).await
     }
