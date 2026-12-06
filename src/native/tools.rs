@@ -581,6 +581,22 @@ fn remedy_words(remedy: &str) -> &str {
 /// never suggested. All of it is bot-hq's own record, also of a task whose
 /// file is hidden.
 fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
+    // A Codex worker's run: what runs it, and its thread as bot-hq recorded it.
+    if let Some(codex) = &run.codex {
+        shown.insert("runtime".into(), json!(short(&run.runtime, WORD_BYTES)));
+        let mut thread = json!({
+            "thread": codex.thread.as_deref().map(|id| short(id, 128)),
+            "status": codex.thread_status.as_deref().map(|status| short(status, WORD_BYTES)),
+            "dispatch": short(&codex.dispatch, WORD_BYTES),
+            "at_rest_since": codex.rested_at,
+        });
+        for (name, value) in [("cleanup_doubt", &codex.cleanup_doubt), ("observe_error", &codex.observe_error), ("removal_unfinished", &codex.removal)] {
+            if let Some(value) = value {
+                thread[name] = json!(short(value, PATH_BYTES));
+            }
+        }
+        shown.insert("codex".into(), thread);
+    }
     shown.insert("account_folder".into(), json!(short(run.account_dir.as_deref().unwrap_or("default"), PATH_BYTES)));
     // What the session's own record says it runs on, beside what its start asked for: also of a run
     // whose asked fields are null, because its start named nothing (the user's own Claude Code
@@ -1643,7 +1659,36 @@ mod tests {
             told_turn_ends: 0,
             told_unsure: None,
             failed_turn: None,
+            runtime: "claude_code".into(),
+            codex: None,
         }
+    }
+
+    /// A Codex worker's run says what runs it and how its thread stands; a
+    /// Claude Code run says neither.
+    #[test]
+    fn a_codex_run_is_shown_with_its_runtime_and_thread() {
+        let codex = RunView {
+            runtime: "codex".into(),
+            codex: Some(crate::native::board::CodexRunView {
+                thread: Some("019a-thread".into()),
+                thread_status: Some("idle".into()),
+                dispatch: "accepted".into(),
+                rested_at: Some("2026-12-06T10:00:00.000Z".into()),
+                cleanup_doubt: Some("the daemon changed".into()),
+                observe_error: None,
+                removal: None,
+            }),
+            ..not_known_run()
+        };
+        let shown = run_shown(&codex, false, PREVIEWS[0]);
+        assert_eq!(shown["runtime"], "codex");
+        assert_eq!(
+            shown["codex"],
+            json!({"thread": "019a-thread", "status": "idle", "dispatch": "accepted", "at_rest_since": "2026-12-06T10:00:00.000Z", "cleanup_doubt": "the daemon changed"})
+        );
+        let claude = run_shown(&not_known_run(), false, PREVIEWS[0]);
+        assert!(claude.get("runtime").is_none() && claude.get("codex").is_none());
     }
 
     fn task_with(run: RunView) -> TaskView {

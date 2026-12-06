@@ -264,6 +264,36 @@ pub struct RunView {
     pub effort_seen: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_seen_at: Option<String>,
+    /// What the run is: `claude_code`, a Claude Code session, or `codex`, a
+    /// Codex worker's thread in a worktree bot-hq made for it.
+    pub runtime: String,
+    /// A Codex run's thread as bot-hq last recorded it; absent for a Claude
+    /// Code run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexRunView>,
+}
+
+/// A Codex worker's run as bot-hq recorded it ([`RunView::codex`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct CodexRunView {
+    /// The thread's id, once it was started and checked.
+    pub thread: Option<String>,
+    /// The thread's status at the last observation (`idle`, `active`,
+    /// `notLoaded`, `systemError`).
+    pub thread_status: Option<String>,
+    /// Where the last turn sent stands: `none`, `sending`, `sent`,
+    /// `accepted` or `uncertain`.
+    pub dispatch: String,
+    /// When the run was last proven at rest; `null` while it is not.
+    pub rested_at: Option<String>,
+    /// Why the run's commands cannot be shown stopped: while it stands, no
+    /// turn is sent and no stop sees the run quiet.
+    pub cleanup_doubt: Option<String>,
+    /// Why the last observation could not tell how the thread stands.
+    pub observe_error: Option<String>,
+    /// How far a removal got that did not finish (`worktree_removing`,
+    /// `worktree_removed`): nothing is sent to the run meanwhile.
+    pub removal: Option<String>,
 }
 
 /// A turn that an API error ended ([`RunView::failed_turn`]).
@@ -427,12 +457,13 @@ const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.s
    FROM tasks t";
 
 const RUNS: &str = "SELECT r.account_dir, r.model_row, r.model_label, r.model_asked, r.effort_asked, r.model_seen, r.effort_seen, r.model_seen_at, r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.identity_doubt, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
-        r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure, r.failed_turn_at, r.failed_turn_error, r.retries, r.retry_at,
+        r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure, r.failed_turn_at, r.failed_turn_error, r.retries, r.retry_at, r.runtime,
+        c.run_id AS codex_run, c.thread_id AS codex_thread, c.thread_status AS codex_status, c.dispatch_state AS codex_dispatch, c.rested_at AS codex_rested_at, c.cleanup_doubt AS codex_doubt, c.observe_error AS codex_observe_error, c.removal AS codex_removal,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'uncertain') AS uncertain,
-        (SELECT COUNT(*) FROM copies c WHERE c.run_id = r.id) AS copies
-   FROM runs r JOIN tasks t ON t.id = r.task_id";
+        (SELECT COUNT(*) FROM copies k WHERE k.run_id = r.id) AS copies
+   FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN codex_runs c ON c.run_id = r.id";
 
 const UNSETTLED: &str = "SELECT o.id, o.task_id, o.kind, o.state, o.run_id, o.started_at,
     COALESCE(o.kind = 'stop' AND json_valid(o.payload) AND json_extract(o.payload, '$.trigger') = 'settle_retired', 0) AS settles_retired
@@ -518,7 +549,21 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
         _ => false,
     });
     let refused = refused_on(&sight, unknown_because.as_deref(), identity_doubt.as_deref()).into_iter().map(String::from).collect();
+    let codex = match row.try_get::<Option<i64>, _>("codex_run")? {
+        None => None,
+        Some(_) => Some(CodexRunView {
+            thread: row.try_get("codex_thread")?,
+            thread_status: row.try_get("codex_status")?,
+            dispatch: row.try_get("codex_dispatch")?,
+            rested_at: row.try_get("codex_rested_at")?,
+            cleanup_doubt: row.try_get("codex_doubt")?,
+            observe_error: row.try_get("codex_observe_error")?,
+            removal: row.try_get("codex_removal")?,
+        }),
+    };
     Ok(RunView {
+        runtime: row.try_get("runtime")?,
+        codex,
         account_dir: row.try_get("account_dir")?,
         model_row: row.try_get("model_row")?,
         model_label: row.try_get("model_label")?,
@@ -868,6 +913,8 @@ mod tests {
                 told_turn_ends: 2,
                 told_unsure: Some(3),
                 failed_turn: Some(FailedTurnView { at: "2026-11-24T12:02:27.164Z".into(), error: "server_error".into(), passing: true, continue_queued: true, continues: 2, api_checks: None }),
+                runtime: "claude_code".into(),
+                codex: None,
             }
         );
         assert_eq!(pilot.tasks[1].problem.as_deref(), Some("its file is gone: it was tasks/002-b.md"));
@@ -882,6 +929,32 @@ mod tests {
         sqlx::query("INSERT INTO runs (id, task_id, name_tag, sight, started_at) VALUES (9, 1, 'bhq-pilot-t1-r3-dddd', 'unknown', 't9')").execute(db.pool()).await.unwrap();
         let twice = board(&db, "pilot").await.unwrap().unwrap();
         assert_eq!((twice.tasks[0].run.as_ref().map(|run| run.id), twice.project.running, projects(&db).await.unwrap()[1].running), (Some(9), 1, 1));
+        sqlx::query("DELETE FROM runs WHERE id = 9").execute(db.pool()).await.unwrap();
+
+        // A Codex worker's run: what runs it, and its thread as bot-hq recorded it.
+        sqlx::query("INSERT INTO runs (id, task_id, name_tag, sight, started_at, runtime) VALUES (9, 1, 'bhq-pilot-t1-r3-dddd', 'idle', 't9', 'codex')").execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO codex_runs (run_id, home, thread_id, thread_status, dispatch_state, rested_at, removal, created_at) VALUES (9, '/h', 'thread-9', 'idle', 'accepted', 't10', 'worktree_removing', 't9')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let codex = board(&db, "pilot").await.unwrap().unwrap().tasks[0].run.clone().unwrap();
+        assert_eq!(codex.runtime, "codex");
+        assert_eq!(
+            codex.codex,
+            Some(CodexRunView {
+                thread: Some("thread-9".into()),
+                thread_status: Some("idle".into()),
+                dispatch: "accepted".into(),
+                rested_at: Some("t10".into()),
+                cleanup_doubt: None,
+                observe_error: None,
+                removal: Some("worktree_removing".into()),
+            })
+        );
+        let shown = serde_json::to_value(&codex).unwrap();
+        assert_eq!((shown["runtime"].as_str(), shown["codex"]["thread"].as_str()), (Some("codex"), Some("thread-9")));
+        assert!(serde_json::to_value(&run).unwrap().get("codex").is_none(), "a Claude Code run shows a Codex thread");
+        sqlx::query("DELETE FROM codex_runs WHERE run_id = 9").execute(db.pool()).await.unwrap();
         sqlx::query("DELETE FROM runs WHERE id = 9").execute(db.pool()).await.unwrap();
 
         // Why a message waits is said only while one waits.

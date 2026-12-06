@@ -106,6 +106,7 @@ function run(over: Partial<RunView> = {}): RunView {
     told_turn_ends: 0,
     told_unsure: null,
     failed_turn: null,
+    runtime: "claude_code",
     ...over,
   };
 }

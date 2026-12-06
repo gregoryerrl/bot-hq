@@ -235,7 +235,7 @@ pub fn run_worktrees_under(native_dir: &Path) -> PathBuf {
 }
 
 /// Whether `name` can be one folder (a project's, a run's) as it stands.
-fn plain_name(name: &str) -> bool {
+pub(crate) fn plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 100
         && !name.starts_with(['.', '-'])

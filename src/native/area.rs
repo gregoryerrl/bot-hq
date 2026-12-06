@@ -538,8 +538,17 @@ impl Native {
     /// reads for one asks that first.
     pub async fn report(&self, task: i64, run: i64) -> anyhow::Result<Option<RunReport>> {
         use anyhow::Context;
-        let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT r.name_tag, r.own_worktree, p.checkout_path
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            name_tag: String,
+            own_worktree: Option<String>,
+            checkout_path: Option<String>,
+            runtime: String,
+            project: String,
+            worktree_path: Option<String>,
+        }
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT r.name_tag, r.own_worktree, p.checkout_path, r.runtime, t.project, r.worktree_path
                FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
               WHERE r.id = ? AND r.task_id = ?",
         )
@@ -547,11 +556,16 @@ impl Native {
         .bind(task)
         .fetch_optional(self.db.pool())
         .await?;
-        let Some((name, own_worktree, checkout)) = row else {
+        let Some(Row { name_tag: name, own_worktree, checkout_path: checkout, runtime, project, worktree_path }) = row else {
             return Ok(None);
         };
-        // A project with no checkout on record has no worktree to name: a copy kept before is read all the same.
-        let of = checkout.map(|checkout| report::Of { checkout: PathBuf::from(checkout), name, own_worktree });
+        let of = if runtime == "codex" {
+            // A Codex worker's worktree is bot-hq's own: the one it made, as it is on record.
+            Some(report::Of { checkout: PathBuf::new(), name, own_worktree: worktree_path, codex: Some(project) })
+        } else {
+            // A project with no checkout on record has no worktree to name: a copy kept before is read all the same.
+            checkout.map(|checkout| report::Of { checkout: PathBuf::from(checkout), name, own_worktree, codex: None })
+        };
         let store = Arc::clone(self.runner.reports());
         Ok(Some(tokio::task::spawn_blocking(move || store.read(run, of.as_ref())).await.context("the read of the report did not finish")?))
     }

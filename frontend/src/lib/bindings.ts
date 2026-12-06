@@ -2392,6 +2392,42 @@ export type ClaudeOverrides = { _all?: AgentOverride;
  */
 per_role?: Partial<{ [key in string]: AgentOverride }> }
 /**
+ * A Codex worker's run as bot-hq recorded it ([`RunView::codex`]).
+ */
+export type CodexRunView = { 
+/**
+ * The thread's id, once it was started and checked.
+ */
+thread: string | null; 
+/**
+ * The thread's status at the last observation (`idle`, `active`,
+ * `notLoaded`, `systemError`).
+ */
+thread_status: string | null; 
+/**
+ * Where the last turn sent stands: `none`, `sending`, `sent`,
+ * `accepted` or `uncertain`.
+ */
+dispatch: string; 
+/**
+ * When the run was last proven at rest; `null` while it is not.
+ */
+rested_at: string | null; 
+/**
+ * Why the run's commands cannot be shown stopped: while it stands, no
+ * turn is sent and no stop sees the run quiet.
+ */
+cleanup_doubt: string | null; 
+/**
+ * Why the last observation could not tell how the thread stands.
+ */
+observe_error: string | null; 
+/**
+ * How far a removal got that did not finish (`worktree_removing`,
+ * `worktree_removed`): nothing is sent to the run meanwhile.
+ */
+removal: string | null }
+/**
  * The answer to a connect: the voice service's SDP and the connection's
  * number, which the dialog matches realtime events against.
  */
@@ -3760,7 +3796,17 @@ told_unsure: number | null;
  * user's Deliver now. `null`: its record does not end so, as far as
  * that look read.
  */
-failed_turn: FailedTurnView | null; account_dir?: string | null; model_row?: string | null; model_label?: string | null; model_asked?: string | null; effort_asked?: string | null; model_seen?: string | null; effort_seen?: string | null; model_seen_at?: string | null }
+failed_turn: FailedTurnView | null; account_dir?: string | null; model_row?: string | null; model_label?: string | null; model_asked?: string | null; effort_asked?: string | null; model_seen?: string | null; effort_seen?: string | null; model_seen_at?: string | null; 
+/**
+ * What the run is: `claude_code`, a Claude Code session, or `codex`, a
+ * Codex worker's thread in a worktree bot-hq made for it.
+ */
+runtime: string; 
+/**
+ * A Codex run's thread as bot-hq last recorded it; absent for a Claude
+ * Code run.
+ */
+codex?: CodexRunView | null }
 /**
  * What a Save did.
  */

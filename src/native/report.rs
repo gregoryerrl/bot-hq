@@ -11,6 +11,14 @@
 //! `runner::own_worktree_seen`). A run that has none on record has no
 //! report here, whatever its session wrote elsewhere.
 //!
+//! A Codex worker's run (`runs.runtime` `codex`) has a worktree bot-hq made
+//! itself, `<native>/worktrees/<project>/<the run's name>`
+//! ([`crate::native::checkout::run_worktree_under`]): its report is
+//! `REPORT.md` in the root of that one, the worktree on record for it
+//! (`runs.worktree_path`) has to be that same path, and the walk starts at
+//! `<native>/worktrees`, through the project's folder and the run's, with no
+//! link followed. Everything below holds for it as for any run.
+//!
 //! **What is on record is not trusted to say where to read.** The path is
 //! built anew from the project's checkout and the run's name; what is on
 //! record has to be that same path, and the checkout has to be a folder of
@@ -90,8 +98,12 @@ pub struct Of {
     /// The run's name (`runs.name_tag`): its worktree's name too.
     pub name: String,
     /// The run's own worktree, when the list has shown its session there
-    /// (`runs.own_worktree`).
+    /// (`runs.own_worktree`); for a Codex run, the worktree bot-hq made for
+    /// it (`runs.worktree_path`).
     pub own_worktree: Option<String>,
+    /// For a Codex worker's run, its project: its worktree is bot-hq's own,
+    /// under `<native>/worktrees`, and `checkout` is not where it is.
+    pub codex: Option<String>,
 }
 
 /// Where a report's text was read.
@@ -240,7 +252,25 @@ fn look(checkouts: &Path, checkout: &Path, name: &str) -> Found {
     let Some(path) = path.to_str() else {
         return Found::NoPlace("the path of this run's report is not text".into());
     };
-    let bytes = match pinned_look(checkouts, path, MOST_BYTES) {
+    look_under(checkouts, path)
+}
+
+/// Look at the place of the report of the Codex run named `name` of
+/// `project`: `REPORT.md` in the root of the worktree bot-hq made for it,
+/// `<worktrees>/<project>/<name>`, reached from `worktrees` through handles
+/// that follow no link.
+#[cfg(unix)]
+fn look_codex(worktrees: &Path, project: &str, name: &str) -> Found {
+    if !crate::native::checkout::plain_name(project) || !crate::native::checkout::plain_name(name) {
+        return Found::NoPlace("the run's project or name cannot be a folder of bot-hq's own worktrees".into());
+    }
+    look_under(worktrees, &format!("{project}/{name}/{FILE}"))
+}
+
+/// The pinned look at `path` under `base`, made into what it found.
+#[cfg(unix)]
+fn look_under(base: &Path, path: &str) -> Found {
+    let bytes = match pinned_look(base, path, MOST_BYTES) {
         Ok(Pinned::Whole(bytes)) => bytes,
         Ok(Pinned::Missing) => return Found::Missing,
         Ok(Pinned::NotRegular) => return Found::NotOne(Report::NotAFile("what is at the report's place is no regular file".into())),
@@ -279,7 +309,30 @@ pub fn read(checkouts: &Path, of: &Of) -> Report {
     if Path::new(recorded) != own {
         return Report::Unavailable("the worktree on record for this run is not where this run's worktree would be".into());
     }
-    match look(checkouts, &of.checkout, &of.name) {
+    found_as_report(look(checkouts, &of.checkout, &of.name))
+}
+
+/// Read the report of the Codex run `of` (its `codex` is its project),
+/// under `worktrees`, bot-hq's own folder of the worktrees it makes. It
+/// reads the disk.
+#[cfg(unix)]
+pub fn read_codex(worktrees: &Path, of: &Of) -> Report {
+    let Some(project) = of.codex.as_deref() else {
+        return Report::Unavailable("this run is not a Codex worker's".into());
+    };
+    let Some(recorded) = of.own_worktree.as_deref() else {
+        return Report::Unavailable("this run has no worktree on record".into());
+    };
+    let plain = crate::native::checkout::plain_name(project) && crate::native::checkout::plain_name(&of.name);
+    if !plain || Path::new(recorded) != worktrees.join(project).join(&of.name) {
+        return Report::Unavailable("the worktree on record for this run is not where this run's worktree would be".into());
+    }
+    found_as_report(look_codex(worktrees, project, &of.name))
+}
+
+#[cfg(unix)]
+fn found_as_report(found: Found) -> Report {
+    match found {
         Found::NoPlace(why) => Report::Unavailable(why),
         Found::Missing => Report::Missing,
         Found::NotOne(report) => report,
@@ -291,6 +344,11 @@ pub fn read(checkouts: &Path, of: &Of) -> Report {
 /// The pinned read needs Unix: elsewhere there is no report to be had here.
 #[cfg(not(unix))]
 pub fn read(_: &Path, _: &Of) -> Report {
+    Report::Unavailable("a run's report is read only where bot-hq can pin its reads (Unix)".into())
+}
+
+#[cfg(not(unix))]
+pub fn read_codex(_: &Path, _: &Of) -> Report {
     Report::Unavailable("a run's report is read only where bot-hq can pin its reads (Unix)".into())
 }
 
@@ -321,6 +379,8 @@ pub enum Keep {
 pub struct Store {
     /// bot-hq's own folder of native checkouts.
     checkouts: PathBuf,
+    /// bot-hq's own folder of the worktrees it makes (a Codex worker's).
+    worktrees: PathBuf,
     /// `<native>/runs`: a run's copy is `<run>/report-kept.json` under it.
     runs: PathBuf,
     /// One keep at a time, its look and its write together: a keep that
@@ -360,9 +420,10 @@ enum Copied {
 }
 
 impl Store {
-    pub fn new(checkouts: PathBuf, runs: PathBuf) -> Self {
+    pub fn new(checkouts: PathBuf, worktrees: PathBuf, runs: PathBuf) -> Self {
         Self {
             checkouts,
+            worktrees,
             runs,
             keeping: std::sync::Mutex::new(()),
             #[cfg(test)]
@@ -383,7 +444,22 @@ impl Store {
     #[cfg(unix)]
     pub fn keep(&self, run: i64, checkout: &Path, name: &str) -> Keep {
         let _one = self.keeping.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let text = match look(&self.checkouts, checkout, name) {
+        self.keep_found(run, look(&self.checkouts, checkout, name))
+    }
+
+    /// Keep the report of the Codex run `run`, named `name`, of `project`,
+    /// as it is in the worktree bot-hq made for it right now: as
+    /// [`Self::keep`] does.
+    #[cfg(unix)]
+    pub fn keep_codex(&self, run: i64, project: &str, name: &str) -> Keep {
+        let _one = self.keeping.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.keep_found(run, look_codex(&self.worktrees, project, name))
+    }
+
+    /// What a keep's look found, kept. Called under [`Self::keeping`] only.
+    #[cfg(unix)]
+    fn keep_found(&self, run: i64, found: Found) -> Keep {
+        let text = match found {
             Found::Text(text) => text,
             Found::Missing => return Keep::NoReport,
             Found::NotOne(report) => return Keep::NotRead(report),
@@ -480,6 +556,12 @@ impl Store {
         Keep::NotRead(Report::Unavailable("a run's report is read only where bot-hq can pin its reads (Unix)".into()))
     }
 
+    #[cfg(not(unix))]
+    pub fn keep_codex(&self, _: i64, _: &str, _: &str) -> Keep {
+        let _ = &self.worktrees;
+        Keep::NotRead(Report::Unavailable("a run's report is read only where bot-hq can pin its reads (Unix)".into()))
+    }
+
     /// The report of `run` as it is shown: the file in the run's own
     /// worktree while anything is at its place, and the kept copy when the
     /// worktree or the file in it is gone, or the worktree cannot be named
@@ -487,6 +569,7 @@ impl Store {
     /// It reads the disk.
     pub fn read(&self, run: i64, of: Option<&Of>) -> Report {
         let worktree = match of {
+            Some(of) if of.codex.is_some() => read_codex(&self.worktrees, of),
             Some(of) => read(&self.checkouts, of),
             None => Report::Unavailable("the task's project has no native checkout on record".into()),
         };
@@ -559,7 +642,7 @@ mod tests {
         }
 
         fn of(&self) -> Of {
-            Of { checkout: self.checkout(), name: NAME.into(), own_worktree: Some(self.worktree().display().to_string()) }
+            Of { checkout: self.checkout(), name: NAME.into(), own_worktree: Some(self.worktree().display().to_string()), codex: None }
         }
 
         fn write(&self, text: impl AsRef<[u8]>) {
@@ -575,7 +658,7 @@ mod tests {
         }
 
         fn store(&self) -> Store {
-            Store::new(self.checkouts(), self.runs())
+            Store::new(self.checkouts(), self.dir.path().join("native").join("worktrees"), self.runs())
         }
 
         /// Where the copy of the run [`RUN`] is kept.
@@ -608,6 +691,43 @@ mod tests {
             Keep::Kept(text) => text,
             other => panic!("the report was not kept: {other:?}"),
         }
+    }
+
+    /// A Codex worker's run: its report is read from the worktree bot-hq
+    /// made for it, under `<native>/worktrees`, only when the worktree on
+    /// record is that one, with no link followed on the way; it is kept, and
+    /// the copy is read once the worktree is gone.
+    #[test]
+    fn a_codex_runs_report_is_read_from_its_own_worktree_and_kept() {
+        let w = World::new();
+        let worktrees = w.dir.path().join("native").join("worktrees");
+        let made = worktrees.join("pilot").join(NAME);
+        fs::create_dir_all(&made).unwrap();
+        fs::write(made.join(FILE), "found\n").unwrap();
+        let of = Of { checkout: PathBuf::new(), name: NAME.into(), own_worktree: Some(made.display().to_string()), codex: Some("pilot".into()) };
+        let read_now = text_of(read_codex(&worktrees, &of));
+        assert_eq!((read_now.text.as_str(), read_now.source.word()), ("found\n", "worktree"));
+        let store = w.store();
+        assert_eq!(text_of(store.read(5, Some(&of))).text, "found\n");
+        // Another place on record, or a name that is not one folder: nothing is read.
+        for wrong in [Of { own_worktree: Some(w.worktree().display().to_string()), ..of.clone() }, Of { codex: Some("../pilot".into()), ..of.clone() }, Of { own_worktree: None, ..of.clone() }] {
+            assert!(matches!(read_codex(&worktrees, &wrong), Report::Unavailable(_)), "{wrong:?}");
+        }
+        // A link in the way is not followed.
+        let elsewhere = w.dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join(FILE), "not this\n").unwrap();
+        fs::rename(&made, w.dir.path().join("moved")).unwrap();
+        symlink(&elsewhere, &made).unwrap();
+        assert!(matches!(read_codex(&worktrees, &of), Report::NotAFile(_)));
+        fs::remove_file(&made).unwrap();
+        fs::rename(w.dir.path().join("moved"), &made).unwrap();
+        // Kept, then read from the copy once the worktree is gone.
+        assert!(matches!(store.keep_codex(5, "pilot", NAME), Keep::Kept(_)));
+        fs::remove_dir_all(&made).unwrap();
+        let kept = text_of(store.read(5, Some(&of)));
+        assert_eq!((kept.text.as_str(), kept.source.word()), ("found\n", "kept"));
+        assert_eq!(store.keep_codex(5, "pilot", NAME), Keep::NoReport);
     }
 
     fn text_of(report: Report) -> Text {
@@ -676,11 +796,11 @@ mod tests {
             let own = own_worktree(&checkout, NAME);
             fs::create_dir_all(&own).unwrap();
             fs::write(own.join(FILE), "not ours\n").unwrap();
-            let why = state(Of { checkout: checkout.clone(), name: NAME.into(), own_worktree: Some(own.display().to_string()) });
+            let why = state(Of { checkout: checkout.clone(), name: NAME.into(), own_worktree: Some(own.display().to_string()), codex: None });
             assert!(why.contains("not a folder of bot-hq's own checkouts folder"), "{}: {why}", checkout.display());
         }
         // Each run reads its own: the sibling's record reads the sibling's file.
-        let sibling_of = Of { checkout: w.checkout(), name: "bhq-pilot-t2-r1-ffff".into(), own_worktree: Some(sibling.display().to_string()) };
+        let sibling_of = Of { checkout: w.checkout(), name: "bhq-pilot-t2-r1-ffff".into(), own_worktree: Some(sibling.display().to_string()), codex: None };
         assert_eq!(text_of(read(&w.checkouts(), &sibling_of)).text, "the sibling's\n");
         assert_eq!(text_of(w.read()).text, "found\n");
     }

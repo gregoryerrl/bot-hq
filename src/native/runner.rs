@@ -1133,7 +1133,7 @@ pub struct Runner {
 
 impl Runner {
     pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, checkouts: Checkouts, follow_ups: FollowUps, places: Places) -> Self {
-        let reports = Arc::new(run_report::Store::new(checkout::checkouts_under(&places.native_dir), places.runs_dir()));
+        let reports = Arc::new(run_report::Store::new(checkout::checkouts_under(&places.native_dir), checkout::run_worktrees_under(&places.native_dir), places.runs_dir()));
         Self {
             db,
             claude,
@@ -1198,21 +1198,23 @@ impl Runner {
     pub async fn keep_report(&self, run: i64) -> run_report::Keep {
         use run_report::Keep;
         let not_read = |failed: sqlx::Error| Keep::Failed(format!("what is on record of run {run} could not be read ({failed})"));
-        let row = sqlx::query("SELECT r.name_tag, p.checkout_path FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project WHERE r.id = ?")
-            .bind(run)
-            .fetch_optional(self.db.pool())
-            .await;
-        let (name, checkout) = match row {
+        type Row = (String, Option<String>, String, String);
+        let row: std::result::Result<Option<Row>, _> = sqlx::query_as(
+            "SELECT r.name_tag, p.checkout_path, r.runtime, t.project FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project WHERE r.id = ?",
+        )
+        .bind(run)
+        .fetch_optional(self.db.pool())
+        .await;
+        let store = self.reports.clone();
+        let kept = match row {
             Err(failed) => return not_read(failed),
             Ok(None) => return Keep::Failed(format!("there is no run {run}")),
-            Ok(Some(row)) => match (row.try_get::<String, _>("name_tag"), row.try_get::<Option<String>, _>("checkout_path")) {
-                (Err(failed), _) | (_, Err(failed)) => return not_read(failed),
-                (Ok(_), Ok(None)) => return Keep::Failed("the task's project has no native checkout on record, so there is no place to look at for this run's report".into()),
-                (Ok(name), Ok(Some(checkout))) => (name, PathBuf::from(checkout)),
-            },
+            // A Codex worker's worktree is bot-hq's own, under its project's name.
+            Ok(Some((name, _, runtime, project))) if runtime == "codex" => tokio::task::spawn_blocking(move || store.keep_codex(run, &project, &name)).await,
+            Ok(Some((_, None, _, _))) => return Keep::Failed("the task's project has no native checkout on record, so there is no place to look at for this run's report".into()),
+            Ok(Some((name, Some(checkout), _, _))) => tokio::task::spawn_blocking(move || store.keep(run, Path::new(&checkout), &name)).await,
         };
-        let store = self.reports.clone();
-        match tokio::task::spawn_blocking(move || store.keep(run, &checkout, &name)).await {
+        match kept {
             Ok(keep) => keep,
             Err(broke) => Keep::Failed(format!("the keeping broke off ({broke})")),
         }
@@ -7957,6 +7959,28 @@ mod tests {
         }
     }
 
+    /// A Codex run's report is kept before its worktree goes: the worktree
+    /// with nothing but `REPORT.md` in it is removed, and the report is read
+    /// from the copy afterwards.
+    #[tokio::test]
+    async fn a_codex_runs_report_is_kept_and_its_worktree_removed() {
+        let w = World::new().await;
+        let (runner, _daemons, _watcher, _thread) = codex_at_rest(&w).await;
+        let (run, name): (i64, String) = sqlx::query_as("SELECT id, name_tag FROM runs").fetch_one(w.db.pool()).await.unwrap();
+        let worktree = PathBuf::from(w.one::<String>("SELECT worktree_path FROM runs").await);
+        std::fs::write(worktree.join(run_report::FILE), "what I found\n").unwrap();
+        let removed = runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!((removed.state, removed.code), (State::Succeeded, "removed"), "{removed:?}");
+        assert!(removed.text.contains("bot-hq holds a copy"), "{removed:?}");
+        assert!(!worktree.exists());
+        let of = run_report::Of { checkout: PathBuf::new(), name, own_worktree: Some(worktree.display().to_string()), codex: Some("pilot".into()) };
+        let kept = match runner.reports().read(run, Some(&of)) {
+            run_report::Report::Read(text) => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((kept.text.as_str(), kept.source.word()), ("what I found\n", "kept"));
+    }
+
     /// The app stopped in a removal after Git removed the run's worktree and
     /// before that was recorded, under a daemon since replaced (the run's
     /// quiet can no longer be proven unlisted): asked again, the removal goes
@@ -12126,7 +12150,7 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         std::fs::write(own.join(run_report::FILE), report).unwrap();
         w.fake.show(SESSIONS[0], None, Shown::NoProcess, &own);
-        (own.clone(), run_report::Of { checkout: w.checkout(), name, own_worktree: Some(own.display().to_string()) })
+        (own.clone(), run_report::Of { checkout: w.checkout(), name, own_worktree: Some(own.display().to_string()), codex: None })
     }
 
     /// The first run's report as it is shown now.
