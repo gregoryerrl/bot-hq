@@ -1,6 +1,8 @@
 /* Disposable application used only by the Unix supervisor tests. */
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -44,6 +46,20 @@ int main(int argc, char **argv) {
     const char *patience = getenv("BOT_HQ_RESTART_PATIENCE_SECS");
     fprintf(out, "%s %s\n", BUILD_NAME, patience ? patience : "-");
     if (fclose(out)) return 95;
+    /* Whether the launch handed this start the data home's lock. */
+    n = snprintf(path, sizeof(path), "%s/instance", data);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 93;
+    out = fopen(path, "a");
+    if (!out) return 94;
+    const char *instance = getenv("BOT_HQ_INSTANCE_LOCK");
+    char lock[4200];
+    n = snprintf(lock, sizeof(lock), "%s/.local/instance.lock", data);
+    if (n < 0 || (size_t)n >= sizeof(lock)) return 93;
+    struct stat named, three;
+    int handed = stat(lock, &named) == 0 && fstat(3, &three) == 0
+        && named.st_dev == three.st_dev && named.st_ino == three.st_ino;
+    fprintf(out, "%s %s %d\n", BUILD_NAME, instance ? instance : "-", handed);
+    if (fclose(out)) return 95;
     const char *protocol = getenv("BOT_HQ_RESTART_PROTOCOL");
     if (protocol) {
         n = snprintf(path, sizeof(path), "%s/protocol", data);
@@ -71,8 +87,15 @@ int main(int argc, char **argv) {
     /* Never ready; the admission point is reached only as it is stopped,
        after the supervisor's last read inside the window. */
     if (getenv(LATE_ADMIT_KEY)) {
+        /* SIGTERM stays blocked except inside sigsuspend, so it cannot land
+           between the check and the wait. */
+        sigset_t term, waiting;
+        sigemptyset(&term);
+        sigaddset(&term, SIGTERM);
+        sigprocmask(SIG_BLOCK, &term, &waiting);
+        sigdelset(&waiting, SIGTERM);
         signal(SIGTERM, on_stop);
-        while (!stopped) pause();
+        while (!stopped) sigsuspend(&waiting);
         if ((r = receipt(ready, argv[0], ",\"state\":\"admitting\""))) return r;
         return 7;
     }

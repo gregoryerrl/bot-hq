@@ -11,6 +11,8 @@ pub mod handover;
 #[cfg(unix)]
 mod install;
 #[cfg(unix)]
+pub mod instance;
+#[cfg(unix)]
 pub(crate) mod preflight;
 #[cfg(unix)]
 pub mod procs;

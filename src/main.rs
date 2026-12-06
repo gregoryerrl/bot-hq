@@ -230,6 +230,14 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     // even when `init` (or logging itself) is what fails.
     startup.logs_dir = Some(paths.logs_dir.clone());
     let init_outcome = paths.init()?;
+    // The data home's own lock, before either database is opened and before
+    // the logging thread starts (taking it edits this process's
+    // environment): a restore or a schema-changing install in progress
+    // refuses this start, loudly; so does an unfinished restore's marker.
+    #[cfg(unix)]
+    let instance = bot_hq::restart::instance::GuiInstance::enter(&paths.local_dir)?;
+    #[cfg(unix)]
+    bot_hq::restart::instance::refuse_during_restore(&paths.local_dir)?;
     // Logging comes up only now: the file sink needs `<data_dir>/.local/logs/`
     // to exist. Anything that fails above propagates via `?` and is reported
     // by main (stderr + dialog), so nothing diagnostic is lost by the wait.
@@ -242,6 +250,10 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     let _lock = LockGuard::acquire(&paths.lock_path)?;
     #[cfg(unix)]
     if let Some(lease) = &startup_admission { lease.claimed_data_home()?; }
+    // Held for this process's life; an inherited exclusive hold turns shared
+    // only now that the pid lock is ours.
+    #[cfg(unix)]
+    instance.claimed_data_home()?;
 
     // Tokio runtime on dedicated worker threads. Tauri owns the OS main
     // thread; all async I/O (storage, agents, HTTP, bridge subscriber)

@@ -61,6 +61,9 @@ struct Supervisor<'a> {
     /// What the candidate's receipt showed of its admission point (the
     /// second protocol): the statement a kept-for-decision record carries.
     admission: Admission,
+    /// The data home's lock, held exclusively from before a schema change's
+    /// copies (or a restore) until the next launch, which receives it.
+    instance: Option<std::fs::File>,
     /// Run by a person (`restart-recover`): nothing is replaced while a
     /// build or `./start` runs in the checkout.
     manual: bool,
@@ -195,6 +198,7 @@ impl Supervisor<'_> {
         admission: Replacement,
         ready: &Path,
         candidate: bool,
+        instance: Option<std::fs::File>,
     ) -> Result<Child> {
         // Counted by the app from its own process start, this clock's spawn.
         // A candidate's ends a margin before the window, so its degraded
@@ -223,7 +227,8 @@ impl Supervisor<'_> {
             .local
             .parent()
             .context("restart has no data directory")?;
-        Ok(crate::process::command(&self.binary)
+        let mut launch = crate::process::command(&self.binary);
+        launch
             .current_dir(&self.request.main_repo)
             .env_clear()
             .envs(self.env.iter().map(|(k, v)| (k, v)))
@@ -242,8 +247,10 @@ impl Supervisor<'_> {
             .stdin(admission.into_child_input())
             .stdout(log.try_clone()?)
             .stderr(log)
-            .process_group(0)
-            .spawn()?)
+            .process_group(0);
+        // The launch keeps the data home's lock; this copy closes on return.
+        super::instance::pass_to(&mut launch, instance.as_ref());
+        Ok(launch.spawn()?)
     }
 
     async fn startup_window(
@@ -259,7 +266,8 @@ impl Supervisor<'_> {
         let receipt = self.attempt.dir.join(format!("ready-{kind}-{nonce}.json"));
         self.require_absent().await?;
         let launched = Instant::now();
-        let mut child = self.launch(sha, admission, &receipt, candidate)?;
+        let instance = self.instance.take();
+        let mut child = self.launch(sha, admission, &receipt, candidate, instance)?;
         self.candidate_started |= candidate;
         self.record.mark(
             if candidate {
@@ -522,6 +530,16 @@ impl Supervisor<'_> {
             head.eq_ignore_ascii_case(&self.request.revision.commit),
             "main moved since the handover"
         );
+        if self.request.schema_change.is_some() {
+            // No GUI of this build or later may start between the copies and
+            // the candidate, which receives this hold.
+            let file = super::instance::open(&self.local)?;
+            ensure!(
+                super::instance::try_lock(&file, libc::LOCK_EX)?,
+                "another bot-hq holds this data home"
+            );
+            self.instance = Some(file);
+        }
         ensure!(
             schemas(&self.local).await? == self.expected,
             "live database schemas changed before install"
@@ -670,6 +688,8 @@ impl Supervisor<'_> {
                 Err(e) if e.downcast_ref::<StopUnconfirmed>().is_some() => return Err(e),
                 Err(e) => {
                     self.record.mark("install-failed", &format!("{e:#}"))?;
+                    // The kept build takes the data home's lock itself.
+                    self.instance = None;
                     self.recover(true).await?
                 }
             },
@@ -878,6 +898,7 @@ pub(super) async fn supervise(
         timing: TIMING,
         candidate_started: false,
         admission: Admission::Never,
+        instance: None,
         manual: false,
     };
     let result = job.run(|| attempt.handover.old_app.has_exited()).await;
@@ -1083,6 +1104,7 @@ pub(super) async fn manual_recovery(
         owner: Some(owner),
         candidate_started: true,
         admission: Admission::Never,
+        instance: None,
         manual: true,
     };
     let child = match job.recover(true).await {
@@ -1401,6 +1423,7 @@ mod tests {
                 owner: self.owner.take(),
                 candidate_started: false,
                 admission: Admission::Never,
+                instance: None,
                 manual: false,
             };
             job.run(|| Ok(exited)).await
@@ -1684,6 +1707,7 @@ mod tests {
             owner: f.owner.take(),
             candidate_started: true,
             admission: Admission::Never,
+            instance: None,
             manual: true,
         };
         let error = job.recover(true).await.unwrap_err();
@@ -1966,6 +1990,11 @@ mod tests {
         assert!(!f.marked("classic-backed-up") && !f.record.dir.join("classic-before.db").exists());
         assert_eq!(protocol(&f), "");
         assert!(detail(&f, "window-passed").parse::<u32>().is_ok());
+        // Nor the data home's lock: the new build takes it itself.
+        assert_eq!(
+            fs::read_to_string(f.root.path().join("instance")).unwrap(),
+            "new - 0\n"
+        );
     }
 
     /// A migration that fails on the copy's clone fails the install after
@@ -2021,6 +2050,11 @@ mod tests {
             .unwrap();
         assert_eq!(f.launches(), "new\n");
         assert_eq!(protocol(&f), "new 2\n");
+        // The candidate received the data home's lock as descriptor 3.
+        assert_eq!(
+            fs::read_to_string(f.root.path().join("instance")).unwrap(),
+            "new inherited 1\n"
+        );
         assert!(f.marked("classic-backed-up") && f.marked("rehearsed"));
         assert_eq!(
             detail(&f, "window-passed").split_once(' ').unwrap().1,
@@ -2028,6 +2062,23 @@ mod tests {
         );
         assert_eq!(schemas(&f.local).await.unwrap(), (to, 7));
         assert!(!f.marked("schemas-unexpected") && !Owner::is_held(&f.local).unwrap());
+    }
+
+    /// A GUI of this build or later holding the data home refuses a schema
+    /// change before its copies; the kept build relaunches without the hold.
+    #[tokio::test]
+    async fn a_schema_change_waits_for_no_gui_holding_the_data_home() {
+        let mut f = Fixture::adding(Some(ADDED)).await;
+        let gui = crate::restart::instance::open(&f.local).unwrap();
+        assert!(crate::restart::instance::try_lock(&gui, libc::LOCK_SH).unwrap());
+        f.run(Some(Verdict::Go), true, &[]).await.unwrap();
+        assert!(detail(&f, "install-failed").contains("another bot-hq holds this data home"));
+        assert!(!f.marked("planner-backed-up") && !f.marked("swapped"));
+        assert_eq!(f.launches(), "old\n");
+        assert_eq!(
+            fs::read_to_string(f.root.path().join("instance")).unwrap(),
+            "old - 0\n"
+        );
     }
 
     /// (d) Ready, but the databases were never upgraded: the outcome says
