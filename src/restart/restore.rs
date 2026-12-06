@@ -136,8 +136,31 @@ fn journal_path(attempt: &Attempt) -> PathBuf {
 }
 
 /// The exact command that chooses the restore for this record and attempt.
+/// Shown on this machine (a refusal, the marker, `restart_status`), so it
+/// names the kept executable by its absolute path, quoted for the shell: a
+/// custom data home is not in a fresh Terminal's environment. Only the
+/// outbound alarm keeps its generic path.
 pub(super) fn command(record: &Record, attempt: &Attempt) -> String {
-    format!("{} {WORD}", super::alarm::recovery(record, attempt))
+    format!(
+        "{} restart-recover {} {} {WORD}",
+        shell_quote(&record.dir.join("bot-hq")),
+        attempt.id,
+        attempt.sha256
+    )
+}
+
+/// A path as one shell word: bare when it is plain, single-quoted otherwise.
+pub(super) fn shell_quote(path: &Path) -> String {
+    let text = path.display().to_string();
+    if !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+    {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 /// What every refusal and the printout before the restore say about builds

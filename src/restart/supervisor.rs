@@ -961,17 +961,7 @@ fn legacy_owner_refusal(
         Err(e) => LegacyOwner::Held(format!("the restart request is unreadable: {e:#}")),
     };
     let dir = local.join("restart38.owner");
-    let shell = |path: &Path| {
-        let text = path.display().to_string();
-        if text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
-        {
-            text
-        } else {
-            format!("'{}'", text.replace('\'', r"'\''"))
-        }
-    };
+    let shell = super::restore::shell_quote;
     let (cause, next) = match state {
         LegacyOwner::Absent => return None,
         LegacyOwner::Held(why) => (format!("{error:#}: {why}."), wait),
@@ -2364,10 +2354,20 @@ mod tests {
             .unwrap_err();
         assert!(f.marked("db-kept-for-decision"));
         let line = super::super::restore::command(&f.record, &f.attempt);
-        assert!(line.ends_with(&format!(
-            "/.local/restarts/{}/bot-hq\" restart-recover {} {} restore-copies",
-            f.record.id, f.attempt.id, f.attempt.sha256
-        )));
+        assert_eq!(
+            line,
+            format!(
+                "{} restart-recover {} {} restore-copies",
+                super::super::restore::shell_quote(&f.record.dir.join("bot-hq")),
+                f.attempt.id,
+                f.attempt.sha256
+            )
+        );
+        assert!(line.starts_with(&format!("{}/", f.local.display())) || line.starts_with('\''));
+        assert_eq!(
+            super::super::restore::shell_quote(Path::new("/a b/it's")),
+            r"'/a b/it'\''s'"
+        );
         let (cause, next) =
             database_choice(&f.record, &f.attempt, &f.local, f.expected, false, "help")
                 .await
@@ -2677,5 +2677,14 @@ mod tests {
         let report = read();
         assert_eq!(report["restore"]["state"], "restored");
         assert!(report["restore"].get("command").is_none());
+        // A newer failure (the marker back, say) offers the command again.
+        f.record.mark("restore-failed", "a later run").unwrap();
+        f.record.mark("old-window-passed", "").unwrap();
+        let report = read();
+        assert_eq!(report["restore"]["state"], "offered");
+        assert_eq!(
+            report["restore"]["command"],
+            super::super::restore::command(&f.record, &f.attempt)
+        );
     }
 }

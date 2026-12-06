@@ -257,13 +257,20 @@ fn restore_choice(record: &Record, steps: &[Milestone]) -> Option<Value> {
     if !super::restore::has_copies(record, &attempt) {
         return None;
     }
-    if let Some(done) = steps.iter().rev().find(|s| s.step == "db-restored-by-choice") {
+    // The newer of the two says where the restore stands: a failure after
+    // an earlier success leaves the marker, and its resume command matters.
+    let last = steps
+        .iter()
+        .rev()
+        .find(|s| matches!(s.step.as_str(), "db-restored-by-choice" | "restore-failed"));
+    if let Some(done) = last.filter(|s| s.step == "db-restored-by-choice") {
         return Some(json!({"state":"restored","at":done.at,"detail":done.detail}));
     }
-    let pending = matches!(
-        outcome(steps).map(|m| m.step.as_str()),
-        Some("db-kept-for-decision" | "restore-failed")
-    );
+    let pending = last.is_some()
+        || matches!(
+            outcome(steps).map(|m| m.step.as_str()),
+            Some("db-kept-for-decision" | "restore-failed")
+        );
     pending.then(|| {
         json!({"state":"offered","command":super::restore::command(record, &attempt),
             "before":super::restore::closed_warning(),
