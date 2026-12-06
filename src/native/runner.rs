@@ -3129,6 +3129,11 @@ impl Runner {
         if let Some(open) = self.reconcile_codex_claims(run.id).await? {
             return Ok(open);
         }
+        // Nothing is sent while a stop, a removal or a "deliver now" of the run is not settled
+        // (but the "deliver now" this send is part of): its outcome is not known.
+        if let Some(what) = self.lifecycle_unsettled(run.id, within).await? {
+            return Ok(Report::nothing("operation_unsettled", Self::not_settled(what)));
+        }
         // A run a pause interrupted is continued here, once that can be told: its message is
         // queued before what waits is counted, and goes with this very pump.
         let owed = self.continue_owed_codex(task, run).await?;
@@ -3327,6 +3332,7 @@ impl Runner {
         const HELD: &str = "The task is on hold: nothing is sent to it until you take the hold off.";
         match self.codex_halt(task, run).await? {
             Ok(Halted::Quiet { interrupted, terminated }) => {
+                self.settle_earlier(run.id, op, "stop").await?;
                 let text = format!("run {} was stopped: {} turn(s) interrupted, {terminated} background terminal(s) ended, and its thread is quiet. {HELD}", run.name, interrupted.len());
                 self.finish(op, Some(run.id), State::Succeeded, "stopped", text).await
             }
@@ -3351,7 +3357,7 @@ impl Runner {
             return self.finish(op, Some(run.id), State::Failed, "project_paused", text).await;
         }
         match self.codex_halt(task, run).await? {
-            Ok(Halted::Quiet { .. }) => {}
+            Ok(Halted::Quiet { .. }) => self.settle_earlier(run.id, op, "stop").await?,
             Ok(Halted::Unknown { text }) => return self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", format!("the run was told to stop, and was not seen quiet: {text}. The message waits")).await,
             Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. Nothing was stopped. The message waits")).await,
         }
@@ -3390,6 +3396,7 @@ impl Runner {
         };
         match self.codex_halt(task, run).await? {
             Ok(Halted::Quiet { .. }) => {
+                self.settle_earlier(run.id, op, "stop").await?;
                 self.finish(op, Some(run.id), State::Succeeded, "stopped", format!("run {} was stopped for the project's pause (it was {was}). Its run, its worktree and its thread are kept", run.name)).await?;
                 let after = if resumes { "it is continued when the project is resumed" } else { "it was idle, and stays so until something is sent to it" };
                 Ok(came_to("stopped", resumes, format!("stopped (it was {was}); {after}.")))
@@ -3432,7 +3439,12 @@ impl Runner {
         }
         let generation = || conn.generation_now();
         let worker = Worker { db: &self.db, call: conn.call(), generation: &generation, fences: workers.fences() };
-        if let Some(why) = worker.quiet_now(run.id).await? {
+        // A removal that got as far as the worktree: only its thread is still to be archived.
+        let removal: Option<String> = sqlx::query_scalar("SELECT removal FROM codex_runs WHERE run_id = ?").bind(run.id).fetch_one(self.db.pool()).await?;
+        if removal.as_deref() == Some("worktree_removed") {
+            return self.archive_and_end(op, run, &worker, "its worktree was removed before".into()).await;
+        }
+        if let Some(why) = worker.quiet_now(run.id, worktree.as_deref()).await? {
             return self.finish(op, Some(run.id), State::Failed, "still_working", format!("the run is not seen quiet ({why}). Nothing was removed. Stop it first")).await;
         }
         let keep = self.keep_report(run.id).await;
@@ -3454,12 +3466,45 @@ impl Runner {
             }
             Err(failed) => return self.finish(op, Some(run.id), State::Failed, "worktree_failed", format!("{failed:#}. Nothing more was done.{kept}")).await,
         };
-        let archived = match worker.archive(run.id).await? {
-            Ok(()) => "and its thread archived".to_string(),
-            Err(why) => format!("and its thread could not be archived ({why}); it is left in the worker home"),
-        };
-        self.end_run(run.id).await?;
-        self.finish(op, Some(run.id), State::Succeeded, "removed", format!("run {}: {gone}, {archived}.{kept}", run.name)).await
+        sqlx::query("UPDATE codex_runs SET removal = 'worktree_removed' WHERE run_id = ?").bind(run.id).execute(self.db.pool()).await?;
+        self.archive_and_end(op, run, &worker, format!("{gone}.{kept}")).await
+    }
+
+    /// Earlier operations of `kind` on a Codex run whose outcome was not
+    /// known, settled by what operation `by` proved: the run seen quiet (a
+    /// stop), or its removal done (a removal).
+    async fn settle_earlier(&self, run: i64, by: i64, kind: &str) -> Result<()> {
+        sqlx::query("UPDATE ops SET state = 'succeeded', outcome = ?, finished_at = ? WHERE run_id = ? AND kind = ? AND id != ? AND state IN ('running', 'unknown')")
+            .bind(format!("settled: operation {by} later saw it done"))
+            .bind(now())
+            .bind(run)
+            .bind(kind)
+            .bind(by)
+            .execute(self.db.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// The last of a Codex run's removal: its thread archived, then the run
+    /// ended. An archive that is refused, or whose answer is lost, leaves
+    /// the run as it is (its worktree recorded gone), and the removal can be
+    /// asked for again: it archives the same thread.
+    async fn archive_and_end(&self, op: i64, run: &Run, worker: &crate::native::codex::runs::Worker<'_>, done: String) -> Result<Report> {
+        match worker.archive(run.id).await? {
+            Ok(()) => {
+                self.end_run(run.id).await?;
+                self.settle_earlier(run.id, op, "remove").await?;
+                self.finish(op, Some(run.id), State::Succeeded, "removed", format!("run {}: {done} Its thread was archived, and the run ended.", run.name)).await
+            }
+            Err((true, why)) => {
+                let text = format!("run {}: {done} Whether its thread was archived is not known ({why}). The run is kept; the removal can be asked for again, and archives the same thread.", run.name);
+                self.finish(op, Some(run.id), State::Unknown, "archive_unknown", text).await
+            }
+            Err((false, why)) => {
+                let text = format!("run {}: {done} Its thread could not be archived ({why}). The run is kept; the removal can be asked for again, and archives the same thread.", run.name);
+                self.finish(op, Some(run.id), State::Failed, "archive_refused", text).await
+            }
+        }
     }
 
     /// The run's follow-ups a delivery claimed and did not settle (the app
@@ -5421,6 +5466,24 @@ impl Runner {
             let open_start: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ops WHERE run_id = ? AND kind = 'start' AND state IN ('running', 'unknown')").bind(run.id).fetch_one(self.db.pool()).await?;
             if open_start == 0 {
                 return self.release_unsettled(op, &run).await;
+            }
+            // Only a start that cannot have set a turn going, or a run proven quiet now: a brief
+            // that may have been taken may be at work, and its run keeps its place, its watch and its Stop.
+            let dispatch: String = sqlx::query_scalar("SELECT dispatch_state FROM codex_runs WHERE run_id = ?").bind(run.id).fetch_one(self.db.pool()).await?;
+            if dispatch != "none" {
+                let task = self.task(task_id).await?;
+                let why = match self.codex_reach(&task, &run).await? {
+                    Err((_, why)) => Some(why),
+                    Ok((workers, conn, worktree)) => {
+                        let generation = || conn.generation_now();
+                        let worker = crate::native::codex::runs::Worker { db: &self.db, call: conn.call(), generation: &generation, fences: workers.fences() };
+                        worker.quiet_now(run.id, worktree.as_deref()).await?
+                    }
+                };
+                if let Some(why) = why {
+                    let text = format!("the run's brief may have been taken and be at work ({why}). Nothing was given up: Stop it first, or wait for it to show");
+                    return self.finish(op, Some(run.id), State::Failed, "may_be_at_work", text).await;
+                }
             }
             sqlx::query("UPDATE codex_runs SET cleanup_doubt = COALESCE(cleanup_doubt, 'its start was given up by the user: a thread it made may be left in the worker home') WHERE run_id = ? AND dispatch_state <> 'accepted'")
                 .bind(run.id)
@@ -7781,11 +7844,85 @@ mod tests {
         });
         let runner = codex_runner(&w, &daemons);
         assert_eq!(runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().code, "dispatch_uncertain");
+        // The daemon took the brief, and its turn is at work: nothing is given up.
+        let kept = runner.release(w.task, Actor::User).await.unwrap();
+        assert_eq!((kept.state, kept.code), (State::Failed, "may_be_at_work"), "{kept:?}");
+        assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 1);
+        // Stopped, and seen quiet: then it is given up.
+        daemons.daemon.with(|s| {
+            s.lose.clear();
+            s.stale_turns = 0;
+        });
+        assert_eq!(runner.stop(w.task, Actor::User).await.unwrap().code, "stopped");
         let released = runner.release(w.task, Actor::User).await.unwrap();
         assert_eq!((released.state, released.code), (State::Succeeded, "released"), "{released:?}");
         assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 0);
-        assert!(w.one::<Option<String>>("SELECT cleanup_doubt FROM codex_runs").await.is_some());
         assert!(w.fake.commands().is_empty(), "Claude Code was asked: {:?}", w.fake.commands());
+        // A start cut off before its brief left is given up at once, with a doubt kept about its thread.
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        daemons.daemon.with(|s| s.refuse.insert("turn/start"));
+        let runner = codex_runner(&w, &daemons);
+        runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        sqlx::query("UPDATE ops SET state = 'unknown' WHERE kind = 'start'").execute(w.db.pool()).await.unwrap();
+        sqlx::query("UPDATE runs SET ended_at = NULL").execute(w.db.pool()).await.unwrap();
+        assert_eq!(runner.release(w.task, Actor::User).await.unwrap().code, "released");
+    }
+
+    /// A removal whose thread archive is refused, or whose answer is lost,
+    /// keeps the run (its worktree recorded gone) and is asked again: the
+    /// same thread is archived, the run ends, and the earlier removal is
+    /// settled.
+    #[tokio::test]
+    async fn a_codex_removal_whose_archive_does_not_take_is_kept_and_asked_again() {
+        for lost in [false, true] {
+            let w = World::new().await;
+            let (runner, daemons, _watcher, thread) = codex_at_rest(&w).await;
+            daemons.daemon.with(|s| if lost { s.lose.insert("thread/archive") } else { s.refuse.insert("thread/archive") });
+            let first = runner.remove(w.task, Actor::User, None).await.unwrap();
+            assert_eq!(first.code, if lost { "archive_unknown" } else { "archive_refused" }, "{first:?}");
+            let worktree = PathBuf::from(w.one::<String>("SELECT worktree_path FROM runs").await);
+            assert!(!worktree.exists());
+            assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 1, "the run was ended with its thread not archived");
+            assert_eq!(w.one::<Option<String>>("SELECT removal FROM codex_runs").await.as_deref(), Some("worktree_removed"));
+            // Nothing is sent to it meanwhile.
+            assert_ne!(runner.follow_up(w.task, "x", Actor::User).await.unwrap().1.code, "delivered");
+            daemons.daemon.with(|s| {
+                s.lose.clear();
+                s.refuse.clear();
+            });
+            // Asked again, by a runner of a later start of the app.
+            let again = codex_runner(&w, &daemons).remove(w.task, Actor::User, None).await.unwrap();
+            assert_eq!((again.state, again.code), (State::Succeeded, "removed"), "{again:?}");
+            assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 0);
+            assert!(daemons.daemon.with(|s| s.archived.iter().all(|t| *t == thread)));
+            assert_eq!(w.one::<i64>("SELECT count(*) FROM ops WHERE kind = 'remove' AND state IN ('running', 'unknown')").await, 0);
+        }
+    }
+
+    /// A stop whose outcome is not known keeps every message back, across a
+    /// start of the app, even with the run's rest recorded; a later stop that
+    /// sees the run quiet settles it.
+    #[tokio::test]
+    async fn an_unsettled_codex_stop_keeps_messages_back_until_a_later_stop_settles_it() {
+        let w = World::new().await;
+        let (runner, daemons, watcher, thread) = codex_at_work(&w).await;
+        daemons.daemon.with(|s| s.stubborn = true);
+        assert_eq!(runner.stop(w.task, Actor::User).await.unwrap().code, "outcome_unknown");
+        daemons.daemon.with(|s| {
+            s.stubborn = false;
+            s.threads.get_mut(&thread).unwrap().terminals.clear();
+        });
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        assert!(w.one::<Option<String>>("SELECT rested_at FROM codex_runs").await.is_some());
+        sqlx::query("UPDATE tasks SET hold = 0").execute(w.db.pool()).await.unwrap();
+        assert_eq!(runner.follow_up(w.task, "x", Actor::User).await.unwrap().1.code, "operation_unsettled");
+        assert_eq!(codex_runner(&w, &daemons).pump(w.task).await.unwrap().code, "operation_unsettled");
+        assert_eq!(daemons.daemon.calls_of("thread/resume"), 0);
+        assert_eq!(runner.stop(w.task, Actor::User).await.unwrap().code, "stopped");
+        sqlx::query("UPDATE tasks SET hold = 0").execute(w.db.pool()).await.unwrap();
+        assert_eq!(runner.pump(w.task).await.unwrap().code, "delivered");
     }
 
     /// What keeps a Claude wake back keeps a Codex delivery back: a paused

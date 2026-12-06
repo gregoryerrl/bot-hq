@@ -518,8 +518,10 @@ ALTER TABLE runs ADD COLUMN runtime TEXT NOT NULL DEFAULT 'claude_code' CHECK (r
 ///   `accepted` on the reply that names its turn, `uncertain` when neither
 ///   the reply nor the thread's record settles it), when the run came to
 ///   rest and its subscription was dropped (`rested_at`, `unsubscribed_at`),
-///   and why its commands cannot be shown stopped (`cleanup_doubt`, `NULL`
-///   when they can).
+///   why its commands cannot be shown stopped (`cleanup_doubt`, `NULL`
+///   when they can), and how far its removal got (`removal`:
+///   `worktree_removed` once its worktree is gone and its thread is still to
+///   be archived; the run ends only once that is confirmed).
 /// - `codex_turns`, the receipts of the turns that ended: one row per turn
 ///   of the thread, so a turn end is counted once whatever reports it twice
 ///   (`UNIQUE (run_id, thread_id, turn_id)`), with the generation it was
@@ -546,6 +548,7 @@ CREATE TABLE IF NOT EXISTS codex_runs (
     observed_at       TEXT,
     observe_error     TEXT,
     cleanup_doubt     TEXT,
+    removal           TEXT CHECK (removal IN ('worktree_removed')),
     created_at        TEXT NOT NULL
 );
 
@@ -793,14 +796,14 @@ impl NativeDb {
                   + (SELECT COUNT(*) FROM pragma_table_info('projects_native') WHERE name IN ('paused_at', 'paused_by'))
                   + (SELECT COUNT(*) FROM pragma_table_info('driver_turns') WHERE name = 'carries')
                   + (SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name IN ('archived_at', 'archived_by'))
-                  + (SELECT COUNT(*) FROM pragma_table_info('codex_runs') WHERE name IN ('run_id', 'home', 'cli_version', 'server_version', 'daemon_generation', 'thread_id', 'thread_status', 'active_turn', 'dispatch_tag', 'dispatch_state', 'dispatch_at', 'rested_at', 'unsubscribed_at', 'observed_at', 'observe_error', 'cleanup_doubt', 'created_at'))
+                  + (SELECT COUNT(*) FROM pragma_table_info('codex_runs') WHERE name IN ('run_id', 'home', 'cli_version', 'server_version', 'daemon_generation', 'thread_id', 'thread_status', 'active_turn', 'dispatch_tag', 'dispatch_state', 'dispatch_at', 'rested_at', 'unsubscribed_at', 'observed_at', 'observe_error', 'cleanup_doubt', 'removal', 'created_at'))
                   + (SELECT COUNT(*) FROM pragma_table_info('codex_turns') WHERE name IN ('id', 'run_id', 'thread_id', 'turn_id', 'status', 'client_message_id', 'error', 'daemon_generation', 'seen_at'))
                   + (SELECT COUNT(*) FROM pragma_table_info('start_requests') WHERE name IN ('id', 'project', 'task_id', 'requested_by', 'selection', 'checkout_path', 'request_op', 'state', 'waits_because', 'wait_text', 'checks', 'faults', 'next_check_at', 'claim_op', 'outcome', 'outcome_text', 'cancelled_by', 'created_at', 'claimed_at', 'ended_at'))",
         )
         .fetch_one(&mut *tx)
         .await
         .context("looking at the native schema's columns")?;
-        if there != 80 {
+        if there != 81 {
             drop(tx);
             pool.close().await;
             bail!("the native database has no schema stamp and tables of an older layout than schema {SCHEMA_VERSION}: it is left as it is");
