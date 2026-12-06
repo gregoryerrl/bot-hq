@@ -416,6 +416,7 @@ pub(super) mod tests {
                     request_id: None,
                     max_wait_secs: 60,
                     alarm_env: Some(path.clone()),
+                    schema_change: None,
                 })
                 .unwrap();
             let attempt = Attempt::seal(

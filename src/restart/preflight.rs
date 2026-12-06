@@ -165,6 +165,9 @@ pub struct Preview {
     pub checks: Vec<Check>,
     pub request: Option<Request>,
     pub schemas: Option<(i64, i64)>,
+    /// What the accepted candidate changes in the schemas, once the
+    /// repository check has read it (`None`: unchanged, or not read).
+    pub schema_change: Option<super::repository::SchemaChange>,
 }
 
 impl Preview {
@@ -329,23 +332,24 @@ pub(crate) async fn check(
                 &mut checks,
                 "repository",
                 async {
-                    Ok(repository::inspect(
+                    let range = repository::inspect(
                         &root,
                         &revision,
                         &policy(storage, data, &root).await?,
                         Operation::Restart(&build),
                     )
-                    .await?
-                    .main_head)
+                    .await?;
+                    Ok((range.main_head, range.schema_change))
                 }
                 .await,
             );
         }
         repo = Some(root);
     }
+    let schema_change = head.as_ref().and_then(|(_, change)| change.clone());
     let request = if checks.iter().all(|c| c.ok) {
         repo.zip(head).zip(wake).zip(keys).map(
-            |(((main_repo, main_from), also_wake), alarm_env)| Request {
+            |(((main_repo, (main_from, schema_change)), also_wake), alarm_env)| Request {
                 revision,
                 main_repo,
                 main_from,
@@ -359,6 +363,7 @@ pub(crate) async fn check(
                 },
                 request_id: opts.request_id.clone(),
                 max_wait_secs: limit,
+                schema_change,
             },
         )
     } else {
@@ -368,6 +373,7 @@ pub(crate) async fn check(
         checks,
         request,
         schemas,
+        schema_change,
     }
 }
 
@@ -390,6 +396,7 @@ mod tests {
             checks,
             request: None,
             schemas: None,
+            schema_change: None,
         }
     }
 

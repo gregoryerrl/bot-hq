@@ -1,6 +1,6 @@
 //! Durable restart state. The app and supervisor share an open-file lock.
 //! The observer never owns that lock and can still record its alarm outcome.
-use super::repository::Revision;
+use super::repository::{Revision, SchemaChange};
 use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -31,6 +31,11 @@ pub struct Request {
     pub request_id: Option<String>,
     pub max_wait_secs: u64,
     pub alarm_env: Option<PathBuf>,
+    /// Set only when the candidate changes a database schema (the second
+    /// restart protocol). Absent, the request's bytes are a first-protocol
+    /// request's, whose digest older records pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_change: Option<SchemaChange>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -425,6 +430,7 @@ pub(super) mod tests {
             request_id: Some("restart-one".into()),
             max_wait_secs: 3600,
             alarm_env: None,
+            schema_change: None,
         }
     }
 

@@ -116,7 +116,22 @@ pub struct BuildManifest {
     pub profile: String,
     pub classic_migration: i64,
     pub planner_schema: i64,
+    /// The restart protocols this executable supports, as their highest
+    /// number. A build that predates the field reports none and reads as 1:
+    /// it may be installed only by a restart that changes no schema.
+    #[serde(default = "first_restart_protocol")]
+    pub restart_protocol: u32,
 }
+
+/// The restart protocol a build that does not report one supports.
+fn first_restart_protocol() -> u32 {
+    1
+}
+
+/// 2: a candidate may add classic migrations or raise the planner schema
+/// (`restart::repository::SchemaChange`), and in such a restart this build's
+/// GUI marks the point before it admits writers (`admission::ReadyState::Admitting`).
+pub const RESTART_PROTOCOL: u32 = 2;
 
 impl BuildManifest {
     pub fn current() -> Self {
@@ -128,6 +143,7 @@ impl BuildManifest {
             profile: profile().to_owned(),
             classic_migration: crate::storage::MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0),
             planner_schema: crate::native::db::SCHEMA_VERSION,
+            restart_protocol: RESTART_PROTOCOL,
         }
     }
 }

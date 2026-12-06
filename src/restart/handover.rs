@@ -436,6 +436,7 @@ mod tests {
                 request_id: None,
                 max_wait_secs: 60,
                 alarm_env: None,
+                schema_change: None,
             })
             .unwrap();
         let old = Process::current().unwrap();

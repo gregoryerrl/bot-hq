@@ -1088,6 +1088,7 @@ mod tests {
                     request_id: None,
                     max_wait_secs: 60,
                     alarm_env: None,
+                    schema_change: None,
                 })
                 .unwrap();
             fs::copy(&binary, record.dir.join("bot-hq")).unwrap();

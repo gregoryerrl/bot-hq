@@ -26,6 +26,7 @@ async fn restart_wake_record(f: &Fixture, participant: i64) -> crate::restart::r
             request_id: None,
             max_wait_secs: 60,
             alarm_env: None,
+            schema_change: None,
         })
         .unwrap();
     owner.release().unwrap();

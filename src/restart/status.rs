@@ -314,7 +314,7 @@ pub(crate) fn report(local: &Path, id: Option<&str>, before: Option<usize>) -> R
     Ok(
         json!({"restart_id":record.id,"commit":request.revision.commit,"from":request.running_build,"main_from":request.main_from,
         "requested_by":request.requested_by,"requested_at":steps.first().map(|s|&s.at),
-        "review":request.revision.review,"phase":terminal.or_else(||steps.iter().rev().find(|s|
+        "review":request.revision.review,"schema_change":super::repository::schema_change_line(request.schema_change.as_ref()),"phase":terminal.or_else(||steps.iter().rev().find(|s|
             !s.step.starts_with("alarm-") && !s.step.starts_with("wake-"))).map(|s|&s.step),
         "build_assets":super::retention::assets(&record,&steps).map(|assets|json!(assets)).unwrap_or_else(|_|json!({"unconfirmed":true})),
         "done":terminal.is_some(),"outcome":terminal.map(|s|&s.step),"fast_forward":source_move,
@@ -539,6 +539,7 @@ mod tests {
                 request_id: None,
                 max_wait_secs: 60,
                 alarm_env: Some(local.path().join("private")),
+                schema_change: None,
             })
             .unwrap();
         for _ in 0..30 {

@@ -49,6 +49,75 @@ pub struct CheckedRange {
     pub(crate) main_head: String,
     pub(crate) commit: String,
     pub(crate) commits: usize,
+    /// For a restart: what the candidate changes in the database schemas.
+    pub(crate) schema_change: Option<SchemaChange>,
+}
+
+/// What a candidate of the second restart protocol changes in the database
+/// schemas: classic migrations it adds after the installed one, and the
+/// planner schema it raises. Read from the candidate's source; its own
+/// `build-info` must report the same before it is installed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaChange {
+    pub classic_from: i64,
+    pub classic_to: i64,
+    /// The added files' names under `migrations/`, in version order.
+    pub added: Vec<String>,
+    pub planner_from: i64,
+    pub planner_to: i64,
+}
+
+impl SchemaChange {
+    /// The schemas a candidate leaves the databases at.
+    pub fn after(&self) -> (i64, i64) {
+        (self.classic_to, self.planner_to)
+    }
+}
+
+impl std::fmt::Display for SchemaChange {
+    /// One line for the Driver's review: `classic 119 → 120 (adds
+    /// 0120_x.sql); planner 9 → 10`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.added.is_empty() {
+            write!(f, "classic {} (unchanged)", self.classic_from)?;
+        } else {
+            write!(
+                f,
+                "classic {} → {} (adds {})",
+                self.classic_from,
+                self.classic_to,
+                self.added.join(", ")
+            )?;
+        }
+        if self.planner_to == self.planner_from {
+            write!(f, "; planner {} (unchanged)", self.planner_from)
+        } else {
+            write!(f, "; planner {} → {}", self.planner_from, self.planner_to)
+        }
+    }
+}
+
+/// The one line `dry_run`, `scheduled` and `restart_status` carry.
+pub fn schema_change_line(change: Option<&SchemaChange>) -> String {
+    change.map_or_else(|| "no schema change".to_owned(), ToString::to_string)
+}
+
+/// The version of a migration file name sqlx would run: `<digits>_<name>.sql`,
+/// a plain forward migration. A reversible pair (`.up.sql`, `.down.sql`) or
+/// any other shape is not a version.
+fn migration_version(name: &str) -> Option<i64> {
+    let stem = name.strip_suffix(".sql")?;
+    if stem.ends_with(".up") || stem.ends_with(".down") {
+        return None;
+    }
+    let (digits, rest) = stem.split_once('_')?;
+    (!digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !rest.is_empty()
+        && !name.contains(['/', '\\']))
+    .then(|| digits.parse().ok())
+    .flatten()
 }
 
 /// A truncated or failed git read cannot establish that a range passes policy.
@@ -309,8 +378,8 @@ pub async fn inspect(
     let email = line(repo, &["config", "--local", "--get", "user.email"])
         .await
         .context("main needs a repository-local user.email")?;
-    let from = match operation {
-        Operation::Integrate => main_head.clone(),
+    let (from, schema_change) = match operation {
+        Operation::Integrate => (main_head.clone(), None),
         Operation::Restart(installed) => installed_base(repo, &main_head, &tip, installed).await?,
     };
     let range = format!("{from}..{tip}");
@@ -323,18 +392,23 @@ pub async fn inspect(
         main_head,
         commit: tip,
         commits: commits.lines().count(),
+        schema_change,
     })
 }
 
-/// Source-side admission for the first restart protocol. Compare migrations
-/// with the installed revision even when somebody has already advanced main.
-/// The candidate executable will report both schema versions again after build.
+/// Source-side admission. Compare with the installed revision even when
+/// somebody has already advanced main. The first protocol takes a candidate
+/// whose schemas are the installed ones; the second also takes one that
+/// only ADDS classic migrations, numbered on from the installed one, and/or
+/// raises the planner schema. `start` and `scripts/relaunch.sh` stay as
+/// installed either way. The candidate executable reports both schema
+/// versions again after its build, and must equal what is read here.
 async fn installed_base(
     repo: &Path,
     main_head: &str,
     tip: &str,
     installed: &BuildManifest,
-) -> Result<String> {
+) -> Result<(String, Option<SchemaChange>)> {
     let stamp = installed
         .commit
         .as_deref()
@@ -371,7 +445,6 @@ async fn installed_base(
             &full,
             tip,
             "--",
-            "migrations",
             "start",
             "scripts/relaunch.sh",
         ],
@@ -379,8 +452,9 @@ async fn installed_base(
     .await?;
     ensure!(
         changed.is_empty(),
-        "this restart protocol requires unchanged migrations, start and scripts/relaunch.sh"
+        "a restart requires unchanged start and scripts/relaunch.sh"
     );
+    let added = added_migrations(repo, &full, tip, installed.classic_migration).await?;
     let script = read_git(
         repo,
         &["ls-tree", "-z", tip, "--", "scripts/build-release.sh"],
@@ -403,12 +477,117 @@ async fn installed_base(
         .next()
         .and_then(|s| s.split_once(';'))
         .and_then(|(literal, _)| literal.trim().parse::<i64>().ok());
+    let planner = match (version, declarations.next()) {
+        (Some(v), None) => v,
+        _ => anyhow::bail!("candidate must declare one planner schema"),
+    };
     ensure!(
-        declarations.next().is_none() && version == Some(installed.planner_schema),
-        "candidate must declare the installed planner schema {}",
+        planner >= installed.planner_schema,
+        "candidate declares planner schema {planner}, below the installed {}",
         installed.planner_schema
     );
-    Ok(full)
+    let change = (!added.is_empty() || planner != installed.planner_schema).then(|| SchemaChange {
+        classic_from: installed.classic_migration,
+        classic_to: installed.classic_migration + added.len() as i64,
+        added,
+        planner_from: installed.planner_schema,
+        planner_to: planner,
+    });
+    Ok((full, change))
+}
+
+/// The migration files the candidate adds after the installed commit, in
+/// version order. Every entry under `migrations/` must be an ADDED regular
+/// file (`100644`) named as a plain forward migration whose versions run on
+/// from the installed one without a gap; an existing file modified, removed
+/// or retyped, a symlink, a submodule, a nested path, a reversible pair or
+/// a number out of sequence refuses the candidate.
+async fn added_migrations(
+    repo: &Path,
+    installed_commit: &str,
+    tip: &str,
+    installed: i64,
+) -> Result<Vec<String>> {
+    let diff = read_git(
+        repo,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            installed_commit,
+            tip,
+            "--",
+            "migrations",
+        ],
+    )
+    .await?;
+    let mut fields = diff.split(|b| *b == 0).filter(|f| !f.is_empty());
+    let mut added = Vec::new();
+    while let Some(status) = fields.next() {
+        let path = fields
+            .next()
+            .context("git diff --name-status gave a status without a path")?;
+        let path = std::str::from_utf8(path)?;
+        ensure!(
+            status == b"A",
+            "a restart may only add migrations: {path} is {}",
+            String::from_utf8_lossy(status)
+        );
+        let name = path
+            .strip_prefix("migrations/")
+            .filter(|n| !n.contains('/'))
+            .with_context(|| format!("added migration {path} is not directly under migrations/"))?;
+        let version = migration_version(name).with_context(|| {
+            format!("added file {path} is not a forward migration <version>_<name>.sql")
+        })?;
+        let entry = read_git(repo, &["ls-tree", "-z", tip, "--", path]).await?;
+        ensure!(
+            entry.starts_with(b"100644 blob "),
+            "added migration {path} is not a regular file"
+        );
+        added.push((version, name.to_owned()));
+    }
+    added.sort();
+    if added.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The numbering is anchored on the installed commit's own files: the
+    // running build reports the highest of them as its classic schema.
+    let names = read_git(
+        repo,
+        &[
+            "ls-tree",
+            "-z",
+            "--name-only",
+            installed_commit,
+            "--",
+            "migrations/",
+        ],
+    )
+    .await?;
+    let highest = names
+        .split(|b| *b == 0)
+        .filter_map(|n| std::str::from_utf8(n).ok())
+        .filter_map(|n| n.strip_prefix("migrations/"))
+        .filter_map(migration_version)
+        .max()
+        .unwrap_or(0);
+    ensure!(
+        highest == installed,
+        "the installed commit's migrations end at {highest}, not at the running build's {installed}"
+    );
+    for (i, (version, name)) in added.iter().enumerate() {
+        ensure!(
+            *version == installed + 1 + i as i64,
+            "added migration {name} is out of sequence: the next after {} is {}",
+            installed + i as i64,
+            installed + 1 + i as i64
+        );
+    }
+    Ok(added.into_iter().map(|(_, name)| name).collect())
 }
 
 #[cfg(test)]
@@ -511,7 +690,8 @@ pub(crate) mod tests {
             CheckedRange {
                 main_head: f.git(&["rev-parse", "main"]),
                 commit: rev.commit.clone(),
-                commits: 2
+                commits: 2,
+                schema_change: None,
             }
         );
         let uppercase = Revision {
@@ -619,6 +799,7 @@ pub(crate) mod tests {
             profile: "release".into(),
             classic_migration: 118,
             planner_schema: 7,
+            restart_protocol: 1,
         };
         f.commit_build_contract();
         f.commit("intermediate change", "fixtureword");
@@ -674,6 +855,7 @@ pub(crate) mod tests {
             profile: "release".into(),
             classic_migration: 118,
             planner_schema: 7,
+            restart_protocol: 1,
         };
         inspect(
             repo,
@@ -716,6 +898,197 @@ pub(crate) mod tests {
         .await
         .unwrap_err()
         .to_string()
-        .contains("unchanged migrations"));
+        // The installed commit has no migrations to number on from.
+        .contains("migrations end at 0, not at the running build's 118"));
+    }
+
+    /// The second protocol: what a candidate may change in `migrations/`
+    /// and the planner schema, read against the installed commit.
+    #[tokio::test]
+    async fn a_schema_change_may_only_add_migrations_in_sequence_and_raise_the_planner() {
+        let f = Fixture::new();
+        let repo = f.root.path();
+        let write = |path: &str, text: &str| {
+            let at = repo.join(path);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, text).unwrap();
+            f.git(&["add", "--", path]);
+        };
+        f.commit_build_contract();
+        write("migrations/0001_one.sql", "SELECT 1;");
+        write("migrations/0002_two.sql", "SELECT 2;");
+        f.git(&["commit", "-qm", "installed migrations"]);
+        let base = f.git(&["rev-parse", "HEAD"]);
+        f.git(&["branch", "-qf", "main", "HEAD"]);
+        let installed = BuildManifest {
+            commit: Some(base[..7].into()),
+            profile: "release".into(),
+            classic_migration: 2,
+            planner_schema: 7,
+            restart_protocol: 2,
+        };
+        // Each case starts from the installed commit on the candidate
+        // branch; a change stages itself, so index-only entries survive.
+        async fn check(
+            f: &Fixture,
+            installed: &BuildManifest,
+            base: &str,
+            change: impl FnOnce(),
+        ) -> Result<Option<SchemaChange>> {
+            f.git(&["switch", "-q", "candidate"]);
+            f.git(&["reset", "-q", "--hard", base]);
+            change();
+            f.git(&["commit", "-q", "--allow-empty", "-m", "candidate change"]);
+            let rev = f.review();
+            Ok(inspect(
+                f.root.path(),
+                &rev,
+                &Policy::default(),
+                Operation::Restart(installed),
+            )
+            .await?
+            .schema_change)
+        }
+        let planner = |v: i64| {
+            write(
+                "src/native/db.rs",
+                &format!("pub const SCHEMA_VERSION: i64 = {v};\n"),
+            )
+        };
+        let ok = |r: Result<Option<SchemaChange>>| r.unwrap();
+        let refused = |r: Result<Option<SchemaChange>>| format!("{:#}", r.unwrap_err());
+
+        assert_eq!(ok(check(&f, &installed, &base, || ()).await), None);
+        let one = ok(check(&f, &installed, &base, || {
+            write("migrations/0003_add_x.sql", "SELECT 3;")
+        })
+        .await)
+        .unwrap();
+        assert_eq!(one.after(), (3, 7));
+        assert_eq!(
+            schema_change_line(Some(&one)),
+            "classic 2 → 3 (adds 0003_add_x.sql); planner 7 (unchanged)"
+        );
+        let two = ok(check(&f, &installed, &base, || {
+            write("migrations/0004_y.sql", "SELECT 4;");
+            write("migrations/0003_x.sql", "SELECT 3;");
+        })
+        .await)
+        .unwrap();
+        assert_eq!(two.added, ["0003_x.sql", "0004_y.sql"]);
+        let raised = ok(check(&f, &installed, &base, || planner(8)).await).unwrap();
+        assert_eq!(
+            schema_change_line(Some(&raised)),
+            "classic 2 (unchanged); planner 7 → 8"
+        );
+        let both = ok(check(&f, &installed, &base, || {
+            write("migrations/0003_x.sql", "SELECT 3;");
+            planner(9);
+        })
+        .await)
+        .unwrap();
+        assert_eq!(both.after(), (3, 9));
+        assert_eq!(schema_change_line(None), "no schema change");
+
+        for (case, why) in [
+            (
+                refused(
+                    check(&f, &installed, &base, || {
+                        write("migrations/0002_two.sql", "SELECT 22;")
+                    })
+                    .await,
+                ),
+                "may only add migrations: migrations/0002_two.sql is M",
+            ),
+            (
+                refused(
+                    check(&f, &installed, &base, || {
+                        f.git(&["rm", "-q", "migrations/0002_two.sql"]);
+                    })
+                    .await,
+                ),
+                "is D",
+            ),
+            (
+                refused(
+                    check(&f, &installed, &base, || {
+                        write("migrations/0004_gap.sql", "SELECT 4;")
+                    })
+                    .await,
+                ),
+                "out of sequence",
+            ),
+            (
+                refused(
+                    check(&f, &installed, &base, || {
+                        write("migrations/sub/0003_x.sql", "SELECT 3;")
+                    })
+                    .await,
+                ),
+                "not directly under migrations/",
+            ),
+            (
+                refused(
+                    check(&f, &installed, &base, || {
+                        write("migrations/0003_x.up.sql", "SELECT 3;")
+                    })
+                    .await,
+                ),
+                "not a forward migration",
+            ),
+            (
+                refused(check(&f, &installed, &base, || write("migrations/notes.txt", "x")).await),
+                "not a forward migration",
+            ),
+            (
+                refused(check(&f, &installed, &base, || planner(6)).await),
+                "below the installed 7",
+            ),
+            (
+                refused(check(&f, &installed, &base, || write("start", "#!/bin/sh\n")).await),
+                "unchanged start and scripts/relaunch.sh",
+            ),
+        ] {
+            assert!(case.contains(why), "{why}: {case}");
+        }
+        // A mode change, a symlink and a submodule entry are not added
+        // regular files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = refused(
+                check(&f, &installed, &base, || {
+                    let at = repo.join("migrations/0002_two.sql");
+                    fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).unwrap();
+                    f.git(&["add", "migrations/0002_two.sql"]);
+                })
+                .await,
+            );
+            assert!(mode.contains("0002_two.sql is M"), "{mode}");
+            let link = refused(
+                check(&f, &installed, &base, || {
+                    std::os::unix::fs::symlink(
+                        "0002_two.sql",
+                        repo.join("migrations/0003_link.sql"),
+                    )
+                    .unwrap();
+                    f.git(&["add", "migrations/0003_link.sql"]);
+                })
+                .await,
+            );
+            assert!(link.contains("is not a regular file"), "{link}");
+        }
+        let gitlink = refused(
+            check(&f, &installed, &base, || {
+                f.git(&[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{base},migrations/0003_module.sql"),
+                ]);
+            })
+            .await,
+        );
+        assert!(gitlink.contains("is not a regular file"), "{gitlink}");
     }
 }

@@ -963,6 +963,7 @@ echo 'npm fixture'
                 profile: "release".into(),
                 classic_migration: 118,
                 planner_schema: 7,
+                restart_protocol: 1,
             };
             let owner = Owner::take(&local).unwrap();
             let record = owner
@@ -984,6 +985,7 @@ echo 'npm fixture'
                     request_id: None,
                     max_wait_secs: 60,
                     alarm_env: None,
+                    schema_change: None,
                 })
                 .unwrap();
             Self {

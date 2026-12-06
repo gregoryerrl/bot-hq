@@ -435,7 +435,8 @@ impl SignalingBridge {
                 .await?;
                 return Ok(
                     json!({"status":if ok {"would_schedule"} else {"refused"},"checks":preview.checks,
-                    "quiet_now":quiet_view,"schema":preview.schemas}),
+                    "quiet_now":quiet_view,"schema":preview.schemas,
+                    "schema_change":crate::restart::repository::schema_change_line(preview.schema_change.as_ref())}),
                 );
             }
             ensure!(
@@ -464,7 +465,8 @@ impl SignalingBridge {
             // reserved worker. A client disconnect cannot strand a schedule.
             let record = owner.schedule(&request)?;
             let answer = json!({"status":"scheduled","restart_id":record.id,"commit":request.revision.commit,"main_head":request.main_from,
-                "running_build":request.running_build,"schema":preview.schemas,"wake":std::iter::once(&request.requested_by).chain(request.also_wake.iter()).collect::<Vec<_>>(),
+                "running_build":request.running_build,"schema":preview.schemas,
+                "schema_change":crate::restart::repository::schema_change_line(request.schema_change.as_ref()),"wake":std::iter::once(&request.requested_by).chain(request.also_wake.iter()).collect::<Vec<_>>(),
                 "alarm":{"on":request.alarm_env.is_some()},"note":"End this turn. To wake on completion, pass this restart_id to halt or mark_awaiting_user. restart_status reports progress."});
             let (stop, cancel) = tokio::sync::watch::channel(false);
             *self
