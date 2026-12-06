@@ -195,7 +195,7 @@ async fn connect(socket: &Path) -> Result<(Client, tokio::sync::mpsc::UnboundedR
 
 #[cfg(not(unix))]
 async fn connect(_: &Path) -> Result<(Client, tokio::sync::mpsc::UnboundedReceiver<Incoming>), Refusal> {
-    Err(("worker_unsupported", "a Codex worker runs on macOS and Linux only".into()))
+    Err(("worker_unsupported", "a Codex worker runs on macOS only".into()))
 }
 
 fn failure(failed: super::rpc::Failure) -> Refusal {

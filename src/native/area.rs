@@ -185,8 +185,8 @@ impl Config {
             view_pace: view::Pace::default(),
             turn_ends: None,
             api_answers: None,
-            // The app's own: `codex` on its PATH and its user's home (macOS and Linux).
-            codex: if cfg!(unix) { crate::native::codex::workers::Workers::of_the_app().map(|workers| Arc::new(workers) as Arc<dyn crate::native::codex::workers::Daemons>) } else { None },
+            // The app's own: `codex` on its PATH and its user's home (macOS only, as the pilot).
+            codex: if cfg!(target_os = "macos") { crate::native::codex::workers::Workers::of_the_app().map(|workers| Arc::new(workers) as Arc<dyn crate::native::codex::workers::Daemons>) } else { None },
         }
     }
 }

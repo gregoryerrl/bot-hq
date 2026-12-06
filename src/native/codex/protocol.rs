@@ -67,19 +67,34 @@ pub fn model_list(cursor: Option<&str>) -> Value {
     json!({"includeHidden": true, "cursor": cursor, "limit": 100})
 }
 
-/// One page of `model/list`: each model's `id` and `model` names, and the
-/// cursor of the next page.
-pub fn read_models(answer: &Value) -> Result<(Vec<String>, Option<String>)> {
+/// One model of a `model/list` page: its `id` and `model` names, and the
+/// efforts it lists (`supportedReasoningEfforts`; `None` when the answer
+/// names none, which is never taken for an empty list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub names: Vec<String>,
+    pub efforts: Option<Vec<String>>,
+}
+
+/// One page of `model/list`: its models, and the cursor of the next page.
+pub fn read_models(answer: &Value) -> Result<(Vec<Listed>, Option<String>)> {
     let data = answer.get("data").and_then(Value::as_array).context("model/list: no data list")?;
-    let mut names = Vec::new();
+    let mut listed = Vec::new();
     for model in data {
-        for field in ["id", "model"] {
-            if let Some(name) = model.get(field).and_then(Value::as_str) {
-                names.push(name.to_owned());
-            }
-        }
+        let names = ["id", "model"].iter().filter_map(|field| model.get(*field).and_then(Value::as_str)).map(str::to_owned).collect();
+        let efforts = match model.get("supportedReasoningEfforts").and_then(Value::as_array) {
+            None => None,
+            Some(options) => Some(
+                options
+                    .iter()
+                    .map(|option| option.get("reasoningEffort").and_then(Value::as_str).map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .context("model/list: an effort option names no reasoningEffort")?,
+            ),
+        };
+        listed.push(Listed { names, efforts });
     }
-    Ok((names, next_cursor(answer)?))
+    Ok((listed, next_cursor(answer)?))
 }
 
 /// `thread/list` of the archived threads, `thread` only.
@@ -292,6 +307,22 @@ fn next_cursor(answer: &Value) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// A model's efforts are read as the daemon lists them; a model that
+    /// lists none says so, and an option without its word is refused.
+    #[test]
+    fn model_list_pages_are_read_with_each_models_efforts() {
+        let page = json!({"data": [
+            {"id": "a", "model": "a-1", "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "x"}, {"reasoningEffort": "ultra", "description": "y"}]},
+            {"id": "b", "model": "b"}
+        ], "nextCursor": "c2"});
+        let (listed, next) = read_models(&page).unwrap();
+        assert_eq!(next.as_deref(), Some("c2"));
+        assert_eq!(listed[0], Listed { names: vec!["a".into(), "a-1".into()], efforts: Some(vec!["low".into(), "ultra".into()]) });
+        assert_eq!(listed[1].efforts, None);
+        assert!(read_models(&json!({"data": [{"id": "a", "supportedReasoningEfforts": [{"description": "x"}]}], "nextCursor": null})).is_err());
+        assert!(read_models(&json!({"nextCursor": null})).is_err());
+    }
 
     /// Every builder's parameters name only fields the pinned schema has,
     /// and every field it requires.

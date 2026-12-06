@@ -1547,7 +1547,7 @@ impl Runner {
         let chosen = Chosen::resolve(self.models.as_ref(), selection).await?;
         if chosen.runtime.as_deref() == Some("codex") && self.codex.is_none() {
             let label = chosen.label.as_deref().unwrap_or("the row");
-            return Err(("model_codex", format!("`{label}` uses Codex, and this app holds no Codex worker daemons to start it with.")));
+            return Err(("model_codex", format!("`{label}` uses Codex, and this app holds no Codex worker daemons to start it with (a Codex worker runs on macOS only).")));
         }
         Ok(chosen)
     }
@@ -2211,8 +2211,16 @@ impl Runner {
         sqlx::query("UPDATE codex_runs SET cli_version = ?, server_version = ? WHERE run_id = ?").bind(&cli).bind(&server).bind(run).execute(self.db.pool()).await?;
         let generation = || conn.generation_now();
         let worker = crate::native::codex::runs::Worker { db: &self.db, call: conn.call(), generation: &generation, fences: workers.fences() };
-        // The daemon takes a model it does not offer and fails at the turn: asked first.
-        if let Err((code, text)) = worker.model_listed(&model).await {
+        // The daemon takes a model it does not offer and fails at the turn: asked first, with the
+        // effort, which must be one the daemon lists for that model.
+        let listed = worker.model_listed(&model, chosen.effort.as_deref()).await;
+        // Whoever asked may have lost the word while the daemon was attested and asked: nothing
+        // of the task has started yet, and nothing does.
+        let refused = match listed {
+            Err(refused) => Some(refused),
+            Ok(()) => crate::native::asked::still().await.err().map(|no_longer| (crate::native::codex::runs::NO_LONGER_ASKED, format!("{no_longer:#}"))),
+        };
+        if let Some((code, text)) = refused {
             let _ = self.checkouts.remove_run_worktree(&checkout.path, &root, &dest, &branch, None).await;
             self.end_run(run).await?;
             return self.finish(op, Some(run), State::Failed, code, text).await;
@@ -2238,6 +2246,8 @@ impl Runner {
         match worker.dispatch(run, &thread, &format!("brief-{name}"), &brief, chosen.effort.as_deref()).await? {
             Dispatched::Accepted { .. } => Ok(self.settle_codex_start(run).await?.unwrap_or(Report { op: Some(op), run: Some(run), state: State::Succeeded, code: "started", text: format!("run {name} started") })),
             Dispatched::Refused { code, text } => {
+                // No turn left: the worktree is as it was made, and goes again (never forced).
+                let _ = self.checkouts.remove_run_worktree(&checkout.path, &root, &dest, &branch, None).await;
                 self.end_run(run).await?;
                 self.finish(op, Some(run), State::Failed, code, text).await
             }
@@ -8264,6 +8274,64 @@ mod tests {
         // Offered, it starts.
         daemons.daemon.with(|s| s.models = vec!["gpt-6.2-sol".into()]);
         assert_eq!(codex_runner(&w, &daemons).start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().code, "started");
+    }
+
+    /// A Codex row's effort is the daemon's word for its model, not Claude's:
+    /// an effort only Codex lists starts, one the model does not list is
+    /// refused before any thread, and a Claude row keeps Claude's list.
+    #[tokio::test]
+    async fn a_codex_effort_is_checked_against_the_daemons_list_for_the_model() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let at = |effort: &str| crate::native::claude_cli::TaskSelection { effort: Some(effort.into()), ..saved_selection() };
+        let refused = codex_runner(&w, &daemons).start_selected(w.task, "Do it.", Actor::Controller, at("max"), None).await.unwrap();
+        assert_eq!((refused.code, refused.state), ("effort_not_offered", State::Failed), "{refused:?}");
+        assert_eq!(daemons.daemon.calls_of("thread/start"), 0);
+        assert!(!PathBuf::from(w.one::<String>("SELECT worktree_path FROM runs").await).exists());
+        assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 0);
+        let started = codex_runner(&w, &daemons).start_selected(w.task, "Do it.", Actor::Controller, at("ultra"), None).await.unwrap();
+        assert_eq!(started.code, "started", "{started:?}");
+        let sent = daemons.daemon.with(|s| s.calls.iter().rev().find(|(m, _)| m == "turn/start").unwrap().1.clone());
+        assert_eq!(sent["effort"], "ultra");
+        // A Claude row: Claude's words only.
+        let w = World::new().await;
+        let runner = w.restarted(Duration::ZERO).with_models(Arc::new(crate::native::models::FixedModels(vec![crate::native::models::ModelRow { runtime: "claude_code".into(), ..codex_row(&w.path("home")) }])));
+        let refused = runner.start_selected(w.task, "Do it.", Actor::Controller, at("ultra"), None).await;
+        assert!(refused.unwrap_err().to_string().contains("invalid Claude effort level"));
+    }
+
+    /// Whoever asked loses the word while the start waits on the daemon:
+    /// nothing of the task is sent, the run ends and its worktree goes.
+    #[tokio::test]
+    async fn a_codex_start_whose_asker_loses_the_word_mid_start_sends_nothing() {
+        for at in ["model/list", "thread/start"] {
+            let w = World::new().await;
+            let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+            let runner = Arc::new(codex_runner(&w, &daemons));
+            let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+            daemons.daemon.with(|s| s.pause = Some((at, reached.clone(), release.clone())));
+            let revoked = Arc::new(AtomicBool::new(false));
+            let may: crate::native::asked::StillMay = {
+                let revoked = revoked.clone();
+                Arc::new(move || {
+                    let revoked = revoked.load(Ordering::SeqCst);
+                    Box::pin(async move { if revoked { anyhow::bail!("the controller lost its grant") } else { Ok(()) } })
+                })
+            };
+            let task = w.task;
+            let starting = tokio::spawn({
+                let runner = runner.clone();
+                crate::native::asked::under(may, async move { runner.start_selected(task, "Do it.", Actor::Controller, saved_selection(), None).await })
+            });
+            reached.notified().await;
+            revoked.store(true, Ordering::SeqCst);
+            release.notify_one();
+            let report = starting.await.unwrap().unwrap();
+            assert_eq!((report.state, report.code), (State::Failed, "no_longer_asked"), "{at}: {report:?}");
+            assert_eq!(daemons.daemon.calls_of("turn/start"), 0, "{at}: the brief left after the asker lost the word");
+            assert!(!PathBuf::from(w.one::<String>("SELECT worktree_path FROM runs").await).exists(), "{at}");
+            assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 0, "{at}");
+        }
     }
 
     #[tokio::test]

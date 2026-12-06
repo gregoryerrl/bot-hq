@@ -4022,7 +4022,9 @@ folder; its runs are in the Context Library's notes, not here.
 ### A Codex worker (`runs.runtime = codex`; Stage B item 1, slice 1)
 
 A task can run as a Codex worker in place of a Claude Code session: a pilot,
-on Unix only (built and measured on macOS). Its design and the probe it
+on macOS only (the daemon's generation is read in its macOS shape, and Linux
+is unmeasured), started by a controller's `task_start` with `model_id` (the
+window's Start names no saved row). Its design and the probe it
 rests on are in the project's Context Library
 (`stage-b/codex-worker-design.md`, `stage-b/codex-worker-probe.md`); the
 code is `src/native/codex/`, reached from the runner, the watcher, the report
@@ -4032,19 +4034,25 @@ classic connector `agents::codex` is copied in pattern, never imported).
 - **The row and the start.** A saved model row whose runtime is `codex` and
   whose config folder names the worker's Codex home starts one
   (`models.rs`: `model_codex_home` without a folder). The area holds the
-  daemons only where `Config::real` finds a home folder on Unix
+  daemons only on macOS, where `Config::real` finds a home folder
   (`Workers::of_the_app`); without them the start keeps the `model_codex`
-  refusal. A Codex start goes through every check a Claude start does —
+  refusal. The effort is the daemon's word for the model, not Claude's:
+  `TaskSelection::validate` takes one plain word with a `model_id`, a Claude
+  row is then held to Claude's levels, and a Codex row's effort must be one
+  the model lists in `model/list` (`effort_not_offered`). A Codex start goes through every check a Claude start does —
   hold, pause, capacity (a live Codex run holds a place whatever Claude's
   list says), deferral, authority — and then: the run reserved with
   `runtime = codex` and its `codex_runs` row; its own linked worktree,
   `<native>/worktrees/<project>/<run>` on the branch `bhq/<run>` from the
   checkout's base, made under the area's folder with no link on the way and
   checked after (HEAD, branch, top, hooks, identity); the home and daemon
-  attested; the model found in the daemon's `model/list` (hidden ones
-  included; `model_not_listed`, `model_list_failed`: the worktree is removed
-  again and the run ended); `thread/start {cwd, model}` with its answer
-  checked; the thread kept; then the brief as the first turn.
+  attested; the model and effort found in the daemon's `model/list` (hidden
+  ones included; `model_not_listed`, `effort_not_offered`,
+  `model_list_failed`); whoever asked asked again (`asked::still`,
+  `no_longer_asked`); `thread/start {cwd, model}` with its answer checked;
+  the thread kept; asked again under the run's fence; then the brief as the
+  first turn. A refusal before the brief removes the worktree again and ends
+  the run.
 - **The daemon.** Codex's app-server daemon of the worker home, started with
   `codex app-server daemon start` under a cleared environment (a short list
   of the user's variables and `CODEX_HOME`) when it is not serving; bot-hq

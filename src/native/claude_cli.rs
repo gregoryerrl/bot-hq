@@ -357,10 +357,21 @@ impl TaskSelection {
         if self.model.as_deref().is_some_and(|model| !Self::model_name_usable(model)) {
             return Err("invalid Claude model name or alias".into());
         }
-        if self.effort.as_deref().is_some_and(|effort| !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")) {
-            return Err("invalid Claude effort level".into());
+        // A saved row's effort is held to its runtime's own list once the row is read (a Codex
+        // model's efforts are the daemon's); here it need only be one plain word.
+        let effort_ok = |effort: &str| match self.model_id {
+            None => Self::claude_effort(effort),
+            Some(_) => !effort.is_empty() && effort.len() <= 32 && effort.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b)),
+        };
+        if self.effort.as_deref().is_some_and(|effort| !effort_ok(effort)) {
+            return Err(if self.model_id.is_some() { "invalid effort level".into() } else { "invalid Claude effort level".into() });
         }
         Ok(())
+    }
+
+    /// Whether `effort` is one of Claude Code's `--effort` levels.
+    pub fn claude_effort(effort: &str) -> bool {
+        matches!(effort, "low" | "medium" | "high" | "xhigh" | "max")
     }
 }
 
@@ -785,6 +796,12 @@ mod tests {
             assert!(TaskSelection{model:Some(invalid.into()),effort:None,model_id:None}.validate().is_err());
         }
         assert!(TaskSelection{model:None,effort:Some("unknown".into()),model_id:None}.validate().is_err());
+        // A saved row's effort is held to its runtime's list later: here one plain word passes.
+        assert!(TaskSelection{model:None,effort:Some("ultra".into()),model_id:None}.validate().is_err());
+        assert_eq!(TaskSelection{model:None,effort:Some("ultra".into()),model_id:Some("row".into())}.validate(), Ok(()));
+        for bad in ["", "Ultra", "two words", "x;y"] {
+            assert!(TaskSelection{model:None,effort:Some(bad.into()),model_id:Some("row".into())}.validate().is_err(), "{bad:?}");
+        }
     }
 
     /// A saved model row's id stands in for a model name, never beside one,

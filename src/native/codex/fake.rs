@@ -53,6 +53,8 @@ pub struct State {
     pub archived: Vec<String>,
     /// The models `model/list` offers.
     pub models: Vec<String>,
+    /// The efforts it lists for each of them.
+    pub efforts: Vec<String>,
     /// Every call, in order.
     pub calls: Vec<(String, Value)>,
     /// One call of this method waits: the first is told when it is reached,
@@ -72,6 +74,7 @@ impl FakeDaemon {
         daemon.with(|s| {
             s.terminal_page = 50;
             s.models = vec!["gpt-6.2-sol".into()];
+            s.efforts = ["low", "medium", "high", "xhigh", "ultra"].map(String::from).to_vec();
         });
         daemon
     }
@@ -120,7 +123,8 @@ impl FakeDaemon {
         let not_found = |method: &str, id: &str| Failure::Rpc { method: method.into(), error: RpcError { code: -32600, message: format!("thread not found: {id}") } };
         let answer = match method {
             "model/list" => {
-                let listed: Vec<Value> = s.models.iter().map(|name| json!({"id": name, "model": name, "displayName": name, "hidden": false})).collect();
+                let efforts: Vec<Value> = s.efforts.iter().map(|effort| json!({"reasoningEffort": effort, "description": effort})).collect();
+                let listed: Vec<Value> = s.models.iter().map(|name| json!({"id": name, "model": name, "displayName": name, "hidden": false, "supportedReasoningEfforts": efforts})).collect();
                 json!({"data": listed, "nextCursor": null})
             }
             "thread/start" => {

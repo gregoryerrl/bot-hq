@@ -224,6 +224,10 @@ impl Worker<'_> {
     /// seen to end.
     pub async fn dispatch(&self, run: i64, thread: &str, tag: &str, text: &str, effort: Option<&str>) -> Result<Dispatched> {
         let _fence = self.fences.of(run).await;
+        // Asked again at the last moment: the thread's start and the fence were waited on.
+        if let Err(no_longer) = crate::native::asked::still().await {
+            return Ok(Dispatched::Refused { code: NO_LONGER_ASKED, text: format!("{no_longer:#}") });
+        }
         let generation = match (self.generation)() {
             Ok(generation) => generation,
             Err((code, text)) => return Ok(Dispatched::Refused { code, text }),
@@ -798,13 +802,19 @@ impl Worker<'_> {
     /// models included): `thread/start` takes a model it does not list
     /// without a word, and the turn fails later. `Err` is what refuses the
     /// start: the model is not listed, or the list could not be read.
-    pub async fn model_listed(&self, model: &str) -> std::result::Result<(), Refusal> {
+    pub async fn model_listed(&self, model: &str, effort: Option<&str>) -> std::result::Result<(), Refusal> {
         let mut cursor: Option<String> = None;
         for _ in 0..protocol::MAX_TURN_PAGES {
             let page = self.call.call("model/list", protocol::model_list(cursor.as_deref())).await.map_err(|failed| ("model_list_failed", format!("the worker daemon's models could not be read: {failed}")))?;
-            let (names, next) = protocol::read_models(&page).map_err(|failed| ("model_list_failed", format!("{failed:#}")))?;
-            if names.iter().any(|name| name == model) {
-                return Ok(());
+            let (listed, next) = protocol::read_models(&page).map_err(|failed| ("model_list_failed", format!("{failed:#}")))?;
+            if let Some(found) = listed.iter().find(|listed| listed.names.iter().any(|name| name == model)) {
+                // The effort asked must be one the daemon lists for this model: Claude's words are not Codex's.
+                let Some(effort) = effort else { return Ok(()) };
+                return match &found.efforts {
+                    Some(efforts) if efforts.iter().any(|offered| offered == effort) => Ok(()),
+                    Some(efforts) => Err(("effort_not_offered", format!("the worker daemon offers `{model}` at {}, not at `{effort}`", efforts.join(", ")))),
+                    None => Err(("model_list_failed", format!("the worker daemon lists no efforts for `{model}`, so `{effort}` cannot be checked"))),
+                };
             }
             match next {
                 Some(next) => cursor = Some(next),

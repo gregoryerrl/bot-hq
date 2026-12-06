@@ -1244,6 +1244,7 @@ mod chain {
     /// a checked thread; the task's read says so, and a stop reaches it. A
     /// row whose model the worker daemon does not offer starts nothing.
     #[tokio::test]
+    #[cfg(unix)]
     async fn a_controller_starts_a_task_with_a_saved_codex_row() {
         let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
         let w = world_of(None, Some(daemons.clone() as Arc<dyn crate::native::codex::workers::Daemons>)).await;
@@ -1260,10 +1261,15 @@ mod chain {
         let refused = w.ask(json!({"operation": "task_start", "project": "pilot", "task": task, "model_id": "unlisted"})).await.unwrap();
         assert_eq!(refused["answer"]["code"], "model_not_listed", "{refused}");
         assert_eq!(daemons.daemon.calls_of("thread/start"), 0);
-        let started = w.ask(json!({"operation": "task_start", "project": "pilot", "task": task, "model_id": "worker"})).await.unwrap();
+        // An effort the model does not list is refused; one only Codex has (not Claude's) is taken.
+        let refused = w.ask(json!({"operation": "task_start", "project": "pilot", "task": task, "model_id": "worker", "effort": "max"})).await.unwrap();
+        assert_eq!(refused["answer"]["code"], "effort_not_offered", "{refused}");
+        assert_eq!(daemons.daemon.calls_of("thread/start"), 0);
+        let started = w.ask(json!({"operation": "task_start", "project": "pilot", "task": task, "model_id": "worker", "effort": "ultra"})).await.unwrap();
         assert_eq!((started["did"].clone(), started["answer"]["code"].clone()), (json!(true), json!("started")), "{started}");
         let calls = daemons.daemon.with(|s| s.calls.clone());
         assert_eq!(calls.iter().filter(|(m, _)| m == "turn/start").count(), 1);
+        assert!(calls.iter().any(|(m, p)| m == "turn/start" && p["effort"] == "ultra"));
         assert!(calls.iter().any(|(m, p)| m == "thread/start" && p["model"] == "gpt-6.2-sol"));
         let read = w.ask(json!({"operation": "task_read", "project": "pilot", "task": task})).await.unwrap();
         let run = &read["answer"]["run"];
