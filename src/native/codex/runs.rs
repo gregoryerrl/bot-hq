@@ -224,7 +224,11 @@ impl Worker<'_> {
     /// seen to end.
     pub async fn dispatch(&self, run: i64, thread: &str, tag: &str, text: &str, effort: Option<&str>) -> Result<Dispatched> {
         let _fence = self.fences.of(run).await;
-        self.send_turn(run, thread, tag, text, effort).await
+        let generation = match (self.generation)() {
+            Ok(generation) => generation,
+            Err((code, text)) => return Ok(Dispatched::Refused { code, text }),
+        };
+        self.send_turn(run, thread, &generation, tag, text, effort).await
     }
 
     /// Deliver a follow-up to a run at rest: `text` (the message as marked,
@@ -292,26 +296,35 @@ impl Worker<'_> {
         if let Err(no_longer) = crate::native::asked::still().await {
             return refused(NO_LONGER_ASKED, format!("{no_longer:#}"));
         }
-        self.send_turn(run, &thread, tag, text, effort).await
+        self.send_turn(run, &thread, &before, tag, text, effort).await
     }
 
     /// The sending of [`Self::dispatch`] and [`Self::deliver`], under the
-    /// fence its caller holds.
-    async fn send_turn(&self, run: i64, thread: &str, tag: &str, text: &str, effort: Option<&str>) -> Result<Dispatched> {
+    /// fence its caller holds. `generation` is the daemon generation the
+    /// caller verified for this send: it is recorded with the sending, so the
+    /// observations after it compare against the daemon the turn went to. It
+    /// may differ from the one recorded only when the run's rest is proven (a
+    /// daemon replaced while the run was at rest left nothing of it running);
+    /// otherwise the send is refused, and the observation's doubt stands.
+    async fn send_turn(&self, run: i64, thread: &str, generation: &str, tag: &str, text: &str, effort: Option<&str>) -> Result<Dispatched> {
         let fenced = sqlx::query(
-            "UPDATE codex_runs SET dispatch_tag = ?, dispatch_state = 'sending', dispatch_at = ?, active_turn = NULL, rested_at = NULL, unsubscribed_at = NULL
+            "UPDATE codex_runs SET dispatch_tag = ?, dispatch_state = 'sending', dispatch_at = ?, active_turn = NULL, rested_at = NULL, unsubscribed_at = NULL,
+                    daemon_generation = ?
               WHERE run_id = ? AND thread_id = ? AND cleanup_doubt IS NULL
-                AND (dispatch_state = 'none' OR (dispatch_state = 'accepted' AND active_turn IS NULL))",
+                AND (dispatch_state = 'none' OR (dispatch_state = 'accepted' AND active_turn IS NULL))
+                AND (rested_at IS NOT NULL OR daemon_generation IS ?)",
         )
         .bind(tag)
         .bind(now())
+        .bind(generation)
         .bind(run)
         .bind(thread)
+        .bind(generation)
         .execute(self.db.pool())
         .await?
         .rows_affected();
         if fenced != 1 {
-            let text = "the run's thread is not its own, its last dispatch is not settled, or a doubt about it stands".to_string();
+            let text = "the run's thread is not its own, its last dispatch is not settled, a doubt about it stands, or its daemon was replaced while it was not at rest".to_string();
             return Ok(Dispatched::Refused { code: "dispatch_fenced", text });
         }
         let answer = self.call.call("turn/start", protocol::turn_start(thread, text, tag, effort)).await;
@@ -757,13 +770,34 @@ impl Worker<'_> {
     }
 
     /// Archive the run's thread (its removal's last step with the daemon).
-    /// `Err((true, why))` when its answer was lost (it may have been
-    /// archived), `Err((false, why))` when it was refused.
+    /// A thread the daemon already lists as archived (an archive before
+    /// whose answer was lost) is not archived again; one whose archive is
+    /// refused or unanswered is looked for among the archived once more.
+    /// `Err((true, why))` when it is not known whether it was archived,
+    /// `Err((false, why))` when the archive was refused and it is not listed
+    /// archived.
     pub async fn archive(&self, run: i64) -> Result<std::result::Result<(), (bool, String)>> {
         let _fence = self.fences.of(run).await;
         let thread: Option<String> = sqlx::query_scalar("SELECT thread_id FROM codex_runs WHERE run_id = ?").bind(run).fetch_one(self.db.pool()).await?;
         let Some(thread) = thread else { return Ok(Ok(())) };
-        Ok(self.call.call("thread/archive", protocol::thread_archive(&thread)).await.map(|_| ()).map_err(|failure| (failure.outcome_unknown(), failure.to_string())))
+        if let Ok(true) = self.archived(&thread).await {
+            return Ok(Ok(()));
+        }
+        let failure = match self.call.call("thread/archive", protocol::thread_archive(&thread)).await {
+            Ok(_) => return Ok(Ok(())),
+            Err(failure) => failure,
+        };
+        Ok(match self.archived(&thread).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err((failure.outcome_unknown(), failure.to_string())),
+            Err(unread) => Err((true, format!("{failure}; the archived threads could not be read: {unread:#}"))),
+        })
+    }
+
+    /// Whether the daemon lists `thread` among its archived threads.
+    async fn archived(&self, thread: &str) -> Result<bool> {
+        let answer = self.call.call("thread/list", protocol::archived_list(thread)).await?;
+        protocol::lists_thread(&answer, thread)
     }
 
     async fn status(&self, thread: &str) -> Result<ThreadStatus> {
@@ -1221,6 +1255,48 @@ mod tests {
         assert_eq!(w.daemon.calls_of("thread/resume"), 1);
         w.worker().archive(11).await.unwrap().unwrap();
         assert_eq!(w.daemon.with(|s| s.archived.clone()), [thread]);
+    }
+
+    /// A daemon replaced while the run was at rest: the follow-up sent to
+    /// the new one records it with its sending, so the turn's end is read as
+    /// that daemon's (no doubt; the run comes to rest and is seen quiet). A
+    /// daemon replaced while the run was not at rest keeps any send back.
+    #[tokio::test]
+    async fn a_send_records_the_daemon_it_was_checked_on_and_a_replacement_off_rest_sends_nothing() {
+        let w = World::new().await;
+        let thread = rested(&w).await;
+        w.replace_daemon("200@boot/2.0");
+        let sent = w.worker().deliver(11, Path::new(WT), FU, "x", None).await.unwrap();
+        assert!(matches!(sent, Dispatched::Accepted { .. }), "{sent:?}");
+        assert_eq!(w.field("daemon_generation").await.as_deref(), Some("200@boot/2.0"));
+        w.daemon.end_turn(&thread, "completed");
+        assert!(w.worker().observe(11).await.unwrap().at_rest);
+        assert!(w.field("cleanup_doubt").await.is_none(), "a valid send to the new daemon was taken for an orphan");
+        assert!(matches!(w.worker().halt(11, None).await.unwrap(), Halted::Quiet { .. }));
+        // A start whose daemon is replaced before its brief leaves: nothing is sent.
+        let w = World::new().await;
+        let thread = w.started().await;
+        w.replace_daemon("300@boot/3.0");
+        assert!(matches!(w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap(), Dispatched::Refused { code: "dispatch_fenced", .. }));
+        assert_eq!((w.daemon.calls_of("turn/start"), w.field("daemon_generation").await.as_deref()), (0, Some("100@boot/1.0")));
+    }
+
+    /// An archive whose answer was lost after it took: asked again, the
+    /// thread is found among the archived and not archived twice.
+    #[tokio::test]
+    async fn an_archive_taken_with_its_answer_lost_is_found_archived_when_asked_again() {
+        let w = World::new().await;
+        let thread = rested(&w).await;
+        w.daemon.with(|s| s.lose.insert("thread/archive"));
+        assert!(w.worker().archive(11).await.unwrap().is_ok(), "the archive that took was not found after its lost answer");
+        w.daemon.with(|s| s.lose.clear());
+        w.worker().archive(11).await.unwrap().unwrap();
+        assert_eq!((w.daemon.calls_of("thread/archive"), w.daemon.with(|s| s.archived.clone())), (1, vec![thread]));
+        // Refused and not listed: refused, and known not to have taken.
+        let w = World::new().await;
+        rested(&w).await;
+        w.daemon.with(|s| s.refuse.insert("thread/archive"));
+        assert!(matches!(w.worker().archive(11).await.unwrap(), Err((false, _))));
     }
 
     #[tokio::test]

@@ -62,6 +62,17 @@ pub fn thread_list(worktree: &Path, cursor: Option<&str>) -> Value {
     json!({"cwd": worktree, "cursor": cursor, "limit": 50})
 }
 
+/// `thread/list` of the archived threads, `thread` only.
+pub fn archived_list(thread: &str) -> Value {
+    json!({"archived": true, "includedThreadIds": [thread], "limit": 1})
+}
+
+/// Whether a `thread/list` answer lists `thread`.
+pub fn lists_thread(answer: &Value, thread: &str) -> Result<bool> {
+    let data = answer.get("data").and_then(Value::as_array).context("thread/list: no data list")?;
+    Ok(data.iter().any(|listed| listed.get("id").and_then(Value::as_str) == Some(thread)))
+}
+
 /// One page of the thread's listed background terminals.
 pub fn terminals_list(thread: &str, cursor: Option<&str>) -> Value {
     json!({"threadId": thread, "cursor": cursor, "limit": 50})

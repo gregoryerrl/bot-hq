@@ -3444,10 +3444,18 @@ impl Runner {
         if removal.as_deref() == Some("worktree_removed") {
             return self.archive_and_end(op, run, &worker, "its worktree was removed before".into()).await;
         }
-        if let Some(why) = worker.quiet_now(run.id, worktree.as_deref()).await? {
-            return self.finish(op, Some(run.id), State::Failed, "still_working", format!("the run is not seen quiet ({why}). Nothing was removed. Stop it first")).await;
+        // A removal stopped (the app with it) after the run was seen quiet and its
+        // removal recorded, and its worktree is gone since: nothing was sent to the run
+        // after (the removal left unsettled holds every message back), so what is left
+        // is the worktree's record in Git, then the thread. With the worktree still
+        // there the removal goes again from the start.
+        let resumed = removal.as_deref() == Some("worktree_removing") && worktree.is_none() && std::fs::symlink_metadata(&made).is_err();
+        if !resumed {
+            if let Some(why) = worker.quiet_now(run.id, worktree.as_deref()).await? {
+                return self.finish(op, Some(run.id), State::Failed, "still_working", format!("the run is not seen quiet ({why}). Nothing was removed. Stop it first")).await;
+            }
         }
-        let keep = self.keep_report(run.id).await;
+        let keep = if resumed { run_report::Keep::NoReport } else { self.keep_report(run.id).await };
         if let run_report::Keep::Failed(why) = &keep {
             let text = format!("the run's {} could not be kept, and its worktree would go: {why}. Nothing was removed", run_report::FILE);
             return self.finish(op, Some(run.id), State::Failed, "report_not_kept", text).await;
@@ -3458,6 +3466,8 @@ impl Runner {
         };
         let kept = self.kept_note(run.id, &keep).await;
         self.follow_ups.rests().moved(run.id);
+        // Written before the worktree is touched: a removal stopped part way is found again.
+        sqlx::query("UPDATE codex_runs SET removal = 'worktree_removing' WHERE run_id = ?").bind(run.id).execute(self.db.pool()).await?;
         let gone = match self.checkouts.remove_run_worktree(&project.checkout_path, &root, &made, &branch, kept_bytes.as_deref()).await {
             Ok(checkout::Removal::Removed { .. }) => "its worktree was removed (its branch is kept)",
             Ok(checkout::Removal::Gone) => "its worktree was already gone",
@@ -3472,7 +3482,8 @@ impl Runner {
 
     /// Earlier operations of `kind` on a Codex run whose outcome was not
     /// known, settled by what operation `by` proved: the run seen quiet (a
-    /// stop), or its removal done (a removal).
+    /// stop). (A removal settles the earlier ones in the write that ends
+    /// the run, [`Self::archive_and_end`].)
     async fn settle_earlier(&self, run: i64, by: i64, kind: &str) -> Result<()> {
         sqlx::query("UPDATE ops SET state = 'succeeded', outcome = ?, finished_at = ? WHERE run_id = ? AND kind = ? AND id != ? AND state IN ('running', 'unknown')")
             .bind(format!("settled: operation {by} later saw it done"))
@@ -3492,9 +3503,29 @@ impl Runner {
     async fn archive_and_end(&self, op: i64, run: &Run, worker: &crate::native::codex::runs::Worker<'_>, done: String) -> Result<Report> {
         match worker.archive(run.id).await? {
             Ok(()) => {
-                self.end_run(run.id).await?;
-                self.settle_earlier(run.id, op, "remove").await?;
-                self.finish(op, Some(run.id), State::Succeeded, "removed", format!("run {}: {done} Its thread was archived, and the run ended.", run.name)).await
+                // The run's end, this removal's outcome and the earlier removals it settles,
+                // in one write: none of them is left behind by a stop between them.
+                let text = format!("run {}: {done} Its thread was archived, and the run ended.", run.name);
+                let at = now();
+                let mut ending = self.db.begin_writing().await?;
+                sqlx::query("UPDATE runs SET ended_at = ? WHERE id = ? AND ended_at IS NULL").bind(&at).bind(run.id).execute(&mut *ending).await?;
+                FollowUps::run_ended_within(&mut ending, run.id).await?;
+                sqlx::query("UPDATE ops SET state = 'succeeded', outcome = ?, finished_at = ?, run_id = ? WHERE id = ?")
+                    .bind(format!("removed: {text}"))
+                    .bind(&at)
+                    .bind(run.id)
+                    .bind(op)
+                    .execute(&mut *ending)
+                    .await?;
+                sqlx::query("UPDATE ops SET state = 'succeeded', outcome = ?, finished_at = ? WHERE run_id = ? AND kind = 'remove' AND id != ? AND state IN ('running', 'unknown')")
+                    .bind(format!("settled: operation {op} later saw it done"))
+                    .bind(&at)
+                    .bind(run.id)
+                    .bind(op)
+                    .execute(&mut *ending)
+                    .await?;
+                ending.commit().await?;
+                Ok(Report { op: Some(op), run: Some(run.id), state: State::Succeeded, code: "removed", text })
             }
             Err((true, why)) => {
                 let text = format!("run {}: {done} Whether its thread was archived is not known ({why}). The run is kept; the removal can be asked for again, and archives the same thread.", run.name);
@@ -7878,7 +7909,15 @@ mod tests {
         for lost in [false, true] {
             let w = World::new().await;
             let (runner, daemons, _watcher, thread) = codex_at_rest(&w).await;
-            daemons.daemon.with(|s| if lost { s.lose.insert("thread/archive") } else { s.refuse.insert("thread/archive") });
+            daemons.daemon.with(|s| {
+                if lost {
+                    // Lost, and the look among the archived after it as well.
+                    s.lose.insert("thread/archive");
+                    s.lose.insert("thread/list");
+                } else {
+                    s.refuse.insert("thread/archive");
+                }
+            });
             let first = runner.remove(w.task, Actor::User, None).await.unwrap();
             assert_eq!(first.code, if lost { "archive_unknown" } else { "archive_refused" }, "{first:?}");
             let worktree = PathBuf::from(w.one::<String>("SELECT worktree_path FROM runs").await);
@@ -7898,6 +7937,62 @@ mod tests {
             assert!(daemons.daemon.with(|s| s.archived.iter().all(|t| *t == thread)));
             assert_eq!(w.one::<i64>("SELECT count(*) FROM ops WHERE kind = 'remove' AND state IN ('running', 'unknown')").await, 0);
         }
+    }
+
+    /// The app stopped in a removal after Git removed the run's worktree and
+    /// before that was recorded, under a daemon since replaced (the run's
+    /// quiet can no longer be proven unlisted): asked again, the removal goes
+    /// on from its recorded start; an archive that took with its answer lost
+    /// is found archived when asked again, and the run ends.
+    #[tokio::test]
+    async fn a_codex_removal_stopped_after_the_worktree_went_is_finished_when_asked_again() {
+        let w = World::new().await;
+        let (_runner, daemons, _watcher, thread) = codex_at_rest(&w).await;
+        let worktree = PathBuf::from(w.one::<String>("SELECT worktree_path FROM runs").await);
+        let name = w.one::<String>("SELECT name_tag FROM runs").await;
+        let checkout = PathBuf::from(w.one::<String>("SELECT checkout_path FROM projects_native WHERE project = 'pilot'").await);
+        // What the stopped removal left: its start recorded, the worktree gone, an op not settled.
+        sqlx::query("UPDATE codex_runs SET removal = 'worktree_removing'").execute(w.db.pool()).await.unwrap();
+        git(&checkout, &["worktree", "remove", &worktree.display().to_string()]);
+        assert!(!worktree.exists());
+        sqlx::query("INSERT INTO ops (kind, task_id, run_id, requested_by, state, started_at) SELECT 'remove', task_id, id, 'user', 'unknown', 'then' FROM runs").execute(w.db.pool()).await.unwrap();
+        *daemons.generation.lock().unwrap() = "200@boot/2.0".into();
+        daemons.daemon.with(|s| {
+            s.threads.get_mut(&thread).unwrap().status = "notLoaded";
+            // The archive takes and its answer is lost, and so is the look among the archived.
+            s.lose.insert("thread/archive");
+            s.lose.insert("thread/list");
+        });
+        let runner = codex_runner(&w, &daemons);
+        let first = runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!(first.code, "archive_unknown", "{first:?}");
+        assert_eq!(w.one::<Option<String>>("SELECT removal FROM codex_runs").await.as_deref(), Some("worktree_removed"));
+        daemons.daemon.with(|s| s.lose.clear());
+        let again = codex_runner(&w, &daemons).remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!((again.state, again.code), (State::Succeeded, "removed"), "{again:?}");
+        assert_eq!((daemons.daemon.calls_of("thread/archive"), daemons.daemon.with(|s| s.archived.clone())), (1, vec![thread]));
+        assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 0);
+        assert_eq!(w.one::<i64>("SELECT count(*) FROM ops WHERE kind = 'remove' AND state IN ('running', 'unknown')").await, 0);
+        assert!(!git(&checkout, &["worktree", "list", "--porcelain"]).contains(&name));
+        assert_eq!(git(&checkout, &["branch", "--list", &format!("bhq/{name}")]).trim().trim_start_matches("* "), format!("bhq/{name}"), "the run's branch was not kept");
+    }
+
+    /// A worker daemon replaced while the run was at rest: a follow-up goes
+    /// to the new one through the planner's queue, and its turn's end brings
+    /// the run to rest with no doubt; a stop then sees it quiet.
+    #[tokio::test]
+    async fn a_follow_up_through_a_replaced_codex_daemon_is_read_as_that_daemons_and_rests() {
+        let w = World::new().await;
+        let (runner, daemons, watcher, thread) = codex_at_rest(&w).await;
+        *daemons.generation.lock().unwrap() = "200@boot/2.0".into();
+        daemons.daemon.with(|s| s.threads.get_mut(&thread).unwrap().status = "notLoaded");
+        assert_eq!(runner.follow_up(w.task, "More.", Actor::User).await.unwrap().1.code, "delivered");
+        assert_eq!(w.one::<Option<String>>("SELECT daemon_generation FROM codex_runs").await.as_deref(), Some("200@boot/2.0"));
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        let (rested, doubt): (Option<String>, Option<String>) = sqlx::query_as("SELECT rested_at, cleanup_doubt FROM codex_runs").fetch_one(w.db.pool()).await.unwrap();
+        assert!(rested.is_some() && doubt.is_none(), "{doubt:?}");
+        assert_eq!(runner.stop(w.task, Actor::User).await.unwrap().code, "stopped");
     }
 
     /// A stop whose outcome is not known keeps every message back, across a

@@ -520,8 +520,9 @@ ALTER TABLE runs ADD COLUMN runtime TEXT NOT NULL DEFAULT 'claude_code' CHECK (r
 ///   rest and its subscription was dropped (`rested_at`, `unsubscribed_at`),
 ///   why its commands cannot be shown stopped (`cleanup_doubt`, `NULL`
 ///   when they can), and how far its removal got (`removal`:
-///   `worktree_removed` once its worktree is gone and its thread is still to
-///   be archived; the run ends only once that is confirmed).
+///   `worktree_removing` once the run was seen quiet and before its worktree
+///   is touched, `worktree_removed` once its worktree is gone and its thread
+///   is still to be archived; the run ends only once that is confirmed).
 /// - `codex_turns`, the receipts of the turns that ended: one row per turn
 ///   of the thread, so a turn end is counted once whatever reports it twice
 ///   (`UNIQUE (run_id, thread_id, turn_id)`), with the generation it was
@@ -548,7 +549,7 @@ CREATE TABLE IF NOT EXISTS codex_runs (
     observed_at       TEXT,
     observe_error     TEXT,
     cleanup_doubt     TEXT,
-    removal           TEXT CHECK (removal IN ('worktree_removed')),
+    removal           TEXT CHECK (removal IN ('worktree_removing', 'worktree_removed')),
     created_at        TEXT NOT NULL
 );
 

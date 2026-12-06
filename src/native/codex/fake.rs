@@ -245,10 +245,20 @@ impl FakeDaemon {
             }
             "thread/archive" => {
                 let id = thread_id.unwrap();
+                if s.archived.contains(&id) {
+                    // Not known of the real daemon: the fake refuses it.
+                    return Err(Failure::Rpc { method: method.into(), error: RpcError { code: -32600, message: format!("thread {id} is archived") } });
+                }
                 let Some(t) = s.threads.get_mut(&id) else { return Err(not_found(method, &id)) };
                 t.status = "notLoaded";
                 s.archived.push(id);
                 json!({})
+            }
+            "thread/list" => {
+                assert_eq!(params["archived"], json!(true), "the fake lists archived threads only");
+                let asked: Vec<String> = params["includedThreadIds"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_string()).collect();
+                let listed: Vec<Value> = s.archived.iter().filter(|id| asked.contains(id)).map(|id| json!({"id": id, "cwd": s.threads[id].cwd})).collect();
+                json!({"data": listed, "nextCursor": null})
             }
             "thread/unsubscribe" => {
                 let id = thread_id.unwrap();
