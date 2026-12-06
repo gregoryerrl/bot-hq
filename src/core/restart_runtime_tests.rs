@@ -919,9 +919,10 @@ async fn a_held_halt_waits_for_its_watch_and_the_other_event_wakes_after() {
 
 /// B3.1, the dormant controller: a condition that ends while its
 /// controller's session runs no ring starts that session — rechecked each
-/// pass (the grant), at most once a minute per watch, and for 30 minutes
-/// after the ending; after that the boot scan still counts it. A session
-/// that runs a ring is never started.
+/// pass (the grant), at most once a minute per SESSION however many of its
+/// watches ended (EYES `e1b6fbf3`), and for 30 minutes after the ending;
+/// after that the boot scan still counts it. A session that runs a ring is
+/// never started.
 #[tokio::test]
 async fn a_conditions_end_starts_its_dormant_controller_within_its_bounds() {
     let f = driver_fixture(false).await;
@@ -938,6 +939,7 @@ async fn a_conditions_end_starts_its_dormant_controller_within_its_bounds() {
     grant(true).await;
     let actor = storage.controller_actor("dorm", "hands").await.unwrap();
     bridge.time_watch_for_tests(&storage, &actor, "t", 60).await.unwrap();
+    bridge.time_watch_for_tests(&storage, &actor, "t2", 60).await.unwrap();
     // The ring-running controller s1 has one too: never started.
     let own = storage.controller_actor("s1", &f.rows[0].slug).await.unwrap();
     bridge.time_watch_for_tests(&storage, &own, "t", 60).await.unwrap();
@@ -951,7 +953,7 @@ async fn a_conditions_end_starts_its_dormant_controller_within_its_bounds() {
     let a_minute_passes = || bridge.condition_starts.lock().unwrap().clear();
     bridge.condition_clock_offset_secs.fetch_add(61, Ordering::SeqCst);
     bridge.run_condition_pass().await;
-    assert_eq!(starts.lock().unwrap().clone(), vec!["dorm".to_string()], "the dormant one, once");
+    assert_eq!(starts.lock().unwrap().clone(), vec!["dorm".to_string()], "the dormant one, once for its two endings");
     bridge.run_condition_pass().await;
     assert_eq!(count(), 1, "not again within the minute");
     a_minute_passes();
@@ -969,6 +971,51 @@ async fn a_conditions_end_starts_its_dormant_controller_within_its_bounds() {
     bridge.run_condition_pass().await;
     assert_eq!(count(), 2, "given up after 30 minutes");
     assert!(storage.sessions_with_pending_attention_watch().await.unwrap().contains(&"dorm".to_string()));
+    f.end().await;
+}
+
+/// EYES `e1b6fbf3`: what owed a dormant start is read again once the start
+/// holds the session's locks — endings unwatched while the start queued
+/// behind another lifecycle action start nothing.
+#[tokio::test]
+async fn a_dormant_start_queued_behind_a_lock_rechecks_what_owed_it() {
+    let f = driver_fixture(false).await;
+    let (storage, bridge) = (f.state.storage.clone(), f.state.bridge.clone());
+    storage.create_session("dorm", "dormant controller", None).await.unwrap();
+    storage.ensure_session_roster("dorm", 2).await.unwrap();
+    sqlx::query("UPDATE session_participants SET capabilities = '[\"read_channel\",\"control_bot_hq\"]' WHERE session_id = 'dorm' AND slug = 'hands'").execute(storage.pool()).await.unwrap();
+    let actor = storage.controller_actor("dorm", "hands").await.unwrap();
+    let ids = [
+        bridge.time_watch_for_tests(&storage, &actor, "t", 60).await.unwrap().id,
+        bridge.time_watch_for_tests(&storage, &actor, "t2", 60).await.unwrap().id,
+    ];
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = starts.clone();
+    f.state.set_session_starter(Arc::new(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { anyhow::bail!("fixture could not start") })
+    }));
+    let lock = f.state.lifecycle_lock("dorm");
+    let held = lock.lock().await;
+    bridge.condition_clock_offset_secs.fetch_add(61, Ordering::SeqCst);
+    let pass = tokio::spawn({
+        let bridge = bridge.clone();
+        async move { bridge.run_condition_pass().await }
+    });
+    // The pass decided (both endings owed one start) and waits on the lock.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !f.state.spawn_gate_held_for_tests() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the start queued behind the lifecycle lock");
+    for id in ids {
+        storage.delete_control_watch_by_id(id).await.unwrap();
+    }
+    drop(held);
+    pass.await.unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "nothing owed the start any more");
     f.end().await;
 }
 

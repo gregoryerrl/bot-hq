@@ -764,8 +764,14 @@ pub struct SignalingBridge {
     /// A test's shift of the condition clock, in seconds (0 in the app).
     pub(crate) condition_clock_offset_secs: std::sync::atomic::AtomicI64,
     /// When the tick last tried to start a dormant controller for an ended
-    /// condition watch (by watch id): at most once a minute each.
-    pub(crate) condition_starts: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
+    /// condition watch (by the controller's session): at most once a minute
+    /// each.
+    pub(crate) condition_starts: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    /// A held halt's release (B3.2): the halt handoff its holder's wake began
+    /// before clearing the slot, by `(session, watch, pending event)`, until
+    /// the ring takes the `HostWake` (`take_watch_handoff`) and ends it after
+    /// its deal — other watches defer through it.
+    pub(crate) watch_handoffs: std::sync::Mutex<HashMap<(String, i64, i64), u64>>,
     /// Plan Batch 6: the least time between two relays from one participant
     /// to one target session, in seconds (default 60); a test shortens it.
     pub(crate) relay_min_gap_secs: std::sync::atomic::AtomicU64,
@@ -906,6 +912,7 @@ impl SignalingBridge {
             conditions_running: AtomicBool::new(false),
             condition_clock_offset_secs: std::sync::atomic::AtomicI64::new(0),
             condition_starts: std::sync::Mutex::new(HashMap::new()),
+            watch_handoffs: std::sync::Mutex::new(HashMap::new()),
             relay_min_gap_secs: std::sync::atomic::AtomicU64::new(peer_relay::RELAY_MIN_GAP.as_secs()),
             session_projects: Mutex::new(HashMap::new()),
             doc_seen: Mutex::new(HashMap::new()),
@@ -1750,6 +1757,8 @@ impl SignalingBridge {
         self.gate_preparations.lock().await.retain(|(sid, _), lock| sid != session_id || lock.strong_count() > 0);
         self.session_projects.lock().await.remove(session_id);
         self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
+        self.condition_starts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
+        self.watch_handoffs.lock().unwrap_or_else(|p| p.into_inner()).retain(|(s, _, _), _| s != session_id);
         self.session_awaiting.lock().await.remove(session_id);
         self.session_activity.lock().await.remove(session_id);
         // The work-hold ordering lock goes with the session unless a hold
@@ -3682,6 +3691,7 @@ mod tests {
             }
             let decl = t
                 .strip_prefix("pub(super) ")
+                .or_else(|| t.strip_prefix("pub(crate) "))
                 .or_else(|| t.strip_prefix("pub "))
                 .unwrap_or(t);
             match decl.split_once(':') {

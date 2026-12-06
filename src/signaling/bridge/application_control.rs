@@ -367,9 +367,7 @@ impl SignalingBridge {
                 Err(e) => Err(e),
                 Ok(()) if sessions.is_some() || kinds.is_some() => Err(anyhow::anyhow!("a condition watch takes no sessions or kinds: it wakes on its own condition's end")),
                 Ok(()) => {
-                    let claim = claim.as_ref().unwrap();
-                    let recheck = || claim.check(self);
-                    self.control_condition_watch_upsert(&storage, &actor, &request_id, condition, deadline, every_secs, wake.unwrap_or(true), &recheck, Some(audit))
+                    self.control_condition_watch_upsert(&storage, &actor, &request_id, condition, deadline, every_secs, wake.unwrap_or(true), claim.as_ref(), Some(audit))
                         .await
                         .map(|watch| json!({"status": "watching", "watch": watch,
                             "note": "The host checks the condition every every_secs until the deadline and ends the watch with ONE event under condition:<request_id>: condition_met, condition_expired (the deadline passed without it) or condition_failed (three probe errors in a row). With wake (the default here) that event wakes you as any watch does; ack it with ack {request_id, up_to: <its id>}, which also removes the watch. next_check_at says when the host looks next."}))

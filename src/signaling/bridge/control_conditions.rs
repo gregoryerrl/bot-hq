@@ -58,7 +58,7 @@ pub const MAX_DEADLINE_HOURS: i64 = 48;
 pub const PROBE_ERRORS_TO_FAIL: i64 = 3;
 /// How much of an ending's detail is journaled.
 const DETAIL_BYTES: usize = 1000;
-/// A dormant controller's start is tried at most this often per watch…
+/// A dormant controller's start is tried at most this often per session…
 const START_RETRY: Duration = Duration::from_secs(60);
 /// …and for at most this long after the ending.
 const START_GIVE_UP_MINUTES: i64 = 30;
@@ -311,9 +311,21 @@ impl SignalingBridge {
         deadline: Option<String>,
         every_secs: Option<u64>,
         wake: bool,
-        recheck: &(dyn Fn() -> Result<()> + Send + Sync),
+        claim: Option<&crate::signaling::ControlClaim>,
         audit: Option<i64>,
     ) -> Result<ControlWatch> {
+        // The audit row is a condition watch's before anything is read: a
+        // refusal's words (a path, a ref, a probe's error) are its owner's
+        // alone, like the reads a success records (`audit_rows_shown`).
+        if let Some(audit) = audit {
+            let marked = json!({"request_id": request_id, "condition": {"kind": condition.kind()}});
+            sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND outcome = 'started'")
+                .bind(marked.to_string())
+                .bind(audit)
+                .execute(storage.pool())
+                .await
+                .context("the registration could not be audited; nothing was read or saved")?;
+        }
         anyhow::ensure!(!request_id.trim().is_empty() && request_id.len() <= 120, "request_id must be 1–120 characters");
         let now = self.condition_now();
         let deadline = parse_instant("deadline", deadline.as_deref().context("a condition watch needs a deadline (RFC 3339 UTC, at most 48 hours ahead)")?)?;
@@ -356,7 +368,7 @@ impl SignalingBridge {
                 let start = probe.process_start(pid).await?.with_context(|| format!("process {pid} is not running"))?;
                 base.commands.push(format!("the start time of process {pid} (proc_pidinfo)"));
                 base.start = Some(start);
-                (Condition::Process { pid }, now + chrono::Duration::seconds(every as i64))
+                (Condition::Process { pid }, (now + chrono::Duration::seconds(every as i64)).min(deadline))
             }
             Condition::Time { at } => {
                 let at = parse_instant("at", &at)?;
@@ -365,13 +377,20 @@ impl SignalingBridge {
                 (Condition::Time { at: stamp(at) }, at)
             }
         };
-        // The claim may have changed while the reads above ran: a Pause, a
-        // replaced runtime or a revoked grant wins over this write.
-        recheck()?;
         let condition_json = serde_json::to_value(&condition)?;
         let base_json = serde_json::to_value(&base)?;
-        let watch = storage
-            .upsert_condition_watch(&NewConditionWatch {
+        // The claim may have changed while the reads above ran: a Pause, a
+        // replaced runtime or a revoked grant wins over this write. The grant
+        // is reread on the write's own connection, under the writer lock.
+        let mut tx = storage.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(claim) = claim {
+            claim.reverify_on(&mut tx).await?;
+            claim.check(self)?;
+        }
+        let initial_cursor = Storage::max_control_event_id_on(&mut tx).await?;
+        let watch = Storage::upsert_condition_watch_on(
+                &mut tx,
+                &NewConditionWatch {
                 session_id: &actor.session_id,
                 participant_id: actor.participant_id,
                 slug: &actor.slug,
@@ -382,9 +401,11 @@ impl SignalingBridge {
                 deadline: &stamp(deadline),
                 next_check_at: &stamp(next),
                 wake,
-                initial_cursor: storage.max_control_event_id().await?,
-            })
-            .await?;
+                initial_cursor,
+            },
+        )
+        .await?;
+        tx.commit().await?;
         if let Some(audit) = audit {
             let detail = json!({"request_id": request_id, "condition": condition_json, "deadline": watch.deadline, "every_secs": every, "commands": base.commands});
             let _ = sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND outcome = 'started'")
@@ -420,8 +441,19 @@ impl SignalingBridge {
         let Some(storage) = self.storage_handle().await else { return };
         match storage.due_condition_watches(&stamp(self.condition_now())).await {
             Ok(due) => {
+                let is_time = |w: &ControlWatch| w.condition.as_ref().and_then(|c| c.get("kind")).and_then(|k| k.as_str()) == Some("time");
                 for watch in due {
+                    let probed = !is_time(&watch);
                     self.check_condition(&storage, watch).await;
+                    // A probe may have waited on `gh`: a time watch that came
+                    // due meanwhile is checked now, not a pass later.
+                    if probed {
+                        if let Ok(now_due) = storage.due_condition_watches(&stamp(self.condition_now())).await {
+                            for time in now_due.into_iter().filter(|w| is_time(w)) {
+                                self.check_condition(&storage, time).await;
+                            }
+                        }
+                    }
                 }
             }
             Err(e) => tracing::warn!(?e, "could not list the due condition watches"),
@@ -506,7 +538,11 @@ impl SignalingBridge {
             return Verdict::Expired;
         }
         let probe = self.condition_probe();
-        let looked: Result<Option<String>> = async {
+        // The observation is bounded by the deadline too: a probe still
+        // running when it passes, or one that answers after it, proves
+        // nothing about WHEN the condition became true — expired.
+        let remaining = (deadline - now).to_std().unwrap_or_default();
+        let looking = async {
             Ok(match condition {
                 Condition::CiRun { repo_path, run_id } => {
                     let repo = base.repo.as_deref().context("the run's repository was not recorded")?;
@@ -545,8 +581,14 @@ impl SignalingBridge {
                 },
                 Condition::Time { .. } => None,
             })
+        };
+        let looked: Result<Option<String>> = match tokio::time::timeout(remaining, looking).await {
+            Ok(looked) => looked,
+            Err(_) => return Verdict::Expired,
+        };
+        if self.condition_now() > deadline {
+            return Verdict::Expired;
         }
-        .await;
         match looked {
             Ok(Some(detail)) => Verdict::Met(detail),
             Ok(None) => Verdict::NotMet,
@@ -588,10 +630,13 @@ impl SignalingBridge {
     }
 
     /// Start the dormant controller of a waking condition watch whose ending
-    /// is not delivered, as the boot respawn does — rechecked at the moment:
-    /// the session open (the query), the grant, no Pause; at most once a
-    /// minute per watch and for 30 minutes after the ending. A refusal (the
-    /// restart barrier, a close under way) is tried again at a later pass.
+    /// is not delivered, as the boot respawn does — at most once a minute PER
+    /// SESSION (however many of its watches ended) and for 30 minutes after
+    /// the newest such ending; then the boot scan. Rechecked twice: before
+    /// the start is asked (the grant, no Pause) and again once the start
+    /// holds its locks (`dormant_start_owed`), so an unwatch, an ack or a
+    /// revoked grant while it queued wins. A refusal (the restart barrier, a
+    /// close under way) is tried again at a later pass.
     async fn start_dormant_condition_controllers(&self, storage: &Storage) {
         let rows = match storage.ended_undelivered_condition_watches().await {
             Ok(rows) => rows,
@@ -601,17 +646,16 @@ impl SignalingBridge {
             }
         };
         if let Ok(mut starts) = self.condition_starts.lock() {
-            starts.retain(|id, _| rows.iter().any(|w| w.id == *id));
+            starts.retain(|session, _| rows.iter().any(|w| w.session_id == *session));
         }
         if rows.is_empty() {
             return;
         }
         let Some(core) = self.app_state.get().and_then(Weak::upgrade) else { return };
         let now = self.condition_now();
+        // The watches each session's start would be for, within the bound.
+        let mut owed: Vec<(String, Vec<(i64, String)>)> = Vec::new();
         for watch in rows {
-            if self.session_sequencer.lock().await.contains_key(&watch.session_id) {
-                continue;
-            }
             let Some(ended) = watch.ended_event else { continue };
             let ended_at = match storage.control_event_by_id(ended).await {
                 Ok(Some(event)) => event.at,
@@ -620,26 +664,58 @@ impl SignalingBridge {
             if parse_instant("at", &ended_at).is_ok_and(|at| now - at > chrono::Duration::minutes(START_GIVE_UP_MINUTES)) {
                 continue;
             }
-            {
-                let Ok(mut starts) = self.condition_starts.lock() else { continue };
-                if starts.get(&watch.id).is_some_and(|tried| tried.elapsed() < START_RETRY) {
-                    continue;
-                }
-                starts.insert(watch.id, std::time::Instant::now());
+            match owed.iter_mut().find(|(session, _)| *session == watch.session_id) {
+                Some((_, watches)) => watches.push((watch.id, watch.slug.clone())),
+                None => owed.push((watch.session_id.clone(), vec![(watch.id, watch.slug.clone())])),
             }
-            if storage.controller_actor(&watch.session_id, &watch.slug).await.is_err() {
+        }
+        for (session, watches) in owed {
+            if self.session_sequencer.lock().await.contains_key(&session) {
                 continue;
             }
-            let paused = self.session_activity.lock().await.get(&watch.session_id).and_then(Weak::upgrade).is_some_and(|t| t.holds_wakes());
+            {
+                let Ok(mut starts) = self.condition_starts.lock() else { continue };
+                if starts.get(&session).is_some_and(|tried| tried.elapsed() < START_RETRY) {
+                    continue;
+                }
+                starts.insert(session.clone(), std::time::Instant::now());
+            }
+            if dormant_start_owed(storage, &session, &watches).await.is_err() {
+                continue;
+            }
+            let paused = self.session_activity.lock().await.get(&session).and_then(Weak::upgrade).is_some_and(|t| t.holds_wakes());
             if paused {
                 continue;
             }
-            match core.ensure_session_started(&watch.session_id).await {
-                Ok(()) => tracing::info!(session_id = %watch.session_id, watch = watch.id, "started a dormant controller for its condition's ending"),
-                Err(e) => tracing::warn!(session_id = %watch.session_id, watch = watch.id, ?e, "a dormant controller did not start for its condition's ending; tried again later"),
+            let (store, sid, ids) = (storage.clone(), session.clone(), watches.clone());
+            let recheck = move || -> futures::future::BoxFuture<'static, Result<()>> {
+                let (store, sid, ids) = (store.clone(), sid.clone(), ids.clone());
+                Box::pin(async move { dormant_start_owed(&store, &sid, &ids).await })
+            };
+            match core.ensure_session_started_rechecked(&session, &recheck).await {
+                Ok(()) => tracing::info!(session_id = %session, watches = watches.len(), "started a dormant controller for its conditions' endings"),
+                Err(e) => tracing::warn!(session_id = %session, ?e, "a dormant controller did not start for its conditions' endings; tried again later"),
             }
         }
     }
+}
+
+/// Whether a dormant start is still owed for `session`: one of `watches`
+/// (id, owner slug) still holds an undelivered waking ending, and its owner
+/// still holds the grant. Read at the decision and again under the start's
+/// locks.
+pub(crate) async fn dormant_start_owed(storage: &Storage, session: &str, watches: &[(i64, String)]) -> Result<()> {
+    for (id, slug) in watches {
+        let Some(w) = storage.control_watch_by_id(*id).await? else { continue };
+        let undelivered = w.wake
+            && w.ended_event.is_some()
+            && w.pending_since == w.ended_event
+            && !(w.woke_for == w.pending_since && w.wake_delivered_at.is_some());
+        if undelivered && w.session_id == session && storage.controller_actor(session, slug).await.is_ok_and(|a| a.participant_id == w.participant_id) {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("no condition ending of session {session} still owes its controller a start")
 }
 
 #[cfg(test)]
@@ -650,7 +726,7 @@ impl SignalingBridge {
         let now = self.condition_now();
         let at = stamp(now + chrono::Duration::seconds(secs));
         let deadline = stamp(now + chrono::Duration::seconds(3600));
-        self.control_condition_watch_upsert(storage, actor, request_id, Condition::Time { at }, Some(deadline), None, true, &|| Ok(()), None).await
+        self.control_condition_watch_upsert(storage, actor, request_id, Condition::Time { at }, Some(deadline), None, true, None, None).await
     }
 }
 
@@ -671,11 +747,18 @@ pub(crate) mod tests {
         pub(crate) stats: StdMutex<HashMap<String, Stat>>,
         pub(crate) procs: StdMutex<HashMap<u32, Option<String>>>,
         pub(crate) calls: std::sync::atomic::AtomicUsize,
+        /// Runs inside every probe, before it answers: the world changing
+        /// while a read is in flight.
+        pub(crate) during: StdMutex<Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>>,
     }
 
     impl FakeProbe {
-        fn next_error(&self) -> Result<()> {
+        async fn next_error(&self) -> Result<()> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            let during = self.during.lock().unwrap().clone();
+            if let Some(during) = during {
+                during().await;
+            }
             match self.errors.lock().unwrap().pop_front() {
                 Some(e) => Err(anyhow::anyhow!(e)),
                 None => Ok(()),
@@ -689,25 +772,25 @@ pub(crate) mod tests {
         }
         fn ci_run<'a>(&'a self, _: &'a Path, _: &'a str, _: u64) -> BoxFuture<'a, Result<CiRun>> {
             Box::pin(async move {
-                self.next_error()?;
+                self.next_error().await?;
                 Ok(self.ci.lock().unwrap().clone().unwrap_or(CiRun { status: "in_progress".into(), conclusion: None, jobs: vec![] }))
             })
         }
         fn rev_parse<'a>(&'a self, _: &'a Path, reference: &'a str) -> BoxFuture<'a, Result<String>> {
             Box::pin(async move {
-                self.next_error()?;
+                self.next_error().await?;
                 self.revs.lock().unwrap().get(reference).cloned().with_context(|| format!("{reference} does not resolve"))
             })
         }
         fn stat<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Stat>> {
             Box::pin(async move {
-                self.next_error()?;
+                self.next_error().await?;
                 Ok(self.stats.lock().unwrap().get(&path.display().to_string()).cloned().unwrap_or(Stat { exists: false, size: None, mtime_ns: None }))
             })
         }
         fn process_start(&self, pid: u32) -> BoxFuture<'_, Result<Option<String>>> {
             Box::pin(async move {
-                self.next_error()?;
+                self.next_error().await?;
                 Ok(self.procs.lock().unwrap().get(&pid).cloned().flatten())
             })
         }
@@ -722,6 +805,8 @@ pub(crate) mod tests {
         pub(crate) probe: Arc<FakeProbe>,
         pub(crate) actor: ControlActor,
         pub(crate) repo: String,
+        /// The controller's MCP credential, for calls through `app_control`.
+        pub(crate) proof: Option<McpTokenProof>,
     }
 
     /// Controller session `c` (hands granted, ring registered, tracker idle)
@@ -751,7 +836,9 @@ pub(crate) mod tests {
         let _ = bridge.condition_probe.set(probe.clone());
         let actor = storage.controller_actor("c", "hands").await.unwrap();
         let repo = std::env::temp_dir().canonicalize().unwrap().display().to_string();
-        Rig { bridge, storage, rx, tracker, probe, actor, repo }
+        bridge.register_mcp_token("c", "hands", "rig-token");
+        let proof = bridge.mcp_token_proof("c", "hands", Some("rig-token"));
+        Rig { bridge, storage, rx, tracker, probe, actor, repo, proof }
     }
 
     pub(crate) async fn rig() -> Rig {
@@ -766,14 +853,10 @@ pub(crate) mod tests {
         r.bridge.condition_clock_offset_secs.fetch_add(secs, Ordering::SeqCst);
     }
 
-    fn ok() -> Result<()> {
-        Ok(())
-    }
-
     pub(crate) async fn register(r: &Rig, request_id: &str, condition: serde_json::Value, deadline: &str, every: Option<u64>, wake: bool) -> Result<ControlWatch> {
         let condition: Condition = serde_json::from_value(condition)?;
         r.bridge
-            .control_condition_watch_upsert(&r.storage, &r.actor, request_id, condition, Some(deadline.to_string()), every, wake, &ok, None)
+            .control_condition_watch_upsert(&r.storage, &r.actor, request_id, condition, Some(deadline.to_string()), every, wake, None, None)
             .await
     }
 
@@ -1077,7 +1160,7 @@ pub(crate) mod tests {
         let mine = register(&r, "same", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
         let theirs = r
             .bridge
-            .control_condition_watch_upsert(&r.storage, &other, "same", Condition::Time { at: ahead(&r, 600) }, Some(deadline.clone()), None, true, &ok, None)
+            .control_condition_watch_upsert(&r.storage, &other, "same", Condition::Time { at: ahead(&r, 600) }, Some(deadline.clone()), None, true, None, None)
             .await
             .unwrap();
         // An every-session watch of the other controller with every kind it may name.
@@ -1217,6 +1300,115 @@ pub(crate) mod tests {
         r.bridge.control_watch_ack(&r.storage, &r.actor, "e", end).await.unwrap();
         hold("e").await.unwrap();
         assert_eq!(r.storage.session_halt_hold("c").await.unwrap().map(|(_, w)| w), Some(e.id));
+    }
+
+    async fn control(r: &Rig, session: &str, request: serde_json::Value, proof: Option<&McpTokenProof>) -> Result<serde_json::Value> {
+        let request: super::super::application_control::AppControlRequest = serde_json::from_value(request)?;
+        r.bridge.app_control(session, "hands", request, proof).await.map(|reply| reply["result"].clone())
+    }
+
+    /// EYES `0b7789d9`: a registration refused before anything is saved
+    /// keeps its words (a path, a ref, a probe's error) to its owner: the
+    /// audit row is a condition watch's from its start, through the real
+    /// facade, read by two controllers.
+    #[tokio::test]
+    async fn a_refused_registrations_audit_is_its_owners_alone() {
+        let r = rig().await;
+        let deadline = ahead(&r, 3600);
+        let refused = control(&r, "c", json!({"action": "watch", "request_id": "secret", "deadline": deadline,
+            "condition": {"kind": "git_ref", "repo_path": "/private/nowhere/client-repo", "ref": "main"}}), r.proof.as_ref()).await;
+        assert!(format!("{:#}", refused.unwrap_err()).contains("client-repo"), "the owner is told");
+        let row = |rows: &serde_json::Value| rows["rows"].as_array().unwrap().iter().find(|a| a["operation"] == "watch").cloned().expect("the watch's audit row");
+        let theirs = row(&control(&r, "d", json!({"action": "audit"}), None).await.unwrap());
+        assert_eq!((theirs["outcome"].clone(), theirs["detail"].clone()), (json!("failed"), serde_json::Value::Null), "{theirs}");
+        assert!(theirs["detail_withheld"].is_string());
+        let mine = row(&control(&r, "c", json!({"action": "audit"}), None).await.unwrap());
+        assert!(mine["detail"].as_str().unwrap().contains("client-repo"), "{mine}");
+    }
+
+    /// EYES `ad83fac4`: a grant revoked while the registration's read is in
+    /// flight wins over the write — reread on the write's own connection.
+    #[tokio::test]
+    async fn a_grant_revoked_during_the_registrations_read_saves_nothing() {
+        let r = rig().await;
+        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+        let pool = r.storage.pool().clone();
+        *r.probe.during.lock().unwrap() = Some(Arc::new(move || {
+            let pool = pool.clone();
+            Box::pin(async move {
+                sqlx::query("UPDATE session_participants SET capabilities = '[]' WHERE session_id = 'c' AND slug = 'hands'").execute(&pool).await.unwrap();
+            })
+        }));
+        let refused = control(&r, "c", json!({"action": "watch", "request_id": "ref", "deadline": ahead(&r, 3600),
+            "condition": {"kind": "git_ref", "repo_path": r.repo, "ref": "main"}}), r.proof.as_ref()).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(watch(&r, "ref").await.is_none(), "nothing saved");
+    }
+
+    /// EYES `42a7f3b0`: the deadline bounds the observation, not only its
+    /// start — a probe that answers after it (met, or a third error) is
+    /// expired; a process watch's first look is never after its deadline.
+    #[tokio::test]
+    async fn an_answer_after_the_deadline_is_expired_and_a_first_look_keeps_to_it() {
+        let r = rig().await;
+        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+        let near = ahead(&r, 120);
+        register(&r, "late", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &near, Some(30), true).await.unwrap();
+        register(&r, "errs", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "other"}), &near, Some(30), true).await.unwrap_err();
+        r.probe.revs.lock().unwrap().insert("other".into(), "x".into());
+        register(&r, "errs", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "other"}), &near, Some(30), true).await.unwrap();
+        // Two errors inside the deadline for `errs`, none for `late` (not met).
+        for _ in 0..2 {
+            r.probe.errors.lock().unwrap().push_back("blip".into());
+            r.probe.errors.lock().unwrap().push_back("blip".into());
+            r.bridge.run_condition_pass().await;
+            shift(&r, 31);
+        }
+        // `late` moved, and the third read of each answers after the deadline.
+        r.probe.revs.lock().unwrap().insert("main".into(), "bbb".into());
+        let bridge = Arc::downgrade(&r.bridge);
+        *r.probe.during.lock().unwrap() = Some(Arc::new(move || {
+            if let Some(b) = bridge.upgrade() {
+                b.condition_clock_offset_secs.fetch_add(600, Ordering::SeqCst);
+            }
+            Box::pin(async {})
+        }));
+        r.probe.errors.lock().unwrap().push_back("blip".into());
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        let kind = |s: &str| ended.iter().find(|e| e.session_id == s).map(|e| e.kind.clone());
+        assert_eq!(kind("condition:late").as_deref(), Some("condition_expired"), "a met seen after the deadline proves nothing");
+        assert_eq!(kind("condition:errs").as_deref(), Some("condition_expired"), "a third error after the deadline is expired, not failed");
+        *r.probe.during.lock().unwrap() = None;
+        // A process watch whose deadline is nearer than every_secs looks at the deadline.
+        r.probe.procs.lock().unwrap().insert(7, Some("1.0".into()));
+        let soon = ahead(&r, 60);
+        let p = register(&r, "p", json!({"kind": "process", "pid": 7}), &soon, Some(600), true).await.unwrap();
+        assert_eq!(p.next_check_at.as_deref(), Some(soon.as_str()));
+    }
+
+    /// EYES `93f7ecb0` and the digest's hold: `since`'s default mark is a
+    /// watch's cursor only for a session that watch covers — a wildcard
+    /// watch skips controller sessions — and `held_for` is said only while
+    /// the holder can still wake.
+    #[tokio::test]
+    async fn since_marks_only_what_a_watch_covers_and_names_a_live_hold() {
+        use super::super::control_since::SinceFrom;
+        let r = rig().await;
+        for _ in 0..3 {
+            r.storage.insert_control_event(&NewControlEvent { session_id: "d".into(), kind: "activity".into(), ..Default::default() }).await.unwrap();
+        }
+        // A wildcard watch registered after them: its cursor is past them.
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, "all", None, None, false).await.unwrap();
+        let read = r.bridge.control_since(&r.storage, &r.actor, "d", SinceFrom::Default).await.unwrap();
+        assert_eq!((read["mark"]["source"].clone(), read["events"]["activity"].clone()), (json!("last_100"), json!(3)), "d holds a controller: not the wildcard's");
+        let read = r.bridge.control_since(&r.storage, &r.actor, "t", SinceFrom::Default).await.unwrap();
+        assert_eq!(read["mark"]["source"], json!("watch:all"), "t is covered");
+        let at = ahead(&r, 600);
+        register(&r, "ci", json!({"kind": "time", "at": at}), &ahead(&r, 3600), None, true).await.unwrap();
+        r.bridge.halt_for_watch("c", "hands", "CI".into(), "ci", None).await.unwrap();
+        assert_eq!(r.bridge.control_since(&r.storage, &r.actor, "c", SinceFrom::Id(0)).await.unwrap()["halt"]["held_for"], json!("ci"));
+        register(&r, "ci", json!({"kind": "time", "at": at}), &ahead(&r, 3600), None, false).await.unwrap_err();
     }
 
     /// A pending condition watch survives a restart: a new bridge on the same

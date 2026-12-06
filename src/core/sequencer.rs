@@ -2572,6 +2572,16 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                 release_ring(&deps, &mut rx, &mut state, mentions, restarts_rotation, answers_for).await;
             }
             SequencerCommand::HostWake { participant_id, watch_id, pending, attempt } => {
+                // A held halt's release (B3.2) left its handoff for this
+                // wake: the ring's now, ended at the next iteration's top —
+                // after the deal below, or at once when nothing is dealt.
+                if let Some(bridge) = &deps.bridge {
+                    if let Some(token) = bridge.take_watch_handoff(&deps.session_id, watch_id, pending) {
+                        if let Some(old) = state.halt_handoff.replace(token) {
+                            bridge.end_halt_handoff(&deps.session_id, old);
+                        }
+                    }
+                }
                 // The wake as the bridge claimed it, read now: a watch removed,
                 // acknowledged, disabled or re-armed since, a claim handed back
                 // or already delivered, or a wake for the wrong participant,

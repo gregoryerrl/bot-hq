@@ -134,15 +134,15 @@ impl SignalingBridge {
                 (id, "since_at".to_string(), Some(at))
             }
             SinceFrom::Default => {
+                // A watch's cursor marks the session only when that watch
+                // covers it, by the predicate its matching uses: a wildcard
+                // watch skips sessions holding a controller.
+                let controllers = storage.controller_sessions_open().await?;
                 let watch = storage
                     .control_watches_for(actor.participant_id)
                     .await?
                     .into_iter()
-                    .filter(|w| w.condition.is_none())
-                    .filter(|w| match &w.targets {
-                        Some(targets) => targets.iter().any(|t| t == session_id),
-                        None => session_id != actor.session_id,
-                    })
+                    .filter(|w| super::control_watches::watch_covers_session(w, session_id, &controllers))
                     .min_by_key(|w| w.cursor);
                 match watch {
                     Some(w) => (w.cursor.min(frontier), format!("watch:{}", w.request_id), None),
@@ -181,7 +181,9 @@ impl SignalingBridge {
                 }
                 if let (Some(id), Some((held, watch))) = (&halt.halt_id, storage.session_halt_hold(session_id).await?) {
                     if *id == held {
-                        if let Some(watch) = storage.control_watch_by_id(watch).await? {
+                        // As admission reads it: a holder gone or no longer
+                        // waking holds nothing.
+                        if let Some(watch) = storage.control_watch_by_id(watch).await?.filter(|w| w.wake) {
                             shown["held_for"] = json!(watch.request_id);
                         }
                     }

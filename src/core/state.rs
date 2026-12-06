@@ -552,6 +552,12 @@ impl AppState {
             .unwrap_or(false)
     }
 
+    /// Whether a start holds (or queues on) the spawn gate now.
+    #[cfg(test)]
+    pub(crate) fn spawn_gate_held_for_tests(&self) -> bool {
+        self.spawn_gate.try_lock().is_err()
+    }
+
     pub(crate) fn lifecycle_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.lifecycle_locks.lock().unwrap_or_else(|p| p.into_inner());
         locks.retain(|_, lock| lock.strong_count() > 0);
@@ -600,7 +606,16 @@ impl AppState {
     /// Idempotent — safe to call repeatedly.
     /// Logs and returns Err if spawn fails, but does NOT poison the AppState.
     pub async fn ensure_session_started(&self, session_id: &str) -> Result<()> {
-        self.ensure_session_started_inner(session_id, None, false).await
+        self.ensure_session_started_inner(session_id, None, false, None).await
+    }
+
+    /// [`Self::ensure_session_started`] for a start the HOST decided on
+    /// someone's behalf (a condition watch's dormant controller, Stage B item
+    /// 3): `recheck` runs once the startup and lifecycle locks are held, so
+    /// what made the start owed — and may have changed while it queued (an
+    /// unwatch, a revoked grant) — is read again before anything spawns.
+    pub(crate) async fn ensure_session_started_rechecked(&self, session_id: &str, recheck: &(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)) -> Result<()> {
+        self.ensure_session_started_inner(session_id, None, false, Some(recheck)).await
     }
 
     async fn spawn_existing_for_start(&self, session_id: &str) -> Result<SessionHandle> {
@@ -621,10 +636,10 @@ impl AppState {
     pub(crate) fn start_gate_is_held(&self) -> bool { self.spawn_gate.try_lock().is_err() }
 
     pub(crate) async fn ensure_session_started_controlled(&self, session_id: &str, claim: &crate::signaling::ControlClaim) -> Result<()> {
-        self.ensure_session_started_inner(session_id, Some(claim), false).await
+        self.ensure_session_started_inner(session_id, Some(claim), false, None).await
     }
 
-    async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool) -> Result<()> {
+    async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool, recheck: Option<&(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)>) -> Result<()> {
         let _admission = self.bridge.restart_barrier.admit()?;
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
         // Fast path: already running AND healthy. A handle whose supervisor has
@@ -645,6 +660,8 @@ impl AppState {
         let _lifecycle = lifecycle.lock().await;
         // A controller may have waited behind another startup/lifecycle action.
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
+        // So may a start the host decided on: what owed it is read again here.
+        if let Some(recheck) = recheck { recheck().await?; }
         let mut retired_handle = None;
         {
             let mut sessions = self.sessions.lock().await;
@@ -2059,7 +2076,7 @@ impl AppState {
                         attempt = attempts,
                         "session stale on broadcast; respawning before delivery"
                     );
-                    self.ensure_session_started_inner(session_id, claim, true).await?;
+                    self.ensure_session_started_inner(session_id, claim, true, None).await?;
                 }
             }
         };
@@ -4034,7 +4051,7 @@ mod tests {
 
         // ensure_session_started: read inside the re-check, under the sessions
         // lock taken beneath the spawn gate.
-        assert!(body_of("ensure_session_started").contains("self.ensure_session_started_inner(session_id, None, false)"), "the human entry must use the shared guarded body");
+        assert!(body_of("ensure_session_started").contains("self.ensure_session_started_inner(session_id, None, false, None)"), "the human entry must use the shared guarded body");
         let es = body_of("ensure_session_started_inner");
         let gate = es
             .find("self.spawn_gate.lock().await")

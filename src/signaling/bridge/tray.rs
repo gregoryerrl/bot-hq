@@ -2967,6 +2967,22 @@ impl SignalingBridge {
         token
     }
 
+    /// A held halt's release (B3.2): the handoff the holder's wake began
+    /// before its clear, left for the ring that takes its `HostWake`.
+    pub(crate) fn park_watch_handoff(&self, session_id: &str, watch_id: i64, pending: i64, token: u64) {
+        let replaced = self.watch_handoffs.lock().unwrap_or_else(|p| p.into_inner()).insert((session_id.to_string(), watch_id, pending), token);
+        if let Some(old) = replaced {
+            self.end_halt_handoff(session_id, old);
+        }
+    }
+
+    /// The ring's side of [`Self::park_watch_handoff`]: the handoff of this
+    /// wake, now the ring's to end after its deal (or at once if it deals
+    /// nothing).
+    pub(crate) fn take_watch_handoff(&self, session_id: &str, watch_id: i64, pending: i64) -> Option<u64> {
+        self.watch_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(&(session_id.to_string(), watch_id, pending))
+    }
+
     /// End the handoff `token` began; another owner's handoff stands.
     pub(crate) fn end_halt_handoff(&self, session_id: &str, token: u64) {
         let mut handoffs = self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner());

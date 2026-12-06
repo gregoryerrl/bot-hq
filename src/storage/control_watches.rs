@@ -280,23 +280,20 @@ impl Storage {
     /// condition, an ended one — is refused: unwatch first. The cap counts
     /// both kinds and binds new rows only.
     pub async fn upsert_condition_watch(&self, w: &NewConditionWatch<'_>) -> Result<ControlWatch> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let watch = Self::upsert_condition_watch_on(&mut tx, w).await?;
+        tx.commit().await?;
+        Ok(watch)
+    }
+
+    /// [`Self::upsert_condition_watch`] on a connection the caller holds —
+    /// the registration's `BEGIN IMMEDIATE` transaction, in which the
+    /// controller's grant was just reverified (B3.1).
+    pub async fn upsert_condition_watch_on(conn: &mut sqlx::SqliteConnection, w: &NewConditionWatch<'_>) -> Result<ControlWatch> {
         let condition = serde_json::to_string(w.condition)?;
         let base = serde_json::to_string(w.base)?;
         let now = now_utc();
-        let retry = || {
-            sqlx::query(
-                "UPDATE control_watches SET wake = ?, updated_at = ? \
-                 WHERE participant_id = ? AND request_id = ? AND condition = ? AND every_secs = ? AND deadline = ? AND ended IS NULL",
-            )
-            .bind(w.wake as i64)
-            .bind(&now)
-            .bind(w.participant_id)
-            .bind(w.request_id)
-            .bind(&condition)
-            .bind(w.every_secs)
-            .bind(w.deadline)
-        };
-        if retry().execute(&self.pool).await.context("saving a condition watch")?.rows_affected() == 0 {
+        if retry_condition_on(&mut *conn, w, &condition, &now).await? == 0 {
             let inserted = sqlx::query(
                 "INSERT INTO control_watches (session_id, participant_id, slug, request_id, targets, kinds, wake, cursor, created_at, updated_at, \
                  condition, condition_base, every_secs, deadline, next_check_at) \
@@ -321,28 +318,30 @@ impl Storage {
             .bind(MAX_WATCHES_PER_CONTROLLER as i64)
             .bind(w.participant_id)
             .bind(w.request_id)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .context("saving a condition watch")?
             .rows_affected();
             if inserted == 0 {
-                match self.control_watch(w.participant_id, w.request_id).await? {
+                match read_watch_on(&mut *conn, w.participant_id, w.request_id).await? {
                     None => anyhow::bail!("a controller holds at most {MAX_WATCHES_PER_CONTROLLER} watches, event and condition watches together; unwatch one first"),
                     Some(existing) => {
-                        // A concurrent create of this same request is this call's retry.
-                        if retry().execute(&self.pool).await.context("saving a condition watch")?.rows_affected() == 0 {
-                            let what = match (&existing.condition, &existing.ended) {
-                                (None, _) => "an event watch".to_string(),
-                                (Some(_), Some(ended)) => format!("a condition watch that has ended ({ended})"),
-                                (Some(_), None) => "a condition watch with another condition, interval or deadline".to_string(),
-                            };
-                            anyhow::bail!("watch {} is {what}: an id names one watch; unwatch it first", w.request_id);
-                        }
+                        let what = match (&existing.condition, &existing.ended) {
+                            (None, _) => "an event watch".to_string(),
+                            (Some(_), Some(ended)) => format!("a condition watch that has ended ({ended})"),
+                            (Some(_), None) => "a condition watch with another condition, interval or deadline".to_string(),
+                        };
+                        anyhow::bail!("watch {} is {what}: an id names one watch; unwatch it first", w.request_id);
                     }
                 }
             }
         }
-        self.control_watch(w.participant_id, w.request_id).await?.context("the watch just saved is missing")
+        read_watch_on(&mut *conn, w.participant_id, w.request_id).await?.context("the watch just saved is missing")
+    }
+
+    /// The newest journal id, read on the caller's connection.
+    pub async fn max_control_event_id_on(conn: &mut sqlx::SqliteConnection) -> Result<i64> {
+        Ok(sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(id) FROM control_events").fetch_one(&mut *conn).await?.unwrap_or(0))
     }
 
     /// The condition watches due for a check at `now`, `time` ones first (no
@@ -997,4 +996,34 @@ mod tests {
         assert!(s.session_halt("c").await.unwrap().is_none());
         assert!(ATTENTION_KINDS.iter().all(|k| WATCHABLE_KINDS.contains(k)));
     }
+}
+
+/// One watch by its owner and id, on the caller's connection.
+async fn read_watch_on(conn: &mut sqlx::SqliteConnection, participant_id: i64, request_id: &str) -> Result<Option<ControlWatch>> {
+    let row: Option<WatchRow> = sqlx::query_as(&format!("SELECT {COLS} FROM control_watches WHERE participant_id = ? AND request_id = ?"))
+        .bind(participant_id)
+        .bind(request_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    row.map(ControlWatch::try_from).transpose()
+}
+
+/// A condition watch's registration asked again unchanged: only `wake`
+/// follows it. The rows it touched (0: not a retry).
+async fn retry_condition_on(conn: &mut sqlx::SqliteConnection, w: &NewConditionWatch<'_>, condition: &str, now: &str) -> Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE control_watches SET wake = ?, updated_at = ? \
+         WHERE participant_id = ? AND request_id = ? AND condition = ? AND every_secs = ? AND deadline = ? AND ended IS NULL",
+    )
+    .bind(w.wake as i64)
+    .bind(now)
+    .bind(w.participant_id)
+    .bind(w.request_id)
+    .bind(condition)
+    .bind(w.every_secs)
+    .bind(w.deadline)
+    .execute(&mut *conn)
+    .await
+    .context("saving a condition watch")?
+    .rows_affected())
 }

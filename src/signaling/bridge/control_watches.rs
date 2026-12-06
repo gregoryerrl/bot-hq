@@ -108,16 +108,25 @@ pub fn watch_matches(watch: &ControlWatch, event: &ControlEvent, controller_sess
     {
         return false;
     }
-    let target_ok = match &watch.targets {
-        Some(targets) => targets.iter().any(|t| *t == event.session_id),
-        None => !controller_sessions.iter().any(|s| *s == event.session_id),
-    };
-    if !target_ok {
+    if !watch_covers_session(watch, &event.session_id, controller_sessions) {
         return false;
     }
     match &watch.kinds {
         Some(kinds) => kinds.iter().any(|k| *k == event.kind),
         None => default_kind_matches(&event.kind, event.detail.as_deref()),
+    }
+}
+
+/// Whether an event watch's targets cover `session`: named, or — with no
+/// targets — any session but its own and those holding a controller. The
+/// one predicate `watch_matches` and `since`'s default mark share.
+pub fn watch_covers_session(watch: &ControlWatch, session: &str, controller_sessions: &[String]) -> bool {
+    if watch.condition.is_some() || session == watch.session_id {
+        return false;
+    }
+    match &watch.targets {
+        Some(targets) => targets.iter().any(|t| t == session),
+        None => !controller_sessions.iter().any(|s| s == session),
     }
 }
 
@@ -156,6 +165,7 @@ type Barrier = Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output 
 enum BarrierPoint {
     AfterNotice,
     BeforeClear,
+    AfterClear,
 }
 
 /// Why a fire did not happen now — pending stays, or the watch is gone.
@@ -650,6 +660,22 @@ impl WatchEngine {
         };
         let audit = storage.start_control_audit(&actor, Some(&watch.session_id), "watch_wake").await.ok();
         self.barrier_step(BarrierPoint::BeforeClear).await;
+        // B3.2: the holder's own wake releasing its held halt begins a halt
+        // handoff BEFORE the clear, as a temporary halt's or a restart's wake
+        // does: another watch never sees the empty slot ahead of this wake's
+        // deal. The ring takes it with the `HostWake` and ends it after.
+        let handoff = match &halt {
+            DecidedHalt::Id(id) => match storage.session_halt_hold(&watch.session_id).await {
+                Ok(Some((held, holder))) if held == *id && holder == watch.id => Some(bridge.begin_halt_handoff(&watch.session_id)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let end_handoff = || {
+            if let Some(token) = handoff {
+                bridge.end_halt_handoff(&watch.session_id, token);
+            }
+        };
         // The halt: by id, or by its whole observed legacy slot, so a newer
         // halt is never cleared by this decision — and when the clear finds a
         // newer one, the release does not happen.
@@ -662,6 +688,7 @@ impl WatchEngine {
             None => false,
             Some(Ok(true)) => true,
             Some(Ok(false)) => {
+                end_handoff();
                 let _ = storage.unclaim_control_watch_wake(watch.id, pending, attempt.as_deref()).await;
                 if let Some(audit) = audit {
                     let _ = storage.finish_control_audit(audit, Some("withheld: a newer halt stands")).await;
@@ -669,17 +696,24 @@ impl WatchEngine {
                 return FireOutcome::Deferred("newer halt");
             }
             Some(Err(_)) => {
+                end_handoff();
                 let _ = storage.unclaim_control_watch_wake(watch.id, pending, attempt.as_deref()).await;
                 return FireOutcome::Deferred("halt clear failed");
             }
         };
+        #[cfg(test)]
+        self.barrier_step(BarrierPoint::AfterClear).await;
         if cleared {
             bridge.notify_halts_cleared(watch.session_id.clone());
         }
         let Some(ring) = bridge.session_ring(&watch.session_id).await else {
+            end_handoff();
             let _ = storage.unclaim_control_watch_wake(watch.id, pending, attempt.as_deref()).await;
             return FireOutcome::Deferred("no ring");
         };
+        if let Some(token) = handoff {
+            bridge.park_watch_handoff(&watch.session_id, watch.id, pending, token);
+        }
         bridge.clear_session_awaiting(&watch.session_id).await;
         // Never a `UserMessage`: a `HostWake` is dropped under Pause, admitted
         // only against the ring's own idle/halt/gate state AND the watch's
@@ -700,6 +734,9 @@ impl WatchEngine {
             // written), the attempt's lease is dropped, and the next retry
             // releases.
             tracing::warn!(watch = watch.id, "the ring did not take the wake; retrying later");
+            if let Some(token) = bridge.take_watch_handoff(&watch.session_id, watch.id, pending) {
+                bridge.end_halt_handoff(&watch.session_id, token);
+            }
             let _ = storage.release_wake_attempt(watch.id, pending).await;
             if let Some(audit) = audit {
                 let _ = storage.finish_control_audit(audit, Some("the ring did not take the wake")).await;
@@ -1062,7 +1099,13 @@ mod tests {
                     if let Some(notice) = storage.wake_notice_message_id(&watch, pending).await.unwrap() {
                         storage.commit_delivery(participant_id, &[(notice, None)]).await.unwrap();
                     }
+                    // The ring takes a held release's handoff with the wake
+                    // and ends it after its deal.
+                    let handoff = bridge.take_watch_handoff(session, watch_id, pending);
                     bridge.watch_wake_consumed(session, watch_id, pending).await;
+                    if let Some(token) = handoff {
+                        bridge.end_halt_handoff(session, token);
+                    }
                     wakes.push((participant_id, watch_id, pending));
                 }
                 SequencerCommand::UserMessage { .. } => panic!("a watch wake is never a UserMessage (a fresh one releases a Pause)"),
@@ -1997,5 +2040,48 @@ mod tests {
         assert!(drain(&mut r.rx).iter().all(|c| !matches!(c, SequencerCommand::HostWake { .. })), "nothing released on an unknown receipt");
         let w3 = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap();
         assert_eq!((w3.woke_for, w3.wake_delivered_at.clone()), (Some(pending), None), "the claim stays, recoverable: {w3:?}");
+    }
+
+    /// EYES `e7039bd8`: the holder's wake releasing its held halt hands off
+    /// through its own delivery. Another watch's pending event, looked at in
+    /// the window after the clear and before the ring's deal, waits for the
+    /// handoff — it never rides the empty slot ahead of the holder's turn.
+    #[tokio::test]
+    async fn a_held_halts_release_is_never_overtaken_by_another_watch() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let holder = r.bridge.control_watch_upsert(&r.storage, &actor, "h", Some(vec!["t".into()]), Some(vec!["health".into()]), true).await.unwrap();
+        r.bridge.control_watch_upsert(&r.storage, &actor, "e", Some(vec!["t".into()]), Some(vec!["decision_pending".into()]), true).await.unwrap();
+        r.bridge.halt_for_watch("c", "hands", "waiting on t's health".into(), "h", None).await.unwrap();
+        drain(&mut r.rx);
+        let event = |kind: &str, detail: Option<&str>| NewControlEvent { session_id: "t".into(), kind: kind.into(), detail: detail.map(Into::into), ..Default::default() };
+        r.storage.insert_control_event(&event("decision_pending", None)).await.unwrap();
+        r.bridge.retry_all_watches().await;
+        let e = r.storage.control_watch(r.hands, "e").await.unwrap().unwrap();
+        assert!(e.pending_since.is_some() && e.woke_for.is_none(), "held: e waits: {e:?}");
+        r.storage.insert_control_event(&event("health", Some("dead"))).await.unwrap();
+        // Between the holder's clear and its deal, a full retry runs.
+        let engine = r.journal.watches();
+        let (bridge_b, storage_b, hands) = (Arc::clone(&r.bridge), r.storage.clone(), r.hands);
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_b = Arc::clone(&seen);
+        *engine.barrier.lock().await = Some((BarrierPoint::AfterClear, Box::new(move || {
+            let (b, s, seen) = (Arc::clone(&bridge_b), storage_b.clone(), Arc::clone(&seen_b));
+            Box::pin(async move {
+                b.retry_all_watches().await;
+                *seen.lock().unwrap() = Some(s.control_watch(hands, "e").await.unwrap().unwrap().woke_for);
+            })
+        })));
+        assert_eq!(engine.try_fire(&r.bridge, &r.storage, holder.id).await, FireOutcome::NothingPending, "not armed yet");
+        engine.rearm_all(&r.bridge, &r.storage).await;
+        *engine.barrier.lock().await = None;
+        assert_eq!(*seen.lock().unwrap(), Some(None), "the competitor was not claimed in the window");
+        assert!(r.storage.session_halt("c").await.unwrap().is_none(), "the holder released its halt");
+        let wakes = pump(&r.bridge, "c", &mut r.rx).await;
+        assert_eq!(wakes.iter().map(|w| w.1).collect::<Vec<_>>(), [holder.id], "the holder's wake alone was dealt");
+        assert!(!r.bridge.halt_handoff_in_flight("c"), "the deal ended the handoff");
+        // After the deal, the competitor is free.
+        r.bridge.retry_all_watches().await;
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);
     }
 }

@@ -1202,21 +1202,31 @@ migration 0119). `watch` with a `condition` in place of `sessions`/`kinds` —
 `every_secs` (default 60; 30–3600, at least 60 for `ci_run`; `wake` defaults to
 true). Registration validates, reads the baseline once (the ref's commit, the
 path's stat, the process's start time; `ci_run` resolves the GitHub repository
-from the checkout's origin) and refuses what it cannot read, rechecks the
-controller's claim immediately before the write, and stores the normalized
+from the checkout's origin) and refuses what it cannot read, and writes inside
+one `BEGIN IMMEDIATE` transaction that rereads the controller's grant on that
+connection (`ControlClaim::reverify_on`) and checks token, runtime and Pause,
+then stores the normalized
 condition, its baseline and `next_check_at` on the watch row; the cap of 8 per
 controller counts event and condition watches together and is enforced inside
 the INSERT. Nothing the controller passes runs as a command: the host builds
 the argv (`gh run view <id> --repo <owner/name> --json …`, `git rev-parse
 --verify --quiet <ref>^{commit}`, refs starting with `-` refused) behind the
-`ConditionProbe` trait. The scheduler tick (10 s) starts one pass at a time
-(`spawn_condition_pass`; time watches first, so no `gh` delays them), each due
-row read with a fresh clock: a lost grant drops the watch; a `time` watch is met
-whenever `now ≥ at` (however late it is seen); any other kind past its deadline
-is expired without a probe; else a probe answers met, not met (next check
-`min(now + every_secs, deadline)`) or an error — retried, `probe_errors`
+`ConditionProbe` trait. The audit row's detail names the request id and the
+condition's kind before anything is validated or read, so a refused
+registration's words (a path, a ref, a probe's error) are its owner's alone;
+when that mark cannot be written nothing is read or saved. The scheduler tick
+(10 s) starts one pass at a time (`spawn_condition_pass`): the due time watches
+first, then each other due row, with the time watches that came due during a
+probe checked again after it (a time watch waits behind at most one probe, its
+own timeout bounded at 30 s for `gh`, 10 s for `git`), each row read with a
+fresh clock: a lost grant drops the watch; a `time` watch is met whenever
+`now ≥ at` (however late it is seen); any other kind past its deadline is
+expired without a probe; else a probe, bounded by the time left to the
+deadline, answers met, not met (next check `min(now + every_secs, deadline)`;
+a process watch's first check too) or an error — retried, `probe_errors`
 counted, `condition_failed` after three in a row ("3 consecutive probe errors;
-last: <line>"), reset by an answer. The ending is ONE journal row (kinds
+last: <line>"), reset by an answer. A probe still running at the deadline, or
+any answer read after it, ends the watch `condition_expired`. The ending is ONE journal row (kinds
 `condition_met` / `condition_expired` / `condition_failed`, session id
 `condition:<request_id>`, `ref_id` `<watch id>:<owner participant id>`,
 `source_session` the controller's), written in one transaction with the row's
@@ -1227,9 +1237,13 @@ row, the kinds cannot be named in `kinds`, and `events` / `audit` show a
 condition's row and reads to its owner only. The `ack` that covers
 `ended_event` removes the watch (`removed: true`); `unwatch` removes one at any
 time and journals nothing. An ending whose controller session runs no ring
-starts that session (`ensure_session_started`), rechecking the row, the grant
-and Pause, at most once a minute per watch for 30 minutes after the ending;
-the boot respawn counts an undelivered ending as attention.
+starts that session, at most once a minute per SESSION (however many of its
+watches ended) for 30 minutes after the newest such ending: the pass checks
+the rows, the grant and Pause, and `AppState::ensure_session_started_rechecked`
+reads what owed the start again once it holds the spawn gate and the session's
+lifecycle lock (`dormant_start_owed`), so an unwatch, an ack or a revoked grant
+while it queued starts nothing. The boot respawn counts an undelivered ending
+as attention.
 
 **A halt held for one watch** (`hold_for`, B3.2). `halt` / `mark_awaiting_user`
 with `hold_for: <request_id>` declare the halt and its hold in one statement
@@ -1239,7 +1253,12 @@ wakes, and is not holding a delivered wake it has not acknowledged (it could
 never wake again; refused until the `ack`). Admission, after the restart link
 (#190), defers every other watch's wake (`Deferred("held for a watch")`) while
 the slot's `halt_id` is the held one and the holder still exists and wakes; the
-holder's own wake releases the halt by id. Any newer declaration voids the hold
+holder's own wake releases the halt by id. That release begins a halt handoff
+before the clear, as a temporary halt's wake does; it is parked for the ring
+(`park_watch_handoff`) with the `HostWake`, and the ring takes it
+(`take_watch_handoff`) and ends it after its deal — so no other watch's wake
+admitted in between rides the emptied slot ahead of the holder's turn. Any
+newer declaration voids the hold
 without touching the column, as do the holder's removal or `wake: false`.
 `hold_for` beside `restart_id` is refused.
 
@@ -1247,7 +1266,9 @@ without touching the column, as do the holder's removal or `wake: false`.
 {session_id | native:<project>, since_id? | since_at?}` — a read, nothing
 moved, result at most 4096 bytes serialized. The mark: `since_id`; else the
 last journal id before `since_at`; else the lowest cursor of the caller's event
-watches covering the session (`source: "watch:<request_id>"`); else before the
+watches covering the session by the predicate `watch_matches` uses
+(`watch_covers_session`: named targets, or every session but the watch's own
+and controller sessions; `source: "watch:<request_id>"`); else before the
 session's 100th-newest journal row (`last_100`). The journal's newest id `F` is
 read once, first; every journal part covers `(mark, F]` and `next_since_id` is
 `F`. Shape (classic): `session_id`, `mark {since_id, at, source}`,
