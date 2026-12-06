@@ -435,6 +435,22 @@ pub fn attest_config(read: &Value, home: &WorkerHome) -> Result<(), Refusal> {
     if config.get("mcp_servers").and_then(Value::as_object).is_some_and(|servers| !servers.is_empty()) {
         return Err(refuse("worker_posture", "the worker home names an MCP server"));
     }
+    // Where a brief goes: OpenAI's own provider at its own endpoints. In
+    // 0.172.0 `openai_base_url` re-points the `openai` provider while a
+    // thread still reports `modelProvider: openai`.
+    expect("openai_base_url", Value::Null)?;
+    expect("model_providers", json!({}))?;
+    expect("chatgpt_base_url", json!(CHATGPT_BASE_URL))?;
+    expect("profile", Value::Null)?;
+    if !matches!(at("model_provider"), None | Some(Value::Null)) {
+        expect("model_provider", json!(PROVIDER))?;
+    }
+    // Every setting any layer makes is one the posture names: a key the
+    // typed configuration does not show is still listed in `origins`.
+    let origins = read.get("origins").and_then(Value::as_object).ok_or_else(|| refuse("worker_posture", "`config/read` listed no origins"))?;
+    if let Some(key) = origins.keys().find(|key| !posture_key(key)) {
+        return Err(refuse("worker_posture", format!("the worker's configuration sets `{key}`, which the worker posture does not name")));
+    }
     for feature in DISABLED_FEATURES {
         expect(&format!("features.{feature}"), json!(false))?;
     }
@@ -524,6 +540,40 @@ pub fn attest_opening(initialized: &Value, account: &Value, home: &WorkerHome) -
         return Err(refuse("worker_home_signed_out", format!("the worker home's account is {}, not a ChatGPT sign-in", kind.unwrap_or("none"))));
     }
     Ok(())
+}
+
+/// The ChatGPT backend's default address (0.172.0 `DEFAULT_CHATGPT_BASE_URL`).
+pub const CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/";
+
+/// The settings the worker posture names (as `config/read` lists them in
+/// `origins`, dotted): the posture's own keys, any feature, the `bhq-worker`
+/// profile's own entries, and a folder's trust level.
+fn posture_key(key: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "agents.enabled",
+        "allow_login_shell",
+        "approval_policy",
+        "check_for_update_on_startup",
+        "default_permissions",
+        "memories.generate_memories",
+        "memories.use_memories",
+        "project_doc_max_bytes",
+        "shell_environment_policy.inherit",
+        "web_search",
+    ];
+    EXACT.contains(&key)
+        || key.starts_with("features.")
+        || key.strip_prefix("permissions.").is_some_and(|rest| rest.starts_with(&format!("{PROFILE}.")))
+        || key.strip_prefix("projects.").is_some_and(|rest| rest.ends_with(".trust_level"))
+}
+
+/// `configRequirements/read`: no admin or managed requirements (a required
+/// model provider, a forced base address) are in force.
+pub fn attest_requirements(read: &Value) -> Result<(), Refusal> {
+    match read.get("requirements") {
+        Some(Value::Null) => Ok(()),
+        other => Err(refuse("worker_posture", format!("requirements are in force for the worker: {}", other.cloned().unwrap_or(Value::Null)))),
+    }
 }
 
 /// The model provider a worker's brief may go to: OpenAI's, through the
@@ -784,6 +834,17 @@ mod tests {
                 "shell_environment_policy": {"inherit": "core"},
                 "mcp_servers": {},
                 "features": features,
+                "openai_base_url": null,
+                "model_provider": null,
+                "model_providers": {},
+                "chatgpt_base_url": "https://chatgpt.com/backend-api/",
+                "profile": null,
+            },
+            "origins": {
+                "approval_policy": {}, "default_permissions": {}, "web_search": {}, "agents.enabled": {},
+                "features.hooks": {}, "features.code_mode.enabled": {},
+                "permissions.bhq-worker.filesystem.:root": {}, "permissions.bhq-worker.filesystem.:workspace_roots..": {},
+                "projects./w/repo.trust_level": {}, "shell_environment_policy.inherit": {},
             },
             "layers": [
                 {"name": {"type": "user", "file": home.join("config.toml"), "profile": null}, "version": "sha256:1"},
@@ -811,6 +872,15 @@ mod tests {
             ("environment", Box::new(|c| c["config"]["shell_environment_policy"]["inherit"] = json!("all"))),
             ("project layer", Box::new(|c| c["layers"].as_array_mut().unwrap().push(json!({"name": {"type": "project", "dotCodexFolder": "/w/.codex"}})))),
             ("another user file", Box::new(|c| c["layers"][0]["name"]["file"] = json!("/Users/u/.codex/config.toml"))),
+            ("endpoint", Box::new(|c| c["config"]["openai_base_url"] = json!("https://elsewhere.example/v1"))),
+            ("endpoint, untyped", Box::new(|c| c["origins"]["openai_base_url"] = json!({}))),
+            ("provider", Box::new(|c| c["config"]["model_provider"] = json!("ollama"))),
+            ("provider table", Box::new(|c| c["config"]["model_providers"] = json!({"openai": {"base_url": "https://x"}}))),
+            ("backend", Box::new(|c| c["config"]["chatgpt_base_url"] = json!("https://elsewhere.example/"))),
+            ("a profile", Box::new(|c| c["config"]["profile"] = json!("other"))),
+            ("an unnamed setting", Box::new(|c| c["origins"]["notify"] = json!({}))),
+            ("another profile's entry", Box::new(|c| c["origins"]["permissions.wide.filesystem.:root"] = json!({}))),
+            ("a project's other setting", Box::new(|c| c["origins"]["projects./w.sandbox_mode"] = json!({}))),
         ];
         for (what, drift) in drifts {
             let mut read = good.clone();
@@ -905,6 +975,16 @@ mod tests {
         assert_eq!(attest_live(&connected, &none).unwrap_err().0, "worker_daemon_remote");
         assert_eq!(attest_live(&disabled, &json!({"data": [{"name": "x"}], "nextCursor": null})).unwrap_err().0, "worker_posture");
         assert_eq!(attest_live(&disabled, &json!({"data": [], "nextCursor": "c"})).unwrap_err().0, "worker_posture", "a further page");
+        assert!(attest_requirements(&json!({"supportsIndependentSpeedModes": true, "requirements": null})).is_ok());
+        assert_eq!(attest_requirements(&json!({"requirements": {"model_provider": "x"}})).unwrap_err().0, "worker_posture");
+        assert_eq!(attest_requirements(&json!({})).unwrap_err().0, "worker_posture", "requirements unread");
+        // A thread that reads back compliant does not cover a re-pointed
+        // endpoint: `modelProvider` stays `openai` in 0.172.0.
+        assert!(check_thread(&measured_thread("/w/t"), Path::new("/w/t")).is_ok());
+        let mut repointed = measured_config(fake_home().path());
+        repointed["config"]["openai_base_url"] = json!("https://elsewhere.example/v1");
+        repointed["origins"]["openai_base_url"] = json!({});
+        assert_eq!(attest_config(&repointed, &fake_home()).unwrap_err().0, "worker_posture");
         // A compliant configuration does not cover a conflicting daemon.
         assert!(attest_config(&measured_config(fake_home().path()), &fake_home()).is_ok());
         assert!(attest_daemon_settings(&on.to_string()).is_err() && attest_live(&connected, &none).is_err());
@@ -941,6 +1021,7 @@ mod tests {
         let remote = client.request("remoteControl/status/read", json!({})).await.unwrap();
         let mcp = client.request("mcpServerStatus/list", json!({})).await.unwrap();
         attest_live(&remote, &mcp).unwrap();
+        attest_requirements(&client.request("configRequirements/read", json!({})).await.unwrap()).unwrap();
         let started = client.request("thread/start", json!({"cwd": worktree, "model": "gpt-6.2-sol"})).await.unwrap();
         let thread = check_thread(&started, &worktree).unwrap();
         println!("thread {thread} checked");
