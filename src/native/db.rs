@@ -2204,15 +2204,20 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         pool.close().await;
     }
 
-    /// Every row of every table, as text, for a before-and-after comparison.
+    /// Every row of `table`, each value of each named column `quote`d (its
+    /// type and its value), for a before-and-after comparison.
+    /// (`json_array(*)` is no help here: SQLite reads it as no arguments.)
+    async fn rows_of(pool: &SqlitePool, table: &str, columns: &[String]) -> Vec<String> {
+        let values = columns.iter().map(|c| format!("quote(\"{c}\")")).collect::<Vec<_>>().join(" || '|' || ");
+        sqlx::query_scalar(&format!("SELECT {values} FROM \"{table}\" ORDER BY rowid")).fetch_all(pool).await.unwrap()
+    }
+
+    /// Every row of every table, with all of its columns.
     async fn every_row(pool: &SqlitePool, tables: &[&str]) -> Vec<(String, Vec<String>)> {
         let mut all = Vec::new();
         for table in tables {
-            let rows: Vec<(String,)> = sqlx::query_as(&format!("SELECT quote(json_array(*)) FROM (SELECT * FROM {table} ORDER BY rowid)"))
-                .fetch_all(pool)
-                .await
-                .unwrap_or_default();
-            all.push((table.to_string(), rows.into_iter().map(|r| r.0).collect()));
+            let named = columns(pool, table).await;
+            all.push((table.to_string(), rows_of(pool, table, &named).await));
         }
         all
     }
@@ -2229,9 +2234,10 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         let before = {
             let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
             let rows = every_row(&pool, &tables).await;
-            let runs: Vec<(String,)> = sqlx::query_as("SELECT quote(json_array(*)) FROM (SELECT * FROM runs ORDER BY id)").fetch_all(&pool).await.unwrap();
+            let named = columns(&pool, "runs").await;
+            let runs = rows_of(&pool, "runs", &named).await;
             pool.close().await;
-            (rows, runs)
+            (rows, runs, named)
         };
         assert_eq!(raw(&path, "runs").await.0, 8);
         assert!(before.1.len() >= 3, "{before:?}");
@@ -2240,10 +2246,9 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         let db = NativeDb::open(&path).await.expect("a schema 8 file was not opened");
         assert_eq!((version(&db).await, SCHEMA_VERSION), (9, 9));
         assert_eq!(every_row(db.pool(), &tables).await, before.0, "a table's rows changed");
-        // A run's row is what it was, with `runtime` last.
-        let runs: Vec<(String,)> = sqlx::query_as("SELECT quote(json_array(*)) FROM (SELECT * FROM runs ORDER BY id)").fetch_all(db.pool()).await.unwrap();
-        let without_runtime: Vec<String> = runs.iter().map(|(r,)| r.replacen(",\"claude_code\"]", "]", 1)).collect();
-        assert_eq!(without_runtime, before.1.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
+        // A run's row is what it was in each of schema 8's columns, with `runtime` added last.
+        assert_eq!(rows_of(db.pool(), "runs", &before.2).await, before.1, "a run's values changed");
+        assert_eq!(columns(db.pool(), "runs").await, [before.2.clone(), vec!["runtime".to_string()]].concat());
         let runtimes: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT runtime FROM runs").fetch_all(db.pool()).await.unwrap();
         assert_eq!(runtimes, [("claude_code".to_string(),)]);
         let codex: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM codex_runs), (SELECT COUNT(*) FROM codex_turns)").fetch_one(db.pool()).await.unwrap();
@@ -2253,6 +2258,14 @@ CREATE TABLE IF NOT EXISTS driver_requests (
             assert_eq!(columns(db.pool(), table).await, columns(fresh.pool(), table).await, "{table}: a file brought to schema 9 has a new file's columns");
         }
         assert_eq!(archive_objects_of(db.pool()).await, archive_objects_of(fresh.pool()).await, "the same indexes and triggers");
+
+        // The comparison sees a value: one changed in place, the count of
+        // rows the same, is caught.
+        sqlx::query("UPDATE runs SET model_label = 'Sonnet' WHERE id = 11").execute(db.pool()).await.unwrap();
+        assert_ne!(rows_of(db.pool(), "runs", &before.2).await, before.1, "a changed run value went unseen");
+        sqlx::query("UPDATE follow_ups SET text = 'Stop.' WHERE id = (SELECT MIN(id) FROM follow_ups)").execute(db.pool()).await.unwrap();
+        assert_ne!(every_row(db.pool(), &tables).await, before.0, "a changed follow-up went unseen");
+        db.close().await;
         db.close().await;
 
         let db = NativeDb::open(&path).await.expect("a file brought to schema 9 was not opened again");
