@@ -218,6 +218,7 @@ fn current_uid() -> u32 {
 
 /// Who besides the user may do nothing with a folder.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(unix), allow(dead_code))]
 enum Closed {
     /// Nobody else may write (the home: `0o022` clear).
     ToWriting,
@@ -455,6 +456,58 @@ pub fn attest_config(read: &Value, home: &WorkerHome) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The daemon's own saved settings (`app-server-daemon/settings.json`), which
+/// `config/read` does not show (probe §2): remote control off, and every
+/// saved feature override (when there are any) an override to `false` — a
+/// feature the daemon was started with turned ON is refused, whatever the
+/// config file says. No `featureOverrides` at all is no override (the pin,
+/// `daemon update --from-cli`, saves the file without them: measured
+/// 2026-12-06); the posture's features are then the config file's, which
+/// [`attest_config`] checks. A missing or unreadable file is refused: it is
+/// written at the first `daemon start`.
+pub fn attest_daemon_settings(text: &str) -> Result<(), Refusal> {
+    let settings: Value = serde_json::from_str(text)
+        .map_err(|e| refuse("worker_daemon_settings", format!("the daemon's settings cannot be read: {e}")))?;
+    if settings.get("remoteControlEnabled") != Some(&Value::Bool(false)) {
+        return Err(refuse("worker_daemon_settings", "the worker daemon is not saved with remote control off"));
+    }
+    let overrides = match settings.get("featureOverrides") {
+        None => return Ok(()),
+        Some(Value::Object(overrides)) => overrides,
+        Some(_) => return Err(refuse("worker_daemon_settings", "the worker daemon's feature overrides cannot be read")),
+    };
+    if let Some((feature, value)) = overrides.iter().find(|(_, value)| **value != Value::Bool(false)) {
+        return Err(refuse("worker_daemon_settings", format!("the worker daemon was started with `{feature}` set to {value}")));
+    }
+    Ok(())
+}
+
+/// What the running daemon says of itself before any dispatch:
+/// `remoteControl/status/read` is `disabled`, and `mcpServerStatus/list` (a
+/// whole page, no further cursor) lists no server.
+pub fn attest_live(remote: &Value, mcp: &Value) -> Result<(), Refusal> {
+    let status = remote.get("status").and_then(Value::as_str).unwrap_or("unknown");
+    if status != "disabled" {
+        return Err(refuse("worker_daemon_remote", format!("the worker daemon's remote control is `{status}`")));
+    }
+    let servers = mcp.get("data").and_then(Value::as_array);
+    let more = mcp.get("nextCursor").is_some_and(|c| !c.is_null());
+    if servers.is_none_or(|s| !s.is_empty()) || more {
+        return Err(refuse("worker_posture", "the worker daemon has an MCP server running"));
+    }
+    Ok(())
+}
+
+impl WorkerHome {
+    /// The daemon's saved settings, checked ([`attest_daemon_settings`]).
+    pub fn check_daemon_settings(&self) -> Result<(), Refusal> {
+        let file = self.path.join("app-server-daemon/settings.json");
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| refuse("worker_daemon_settings", format!("`{}` cannot be read: {e}", file.display())))?;
+        attest_daemon_settings(&text)
+    }
+}
+
 /// The connection's opening reached this home's daemon, signed in with a
 /// ChatGPT account: `initialize` names the home as its `codexHome`, and
 /// `account/read` says `chatgpt`.
@@ -473,9 +526,17 @@ pub fn attest_opening(initialized: &Value, account: &Value, home: &WorkerHome) -
     Ok(())
 }
 
-/// A started or resumed thread runs as asked: in `worktree`, approval never,
+/// The model provider a worker's brief may go to: OpenAI's, through the
+/// home's ChatGPT sign-in.
+pub const PROVIDER: &str = "openai";
+
+/// A started or resumed thread (`thread/start` and `thread/resume` answer
+/// the same fields) runs as asked: in `worktree` and with `worktree` as its
+/// one runtime workspace root (what the profile's `:workspace_roots` write
+/// grant becomes), approval never with the user as the approvals reviewer,
 /// under [`PROFILE`] with workspace writes only, no network, no `/tmp` and
-/// no `$TMPDIR`, no extra writable root.
+/// no `$TMPDIR`, no extra writable root, no instruction file loaded, and the
+/// brief going to [`PROVIDER`] only.
 pub fn check_thread(started: &Value, worktree: &Path) -> Result<String, Refusal> {
     use serde_json::json;
     let thread_id = started
@@ -488,9 +549,19 @@ pub fn check_thread(started: &Value, worktree: &Path) -> Result<String, Refusal>
     if cwd.as_str().map(Path::new) != Some(worktree) {
         return Err(mismatch("the working folder", &cwd));
     }
-    let approval = started.get("approvalPolicy").cloned().unwrap_or(Value::Null);
-    if approval != json!("never") {
-        return Err(mismatch("the approval policy", &approval));
+    let field = |key: &str| started.get(key).cloned().unwrap_or(Value::Null);
+    let worktree_text = worktree.to_string_lossy();
+    for (key, wanted, what) in [
+        ("approvalPolicy", json!("never"), "the approval policy"),
+        ("approvalsReviewer", json!("user"), "the approvals reviewer"),
+        ("modelProvider", json!(PROVIDER), "the model provider"),
+        ("runtimeWorkspaceRoots", json!([worktree_text]), "the runtime workspace roots"),
+        ("instructionSources", json!([]), "the instruction files loaded"),
+    ] {
+        let found = field(key);
+        if found != wanted {
+            return Err(mismatch(what, &found));
+        }
     }
     let profile = started.get("activePermissionProfile").and_then(|p| p.get("id")).cloned().unwrap_or(Value::Null);
     if profile != json!(PROFILE) {
@@ -525,15 +596,16 @@ mod tests {
     }
 
     /// A signed-in worker home with its posture file, canonical.
+    #[cfg(unix)]
     fn home_in(root: &Path) -> PathBuf {
         let home = std::fs::canonicalize(root).unwrap().join("worker");
-        #[cfg(unix)]
         private_dir(&home, 0o700);
         std::fs::write(home.join("auth.json"), "{}").unwrap();
         std::fs::write(home.join("config.toml"), "").unwrap();
         home
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_signed_in_canonical_private_home_is_accepted() {
         let root = tempfile::tempdir().unwrap();
@@ -541,6 +613,7 @@ mod tests {
         assert_eq!(WorkerHome::check(&home, root.path()).unwrap().path(), home);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_home_is_refused_for_each_thing_it_lacks_or_has() {
         let root = tempfile::tempdir().unwrap();
@@ -548,12 +621,9 @@ mod tests {
         let code = |path: &Path| WorkerHome::check(path, root.path()).unwrap_err().0;
         assert_eq!(code(Path::new("worker")), "worker_home_relative");
         assert_eq!(code(&home.join("missing")), "worker_home_missing");
-        #[cfg(unix)]
-        {
-            let alias = std::fs::canonicalize(root.path()).unwrap().join("alias");
-            std::os::unix::fs::symlink(&home, &alias).unwrap();
-            assert_eq!(code(&alias), "worker_home_alias");
-        }
+        let alias = std::fs::canonicalize(root.path()).unwrap().join("alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        assert_eq!(code(&alias), "worker_home_alias");
         std::fs::write(home.join("hooks.json"), "{}").unwrap();
         assert_eq!(code(&home), "worker_home_reviewer");
         std::fs::remove_file(home.join("hooks.json")).unwrap();
@@ -563,13 +633,13 @@ mod tests {
         assert_eq!(code(&home), "worker_home_signed_out");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_users_own_and_the_reviewers_homes_are_refused() {
         let root = tempfile::tempdir().unwrap();
         let user_home = std::fs::canonicalize(root.path()).unwrap();
         for name in NOT_A_WORKER_HOME {
             let home = user_home.join(name);
-            #[cfg(unix)]
             private_dir(&home, 0o700);
             std::fs::write(home.join("auth.json"), "{}").unwrap();
             std::fs::write(home.join("config.toml"), "").unwrap();
@@ -654,10 +724,24 @@ mod tests {
         assert!(DaemonVersion::parse("failed to connect").is_none());
     }
 
+    /// A home for the checks that read no folder.
+    fn fake_home() -> WorkerHome {
+        WorkerHome { path: PathBuf::from("/w/home") }
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn a_worker_home_is_refused_off_unix() {
+        let root = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(root.path()).unwrap();
+        std::fs::write(home.join("auth.json"), "{}").unwrap();
+        std::fs::write(home.join("config.toml"), "").unwrap();
+        assert_eq!(WorkerHome::check(&home, Path::new("/elsewhere")).unwrap_err().0, "worker_unsupported");
+    }
+
     #[test]
     fn the_daemon_command_carries_only_the_kept_variables_and_its_home() {
-        let root = tempfile::tempdir().unwrap();
-        let home = WorkerHome::check(&home_in(root.path()), root.path()).unwrap();
+        let home = fake_home();
         let app = [
             ("PATH", "/usr/bin"),
             ("HOME", "/Users/u"),
@@ -710,8 +794,7 @@ mod tests {
 
     #[test]
     fn the_measured_posture_is_attested_and_each_drift_refused() {
-        let root = tempfile::tempdir().unwrap();
-        let home = WorkerHome::check(&home_in(root.path()), root.path()).unwrap();
+        let home = fake_home();
         let good = measured_config(home.path());
         assert!(attest_config(&good, &home).is_ok());
         type Drift = Box<dyn Fn(&mut Value)>;
@@ -745,14 +828,17 @@ mod tests {
             "permissionProfile": null,
             "activePermissionProfile": {"id": "bhq-worker", "extends": null},
             "model": "gpt-6.2-sol",
+            "modelProvider": "openai",
+            "runtimeWorkspaceRoots": [cwd],
+            "instructionSources": [],
+            "approvalsReviewer": "user",
             "cwd": cwd,
         })
     }
 
     #[test]
     fn the_opening_must_name_this_home_and_a_chatgpt_account() {
-        let root = tempfile::tempdir().unwrap();
-        let home = WorkerHome::check(&home_in(root.path()), root.path()).unwrap();
+        let home = fake_home();
         let init = json!({"codexHome": home.path(), "platformOs": "macos"});
         let account = json!({"account": {"type": "chatgpt", "planType": "pro"}, "requiresOpenaiAuth": true});
         assert!(attest_opening(&init, &account, &home).is_ok());
@@ -770,6 +856,11 @@ mod tests {
             ("approvalPolicy", json!("on-request")),
             ("activePermissionProfile", json!({"id": ":workspace"})),
             ("sandbox", json!({"type": "dangerFullAccess"})),
+            ("modelProvider", json!("ollama")),
+            ("runtimeWorkspaceRoots", json!(["/w/t", "/Users/u"])),
+            ("runtimeWorkspaceRoots", json!(["/w/other"])),
+            ("instructionSources", json!(["/Users/u/AGENTS.md"])),
+            ("approvalsReviewer", json!("auto_review")),
         ] {
             let mut started = measured_thread("/w/t");
             started[key] = value;
@@ -780,6 +871,43 @@ mod tests {
             started["sandbox"][key] = value;
             assert_eq!(check_thread(&started, wt).unwrap_err().0, "worker_thread", "sandbox {key}");
         }
+    }
+
+    /// `settings.json` as the pinned daemon saved it, then a compliant
+    /// `config/read` paired with daemon state that conflicts with it.
+    #[test]
+    fn the_daemons_saved_settings_and_live_state_are_checked() {
+        let mut saved = serde_json::Map::new();
+        for feature in DISABLED_FEATURES {
+            saved.insert((*feature).into(), json!(false));
+        }
+        let settings = json!({"remoteControlEnabled": false, "featureOverrides": saved});
+        assert!(attest_daemon_settings(&settings.to_string()).is_ok());
+        let mut on = settings.clone();
+        on["featureOverrides"]["hooks"] = json!(true);
+        assert_eq!(attest_daemon_settings(&on.to_string()).unwrap_err().0, "worker_daemon_settings", "a feature started on");
+        let mut remote = settings.clone();
+        remote["remoteControlEnabled"] = json!(true);
+        assert_eq!(attest_daemon_settings(&remote.to_string()).unwrap_err().0, "worker_daemon_settings", "remote control saved on");
+        assert_eq!(attest_daemon_settings("{").unwrap_err().0, "worker_daemon_settings", "unreadable");
+        assert!(attest_daemon_settings("{\"remoteControlEnabled\": false}").is_ok(), "no overrides, as the pin saves it");
+        assert_eq!(
+            attest_daemon_settings("{\"remoteControlEnabled\": false, \"featureOverrides\": []}").unwrap_err().0,
+            "worker_daemon_settings",
+            "overrides of another shape"
+        );
+        assert_eq!(attest_daemon_settings("{\"featureOverrides\": {}}").unwrap_err().0, "worker_daemon_settings", "remote control unsaved");
+
+        let disabled = json!({"status": "disabled", "serverName": "m", "installationId": "i", "environmentId": null});
+        let none = json!({"data": [], "nextCursor": null});
+        assert!(attest_live(&disabled, &none).is_ok());
+        let connected = json!({"status": "connected", "serverName": "m", "installationId": "i"});
+        assert_eq!(attest_live(&connected, &none).unwrap_err().0, "worker_daemon_remote");
+        assert_eq!(attest_live(&disabled, &json!({"data": [{"name": "x"}], "nextCursor": null})).unwrap_err().0, "worker_posture");
+        assert_eq!(attest_live(&disabled, &json!({"data": [], "nextCursor": "c"})).unwrap_err().0, "worker_posture", "a further page");
+        // A compliant configuration does not cover a conflicting daemon.
+        assert!(attest_config(&measured_config(fake_home().path()), &fake_home()).is_ok());
+        assert!(attest_daemon_settings(&on.to_string()).is_err() && attest_live(&connected, &none).is_err());
     }
 
     /// Against a real worker home, with no model turn: the home, the pin,
@@ -809,6 +937,10 @@ mod tests {
         attest_opening(&init, &account, &home).unwrap();
         let config = client.request("config/read", json!({"cwd": worktree, "includeLayers": true})).await.unwrap();
         attest_config(&config, &home).unwrap();
+        home.check_daemon_settings().unwrap();
+        let remote = client.request("remoteControl/status/read", json!({})).await.unwrap();
+        let mcp = client.request("mcpServerStatus/list", json!({})).await.unwrap();
+        attest_live(&remote, &mcp).unwrap();
         let started = client.request("thread/start", json!({"cwd": worktree, "model": "gpt-6.2-sol"})).await.unwrap();
         let thread = check_thread(&started, &worktree).unwrap();
         println!("thread {thread} checked");
