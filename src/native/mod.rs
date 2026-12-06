@@ -18,6 +18,7 @@ pub mod asked;
 pub mod board;
 pub mod checkout;
 pub mod claude_cli;
+pub mod codex;
 pub mod db;
 pub mod deferred;
 pub mod followups;
