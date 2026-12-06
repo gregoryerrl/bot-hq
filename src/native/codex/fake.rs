@@ -1,0 +1,211 @@
+//! A scripted Codex daemon for the tests: it keeps threads, turns and
+//! listed terminals, answers the calls a run makes, and can lose an answer
+//! after doing what was asked, refuse a method, or go dark.
+
+use super::rpc::{Failure, RpcError};
+use super::runs::Call;
+use futures::future::BoxFuture;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct FakeTurn {
+    pub id: String,
+    pub status: &'static str,
+    pub client_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FakeThread {
+    pub cwd: String,
+    /// `notLoaded`, `idle`, `active` or `systemError`.
+    pub status: &'static str,
+    /// Oldest first.
+    pub turns: Vec<FakeTurn>,
+    /// Listed background terminals: process ids.
+    pub terminals: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct State {
+    pub threads: HashMap<String, FakeThread>,
+    /// Methods whose answer is lost after the call took effect.
+    pub lose: HashSet<&'static str>,
+    /// Methods refused with an error, nothing done.
+    pub refuse: HashSet<&'static str>,
+    /// Every call is never sent.
+    pub dark: bool,
+    /// The posture `thread/start` answers with is not the worker's.
+    pub wrong_posture: bool,
+    /// What `thread/turns/list` lags behind by: the newest turns it leaves out.
+    pub stale_turns: usize,
+    /// Page size of the terminal list.
+    pub terminal_page: usize,
+    /// Empty pages, each with a cursor, the terminal list gives before its first real one.
+    pub empty_terminal_pages: usize,
+    /// Every call, in order.
+    pub calls: Vec<(String, Value)>,
+    next: u32,
+}
+
+#[derive(Default)]
+pub struct FakeDaemon {
+    pub state: Mutex<State>,
+}
+
+impl FakeDaemon {
+    pub fn new() -> Self {
+        let daemon = Self::default();
+        daemon.state.lock().unwrap().terminal_page = 50;
+        daemon
+    }
+
+    pub fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        f(&mut self.state.lock().unwrap())
+    }
+
+    pub fn thread(&self, id: &str) -> FakeThread {
+        self.with(|s| s.threads[id].clone())
+    }
+
+    /// The worker ends the thread's newest turn as `status`.
+    pub fn end_turn(&self, thread: &str, status: &'static str) {
+        self.with(|s| {
+            let t = s.threads.get_mut(thread).unwrap();
+            t.turns.last_mut().unwrap().status = status;
+            t.status = "idle";
+        })
+    }
+
+    /// A turn the worker took and ended without bot-hq (as if sent before).
+    pub fn push_turn(&self, thread: &str, status: &'static str, client_id: &str) {
+        self.with(|s| {
+            s.next += 1;
+            let id = format!("tu-{}", s.next);
+            let t = s.threads.get_mut(thread).unwrap();
+            t.turns.push(FakeTurn { id, status, client_id: Some(client_id.into()), text: String::new() });
+        })
+    }
+
+    pub fn calls_of(&self, method: &str) -> usize {
+        self.with(|s| s.calls.iter().filter(|(m, _)| m == method).count())
+    }
+
+    fn answer(&self, method: &str, params: &Value) -> Result<Value, Failure> {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push((method.to_string(), params.clone()));
+        if s.dark {
+            return Err(Failure::NotSent { method: method.into() });
+        }
+        if s.refuse.contains(method) {
+            return Err(Failure::Rpc { method: method.into(), error: RpcError { code: -32603, message: "refused by the test".into() } });
+        }
+        let thread_id = params.get("threadId").and_then(Value::as_str).map(str::to_owned);
+        let not_found = |method: &str, id: &str| Failure::Rpc { method: method.into(), error: RpcError { code: -32600, message: format!("thread not found: {id}") } };
+        let answer = match method {
+            "thread/start" => {
+                s.next += 1;
+                let id = format!("th-{}", s.next);
+                let cwd = params["cwd"].as_str().unwrap().to_string();
+                s.threads.insert(id.clone(), FakeThread { cwd: cwd.clone(), status: "idle", turns: vec![], terminals: vec![] });
+                let network = s.wrong_posture;
+                json!({
+                    "thread": {"id": id},
+                    "approvalPolicy": "never",
+                    "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": network, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true},
+                    "activePermissionProfile": {"id": "bhq-worker", "extends": null},
+                    "model": params["model"],
+                    "modelProvider": "openai",
+                    "runtimeWorkspaceRoots": [cwd],
+                    "instructionSources": [],
+                    "approvalsReviewer": "user",
+                    "cwd": cwd,
+                })
+            }
+            "turn/start" => {
+                let id = thread_id.unwrap();
+                s.next += 1;
+                let turn = format!("tu-{}", s.next);
+                let Some(t) = s.threads.get_mut(&id) else { return Err(not_found(method, &id)) };
+                if t.status == "notLoaded" {
+                    return Err(not_found(method, &id));
+                }
+                let text = params["input"][0]["text"].as_str().unwrap_or_default().to_string();
+                let client_id = params.get("clientUserMessageId").and_then(Value::as_str).map(str::to_owned);
+                t.turns.push(FakeTurn { id: turn.clone(), status: "inProgress", client_id, text });
+                t.status = "active";
+                json!({"turn": {"id": turn, "status": "inProgress", "items": []}})
+            }
+            "thread/read" => {
+                let id = thread_id.unwrap();
+                let Some(t) = s.threads.get(&id) else { return Err(not_found(method, &id)) };
+                let status = if t.status == "active" { json!({"type": "active", "activeFlags": []}) } else { json!({"type": t.status}) };
+                json!({"thread": {"id": id, "status": status, "cwd": t.cwd}})
+            }
+            "thread/turns/list" => {
+                let id = thread_id.unwrap();
+                let Some(t) = s.threads.get(&id) else { return Err(not_found(method, &id)) };
+                let shown = t.turns.len().saturating_sub(s.stale_turns);
+                let newest_first: Vec<&FakeTurn> = t.turns[..shown].iter().rev().collect();
+                let start: usize = params.get("cursor").and_then(Value::as_str).map(|c| c.parse().unwrap()).unwrap_or(0);
+                let limit = params["limit"].as_u64().unwrap_or(10) as usize;
+                let page: Vec<Value> = newest_first
+                    .iter()
+                    .skip(start)
+                    .take(limit)
+                    .map(|turn| {
+                        let mut item = json!({"type": "userMessage", "id": format!("i-{}", turn.id), "content": [{"type": "text", "text": turn.text}]});
+                        if let Some(client) = &turn.client_id {
+                            item["clientId"] = json!(client);
+                        }
+                        json!({"id": turn.id, "status": turn.status, "items": [item]})
+                    })
+                    .collect();
+                let next = (start + limit < newest_first.len()).then(|| (start + limit).to_string());
+                json!({"data": page, "nextCursor": next, "backwardsCursor": null})
+            }
+            "thread/backgroundTerminals/list" => {
+                let id = thread_id.unwrap();
+                let page_size = s.terminal_page;
+                let Some(t) = s.threads.get(&id) else { return Err(not_found(method, &id)) };
+                if t.status == "notLoaded" {
+                    return Err(not_found(method, &id));
+                }
+                let cursor = params.get("cursor").and_then(Value::as_str);
+                let lead: usize = match cursor {
+                    None => 0,
+                    Some(c) => c.strip_prefix('e').map(|k| k.parse().unwrap()).unwrap_or(usize::MAX),
+                };
+                if lead < s.empty_terminal_pages {
+                    let next = if lead + 1 < s.empty_terminal_pages { format!("e{}", lead + 1) } else { "0".to_string() };
+                    return Ok(json!({"data": [], "nextCursor": next}));
+                }
+                let start: usize = cursor.filter(|c| !c.starts_with('e')).map(|c| c.parse().unwrap()).unwrap_or(0);
+                let page: Vec<Value> = t.terminals.iter().skip(start).take(page_size).map(|p| json!({"processId": p, "command": "sleep 9", "cwd": t.cwd, "itemId": "i"})).collect();
+                let next = (start + page_size < t.terminals.len()).then(|| (start + page_size).to_string());
+                json!({"data": page, "nextCursor": next})
+            }
+            "thread/unsubscribe" => {
+                let id = thread_id.unwrap();
+                if !s.threads.contains_key(&id) {
+                    return Err(not_found(method, &id));
+                }
+                json!({"status": "unsubscribed"})
+            }
+            other => panic!("the fake daemon does not know {other}"),
+        };
+        if s.lose.contains(method) {
+            return Err(Failure::Timeout { method: method.into(), after: Duration::from_secs(30) });
+        }
+        Ok(answer)
+    }
+}
+
+impl Call for FakeDaemon {
+    fn call<'a>(&'a self, method: &'a str, params: Value) -> BoxFuture<'a, Result<Value, Failure>> {
+        Box::pin(async move { self.answer(method, &params) })
+    }
+}

@@ -9,6 +9,9 @@
 //! are copied, never imported (`tests/native_border_test.rs`).
 
 pub mod daemon;
+#[cfg(test)]
+pub mod fake;
 pub mod protocol;
+pub mod runs;
 pub mod rpc;
 pub mod ws;
