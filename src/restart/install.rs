@@ -261,9 +261,9 @@ pub(super) fn rehearsal_migrator(
 
 /// Confine a rehearsal connection to its own file before any migration
 /// runs on it. A migration's SQL could otherwise reach another database:
-/// `ATTACH` (and `VACUUM INTO`, which attaches its target) is refused by an
-/// attached-database limit of zero and by the authorizer, which also refuses
-/// `DETACH`, the directory pragmas and `load_extension`.
+/// `ATTACH` (and `VACUUM INTO`, which attaches its target) is refused by the
+/// authorizer, which also refuses `DETACH`, the directory pragmas and
+/// `load_extension`, and an attached-database limit of zero stands behind it.
 async fn confine(conn: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
     use libsqlite3_sys as ffi;
     use std::ffi::{c_char, c_int, c_void, CStr};
@@ -271,20 +271,21 @@ async fn confine(conn: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
         _: *mut c_void,
         action: c_int,
         first: *const c_char,
-        _: *const c_char,
+        second: *const c_char,
         _: *const c_char,
         _: *const c_char,
     ) -> c_int {
         // SAFETY: SQLite passes a NUL-terminated string or null.
-        let name = || unsafe { (!first.is_null()).then(|| CStr::from_ptr(first)) };
+        let text = |s: *const c_char| unsafe { (!s.is_null()).then(|| CStr::from_ptr(s)) };
         let denied = match action {
             ffi::SQLITE_ATTACH | ffi::SQLITE_DETACH => true,
-            ffi::SQLITE_PRAGMA => name().is_some_and(|n| {
+            // A pragma's name is the first string; a function's, the second.
+            ffi::SQLITE_PRAGMA => text(first).is_some_and(|n| {
                 n.to_bytes().eq_ignore_ascii_case(b"temp_store_directory")
                     || n.to_bytes().eq_ignore_ascii_case(b"data_store_directory")
             }),
             ffi::SQLITE_FUNCTION => {
-                name().is_some_and(|n| n.to_bytes().eq_ignore_ascii_case(b"load_extension"))
+                text(second).is_some_and(|n| n.to_bytes().eq_ignore_ascii_case(b"load_extension"))
             }
             _ => false,
         };
@@ -491,15 +492,35 @@ mod tests {
         }
         let untouched = file_hash(&sibling).unwrap();
         let vacuumed = other.path().join("vacuumed.db");
-        for sql in [
-            format!(
-                "ATTACH DATABASE '{}' AS s; INSERT INTO s.t VALUES (2);",
-                sibling.display()
+        for (sql, why) in [
+            (
+                format!(
+                    "ATTACH DATABASE '{}' AS s; INSERT INTO s.t VALUES (2);",
+                    sibling.display()
+                ),
+                "not authorized",
             ),
-            format!("-- no-transaction\nVACUUM INTO '{}';", vacuumed.display()),
-            format!("-- no-transaction\nATTACH '{}' AS s;", sibling.display()),
-            "SELECT load_extension('absent');".to_owned(),
-            "PRAGMA temp_store_directory = '/tmp';".to_owned(),
+            // sqlx 0.8.6 runs every SQLite migration in a transaction, its
+            // `-- no-transaction` marker notwithstanding, so no migration can
+            // VACUUM at all; the limit refuses it outside one (below).
+            (
+                format!("-- no-transaction\nVACUUM INTO '{}';", vacuumed.display()),
+                "cannot VACUUM from within a transaction",
+            ),
+            (
+                format!("-- no-transaction\nATTACH '{}' AS s;", sibling.display()),
+                "not authorized",
+            ),
+            // The authorizer's own refusal, at preparation: extension
+            // loading switched off says only "not authorized", at run time.
+            (
+                "SELECT load_extension('absent');".to_owned(),
+                "not authorized to use function: load_extension",
+            ),
+            (
+                "PRAGMA temp_store_directory = '/tmp';".to_owned(),
+                "not authorized",
+            ),
         ] {
             let (reach, texts) = change(&sql, installed + 1);
             let refused = rehearse_classic(
@@ -510,12 +531,34 @@ mod tests {
             )
             .await
             .unwrap_err();
+            let refused = format!("{refused:#}");
             assert!(
-                format!("{refused:#}").contains("running the migrations"),
-                "{sql}: {refused:#}"
+                refused.contains("running the migrations") && refused.contains(why),
+                "{sql}: {refused}"
             );
             assert_eq!(file_hash(&sibling).unwrap(), untouched, "{sql}");
         }
+        // Outside a transaction, a confined connection still cannot write
+        // another file: VACUUM INTO attaches its target, and that attach is
+        // put to the authorizer.
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&copy)
+            .read_only(true)
+            .connect()
+            .await
+            .unwrap();
+        confine(&mut conn).await.unwrap();
+        let target = vacuumed.to_str().unwrap();
+        let refused = sqlx::query("VACUUM INTO ?")
+            .bind(target)
+            .execute(&mut conn)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("authorization denied"),
+            "{refused}"
+        );
+        conn.close().await.unwrap();
         assert!(!vacuumed.exists());
         assert_eq!(
             fs::read_dir(other.path()).unwrap().count(),
