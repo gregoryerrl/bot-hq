@@ -169,6 +169,31 @@ pub struct Client {
 /// queued (an `initialized` sent just before the drop) before it is ended.
 const DRAIN: Duration = Duration::from_secs(5);
 
+/// A request's frame while its caller still waits. Dropped by any path —
+/// including the caller's future being dropped mid-wait — it forgets the
+/// waiter and cancels the frame if the writer has not taken it, so a request
+/// nobody waits for can never reach the daemon later.
+struct Unsent<'a> {
+    pending: &'a Pending,
+    id: u64,
+    state: Arc<AtomicU8>,
+}
+
+impl Unsent<'_> {
+    /// Forget the waiter; true when the frame was still queued and is now
+    /// cancelled (known never sent).
+    fn cancel(&self) -> bool {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.id);
+        self.state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+impl Drop for Unsent<'_> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Drop for Client {
     fn drop(&mut self) {
         // The reader ends now. The writer ends by itself once the queue is
@@ -309,31 +334,27 @@ impl Client {
     }
 
     /// Send a request and wait for its answer, or the timeout (which counts
-    /// the wait for room in the queue too).
+    /// the wait for room in the queue too). However the wait ends — an
+    /// answer, the timeout, or the caller's own future dropped (an aborted
+    /// task) — a frame the writer has not taken is cancelled ([`Unsent`]).
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, Failure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = oneshot::channel();
         self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, tx);
+        let unsent = Unsent { pending: &self.pending, id, state: Arc::new(AtomicU8::new(QUEUED)) };
         let text = json!({ "id": id, "method": method, "params": params }).to_string();
-        let state = Arc::new(AtomicU8::new(QUEUED));
         let deadline = tokio::time::Instant::now() + self.timeout;
-        let forget = || self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         let not_sent = || Failure::NotSent { method: method.to_owned() };
-        match tokio::time::timeout_at(deadline, self.out.send(Out::Text(text, Some(Arc::clone(&state))))).await {
+        match tokio::time::timeout_at(deadline, self.out.send(Out::Text(text, Some(Arc::clone(&unsent.state))))).await {
             Ok(Ok(())) => {}
-            Ok(Err(_)) | Err(_) => {
-                forget();
-                return Err(not_sent());
-            }
+            Ok(Err(_)) | Err(_) => return Err(not_sent()),
         }
         let outcome = tokio::time::timeout_at(deadline, &mut rx).await;
         match outcome {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => Err(Failure::Rpc { method: method.to_owned(), error }),
             Ok(Err(_)) | Err(_) => {
-                forget();
-                // Never taken by the writer: cancel it, and it is known not sent.
-                if state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                if unsent.cancel() {
                     return Err(not_sent());
                 }
                 match outcome {
@@ -614,6 +635,31 @@ mod tests {
         // The server now drains: the first request arrives, the cancelled one
         // never does, and the next frame is whatever is sent after it.
         assert_eq!(server.read().await["method"], "thread/read");
+        client.notify("initialized", json!({})).await.unwrap();
+        assert_eq!(server.read().await, json!({"method": "initialized", "params": {}}));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_whose_caller_is_aborted_in_the_queue_is_never_sent() {
+        let (client_end, server_end) = tokio::io::duplex(512);
+        let accepting = tokio::spawn(Server::accept(server_end));
+        let (client, _incoming) = Client::over(client_end).await.unwrap();
+        let mut server = accepting.await.unwrap();
+        let client = Arc::new(client);
+        let (a, b) = (Arc::clone(&client), Arc::clone(&client));
+        let big = "x".repeat(4096);
+        let stalled = tokio::spawn(async move { a.request("thread/read", json!({ "pad": big })).await });
+        tokio::task::yield_now().await;
+        let queued = tokio::spawn(async move { b.request("turn/start", json!({"threadId": "t"})).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        queued.abort();
+        assert!(queued.await.unwrap_err().is_cancelled());
+        // The server drains: the stalled request arrives, the aborted one
+        // never does, and the next frame is what is sent after it.
+        let first = server.read().await;
+        assert_eq!(first["method"], "thread/read");
+        server.send(json!({"id": first["id"], "result": {}})).await;
+        assert_eq!(stalled.await.unwrap().unwrap(), json!({}));
         client.notify("initialized", json!({})).await.unwrap();
         assert_eq!(server.read().await, json!({"method": "initialized", "params": {}}));
     }
