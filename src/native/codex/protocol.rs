@@ -24,9 +24,10 @@ pub fn thread_start(worktree: &Path, model: &str) -> Value {
 }
 
 /// `thread/resume` of the run's own thread, in its own worktree (the daemon
-/// echoes the cwd as given, so it is always the canonical worktree).
+/// echoes the cwd as given, so it is always the canonical worktree). Its
+/// turns are not sent back with it: a long history is read in pages.
 pub fn thread_resume(thread: &str, worktree: &Path) -> Value {
-    json!({"threadId": thread, "cwd": worktree})
+    json!({"threadId": thread, "cwd": worktree, "excludeTurns": true})
 }
 
 /// `turn/start` with one text input, marked with `tag` (kept by the daemon
@@ -138,6 +139,20 @@ pub struct Turn {
     pub error: Option<String>,
     /// The `clientId` of the turn's first user item that has one.
     pub client_id: Option<String>,
+    /// The text of the turn's first user item: the fallback by which what
+    /// bot-hq sent is known when the item has no `clientId`.
+    pub text: Option<String>,
+}
+
+impl Turn {
+    /// Whether this turn is the one bot-hq sent under `tag`: by the item's
+    /// `clientId`, or, only when the item has none, by `mark` in its text.
+    pub fn sent_as(&self, tag: &str, mark: &str) -> bool {
+        match &self.client_id {
+            Some(id) => id == tag,
+            None => !mark.is_empty() && self.text.as_deref().is_some_and(|text| text.contains(mark)),
+        }
+    }
 }
 
 /// One page of turns: the turns in the order given, and the cursor of the
@@ -156,12 +171,17 @@ pub fn read_turns(answer: &Value) -> Result<(Vec<Turn>, Option<String>)> {
         };
         let error = turn.pointer("/error/message").and_then(Value::as_str).map(str::to_owned);
         let items = turn.get("items").and_then(Value::as_array).context("thread/turns/list: a turn with no items list")?;
-        let client_id = items
-            .iter()
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("userMessage"))
-            .find_map(|item| item.get("clientId").and_then(Value::as_str))
-            .map(str::to_owned);
-        turns.push(Turn { id: id.to_owned(), status, error, client_id });
+        let user = items.iter().find(|item| item.get("type").and_then(Value::as_str) == Some("userMessage"));
+        let client_id = user.and_then(|item| item.get("clientId")).and_then(Value::as_str).map(str::to_owned);
+        let text = user.and_then(|item| item.get("content")).and_then(Value::as_array).map(|inputs| {
+            inputs
+                .iter()
+                .filter(|input| input.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|input| input.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        turns.push(Turn { id: id.to_owned(), status, error, client_id, text });
     }
     Ok((turns, next_cursor(answer)?))
 }
@@ -231,7 +251,7 @@ mod tests {
         let wt = PathBuf::from("/w/tree");
         let cases: [(&str, Value, &[&str], &[&str]); 9] = [
             ("thread/start", thread_start(&wt, "m"), &[], &["cwd", "model"]),
-            ("thread/resume", thread_resume("t", &wt), &["threadId"], &["cwd"]),
+            ("thread/resume", thread_resume("t", &wt), &["threadId"], &["cwd", "excludeTurns"]),
             ("turn/start", turn_start("t", "hi", "tag", Some("low")), &["input", "threadId"], &["clientUserMessageId", "effort"]),
             ("thread/read", thread_read("t"), &["threadId"], &["includeTurns"]),
             ("thread/turns/list", turns_list("t", Some("c")), &["threadId"], &["cursor", "limit", "sortDirection", "itemsView"]),
@@ -270,13 +290,22 @@ mod tests {
     fn turns_are_read_with_their_status_error_and_mark() {
         let page = json!({"data": [
             {"id": "u3", "status": "inProgress", "items": [{"type": "userMessage", "id": "i", "content": [], "clientId": "bhq-3"}]},
-            {"id": "u2", "status": "failed", "error": {"message": "usage limit"}, "items": [{"type": "agentMessage", "id": "a"}, {"type": "userMessage", "id": "i2", "content": []}]},
+            {"id": "u2", "status": "failed", "error": {"message": "usage limit"}, "items": [{"type": "agentMessage", "id": "a"}, {"type": "userMessage", "id": "i2", "content": [{"type": "text", "text": "[follow-up fu-1 from x] go"}, {"type": "url", "url": "u"}]}]},
             {"id": "u1", "status": "completed", "items": []},
         ], "nextCursor": "next", "backwardsCursor": null});
         let (turns, next) = read_turns(&page).unwrap();
         assert_eq!(next.as_deref(), Some("next"));
-        assert_eq!(turns[0], Turn { id: "u3".into(), status: TurnStatus::InProgress, error: None, client_id: Some("bhq-3".into()) });
-        assert_eq!(turns[1], Turn { id: "u2".into(), status: TurnStatus::Failed, error: Some("usage limit".into()), client_id: None });
+        assert_eq!(turns[0], Turn { id: "u3".into(), status: TurnStatus::InProgress, error: None, client_id: Some("bhq-3".into()), text: Some(String::new()) });
+        assert_eq!(turns[1], Turn { id: "u2".into(), status: TurnStatus::Failed, error: Some("usage limit".into()), client_id: None, text: Some("[follow-up fu-1 from x] go".into()) });
+        assert_eq!(turns[2].text, None);
+        // The mark is the fallback only where the item has no clientId.
+        assert!(turns[0].sent_as("bhq-3", "anything"));
+        assert!(!turns[0].sent_as("bhq-4", ""));
+        assert!(!turns[0].sent_as("fu-1", "[follow-up fu-1 "), "a clientId that differs was overruled by the text");
+        assert!(turns[1].sent_as("fu-1", "[follow-up fu-1 "));
+        assert!(!turns[1].sent_as("fu-2", "[follow-up fu-2 "));
+        assert!(!turns[1].sent_as("fu-1", ""), "an empty mark matched");
+        assert!(!turns[2].sent_as("fu-1", "[follow-up fu-1 "));
         assert_eq!(turns[2].status.ended(), Some("completed"));
         assert_eq!(TurnStatus::InProgress.ended(), None);
         for broken in [
