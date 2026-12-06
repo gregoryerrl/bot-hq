@@ -1532,7 +1532,8 @@ impl Runner {
     /// ([`Lists::of_fresh`]): nothing is woken, or let into the project's
     /// room, on what they showed before.
     async fn listed_for(&self, project: &str, also: &[Option<&str>]) -> Result<Lists> {
-        let folders: Vec<Option<String>> = sqlx::query_scalar("SELECT DISTINCT r.account_dir FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = ? AND r.ended_at IS NULL ORDER BY r.account_dir")
+        // A Codex run's folder is its worker home: never read as a Claude Code folder.
+        let folders: Vec<Option<String>> = sqlx::query_scalar("SELECT DISTINCT r.account_dir FROM runs r JOIN tasks t ON t.id = r.task_id WHERE t.project = ? AND r.ended_at IS NULL AND r.runtime = 'claude_code' ORDER BY r.account_dir")
             .bind(project)
             .fetch_all(self.db.pool())
             .await?;
@@ -2151,7 +2152,7 @@ impl Runner {
         };
         sqlx::query("UPDATE runs SET set_going_at = ? WHERE id = ?").bind(now()).bind(run).execute(self.db.pool()).await?;
         match worker.dispatch(run, &thread, &format!("brief-{name}"), &brief, chosen.effort.as_deref()).await? {
-            Dispatched::Accepted { turn } => self.finish(op, Some(run), State::Succeeded, "started", format!("run {name} started as Codex thread {thread}, turn {turn}")).await,
+            Dispatched::Accepted { .. } => Ok(self.settle_codex_start(run).await?.unwrap_or(Report { op: Some(op), run: Some(run), state: State::Succeeded, code: "started", text: format!("run {name} started") })),
             Dispatched::Refused { code, text } => {
                 self.end_run(run).await?;
                 self.finish(op, Some(run), State::Failed, code, text).await
@@ -5498,7 +5499,7 @@ impl Runner {
     /// one the last run left.
     pub async fn reconcile_at_boot(&self) -> Result<(Vec<Report>, Vec<(i64, i64)>)> {
         let open = Self::open_ops(&self.db).await?;
-        let (mut settled, mut later) = (Vec::new(), Vec::new());
+        let (mut settled, mut later) = (self.reconcile_codex_at_boot().await?, Vec::new());
         for (op, task_id) in open {
             match self.settle_open(op, task_id, Defer::ListedStarts, None).await? {
                 Some(report) => settled.push(report),
@@ -5555,6 +5556,73 @@ impl Runner {
 
     /// The operations that are written down as under way, or as unknown:
     /// `(op, task)`, oldest first.
+    /// Settle the open start operation of Codex run `run` once its brief is
+    /// known to have been taken (`dispatch_state = 'accepted'`, from the
+    /// start's own answer or a later observation): the operation succeeds
+    /// and the task is running (unless it was marked done or dropped
+    /// meanwhile), in one change. `None` when there is no such operation or
+    /// the brief is not known to be taken.
+    pub(crate) async fn settle_codex_start(&self, run: i64) -> Result<Option<Report>> {
+        let open: Option<(i64, i64, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT o.id, o.task_id, o.requested_by, r.name_tag, c.thread_id FROM ops o JOIN runs r ON r.id = o.run_id JOIN codex_runs c ON c.run_id = r.id
+              WHERE o.run_id = ? AND o.kind = 'start' AND o.state IN ('running', 'unknown') AND c.dispatch_state = 'accepted' ORDER BY o.id DESC LIMIT 1",
+        )
+        .bind(run)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some((op, task, by, name, thread)) = open else { return Ok(None) };
+        let text = format!("run {name} started as Codex thread {}; its brief was taken", thread.as_deref().unwrap_or("unknown"));
+        let mut change = self.db.begin_writing().await?;
+        sqlx::query("UPDATE tasks SET status = 'running', status_by = ?, status_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'dropped')")
+            .bind(&by)
+            .bind(now())
+            .bind(now())
+            .bind(task)
+            .execute(&mut *change)
+            .await?;
+        let settled = sqlx::query("UPDATE ops SET state = 'succeeded', outcome = ?, finished_at = ?, run_id = ? WHERE id = ? AND state IN ('running', 'unknown')")
+            .bind(format!("started: {text}"))
+            .bind(now())
+            .bind(run)
+            .bind(op)
+            .execute(&mut *change)
+            .await?
+            .rows_affected();
+        change.commit().await?;
+        Ok((settled == 1).then_some(Report { op: Some(op), run: Some(run), state: State::Succeeded, code: "started", text }))
+    }
+
+    /// At the app's start: the start operations of Codex runs that the last
+    /// run of the app left open. A brief known to be taken is settled as
+    /// started; one whose answer was lost stays `unknown` for the watcher's
+    /// observations to settle; a start that broke off before its brief left
+    /// ends its run, with a doubt kept on it when a thread may exist.
+    async fn reconcile_codex_at_boot(&self) -> Result<Vec<Report>> {
+        let open: Vec<(i64, i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT o.id, r.id, c.dispatch_state, c.thread_id FROM ops o JOIN runs r ON r.id = o.run_id JOIN codex_runs c ON c.run_id = r.id
+              WHERE o.kind = 'start' AND r.runtime = 'codex' AND (o.state = 'running' OR (o.state = 'unknown' AND c.dispatch_state = 'accepted')) ORDER BY o.id",
+        )
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut settled = Vec::new();
+        for (op, run, dispatch, thread) in open {
+            match dispatch.as_str() {
+                "accepted" => settled.extend(self.settle_codex_start(run).await?),
+                "sending" | "sent" | "uncertain" => {
+                    sqlx::query("UPDATE ops SET state = 'unknown', outcome = 'dispatch_uncertain: the app stopped before the brief was known to be taken' WHERE id = ? AND state = 'running'").bind(op).execute(self.db.pool()).await?;
+                }
+                _ => {
+                    self.end_run(run).await?;
+                    let doubt = "a start that broke off before its brief was sent: a thread may exist that bot-hq could not check";
+                    sqlx::query("UPDATE codex_runs SET cleanup_doubt = COALESCE(cleanup_doubt, ?) WHERE run_id = ? AND thread_id IS NULL").bind(doubt).bind(run).execute(self.db.pool()).await?;
+                    let (state, code) = if thread.is_some() { (State::Failed, "not_started") } else { (State::Unknown, "thread_uncertain") };
+                    settled.push(self.finish(op, Some(run), state, code, "the app stopped before the start's brief was sent; nothing was sent to the run's thread").await?);
+                }
+            }
+        }
+        Ok(settled)
+    }
+
     /// The operations left open, but a Codex run's: a Codex run is not
     /// settled by Claude Code's lists, and its observations settle it.
     async fn open_ops(db: &NativeDb) -> Result<Vec<(i64, i64)>> {
@@ -6840,6 +6908,125 @@ mod tests {
         assert_eq!((started.code, started.state), ("dispatch_uncertain", State::Unknown), "{started:?}");
         assert_eq!(w.one::<String>("SELECT dispatch_state FROM codex_runs").await, "uncertain");
         assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 1, "a run that may be at work was ended");
+    }
+
+    /// A Codex start whose brief was taken sets its task running, with the
+    /// start's author, and settles its operation; one whose answer was lost
+    /// is settled by the watcher once the daemon shows the brief taken; a
+    /// task marked done meanwhile stays done.
+    #[tokio::test]
+    async fn a_codex_start_sets_its_task_running_and_a_lost_answer_is_settled_by_the_watcher() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let started = codex_runner(&w, &daemons).start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!((started.code, started.state), ("started", State::Succeeded), "{started:?}");
+        let (status, by): (String, Option<String>) = sqlx::query_as("SELECT status, status_by FROM tasks WHERE id = ?").bind(w.task).fetch_one(w.db.pool()).await.unwrap();
+        let requested_by: String = w.one("SELECT requested_by FROM ops WHERE kind = 'start'").await;
+        assert_eq!((status.as_str(), by.as_deref()), ("running", Some(requested_by.as_str())));
+        let (state, outcome): (String, String) = sqlx::query_as("SELECT state, outcome FROM ops WHERE kind = 'start'").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(state, "succeeded");
+        assert!(outcome.starts_with("started: "), "{outcome}");
+
+        for done_meanwhile in [false, true] {
+            let w = World::new().await;
+            let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+            daemons.daemon.with(|s| {
+                s.lose.insert("turn/start");
+                s.stale_turns = 1;
+            });
+            let runner = Arc::new(codex_runner(&w, &daemons));
+            let started = runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+            assert_eq!(started.code, "dispatch_uncertain", "{started:?}");
+            assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "agreed");
+            assert_eq!(w.one::<String>("SELECT state FROM ops WHERE kind = 'start'").await, "unknown");
+            if done_meanwhile {
+                sqlx::query("UPDATE tasks SET status = 'done' WHERE id = ?").bind(w.task).execute(w.db.pool()).await.unwrap();
+            }
+            // The daemon's turn list catches up: the brief was taken.
+            daemons.daemon.with(|s| s.stale_turns = 0);
+            let watcher = crate::native::watch::Watcher::new(w.db.clone(), w.fake.clone(), runner, w.queue.clone(), w.path("records"));
+            watcher.tick().await.unwrap();
+            assert_eq!(w.one::<String>("SELECT dispatch_state FROM codex_runs").await, "accepted");
+            assert_eq!(w.one::<String>("SELECT state FROM ops WHERE kind = 'start'").await, "succeeded");
+            assert_eq!(w.one::<String>("SELECT status FROM tasks").await, if done_meanwhile { "done" } else { "running" });
+        }
+    }
+
+    /// The app stopped in the middle of a Codex start: at the next start of
+    /// the app, a start cut off before its thread was known ends its run
+    /// with a doubt kept on it; one cut off while its brief was being sent
+    /// keeps its run and stays unknown; one whose brief was taken is
+    /// settled as started.
+    #[tokio::test]
+    async fn a_codex_start_the_app_stopped_in_is_settled_at_the_next_start_from_what_was_written() {
+        for cut_at in ["thread/start", "turn/start"] {
+            let w = World::new().await;
+            let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+            let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+            daemons.daemon.with(|s| s.pause = Some((cut_at, reached.clone(), release.clone())));
+            let runner = Arc::new(codex_runner(&w, &daemons));
+            let task = w.task;
+            let starting = tokio::spawn({
+                let runner = runner.clone();
+                async move { runner.start_selected(task, "Do it.", Actor::Controller, saved_selection(), None).await }
+            });
+            reached.notified().await;
+            starting.abort();
+            let _ = starting.await;
+            assert_eq!(w.one::<String>("SELECT state FROM ops WHERE kind = 'start'").await, "running");
+            let (settled, _) = codex_runner(&w, &daemons).reconcile_at_boot().await.unwrap();
+            let op: (String, String) = sqlx::query_as("SELECT state, outcome FROM ops WHERE kind = 'start'").fetch_one(w.db.pool()).await.unwrap();
+            let ended = w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NOT NULL").await;
+            let doubt = w.one::<Option<String>>("SELECT cleanup_doubt FROM codex_runs").await;
+            if cut_at == "thread/start" {
+                assert_eq!(settled.iter().map(|r| r.code).collect::<Vec<_>>(), ["thread_uncertain"]);
+                assert_eq!((op.0.as_str(), ended), ("unknown", 1));
+                assert!(doubt.is_some(), "a thread that may exist was forgotten");
+            } else {
+                assert!(op.1.starts_with("dispatch_uncertain"), "{op:?}");
+                assert_eq!((op.0.as_str(), ended), ("unknown", 0), "a run that may be at work was ended");
+                assert_eq!(w.one::<String>("SELECT dispatch_state FROM codex_runs").await, "sending");
+            }
+            assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "agreed");
+        }
+        // Taken, then the app stopped before the start was settled.
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        codex_runner(&w, &daemons).start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        sqlx::query("UPDATE ops SET state = 'running', outcome = NULL, finished_at = NULL WHERE kind = 'start'").execute(w.db.pool()).await.unwrap();
+        sqlx::query("UPDATE tasks SET status = 'agreed'").execute(w.db.pool()).await.unwrap();
+        let (settled, _) = codex_runner(&w, &daemons).reconcile_at_boot().await.unwrap();
+        assert_eq!(settled.iter().map(|r| r.code).collect::<Vec<_>>(), ["started"]);
+        assert_eq!(w.one::<String>("SELECT state FROM ops WHERE kind = 'start'").await, "succeeded");
+        assert_eq!(w.one::<String>("SELECT status FROM tasks").await, "running");
+        // Asked again, nothing is settled twice.
+        assert!(codex_runner(&w, &daemons).reconcile_at_boot().await.unwrap().0.is_empty());
+    }
+
+    /// A project with a Codex run and Claude runs: a Claude start (and a look
+    /// at the project's room) reads no Claude Code list under the Codex
+    /// run's worker home, and a Codex start reads no Claude Code list at all.
+    #[tokio::test]
+    async fn neither_start_in_a_mixed_project_reads_a_codex_worker_home_as_a_claude_folder() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let home = w.path("home").display().to_string();
+        let codex_task = w.new_task(2, "agreed").await;
+        let started = codex_runner(&w, &daemons).start_selected(codex_task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!(started.code, "started", "{started:?}");
+        assert_eq!(w.one::<String>("SELECT account_dir FROM runs WHERE runtime = 'codex'").await, home);
+        assert!(w.fake.commands().is_empty(), "a Codex start asked Claude Code: {:?}", w.fake.commands());
+        // A Claude start of another task of the same project, with the Codex run live beside it.
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
+        w.runner.check_setup_location("pilot").await.unwrap();
+        assert_eq!(w.asked_under(&home), [] as [String; 0]);
+        // And a second Codex start with the Claude run live: still no Claude Code list.
+        let before = w.fake.commands().len();
+        let third = w.new_task(3, "agreed").await;
+        assert_eq!(codex_runner(&w, &daemons).start_selected(third, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().code, "started");
+        assert_eq!(w.fake.commands().len(), before, "a Codex start asked Claude Code: {:?}", &w.fake.commands()[before..]);
+        assert_eq!(w.asked_under(&home), [] as [String; 0]);
     }
 
     #[tokio::test]

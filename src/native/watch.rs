@@ -1151,10 +1151,10 @@ impl Watcher {
                         let observed = worker.observe(run).await?;
                         if !observed.counted.is_empty() {
                             tracing::info!(run, counted = observed.counted.len(), "turn ends of a Codex run were counted");
-                            if let Some(counted) = &self.counted {
-                                counted(run).await;
-                            }
                         }
+                        // A brief whose answer was lost, now seen taken: its start is settled.
+                        self.runner.settle_codex_start(run).await?;
+                        self.tell_codex(run).await?;
                         observed.sight
                     }
                 },
@@ -1182,6 +1182,34 @@ impl Watcher {
             }
         }
         Ok(busy)
+    }
+
+    /// Say a Codex run's turn ends that are counted and not yet said
+    /// (`turn_ends > told_turn_ends`: a count committed before a restart is
+    /// said at the next look). Said at once when the run is at rest; held
+    /// back while work of its own may still be in flight (a turn at work, a
+    /// listed terminal, a doubt about what its daemon started) until it is,
+    /// or until the hold runs out ([`FollowUps::hold_turn_end`]; the look
+    /// says a hold that ran out).
+    async fn tell_codex(&self, run: i64) -> Result<()> {
+        let Some(counted) = &self.counted else { return Ok(()) };
+        let found: Option<(i64, i64, bool)> = sqlx::query_as(
+            "SELECT r.turn_ends, r.told_turn_ends, c.rested_at IS NOT NULL AND c.cleanup_doubt IS NULL FROM runs r JOIN codex_runs c ON c.run_id = r.id WHERE r.id = ?",
+        )
+        .bind(run)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some((count, told, at_rest)) = found else { return Ok(()) };
+        if count <= told {
+            return Ok(());
+        }
+        if at_rest {
+            self.follow_ups.release_hold(run);
+            counted(run).await;
+        } else {
+            self.follow_ups.hold_turn_end(run, count).await?;
+        }
+        Ok(())
     }
 
     /// Every Claude Code run that has not ended, as it is now.
@@ -4400,29 +4428,10 @@ mod tests {
     /// looked at as before.
     #[tokio::test]
     async fn a_codex_runs_turn_end_is_counted_and_told_once_through_its_daemon() {
-        use crate::native::codex::fake::FakeDaemons;
         let w = World::new().await;
-        let daemons = Arc::new(FakeDaemons::new());
-        let places = Places { native_dir: w.projects.path().join("native"), exe: PathBuf::from("/Applications/bot-hq"), socket: w.projects.path().join("native/hook.sock") };
-        let runner = Arc::new(Runner::new(w.db.clone(), w.list.clone(), Checkouts::with_env(std::iter::empty()), w.follow_ups.clone(), places).with_codex(daemons.clone()));
-        sqlx::query("INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (2, 'pilot', 2, 'tasks/2.md', 't', 'running', 'then', 'then')").execute(w.db.pool()).await.unwrap();
-        sqlx::query("INSERT INTO runs (id, task_id, name_tag, started_at, account_dir, worktree_path, runtime) VALUES (2, 2, 'run-2', 'then', '/h/worker', '/w/pilot/run-2', 'codex')").execute(w.db.pool()).await.unwrap();
-        let mut tx = w.db.begin_writing().await.unwrap();
-        crate::native::codex::runs::record(&mut tx, 2, Path::new("/h/worker"), None, None).await.unwrap();
-        tx.commit().await.unwrap();
-        let worker = crate::native::codex::runs::Worker { db: &w.db, call: &*daemons.daemon, generation: &|| Ok("100@boot/1.0".to_string()), fences: crate::native::codex::workers::Daemons::fences(&*daemons) };
-        let crate::native::codex::runs::Started::Thread(thread) = worker.start_thread(2, Path::new("/w/pilot/run-2"), "m").await.unwrap() else { panic!() };
-        worker.dispatch(2, &thread, "brief-run-2", "go", None).await.unwrap();
-
-        let told = Arc::new(Mutex::new(Vec::new()));
-        let counted: Counted = {
-            let told = Arc::clone(&told);
-            Arc::new(move |run| {
-                let told = Arc::clone(&told);
-                Box::pin(async move { told.lock().unwrap().push(run) })
-            })
-        };
-        let watcher = Watcher::new(w.db.clone(), w.list.clone(), runner, w.follow_ups.clone(), w.projects.path().join("records")).with_pace(AT_ONCE).telling(Some(counted));
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let (runner, thread) = codex_run(&w, &daemons).await;
+        let (watcher, told) = telling_codex(&w, runner, w.follow_ups.clone());
         watcher.tick().await.unwrap();
         let sight = |run: i64| sqlx::query_scalar::<_, String>("SELECT sight FROM runs WHERE id = ?").bind(run).fetch_one(w.db.pool());
         assert_eq!(sight(2).await.unwrap(), "working");
@@ -4436,6 +4445,92 @@ mod tests {
         assert!(sqlx::query_scalar::<_, Option<String>>("SELECT rested_at FROM codex_runs WHERE run_id = 2").fetch_one(w.db.pool()).await.unwrap().is_some());
         // The list's word for a session never reaches the Codex run: it has none.
         assert_eq!(sqlx::query_scalar::<_, Option<String>>("SELECT unknown_because FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), None);
+    }
+
+    /// A Codex turn end that leaves a background terminal listed is held
+    /// back, like a Claude turn end with work of its own in flight: told
+    /// when the run comes to rest, or when the hold runs out, once. And a
+    /// count committed but never told (the app stopped between the two) is
+    /// told at the next look of the next watcher.
+    #[tokio::test]
+    async fn a_codex_turn_end_is_held_while_work_is_listed_and_a_count_left_untold_is_told_after_a_restart() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let (runner, thread) = codex_run(&w, &daemons).await;
+        let (watcher, told) = telling_codex(&w, runner.clone(), w.follow_ups.clone());
+        daemons.daemon.with(|s| s.threads.get_mut(&thread).unwrap().terminals = vec!["pid-1".into()]);
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT turn_ends FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), 1);
+        assert!(told.lock().unwrap().is_empty(), "told while a terminal of the turn's was listed");
+        assert_eq!(w.follow_ups.held_runs(), [2]);
+        daemons.daemon.with(|s| s.threads.get_mut(&thread).unwrap().terminals.clear());
+        watcher.tick().await.unwrap();
+        watcher.tick().await.unwrap();
+        assert_eq!(told.lock().unwrap().as_slice(), [2], "told once, at rest");
+        assert!(w.follow_ups.held_runs().is_empty());
+
+        // A hold that runs out says the count, once, though the terminal is still listed.
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let (runner, thread) = codex_run(&w, &daemons).await;
+        let (watcher, told) = telling_codex(&w, runner.clone(), w.follow_ups.clone().holding_for(Duration::ZERO));
+        daemons.daemon.with(|s| s.threads.get_mut(&thread).unwrap().terminals = vec!["pid-1".into()]);
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        watcher.tick().await.unwrap();
+        assert_eq!(told.lock().unwrap().as_slice(), [2], "the run-out hold was told once");
+
+        // Counted by a watcher that told nobody (the app stopped before it said it): the next one says it.
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let (runner, thread) = codex_run(&w, &daemons).await;
+        daemons.daemon.end_turn(&thread, "completed");
+        let silent = Watcher::new(w.db.clone(), w.list.clone(), runner.clone(), w.follow_ups.clone(), w.projects.path().join("records")).with_pace(AT_ONCE);
+        silent.tick().await.unwrap();
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), (1, 0));
+        let (watcher, told) = telling_codex(&w, runner, w.follow_ups.clone());
+        watcher.tick().await.unwrap();
+        watcher.tick().await.unwrap();
+        assert_eq!(told.lock().unwrap().as_slice(), [2], "the untold count was told at the next look, once");
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), (1, 1));
+    }
+
+    /// Run 2 of task 2 in `w`: a Codex run whose brief its daemon took on
+    /// the thread returned, under a runner holding `daemons`.
+    async fn codex_run(w: &World, daemons: &Arc<crate::native::codex::fake::FakeDaemons>) -> (Arc<Runner>, String) {
+        let places = Places { native_dir: w.projects.path().join("native"), exe: PathBuf::from("/Applications/bot-hq"), socket: w.projects.path().join("native/hook.sock") };
+        let runner = Arc::new(Runner::new(w.db.clone(), w.list.clone(), Checkouts::with_env(std::iter::empty()), w.follow_ups.clone(), places).with_codex(daemons.clone()));
+        sqlx::query("INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (2, 'pilot', 2, 'tasks/2.md', 't', 'running', 'then', 'then')").execute(w.db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO runs (id, task_id, name_tag, started_at, account_dir, worktree_path, runtime) VALUES (2, 2, 'run-2', 'then', '/h/worker', '/w/pilot/run-2', 'codex')").execute(w.db.pool()).await.unwrap();
+        let mut tx = w.db.begin_writing().await.unwrap();
+        crate::native::codex::runs::record(&mut tx, 2, Path::new("/h/worker"), None, None).await.unwrap();
+        tx.commit().await.unwrap();
+        let worker = crate::native::codex::runs::Worker { db: &w.db, call: &*daemons.daemon, generation: &|| Ok("100@boot/1.0".to_string()), fences: crate::native::codex::workers::Daemons::fences(&**daemons) };
+        let crate::native::codex::runs::Started::Thread(thread) = worker.start_thread(2, Path::new("/w/pilot/run-2"), "m").await.unwrap() else { panic!() };
+        worker.dispatch(2, &thread, "brief-run-2", "go", None).await.unwrap();
+        (runner, thread)
+    }
+
+    /// A watcher over `w` telling whoever is told of counted turn ends as
+    /// the app does: the told count moves up to the counted one, and the
+    /// run is named only when it moved.
+    fn telling_codex(w: &World, runner: Arc<Runner>, follow_ups: FollowUps) -> (Watcher, Arc<Mutex<Vec<i64>>>) {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let counted: Counted = {
+            let (told, db) = (Arc::clone(&told), w.db.clone());
+            Arc::new(move |run| {
+                let (told, db) = (Arc::clone(&told), db.clone());
+                Box::pin(async move {
+                    let moved = sqlx::query("UPDATE runs SET told_turn_ends = turn_ends WHERE id = ? AND told_turn_ends < turn_ends").bind(run).execute(db.pool()).await.unwrap().rows_affected();
+                    if moved == 1 {
+                        told.lock().unwrap().push(run);
+                    }
+                })
+            })
+        };
+        let watcher = Watcher::new(w.db.clone(), w.list.clone(), runner, follow_ups, w.projects.path().join("records")).with_pace(AT_ONCE).telling(Some(counted));
+        (watcher, told)
     }
 
     /// A watcher over `w` that begins now (the app was started again) and

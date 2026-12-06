@@ -189,7 +189,7 @@ impl Lists {
     pub(crate) async fn read(db: &crate::native::db::NativeDb, cli: &dyn crate::native::claude_cli::ClaudeCli, include_ended_since: Option<&str>) -> Option<Self> {
         let folders: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT account_dir FROM runs
-             WHERE account_dir IS NOT NULL AND (ended_at IS NULL OR ended_at > ?)
+             WHERE account_dir IS NOT NULL AND runtime = 'claude_code' AND (ended_at IS NULL OR ended_at > ?)
              ORDER BY account_dir",
         ).bind(include_ended_since).fetch_all(db.pool()).await.ok()?;
         Some(Self::of(cli, std::iter::once(None).chain(folders.into_iter().map(Some))).await)

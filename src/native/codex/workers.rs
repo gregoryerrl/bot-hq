@@ -1,7 +1,7 @@
-//! The worker homes' daemons as the planner holds them: one connection per
-//! worker home, opened and attested once, attested again before every
-//! dispatch, and opened anew when the daemon's generation changed or the
-//! connection ended.
+//! The worker homes' daemons as the planner holds them: before every
+//! dispatch a new connection to the worker home's daemon, opened and checked
+//! from the start; for observations the newest such connection, while it is
+//! open and its daemon is the generation it was opened to, or else a new one.
 
 use super::daemon::{self, Refusal, WorkerHome};
 use super::rpc::{Client, Incoming};
@@ -50,9 +50,15 @@ impl Daemon for Conn {
         &self.client
     }
 
-    /// The daemon's generation now, read from its own record.
+    /// The daemon's generation now, read from its own record: refused when
+    /// it is no longer the generation this connection was opened to, so
+    /// nothing read on it is said to be another daemon's.
     fn generation_now(&self) -> Result<String, Refusal> {
-        self.home.generation().map(|generation| generation.key())
+        let now = self.home.generation()?.key();
+        if now != self.generation {
+            return Err(("daemon_replaced", format!("the worker daemon is {now}, not {} this connection was opened to", self.generation)));
+        }
+        Ok(now)
     }
 
     fn versions(&self) -> (Option<String>, Option<String>) {
@@ -102,32 +108,25 @@ impl Workers {
     /// account, the effective configuration for that worktree, the daemon's
     /// own settings, no remote control, no MCP server, no requirements, and
     /// the same daemon generation from the first check to the last. Asked
-    /// before every dispatch.
+    /// before every dispatch, and answered on a NEW connection, opened and
+    /// checked from the start: nothing a check found before is trusted (a
+    /// home that gained a hook file or lost its sign-in since is refused
+    /// now). The new connection replaces the one observations use.
     pub async fn ready_conn(&self, home: &Path, worktree: &Path) -> Result<Arc<Conn>, Refusal> {
         let mut conns = self.conns.lock().await;
-        let reuse = conns.get(home).filter(|conn| !conn.client.is_closed() && conn.generation_now().ok().as_ref() == Some(&conn.generation)).cloned();
-        let conn = match reuse {
-            Some(conn) => conn,
-            None => {
-                conns.remove(home);
-                let conn = Arc::new(self.open(home).await?);
-                conns.insert(home.to_path_buf(), conn.clone());
-                conn
-            }
-        };
-        let attested = Self::attest(&conn, worktree).await;
-        if attested.is_err() {
-            conns.remove(home);
-        }
-        attested.map(|()| conn)
+        conns.remove(home);
+        let conn = Arc::new(self.open(home).await?);
+        Self::attest(&conn, worktree).await?;
+        conns.insert(home.to_path_buf(), conn.clone());
+        Ok(conn)
     }
 
-    /// The connection already open to `home`'s daemon, if it is still the
-    /// same daemon's: for an observation, which attests nothing new and
-    /// opens nothing.
+    /// The connection already open to `home`'s daemon while it is still
+    /// open and the daemon is still the generation it was opened to, for an
+    /// observation; otherwise a new one, opened and checked from the start.
     pub async fn conn_of(&self, home: &Path) -> Result<Arc<Conn>, Refusal> {
         let mut conns = self.conns.lock().await;
-        if let Some(conn) = conns.get(home).filter(|conn| !conn.client.is_closed()) {
+        if let Some(conn) = conns.get(home).filter(|conn| !conn.client.is_closed() && conn.generation_now().is_ok()) {
             return Ok(conn.clone());
         }
         conns.remove(home);
@@ -140,12 +139,18 @@ impl Workers {
         let home = WorkerHome::check(given, &self.user_home)?;
         let version = daemon::ensure_serving(&self.program, &home, &self.app_env).await?;
         let socket = home.socket()?;
+        // The generation that answers on this socket: read before the connection and again
+        // after its opening; the same both times, or nothing is said to be that daemon's.
         let generation = home.generation()?.key();
         let (client, incoming) = connect(&socket).await?;
         drain(incoming);
         let init = client.initialize(env!("CARGO_PKG_VERSION")).await.map_err(failure)?;
         let account = client.request("account/read", json!({})).await.map_err(failure)?;
         daemon::attest_opening(&init, &account, &home)?;
+        let after = home.generation()?.key();
+        if after != generation || home.socket()? != socket {
+            return Err(("daemon_replaced", format!("the worker daemon was replaced while it was connected to ({generation} → {after})")));
+        }
         Ok(Conn { client, home, generation, cli: version.cli.clone(), server: version.app_server.clone() })
     }
 
@@ -194,4 +199,29 @@ fn drain(mut incoming: tokio::sync::mpsc::UnboundedReceiver<Incoming>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Against a real worker home (no model turn): every dispatch's check is
+    /// answered on a connection opened and checked anew — never the one a
+    /// check before used — and an observation then uses that newest one
+    /// while its daemon is still the generation it was opened to.
+    #[tokio::test]
+    #[ignore = "needs a signed-in, pinned worker home"]
+    async fn live_every_dispatch_is_checked_on_a_new_connection() {
+        let home = PathBuf::from(std::env::var("BHQ_CODEX_WORKER_HOME").expect("BHQ_CODEX_WORKER_HOME"));
+        let worktree = std::fs::canonicalize(std::env::var("BHQ_CODEX_WORKTREE").expect("BHQ_CODEX_WORKTREE")).unwrap();
+        let workers = Workers::of_the_app().unwrap();
+        let first = workers.ready_conn(&home, &worktree).await.unwrap();
+        let second = workers.ready_conn(&home, &worktree).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second), "a dispatch was checked on a connection opened before");
+        assert_eq!(first.generation, second.generation);
+        let observed = workers.conn_of(&home).await.unwrap();
+        assert!(Arc::ptr_eq(&observed, &second));
+        assert_eq!(observed.generation_now().unwrap(), observed.generation);
+        println!("generation {}", observed.generation);
+    }
 }
