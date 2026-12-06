@@ -312,7 +312,7 @@ impl Worker<'_> {
                     daemon_generation = ?
               WHERE run_id = ? AND thread_id = ? AND cleanup_doubt IS NULL
                 AND (dispatch_state = 'none' OR (dispatch_state = 'accepted' AND active_turn IS NULL))
-                AND (rested_at IS NOT NULL OR daemon_generation IS ?)",
+                AND (rested_at IS NOT NULL OR daemon_generation IS ?) AND removal IS NULL",
         )
         .bind(tag)
         .bind(now())
@@ -324,7 +324,7 @@ impl Worker<'_> {
         .await?
         .rows_affected();
         if fenced != 1 {
-            let text = "the run's thread is not its own, its last dispatch is not settled, a doubt about it stands, or its daemon was replaced while it was not at rest".to_string();
+            let text = "the run's thread is not its own, its last dispatch is not settled, a doubt about it stands, its daemon was replaced while it was not at rest, or its removal is under way".to_string();
             return Ok(Dispatched::Refused { code: "dispatch_fenced", text });
         }
         let answer = self.call.call("turn/start", protocol::turn_start(thread, text, tag, effort)).await;
@@ -1279,6 +1279,12 @@ mod tests {
         w.replace_daemon("300@boot/3.0");
         assert!(matches!(w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap(), Dispatched::Refused { code: "dispatch_fenced", .. }));
         assert_eq!((w.daemon.calls_of("turn/start"), w.field("daemon_generation").await.as_deref()), (0, Some("100@boot/1.0")));
+        // A run whose removal is under way: nothing is sent.
+        let w = World::new().await;
+        rested(&w).await;
+        sqlx::query("UPDATE codex_runs SET removal = 'worktree_removing' WHERE run_id = 11").execute(w.db.pool()).await.unwrap();
+        assert!(matches!(w.worker().deliver(11, Path::new(WT), FU, "x", None).await.unwrap(), Dispatched::Refused { code: "dispatch_fenced", .. }));
+        assert_eq!(w.daemon.calls_of("turn/start"), 1);
     }
 
     /// An archive whose answer was lost after it took: asked again, the

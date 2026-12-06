@@ -3134,6 +3134,13 @@ impl Runner {
         if let Some(what) = self.lifecycle_unsettled(run.id, within).await? {
             return Ok(Report::nothing("operation_unsettled", Self::not_settled(what)));
         }
+        // A removal that got past its quiet proof and did not finish: nothing goes to the run
+        // until a removal finishes it (or finds the worktree still there and clears it).
+        let removal: Option<String> = sqlx::query_scalar("SELECT removal FROM codex_runs WHERE run_id = ?").bind(run.id).fetch_one(self.db.pool()).await?;
+        if let Some(removal) = removal {
+            let text = format!("the run's removal is under way ({removal}) and did not finish; nothing is sent to it. Remove it again to finish");
+            return Ok(Report::nothing("removal_unfinished", text));
+        }
         // A run a pause interrupted is continued here, once that can be told: its message is
         // queued before what waits is counted, and goes with this very pump.
         let owed = self.continue_owed_codex(task, run).await?;
@@ -3444,12 +3451,16 @@ impl Runner {
         if removal.as_deref() == Some("worktree_removed") {
             return self.archive_and_end(op, run, &worker, "its worktree was removed before".into()).await;
         }
-        // A removal stopped (the app with it) after the run was seen quiet and its
-        // removal recorded, and its worktree is gone since: nothing was sent to the run
-        // after (the removal left unsettled holds every message back), so what is left
-        // is the worktree's record in Git, then the thread. With the worktree still
-        // there the removal goes again from the start.
+        // A removal stopped (the app with it) or failed after the run was seen quiet and
+        // its start recorded, and its worktree is gone since: nothing was sent to the run
+        // after (the recorded start keeps every message back), so what is left is the
+        // worktree's record in Git, then the thread. With the worktree still there and
+        // proven the run's own, the start is taken back and the removal goes again from
+        // its beginning.
         let resumed = removal.as_deref() == Some("worktree_removing") && worktree.is_none() && std::fs::symlink_metadata(&made).is_err();
+        if removal.as_deref() == Some("worktree_removing") && worktree.is_some() {
+            sqlx::query("UPDATE codex_runs SET removal = NULL WHERE run_id = ? AND removal = 'worktree_removing'").bind(run.id).execute(self.db.pool()).await?;
+        }
         if !resumed {
             if let Some(why) = worker.quiet_now(run.id, worktree.as_deref()).await? {
                 return self.finish(op, Some(run.id), State::Failed, "still_working", format!("the run is not seen quiet ({why}). Nothing was removed. Stop it first")).await;
@@ -3472,9 +3483,16 @@ impl Runner {
             Ok(checkout::Removal::Removed { .. }) => "its worktree was removed (its branch is kept)",
             Ok(checkout::Removal::Gone) => "its worktree was already gone",
             Ok(checkout::Removal::Kept { why }) => {
+                // Nothing of the worktree was touched: the removal's start is taken back.
+                sqlx::query("UPDATE codex_runs SET removal = NULL WHERE run_id = ? AND removal = 'worktree_removing'").bind(run.id).execute(self.db.pool()).await?;
                 return self.finish(op, Some(run.id), State::Failed, "worktree_kept", format!("its worktree is kept: {why}. Nothing was removed.{kept}")).await;
             }
-            Err(failed) => return self.finish(op, Some(run.id), State::Failed, "worktree_failed", format!("{failed:#}. Nothing more was done.{kept}")).await,
+            Err(failed) => {
+                // The worktree may be part gone: the removal's start stays, and keeps every
+                // message back until a removal finishes (or finds it whole and starts again).
+                let text = format!("{failed:#}. Nothing more was done; nothing is sent to the run until it is removed again.{kept}");
+                return self.finish(op, Some(run.id), State::Failed, "worktree_failed", text).await;
+            }
         };
         sqlx::query("UPDATE codex_runs SET removal = 'worktree_removed' WHERE run_id = ?").bind(run.id).execute(self.db.pool()).await?;
         self.archive_and_end(op, run, &worker, format!("{gone}.{kept}")).await
@@ -7975,6 +7993,31 @@ mod tests {
         assert_eq!(w.one::<i64>("SELECT count(*) FROM ops WHERE kind = 'remove' AND state IN ('running', 'unknown')").await, 0);
         assert!(!git(&checkout, &["worktree", "list", "--porcelain"]).contains(&name));
         assert_eq!(git(&checkout, &["branch", "--list", &format!("bhq/{name}")]).trim().trim_start_matches("* "), format!("bhq/{name}"), "the run's branch was not kept");
+    }
+
+    /// A removal that failed past its quiet proof leaves its start recorded,
+    /// and that keeps every message back (the planner's queue, a pump of a
+    /// later start of the app, the dispatch itself) until a removal finishes
+    /// the run. A removal that finds the worktree whole takes the start back
+    /// and goes from its beginning; one whose worktree is kept takes it back
+    /// as well, and messages go again.
+    #[tokio::test]
+    async fn a_codex_removal_that_failed_past_its_proof_keeps_messages_back_until_it_is_finished_or_taken_back() {
+        let w = World::new().await;
+        let (runner, daemons, _watcher, _thread) = codex_at_rest(&w).await;
+        let worktree = PathBuf::from(w.one::<String>("SELECT worktree_path FROM runs").await);
+        sqlx::query("UPDATE codex_runs SET removal = 'worktree_removing'").execute(w.db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO ops (kind, task_id, run_id, requested_by, state, started_at, finished_at) SELECT 'remove', task_id, id, 'user', 'failed', 'then', 'then' FROM runs").execute(w.db.pool()).await.unwrap();
+        let sent = daemons.daemon.calls_of("turn/start");
+        assert_eq!(runner.follow_up(w.task, "x", Actor::User).await.unwrap().1.code, "removal_unfinished");
+        assert_eq!(codex_runner(&w, &daemons).pump(w.task).await.unwrap().code, "removal_unfinished");
+        assert_eq!((daemons.daemon.calls_of("thread/resume"), daemons.daemon.calls_of("turn/start")), (0, sent));
+        // The worktree holds work of its own: kept, and the removal's start taken back.
+        std::fs::write(worktree.join("notes.txt"), "mine").unwrap();
+        assert_eq!(runner.remove(w.task, Actor::User, None).await.unwrap().code, "worktree_kept");
+        assert_eq!(w.one::<Option<String>>("SELECT removal FROM codex_runs").await, None);
+        assert_eq!(runner.pump(w.task).await.unwrap().code, "delivered");
+        assert_eq!(daemons.daemon.calls_of("turn/start"), sent + 1);
     }
 
     /// A worker daemon replaced while the run was at rest: a follow-up goes
