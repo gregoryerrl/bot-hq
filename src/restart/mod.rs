@@ -20,6 +20,8 @@ pub mod procs;
 pub mod record;
 pub mod repository;
 #[cfg(unix)]
+mod restore;
+#[cfg(unix)]
 pub(crate) mod retention;
 #[cfg(unix)]
 pub(crate) mod status;
@@ -65,7 +67,7 @@ pub fn worker_cli(mode: &str, args: &[String]) -> anyhow::Result<()> {
         ("restart-supervisor" | "restart-watch", [local, id, attempt, hash]) => {
             (PathBuf::from(local), id.clone(), attempt, hash)
         }
-        ("restart-recover", [attempt, hash]) => {
+        ("restart-recover", [attempt, hash] | [attempt, hash, _]) => {
             let exe = std::env::current_exe()?.canonicalize()?;
             let dir = exe.parent().context("missing recovery record")?;
             let root = dir.parent().context("missing restart history")?;
@@ -98,7 +100,18 @@ pub fn worker_cli(mode: &str, args: &[String]) -> anyhow::Result<()> {
     }
     let env = LAUNCH_ENV.get().context("launch environment unavailable")?;
     if mode == "restart-recover" {
-        return rt.block_on(supervisor::manual_recovery(&record, &attempt, local, env));
+        let restore = match args {
+            [_, _] => false,
+            [_, _, word] if word == restore::WORD => true,
+            [_, _, word] => anyhow::bail!(
+                "unknown restart-recover word {word:?}: the only one is {}",
+                restore::WORD
+            ),
+            _ => unreachable!(),
+        };
+        return rt.block_on(supervisor::manual_recovery(
+            &record, &attempt, local, env, restore,
+        ));
     }
     let owner = record::Owner::from_supervisor_input(&record)?;
     rt.block_on(supervisor::supervise(&record, &attempt, owner, local, env))

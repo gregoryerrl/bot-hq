@@ -79,7 +79,7 @@ pub(super) fn configured(
     Ok(Some(path))
 }
 
-fn recovery(record: &Record, attempt: &super::handover::Attempt) -> String {
+pub(super) fn recovery(record: &Record, attempt: &super::handover::Attempt) -> String {
     // The fallback expression works for the normal data home and for a user
     // running with their custom BOT_HQ_DATA_DIR, without embedding a username.
     format!(

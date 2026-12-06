@@ -67,6 +67,9 @@ struct Supervisor<'a> {
     /// Run by a person (`restart-recover`): nothing is replaced while a
     /// build or `./start` runs in the checkout.
     manual: bool,
+    /// The person chose `restore-copies`: both databases are put back from
+    /// this record's copies before the kept build starts on them.
+    restore: bool,
 }
 
 /// How far a second-protocol candidate got, by its own receipt.
@@ -656,6 +659,14 @@ impl Supervisor<'_> {
                 .context(BuildsRunning));
             }
         }
+        if self.restore {
+            // Its lock passes to the kept build: nothing starts between.
+            let lock =
+                super::restore::restore(self.record, self.attempt, &self.local, self.expected)
+                    .await
+                    .context(RestoreNotDone)?;
+            self.instance = Some(lock);
+        }
         if let Some(staged) = staged {
             match there {
                 Some(hash) => staged.publish(&admission, &hash)?,
@@ -764,6 +775,16 @@ struct BuildsRunning;
 impl std::fmt::Display for BuildsRunning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("nothing was replaced")
+    }
+}
+
+/// A person's chosen restore stopped before the kept build could start.
+#[derive(Debug)]
+struct RestoreNotDone;
+
+impl std::fmt::Display for RestoreNotDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the database restore stopped")
     }
 }
 
@@ -900,6 +921,7 @@ pub(super) async fn supervise(
         admission: Admission::Never,
         instance: None,
         manual: false,
+        restore: false,
     };
     let result = job.run(|| attempt.handover.old_app.has_exited()).await;
     if let Err(error) = &result {
@@ -973,9 +995,83 @@ fn legacy_owner_refusal(
     ))
 }
 
+/// What a person's recovery may do with the databases, decided before
+/// anything changes: `Err((cause, next))` is a refusal. Without the word, a
+/// recovery starts the kept build only on databases it can open and with no
+/// restore unfinished; where this restart kept copies, the refusal gives the
+/// exact command that puts them back. With it, there must be copies, and
+/// something to put back.
+async fn database_choice(
+    record: &Record,
+    attempt: &Attempt,
+    local: &Path,
+    expected: (i64, i64),
+    restore: bool,
+    help: &str,
+) -> std::result::Result<(), (String, String)> {
+    let marker = super::instance::marker_path(local);
+    let unfinished = match fs::read_to_string(&marker) {
+        Ok(text) => Some(text.trim().to_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("its marker is unreadable: {e}")),
+    };
+    let live = schemas(local).await.ok();
+    let line = super::restore::command(record, attempt);
+    let closed = super::restore::closed_warning();
+    if restore {
+        if !super::restore::has_copies(record) {
+            return Err((
+                "this restart kept no copies of both databases to put back".into(),
+                format!("Leave everything as it is and {help}."),
+            ));
+        }
+        if unfinished.is_none() && live == Some(expected) {
+            return Err((
+                "the live databases already have the kept build's schemas: nothing needs putting \
+                 back"
+                    .into(),
+                "Run the same command without restore-copies to start the kept build.".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(text) = unfinished {
+        return Err((
+            format!(
+                "a database restore is unfinished ({}): {text}",
+                marker.display()
+            ),
+            format!(
+                "{closed} Then finish it with the command its marker names. If that refuses, \
+                 leave everything as it is and {help}."
+            ),
+        ));
+    }
+    if live == Some(expected) {
+        return Ok(());
+    }
+    let cause = "the live database schemas are unconfirmed or incompatible with the kept build; \
+                 the live files and verified backup are preserved"
+        .to_owned();
+    if !super::restore::has_copies(record) {
+        return Err((cause, format!("Leave everything as it is and {help}.")));
+    }
+    Err((
+        cause,
+        format!(
+            "This restart kept copies of both databases from before its install. Putting them \
+             back discards every change made to the databases since then; the files it replaces \
+             are kept in the restart record {}. {closed} Then run:\n  {line}\n\
+             Or leave everything as it is and {help}.",
+            record.dir.display()
+        ),
+    ))
+}
+
 /// Invoked by the user from the kept executable named in the alert. The
 /// recorded request must still be the latest owner and both databases must
-/// remain readable by this build. This entry point never restores a database.
+/// remain readable by this build, unless the person chose `restore-copies`:
+/// then both are put back from this record's copies first (`restore.rs`).
 ///
 /// A person runs this at a terminal while bot-hq is down, so every refusal
 /// says whether anything changed and what to do next.
@@ -984,6 +1080,7 @@ pub(super) async fn manual_recovery(
     attempt: &Attempt,
     local: &Path,
     env: &[(OsString, OsString)],
+    restore: bool,
 ) -> Result<()> {
     let help = format!(
         "get help outside bot-hq (its Driver cannot answer while bot-hq is down): \
@@ -1081,16 +1178,9 @@ pub(super) async fn manual_recovery(
     }
     let build = crate::core::build_info::BuildManifest::current();
     let expected = (build.classic_migration, build.planner_schema);
-    if schemas(local).await.ok() != Some(expected) {
-        return Err(released(
-            owner,
-            refuse(
-                "the live database schemas are unconfirmed or incompatible with the kept build; \
-                 the live files and verified backup are preserved"
-                    .into(),
-                &leave,
-            ),
-        ));
+    if let Err((cause, next)) = database_choice(record, attempt, local, expected, restore, &help).await
+    {
+        return Err(released(owner, refuse(cause, &next)));
     }
     let mut job = Supervisor {
         record,
@@ -1106,6 +1196,7 @@ pub(super) async fn manual_recovery(
         admission: Admission::Never,
         instance: None,
         manual: true,
+        restore,
     };
     let child = match job.recover(true).await {
         Ok(child) => child,
@@ -1115,6 +1206,22 @@ pub(super) async fn manual_recovery(
             }
             if error.downcast_ref::<BuildsRunning>().is_some() {
                 return Err(refuse(format!("{:#}", error.root_cause()), &wait));
+            }
+            if error.downcast_ref::<RestoreNotDone>().is_some() {
+                let unfinished = super::instance::marker_path(local);
+                let state = if unfinished.try_exists().unwrap_or(true) {
+                    format!(
+                        "The restore is unfinished and bot-hq will not start ({} stays). Every \
+                         original file is kept: the copies in the restart record {}, and the files \
+                         already moved under its displaced-{} folder.",
+                        unfinished.display(),
+                        record.dir.display(),
+                        attempt.id
+                    )
+                } else {
+                    "Nothing was moved.".into()
+                };
+                return Err(anyhow::anyhow!("NOT DONE: {error:#}\n{state}\n{leave}"));
             }
             return Err(anyhow::anyhow!(
                 "NOT DONE: {error:#}\nThe restart record {} lists each step taken (its state file). {leave}",
@@ -1425,6 +1532,7 @@ mod tests {
                 admission: Admission::Never,
                 instance: None,
                 manual: false,
+                restore: false,
             };
             job.run(|| Ok(exited)).await
         }
@@ -1466,7 +1574,7 @@ mod tests {
         // The restart still holds the installation lock.
         let held = format!(
             "{:#}",
-            manual_recovery(&f.record, &f.attempt, &f.local, &[])
+            manual_recovery(&f.record, &f.attempt, &f.local, &[], false)
                 .await
                 .unwrap_err()
         );
@@ -1482,7 +1590,7 @@ mod tests {
         // Run from anything but the kept executable.
         let elsewhere = format!(
             "{:#}",
-            manual_recovery(&f.record, &f.attempt, &f.local, &[])
+            manual_recovery(&f.record, &f.attempt, &f.local, &[], false)
                 .await
                 .unwrap_err()
         );
@@ -1506,7 +1614,7 @@ mod tests {
         async fn refusal(f: &Fixture) -> String {
             format!(
                 "{:#}",
-                manual_recovery(&f.record, &f.attempt, &f.local, &[])
+                manual_recovery(&f.record, &f.attempt, &f.local, &[], false)
                     .await
                     .unwrap_err()
             )
@@ -1604,7 +1712,7 @@ mod tests {
         let build = Build::in_dir(f.root.path(), &repo);
         let refused = format!(
             "{:#}",
-            manual_recovery(&f.record, &f.attempt, &f.local, &[])
+            manual_recovery(&f.record, &f.attempt, &f.local, &[], false)
                 .await
                 .unwrap_err()
         );
@@ -1623,7 +1731,7 @@ mod tests {
         drop(build);
         let next = format!(
             "{:#}",
-            manual_recovery(&f.record, &f.attempt, &f.local, &[])
+            manual_recovery(&f.record, &f.attempt, &f.local, &[], false)
                 .await
                 .unwrap_err()
         );
@@ -1658,7 +1766,7 @@ mod tests {
         }
         let refused = format!(
             "{:#}",
-            manual_recovery(&f.record, &f.attempt, &f.local, &[])
+            manual_recovery(&f.record, &f.attempt, &f.local, &[], false)
                 .await
                 .unwrap_err()
         );
@@ -1709,6 +1817,7 @@ mod tests {
             admission: Admission::Never,
             instance: None,
             manual: true,
+            restore: false,
         };
         let error = job.recover(true).await.unwrap_err();
         assert!(error.downcast_ref::<BuildsRunning>().is_some(), "{error:#}");
@@ -2183,5 +2292,280 @@ mod tests {
             f.attempt.handover.kept_sha256
         );
         assert!(f.marked("stop-failed") && !f.marked("swapped"));
+    }
+
+    /// The state a failed schema change leaves for a person, made directly:
+    /// both copies kept and marked, the live classic database upgraded.
+    async fn kept_for_decision(f: &Fixture) {
+        let planner = backup_planner(
+            &f.local,
+            &f.record.dir.join("planner-before.db"),
+            f.expected.1,
+        )
+        .await
+        .unwrap();
+        f.record.mark("planner-backed-up", &planner).unwrap();
+        let copy = backup_classic(
+            &f.local,
+            &f.record.dir.join("classic-before.db"),
+            f.expected.0,
+        )
+        .await
+        .unwrap();
+        f.record
+            .mark("classic-backed-up", &format!("{} copy", copy.sha256))
+            .unwrap();
+        fs::rename(f.local.join("bot-hq.db.next"), f.local.join("bot-hq.db")).unwrap();
+        f.record
+            .mark("db-kept-for-decision", "database schemas differ from the kept build")
+            .unwrap();
+    }
+
+    fn copy_hash(f: &Fixture, name: &str) -> String {
+        file_hash(&f.record.dir.join(name)).unwrap()
+    }
+
+    fn displaced(f: &Fixture, name: &str, file: &str) -> PathBuf {
+        f.record
+            .dir
+            .join(format!("displaced-{}", f.attempt.id))
+            .join(name)
+            .join(file)
+    }
+
+    async fn restore_killed_at(f: &Fixture, at: &'static str) {
+        let error = super::super::restore::restore_with(
+            &f.record,
+            &f.attempt,
+            &f.local,
+            f.expected,
+            &move |step| {
+                if step == at {
+                    return Err(super::super::restore::Killed.into());
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<super::super::restore::Killed>(), "{at}: {error:#}");
+    }
+
+    /// (e) Without the word, a recovery refuses and gives the exact command
+    /// that chooses the restore; with it, both copies go back, the files they
+    /// replace are kept, and the kept build starts holding the data home's
+    /// lock it inherited from the restorer.
+    #[tokio::test]
+    async fn a_chosen_restore_puts_both_copies_back_and_the_kept_build_inherits_the_lock() {
+        let mut f = Fixture::adding(Some(ADDED)).await;
+        let upgraded = file_hash(&f.local.join("bot-hq.db.next")).unwrap();
+        f.run(Some(Verdict::Go), true, &["MIGRATE_NEW", "FAIL_NEW"])
+            .await
+            .unwrap_err();
+        assert!(f.marked("db-kept-for-decision"));
+        let line = super::super::restore::command(&f.record, &f.attempt);
+        assert!(line.ends_with(&format!(
+            "/.local/restarts/{}/bot-hq\" restart-recover {} {} restore-copies",
+            f.record.id, f.attempt.id, f.attempt.sha256
+        )));
+        let (cause, next) =
+            database_choice(&f.record, &f.attempt, &f.local, f.expected, false, "help")
+                .await
+                .unwrap_err();
+        assert!(cause.contains("incompatible with the kept build"), "{cause}");
+        assert!(
+            next.contains(&format!("Then run:\n  {line}\n")) && next.contains("must be closed"),
+            "{next}"
+        );
+        database_choice(&f.record, &f.attempt, &f.local, f.expected, true, "help")
+            .await
+            .unwrap();
+        let mut job = Supervisor {
+            record: &f.record,
+            attempt: &f.attempt,
+            request: f.record.request().unwrap(),
+            local: f.local.clone(),
+            binary: f.binary.clone(),
+            env: &[],
+            timing: Timing {
+                poll: Duration::from_millis(10),
+                handover: Duration::from_secs(1),
+                slow_stop: Duration::from_millis(20),
+                stop: Duration::from_millis(60),
+                legacy: Duration::from_millis(50),
+                window: Duration::from_secs(5),
+                late: Duration::from_millis(7500),
+                monitor: Duration::from_secs(4),
+                absent: Duration::from_millis(200),
+            },
+            expected: f.expected,
+            owner: Some(Owner::take(&f.local).unwrap()),
+            candidate_started: true,
+            admission: Admission::Never,
+            instance: None,
+            manual: true,
+            restore: true,
+        };
+        let mut child = job.recover(true).await.unwrap();
+        assert!(f.marked("db-restored-by-choice") && f.marked("old-ready"));
+        assert_eq!(f.launches(), "new\nold\n");
+        assert_eq!(
+            fs::read_to_string(f.root.path().join("instance")).unwrap(),
+            "new inherited 1\nold inherited 1\n"
+        );
+        assert_eq!(schemas(&f.local).await.unwrap(), f.expected);
+        assert_eq!(
+            file_hash(&f.local.join("bot-hq.db")).unwrap(),
+            copy_hash(&f, "classic-before.db")
+        );
+        assert_eq!(
+            file_hash(&displaced(&f, "classic", "bot-hq.db")).unwrap(),
+            upgraded
+        );
+        assert!(displaced(&f, "planner", "native.db").exists());
+        assert!(!crate::restart::instance::marker_path(&f.local).exists());
+        // Done: a second choice finds nothing to put back.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (cause, _) = database_choice(&f.record, &f.attempt, &f.local, f.expected, true, "help")
+            .await
+            .unwrap_err();
+        assert!(cause.contains("nothing needs putting back"), "{cause}");
+    }
+
+    /// A restorer killed after its first move, or after its first
+    /// publication, leaves the marker: every launch of this build refuses,
+    /// a recovery without the word names it, and a replay finishes the job.
+    #[tokio::test]
+    async fn an_interrupted_restore_refuses_every_launch_and_a_replay_finishes_it() {
+        for at in ["displaced classic", "published classic", "displaced planner"] {
+            let f = Fixture::adding(Some(ADDED)).await;
+            kept_for_decision(&f).await;
+            let upgraded = file_hash(&f.local.join("bot-hq.db")).unwrap();
+            restore_killed_at(&f, at).await;
+            let refused = crate::restart::instance::refuse_during_restore(&f.local).unwrap_err();
+            assert!(
+                format!("{refused:#}").contains("a database restore is unfinished"),
+                "{at}: {refused:#}"
+            );
+            let (cause, _) =
+                database_choice(&f.record, &f.attempt, &f.local, f.expected, false, "help")
+                    .await
+                    .unwrap_err();
+            assert!(
+                cause.contains(&super::super::restore::command(&f.record, &f.attempt)),
+                "{at}: {cause}"
+            );
+            let lock = super::super::restore::restore(&f.record, &f.attempt, &f.local, f.expected)
+                .await
+                .unwrap();
+            assert!(!crate::restart::instance::try_lock(
+                &crate::restart::instance::open(&f.local).unwrap(),
+                libc::LOCK_SH
+            )
+            .unwrap());
+            drop(lock);
+            crate::restart::instance::refuse_during_restore(&f.local).unwrap();
+            assert_eq!(
+                file_hash(&f.local.join("bot-hq.db")).unwrap(),
+                copy_hash(&f, "classic-before.db"),
+                "{at}"
+            );
+            assert_eq!(
+                file_hash(&f.local.join("native/native.db")).unwrap(),
+                copy_hash(&f, "planner-before.db"),
+                "{at}"
+            );
+            assert_eq!(
+                file_hash(&displaced(&f, "classic", "bot-hq.db")).unwrap(),
+                upgraded
+            );
+            assert!(f.marked("db-restored-by-choice") && !f.marked("restore-failed"));
+            drop(f);
+        }
+    }
+
+    /// A file replaced since the journal, where it was moved to or where it
+    /// still waits, stops the replay: nothing more moves, the marker stays,
+    /// and every file is kept.
+    #[tokio::test]
+    async fn a_replay_refuses_a_file_replaced_since_the_journal() {
+        for swapped in ["destination", "source"] {
+            let f = Fixture::adding(Some(ADDED)).await;
+            kept_for_decision(&f).await;
+            restore_killed_at(&f, "displaced classic").await;
+            let path = if swapped == "destination" {
+                displaced(&f, "classic", "bot-hq.db")
+            } else {
+                f.local.join("native/native.db")
+            };
+            let original = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, &original).unwrap();
+            let error = super::super::restore::restore(&f.record, &f.attempt, &f.local, f.expected)
+                .await
+                .unwrap_err();
+            let said = format!("{error:#}");
+            assert!(
+                said.contains("does not name") || said.contains("was replaced since"),
+                "{swapped}: {said}"
+            );
+            assert!(f.marked("restore-failed") && !f.marked("db-restored-by-choice"));
+            assert!(crate::restart::instance::marker_path(&f.local).exists());
+            assert_eq!(fs::read(&path).unwrap(), original);
+            let staged = f
+                .local
+                .join(format!("bot-hq.db.restore-{}", f.attempt.id));
+            assert!(staged.exists() && !f.local.join("bot-hq.db").exists());
+            drop(f);
+        }
+    }
+
+    /// A copy that differs from its recorded hash is never staged: nothing
+    /// moves and no marker is written. A GUI holding the data home stops the
+    /// restore before it looks at anything.
+    #[tokio::test]
+    async fn a_tampered_copy_or_a_running_gui_stops_the_restore_before_anything_moves() {
+        let f = Fixture::adding(Some(ADDED)).await;
+        kept_for_decision(&f).await;
+        let live = file_hash(&f.local.join("bot-hq.db")).unwrap();
+        let gui = crate::restart::instance::open(&f.local).unwrap();
+        assert!(crate::restart::instance::try_lock(&gui, libc::LOCK_SH).unwrap());
+        let error = super::super::restore::restore(&f.record, &f.attempt, &f.local, f.expected)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("close it first"), "{error:#}");
+        drop(gui);
+        let copy = f.record.dir.join("classic-before.db");
+        let mut bytes = fs::read(&copy).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&copy, bytes).unwrap();
+        let error = super::super::restore::restore(&f.record, &f.attempt, &f.local, f.expected)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("differs from the hash its restart recorded"),
+            "{error:#}"
+        );
+        assert_eq!(file_hash(&f.local.join("bot-hq.db")).unwrap(), live);
+        assert!(!crate::restart::instance::marker_path(&f.local).exists());
+        assert!(!f.attempt.dir.join("restore.json").exists());
+        assert!(f.marked("restore-failed"));
+    }
+
+    /// A record without both copies offers no restore, and refuses one.
+    #[tokio::test]
+    async fn a_record_without_copies_offers_no_restore() {
+        let f = Fixture::adding(Some(ADDED)).await;
+        fs::rename(f.local.join("bot-hq.db.next"), f.local.join("bot-hq.db")).unwrap();
+        let (_, next) = database_choice(&f.record, &f.attempt, &f.local, f.expected, false, "help")
+            .await
+            .unwrap_err();
+        assert!(!next.contains("restore-copies"), "{next}");
+        let (cause, _) = database_choice(&f.record, &f.attempt, &f.local, f.expected, true, "help")
+            .await
+            .unwrap_err();
+        assert!(cause.contains("kept no copies"), "{cause}");
     }
 }

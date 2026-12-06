@@ -104,7 +104,12 @@ async fn read_only(path: &Path) -> Result<SqliteConnection> {
 }
 
 pub(super) async fn schemas(local: &Path) -> Result<(i64, i64)> {
-    let mut classic = read_only(&local.join("bot-hq.db")).await?;
+    schemas_at(&local.join("bot-hq.db"), &local.join("native/native.db")).await
+}
+
+/// The schemas of a classic and a planner database file, read-only.
+pub(super) async fn schemas_at(classic: &Path, planner: &Path) -> Result<(i64, i64)> {
+    let mut classic = read_only(classic).await?;
     let (version, failed): (Option<i64>, i64) = sqlx::query_as(
         "SELECT MAX(version), COUNT(CASE WHEN success <> 1 THEN 1 END) FROM _sqlx_migrations",
     )
@@ -115,7 +120,7 @@ pub(super) async fn schemas(local: &Path) -> Result<(i64, i64)> {
         failed == 0,
         "classic database contains an unsuccessful migration"
     );
-    let mut planner = read_only(&local.join("native/native.db")).await?;
+    let mut planner = read_only(planner).await?;
     let native: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut planner)
         .await?;
