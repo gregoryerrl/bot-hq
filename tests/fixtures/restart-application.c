@@ -1,8 +1,12 @@
 /* Disposable application used only by the Unix supervisor tests. */
 #include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t stopped;
+static void on_stop(int sig) { (void)sig; stopped = 1; }
 
 /* Replace the receipt atomically, as the application does. */
 static int receipt(const char *ready, const char *image, const char *tail) {
@@ -64,6 +68,14 @@ int main(int argc, char **argv) {
     }
     if (getenv(FAIL_KEY)) return 7;
     int r;
+    /* Never ready; the admission point is reached only as it is stopped,
+       after the supervisor's last read inside the window. */
+    if (getenv(LATE_ADMIT_KEY)) {
+        signal(SIGTERM, on_stop);
+        while (!stopped) pause();
+        if ((r = receipt(ready, argv[0], ",\"state\":\"admitting\""))) return r;
+        return 7;
+    }
     /* The admission point is reached, then the start fails. */
     if (getenv(ADMIT_KEY)) {
         if ((r = receipt(ready, argv[0], ",\"state\":\"admitting\""))) return r;

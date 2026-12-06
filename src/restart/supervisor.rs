@@ -232,6 +232,9 @@ impl Supervisor<'_> {
             .env(super::admission::READY_ENV, ready)
             .env(super::admission::PATIENCE_ENV, patience.to_string())
             .env("BOT_HQ_NO_STARTUP_DIALOG", "1")
+            // A supervised build passes its own environment on to the next
+            // restart: only this launch decides the protocol key.
+            .env_remove(super::admission::PROTOCOL_ENV)
             .envs(
                 (candidate && self.request.schema_change.is_some())
                     .then_some((super::admission::PROTOCOL_ENV, "2")),
@@ -276,7 +279,7 @@ impl Supervisor<'_> {
         let mut said = None;
         loop {
             if candidate {
-                self.note_admission(&receipt, &child)?;
+                self.note_admission(&receipt, &child);
             }
             said = self.receipt(&receipt, &child)?.or(said);
             if !ready && matches!(&said, Some((ReadyState::Ready, _))) {
@@ -287,7 +290,7 @@ impl Supervisor<'_> {
             }
             if let Some(status) = child.try_wait()? {
                 if candidate {
-                    self.note_admission(&receipt, &child)?;
+                    self.note_admission(&receipt, &child);
                 }
                 self.record.mark(
                     if candidate {
@@ -312,11 +315,14 @@ impl Supervisor<'_> {
             sleep(self.timing.poll.min(end.saturating_duration_since(now))).await;
         }
         if candidate {
-            self.note_admission(&receipt, &child)?;
+            self.note_admission(&receipt, &child);
         }
         // A receipt is read once; at the end the same child must still run,
         // from the very file this supervisor verified and started.
         if let Some(status) = child.try_wait()? {
+            if candidate {
+                self.note_admission(&receipt, &child);
+            }
             self.record.mark(
                 if candidate {
                     "candidate-gone"
@@ -349,6 +355,7 @@ impl Supervisor<'_> {
                         kind,
                         "unready",
                         "did not report ready inside the startup window".into(),
+                        &receipt,
                     )
                     .await)
             }
@@ -360,13 +367,23 @@ impl Supervisor<'_> {
                     "installed executable changed inside the startup window (now {})",
                     found.unwrap_or_else(|e| format!("unreadable: {e:#}"))
                 );
-                return Err(self.failed_start(&mut child, kind, "replaced", why).await);
+                return Err(self
+                    .failed_start(&mut child, kind, "replaced", why, &receipt)
+                    .await);
             }
         }
         // A schema change passes only at the schemas it declared, read while
         // the installation is still held; a failed read is unexpected too.
         let outcome = match (outcome, &self.request.schema_change) {
             (Ok("window-passed"), Some(change)) => match schemas(&self.local).await {
+                // The read took time: the candidate must still run.
+                _ if child.try_wait()?.is_some() => {
+                    let status = child.try_wait()?.map(|s| s.to_string());
+                    let status = status.unwrap_or_default();
+                    self.note_admission(&receipt, &child);
+                    self.record.mark("candidate-gone", &status)?;
+                    bail!("application exited at the end of the startup window ({status})");
+                }
                 Ok(found) if found == change.after() => Ok("window-passed"),
                 found => {
                     let found = found.map_or_else(
@@ -426,9 +443,15 @@ impl Supervisor<'_> {
         kind: &str,
         step: &str,
         why: String,
+        receipt: &Path,
     ) -> anyhow::Error {
         let status = match stop_group(child, self.timing.poll).await {
-            Ok(status) => status,
+            Ok(status) => {
+                if kind == "candidate" {
+                    self.note_admission(receipt, child);
+                }
+                status
+            }
             Err(error) => {
                 if let Err(e) = self
                     .record
@@ -450,21 +473,24 @@ impl Supervisor<'_> {
 
     /// Note how far the candidate got: a valid receipt of this launch (any
     /// state) once, else whether any receipt file was there at all.
-    fn note_admission(&mut self, receipt: &Path, child: &Child) -> Result<()> {
+    /// A read that fails is not evidence either way: unconfirmed. Called
+    /// while the candidate runs and again once its exit is confirmed, so a
+    /// receipt written just before it ended is still seen.
+    fn note_admission(&mut self, receipt: &Path, child: &Child) {
         if matches!(self.admission, Admission::Reached(_)) {
-            return Ok(());
+            return;
         }
         match receipt.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(_) => (),
+            Ok(_) => {
+                if let Ok(Some(_)) = self.receipt(receipt, child) {
+                    self.admission = Admission::Reached(crate::storage::now_utc());
+                    return;
+                }
+            }
         }
-        self.admission = if self.receipt(receipt, child)?.is_some() {
-            Admission::Reached(crate::storage::now_utc())
-        } else {
-            Admission::Unconfirmed
-        };
-        Ok(())
+        self.admission = Admission::Unconfirmed;
     }
 
     /// What the launched process itself reported, from the executable this
@@ -1108,7 +1134,7 @@ mod tests {
                         .args(
                             [
                                 "FAIL", "HANG", "REPLACE", "DEGRADE", "LATE", "SERVE", "MIGRATE",
-                                "ADMIT",
+                                "ADMIT", "LATE_ADMIT",
                             ]
                                 .map(|key| format!("-D{key}_KEY=\"{key}_{tag}\"")),
                         )
@@ -1920,7 +1946,10 @@ mod tests {
     #[tokio::test]
     async fn approved_and_stopped_installs_the_exact_candidate_and_observes_its_window() {
         let mut f = Fixture::new().await;
-        f.run(Some(Verdict::Go), true, &[]).await.unwrap();
+        // A key the supervising build inherited is not passed on.
+        f.run(Some(Verdict::Go), true, &["BOT_HQ_RESTART_PROTOCOL"])
+            .await
+            .unwrap();
         assert_eq!(f.launches(), "new\n");
         assert_eq!(
             file_hash(&f.binary).unwrap(),
@@ -1986,7 +2015,10 @@ mod tests {
     async fn a_schema_change_passes_its_window_at_the_declared_schemas() {
         let mut f = Fixture::adding(Some(ADDED)).await;
         let to = f.expected.0 + 1;
-        f.run(Some(Verdict::Go), true, &["MIGRATE_NEW"]).await.unwrap();
+        // An inherited key is replaced, not passed on.
+        f.run(Some(Verdict::Go), true, &["MIGRATE_NEW", "BOT_HQ_RESTART_PROTOCOL"])
+            .await
+            .unwrap();
         assert_eq!(f.launches(), "new\n");
         assert_eq!(protocol(&f), "new 2\n");
         assert!(f.marked("classic-backed-up") && f.marked("rehearsed"));
@@ -2032,6 +2064,8 @@ mod tests {
         for (flag, said) in [
             ("FAIL_NEW", "the new build never reached the admission point (no receipt)"),
             ("ADMIT_NEW", "the new build reached the admission point by "),
+            // Its receipt lands only as it is stopped: read after the exit.
+            ("LATE_ADMIT_NEW", "the new build reached the admission point by "),
         ] {
             let mut f = Fixture::adding(Some(ADDED)).await;
             let upgraded = file_hash(&f.local.join("bot-hq.db.next")).unwrap();
@@ -2039,14 +2073,18 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(f.launches(), "new\n", "{flag}");
-            assert!(f.marked("candidate-gone") && f.marked("install-failed"), "{flag}");
+            assert!(
+                (f.marked("candidate-gone") || f.marked("candidate-unready"))
+                    && f.marked("install-failed"),
+                "{flag}"
+            );
             let kept = detail(&f, "db-kept-for-decision");
             assert!(
                 kept.starts_with("database schemas differ from the kept build; ")
                     && kept.contains(said),
                 "{flag}: {kept}"
             );
-            assert!(flag != "ADMIT_NEW" || kept.ends_with("; writers may have run"));
+            assert!(flag == "FAIL_NEW" || kept.ends_with("; writers may have run"));
             assert_eq!(file_hash(&f.local.join("bot-hq.db")).unwrap(), upgraded);
             let copied = detail(&f, "classic-backed-up");
             assert_eq!(
