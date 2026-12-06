@@ -1245,7 +1245,7 @@ lifecycle lock (`SignalingBridge::dormant_start_recheck`: the rows, the grant,
 no Pause), so an unwatch, an ack, a revoked grant or a Pause while it queued
 starts nothing. The boot respawn counts an undelivered ending as attention: a
 session owed only by conditions' endings starts through the same recheck
-(`sessions_with_pending_event_attention_watch` tells the two apart), one with
+(`sessions_owed_a_boot_start` tells the two apart in the same read), one with
 an event watch's attention as before.
 
 **A halt held for one watch** (`hold_for`, B3.2). `halt` / `mark_awaiting_user`

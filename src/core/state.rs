@@ -774,8 +774,8 @@ impl AppState {
     /// for that readiness without a bound, so a slow start delays this pass
     /// rather than skipping it (eyes-2 `6cc35f72`).
     pub async fn respawn_watching_controllers(&self) {
-        let ids = match self.storage.sessions_with_pending_attention_watch().await {
-            Ok(ids) => ids,
+        let owed = match self.storage.sessions_owed_a_boot_start().await {
+            Ok(owed) => owed,
             Err(e) => {
                 tracing::warn!(?e, "boot: could not list the controllers holding an armed watch");
                 return;
@@ -784,11 +784,12 @@ impl AppState {
         // B3.1: a session owed only by conditions' endings starts as the
         // condition pass starts it — what owed it (the undelivered waking
         // ending, its owner's grant, no Pause) read again under the start's
-        // locks. An event watch's attention starts as it always did.
-        let events = self.storage.sessions_with_pending_event_attention_watch().await.unwrap_or_else(|_| ids.clone());
-        let conditions = if ids.iter().all(|id| events.contains(id)) { Vec::new() } else { self.storage.ended_undelivered_condition_watches().await.unwrap_or_default() };
-        for id in ids {
-            let started = if events.contains(&id) {
+        // locks. An event watch's attention starts as it always did. Both
+        // come from the one read above; an unreadable condition list leaves
+        // the recheck nothing owed, so it starts nothing.
+        let conditions = if owed.iter().all(|(_, events)| *events) { Vec::new() } else { self.storage.ended_undelivered_condition_watches().await.unwrap_or_default() };
+        for (id, events) in owed {
+            let started = if events {
                 self.ensure_session_started(&id).await
             } else {
                 let watches: Vec<(i64, String)> = conditions.iter().filter(|w| w.session_id == id).map(|w| (w.id, w.slug.clone())).collect();

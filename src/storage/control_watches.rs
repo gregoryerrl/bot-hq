@@ -849,30 +849,31 @@ impl Storage {
     /// relaunch). Reads the kind kept on the watch, so a pending row retention
     /// swept still counts.
     pub async fn sessions_with_pending_attention_watch(&self) -> Result<Vec<String>> {
-        self.sessions_with_pending_watch_of(ATTENTION_KINDS.iter().chain(CONDITION_KINDS).copied().collect()).await
+        Ok(self.sessions_owed_a_boot_start().await?.into_iter().map(|(id, _)| id).collect())
     }
 
-    /// [`Self::sessions_with_pending_attention_watch`] for the event watches'
-    /// attention kinds alone: a session in it starts at boot as it always
-    /// did; one owed only by a condition's ending starts rechecked.
-    pub async fn sessions_with_pending_event_attention_watch(&self) -> Result<Vec<String>> {
-        self.sessions_with_pending_watch_of(ATTENTION_KINDS.to_vec()).await
-    }
-
-    async fn sessions_with_pending_watch_of(&self, kinds: Vec<&str>) -> Result<Vec<String>> {
-        let placeholders = kinds.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    /// [`Self::sessions_with_pending_attention_watch`] in ONE read, each
+    /// session with whether an event watch's attention owes it (`true`: it
+    /// starts at boot as it always did) or only conditions' endings
+    /// (`false`: it starts rechecked). One read, so the two can never be
+    /// told apart by a second query that failed.
+    pub async fn sessions_owed_a_boot_start(&self) -> Result<Vec<(String, bool)>> {
+        let all: Vec<&str> = ATTENTION_KINDS.iter().chain(CONDITION_KINDS).copied().collect();
+        let marks = |n: usize| (0..n).map(|_| "?").collect::<Vec<_>>().join(", ");
         let sql = format!(
-            "SELECT DISTINCT w.session_id FROM control_watches w \
+            "SELECT w.session_id, MAX(CASE WHEN w.pending_kind IN ({}) THEN 1 ELSE 0 END) FROM control_watches w \
              JOIN sessions s ON s.id = w.session_id \
              WHERE w.wake <> 0 AND w.pending_since IS NOT NULL \
              AND (w.woke_for IS NULL OR w.woke_for <> w.pending_since OR w.wake_delivered_at IS NULL) \
-             AND s.closed_at IS NULL AND w.pending_kind IN ({placeholders}) ORDER BY w.session_id"
+             AND s.closed_at IS NULL AND w.pending_kind IN ({}) GROUP BY w.session_id ORDER BY w.session_id",
+            marks(ATTENTION_KINDS.len()),
+            marks(all.len()),
         );
-        let mut query = sqlx::query_as::<_, (String,)>(&sql);
-        for kind in kinds {
-            query = query.bind(kind);
+        let mut query = sqlx::query_as::<_, (String, i64)>(&sql);
+        for kind in ATTENTION_KINDS.iter().chain(all.iter()) {
+            query = query.bind(*kind);
         }
-        Ok(query.fetch_all(&self.pool).await?.into_iter().map(|(id,)| id).collect())
+        Ok(query.fetch_all(&self.pool).await?.into_iter().map(|(id, events)| (id, events != 0)).collect())
     }
 
     /// Clear the session's halt only if it is still the one observed
@@ -983,6 +984,7 @@ mod tests {
         let decision = event(&s, "t", "decision_pending").await;
         assert!(s.arm_control_watch(w2.id, decision, "decision_pending").await.unwrap());
         assert_eq!(s.sessions_with_pending_attention_watch().await.unwrap(), ["c"]);
+        assert_eq!(s.sessions_owed_a_boot_start().await.unwrap(), [("c".to_string(), true)], "an event watch's attention: started as always");
         assert!(s.claim_control_watch_wake(w2.id, decision).await.unwrap());
         assert_eq!(s.sessions_with_pending_attention_watch().await.unwrap(), ["c"], "a claim is intent, not delivery: a crash here still respawns");
         assert!(s.mark_control_watch_delivered(w2.id, decision).await.unwrap());

@@ -1010,8 +1010,7 @@ async fn queued_dormant_start(lost: Lost, boot: bool) {
         // The endings, owed and pending; the pass's own start is spent.
         bridge.run_condition_pass().await;
         assert_eq!(starts.swap(0, Ordering::SeqCst), 1);
-        assert_eq!(storage.sessions_with_pending_attention_watch().await.unwrap(), ["dorm"]);
-        assert!(storage.sessions_with_pending_event_attention_watch().await.unwrap().is_empty(), "owed by its conditions alone");
+        assert_eq!(storage.sessions_owed_a_boot_start().await.unwrap(), [("dorm".to_string(), false)], "owed by its conditions alone");
     }
     let lock = f.state.lifecycle_lock("dorm");
     let held = lock.lock().await;
