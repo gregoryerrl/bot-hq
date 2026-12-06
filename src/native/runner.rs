@@ -1140,6 +1140,10 @@ pub struct Runner {
     /// launch.
     #[cfg(test)]
     after_the_claim: std::sync::Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
+    /// For the tests: called once by the next look at a Codex run's
+    /// worktree place, after the look and before its answer is acted on.
+    #[cfg(test)]
+    after_the_codex_place: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Runner {
@@ -1165,7 +1169,16 @@ impl Runner {
             after_the_journal: Default::default(),
             #[cfg(test)]
             after_the_claim: Default::default(),
+            #[cfg(test)]
+            after_the_codex_place: Default::default(),
         }
+    }
+
+    /// Have the next look at a Codex run's worktree place call `then` after
+    /// it looked.
+    #[cfg(test)]
+    pub(crate) fn after_the_codex_place(&self, then: Box<dyn FnOnce() + Send>) {
+        *self.after_the_codex_place.lock().unwrap() = Some(then);
     }
 
     /// A delivery at rest, or the settling of a retired session, has written
@@ -1198,6 +1211,18 @@ impl Runner {
     /// and as bot-hq made it ([`Checkouts::prove_run_worktree`]), or
     /// something else (a folder put in its place is not read as the run's).
     pub async fn codex_worktree(&self, project: &str, name: &str) -> CodexPlace {
+        let place = self.codex_place(project, name).await;
+        #[cfg(test)]
+        {
+            let then = self.after_the_codex_place.lock().unwrap().take();
+            if let Some(then) = then {
+                then();
+            }
+        }
+        place
+    }
+
+    async fn codex_place(&self, project: &str, name: &str) -> CodexPlace {
         let made = match checkout::run_worktree_under(&self.places.native_dir, project, name) {
             Ok(made) => made,
             Err(failed) => return CodexPlace::NotProven(format!("{failed:#}")),
@@ -1253,8 +1278,12 @@ impl Runner {
             // A Codex worker's worktree is bot-hq's own, under its project's name: read only once
             // what is there is proven the worktree Git lists for the run (or nothing is there).
             Ok(Some((name, _, runtime, project))) if runtime == "codex" => {
-                if let CodexPlace::NotProven(why) = self.codex_worktree(&project, &name).await {
-                    return Keep::NotRead(run_report::Report::Unavailable(why));
+                // Only a place just proven the run's worktree is read: nothing there is no report,
+                // and is not looked at again (a folder made since is no proven one).
+                match self.codex_worktree(&project, &name).await {
+                    CodexPlace::Proven => {}
+                    CodexPlace::Absent => return Keep::NoReport,
+                    CodexPlace::NotProven(why) => return Keep::NotRead(run_report::Report::Unavailable(why)),
                 }
                 tokio::task::spawn_blocking(move || store.keep_codex(run, &project, &name)).await
             }
@@ -8057,6 +8086,22 @@ mod tests {
         std::fs::remove_dir_all(&worktree).unwrap();
         assert_eq!(runner.codex_worktree("pilot", &name).await, CodexPlace::Absent);
         assert_eq!(runner.keep_report(run).await, run_report::Keep::NoReport);
+        // A folder made between the look that found nothing and the keep: never read.
+        let planted = worktree.clone();
+        runner.after_the_codex_place(Box::new(move || {
+            std::fs::create_dir_all(&planted).unwrap();
+            std::fs::write(planted.join(run_report::FILE), "planted in the gap\n").unwrap();
+        }));
+        assert_eq!(runner.keep_report(run).await, run_report::Keep::NoReport);
+        assert_eq!(text_of_kept(&runner, run, &name), "the run's own\n");
+    }
+
+    fn text_of_kept(runner: &Runner, run: i64, name: &str) -> String {
+        let of = run_report::Of { checkout: PathBuf::new(), name: name.into(), own_worktree: None, codex: Some("pilot".into()) };
+        match runner.reports().read(run, Some(&of)) {
+            run_report::Report::Read(text) => text.text,
+            other => panic!("{other:?}"),
+        }
     }
 
     /// The app stopped in a removal after Git removed the run's worktree and

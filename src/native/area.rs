@@ -559,18 +559,22 @@ impl Native {
         let Some(Row { name_tag: name, own_worktree, checkout_path: checkout, runtime, project, worktree_path }) = row else {
             return Ok(None);
         };
+        let store = Arc::clone(self.runner.reports());
         let of = if runtime == "codex" {
-            // A Codex worker's worktree is bot-hq's own: the one it made, as it is on record, and
-            // read only when what is there is proven that worktree (a copy kept before is read
-            // all the same).
-            let place = self.runner.codex_worktree(&project, &name).await;
-            let own_worktree = worktree_path.filter(|_| !matches!(place, crate::native::runner::CodexPlace::NotProven(_)));
-            Some(report::Of { checkout: PathBuf::new(), name, own_worktree, codex: Some(project) })
+            // A Codex worker's worktree is bot-hq's own: the one it made, as it is on record. Its
+            // file is read only when what is there was just proven that worktree; otherwise the
+            // copy kept before is all that is read (nothing at the place is never looked at again:
+            // a folder made since is no proven one).
+            use crate::native::runner::CodexPlace;
+            match self.runner.codex_worktree(&project, &name).await {
+                CodexPlace::Proven => Some(report::Of { checkout: PathBuf::new(), name, own_worktree: worktree_path, codex: Some(project) }),
+                CodexPlace::Absent => return Ok(Some(tokio::task::spawn_blocking(move || store.read_kept(run)).await.context("the read of the report did not finish")?)),
+                CodexPlace::NotProven(_) => Some(report::Of { checkout: PathBuf::new(), name, own_worktree: None, codex: Some(project) }),
+            }
         } else {
             // A project with no checkout on record has no worktree to name: a copy kept before is read all the same.
             checkout.map(|checkout| report::Of { checkout: PathBuf::from(checkout), name, own_worktree, codex: None })
         };
-        let store = Arc::clone(self.runner.reports());
         Ok(Some(tokio::task::spawn_blocking(move || store.read(run, of.as_ref())).await.context("the read of the report did not finish")?))
     }
 
@@ -2643,6 +2647,14 @@ mod tests {
             Some(RunReport::Unavailable(why)) => assert!(why.contains("not proven"), "{why}"),
             other => panic!("a folder that is not the run's worktree supplied its report: {other:?}"),
         }
+        // Nothing at the place when it was looked at, and a folder made right after: never read.
+        std::fs::remove_dir_all(&place).unwrap();
+        let planted = place.clone();
+        area.runner.after_the_codex_place(Box::new(move || {
+            std::fs::create_dir_all(&planted).unwrap();
+            std::fs::write(planted.join(report::FILE), "planted in the gap\n").unwrap();
+        }));
+        assert!(matches!(area.report(task, run).await.unwrap(), Some(RunReport::Missing)));
         let _ = area.end(soon()).await;
     }
 

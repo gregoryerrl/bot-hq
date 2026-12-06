@@ -562,6 +562,23 @@ impl Store {
         Keep::NotRead(Report::Unavailable("a run's report is read only where bot-hq can pin its reads (Unix)".into()))
     }
 
+    /// The copy kept of `run`'s report, and nothing of any worktree: for a
+    /// run whose worktree's place was found empty ([`Report::Missing`]
+    /// when no copy was kept). It reads the disk.
+    pub fn read_kept(&self, run: i64) -> Report {
+        #[cfg(unix)]
+        return match self.kept(run) {
+            Copied::None => Report::Missing,
+            Copied::Is(text) => Report::Read(text),
+            Copied::Bad(why) => Report::Unreadable(why),
+        };
+        #[cfg(not(unix))]
+        {
+            let _ = run;
+            Report::Missing
+        }
+    }
+
     /// The report of `run` as it is shown: the file in the run's own
     /// worktree while anything is at its place, and the kept copy when the
     /// worktree or the file in it is gone, or the worktree cannot be named
