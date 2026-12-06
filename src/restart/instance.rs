@@ -82,30 +82,40 @@ impl GuiInstance {
         // Taken out of this process's environment at once (still one thread
         // here): what this GUI starts must not claim a descriptor it lacks.
         std::env::remove_var(INHERITED_ENV);
-        let named = open(local)?;
         if inherited {
-            // SAFETY: descriptor 3 was set up by the launching restorer or
-            // supervisor; ownership moves to this File, which is checked to
-            // be the same file before it is trusted.
-            let file = unsafe { File::from_raw_fd(INHERITED_FD) };
+            // Descriptor 3 is taken over BEFORE anything here can open a
+            // file: were it closed, the next open would be given number 3.
+            // SAFETY: duplicates descriptor 3 (if open) to a new close-on-exec
+            // number this process owns; the original is then closed, unowned.
+            let dup = unsafe { libc::fcntl(INHERITED_FD, libc::F_DUPFD_CLOEXEC, INHERITED_FD + 1) };
             ensure!(
-                identity(&file).ok() == Some(identity(&named)?),
+                dup >= 0,
+                "bot-hq was launched with the data home's lock, but descriptor {INHERITED_FD} \
+                 is not open: {}",
+                io::Error::last_os_error()
+            );
+            // SAFETY: `dup` is a fresh descriptor owned by nothing else.
+            let file = unsafe { File::from_raw_fd(dup) };
+            // SAFETY: closes the inherited number; the duplicate keeps the file.
+            unsafe { libc::close(INHERITED_FD) };
+            let named = open(local)?;
+            ensure!(
+                identity(&file)? == identity(&named)?,
                 "bot-hq was launched with the data home's lock, but descriptor {INHERITED_FD} \
                  is not {}",
                 lock_path(local).display()
             );
-            // Not passed on to anything this GUI starts.
-            // SAFETY: sets FD_CLOEXEC on a descriptor this process owns.
+            // Exclusive already, through the launcher's hold: confirm it.
             ensure!(
-                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
-                "cannot keep the data home's lock to this process: {}",
-                io::Error::last_os_error()
+                try_lock(&file, libc::LOCK_EX)?,
+                "bot-hq was launched with the data home's lock, but it is not held exclusively"
             );
             return Ok(Self {
                 file,
                 inherited: true,
             });
         }
+        let named = open(local)?;
         if !try_lock(&named, libc::LOCK_SH)? {
             bail!(
                 "a database restore or a database upgrade holds this data home ({}); \
@@ -281,6 +291,37 @@ mod tests {
         let stranger = File::create(local.path().join("stranger")).unwrap();
         let out = launch(&stranger, "refused").wait_with_output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        // The lock file, but only shared beside another holder: refused.
+        let handed = open(local.path()).unwrap();
+        assert!(try_lock(&handed, libc::LOCK_SH).unwrap());
+        let beside = open(local.path()).unwrap();
+        assert!(try_lock(&beside, libc::LOCK_SH).unwrap());
+        let out = launch(&handed, "shared").wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        drop((handed, beside));
+        // The key without descriptor 3: refused, and the named lock file it
+        // then opens is never mistaken for the inherited one.
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "restart::instance::tests::fixture_inherited",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("BOT_HQ_TEST_INSTANCE", local.path())
+        .env("BOT_HQ_TEST_INSTANCE_MODE", "closed")
+        .env(INHERITED_ENV, "inherited")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        // SAFETY: close(2) only, between fork and exec.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+                libc::close(INHERITED_FD);
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     }
 
     #[test]
@@ -292,9 +333,15 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         };
-        if std::env::var("BOT_HQ_TEST_INSTANCE_MODE").unwrap() == "refused" {
+        let expect = match std::env::var("BOT_HQ_TEST_INSTANCE_MODE").unwrap().as_str() {
+            "refused" => Some("is not /"),
+            "shared" => Some("not held exclusively"),
+            "closed" => Some("is not open"),
+            _ => None,
+        };
+        if let Some(why) = expect {
             let refused = format!("{:#}", GuiInstance::enter(&local).err().unwrap());
-            assert!(refused.contains("is not"), "{refused}");
+            assert!(refused.contains(why), "{refused}");
             return;
         }
         let gui = GuiInstance::enter(&local).unwrap();
