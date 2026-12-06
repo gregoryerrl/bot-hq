@@ -120,11 +120,15 @@ pub fn new_mask() -> [u8; 4] {
 pub struct Reader<R> {
     inner: R,
     buffered: Vec<u8>,
+    /// A fragmented message begun and not yet ended. It is kept here, not on
+    /// [`Reader::message`]'s stack, because a control frame (a ping) may come
+    /// between two fragments and is handed on before the message ends.
+    partial: Option<Vec<u8>>,
 }
 
 impl<R: AsyncRead + Unpin> Reader<R> {
     pub fn new(inner: R, buffered: Vec<u8>) -> Self {
-        Self { inner, buffered }
+        Self { inner, buffered, partial: None }
     }
 
     async fn take(&mut self, n: usize) -> Result<Vec<u8>> {
@@ -172,32 +176,37 @@ pub enum Message {
 }
 
 impl<R: AsyncRead + Unpin> Reader<R> {
-    /// The next message: fragments put together, pongs passed over.
+    /// The next message: fragments put together, pongs passed over. A ping
+    /// that comes between fragments is handed on at once; the message it
+    /// interrupted is kept and goes on with the next call.
     pub async fn message(&mut self) -> Result<Message> {
-        let mut whole: Vec<u8> = Vec::new();
-        let mut open = false;
         loop {
             let frame = self.frame().await?;
-            match frame.opcode {
-                PING => return Ok(Message::Ping(frame.payload)),
-                PONG => continue,
-                CLOSE => return Ok(Message::Closed),
-                TEXT | BINARY if !open => {
-                    whole = frame.payload;
-                    open = !frame.fin;
+            let whole = match (frame.opcode, self.partial.take()) {
+                (PING, partial) => {
+                    self.partial = partial;
+                    return Ok(Message::Ping(frame.payload));
                 }
-                CONTINUATION if open => {
+                (PONG, partial) => {
+                    self.partial = partial;
+                    continue;
+                }
+                (CLOSE, _) => return Ok(Message::Closed),
+                (TEXT | BINARY, None) => frame.payload,
+                (CONTINUATION, Some(mut whole)) => {
                     whole.extend_from_slice(&frame.payload);
-                    open = !frame.fin;
+                    whole
                 }
-                other => bail!("an unexpected frame (opcode {other}) from the daemon"),
-            }
+                (other, _) => bail!("an unexpected frame (opcode {other}) from the daemon"),
+            };
             if whole.len() > MAX_MESSAGE {
                 bail!("a message from the daemon is over the limit");
             }
-            if !open {
-                return String::from_utf8(whole).map(Message::Text).context("a message from the daemon is not UTF-8");
+            if !frame.fin {
+                self.partial = Some(whole);
+                continue;
             }
+            return String::from_utf8(whole).map(Message::Text).context("a message from the daemon is not UTF-8");
         }
     }
 }
@@ -245,6 +254,28 @@ mod tests {
         assert_eq!(reader.message().await.unwrap(), Message::Ping(b"hi".to_vec()));
         assert_eq!(reader.message().await.unwrap(), Message::Closed);
         assert!(reader.message().await.is_err(), "the stream has ended");
+    }
+
+    #[tokio::test]
+    async fn a_ping_between_fragments_keeps_the_message_it_interrupted() {
+        let mut bytes = Vec::new();
+        let mut first = encode(TEXT, b"{\"a\":", None);
+        first[0] &= 0x7f;
+        bytes.extend(first);
+        bytes.extend(encode(PING, b"mid", None));
+        let mut middle = encode(CONTINUATION, b"[1,", None);
+        middle[0] &= 0x7f;
+        bytes.extend(middle);
+        bytes.extend(encode(CONTINUATION, b"2]}", None));
+        let mut reader = Reader::new(&bytes[..], Vec::new());
+        assert_eq!(reader.message().await.unwrap(), Message::Ping(b"mid".to_vec()));
+        assert_eq!(reader.message().await.unwrap(), Message::Text("{\"a\":[1,2]}".into()));
+    }
+
+    #[tokio::test]
+    async fn a_continuation_with_nothing_begun_ends_the_stream() {
+        let bytes = encode(CONTINUATION, b"x", None);
+        assert!(Reader::new(&bytes[..], Vec::new()).message().await.is_err());
     }
 
     #[tokio::test]

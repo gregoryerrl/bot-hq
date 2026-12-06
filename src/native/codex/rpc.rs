@@ -16,11 +16,26 @@
 //! The incoming stream is unbounded on purpose (the classic connector's
 //! lesson, EYES 4295ae7d): one reader routes responses and notifications in
 //! order, and a reader stalled on a full channel while a caller waits on a
-//! response would only end at the timeout. A request that times out has an
-//! UNKNOWN outcome ([`Failure::Timeout`]): the daemon may have done it.
+//! response would only end at the timeout.
+//!
+//! **What a failed request means.** A request whose frame never left the
+//! queue is [`Failure::NotSent`] — known not done: when its caller stops
+//! waiting, the frame is cancelled and the writer passes over it, so a
+//! mutation given up on (behind a Pause, say) can never reach the daemon
+//! later. A request whose frame was taken for writing and then had no answer
+//! is [`Failure::Timeout`] or [`Failure::Closed`]: UNKNOWN, the daemon may
+//! have done it.
+//!
+//! **Lifetime.** The [`Client`] owns its reader and writer tasks and ends
+//! both when it is dropped, which closes the socket: the reader at once, the
+//! writer once it has written what was already queued (at most [`DRAIN`]
+//! later). A dropped [`Incoming`] receiver alone does not end the
+//! connection. The opening handshake is
+//! bounded by [`HANDSHAKE_TIMEOUT`], and a request's wait for room in the
+//! outgoing queue counts against its own timeout.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -69,12 +84,13 @@ pub struct RpcError {
     pub message: String,
 }
 
-/// Why a request has no result: the server REFUSED it, the connection is
-/// GONE (it was never answered), or nothing was heard in time (UNKNOWN: it
-/// may have been done).
+/// Why a request has no result: the server REFUSED it, it was NEVER SENT
+/// (known not done), the connection is GONE after it was written, or nothing
+/// was heard in time (UNKNOWN: it may have been done).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Failure {
     Rpc { method: String, error: RpcError },
+    NotSent { method: String },
     Closed { method: String },
     Timeout { method: String, after: Duration },
 }
@@ -82,7 +98,7 @@ pub enum Failure {
 impl Failure {
     /// Whether the daemon may have done what was asked.
     pub fn outcome_unknown(&self) -> bool {
-        !matches!(self, Self::Rpc { .. })
+        matches!(self, Self::Closed { .. } | Self::Timeout { .. })
     }
 }
 
@@ -90,6 +106,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rpc { method, error } => write!(f, "{method}: {} (code {})", error.message, error.code),
+            Self::NotSent { method } => write!(f, "{method}: never sent to the daemon (the connection was gone or its queue did not move)"),
             Self::Closed { method } => write!(f, "{method}: the connection to the daemon ended before it answered"),
             Self::Timeout { method, after } => write!(f, "{method}: no answer from the daemon within {after:?}"),
         }
@@ -105,7 +122,9 @@ pub fn answer_server_request(method: &str) -> ServerAnswer {
             ServerAnswer::Result(json!({ "decision": "decline" }))
         }
         "applyPatchApproval" | "execCommandApproval" => ServerAnswer::Result(json!({ "decision": "denied" })),
-        "item/permissions/requestApproval" => ServerAnswer::Result(json!({ "permissions": [], "scope": "turn" })),
+        // `PermissionsRequestApprovalResponse`: `permissions` is a
+        // `GrantedPermissionProfile` object; the empty object grants nothing.
+        "item/permissions/requestApproval" => ServerAnswer::Result(json!({ "permissions": {}, "scope": "turn" })),
         _ => ServerAnswer::Error { code: -32601, message: format!("a bot-hq worker does not answer {method}") },
     }
 }
@@ -118,21 +137,56 @@ fn reply(id: &Value, answer: &ServerAnswer) -> String {
     .to_string()
 }
 
+/// How long the WebSocket opening may take.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A queued frame's state, shared by its sender and the writer: the writer
+/// takes it only from QUEUED, and a caller that stops waiting cancels it only
+/// from QUEUED — so exactly one of "written" and "never sent" is true.
+const QUEUED: u8 = 0;
+const TAKEN: u8 = 1;
+const CANCELLED: u8 = 2;
+
 enum Out {
-    Text(String),
+    Text(String, Option<Arc<AtomicU8>>),
     Pong(Vec<u8>),
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
 
 /// One connection to a daemon: a writer task, a reader task, the requests
-/// that wait for their answers.
+/// that wait for their answers. Dropping it ends both tasks and the socket.
 pub struct Client {
     out: mpsc::Sender<Out>,
     pending: Pending,
     next_id: AtomicU64,
-    /// How long a request waits for its answer.
+    tasks: [tokio::task::JoinHandle<()>; 2],
+    /// How long a request waits for room in the queue and for its answer.
     pub timeout: Duration,
+}
+
+/// How long a dropped client's writer may go on writing what was already
+/// queued (an `initialized` sent just before the drop) before it is ended.
+const DRAIN: Duration = Duration::from_secs(5);
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // The reader ends now. The writer ends by itself once the queue is
+        // empty and every sender is gone (this one goes as the drop ends, the
+        // reader's with the reader), or at `DRAIN` if the peer does not read.
+        let [writing, reading] = &self.tasks;
+        reading.abort();
+        let writer = writing.abort_handle();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    tokio::time::sleep(DRAIN).await;
+                    writer.abort();
+                });
+            }
+            Err(_) => writer.abort(),
+        }
+    }
 }
 
 impl Client {
@@ -143,7 +197,9 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let rest = ws::handshake(&mut stream).await?;
+        let rest = tokio::time::timeout(HANDSHAKE_TIMEOUT, ws::handshake(&mut stream))
+            .await
+            .map_err(|_| anyhow::anyhow!("the daemon did not finish the WebSocket opening within {HANDSHAKE_TIMEOUT:?}"))??;
         let (read_half, write_half) = tokio::io::split(stream);
         Ok(Self::start(ws::Reader::new(read_half, rest), write_half))
     }
@@ -166,21 +222,32 @@ impl Client {
         let (in_tx, in_rx) = mpsc::unbounded_channel::<Incoming>();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
 
-        tokio::spawn(async move {
+        let failed = Arc::clone(&pending);
+        let writing = tokio::spawn(async move {
             while let Some(next) = out_rx.recv().await {
                 let sent = match next {
-                    Out::Text(text) => ws::write_frame(&mut writer, ws::TEXT, text.as_bytes()).await,
+                    Out::Text(text, state) => {
+                        let taken = state.as_ref().is_none_or(|state| {
+                            state.compare_exchange(QUEUED, TAKEN, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                        });
+                        if !taken {
+                            continue; // its caller gave up before it was sent
+                        }
+                        ws::write_frame(&mut writer, ws::TEXT, text.as_bytes()).await
+                    }
                     Out::Pong(data) => ws::write_frame(&mut writer, ws::PONG, &data).await,
                 };
                 if sent.is_err() {
                     break;
                 }
             }
+            // A broken writer fails every request still waiting as `Closed`.
+            failed.lock().unwrap_or_else(|p| p.into_inner()).clear();
         });
 
         let routed = Arc::clone(&pending);
         let answers = out.clone();
-        tokio::spawn(async move {
+        let reading = tokio::spawn(async move {
             loop {
                 let text = match reader.message().await {
                     Ok(ws::Message::Text(text)) => text,
@@ -214,16 +281,14 @@ impl Client {
                     (Some(id), Some(method)) => {
                         let params = message.get("params").cloned().unwrap_or(Value::Null);
                         let answer = answer_server_request(&method);
-                        let _ = answers.send(Out::Text(reply(&id, &answer))).await;
-                        if in_tx.send(Incoming::Answered(AnsweredRequest { method, params, answer })).is_err() {
-                            break;
-                        }
+                        let _ = answers.send(Out::Text(reply(&id, &answer), None)).await;
+                        // Nobody reading the stream does not end the connection:
+                        // responses still route while the `Client` lives.
+                        let _ = in_tx.send(Incoming::Answered(AnsweredRequest { method, params, answer }));
                     }
                     (None, Some(method)) => {
                         let params = message.get("params").cloned().unwrap_or(Value::Null);
-                        if in_tx.send(Incoming::Notification(Notification { method, params })).is_err() {
-                            break;
-                        }
+                        let _ = in_tx.send(Incoming::Notification(Notification { method, params }));
                     }
                     (None, None) => {}
                 }
@@ -233,34 +298,60 @@ impl Client {
             let _ = in_tx.send(Incoming::Closed);
         });
 
-        (Self { out, pending, next_id: AtomicU64::new(1), timeout: Duration::from_secs(60) }, in_rx)
+        let client = Self {
+            out,
+            pending,
+            next_id: AtomicU64::new(1),
+            tasks: [writing, reading],
+            timeout: Duration::from_secs(60),
+        };
+        (client, in_rx)
     }
 
-    /// Send a request and wait for its answer, or the timeout.
+    /// Send a request and wait for its answer, or the timeout (which counts
+    /// the wait for room in the queue too).
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, Failure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, tx);
         let text = json!({ "id": id, "method": method, "params": params }).to_string();
-        if self.out.send(Out::Text(text)).await.is_err() {
-            self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-            return Err(Failure::Closed { method: method.to_owned() });
+        let state = Arc::new(AtomicU8::new(QUEUED));
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let forget = || self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        let not_sent = || Failure::NotSent { method: method.to_owned() };
+        match tokio::time::timeout_at(deadline, self.out.send(Out::Text(text, Some(Arc::clone(&state))))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => {
+                forget();
+                return Err(not_sent());
+            }
         }
-        match tokio::time::timeout(self.timeout, rx).await {
+        let outcome = tokio::time::timeout_at(deadline, &mut rx).await;
+        match outcome {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => Err(Failure::Rpc { method: method.to_owned(), error }),
-            Ok(Err(_)) => Err(Failure::Closed { method: method.to_owned() }),
-            Err(_) => {
-                self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-                Err(Failure::Timeout { method: method.to_owned(), after: self.timeout })
+            Ok(Err(_)) | Err(_) => {
+                forget();
+                // Never taken by the writer: cancel it, and it is known not sent.
+                if state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    return Err(not_sent());
+                }
+                match outcome {
+                    Err(_) => Err(Failure::Timeout { method: method.to_owned(), after: self.timeout }),
+                    _ => Err(Failure::Closed { method: method.to_owned() }),
+                }
             }
         }
     }
 
-    /// Send a notification.
+    /// Send a notification. It is either queued whole or not at all; one
+    /// that cannot be queued within the timeout is [`Failure::NotSent`].
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), Failure> {
         let text = json!({ "method": method, "params": params }).to_string();
-        self.out.send(Out::Text(text)).await.map_err(|_| Failure::Closed { method: method.to_owned() })
+        match tokio::time::timeout(self.timeout, self.out.send(Out::Text(text, None))).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(Failure::NotSent { method: method.to_owned() }),
+        }
     }
 
     /// The protocol's opening: `initialize`, then `initialized`. Asks for the
@@ -362,7 +453,7 @@ mod tests {
         let (_client, mut incoming, mut server) = pair().await;
         for (id, method, expected) in [
             (7, "item/commandExecution/requestApproval", json!({"id": 7, "result": {"decision": "decline"}})),
-            (8, "item/permissions/requestApproval", json!({"id": 8, "result": {"permissions": [], "scope": "turn"}})),
+            (8, "item/permissions/requestApproval", json!({"id": 8, "result": {"permissions": {}, "scope": "turn"}})),
             (9, "item/tool/requestUserInput", json!({"id": 9, "error": {"code": -32601, "message": "a bot-hq worker does not answer item/tool/requestUserInput"}})),
             (10, "account/chatgptAuthTokens/refresh", json!({"id": 10, "error": {"code": -32601, "message": "a bot-hq worker does not answer account/chatgptAuthTokens/refresh"}})),
         ] {
@@ -421,5 +512,109 @@ mod tests {
         server.send(json!({"id": init["id"], "result": {"codexHome": "/h"}})).await;
         assert_eq!(server.read().await, json!({"method": "initialized", "params": {}}));
         assert_eq!(opening.await.unwrap().unwrap(), json!({"codexHome": "/h"}));
+    }
+
+    /// The server requests of Codex 0.172.0 and the answer shapes its schema
+    /// accepts (`codex app-server generate-json-schema --experimental`,
+    /// `ServerRequest.json` and each `*Response.json`, read 2026-12-06). The
+    /// answers are checked against these facts, not against this file's own
+    /// table.
+    #[test]
+    fn every_answer_has_the_shape_the_pinned_schema_requires() {
+        const DECLINES: &[(&str, &str, &[&str])] = &[
+            // (method, the decision field's schema, its allowed string values)
+            ("item/commandExecution/requestApproval", "CommandExecutionApprovalDecision", &["accept", "acceptForSession", "decline", "cancel"]),
+            ("item/fileChange/requestApproval", "FileChangeApprovalDecision", &["accept", "acceptForSession", "decline", "cancel"]),
+            ("applyPatchApproval", "ReviewDecision", &["approved", "approved_for_session", "denied", "timed_out", "abort"]),
+            ("execCommandApproval", "ReviewDecision", &["approved", "approved_for_session", "denied", "timed_out", "abort"]),
+        ];
+        const REFUSED: &[&str] = &[
+            "item/tool/requestUserInput",
+            "mcpServer/elicitation/request",
+            "item/tool/call",
+            "account/chatgptAuthTokens/refresh",
+            "attestation/generate",
+        ];
+        for (method, schema, allowed) in DECLINES {
+            let ServerAnswer::Result(answer) = answer_server_request(method) else { panic!("{method} is answered") };
+            let decision = answer["decision"].as_str().unwrap_or_else(|| panic!("{method}: {schema} is a string here"));
+            assert!(allowed.contains(&decision), "{method}: {decision} is not a {schema}");
+            assert!(!decision.starts_with("accept") && !decision.starts_with("approved"), "{method} must refuse");
+        }
+        // PermissionsRequestApprovalResponse: required `permissions`, a
+        // GrantedPermissionProfile OBJECT (`fileSystem`, `network`, both
+        // optional); `scope` is "turn" or "session".
+        let ServerAnswer::Result(granted) = answer_server_request("item/permissions/requestApproval") else { panic!() };
+        assert_eq!(granted["permissions"], json!({}), "an empty grant object, never an array");
+        assert!(["turn", "session"].contains(&granted["scope"].as_str().unwrap()));
+        for method in REFUSED {
+            assert!(matches!(answer_server_request(method), ServerAnswer::Error { code: -32601, .. }), "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_quiet_client_closes_the_socket() {
+        let (client, incoming, mut server) = pair().await;
+        drop(client);
+        drop(incoming);
+        let ended = tokio::time::timeout(Duration::from_secs(5), server.reader.message()).await;
+        assert!(matches!(ended, Ok(Err(_))), "the peer reads the end of the stream: {ended:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_stream_of_notifications_does_not_end_the_connection() {
+        let (client, incoming, mut server) = pair().await;
+        drop(incoming);
+        server.send(json!({"method": "turn/started", "params": {}})).await;
+        let client = Arc::new(client);
+        let asking = Arc::clone(&client);
+        let asked = tokio::spawn(async move { asking.request("thread/read", json!({})).await });
+        let request = server.read().await;
+        server.send(json!({"id": request["id"], "result": {"ok": true}})).await;
+        assert_eq!(asked.await.unwrap().unwrap(), json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn a_ping_between_fragments_reaches_the_client_whole() {
+        let (_client, mut incoming, mut server) = pair().await;
+        let text = json!({"method": "turn/completed", "params": {"n": 1}}).to_string();
+        let (head, tail) = text.as_bytes().split_at(10);
+        let mut first = ws::encode(ws::TEXT, head, None);
+        first[0] &= 0x7f;
+        server.writer.write_all(&first).await.unwrap();
+        server.writer.write_all(&ws::encode(ws::PING, b"mid", None)).await.unwrap();
+        server.writer.write_all(&ws::encode(ws::CONTINUATION, tail, None)).await.unwrap();
+        let pong = server.reader.frame().await.unwrap();
+        assert_eq!((pong.opcode, pong.payload), (ws::PONG, b"mid".to_vec()));
+        assert_eq!(
+            incoming.recv().await.unwrap(),
+            Incoming::Notification(Notification { method: "turn/completed".into(), params: json!({"n": 1}) })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_given_up_on_in_the_queue_is_never_sent() {
+        // A pipe too small for the first request: the writer stalls on it,
+        // and the second waits in the queue until both callers give up.
+        let (client_end, server_end) = tokio::io::duplex(512);
+        let accepting = tokio::spawn(Server::accept(server_end));
+        let (mut client, _incoming) = Client::over(client_end).await.unwrap();
+        let mut server = accepting.await.unwrap();
+        client.timeout = Duration::from_secs(5);
+        let client = Arc::new(client);
+        let (a, b) = (Arc::clone(&client), Arc::clone(&client));
+        let big = "x".repeat(4096);
+        let stalled = tokio::spawn(async move { a.request("thread/read", json!({ "pad": big })).await });
+        tokio::task::yield_now().await;
+        let queued = tokio::spawn(async move { b.request("turn/start", json!({"threadId": "t"})).await });
+        let stalled = stalled.await.unwrap().unwrap_err();
+        let queued = queued.await.unwrap().unwrap_err();
+        assert!(matches!(stalled, Failure::Timeout { .. }) && stalled.outcome_unknown(), "{stalled}");
+        assert!(matches!(queued, Failure::NotSent { .. }) && !queued.outcome_unknown(), "{queued}");
+        // The server now drains: the first request arrives, the cancelled one
+        // never does, and the next frame is whatever is sent after it.
+        assert_eq!(server.read().await["method"], "thread/read");
+        client.notify("initialized", json!({})).await.unwrap();
+        assert_eq!(server.read().await, json!({"method": "initialized", "params": {}}));
     }
 }
