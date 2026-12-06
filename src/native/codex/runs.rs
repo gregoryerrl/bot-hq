@@ -123,10 +123,25 @@ pub fn mark_of(tag: &str) -> String {
     }
 }
 
+/// One fence per run: a start, a dispatch, an observation (and later a
+/// stop) of a run each hold it from their first read of the run's row to
+/// their last write, so none of them writes over what another did while it
+/// waited on the daemon.
+#[derive(Default)]
+pub struct Fences(std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<tokio::sync::Mutex<()>>>>);
+
+impl Fences {
+    pub async fn of(&self, run: i64) -> tokio::sync::OwnedMutexGuard<()> {
+        let fence = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entry(run).or_default().clone();
+        fence.lock_owned().await
+    }
+}
+
 pub struct Worker<'a> {
     pub db: &'a NativeDb,
     pub call: &'a dyn Call,
     pub generation: GenerationNow<'a>,
+    pub fences: &'a Fences,
 }
 
 impl Worker<'_> {
@@ -134,6 +149,7 @@ impl Worker<'_> {
     /// to the worker's posture, and keep it on the run before anything is
     /// sent to it.
     pub async fn start_thread(&self, run: i64, worktree: &Path, model: &str) -> Result<Started> {
+        let _fence = self.fences.of(run).await;
         let before = match (self.generation)() {
             Ok(generation) => generation,
             Err((code, text)) => return Ok(Started::Failed { code, text }),
@@ -180,6 +196,7 @@ impl Worker<'_> {
     /// Refused unless the run's last dispatch is settled and its turn was
     /// seen to end.
     pub async fn dispatch(&self, run: i64, thread: &str, tag: &str, text: &str, effort: Option<&str>) -> Result<Dispatched> {
+        let _fence = self.fences.of(run).await;
         let fenced = sqlx::query(
             "UPDATE codex_runs SET dispatch_tag = ?, dispatch_state = 'sending', dispatch_at = ?, active_turn = NULL, rested_at = NULL, unsubscribed_at = NULL
               WHERE run_id = ? AND thread_id = ? AND cleanup_doubt IS NULL
@@ -247,6 +264,7 @@ impl Worker<'_> {
     /// settle a dispatch whose turn now shows, say how it stands, and let go
     /// of its thread when it is at rest.
     pub async fn observe(&self, run: i64) -> Result<Observed> {
+        let _fence = self.fences.of(run).await;
         let row: Row = sqlx::query_as(
             "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt FROM codex_runs WHERE run_id = ?",
         )
@@ -270,6 +288,12 @@ impl Worker<'_> {
             Ok(read) => read,
             Err(failed) => return self.unknown(run, &format!("{failed:#}")).await,
         };
+        if !complete {
+            // Counted only once every turn since the last counted one is read: a part counted
+            // now would hide the older turns from the next read, which stops at it.
+            let why = format!("more than {} turns were read since the last one counted, and the read stopped; nothing was counted", protocol::MAX_TURN_PAGES * protocol::TURNS_PAGE as usize);
+            return self.unknown(run, &why).await;
+        }
         let after = (self.generation)();
         if after.as_ref().ok() != Some(&before) {
             return self.unknown(run, &format!("the daemon was replaced during the observation (it was {before}, now {after:?}); nothing was counted")).await;
@@ -349,7 +373,15 @@ impl Worker<'_> {
         // its terminals, so it is not proven at rest by this observation.
         let settled = matches!(dispatch_state.as_str(), "none" | "accepted") && dispatched_open.is_none();
         let mut at_rest = false;
-        if row.rested_at.is_none() && doubt.is_none() && complete && settled && sight == Sight::Idle && self.no_terminals(&thread).await? {
+        if row.rested_at.is_none() && doubt.is_none() && settled && sight == Sight::Idle && self.no_terminals(&thread).await? {
+            // The empty list is the generation's that was read before it: a daemon replaced
+            // while it was read does not list what its old process started.
+            let after = (self.generation)();
+            if after.as_ref().ok() != Some(&before) {
+                let why = format!("the daemon changed from {before} to {after:?} while the run's terminals were listed; what the old one started is not listed");
+                sqlx::query("UPDATE codex_runs SET cleanup_doubt = COALESCE(cleanup_doubt, ?) WHERE run_id = ?").bind(&why).bind(run).execute(self.db.pool()).await?;
+                return Ok(Observed { sight: Sight::Unknown(why), counted, at_rest: false });
+            }
             let let_go = self.call.call("thread/unsubscribe", protocol::thread_unsubscribe(&thread)).await.is_ok();
             sqlx::query("UPDATE codex_runs SET rested_at = ?, unsubscribed_at = CASE WHEN ? THEN ? END WHERE run_id = ?")
                 .bind(&at)
@@ -367,7 +399,7 @@ impl Worker<'_> {
     /// counted; and whether the read reached that turn or the start.
     async fn turns_since(&self, thread: &str, known: &[String]) -> Result<(Vec<Turn>, bool)> {
         let (mut all, mut cursor) = (Vec::new(), None::<String>);
-        for _ in 0..protocol::MAX_PAGES {
+        for _ in 0..protocol::MAX_TURN_PAGES {
             let page = self.call.call("thread/turns/list", protocol::turns_list(thread, cursor.as_deref())).await?;
             let (turns, next) = protocol::read_turns(&page)?;
             let mut reached = false;
@@ -432,6 +464,7 @@ mod tests {
         daemon: FakeDaemon,
         generation: Arc<Mutex<Result<String, Refusal>>>,
         gen_fn: Box<dyn Fn() -> Result<String, Refusal> + Send + Sync>,
+        fences: Fences,
     }
 
     impl World {
@@ -449,11 +482,11 @@ mod tests {
             tx.commit().await.unwrap();
             let generation = Arc::new(Mutex::new(Ok("100@boot/1.0".to_string())));
             let shared = generation.clone();
-            Self { db, daemon: FakeDaemon::new(), generation, gen_fn: Box::new(move || shared.lock().unwrap().clone()) }
+            Self { db, daemon: FakeDaemon::new(), generation, gen_fn: Box::new(move || shared.lock().unwrap().clone()), fences: Fences::default() }
         }
 
         fn worker(&self) -> Worker<'_> {
-            Worker { db: &self.db, call: &self.daemon, generation: &*self.gen_fn }
+            Worker { db: &self.db, call: &self.daemon, generation: &*self.gen_fn, fences: &self.fences }
         }
 
         fn replace_daemon(&self, to: &str) {
@@ -596,13 +629,31 @@ mod tests {
     async fn many_turns_since_the_last_look_are_read_across_pages() {
         let w = World::new().await;
         let thread = w.started().await;
-        for i in 0..25 {
+        // More than the old page limit, in one look.
+        for i in 0..250 {
             w.daemon.push_turn(&thread, "completed", &format!("t-{i}"));
         }
         let seen = w.worker().observe(11).await.unwrap();
-        assert_eq!(seen.counted.len(), 25);
-        assert_eq!(seen.counted.last().unwrap().count, 25);
-        assert!(w.daemon.calls_of("thread/turns/list") >= 3);
+        assert_eq!(seen.counted.len(), 250);
+        assert_eq!(seen.counted.last().unwrap().count, 250);
+        assert!(w.daemon.calls_of("thread/turns/list") >= 25);
+        // More than a look reads: nothing is counted, and nothing is skipped later.
+        let limit = protocol::MAX_TURN_PAGES * protocol::TURNS_PAGE as usize;
+        for i in 0..limit + 5 {
+            w.daemon.push_turn(&thread, "completed", &format!("u-{i}"));
+        }
+        let seen = w.worker().observe(11).await.unwrap();
+        assert!(matches!(seen.sight, Sight::Unknown(ref why) if why.contains("nothing was counted")), "{seen:?}");
+        assert_eq!(w.turn_ends().await, 250);
+        // Just within what a look reads: every one is counted, oldest first.
+        let w2 = World::new().await;
+        let thread2 = w2.started().await;
+        for i in 0..limit - 5 {
+            w2.daemon.push_turn(&thread2, "completed", &format!("v-{i}"));
+        }
+        assert_eq!(w2.worker().observe(11).await.unwrap().counted.len(), limit - 5);
+        let first: String = sqlx::query_scalar("SELECT client_message_id FROM codex_turns WHERE run_id = 11 ORDER BY id LIMIT 1").fetch_one(w2.db.pool()).await.unwrap();
+        assert_eq!(first, "v-0");
     }
 
     #[tokio::test]
@@ -673,5 +724,83 @@ mod tests {
         // The thread says idle but its newest turn is not over (a stale status): still working.
         w.daemon.with(|s| s.threads.get_mut(&thread).unwrap().status = "idle");
         assert_eq!(w.worker().observe(11).await.unwrap().sight, Sight::Working);
+    }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::super::fake::FakeDaemon;
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    async fn world() -> (NativeDb, FakeDaemon, Fences) {
+        let db = NativeDb::memory().await.unwrap();
+        for row in [
+            "INSERT INTO projects_native (project, user_repo, checkout_path, remote_url, created_at) VALUES ('pilot', '/u/pilot', '/n/pilot', 'git@example.invalid:x/y.git', 'then')",
+            "INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (7, 'pilot', 3, 'tasks/003-x.md', 'X', 'running', 'then', 'then')",
+            "INSERT INTO runs (id, task_id, name_tag, worktree_path, started_at, runtime) VALUES (11, 7, 'run-1', '/w/pilot/run-1', 'then', 'codex')",
+        ] {
+            sqlx::query(row).execute(db.pool()).await.unwrap();
+        }
+        let mut tx = db.begin_writing().await.unwrap();
+        record(&mut tx, 11, Path::new("/h/worker"), None, None).await.unwrap();
+        tx.commit().await.unwrap();
+        (db, FakeDaemon::new(), Fences::default())
+    }
+
+    fn steady() -> Result<String, Refusal> {
+        Ok("100@boot/1.0".into())
+    }
+
+    #[tokio::test]
+    async fn a_daemon_replaced_while_the_terminals_are_listed_proves_no_rest() {
+        let (db, daemon, fences) = world().await;
+        let w = Worker { db: &db, call: &daemon, generation: &steady, fences: &fences };
+        let Started::Thread(thread) = w.start_thread(11, Path::new("/w/pilot/run-1"), "m").await.unwrap() else { panic!() };
+        w.dispatch(11, &thread, "brief-1", "x", None).await.unwrap();
+        daemon.end_turn(&thread, "completed");
+        // Before and after the turns read: the same daemon. After the terminal list: another.
+        let reads = AtomicUsize::new(0);
+        let flips = move || Ok(if reads.fetch_add(1, Ordering::SeqCst) < 2 { "100@boot/1.0" } else { "200@boot/2.0" }.to_string());
+        let seen = Worker { generation: &flips, ..w }.observe(11).await.unwrap();
+        assert!(!seen.at_rest);
+        assert_eq!(seen.counted.len(), 1, "the turn end read under one daemon is counted");
+        let (rested, doubt): (Option<String>, Option<String>) = sqlx::query_as("SELECT rested_at, cleanup_doubt FROM codex_runs WHERE run_id = 11").fetch_one(db.pool()).await.unwrap();
+        assert!(rested.is_none());
+        assert!(doubt.unwrap().contains("terminals"));
+        assert_eq!(daemon.calls_of("thread/unsubscribe"), 0);
+        // And no later look proves it either.
+        let w = Worker { db: &db, call: &daemon, generation: &steady, fences: &fences };
+        assert!(!w.observe(11).await.unwrap().at_rest);
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_waits_for_an_observation_held_up_by_the_daemon() {
+        let (db, daemon, fences) = world().await;
+        let w = Worker { db: &db, call: &daemon, generation: &steady, fences: &fences };
+        let Started::Thread(thread) = w.start_thread(11, Path::new("/w/pilot/run-1"), "m").await.unwrap() else { panic!() };
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        daemon.with(|s| s.pause = Some(("thread/read", reached.clone(), release.clone())));
+        let observing = w.observe(11);
+        let dispatching = async {
+            reached.notified().await;
+            // The observation waits on the daemon with the run's row read: the dispatch waits for it.
+            let held = tokio::time::timeout(std::time::Duration::from_millis(100), w.dispatch(11, &thread, "brief-1", "x", None)).await;
+            assert!(held.is_err(), "a dispatch went ahead while an observation of the run was under way");
+            release.notify_one();
+            w.dispatch(11, &thread, "brief-1", "x", None).await.unwrap()
+        };
+        let (seen, sent) = tokio::join!(observing, dispatching);
+        let seen = seen.unwrap();
+        assert!(seen.at_rest, "the observation, with nothing sent yet, ended first");
+        assert!(matches!(sent, Dispatched::Accepted { .. }), "{sent:?}");
+        // The dispatch's state stands: the observation did not write over it.
+        let (state, active): (String, Option<String>) = sqlx::query_as("SELECT dispatch_state, active_turn FROM codex_runs WHERE run_id = 11").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(state, "accepted");
+        assert!(active.is_some());
+        let (rested,): (Option<String>,) = sqlx::query_as("SELECT rested_at FROM codex_runs WHERE run_id = 11").fetch_one(db.pool()).await.unwrap();
+        assert!(rested.is_none(), "the dispatch that came after it did not take its rest back");
     }
 }

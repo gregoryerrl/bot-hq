@@ -15,6 +15,9 @@ pub const TURNS_PAGE: u32 = 10;
 /// How many pages of one list are read at most, before the read is said to
 /// be incomplete.
 pub const MAX_PAGES: usize = 20;
+/// How many pages of a thread's turns one observation reads at most: the
+/// turns since the last one counted must all be read before any is counted.
+pub const MAX_TURN_PAGES: usize = 100;
 
 /// `thread/start`: the cwd and the model only. Everything else the run is
 /// held to is the worker home's own configuration, attested before and

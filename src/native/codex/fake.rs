@@ -7,7 +7,8 @@ use super::runs::Call;
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,9 @@ pub struct State {
     pub empty_terminal_pages: usize,
     /// Every call, in order.
     pub calls: Vec<(String, Value)>,
+    /// One call of this method waits: the first is told when it is reached,
+    /// and the call goes on once the second is told.
+    pub pause: Option<(&'static str, Arc<Notify>, Arc<Notify>)>,
     next: u32,
 }
 
@@ -206,6 +210,16 @@ impl FakeDaemon {
 
 impl Call for FakeDaemon {
     fn call<'a>(&'a self, method: &'a str, params: Value) -> BoxFuture<'a, Result<Value, Failure>> {
-        Box::pin(async move { self.answer(method, &params) })
+        Box::pin(async move {
+            let paused = self.with(|s| match &s.pause {
+                Some((at, _, _)) if *at == method => s.pause.take(),
+                _ => None,
+            });
+            if let Some((_, reached, release)) = paused {
+                reached.notify_one();
+                release.notified().await;
+            }
+            self.answer(method, &params)
+        })
     }
 }
