@@ -197,6 +197,72 @@ impl Worker<'_> {
     /// seen to end.
     pub async fn dispatch(&self, run: i64, thread: &str, tag: &str, text: &str, effort: Option<&str>) -> Result<Dispatched> {
         let _fence = self.fences.of(run).await;
+        self.send_turn(run, thread, tag, text, effort).await
+    }
+
+    /// Deliver a follow-up to a run at rest: `text` (the message as marked,
+    /// [`crate::native::hook::block_reason`]) under its `tag`. Under the
+    /// run's fence from the first read to the last write: the run must be
+    /// proven at rest (its rest written, no doubt, its last dispatch settled
+    /// and its turn ended); its own thread is resumed in `worktree` (never a
+    /// new one) and held to the worker's posture; read afresh, it is idle and
+    /// lists no terminal, all under one daemon generation; only then is the
+    /// turn sent ([`Self::dispatch`]'s sending, lost answer included).
+    /// Anything refused before `turn/start` sent nothing.
+    pub async fn deliver(&self, run: i64, worktree: &Path, tag: &str, text: &str, effort: Option<&str>) -> Result<Dispatched> {
+        let _fence = self.fences.of(run).await;
+        let row: Row = sqlx::query_as(
+            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt FROM codex_runs WHERE run_id = ?",
+        )
+        .bind(run)
+        .fetch_one(self.db.pool())
+        .await
+        .context("reading the Codex run")?;
+        let refused = |code: &'static str, text: String| Ok(Dispatched::Refused { code, text });
+        let Some(thread) = row.thread_id.clone() else { return refused("no_thread", "the run has no thread".into()) };
+        if let Some(doubt) = &row.cleanup_doubt {
+            return refused("codex_doubt", format!("a doubt about the run stands: {doubt}"));
+        }
+        let settled = matches!(row.dispatch_state.as_str(), "none" | "accepted") && row.active_turn.is_none();
+        if row.rested_at.is_none() || !settled {
+            return refused("not_at_rest", "the run is not proven at rest".into());
+        }
+        let before = match (self.generation)() {
+            Ok(generation) => generation,
+            Err((code, text)) => return refused(code, text),
+        };
+        let resumed = match self.call.call("thread/resume", protocol::thread_resume(&thread, worktree)).await {
+            Ok(answer) => answer,
+            Err(failure) => return refused("thread_resume_failed", failure.to_string()),
+        };
+        match super::daemon::check_thread(&resumed, worktree) {
+            Ok(named) if named == thread => {}
+            Ok(named) => return refused("worker_thread", format!("resuming {thread} answered for thread {named}")),
+            Err((code, text)) => {
+                self.doubt(run, &format!("the resumed thread's posture was refused: {text}")).await?;
+                return refused(code, text);
+            }
+        }
+        let status = match self.call.call("thread/read", protocol::thread_read(&thread)).await.map_err(anyhow::Error::from).and_then(|read| protocol::read_status(&read, &thread)) {
+            Ok(status) => status,
+            Err(failed) => return refused("thread_unread", format!("{failed:#}")),
+        };
+        if status != ThreadStatus::Idle {
+            return refused("not_at_rest", format!("the resumed thread is {}, not idle", status.word()));
+        }
+        if !self.no_terminals(&thread).await? {
+            return refused("not_at_rest", "the resumed thread lists a background terminal, or its list could not be read to its end".into());
+        }
+        let after = (self.generation)();
+        if after.as_ref().ok() != Some(&before) {
+            return refused("daemon_replaced", format!("the daemon changed from {before} to {after:?} while the run was checked; nothing was sent"));
+        }
+        self.send_turn(run, &thread, tag, text, effort).await
+    }
+
+    /// The sending of [`Self::dispatch`] and [`Self::deliver`], under the
+    /// fence its caller holds.
+    async fn send_turn(&self, run: i64, thread: &str, tag: &str, text: &str, effort: Option<&str>) -> Result<Dispatched> {
         let fenced = sqlx::query(
             "UPDATE codex_runs SET dispatch_tag = ?, dispatch_state = 'sending', dispatch_at = ?, active_turn = NULL, rested_at = NULL, unsubscribed_at = NULL
               WHERE run_id = ? AND thread_id = ? AND cleanup_doubt IS NULL
@@ -724,6 +790,100 @@ mod tests {
         // The thread says idle but its newest turn is not over (a stale status): still working.
         w.daemon.with(|s| s.threads.get_mut(&thread).unwrap().status = "idle");
         assert_eq!(w.worker().observe(11).await.unwrap().sight, Sight::Working);
+    }
+
+    /// A run whose brief was taken and ended, observed at rest: its thread.
+    async fn rested(w: &World) -> String {
+        let thread = w.started().await;
+        w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap();
+        w.daemon.end_turn(&thread, "completed");
+        assert!(w.worker().observe(11).await.unwrap().at_rest);
+        thread
+    }
+
+    const FU: &str = "fu-0a1b2c3d4e5f";
+
+    #[tokio::test]
+    async fn a_follow_up_resumes_the_runs_own_thread_checks_it_idle_and_sends_one_turn() {
+        let w = World::new().await;
+        let thread = rested(&w).await;
+        w.daemon.with(|s| s.threads.get_mut(&thread).unwrap().status = "notLoaded");
+        let text = format!("[follow-up {FU} from the user, through bot-hq] More.");
+        let sent = w.worker().deliver(11, Path::new(WT), FU, &text, Some("low")).await.unwrap();
+        let Dispatched::Accepted { turn } = sent else { panic!("{sent:?}") };
+        let calls: Vec<(String, Value)> = w.daemon.with(|s| s.calls.clone());
+        let after: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).skip_while(|m| *m != "thread/resume").collect();
+        assert_eq!(after, ["thread/resume", "thread/read", "thread/backgroundTerminals/list", "turn/start"]);
+        let resume = &calls.iter().find(|(m, _)| m == "thread/resume").unwrap().1;
+        assert_eq!(resume, &serde_json::json!({"threadId": thread, "cwd": WT, "excludeTurns": true}));
+        let start = &calls.iter().rev().find(|(m, _)| m == "turn/start").unwrap().1;
+        assert_eq!((start["clientUserMessageId"].as_str(), start["input"][0]["text"].as_str(), start["effort"].as_str()), (Some(FU), Some(text.as_str()), Some("low")));
+        assert_eq!(w.daemon.calls_of("thread/start"), 1, "a new thread was made");
+        assert_eq!((w.field("dispatch_state").await.as_deref(), w.field("active_turn").await, w.field("rested_at").await), (Some("accepted"), Some(turn), None));
+        // A second message while that turn is at work: refused, nothing resumed or sent.
+        let resumes = w.daemon.calls_of("thread/resume");
+        assert!(matches!(w.worker().deliver(11, Path::new(WT), "fu-111111111111", "x", None).await.unwrap(), Dispatched::Refused { code: "not_at_rest", .. }));
+        assert_eq!((w.daemon.calls_of("thread/resume"), w.daemon.calls_of("turn/start")), (resumes, 2));
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_is_refused_unsent_when_the_fresh_read_is_not_at_rest() {
+        // A terminal listed after the resume.
+        let w = World::new().await;
+        let thread = rested(&w).await;
+        w.daemon.with(|s| s.threads.get_mut(&thread).unwrap().terminals = vec!["pid-1".into()]);
+        assert!(matches!(w.worker().deliver(11, Path::new(WT), FU, "x", None).await.unwrap(), Dispatched::Refused { code: "not_at_rest", .. }));
+        assert_eq!(w.daemon.calls_of("turn/start"), 1);
+        assert_eq!(w.field("dispatch_state").await.as_deref(), Some("accepted"));
+        // The thread at work.
+        let w = World::new().await;
+        let thread = rested(&w).await;
+        w.daemon.with(|s| s.threads.get_mut(&thread).unwrap().status = "active");
+        assert!(matches!(w.worker().deliver(11, Path::new(WT), FU, "x", None).await.unwrap(), Dispatched::Refused { code: "not_at_rest", .. }));
+        assert_eq!(w.daemon.calls_of("turn/start"), 1);
+        // The daemon replaced while it was checked.
+        let w = World::new().await;
+        rested(&w).await;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let generation = move || Ok(if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { "100@boot/1.0" } else { "200@boot/2.0" }.to_string());
+        let sent = Worker { generation: &generation, ..w.worker() }.deliver(11, Path::new(WT), FU, "x", None).await.unwrap();
+        assert!(matches!(sent, Dispatched::Refused { code: "daemon_replaced", .. }), "{sent:?}");
+        assert_eq!(w.daemon.calls_of("turn/start"), 1);
+        // A resume held to another posture: refused, and a doubt kept.
+        let w = World::new().await;
+        rested(&w).await;
+        w.daemon.with(|s| s.wrong_posture = true);
+        assert!(matches!(w.worker().deliver(11, Path::new(WT), FU, "x", None).await.unwrap(), Dispatched::Refused { code: "worker_thread", .. }));
+        assert!(w.field("cleanup_doubt").await.unwrap().contains("posture"));
+        assert_eq!(w.daemon.calls_of("turn/start"), 1);
+        // Never proven at rest: nothing resumed.
+        let w = World::new().await;
+        let thread = w.started().await;
+        w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap();
+        w.daemon.end_turn(&thread, "completed");
+        assert!(matches!(w.worker().deliver(11, Path::new(WT), FU, "x", None).await.unwrap(), Dispatched::Refused { code: "not_at_rest", .. }));
+        assert_eq!(w.daemon.calls_of("thread/resume"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_whose_answer_was_lost_is_found_by_its_tag_or_left_uncertain() {
+        let w = World::new().await;
+        let thread = rested(&w).await;
+        w.daemon.with(|s| s.lose.insert("turn/start"));
+        assert!(matches!(w.worker().deliver(11, Path::new(WT), FU, "x", None).await.unwrap(), Dispatched::Accepted { .. }));
+        // Not shown yet: uncertain, and settled by the turn showing at the next observation.
+        let w = World::new().await;
+        let thread2 = rested(&w).await;
+        w.daemon.with(|s| {
+            s.lose.insert("turn/start");
+            s.stale_turns = 1;
+        });
+        assert!(matches!(w.worker().deliver(11, Path::new(WT), FU, "x", None).await.unwrap(), Dispatched::Uncertain { .. }));
+        assert_eq!(w.field("dispatch_state").await.as_deref(), Some("uncertain"));
+        w.daemon.with(|s| s.stale_turns = 0);
+        w.worker().observe(11).await.unwrap();
+        assert_eq!((w.field("dispatch_state").await.as_deref(), w.field("dispatch_tag").await.as_deref()), (Some("accepted"), Some(FU)));
+        let _ = (thread, thread2);
     }
 }
 

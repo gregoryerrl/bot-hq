@@ -129,6 +129,27 @@ impl FakeDaemon {
                     "cwd": cwd,
                 })
             }
+            "thread/resume" => {
+                let id = thread_id.unwrap();
+                let network = s.wrong_posture;
+                let Some(t) = s.threads.get_mut(&id) else { return Err(not_found(method, &id)) };
+                if t.status == "notLoaded" {
+                    t.status = "idle";
+                }
+                let cwd = params["cwd"].as_str().unwrap().to_string();
+                json!({
+                    "thread": {"id": id},
+                    "approvalPolicy": "never",
+                    "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": network, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true},
+                    "activePermissionProfile": {"id": "bhq-worker", "extends": null},
+                    "model": "m",
+                    "modelProvider": "openai",
+                    "runtimeWorkspaceRoots": [cwd],
+                    "instructionSources": [],
+                    "approvalsReviewer": "user",
+                    "cwd": cwd,
+                })
+            }
             "turn/start" => {
                 let id = thread_id.unwrap();
                 s.next += 1;

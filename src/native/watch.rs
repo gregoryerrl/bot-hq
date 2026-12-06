@@ -1153,8 +1153,10 @@ impl Watcher {
                         if !observed.counted.is_empty() {
                             tracing::info!(run, counted = observed.counted.len(), "turn ends of a Codex run were counted");
                         }
-                        // A brief whose answer was lost, now seen taken: its start is settled.
+                        // A brief whose answer was lost, now seen taken: its start is settled; a
+                        // follow-up's, its message has arrived.
                         self.runner.settle_codex_start(run).await?;
+                        self.runner.settle_codex_follow_up(run).await?;
                         observed.sight
                     }
                 },
@@ -1162,6 +1164,20 @@ impl Watcher {
             // What is counted and not yet told is told, or held, whether or not its daemon
             // answered this look: the count is the planner's own, written before.
             self.tell_codex(run).await?;
+            // A run proven at rest with a message waiting: the message is sent now.
+            let waits: bool = sqlx::query_scalar(
+                "SELECT c.rested_at IS NOT NULL AND c.cleanup_doubt IS NULL AND EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = c.run_id AND f.state = 'queued') FROM codex_runs c WHERE c.run_id = ?",
+            )
+            .bind(run)
+            .fetch_optional(self.db.pool())
+            .await?
+            .unwrap_or(false);
+            if waits && matches!(seen, Codex::Idle | Codex::NotLoaded) {
+                match self.runner.pump(task).await {
+                    Ok(report) => tracing::info!(run, code = report.code, "a waiting message of a Codex run at rest"),
+                    Err(failed) => tracing::warn!(run, "a waiting message of a Codex run at rest could not be sent: {failed:#}"),
+                }
+            }
             let word = match &seen {
                 Codex::Working => Sight::Working.as_str(),
                 Codex::Waiting => "waiting",
