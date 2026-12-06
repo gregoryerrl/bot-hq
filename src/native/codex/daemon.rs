@@ -1002,7 +1002,7 @@ mod tests {
     async fn live_attestation_of_a_real_worker_home() {
         let given = PathBuf::from(std::env::var("BHQ_CODEX_WORKER_HOME").expect("BHQ_CODEX_WORKER_HOME"));
         let worktree = std::fs::canonicalize(std::env::var("BHQ_CODEX_WORKTREE").expect("BHQ_CODEX_WORKTREE")).unwrap();
-        let user_home = PathBuf::from(std::env::var("HOME").unwrap());
+        let user_home = crate::paths::home_dir().unwrap();
         let home = WorkerHome::check(&given, &user_home).unwrap();
         println!("package {}", home.check_pinned().unwrap().display());
         let app_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();

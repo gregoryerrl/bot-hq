@@ -104,7 +104,7 @@ impl Workers {
 
     /// The app's own: `codex` on its PATH, its environment, its user's home.
     pub fn of_the_app() -> Option<Self> {
-        let user_home = std::env::var_os("HOME").map(PathBuf::from)?;
+        let user_home = crate::paths::home_dir().ok()?;
         Some(Self::new("codex".into(), std::env::vars_os().collect(), user_home))
     }
 
