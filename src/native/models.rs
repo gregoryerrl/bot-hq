@@ -70,6 +70,12 @@ pub(crate) struct Chosen {
     pub effort: Option<String>,
     pub row: Option<String>,
     pub label: Option<String>,
+    /// `codex` for a saved Codex row: the run is a Codex worker's, and
+    /// `account_dir` is its worker home. `None` for Claude Code (every row
+    /// and payload before schema 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub runtime: Option<String>,
 }
 
 pub(crate) type Refusal = (&'static str, String);
@@ -96,6 +102,7 @@ impl Chosen {
             effort: asked.effort.clone(),
             row: None,
             label: None,
+            runtime: None,
         };
         let Some(id) = &asked.model_id else { return Ok(chosen) };
         let row = models
@@ -109,13 +116,17 @@ impl Chosen {
                 )
             })?;
         let label = &row.label;
-        if row.runtime == "codex" {
+        // A Codex row starts a Codex worker's run (macOS and Linux): its folder is the worker
+        // home, checked against the worker's rules and attested at the start itself
+        // ([`crate::native::codex`]). A runner without the worker daemons refuses it as before.
+        let codex = row.runtime == "codex";
+        if codex && !cfg!(unix) {
             return Err((
                 "model_codex",
-                format!("`{label}` uses Codex. Native tasks currently require a Claude Code model row."),
+                format!("`{label}` uses Codex. A Codex worker runs on macOS and Linux only."),
             ));
         }
-        if row.runtime != "claude_code" {
+        if !codex && row.runtime != "claude_code" {
             return Err((
                 "model_runtime",
                 format!("`{label}` uses an unsupported runtime. Choose a Claude Code model row."),
@@ -144,6 +155,7 @@ impl Chosen {
         chosen.model = Some(row.model_name);
         chosen.row = Some(row.id);
         chosen.label = Some(row.label);
+        chosen.runtime = codex.then(|| "codex".to_string());
         Ok(chosen)
     }
 

@@ -375,6 +375,12 @@ impl Client {
         }
     }
 
+    /// Whether the connection is over: its reader ended (the daemon closed
+    /// it or went away) or its writer did.
+    pub fn is_closed(&self) -> bool {
+        self.out.is_closed() || self.tasks.iter().any(|task| task.is_finished())
+    }
+
     /// The protocol's opening: `initialize`, then `initialized`. Asks for the
     /// experimental methods (thread reads, background terminals) and opts out
     /// of the streaming deltas nothing here reads.

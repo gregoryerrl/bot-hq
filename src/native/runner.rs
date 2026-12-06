@@ -762,6 +762,10 @@ struct Run {
     /// Every `claude` command of the run is given it, and its session is
     /// looked for in that folder's list alone ([`Lists::in_folder`]).
     account_dir: Option<String>,
+    /// A Codex worker's run (`runs.runtime = 'codex'`): it has no Claude
+    /// session, is in no list, and is followed through its daemon
+    /// ([`crate::native::codex`]).
+    codex: bool,
 }
 
 impl Run {
@@ -1101,6 +1105,9 @@ pub struct Runner {
     pauses: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// See [`Self::set_detach`].
     detach: std::sync::OnceLock<std::sync::Weak<dyn Detach>>,
+    /// The Codex worker homes' daemons, for a start on a saved Codex row
+    /// ([`Self::with_codex`]). Without them such a start is refused.
+    codex: Option<Arc<dyn crate::native::codex::workers::Daemons>>,
     /// The copies bot-hq keeps of the runs' reports, and the one way a
     /// report is read to be shown ([`run_report::Store`]).
     reports: Arc<run_report::Store>,
@@ -1139,6 +1146,7 @@ impl Runner {
             pauses: Default::default(),
             setups: Default::default(),
             detach: Default::default(),
+            codex: None,
             reports,
             models: Arc::new(crate::native::models::NoModels),
             settle_looks: Default::default(),
@@ -1376,6 +1384,17 @@ impl Runner {
         self
     }
 
+    /// With the Codex worker homes' daemons, for a start on a saved Codex row.
+    pub fn with_codex(mut self, workers: Arc<dyn crate::native::codex::workers::Daemons>) -> Self {
+        self.codex = Some(workers);
+        self
+    }
+
+    /// The Codex worker homes' daemons, when the runner has them.
+    pub fn codex(&self) -> Option<&Arc<dyn crate::native::codex::workers::Daemons>> {
+        self.codex.as_ref()
+    }
+
     /// With the app's saved model rows, for a start that names one.
     pub fn with_models(mut self, models: Arc<dyn Models>) -> Self {
         self.models = models;
@@ -1439,7 +1458,20 @@ impl Runner {
         }
         let selection = crate::native::claude_cli::TaskSelection { model_id: model_id.map(str::to_owned), ..Default::default() };
         let chosen = Chosen::resolve(self.models.as_ref(), &selection).await.map_err(|(code, why)| anyhow::anyhow!("{code}: {why}"))?;
+        // A Codex row's folder is a worker home, never a Claude Code config folder to set up.
+        anyhow::ensure!(chosen.runtime.is_none(), "model_codex: a Codex row has no Claude Code checkout setup");
         Ok(chosen.account_dir)
+    }
+
+    /// [`Chosen::resolve`] for a start: a Codex row is refused as it always
+    /// was unless this runner has the worker homes' daemons to start it with.
+    async fn resolve_for_start(&self, selection: &crate::native::claude_cli::TaskSelection) -> Result<Chosen, crate::native::models::Refusal> {
+        let chosen = Chosen::resolve(self.models.as_ref(), selection).await?;
+        if chosen.runtime.as_deref() == Some("codex") && self.codex.is_none() {
+            let label = chosen.label.as_deref().unwrap_or("the row");
+            return Err(("model_codex", format!("`{label}` uses Codex. Native tasks currently require a Claude Code model row.")));
+        }
+        Ok(chosen)
     }
 
     pub(crate) fn remember_setup(&self, project:&str, term:Arc<crate::core::terminal::SessionTerminal>) {
@@ -1567,10 +1599,11 @@ impl Runner {
             failed_turn: row.try_get::<Option<String>, _>("failed_turn_at")?.map(|_| row.try_get::<Option<String>, _>("failed_turn_error").ok().flatten().unwrap_or_else(|| "unknown".into())),
             resume_owed: row.try_get("resume_owed")?,
             account_dir: row.try_get("account_dir")?,
+            codex: row.try_get::<String, _>("runtime")? == "codex",
         })
     }
 
-    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, r.own_worktree, r.failed_turn_at, r.failed_turn_error, r.resume_owed, r.account_dir, t.number, t.status AS task_status \
+    const RUNS: &'static str = "SELECT r.id, r.name_tag, r.claude_session_id, r.short_id, r.attached, r.launch_settings_path, r.set_going_at, r.own_worktree, r.failed_turn_at, r.failed_turn_error, r.resume_owed, r.account_dir, r.runtime, t.number, t.status AS task_status \
         FROM runs r JOIN tasks t ON t.id = r.task_id";
 
     /// The task's run that has not ended, if it has one.
@@ -1621,6 +1654,24 @@ impl Runner {
         let mut others = Others { running: 0, in_checkout: None, holders: Vec::new(), unseen: Vec::new() };
         for other in self.live_runs_in(name).await? {
             if Some(other.id) == except {
+                continue;
+            }
+            if other.codex {
+                // A Codex run is in no list and never in the checkout: it is in a worktree bot-hq
+                // made for it. It holds its place while its task is not finished with, and a
+                // finished task's run holds it until it is proven at rest (one rule for both
+                // runtimes: what may still be at work counts).
+                let at_rest: bool = sqlx::query_scalar(
+                    "SELECT rested_at IS NOT NULL AND cleanup_doubt IS NULL AND dispatch_state IN ('none', 'accepted') FROM codex_runs WHERE run_id = ?",
+                )
+                .bind(other.id)
+                .fetch_optional(self.db.pool())
+                .await?
+                .unwrap_or(false);
+                if !other.finished() || !at_rest {
+                    others.running += 1;
+                    others.holders.push((other.task_number, if at_rest { "idle" } else { "working" }));
+                }
                 continue;
             }
             // Each run's session in that run's own folder's list: a project's room is counted across folders.
@@ -1875,7 +1926,7 @@ impl Runner {
                 trusted_folder = Some(payload.pointer("/chosen/account_dir").and_then(|dir| dir.as_str()).map(str::to_owned));
             }
         }
-        let chosen = Chosen::resolve(self.models.as_ref(), &selection).await.and_then(|chosen| {
+        let chosen = self.resolve_for_start(&selection).await.and_then(|chosen| {
             if trusted_folder.as_ref().is_some_and(|trusted| trusted != &chosen.account_dir) {
                 Err(("account_changed", "The saved row now uses another config folder. The trust prompt was for the original folder. Ask for a new start with model_id to use the current folder.".to_owned()))
             } else {
@@ -1947,10 +1998,14 @@ impl Runner {
 
         // From the look at the checkout to the new session's listing, one activation in the project at a time.
 
+        // A Codex worker's run is in no Claude list: its own folder is not read. The project's
+        // other runs still are, for room.
+        let codex = chosen.runtime.as_deref() == Some("codex");
         // The project's folders, and the one the start launches under: its session is to be seen there.
-        let listed = self.listed_for(&task.project, &[chosen.account_dir.as_deref()]).await?;
+        let launch_folder = [chosen.account_dir.as_deref()];
+        let listed = self.listed_for(&task.project, if codex { &[] } else { &launch_folder }).await?;
         // Launched only under a folder whose list was read: the session it makes is listed there and nowhere else.
-        if listed.in_folder(chosen.account_dir.as_deref()).is_none() {
+        if !codex && listed.in_folder(chosen.account_dir.as_deref()).is_none() {
             let text = format!(
                 "Claude Code's list of sessions under {} cannot be read, so the session a start would make there could not be seen. Nothing was launched",
                 folder_words(chosen.account_dir.as_deref())
@@ -1968,7 +2023,141 @@ impl Runner {
             Ok(left) => *left_over = left,
             Err(failed) => return self.finish(op, None, State::Failed, "view_not_ended", format!("{failed:#}")).await,
         }
+        if codex {
+            return self.launch_codex(op, &task, &project, chosen, prompt).await;
+        }
         self.launch_from(op, &task, &project, chosen, prompt, by).await
+    }
+
+    /// [`Self::launch_from`] for a Codex worker: the run is reserved with its
+    /// Codex row, given a worktree of its own made from the task's base,
+    /// its worker home's daemon is attested for that worktree, its thread is
+    /// started and checked, and the brief is sent as the thread's first
+    /// turn. Each step is written down before the next is asked; an answer
+    /// that is lost leaves the start `unknown`, never succeeded or failed.
+    async fn launch_codex(&self, op: i64, task: &Task, project: &Project, chosen: Chosen, prompt: &str) -> Result<Report> {
+        use crate::native::codex::runs::{Dispatched, Started};
+        let task_id = task.id;
+        let Some(workers) = self.codex.clone() else {
+            return self.finish(op, None, State::Failed, "codex_unavailable", "this build has no Codex worker daemons to start a run with").await;
+        };
+        let Some(home) = chosen.account_dir.clone().map(PathBuf::from) else {
+            return self.finish(op, None, State::Failed, "codex_no_home", "a Codex row names no worker home").await;
+        };
+        let Some(model) = chosen.model.clone() else {
+            return self.finish(op, None, State::Failed, "codex_no_model", "a Codex row names no model").await;
+        };
+        let checkout = match self.checkouts.ensure(&project.user_repo, &project.checkout_path).await {
+            Ok(checkout) => checkout,
+            Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
+        };
+        let (base, local_main) = match self.checkouts.task_base(&project.user_repo, &checkout.path).await {
+            Ok(base) => base,
+            Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
+        };
+        if let Tree::Left { why } = &base.tree {
+            return self.finish(op, None, State::Failed, "checkout_not_current", why.clone()).await;
+        }
+        if let Err(failed) = self.checkouts.mirror_identity(&project.user_repo, &checkout.path).await {
+            return self.finish(op, None, State::Failed, "identity_failed", format!("{failed:#}")).await;
+        }
+        let root = checkout::run_worktrees_under(&self.places.native_dir);
+
+        // The run, its Codex row and the operation's link to it are one change.
+        let mut reserving = self.db.begin_writing().await?;
+        let now_idea: bool = sqlx::query_scalar("SELECT status = 'idea' FROM tasks WHERE id = ?").bind(task_id).fetch_one(&mut *reserving).await?;
+        if now_idea {
+            drop(reserving);
+            let text = format!("task {} went back to an idea while its start waited; a task is started once it is agreed", task.number);
+            return self.finish(op, None, State::Failed, "not_agreed", text).await;
+        }
+        let nth: i64 = sqlx::query_scalar("SELECT COUNT(*) + 1 FROM runs WHERE task_id = ?").bind(task_id).fetch_one(&mut *reserving).await?;
+        let name = name_for(&task.project, task.number, nth);
+        let dest = match checkout::run_worktree_under(&self.places.native_dir, &task.project, &name) {
+            Ok(dest) => dest,
+            Err(failed) => {
+                drop(reserving);
+                return self.finish(op, None, State::Failed, "worktree_failed", format!("{failed:#}")).await;
+            }
+        };
+        let run = sqlx::query(
+            "INSERT INTO runs (task_id, name_tag, base_commit, started_at, recovered_to, account_dir, model_row, model_label, model_asked, effort_asked, worktree_path, runtime)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'codex')",
+        )
+        .bind(task_id)
+        .bind(&name)
+        .bind(&base.head)
+        .bind(now())
+        .bind(&chosen.account_dir)
+        .bind(&chosen.row)
+        .bind(&chosen.label)
+        .bind(&chosen.model)
+        .bind(&chosen.effort)
+        .bind(dest.to_string_lossy().as_ref())
+        .execute(&mut *reserving)
+        .await?
+        .last_insert_rowid();
+        crate::native::codex::runs::record(&mut reserving, run, &home, None, None).await?;
+        sqlx::query("UPDATE ops SET run_id = ?, payload = json_set(payload, '$.name', ?) WHERE id = ?").bind(run).bind(&name).bind(op).execute(&mut *reserving).await?;
+        sqlx::query("UPDATE start_requests SET state = 'settled', outcome = 'superseded', outcome_text = ?, ended_at = ? WHERE task_id = ? AND state = 'pending'")
+            .bind(format!("already_started: start operation {op} reserved run {name} for the task"))
+            .bind(now())
+            .bind(task_id)
+            .execute(&mut *reserving)
+            .await?;
+        reserving.commit().await?;
+
+        let branch = format!("bhq/{name}");
+        if let Err(failed) = self.checkouts.add_run_worktree(&checkout.path, &root, &dest, &branch, &base.head).await {
+            self.end_run(run).await?;
+            return self.finish(op, Some(run), State::Failed, "worktree_failed", format!("{failed:#}")).await;
+        }
+        let worktree = match dest.canonicalize() {
+            Ok(worktree) => worktree,
+            Err(failed) => {
+                self.end_run(run).await?;
+                return self.finish(op, Some(run), State::Failed, "worktree_failed", format!("{failed:#}")).await;
+            }
+        };
+        let conn = match workers.ready(&home, &worktree).await {
+            Ok(conn) => conn,
+            Err((code, text)) => {
+                // Nothing was started: the worktree bot-hq made goes again (never forced; the branch stays).
+                let _ = self.checkouts.remove_run_worktree(&checkout.path, &root, &dest, &branch, None).await;
+                self.end_run(run).await?;
+                return self.finish(op, Some(run), State::Failed, code, text).await;
+            }
+        };
+        let (cli, server) = conn.versions();
+        sqlx::query("UPDATE codex_runs SET cli_version = ?, server_version = ? WHERE run_id = ?").bind(&cli).bind(&server).bind(run).execute(self.db.pool()).await?;
+        let generation = || conn.generation_now();
+        let worker = crate::native::codex::runs::Worker { db: &self.db, call: conn.call(), generation: &generation, fences: workers.fences() };
+        let thread = match worker.start_thread(run, &worktree, &model).await? {
+            Started::Thread(thread) => thread,
+            Started::Failed { code, text } => {
+                self.end_run(run).await?;
+                return self.finish(op, Some(run), State::Failed, code, text).await;
+            }
+            Started::Uncertain { text } => {
+                // No turn was sent: nothing of the task is at work. The run ends; the doubt stays on it.
+                self.end_run(run).await?;
+                return self.finish(op, Some(run), State::Unknown, "thread_uncertain", text).await;
+            }
+        };
+        let brief = if local_main {
+            format!("{prompt}\n\nLocal-only task base: committed local main at {}. Keep all commits local. Do not push, publish a branch or open a pull request. This overrides any publication instruction above.", base.head)
+        } else {
+            prompt.to_string()
+        };
+        sqlx::query("UPDATE runs SET set_going_at = ? WHERE id = ?").bind(now()).bind(run).execute(self.db.pool()).await?;
+        match worker.dispatch(run, &thread, &format!("brief-{name}"), &brief, chosen.effort.as_deref()).await? {
+            Dispatched::Accepted { turn } => self.finish(op, Some(run), State::Succeeded, "started", format!("run {name} started as Codex thread {thread}, turn {turn}")).await,
+            Dispatched::Refused { code, text } => {
+                self.end_run(run).await?;
+                self.finish(op, Some(run), State::Failed, code, text).await
+            }
+            Dispatched::Uncertain { text } => self.finish(op, Some(run), State::Unknown, "dispatch_uncertain", text).await,
+        }
     }
 
     /// Whether the project has no room for one more session now, as the
@@ -2125,8 +2314,11 @@ impl Runner {
         // The folder the start was asked under (`None`: the default folder, as for every request
         // before saved models), read with the project's: its session is to be seen there.
         let own = asked.chosen.as_ref().and_then(|chosen| chosen.account_dir.clone());
-        let listed = self.listed_for(&asked.project, &[own.as_deref()]).await?;
-        if listed.in_folder(own.as_deref()).is_none() {
+        // A Codex worker's start is in no Claude list: its folder is not read.
+        let codex_asked = asked.chosen.as_ref().and_then(|chosen| chosen.runtime.clone());
+        let own_folder = [own.as_deref()];
+        let listed = self.listed_for(&asked.project, if codex_asked.is_some() { &[] } else { &own_folder }).await?;
+        if codex_asked.is_none() && listed.in_folder(own.as_deref()).is_none() {
             let text = format!("Claude Code's list of sessions under {} cannot be read, so the session the start would make there could not be seen", folder_words(own.as_deref()));
             return waits("registry_unreadable", text, true).await;
         }
@@ -2136,11 +2328,14 @@ impl Runner {
         if let Some((code, text)) = self.no_room(&asked.project, &project, &listed).await? {
             return waits(code, text, false).await;
         }
-        let chosen = match Chosen::resolve(self.models.as_ref(), &selection).await {
+        let chosen = match self.resolve_for_start(&selection).await {
             Ok(chosen) => chosen,
             Err(("model_catalog_unreadable", text)) => return waits("model_catalog_unreadable", text, true).await,
             Err((code, text)) => return self.settle_stale(request, code, &text).await,
         };
+        if chosen.runtime != codex_asked {
+            return self.settle_stale(request, "model_changed", "The saved model row now uses another runtime. Ask for a new start to use it.").await;
+        }
         // Launched only under the folder whose list was read for it.
         if chosen.account_dir != own {
             return self.settle_stale(request, "account_changed", "The saved model row now uses another config folder. Ask for a new start to use it.").await;
@@ -2193,7 +2388,14 @@ impl Runner {
         claiming.commit().await?;
         #[cfg(test)]
         self.claimed_gate().await;
-        let launched = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(self.launch_from(op, &task, &project, chosen, &prompt, asked.by)))
+        let launching = async {
+            if chosen.runtime.as_deref() == Some("codex") {
+                self.launch_codex(op, &task, &project, chosen, &prompt).await
+            } else {
+                self.launch_from(op, &task, &project, chosen, &prompt, asked.by).await
+            }
+        };
+        let launched = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(launching))
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("the launch of start request {} broke off", asked.id)));
         match launched {
@@ -5353,8 +5555,15 @@ impl Runner {
 
     /// The operations that are written down as under way, or as unknown:
     /// `(op, task)`, oldest first.
+    /// The operations left open, but a Codex run's: a Codex run is not
+    /// settled by Claude Code's lists, and its observations settle it.
     async fn open_ops(db: &NativeDb) -> Result<Vec<(i64, i64)>> {
-        Ok(sqlx::query_as("SELECT id, task_id FROM ops WHERE state IN ('running', 'unknown') ORDER BY id").fetch_all(db.pool()).await?)
+        Ok(sqlx::query_as(
+            "SELECT id, task_id FROM ops WHERE state IN ('running', 'unknown')
+                AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = ops.run_id AND r.runtime = 'codex') ORDER BY id",
+        )
+        .fetch_all(db.pool())
+        .await?)
     }
 
     /// Settle one operation [`Self::reconcile`] found open, under its task's
@@ -6564,6 +6773,115 @@ mod tests {
             assert!(!relevant.is_empty() && relevant.iter().all(|call| call.ends_with(&format!("@{account}"))), "{verb}: {calls:?}");
         }
         assert_eq!(w.fake.rows.lock().unwrap().len(), 1, "the other account's session must survive");
+    }
+
+    fn codex_row(home: &Path) -> crate::native::models::ModelRow {
+        crate::native::models::ModelRow { runtime: "codex".into(), model_name: "gpt-6.2-sol".into(), ..saved_row(home) }
+    }
+
+    fn codex_runner(w: &World, daemons: &Arc<crate::native::codex::fake::FakeDaemons>) -> Runner {
+        w.restarted(Duration::ZERO)
+            .with_models(Arc::new(crate::native::models::FixedModels(vec![codex_row(&w.path("home"))])))
+            .with_codex(daemons.clone() as Arc<dyn crate::native::codex::workers::Daemons>)
+    }
+
+    #[tokio::test]
+    async fn a_codex_start_makes_its_own_worktree_starts_a_checked_thread_and_sends_the_brief() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let runner = codex_runner(&w, &daemons);
+        let started = runner.start_selected(w.task, "Do the thing.", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!((started.code, started.state), ("started", State::Succeeded), "{started:?}");
+        let run = started.run.unwrap();
+        let (name, runtime, worktree, base): (String, String, String, String) =
+            sqlx::query_as("SELECT name_tag, runtime, worktree_path, base_commit FROM runs WHERE id = ?").bind(run).fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(runtime, "codex");
+        let dest = w.path("data/native/worktrees/pilot").join(&name);
+        assert_eq!(PathBuf::from(&worktree), dest);
+        assert_eq!(git(&dest, &["rev-parse", "HEAD"]), base);
+        assert_eq!(git(&dest, &["rev-parse", "--abbrev-ref", "HEAD"]), format!("bhq/{name}"));
+        // The daemon was attested for the worktree, the thread started there, and the brief sent as its first turn.
+        let canonical = dest.canonicalize().unwrap();
+        assert_eq!(daemons.attested.lock().unwrap().as_slice(), std::slice::from_ref(&canonical));
+        let calls = daemons.daemon.with(|s| s.calls.clone());
+        assert_eq!(calls[0], ("thread/start".to_string(), json!({"cwd": canonical, "model": "gpt-6.2-sol"})));
+        assert_eq!(calls[1].0, "turn/start");
+        assert_eq!(calls[1].1["clientUserMessageId"], json!(format!("brief-{name}")));
+        assert!(calls[1].1["input"][0]["text"].as_str().unwrap().starts_with("Do the thing."));
+        assert_eq!(calls[1].1["effort"], "low");
+        let (state, versions): (String, Option<String>) = sqlx::query_as("SELECT dispatch_state, cli_version FROM codex_runs WHERE run_id = ?").bind(run).fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((state.as_str(), versions.as_deref()), ("accepted", Some("0.172.0")));
+        // No Claude Code command was run for it.
+        assert!(w.fake.commands().is_empty(), "{:?}", w.fake.commands());
+        // The user's checkout is untouched.
+        assert_eq!(git(&w.path("user"), &["status", "--porcelain"]), "");
+    }
+
+    #[tokio::test]
+    async fn a_codex_start_that_cannot_attest_its_daemon_leaves_no_worktree_and_no_run() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        *daemons.refuse_ready.lock().unwrap() = Some(("worker_posture", "the worker home's posture drifted".into()));
+        let runner = codex_runner(&w, &daemons);
+        let started = runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!((started.code, started.state), ("worker_posture", State::Failed), "{started:?}");
+        let name: String = w.one("SELECT name_tag FROM runs").await;
+        assert!(!w.path("data/native/worktrees/pilot").join(&name).exists(), "the worktree bot-hq made was left");
+        assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 0);
+        assert_eq!(daemons.daemon.calls_of("thread/start"), 0);
+        // A lost answer to the brief: the start is unknown, never succeeded, and nothing more is sent.
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        daemons.daemon.with(|s| {
+            s.lose.insert("turn/start");
+            s.stale_turns = 1;
+        });
+        let started = codex_runner(&w, &daemons).start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!((started.code, started.state), ("dispatch_uncertain", State::Unknown), "{started:?}");
+        assert_eq!(w.one::<String>("SELECT dispatch_state FROM codex_runs").await, "uncertain");
+        assert_eq!(w.one::<i64>("SELECT count(*) FROM runs WHERE ended_at IS NULL").await, 1, "a run that may be at work was ended");
+    }
+
+    #[tokio::test]
+    async fn a_codex_row_is_refused_by_a_runner_without_worker_daemons() {
+        let w = World::new().await;
+        let runner = w.restarted(Duration::ZERO).with_models(Arc::new(crate::native::models::FixedModels(vec![codex_row(&w.path("home"))])));
+        let refused = runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!((refused.code, refused.state, refused.run), ("model_codex", State::Failed, None));
+        assert!(runner.setup_account(None, Some("builder")).await.unwrap_err().to_string().contains("model_codex"));
+    }
+
+    #[tokio::test]
+    async fn one_limit_holds_for_claude_and_codex_runs_alike() {
+        // A Codex run holds the project's one place: a Claude start finds no room.
+        let w = World::new().await;
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let runner = codex_runner(&w, &daemons);
+        assert_eq!(runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().code, "started");
+        let second = w.new_task(2, "agreed").await;
+        assert_eq!(runner.start(second, "brief", Actor::User).await.unwrap().code, "at_capacity");
+        // A waiting Codex start waits like any other.
+        let third = w.new_task(3, "agreed").await;
+        let waits = runner.start_when(third, "brief", Actor::Controller, saved_selection(), None, WhenBusy::Wait).await.unwrap();
+        assert_eq!(waits.code, "waiting_for_room", "{waits:?}");
+        // A finished task's Codex run holds its place until it is proven at rest.
+        sqlx::query("UPDATE tasks SET status = 'done' WHERE id = ?").bind(w.task).execute(w.db.pool()).await.unwrap();
+        assert_eq!(runner.start(second, "brief", Actor::User).await.unwrap().code, "at_capacity");
+        sqlx::query("UPDATE codex_runs SET rested_at = 'now', active_turn = NULL").execute(w.db.pool()).await.unwrap();
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        assert_ne!(runner.start(second, "brief", Actor::User).await.unwrap().code, "at_capacity");
+
+        // A Claude run holds the one place: a Codex start finds no room.
+        let w = World::new().await;
+        sqlx::query("UPDATE projects_native SET max_running = 1").execute(w.db.pool()).await.unwrap();
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        assert_eq!(w.runner.start(w.task, "brief", Actor::User).await.unwrap().state, State::Succeeded);
+        let second = w.new_task(2, "agreed").await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let refused = codex_runner(&w, &daemons).start_selected(second, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!(refused.code, "at_capacity", "{refused:?}");
+        assert_eq!(daemons.daemon.calls_of("thread/start"), 0);
     }
 
     #[tokio::test]

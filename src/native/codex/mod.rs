@@ -14,4 +14,5 @@ pub mod fake;
 pub mod protocol;
 pub mod runs;
 pub mod rpc;
+pub mod workers;
 pub mod ws;

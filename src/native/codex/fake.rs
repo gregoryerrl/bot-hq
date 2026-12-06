@@ -223,3 +223,72 @@ impl Call for FakeDaemon {
         })
     }
 }
+
+/// The tests' worker homes: every home is served by one [`FakeDaemon`],
+/// whose generation the test sets, and which the test can refuse to attest.
+pub struct FakeDaemons {
+    pub daemon: Arc<FakeDaemon>,
+    pub generation: Arc<Mutex<String>>,
+    /// The refusal `ready` answers with, when set.
+    pub refuse_ready: Mutex<Option<super::daemon::Refusal>>,
+    /// The worktrees `ready` attested, in order.
+    pub attested: Mutex<Vec<std::path::PathBuf>>,
+    fences: super::runs::Fences,
+}
+
+impl Default for FakeDaemons {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeDaemons {
+    pub fn new() -> Self {
+        Self {
+            daemon: Arc::new(FakeDaemon::new()),
+            generation: Arc::new(Mutex::new("100@boot/1.0".into())),
+            refuse_ready: Mutex::new(None),
+            attested: Mutex::new(Vec::new()),
+            fences: Default::default(),
+        }
+    }
+}
+
+struct FakeConn {
+    daemon: Arc<FakeDaemon>,
+    generation: Arc<Mutex<String>>,
+}
+
+impl super::workers::Daemon for FakeConn {
+    fn call(&self) -> &dyn Call {
+        &*self.daemon
+    }
+
+    fn generation_now(&self) -> Result<String, super::daemon::Refusal> {
+        Ok(self.generation.lock().unwrap().clone())
+    }
+
+    fn versions(&self) -> (Option<String>, Option<String>) {
+        (Some("0.172.0".into()), Some("0.172.0".into()))
+    }
+}
+
+impl super::workers::Daemons for FakeDaemons {
+    fn ready<'a>(&'a self, _home: &'a std::path::Path, worktree: &'a std::path::Path) -> BoxFuture<'a, Result<Arc<dyn super::workers::Daemon>, super::daemon::Refusal>> {
+        Box::pin(async move {
+            self.attested.lock().unwrap().push(worktree.to_path_buf());
+            if let Some(refusal) = self.refuse_ready.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            Ok(Arc::new(FakeConn { daemon: self.daemon.clone(), generation: self.generation.clone() }) as Arc<dyn super::workers::Daemon>)
+        })
+    }
+
+    fn open_conn<'a>(&'a self, _home: &'a std::path::Path) -> BoxFuture<'a, Result<Arc<dyn super::workers::Daemon>, super::daemon::Refusal>> {
+        Box::pin(async move { Ok(Arc::new(FakeConn { daemon: self.daemon.clone(), generation: self.generation.clone() }) as Arc<dyn super::workers::Daemon>) })
+    }
+
+    fn fences(&self) -> &super::runs::Fences {
+        &self.fences
+    }
+}
