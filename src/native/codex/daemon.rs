@@ -1,0 +1,819 @@
+//! The worker home, its app-server daemon, and the pilot posture — what is
+//! checked before any brief leaves for a Codex worker (Stage B item 1; the
+//! probe record `stage-b/codex-worker-probe.md` in the project library says
+//! what each check rests on).
+//!
+//! **Attested, never configured.** The posture lives in the worker home's
+//! own `config.toml` (an inline thread profile makes every turn fail, and the
+//! daemon drops `-c` given at its start: probe §2–§3). Nothing here writes
+//! that file, the daemon's settings or its package. The planner reads what
+//! is in force and refuses to send work when any of it differs:
+//! - the home: canonical, the user's, signed in, not a reviewer's or the
+//!   user's own ([`WorkerHome::check`]);
+//! - the daemon: pinned to [`PINNED`] (a `local-` package and no scheduled
+//!   updater, which restarts the daemon under running work: probe §1), its
+//!   versions ([`attest_version`]), the process serving the socket
+//!   ([`Generation`]) and the socket's ownership ([`WorkerHome::socket`]);
+//! - the effective configuration for the task's own worktree, its layers
+//!   included ([`attest_config`]);
+//! - every thread it starts or resumes ([`check_thread`]).
+//!
+//! **Never stopped, restarted or updated here.** `daemon start` is the only
+//! verb that changes anything, and only when `daemon version` says stopped.
+//!
+//! **A daemon's generation** is the process serving the socket: its pid with
+//! the start time and boot the daemon itself records in `daemon.pid`. A
+//! restart or a forced death gives a new one, and work the old one ran may
+//! have survived it unlisted (probe §8), so a changed generation is what
+//! makes a stop or a rest uncertain.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value;
+
+/// The Codex CLI and app-server version the worker is pinned to.
+pub const PINNED: &str = "0.172.0";
+
+/// The permission profile the worker home's `config.toml` defines and makes
+/// the default.
+pub const PROFILE: &str = "bhq-worker";
+
+/// The features the worker home's `config.toml` turns off: the classic
+/// connector's list, plus the in-app chat and dictation, hooks and code mode
+/// (probe §3). Each must read `false` in the effective configuration.
+pub const DISABLED_FEATURES: &[&str] = &[
+    "apps",
+    "browser_annotation_api",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "code_mode",
+    "collaboration_modes",
+    "computer_use",
+    "goals",
+    "hooks",
+    "image_generation",
+    "in_app_browser",
+    "in_app_chat",
+    "in_app_dictation",
+    "in_app_local_automation",
+    "in_app_voice",
+    "memories",
+    "multi_agent",
+    "multi_agent_v2",
+    "plugin_sharing",
+    "plugins",
+    "realtime_conversation",
+    "recommended_plugins",
+    "remote_plugin",
+    "skill_mcp_dependency_install",
+    "tool_suggest",
+    "unbounded_connection_retries",
+    "unified_exec_tty",
+    "workspace_dependencies",
+    "worktrees",
+];
+
+/// The homes a worker must never run in: the user's own and the classic
+/// reviewers', relative to the user's home folder.
+const NOT_A_WORKER_HOME: &[&str] = &[".codex", ".codex-bot-hq", ".claude"];
+
+/// The variables the daemon is started with, from the app's own: the
+/// daemon's processes, and every command a worker runs, inherit them.
+/// Nothing of bot-hq's, no `CODEX_*`/`OPENAI_*`, no SSH agent.
+pub const DAEMON_VARIABLES: &[&str] = &["HOME", "USER", "LOGNAME", "SHELL", "LANG", "PATH", "TMPDIR", "LC_ALL", "LC_CTYPE"];
+
+/// How long a `daemon version` or `daemon start` may take.
+pub const DAEMON_COMMAND_LIMIT: Duration = Duration::from_secs(90);
+
+/// A refusal: a stable code and the reason in words.
+pub type Refusal = (&'static str, String);
+
+fn refuse(code: &'static str, why: impl Into<String>) -> Refusal {
+    (code, why.into())
+}
+
+/// A worker home that passed [`WorkerHome::check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerHome {
+    path: PathBuf,
+}
+
+impl WorkerHome {
+    /// The canonical path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Accept `given` as a worker home: an absolute path that is already
+    /// canonical (a symlink alias of a home is refused, not followed), a
+    /// folder the user owns that nobody else may write, signed in
+    /// (`auth.json` present — never read here), without the classic
+    /// reviewer's `hooks.json`, with a `config.toml`, and none of the
+    /// user's own or the reviewers' homes.
+    pub fn check(given: &Path, user_home: &Path) -> Result<Self, Refusal> {
+        let shown = given.display();
+        if !given.is_absolute() {
+            return Err(refuse("worker_home_relative", format!("the worker home `{shown}` is not an absolute path")));
+        }
+        let canonical = std::fs::canonicalize(given)
+            .map_err(|e| refuse("worker_home_missing", format!("the worker home `{shown}` cannot be read: {e}")))?;
+        if canonical != given {
+            return Err(refuse(
+                "worker_home_alias",
+                format!("the worker home `{shown}` is reached through a link; name it as `{}`", canonical.display()),
+            ));
+        }
+        let user_home = std::fs::canonicalize(user_home).unwrap_or_else(|_| user_home.to_path_buf());
+        if let Some(name) = NOT_A_WORKER_HOME.iter().find(|name| canonical == user_home.join(name)) {
+            return Err(refuse("worker_home_reserved", format!("`~/{name}` is not a worker home")));
+        }
+        private_folder(&canonical, "the worker home", Closed::ToWriting)?;
+        let entry = |name: &str| std::fs::symlink_metadata(canonical.join(name));
+        match entry("auth.json") {
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => return Err(refuse("worker_home_signed_out", format!("the worker home `{shown}` is not signed in"))),
+        }
+        if entry("hooks.json").is_ok() {
+            return Err(refuse(
+                "worker_home_reviewer",
+                format!("the worker home `{shown}` has a `hooks.json`, as a classic reviewer's home does"),
+            ));
+        }
+        match entry("config.toml") {
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => {
+                return Err(refuse(
+                    "worker_home_posture",
+                    format!("the worker home `{shown}` has no `config.toml`, so the worker posture is not in force"),
+                ))
+            }
+        }
+        Ok(Self { path: canonical })
+    }
+
+    /// The daemon package the home runs, checked pinned: `current` names a
+    /// `local-` release in the home's own package folder (a CLI copied and
+    /// pinned by `daemon update --from-cli`) and no scheduled update is set.
+    pub fn check_pinned(&self) -> Result<PathBuf, Refusal> {
+        let packages = self.path.join("packages/app-server-daemon");
+        let current = std::fs::read_link(packages.join("current")).map_err(|e| {
+            refuse("daemon_unpinned", format!("the worker daemon has no selected package (`current`: {e}); pin it with `codex app-server daemon update --from-cli`"))
+        })?;
+        let current = if current.is_absolute() { current } else { packages.join(current) };
+        let release = current.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if current.parent() != Some(packages.join("releases").as_path()) || !release.starts_with("local-") {
+            return Err(refuse(
+                "daemon_unpinned",
+                format!("the worker daemon runs `{}`, not a pinned local package; pin it with `codex app-server daemon update --from-cli`", current.display()),
+            ));
+        }
+        if std::fs::symlink_metadata(packages.join("auto-update-version")).is_ok() {
+            return Err(refuse("daemon_unpinned", "the worker daemon has a scheduled update set (`auto-update-version`)"));
+        }
+        Ok(current)
+    }
+
+    /// The socket to connect to: the home's control link resolved, checked
+    /// to be a socket the user owns that nobody else may open, in a folder
+    /// nobody else may enter. The resolved path is returned, so a link
+    /// changed after the check is not followed.
+    #[cfg(unix)]
+    pub fn socket(&self) -> Result<PathBuf, Refusal> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let control = self.path.join("app-server-control");
+        private_folder(&control, "the daemon's control folder", Closed::ToAll)?;
+        let link = control.join("app-server-control.sock");
+        let target = std::fs::canonicalize(&link)
+            .map_err(|e| refuse("daemon_socket", format!("the daemon's socket `{}` cannot be resolved: {e}", link.display())))?;
+        let meta = std::fs::metadata(&target)
+            .map_err(|e| refuse("daemon_socket", format!("the daemon's socket `{}` cannot be read: {e}", target.display())))?;
+        if !meta.file_type().is_socket() || meta.uid() != current_uid() || meta.mode() & 0o077 != 0 {
+            return Err(refuse(
+                "daemon_socket",
+                format!("`{}` is not a socket that only the user owns and opens", target.display()),
+            ));
+        }
+        let parent = target.parent().unwrap_or(Path::new("/"));
+        private_folder(parent, "the daemon's socket folder", Closed::ToAll)?;
+        Ok(target)
+    }
+
+    /// The daemon's own record of the process serving the socket.
+    pub fn generation(&self) -> Result<Generation, Refusal> {
+        let file = self.path.join("app-server-daemon/daemon.pid");
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| refuse("daemon_generation", format!("`{}` cannot be read: {e}", file.display())))?;
+        Generation::parse(&text).ok_or_else(|| refuse("daemon_generation", format!("`{}` is not the daemon's pid record", file.display())))
+    }
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: getuid(2) cannot fail.
+    unsafe { libc::getuid() }
+}
+
+/// Who besides the user may do nothing with a folder.
+#[derive(Clone, Copy)]
+enum Closed {
+    /// Nobody else may write (the home: `0o022` clear).
+    ToWriting,
+    /// Nobody else may open (the socket's folders: `0o077` clear).
+    ToAll,
+}
+
+/// A real folder (not a link) the user owns, closed to everyone else as
+/// `closed` says.
+#[cfg(unix)]
+fn private_folder(path: &Path, what: &str, closed: Closed) -> Result<(), Refusal> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| refuse("worker_home_private", format!("{what} `{}` cannot be read: {e}", path.display())))?;
+    let (open_bits, may) = match closed {
+        Closed::ToWriting => (0o022, "write"),
+        Closed::ToAll => (0o077, "open"),
+    };
+    if !meta.file_type().is_dir() || meta.uid() != current_uid() || meta.mode() & open_bits != 0 {
+        return Err(refuse("worker_home_private", format!("{what} `{}` is not a folder only the user may {may}", path.display())));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn private_folder(path: &Path, what: &str, _closed: Closed) -> Result<(), Refusal> {
+    Err(refuse("worker_unsupported", format!("{what} `{}`: Codex workers run on macOS only", path.display())))
+}
+
+/// The process serving a daemon's socket, as the daemon records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generation {
+    pub pid: u32,
+    /// The boot, the start second and microsecond: a pid reused after the
+    /// daemon is gone is a different generation.
+    pub identity: String,
+}
+
+impl Generation {
+    /// Read `daemon.pid` (`{"pid", "processIdentity": {"bootId",
+    /// "startSeconds", "startMicroseconds", …}, …}`, 0.172.0).
+    pub fn parse(text: &str) -> Option<Self> {
+        let record: Value = serde_json::from_str(text).ok()?;
+        let pid = u32::try_from(record.get("pid")?.as_u64()?).ok()?;
+        let identity = record.get("processIdentity")?;
+        let boot = identity.get("bootId")?.as_str()?;
+        let seconds = identity.get("startSeconds")?.as_u64()?;
+        let micros = identity.get("startMicroseconds")?.as_u64()?;
+        Some(Self { pid, identity: format!("{boot}/{seconds}.{micros:06}") })
+    }
+
+    /// The form a run keeps (`codex_runs.daemon_generation`).
+    pub fn key(&self) -> String {
+        format!("{}@{}", self.pid, self.identity)
+    }
+}
+
+/// What `codex app-server daemon version` (or `start`) answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonVersion {
+    pub status: String,
+    pub cli: Option<String>,
+    pub managed: Option<String>,
+    pub app_server: Option<String>,
+}
+
+impl DaemonVersion {
+    /// The JSON line the command ends with (log lines may come before it).
+    pub fn parse(stdout: &str) -> Option<Self> {
+        let line = stdout.lines().rev().map(str::trim).find(|line| line.starts_with('{') && line.contains("\"status\""))?;
+        let value: Value = serde_json::from_str(line).ok()?;
+        let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+        Some(Self { status: text("status")?, cli: text("cliVersion"), managed: text("managedCodexVersion"), app_server: text("appServerVersion") })
+    }
+
+    /// Whether the daemon is serving (`running`, or just `started`).
+    pub fn serving(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "started" | "alreadyRunning")
+    }
+}
+
+/// The daemon is serving, and the CLI, the selected package and the server
+/// all run [`PINNED`].
+pub fn attest_version(version: &DaemonVersion) -> Result<(), Refusal> {
+    if !version.serving() {
+        return Err(refuse("daemon_down", format!("the worker daemon is `{}`", version.status)));
+    }
+    for (what, value) in [("CLI", &version.cli), ("selected package", &version.managed), ("app server", &version.app_server)] {
+        if value.as_deref() != Some(PINNED) {
+            return Err(refuse(
+                "daemon_version",
+                format!("the worker daemon's {what} is {}, not the pinned {PINNED}", value.as_deref().unwrap_or("unknown")),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `codex app-server daemon <verb>` command for a worker home: the
+/// program, its arguments and its whole environment (the app's
+/// [`DAEMON_VARIABLES`] and `CODEX_HOME`, nothing else).
+pub fn daemon_command(
+    program: &OsString,
+    home: &WorkerHome,
+    verb: &str,
+    app_env: impl IntoIterator<Item = (OsString, OsString)>,
+) -> (OsString, Vec<OsString>, Vec<(OsString, OsString)>) {
+    let mut env: Vec<(OsString, OsString)> = app_env
+        .into_iter()
+        .filter(|(name, _)| name.to_str().is_some_and(|name| DAEMON_VARIABLES.contains(&name)))
+        .collect();
+    env.push(("CODEX_HOME".into(), home.path().as_os_str().to_owned()));
+    let args = ["app-server", "daemon", verb].into_iter().map(OsString::from).collect();
+    (program.clone(), args, env)
+}
+
+/// Run a daemon command, bounded. Its own process group; killed at the limit.
+pub async fn run_daemon_command(command: (OsString, Vec<OsString>, Vec<(OsString, OsString)>)) -> Result<String, Refusal> {
+    let (program, args, env) = command;
+    let mut cmd = crate::process::tokio_command(&program);
+    cmd.args(&args).env_clear().envs(env).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let shown = format!("{} {}", Path::new(&program).display(), args.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "));
+    let output = tokio::time::timeout(DAEMON_COMMAND_LIMIT, cmd.output())
+        .await
+        .map_err(|_| refuse("daemon_command", format!("`{shown}` did not end within {DAEMON_COMMAND_LIMIT:?}")))?
+        .map_err(|e| refuse("daemon_command", format!("`{shown}` could not be run: {e}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() || DaemonVersion::parse(&stdout).is_some() {
+        return Ok(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+    Err(refuse("daemon_command", format!("`{shown}` failed ({}): {last}", output.status)))
+}
+
+/// The worker daemon serving, at the pinned version: `daemon version`, and
+/// `daemon start` only when it is not serving. A stopped daemon's `version`
+/// fails with no JSON (its socket is gone: measured on 0.172.0), which reads
+/// as not serving. Never `restart`, `stop` or `update`.
+pub async fn ensure_serving(
+    program: &OsString,
+    home: &WorkerHome,
+    app_env: &[(OsString, OsString)],
+) -> Result<DaemonVersion, Refusal> {
+    home.check_pinned()?;
+    let ask = |verb: &'static str| run_daemon_command(daemon_command(program, home, verb, app_env.iter().cloned()));
+    let asked = ask("version").await.ok().and_then(|out| DaemonVersion::parse(&out));
+    let version = match asked {
+        Some(version) if version.serving() => version,
+        _ => {
+            let out = ask("start").await?;
+            DaemonVersion::parse(&out)
+                .ok_or_else(|| refuse("daemon_command", "`daemon start` gave no status line"))?
+        }
+    };
+    attest_version(&version)?;
+    Ok(version)
+}
+
+/// The effective configuration `config/read` (with `includeLayers` and the
+/// task's worktree as `cwd`) reports is the worker posture: approval never,
+/// the [`PROFILE`] profile as the default with its read and write roots
+/// (everything denied, the minimal system paths readable, the workspace
+/// writable), no web search, no project docs, no login shell, no update
+/// check, no agents or memories, the core environment only, no MCP server,
+/// every [`DISABLED_FEATURES`] off — and it all comes from the worker home's
+/// own `config.toml` and the system's, never a project layer.
+pub fn attest_config(read: &Value, home: &WorkerHome) -> Result<(), Refusal> {
+    let config = read.get("config").ok_or_else(|| refuse("worker_posture", "`config/read` returned no configuration"))?;
+    let at = |path: &str| path.split('.').try_fold(config, |value, key| value.get(key));
+    let expect = |path: &str, wanted: Value| -> Result<(), Refusal> {
+        let found = at(path).cloned().unwrap_or(Value::Null);
+        if found != wanted {
+            return Err(refuse("worker_posture", format!("the worker home's `{path}` is {found}, not {wanted}")));
+        }
+        Ok(())
+    };
+    use serde_json::json;
+    expect("approval_policy", json!("never"))?;
+    expect("default_permissions", json!(PROFILE))?;
+    expect("web_search", json!("disabled"))?;
+    expect("project_doc_max_bytes", json!(0))?;
+    expect("allow_login_shell", json!(false))?;
+    expect("check_for_update_on_startup", json!(false))?;
+    expect("agents.enabled", json!(false))?;
+    expect("memories.generate_memories", json!(false))?;
+    expect("memories.use_memories", json!(false))?;
+    expect("shell_environment_policy.inherit", json!("core"))?;
+    let profile = config
+        .get("permissions")
+        .and_then(|p| p.get(PROFILE))
+        .ok_or_else(|| refuse("worker_posture", format!("the worker home defines no `{PROFILE}` permission profile")))?;
+    let filesystem = profile.get("filesystem").cloned().unwrap_or(Value::Null);
+    let wanted_fs = [(":root", json!("deny")), (":minimal", json!("read")), (":workspace_roots", json!({".": "write"}))];
+    for (key, wanted) in &wanted_fs {
+        if filesystem.get(key) != Some(wanted) {
+            return Err(refuse("worker_posture", format!("the `{PROFILE}` profile's `{key}` is not {wanted}")));
+        }
+    }
+    let extra: Vec<&str> = filesystem
+        .as_object()
+        .map(|roots| roots.iter().filter(|(k, v)| !v.is_null() && !wanted_fs.iter().any(|(w, _)| w == k)).map(|(k, _)| k.as_str()).collect())
+        .unwrap_or_default();
+    if !extra.is_empty() {
+        return Err(refuse("worker_posture", format!("the `{PROFILE}` profile grants more paths: {}", extra.join(", "))));
+    }
+    for key in ["extends", "workspace_roots", "network", "credentials"] {
+        if profile.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(refuse("worker_posture", format!("the `{PROFILE}` profile sets `{key}`")));
+        }
+    }
+    if config.get("mcp_servers").and_then(Value::as_object).is_some_and(|servers| !servers.is_empty()) {
+        return Err(refuse("worker_posture", "the worker home names an MCP server"));
+    }
+    for feature in DISABLED_FEATURES {
+        expect(&format!("features.{feature}"), json!(false))?;
+    }
+    let own = home.path().join("config.toml");
+    let layers = read.get("layers").and_then(Value::as_array).ok_or_else(|| refuse("worker_posture", "`config/read` listed no layers"))?;
+    for layer in layers {
+        let name = layer.get("name").cloned().unwrap_or(Value::Null);
+        let kind = name.get("type").and_then(Value::as_str).unwrap_or("unknown");
+        let file = name.get("file").and_then(Value::as_str).map(Path::new);
+        let allowed = match kind {
+            "user" => file == Some(own.as_path()),
+            "system" => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(refuse("worker_posture", format!("a `{kind}` configuration layer is in force for the worker: {name}")));
+        }
+    }
+    Ok(())
+}
+
+/// The connection's opening reached this home's daemon, signed in with a
+/// ChatGPT account: `initialize` names the home as its `codexHome`, and
+/// `account/read` says `chatgpt`.
+pub fn attest_opening(initialized: &Value, account: &Value, home: &WorkerHome) -> Result<(), Refusal> {
+    let codex_home = initialized.get("codexHome").and_then(Value::as_str).map(Path::new);
+    if codex_home != Some(home.path()) {
+        return Err(refuse(
+            "worker_daemon_home",
+            format!("the daemon serves `{}`, not the worker home", codex_home.map_or("an unnamed home".into(), |p| p.display().to_string())),
+        ));
+    }
+    let kind = account.get("account").and_then(|a| a.get("type")).and_then(Value::as_str);
+    if kind != Some("chatgpt") {
+        return Err(refuse("worker_home_signed_out", format!("the worker home's account is {}, not a ChatGPT sign-in", kind.unwrap_or("none"))));
+    }
+    Ok(())
+}
+
+/// A started or resumed thread runs as asked: in `worktree`, approval never,
+/// under [`PROFILE`] with workspace writes only, no network, no `/tmp` and
+/// no `$TMPDIR`, no extra writable root.
+pub fn check_thread(started: &Value, worktree: &Path) -> Result<String, Refusal> {
+    use serde_json::json;
+    let thread_id = started
+        .get("thread")
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| refuse("worker_thread", "the daemon named no thread"))?;
+    let mismatch = |what: &str, found: &Value| refuse("worker_thread", format!("thread {thread_id}: {what} is {found}"));
+    let cwd = started.get("cwd").cloned().unwrap_or(Value::Null);
+    if cwd.as_str().map(Path::new) != Some(worktree) {
+        return Err(mismatch("the working folder", &cwd));
+    }
+    let approval = started.get("approvalPolicy").cloned().unwrap_or(Value::Null);
+    if approval != json!("never") {
+        return Err(mismatch("the approval policy", &approval));
+    }
+    let profile = started.get("activePermissionProfile").and_then(|p| p.get("id")).cloned().unwrap_or(Value::Null);
+    if profile != json!(PROFILE) {
+        return Err(mismatch("the permission profile", &profile));
+    }
+    let sandbox = started.get("sandbox").cloned().unwrap_or(Value::Null);
+    let wanted = [
+        ("type", json!("workspaceWrite")),
+        ("networkAccess", json!(false)),
+        ("excludeSlashTmp", json!(true)),
+        ("excludeTmpdirEnvVar", json!(true)),
+        ("writableRoots", json!([])),
+    ];
+    for (key, value) in wanted {
+        if sandbox.get(key) != Some(&value) {
+            return Err(mismatch(&format!("the sandbox's `{key}`"), &sandbox.get(key).cloned().unwrap_or(Value::Null)));
+        }
+    }
+    Ok(thread_id.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[cfg(unix)]
+    fn private_dir(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A signed-in worker home with its posture file, canonical.
+    fn home_in(root: &Path) -> PathBuf {
+        let home = std::fs::canonicalize(root).unwrap().join("worker");
+        #[cfg(unix)]
+        private_dir(&home, 0o700);
+        std::fs::write(home.join("auth.json"), "{}").unwrap();
+        std::fs::write(home.join("config.toml"), "").unwrap();
+        home
+    }
+
+    #[test]
+    fn a_signed_in_canonical_private_home_is_accepted() {
+        let root = tempfile::tempdir().unwrap();
+        let home = home_in(root.path());
+        assert_eq!(WorkerHome::check(&home, root.path()).unwrap().path(), home);
+    }
+
+    #[test]
+    fn a_home_is_refused_for_each_thing_it_lacks_or_has() {
+        let root = tempfile::tempdir().unwrap();
+        let home = home_in(root.path());
+        let code = |path: &Path| WorkerHome::check(path, root.path()).unwrap_err().0;
+        assert_eq!(code(Path::new("worker")), "worker_home_relative");
+        assert_eq!(code(&home.join("missing")), "worker_home_missing");
+        #[cfg(unix)]
+        {
+            let alias = std::fs::canonicalize(root.path()).unwrap().join("alias");
+            std::os::unix::fs::symlink(&home, &alias).unwrap();
+            assert_eq!(code(&alias), "worker_home_alias");
+        }
+        std::fs::write(home.join("hooks.json"), "{}").unwrap();
+        assert_eq!(code(&home), "worker_home_reviewer");
+        std::fs::remove_file(home.join("hooks.json")).unwrap();
+        std::fs::remove_file(home.join("config.toml")).unwrap();
+        assert_eq!(code(&home), "worker_home_posture");
+        std::fs::remove_file(home.join("auth.json")).unwrap();
+        assert_eq!(code(&home), "worker_home_signed_out");
+    }
+
+    #[test]
+    fn the_users_own_and_the_reviewers_homes_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let user_home = std::fs::canonicalize(root.path()).unwrap();
+        for name in NOT_A_WORKER_HOME {
+            let home = user_home.join(name);
+            #[cfg(unix)]
+            private_dir(&home, 0o700);
+            std::fs::write(home.join("auth.json"), "{}").unwrap();
+            std::fs::write(home.join("config.toml"), "").unwrap();
+            assert_eq!(WorkerHome::check(&home, &user_home).unwrap_err().0, "worker_home_reserved", "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_others_can_write_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let home = home_in(root.path());
+        private_dir(&home, 0o777);
+        assert_eq!(WorkerHome::check(&home, root.path()).unwrap_err().0, "worker_home_private");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_local_package_with_no_scheduled_update_is_pinned() {
+        let root = tempfile::tempdir().unwrap();
+        let home = WorkerHome::check(&home_in(root.path()), root.path()).unwrap();
+        let packages = home.path().join("packages/app-server-daemon");
+        let releases = packages.join("releases");
+        std::fs::create_dir_all(releases.join("local-abc-aarch64-apple-darwin")).unwrap();
+        std::fs::create_dir_all(releases.join("0.174.0-aarch64-apple-darwin")).unwrap();
+        assert_eq!(home.check_pinned().unwrap_err().0, "daemon_unpinned", "no selection");
+        std::os::unix::fs::symlink(releases.join("0.174.0-aarch64-apple-darwin"), packages.join("current")).unwrap();
+        assert_eq!(home.check_pinned().unwrap_err().0, "daemon_unpinned", "a production release");
+        std::fs::remove_file(packages.join("current")).unwrap();
+        std::os::unix::fs::symlink(releases.join("local-abc-aarch64-apple-darwin"), packages.join("current")).unwrap();
+        assert_eq!(home.check_pinned().unwrap(), releases.join("local-abc-aarch64-apple-darwin"));
+        std::fs::write(packages.join("auto-update-version"), "0.174.0-aarch64-apple-darwin").unwrap();
+        assert_eq!(home.check_pinned().unwrap_err().0, "daemon_unpinned", "a scheduled update");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_socket_must_be_private_and_is_returned_resolved() {
+        let root = tempfile::tempdir().unwrap();
+        let home = WorkerHome::check(&home_in(root.path()), root.path()).unwrap();
+        let control = home.path().join("app-server-control");
+        private_dir(&control, 0o700);
+        let elsewhere = std::fs::canonicalize(root.path()).unwrap().join("daemon-501");
+        private_dir(&elsewhere, 0o700);
+        let target = elsewhere.join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&target).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::os::unix::fs::symlink(&target, control.join("app-server-control.sock")).unwrap();
+        assert_eq!(home.socket().unwrap(), target);
+        private_dir(&elsewhere, 0o755);
+        assert_eq!(home.socket().unwrap_err().0, "worker_home_private", "a socket folder others can enter");
+        private_dir(&elsewhere, 0o700);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
+        }
+        assert_eq!(home.socket().unwrap_err().0, "daemon_socket", "a socket others can open");
+    }
+
+    #[test]
+    fn the_generation_is_the_pid_with_its_boot_and_start() {
+        let record = r#"{"pid":10726,"processStartTime":"Sun Dec  6 18:39:50 2026","processIdentity":{"bootId":"49E4","uniqueId":22660000,"startSeconds":1796553590,"startMicroseconds":144313},"executableIdentity":{"digest":[1,2]}}"#;
+        let generation = Generation::parse(record).unwrap();
+        assert_eq!(generation.key(), "10726@49E4/1796553590.144313");
+        let restarted = record.replace("1796553590", "1796553700");
+        assert_ne!(Generation::parse(&restarted).unwrap(), generation, "same pid, another start");
+        assert!(Generation::parse(r#"{"pid":1}"#).is_none());
+    }
+
+    #[test]
+    fn the_version_is_read_from_the_last_json_line_and_must_be_pinned() {
+        let started = "{\"timestampMs\":1,\"stage\":\"pid_write\"}\n{\"status\":\"started\",\"cliVersion\":\"0.172.0\",\"managedCodexVersion\":\"0.172.0\",\"appServerVersion\":\"0.172.0\"}\n";
+        let version = DaemonVersion::parse(started).unwrap();
+        assert!(attest_version(&version).is_ok());
+        let drifted = started.replace("\"appServerVersion\":\"0.172.0\"", "\"appServerVersion\":\"0.174.0\"");
+        assert_eq!(attest_version(&DaemonVersion::parse(&drifted).unwrap()).unwrap_err().0, "daemon_version");
+        let stopped = DaemonVersion::parse("{\"status\":\"stopped\",\"cliVersion\":\"0.172.0\"}").unwrap();
+        assert_eq!(attest_version(&stopped).unwrap_err().0, "daemon_down");
+        assert!(DaemonVersion::parse("failed to connect").is_none());
+    }
+
+    #[test]
+    fn the_daemon_command_carries_only_the_kept_variables_and_its_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = WorkerHome::check(&home_in(root.path()), root.path()).unwrap();
+        let app = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/Users/u"),
+            ("CODEX_HOME", "/Users/u/.codex"),
+            ("OPENAI_API_KEY", "x"),
+            ("BOT_HQ_MCP_TOKEN", "x"),
+            ("SSH_AUTH_SOCK", "/tmp/agent"),
+            ("TMPDIR", "/var/t/"),
+        ]
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let (program, args, env) = daemon_command(&"codex".into(), &home, "version", app);
+        assert_eq!(program, "codex");
+        assert_eq!(args, ["app-server", "daemon", "version"]);
+        let names: Vec<_> = env.iter().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["PATH", "HOME", "TMPDIR", "CODEX_HOME"]);
+        assert_eq!(env.last().unwrap().1, home.path().as_os_str());
+    }
+
+    /// `config/read` as the pinned daemon answered it for the worker home on
+    /// 2026-12-06 (trimmed to what is checked).
+    fn measured_config(home: &Path) -> Value {
+        let mut features = serde_json::Map::new();
+        for feature in DISABLED_FEATURES {
+            features.insert((*feature).into(), json!(false));
+        }
+        features.insert("mentions_v2".into(), json!(true));
+        json!({
+            "config": {
+                "approval_policy": "never",
+                "default_permissions": "bhq-worker",
+                "permissions": {"bhq-worker": {"description": "d", "extends": null, "workspace_roots": null,
+                    "filesystem": {"glob_scan_max_depth": null, ":minimal": "read", ":root": "deny", ":workspace_roots": {".": "write"}},
+                    "network": null, "credentials": null}},
+                "web_search": "disabled",
+                "project_doc_max_bytes": 0,
+                "allow_login_shell": false,
+                "check_for_update_on_startup": false,
+                "agents": {"enabled": false},
+                "memories": {"generate_memories": false, "use_memories": false},
+                "shell_environment_policy": {"inherit": "core"},
+                "mcp_servers": {},
+                "features": features,
+            },
+            "layers": [
+                {"name": {"type": "user", "file": home.join("config.toml"), "profile": null}, "version": "sha256:1"},
+                {"name": {"type": "system", "file": "/etc/codex/config.toml"}, "version": "sha256:2"},
+            ],
+        })
+    }
+
+    #[test]
+    fn the_measured_posture_is_attested_and_each_drift_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let home = WorkerHome::check(&home_in(root.path()), root.path()).unwrap();
+        let good = measured_config(home.path());
+        assert!(attest_config(&good, &home).is_ok());
+        type Drift = Box<dyn Fn(&mut Value)>;
+        let drifts: Vec<(&str, Drift)> = vec![
+            ("approval", Box::new(|c| c["config"]["approval_policy"] = json!("on-request"))),
+            ("profile", Box::new(|c| c["config"]["default_permissions"] = json!(":workspace"))),
+            ("read root", Box::new(|c| c["config"]["permissions"]["bhq-worker"]["filesystem"][":root"] = json!("read"))),
+            ("extra root", Box::new(|c| c["config"]["permissions"]["bhq-worker"]["filesystem"]["/Users"] = json!("read"))),
+            ("network", Box::new(|c| c["config"]["permissions"]["bhq-worker"]["network"] = json!({"enabled": true}))),
+            ("web", Box::new(|c| c["config"]["web_search"] = json!("live"))),
+            ("feature", Box::new(|c| c["config"]["features"]["hooks"] = json!(true))),
+            ("feature unset", Box::new(|c| c["config"]["features"].as_object_mut().unwrap().remove("plugins").map(|_| ()).unwrap())),
+            ("mcp", Box::new(|c| c["config"]["mcp_servers"] = json!({"x": {}}))),
+            ("environment", Box::new(|c| c["config"]["shell_environment_policy"]["inherit"] = json!("all"))),
+            ("project layer", Box::new(|c| c["layers"].as_array_mut().unwrap().push(json!({"name": {"type": "project", "dotCodexFolder": "/w/.codex"}})))),
+            ("another user file", Box::new(|c| c["layers"][0]["name"]["file"] = json!("/Users/u/.codex/config.toml"))),
+        ];
+        for (what, drift) in drifts {
+            let mut read = good.clone();
+            drift(&mut read);
+            assert_eq!(attest_config(&read, &home).unwrap_err().0, "worker_posture", "{what}");
+        }
+    }
+
+    /// `thread/start` as the pinned daemon answered it (probe §3).
+    fn measured_thread(cwd: &str) -> Value {
+        json!({
+            "thread": {"id": "01a24af0-668d-7c00-be46-7496f70dcfe3"},
+            "approvalPolicy": "never",
+            "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": false, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true},
+            "permissionProfile": null,
+            "activePermissionProfile": {"id": "bhq-worker", "extends": null},
+            "model": "gpt-6.2-sol",
+            "cwd": cwd,
+        })
+    }
+
+    #[test]
+    fn the_opening_must_name_this_home_and_a_chatgpt_account() {
+        let root = tempfile::tempdir().unwrap();
+        let home = WorkerHome::check(&home_in(root.path()), root.path()).unwrap();
+        let init = json!({"codexHome": home.path(), "platformOs": "macos"});
+        let account = json!({"account": {"type": "chatgpt", "planType": "pro"}, "requiresOpenaiAuth": true});
+        assert!(attest_opening(&init, &account, &home).is_ok());
+        assert_eq!(attest_opening(&json!({"codexHome": "/Users/u/.codex"}), &account, &home).unwrap_err().0, "worker_daemon_home");
+        assert_eq!(attest_opening(&init, &json!({"account": {"type": "apiKey"}}), &home).unwrap_err().0, "worker_home_signed_out");
+        assert_eq!(attest_opening(&init, &json!({"account": null}), &home).unwrap_err().0, "worker_home_signed_out");
+    }
+
+    #[test]
+    fn a_thread_is_checked_against_the_posture_and_its_worktree() {
+        let wt = Path::new("/w/t");
+        assert_eq!(check_thread(&measured_thread("/w/t"), wt).unwrap(), "01a24af0-668d-7c00-be46-7496f70dcfe3");
+        assert_eq!(check_thread(&measured_thread("/w/other"), wt).unwrap_err().0, "worker_thread");
+        for (key, value) in [
+            ("approvalPolicy", json!("on-request")),
+            ("activePermissionProfile", json!({"id": ":workspace"})),
+            ("sandbox", json!({"type": "dangerFullAccess"})),
+        ] {
+            let mut started = measured_thread("/w/t");
+            started[key] = value;
+            assert_eq!(check_thread(&started, wt).unwrap_err().0, "worker_thread", "{key}");
+        }
+        for (key, value) in [("networkAccess", json!(true)), ("excludeSlashTmp", json!(false)), ("writableRoots", json!(["/tmp"]))] {
+            let mut started = measured_thread("/w/t");
+            started["sandbox"][key] = value;
+            assert_eq!(check_thread(&started, wt).unwrap_err().0, "worker_thread", "sandbox {key}");
+        }
+    }
+
+    /// Against a real worker home, with no model turn: the home, the pin,
+    /// the daemon's versions (started if stopped), the socket, the
+    /// generation, the opening, the effective posture for `worktree`, and one
+    /// `thread/start` checked then unsubscribed. Run by hand:
+    /// `BHQ_CODEX_WORKER_HOME=<home> BHQ_CODEX_WORKTREE=<folder> cargo test
+    /// --lib native::codex::daemon::tests::live -- --ignored --nocapture`.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "needs a signed-in, pinned worker home"]
+    async fn live_attestation_of_a_real_worker_home() {
+        let given = PathBuf::from(std::env::var("BHQ_CODEX_WORKER_HOME").expect("BHQ_CODEX_WORKER_HOME"));
+        let worktree = std::fs::canonicalize(std::env::var("BHQ_CODEX_WORKTREE").expect("BHQ_CODEX_WORKTREE")).unwrap();
+        let user_home = PathBuf::from(std::env::var("HOME").unwrap());
+        let home = WorkerHome::check(&given, &user_home).unwrap();
+        println!("package {}", home.check_pinned().unwrap().display());
+        let app_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let version = ensure_serving(&"codex".into(), &home, &app_env).await.unwrap();
+        println!("version {version:?}");
+        let socket = home.socket().unwrap();
+        let generation = home.generation().unwrap();
+        println!("socket {} generation {}", socket.display(), generation.key());
+        let (client, _incoming) = super::super::rpc::Client::connect(&socket).await.unwrap();
+        let init = client.initialize("live-test").await.unwrap();
+        let account = client.request("account/read", json!({})).await.unwrap();
+        attest_opening(&init, &account, &home).unwrap();
+        let config = client.request("config/read", json!({"cwd": worktree, "includeLayers": true})).await.unwrap();
+        attest_config(&config, &home).unwrap();
+        let started = client.request("thread/start", json!({"cwd": worktree, "model": "gpt-6.2-sol"})).await.unwrap();
+        let thread = check_thread(&started, &worktree).unwrap();
+        println!("thread {thread} checked");
+        let left = client.request("thread/unsubscribe", json!({"threadId": thread})).await.unwrap();
+        println!("unsubscribe {left}");
+        assert_eq!(home.generation().unwrap(), generation, "the daemon was not replaced meanwhile");
+    }
+}
