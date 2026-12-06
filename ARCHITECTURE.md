@@ -1241,9 +1241,12 @@ starts that session, at most once a minute per SESSION (however many of its
 watches ended) for 30 minutes after the newest such ending: the pass checks
 the rows, the grant and Pause, and `AppState::ensure_session_started_rechecked`
 reads what owed the start again once it holds the spawn gate and the session's
-lifecycle lock (`dormant_start_owed`), so an unwatch, an ack or a revoked grant
-while it queued starts nothing. The boot respawn counts an undelivered ending
-as attention.
+lifecycle lock (`SignalingBridge::dormant_start_recheck`: the rows, the grant,
+no Pause), so an unwatch, an ack, a revoked grant or a Pause while it queued
+starts nothing. The boot respawn counts an undelivered ending as attention: a
+session owed only by conditions' endings starts through the same recheck
+(`sessions_with_pending_event_attention_watch` tells the two apart), one with
+an event watch's attention as before.
 
 **A halt held for one watch** (`hold_for`, B3.2). `halt` / `mark_awaiting_user`
 with `hold_for: <request_id>` declare the halt and its hold in one statement

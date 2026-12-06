@@ -680,22 +680,37 @@ impl SignalingBridge {
                 }
                 starts.insert(session.clone(), std::time::Instant::now());
             }
-            if dormant_start_owed(storage, &session, &watches).await.is_err() {
+            if self.dormant_start_still_owed(storage, &session, &watches).await.is_err() {
                 continue;
             }
-            let paused = self.session_activity.lock().await.get(&session).and_then(Weak::upgrade).is_some_and(|t| t.holds_wakes());
-            if paused {
-                continue;
-            }
-            let (store, sid, ids) = (storage.clone(), session.clone(), watches.clone());
-            let recheck = move || -> futures::future::BoxFuture<'static, Result<()>> {
-                let (store, sid, ids) = (store.clone(), sid.clone(), ids.clone());
-                Box::pin(async move { dormant_start_owed(&store, &sid, &ids).await })
-            };
+            let recheck = self.dormant_start_recheck(storage, &session, &watches);
             match core.ensure_session_started_rechecked(&session, &recheck).await {
                 Ok(()) => tracing::info!(session_id = %session, watches = watches.len(), "started a dormant controller for its conditions' endings"),
                 Err(e) => tracing::warn!(session_id = %session, ?e, "a dormant controller did not start for its conditions' endings; tried again later"),
             }
+        }
+    }
+}
+
+impl SignalingBridge {
+    /// [`dormant_start_owed`] and no Pause (or other wake hold) on the
+    /// session — read at the decision and again under the start's locks.
+    pub(crate) async fn dormant_start_still_owed(&self, storage: &Storage, session: &str, watches: &[(i64, String)]) -> Result<()> {
+        let held = self.session_activity.lock().await.get(session).and_then(Weak::upgrade).is_some_and(|t| t.holds_wakes());
+        anyhow::ensure!(!held, "session {session} is paused; a condition's ending does not start it");
+        dormant_start_owed(storage, session, watches).await
+    }
+
+    /// The recheck a dormant start runs once it holds the spawn gate and the
+    /// session's lifecycle lock (the pass's and the boot scan's alike).
+    pub(crate) fn dormant_start_recheck(&self, storage: &Storage, session: &str, watches: &[(i64, String)]) -> impl Fn() -> BoxFuture<'static, Result<()>> + Send + Sync + 'static {
+        let (me, store, sid, ids) = (self.me.clone(), storage.clone(), session.to_string(), watches.to_vec());
+        move || -> BoxFuture<'static, Result<()>> {
+            let (me, store, sid, ids) = (me.clone(), store.clone(), sid.clone(), ids.clone());
+            Box::pin(async move {
+                let bridge = me.upgrade().context("the bridge is gone")?;
+                bridge.dormant_start_still_owed(&store, &sid, &ids).await
+            })
         }
     }
 }
@@ -841,6 +856,11 @@ pub(crate) mod tests {
         Rig { bridge, storage, rx, tracker, probe, actor, repo, proof }
     }
 
+    /// An absolute path under the fixture's root, on every platform.
+    pub(crate) fn under(r: &Rig, rel: &str) -> String {
+        Path::new(&r.repo).join(rel).display().to_string()
+    }
+
     pub(crate) async fn rig() -> Rig {
         rig_on(Storage::memory().await.unwrap(), true).await
     }
@@ -936,27 +956,27 @@ pub(crate) mod tests {
         assert!(moved.detail.as_deref().unwrap().ends_with("moved: aaa -> bbb"), "{moved:?}");
 
         // path: exists / gone / changed.
-        let file = "/nowhere/report.md";
-        register(&r, "exists", json!({"kind": "path", "path": file, "until": "exists"}), &deadline, Some(30), true).await.unwrap();
-        r.probe.stats.lock().unwrap().insert("/nowhere/kept".into(), Stat { exists: true, size: Some(4), mtime_ns: Some(1) });
-        register(&r, "gone", json!({"kind": "path", "path": "/nowhere/kept", "until": "gone"}), &deadline, Some(30), true).await.unwrap();
-        register(&r, "changed", json!({"kind": "path", "path": "/nowhere/kept", "until": "changed"}), &deadline, Some(30), true).await.unwrap();
+        let (file, kept) = (under(&r, "nowhere/report.md"), under(&r, "nowhere/kept"));
+        register(&r, "exists", json!({"kind": "path", "path": &file, "until": "exists"}), &deadline, Some(30), true).await.unwrap();
+        r.probe.stats.lock().unwrap().insert(kept.clone(), Stat { exists: true, size: Some(4), mtime_ns: Some(1) });
+        register(&r, "gone", json!({"kind": "path", "path": &kept, "until": "gone"}), &deadline, Some(30), true).await.unwrap();
+        register(&r, "changed", json!({"kind": "path", "path": &kept, "until": "changed"}), &deadline, Some(30), true).await.unwrap();
         shift(&r, 31);
         r.bridge.run_condition_pass().await;
         assert!(!endings(&r).await.iter().any(|e| ["condition:exists", "condition:gone", "condition:changed"].contains(&e.session_id.as_str())));
-        r.probe.stats.lock().unwrap().insert(file.into(), Stat { exists: true, size: Some(10), mtime_ns: Some(2) });
-        r.probe.stats.lock().unwrap().insert("/nowhere/kept".into(), Stat { exists: true, size: Some(5), mtime_ns: Some(3) });
+        r.probe.stats.lock().unwrap().insert(file.clone(), Stat { exists: true, size: Some(10), mtime_ns: Some(2) });
+        r.probe.stats.lock().unwrap().insert(kept.clone(), Stat { exists: true, size: Some(5), mtime_ns: Some(3) });
         shift(&r, 31);
         r.bridge.run_condition_pass().await;
         let ended = endings(&r).await;
         let detail = |s: &str| ended.iter().find(|e| e.session_id == s).and_then(|e| e.detail.clone());
-        assert_eq!(detail("condition:exists").as_deref(), Some("/nowhere/report.md exists"));
-        assert_eq!(detail("condition:changed").as_deref(), Some("/nowhere/kept changed (size 5 bytes)"));
+        assert_eq!(detail("condition:exists").as_deref(), Some(format!("{file} exists").as_str()));
+        assert_eq!(detail("condition:changed").as_deref(), Some(format!("{kept} changed (size 5 bytes)").as_str()));
         assert_eq!(detail("condition:gone"), None, "still there");
-        r.probe.stats.lock().unwrap().remove("/nowhere/kept");
+        r.probe.stats.lock().unwrap().remove(&kept);
         shift(&r, 31);
         r.bridge.run_condition_pass().await;
-        assert_eq!(endings(&r).await.iter().find(|e| e.session_id == "condition:gone").and_then(|e| e.detail.clone()).as_deref(), Some("/nowhere/kept is gone"));
+        assert_eq!(endings(&r).await.iter().find(|e| e.session_id == "condition:gone").and_then(|e| e.detail.clone()).as_deref(), Some(format!("{kept} is gone").as_str()));
     }
 
     /// A process watch is met when its pid is gone or runs another process;
@@ -965,24 +985,29 @@ pub(crate) mod tests {
     async fn a_process_ends_by_exit_or_pid_reuse_and_a_time_by_its_instant() {
         let r = rig().await;
         let deadline = ahead(&r, 3600);
-        r.probe.procs.lock().unwrap().insert(41, Some("100.1".into()));
-        r.probe.procs.lock().unwrap().insert(42, Some("200.2".into()));
-        let p = register(&r, "p41", json!({"kind": "process", "pid": 41}), &deadline, Some(30), true).await.unwrap();
-        assert!(p.next_check_at.unwrap() > stamp(r.bridge.condition_now()), "alive now: the first look is one interval away");
-        register(&r, "p42", json!({"kind": "process", "pid": 42}), &deadline, Some(30), true).await.unwrap();
         let at = ahead(&r, 120);
         let t = register(&r, "t", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
         assert_eq!(t.next_check_at.as_deref(), Some(at.as_str()), "a time watch looks at its instant");
-        assert!(register(&r, "dead", json!({"kind": "process", "pid": 43}), &deadline, Some(30), true).await.unwrap_err().to_string().contains("not running"));
-        r.probe.procs.lock().unwrap().insert(41, None);
-        r.probe.procs.lock().unwrap().insert(42, Some("300.3".into()));
-        shift(&r, 31);
-        r.bridge.run_condition_pass().await;
-        let ended = endings(&r).await;
-        assert_eq!(ended.iter().map(|e| (e.session_id.clone(), e.detail.clone().unwrap())).collect::<Vec<_>>(), [
-            ("condition:p41".to_string(), "process 41 has ended".to_string()),
-            ("condition:p42".to_string(), "process 42 has ended; the pid now runs another process".to_string()),
-        ]);
+        r.probe.procs.lock().unwrap().insert(41, Some("100.1".into()));
+        r.probe.procs.lock().unwrap().insert(42, Some("200.2".into()));
+        if !cfg!(unix) {
+            assert!(register(&r, "p41", json!({"kind": "process", "pid": 41}), &deadline, Some(30), true).await.unwrap_err().to_string().contains("unavailable on this platform"));
+            shift(&r, 31);
+        } else {
+            let p = register(&r, "p41", json!({"kind": "process", "pid": 41}), &deadline, Some(30), true).await.unwrap();
+            assert!(p.next_check_at.unwrap() > stamp(r.bridge.condition_now()), "alive now: the first look is one interval away");
+            register(&r, "p42", json!({"kind": "process", "pid": 42}), &deadline, Some(30), true).await.unwrap();
+            assert!(register(&r, "dead", json!({"kind": "process", "pid": 43}), &deadline, Some(30), true).await.unwrap_err().to_string().contains("not running"));
+            r.probe.procs.lock().unwrap().insert(41, None);
+            r.probe.procs.lock().unwrap().insert(42, Some("300.3".into()));
+            shift(&r, 31);
+            r.bridge.run_condition_pass().await;
+            let ended = endings(&r).await;
+            assert_eq!(ended.iter().map(|e| (e.session_id.clone(), e.detail.clone().unwrap())).collect::<Vec<_>>(), [
+                ("condition:p41".to_string(), "process 41 has ended".to_string()),
+                ("condition:p42".to_string(), "process 42 has ended; the pid now runs another process".to_string()),
+            ]);
+        }
         shift(&r, 90);
         r.bridge.run_condition_pass().await;
         let time = endings(&r).await.into_iter().find(|e| e.session_id == "condition:t").expect("the time came");
@@ -1316,7 +1341,7 @@ pub(crate) mod tests {
         let r = rig().await;
         let deadline = ahead(&r, 3600);
         let refused = control(&r, "c", json!({"action": "watch", "request_id": "secret", "deadline": deadline,
-            "condition": {"kind": "git_ref", "repo_path": "/private/nowhere/client-repo", "ref": "main"}}), r.proof.as_ref()).await;
+            "condition": {"kind": "git_ref", "repo_path": under(&r, "nowhere/client-repo"), "ref": "main"}}), r.proof.as_ref()).await;
         assert!(format!("{:#}", refused.unwrap_err()).contains("client-repo"), "the owner is told");
         let row = |rows: &serde_json::Value| rows["rows"].as_array().unwrap().iter().find(|a| a["operation"] == "watch").cloned().expect("the watch's audit row");
         let theirs = row(&control(&r, "d", json!({"action": "audit"}), None).await.unwrap());
@@ -1345,27 +1370,9 @@ pub(crate) mod tests {
         assert!(watch(&r, "ref").await.is_none(), "nothing saved");
     }
 
-    /// EYES `42a7f3b0`: the deadline bounds the observation, not only its
-    /// start — a probe that answers after it (met, or a third error) is
-    /// expired; a process watch's first look is never after its deadline.
-    #[tokio::test]
-    async fn an_answer_after_the_deadline_is_expired_and_a_first_look_keeps_to_it() {
-        let r = rig().await;
-        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
-        let near = ahead(&r, 120);
-        register(&r, "late", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &near, Some(30), true).await.unwrap();
-        register(&r, "errs", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "other"}), &near, Some(30), true).await.unwrap_err();
-        r.probe.revs.lock().unwrap().insert("other".into(), "x".into());
-        register(&r, "errs", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "other"}), &near, Some(30), true).await.unwrap();
-        // Two errors inside the deadline for `errs`, none for `late` (not met).
-        for _ in 0..2 {
-            r.probe.errors.lock().unwrap().push_back("blip".into());
-            r.probe.errors.lock().unwrap().push_back("blip".into());
-            r.bridge.run_condition_pass().await;
-            shift(&r, 31);
-        }
-        // `late` moved, and the third read of each answers after the deadline.
-        r.probe.revs.lock().unwrap().insert("main".into(), "bbb".into());
+    /// A `during` hook that moves the condition clock past any deadline
+    /// while the probe is in flight.
+    fn jump_during_probe(r: &Rig) {
         let bridge = Arc::downgrade(&r.bridge);
         *r.probe.during.lock().unwrap() = Some(Arc::new(move || {
             if let Some(b) = bridge.upgrade() {
@@ -1373,18 +1380,79 @@ pub(crate) mod tests {
             }
             Box::pin(async {})
         }));
-        r.probe.errors.lock().unwrap().push_back("blip".into());
+    }
+
+    /// EYES `42a7f3b0`: the deadline bounds the observation, not only its
+    /// start — a probe admitted before the deadline that answers met after
+    /// it is expired.
+    #[tokio::test]
+    async fn a_met_read_after_the_deadline_is_expired() {
+        let r = rig().await;
+        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+        register(&r, "late", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &ahead(&r, 120), Some(30), true).await.unwrap();
+        r.probe.revs.lock().unwrap().insert("main".into(), "bbb".into());
+        shift(&r, 31);
+        jump_during_probe(&r);
+        let calls = r.probe.calls.load(Ordering::SeqCst);
         r.bridge.run_condition_pass().await;
+        assert_eq!(r.probe.calls.load(Ordering::SeqCst), calls + 1, "the probe ran, admitted before the deadline");
         let ended = endings(&r).await;
-        let kind = |s: &str| ended.iter().find(|e| e.session_id == s).map(|e| e.kind.clone());
-        assert_eq!(kind("condition:late").as_deref(), Some("condition_expired"), "a met seen after the deadline proves nothing");
-        assert_eq!(kind("condition:errs").as_deref(), Some("condition_expired"), "a third error after the deadline is expired, not failed");
-        *r.probe.during.lock().unwrap() = None;
-        // A process watch whose deadline is nearer than every_secs looks at the deadline.
+        assert_eq!(ended.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["condition_expired"], "a met seen after the deadline proves nothing");
+    }
+
+    /// …and a third consecutive error read after the deadline is expired,
+    /// not failed.
+    #[tokio::test]
+    async fn a_third_error_read_after_the_deadline_is_expired() {
+        let r = rig().await;
+        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+        register(&r, "errs", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &ahead(&r, 120), Some(30), true).await.unwrap();
+        for _ in 0..2 {
+            shift(&r, 31);
+            r.probe.errors.lock().unwrap().push_back("blip".into());
+            r.bridge.run_condition_pass().await;
+        }
+        assert_eq!(watch(&r, "errs").await.unwrap().probe_errors, 2, "two errors inside the deadline");
+        shift(&r, 31);
+        jump_during_probe(&r);
+        r.probe.errors.lock().unwrap().push_back("blip".into());
+        let calls = r.probe.calls.load(Ordering::SeqCst);
+        r.bridge.run_condition_pass().await;
+        assert_eq!(r.probe.calls.load(Ordering::SeqCst), calls + 1, "the third probe ran");
+        let ended = endings(&r).await;
+        assert_eq!(ended.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["condition_expired"]);
+    }
+
+    /// …and a probe still running when the deadline comes is cut there.
+    #[tokio::test]
+    async fn a_probe_still_running_at_the_deadline_is_expired() {
+        let r = rig().await;
+        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+        register(&r, "slow", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &ahead(&r, 120), Some(30), true).await.unwrap();
+        r.probe.revs.lock().unwrap().insert("main".into(), "bbb".into());
+        shift(&r, 118);
+        *r.probe.during.lock().unwrap() = Some(Arc::new(|| Box::pin(tokio::time::sleep(std::time::Duration::from_secs(30)))));
+        let began = std::time::Instant::now();
+        r.bridge.run_condition_pass().await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(15), "cut at the deadline, not at the probe's end: {:?}", began.elapsed());
+        let ended = endings(&r).await;
+        assert_eq!(ended.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["condition_expired"]);
+    }
+
+    /// A process watch whose deadline is nearer than `every_secs` looks
+    /// first at the deadline (where process conditions are unavailable, the
+    /// registration is refused).
+    #[tokio::test]
+    async fn a_process_watchs_first_look_keeps_to_its_deadline() {
+        let r = rig().await;
         r.probe.procs.lock().unwrap().insert(7, Some("1.0".into()));
         let soon = ahead(&r, 60);
-        let p = register(&r, "p", json!({"kind": "process", "pid": 7}), &soon, Some(600), true).await.unwrap();
-        assert_eq!(p.next_check_at.as_deref(), Some(soon.as_str()));
+        let registered = register(&r, "p", json!({"kind": "process", "pid": 7}), &soon, Some(600), true).await;
+        if cfg!(unix) {
+            assert_eq!(registered.unwrap().next_check_at.as_deref(), Some(soon.as_str()));
+        } else {
+            assert!(registered.unwrap_err().to_string().contains("unavailable on this platform"));
+        }
     }
 
     /// EYES `93f7ecb0` and the digest's hold: `since`'s default mark is a
@@ -1404,11 +1472,16 @@ pub(crate) mod tests {
         assert_eq!((read["mark"]["source"].clone(), read["events"]["activity"].clone()), (json!("last_100"), json!(3)), "d holds a controller: not the wildcard's");
         let read = r.bridge.control_since(&r.storage, &r.actor, "t", SinceFrom::Default).await.unwrap();
         assert_eq!(read["mark"]["source"], json!("watch:all"), "t is covered");
-        let at = ahead(&r, 600);
-        register(&r, "ci", json!({"kind": "time", "at": at}), &ahead(&r, 3600), None, true).await.unwrap();
+        let (at, deadline) = (ahead(&r, 600), ahead(&r, 3600));
+        register(&r, "ci", json!({"kind": "time", "at": at}), &deadline, None, true).await.unwrap();
         r.bridge.halt_for_watch("c", "hands", "CI".into(), "ci", None).await.unwrap();
-        assert_eq!(r.bridge.control_since(&r.storage, &r.actor, "c", SinceFrom::Id(0)).await.unwrap()["halt"]["held_for"], json!("ci"));
-        register(&r, "ci", json!({"kind": "time", "at": at}), &ahead(&r, 3600), None, false).await.unwrap_err();
+        let held_for = || async { r.bridge.control_since(&r.storage, &r.actor, "c", SinceFrom::Id(0)).await.unwrap()["halt"]["held_for"].clone() };
+        assert_eq!(held_for().await, json!("ci"));
+        // The holder stops waking (a retry of the same condition with wake
+        // false): admission no longer honours the hold, and neither does since.
+        assert!(!register(&r, "ci", json!({"kind": "time", "at": at}), &deadline, None, false).await.unwrap().wake);
+        assert!(r.storage.session_halt("c").await.unwrap().is_some(), "the halt itself stands");
+        assert_eq!(held_for().await, serde_json::Value::Null);
     }
 
     /// A pending condition watch survives a restart: a new bridge on the same

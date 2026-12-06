@@ -849,7 +849,17 @@ impl Storage {
     /// relaunch). Reads the kind kept on the watch, so a pending row retention
     /// swept still counts.
     pub async fn sessions_with_pending_attention_watch(&self) -> Result<Vec<String>> {
-        let kinds: Vec<&str> = ATTENTION_KINDS.iter().chain(CONDITION_KINDS).copied().collect();
+        self.sessions_with_pending_watch_of(ATTENTION_KINDS.iter().chain(CONDITION_KINDS).copied().collect()).await
+    }
+
+    /// [`Self::sessions_with_pending_attention_watch`] for the event watches'
+    /// attention kinds alone: a session in it starts at boot as it always
+    /// did; one owed only by a condition's ending starts rechecked.
+    pub async fn sessions_with_pending_event_attention_watch(&self) -> Result<Vec<String>> {
+        self.sessions_with_pending_watch_of(ATTENTION_KINDS.to_vec()).await
+    }
+
+    async fn sessions_with_pending_watch_of(&self, kinds: Vec<&str>) -> Result<Vec<String>> {
         let placeholders = kinds.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
         let sql = format!(
             "SELECT DISTINCT w.session_id FROM control_watches w \

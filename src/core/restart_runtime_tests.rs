@@ -974,11 +974,19 @@ async fn a_conditions_end_starts_its_dormant_controller_within_its_bounds() {
     f.end().await;
 }
 
-/// EYES `e1b6fbf3`: what owed a dormant start is read again once the start
-/// holds the session's locks — endings unwatched while the start queued
-/// behind another lifecycle action start nothing.
-#[tokio::test]
-async fn a_dormant_start_queued_behind_a_lock_rechecks_what_owed_it() {
+/// What a queued dormant start loses while it waits on the session's lock.
+#[derive(Clone, Copy, Debug)]
+enum Lost {
+    Unwatched,
+    Paused,
+}
+
+/// EYES `e1b6fbf3` / `3e425913`: what owed a dormant start — the waking
+/// endings, the grant, no Pause — is read again once the start holds the
+/// session's locks, whether the condition pass or the boot scan asked for
+/// it: what was lost while it queued behind another lifecycle action starts
+/// nothing.
+async fn queued_dormant_start(lost: Lost, boot: bool) {
     let f = driver_fixture(false).await;
     let (storage, bridge) = (f.state.storage.clone(), f.state.bridge.clone());
     storage.create_session("dorm", "dormant controller", None).await.unwrap();
@@ -995,14 +1003,29 @@ async fn a_dormant_start_queued_behind_a_lock_rechecks_what_owed_it() {
         seen.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { anyhow::bail!("fixture could not start") })
     }));
+    let tracker = crate::core::activity::ActivityTracker::new("dorm", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()]);
+    bridge.register_session_activity("dorm".into(), Arc::downgrade(&tracker)).await;
+    bridge.condition_clock_offset_secs.fetch_add(61, Ordering::SeqCst);
+    if boot {
+        // The endings, owed and pending; the pass's own start is spent.
+        bridge.run_condition_pass().await;
+        assert_eq!(starts.swap(0, Ordering::SeqCst), 1);
+        assert_eq!(storage.sessions_with_pending_attention_watch().await.unwrap(), ["dorm"]);
+        assert!(storage.sessions_with_pending_event_attention_watch().await.unwrap().is_empty(), "owed by its conditions alone");
+    }
     let lock = f.state.lifecycle_lock("dorm");
     let held = lock.lock().await;
-    bridge.condition_clock_offset_secs.fetch_add(61, Ordering::SeqCst);
-    let pass = tokio::spawn({
-        let bridge = bridge.clone();
-        async move { bridge.run_condition_pass().await }
+    let queued = tokio::spawn({
+        let (bridge, state) = (bridge.clone(), f.state.clone());
+        async move {
+            if boot {
+                state.respawn_watching_controllers().await;
+            } else {
+                bridge.run_condition_pass().await;
+            }
+        }
     });
-    // The pass decided (both endings owed one start) and waits on the lock.
+    // It decided (both endings owed one start) and waits on the lock.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while !f.state.spawn_gate_held_for_tests() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -1010,13 +1033,30 @@ async fn a_dormant_start_queued_behind_a_lock_rechecks_what_owed_it() {
     })
     .await
     .expect("the start queued behind the lifecycle lock");
-    for id in ids {
-        storage.delete_control_watch_by_id(id).await.unwrap();
+    match lost {
+        Lost::Unwatched => {
+            for id in ids {
+                storage.delete_control_watch_by_id(id).await.unwrap();
+            }
+        }
+        Lost::Paused => tracker.set_paused(true),
     }
     drop(held);
-    pass.await.unwrap();
-    assert_eq!(starts.load(Ordering::SeqCst), 0, "nothing owed the start any more");
+    queued.await.unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "{lost:?} while queued (boot: {boot}): nothing owed the start any more");
     f.end().await;
+}
+
+#[tokio::test]
+async fn a_dormant_start_queued_behind_a_lock_rechecks_what_owed_it() {
+    queued_dormant_start(Lost::Unwatched, false).await;
+    queued_dormant_start(Lost::Paused, false).await;
+}
+
+#[tokio::test]
+async fn a_boot_start_owed_only_by_conditions_rechecks_what_owed_it() {
+    queued_dormant_start(Lost::Unwatched, true).await;
+    queued_dormant_start(Lost::Paused, true).await;
 }
 
 /// #190, the link's own edges. While the debt's lock is held with the debt

@@ -678,7 +678,9 @@ impl AppState {
                 if !handle.is_stale() {
                     return Ok(());
                 }
-                anyhow::ensure!(claim.is_none() || allow_paused_restart || !handle.activity.is_paused(), "paused runtime needs an explicit resume; start will not clear Pause");
+                // A start on someone's behalf — a controller's, or one the host decided
+                // for a condition's ending — never clears a Pause either.
+                anyhow::ensure!((claim.is_none() && recheck.is_none()) || allow_paused_restart || !handle.activity.is_paused(), "paused runtime needs an explicit resume; start will not clear Pause");
                 // Evict the stale (crashed) handle before re-spawning. Killing
                 // already-dead agents is a no-op.
                 if let Some(mut stale) = sessions.remove(session_id) {
@@ -779,8 +781,21 @@ impl AppState {
                 return;
             }
         };
+        // B3.1: a session owed only by conditions' endings starts as the
+        // condition pass starts it — what owed it (the undelivered waking
+        // ending, its owner's grant, no Pause) read again under the start's
+        // locks. An event watch's attention starts as it always did.
+        let events = self.storage.sessions_with_pending_event_attention_watch().await.unwrap_or_else(|_| ids.clone());
+        let conditions = if ids.iter().all(|id| events.contains(id)) { Vec::new() } else { self.storage.ended_undelivered_condition_watches().await.unwrap_or_default() };
         for id in ids {
-            match self.ensure_session_started(&id).await {
+            let started = if events.contains(&id) {
+                self.ensure_session_started(&id).await
+            } else {
+                let watches: Vec<(i64, String)> = conditions.iter().filter(|w| w.session_id == id).map(|w| (w.id, w.slug.clone())).collect();
+                let recheck = self.bridge.dormant_start_recheck(&self.storage, &id, &watches);
+                self.ensure_session_started_rechecked(&id, &recheck).await
+            };
+            match started {
                 Ok(()) => tracing::info!(session_id = %id, "boot: respawned a controller holding an armed watch; its wake fires when its ring is up"),
                 Err(e) => tracing::warn!(session_id = %id, ?e, "boot: a controller holding an armed watch did not respawn"),
             }
