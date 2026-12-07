@@ -215,7 +215,8 @@ fn command_line(pid: u32) -> Option<String> {
     Some(format!("{}… (cut at {COMMAND_BYTES} bytes)", &joined[..end]))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+#[cfg(target_os = "macos")]
 mod tests {
     use super::*;
 
