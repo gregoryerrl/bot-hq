@@ -184,12 +184,15 @@ pub async fn lose(db: &NativeDb, fences: &Fences, run: i64, generation: &str, be
         .rows_affected();
         if added == 1 {
             let count: i64 = sqlx::query_scalar("UPDATE runs SET turn_ends = turn_ends + 1, turn_end_at = ? WHERE id = ? RETURNING turn_ends").bind(&at).bind(run).fetch_one(&mut *losing).await?;
-            sqlx::query("INSERT INTO codex_turn_outbox (run_id, thread_id, turn_id, count, created_at) VALUES (?, ?, ?, ?, ?)")
+            // What its event says of this very turn end, kept with it whatever its receipt becomes.
+            let note = format!("its worker daemon was found gone at {at}; counted interrupted");
+            sqlx::query("INSERT INTO codex_turn_outbox (run_id, thread_id, turn_id, count, created_at, note) VALUES (?, ?, ?, ?, ?, ?)")
                 .bind(run)
                 .bind(thread)
                 .bind(turn)
                 .bind(count)
                 .bind(&at)
+                .bind(&note)
                 .execute(&mut *losing)
                 .await?;
             counted = Some(CountedTurn { turn: turn.clone(), status: "interrupted", count });

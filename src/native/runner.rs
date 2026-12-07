@@ -8086,6 +8086,49 @@ mod tests {
         assert_eq!(w.one::<String>("SELECT sight FROM runs").await, "unknown");
     }
 
+    /// A turn end said and not acknowledged when a later turn loses its
+    /// daemon: the event that covers both names the loss for the lost turn's
+    /// count only, never for the completed one; and the note stays with that
+    /// count however its receipt is settled, until the journal answers.
+    #[tokio::test]
+    async fn a_codex_loss_note_follows_the_turn_end_it_belongs_to() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let runner = Arc::new(codex_runner(&w, &daemons));
+        assert_eq!(runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().code, "started");
+        let thread = w.one::<String>("SELECT thread_id FROM codex_runs").await;
+        let journal = FakeJournal::default();
+        let watcher = journaling(&w, &runner, &journal);
+        journal.failing.store(true, Ordering::SeqCst);
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        assert_eq!(journal.asked().last(), Some(&(1, 1)));
+        assert_eq!(journal.notes.lock().unwrap().last(), Some(&None), "the completed turn end was said lost");
+        let (_, sent) = runner.follow_up(w.task, "And more.", Actor::User).await.unwrap();
+        assert_eq!(sent.code, "delivered", "{sent:?}");
+        watcher.tick().await.unwrap();
+        daemons.die();
+        watcher.tick().await.unwrap();
+        assert_eq!(journal.asked().last(), Some(&(1, 2)));
+        let note = journal.notes.lock().unwrap().last().cloned().flatten().unwrap();
+        assert!(note.starts_with("turn end 2: its worker daemon was found gone at ") && !note.contains("turn end 1"), "{note}");
+        // The completed turn's own key, replayed after the loss, says no loss.
+        let (asked, notes) = (journal.asked(), journal.notes.lock().unwrap().clone());
+        assert!(asked.iter().zip(&notes).filter(|(key, _)| **key == (1, 1)).count() >= 2, "{asked:?}");
+        assert!(asked.iter().zip(&notes).all(|(key, note)| *key != (1, 1) || note.is_none()), "{asked:?} {notes:?}");
+        // Its receipt settled by the saved history, the note still says what the event covers.
+        daemons.down.store(false, Ordering::SeqCst);
+        *daemons.generation.lock().unwrap() = "101@boot/2.0".into();
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        assert_eq!(w.one::<i64>("SELECT provisional FROM codex_turns ORDER BY id DESC LIMIT 1").await, 0);
+        journal.failing.store(false, Ordering::SeqCst);
+        watcher.tick().await.unwrap();
+        let note = journal.notes.lock().unwrap().last().cloned().flatten().unwrap();
+        assert!(note.starts_with("turn end 2: "), "{note}");
+        assert!(w.one::<bool>("SELECT COUNT(*) = 2 FROM codex_turn_outbox WHERE acknowledged_at IS NOT NULL").await);
+    }
+
     /// No loss while the run's daemon is alive or its life cannot be told,
     /// whether or not it serves; a daemon replaced while the run was not at
     /// rest, the old one dead, loses the run (no doubt is left beside it).

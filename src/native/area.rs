@@ -1181,7 +1181,7 @@ pub(crate) fn counted_by(db: NativeDb, also: Option<TurnEnds>, journal: Option<J
                     return;
                 }
             };
-            if let Some(seen) = seen_of(&db, &checks, run, task, count, from, failed).await {
+            if let Some(seen) = seen_of(&db, &checks, run, task, count, from, failed, None).await {
                 also(seen);
             }
         })
@@ -1193,7 +1193,7 @@ pub(crate) fn counted_by(db: NativeDb, also: Option<TurnEnds>, journal: Option<J
 /// whether the API answers again, where the run is one to check now. `None`
 /// (and a warning) when its task cannot be read.
 #[cfg(unix)]
-async fn seen_of(db: &NativeDb, checks: &crate::native::followups::ApiChecks, run: i64, task: i64, count: i64, from: i64, failed: Option<String>) -> Option<TurnEndSeen> {
+async fn seen_of(db: &NativeDb, checks: &crate::native::followups::ApiChecks, run: i64, task: i64, count: i64, from: i64, failed: Option<String>, note: Option<String>) -> Option<TurnEndSeen> {
     let named: Result<Option<(String, i64)>, _> = sqlx::query_as("SELECT project, number FROM tasks WHERE id = ?").bind(task).fetch_optional(db.pool()).await;
     let first_check = match failed.as_deref().filter(|error| crate::native::followups::PASSING_ERRORS.contains(error)) {
         None => None,
@@ -1210,17 +1210,6 @@ async fn seen_of(db: &NativeDb, checks: &crate::native::followups::ApiChecks, ru
         .flatten()
         .and_then(|failed_at| checks.next_at(run, &failed_at)),
     };
-    // A Codex run whose daemon was lost while a turn ran: that turn is counted on a provisional receipt.
-    let note = sqlx::query_scalar::<_, String>(
-        "SELECT c.lost_at FROM codex_runs c
-          WHERE c.run_id = ? AND c.lost_at IS NOT NULL AND EXISTS (SELECT 1 FROM codex_turns t WHERE t.run_id = c.run_id AND t.provisional = 1)",
-    )
-    .bind(run)
-    .fetch_optional(db.pool())
-    .await
-    .ok()
-    .flatten()
-    .map(|at| format!("its worker daemon was found gone at {at}: the turn it ran is counted interrupted; task_read shows daemon_lost"));
     match named {
         Ok(Some((project, number))) => Some(TurnEndSeen { project, task, number, run, count, from, failed, first_check, note }),
         Ok(None) => {
@@ -1301,13 +1290,17 @@ async fn say_codex(db: &NativeDb, journal: &Journal, checks: &crate::native::fol
 /// for the replay.
 #[cfg(unix)]
 async fn journal_codex(db: &NativeDb, journal: &Journal, checks: &crate::native::followups::ApiChecks, run: i64, task: i64, key: i64, failed: Option<String>) {
-    let from: Result<Option<i64>, _> =
-        sqlx::query_scalar("SELECT MIN(count) FROM codex_turn_outbox WHERE run_id = ? AND acknowledged_at IS NULL AND said_count <= ?").bind(run).bind(key).fetch_one(db.pool()).await;
-    let from = match from {
-        Ok(from) => from.unwrap_or(key).min(key),
+    let covered: Result<Vec<(i64, Option<String>)>, _> =
+        sqlx::query_as("SELECT count, note FROM codex_turn_outbox WHERE run_id = ? AND acknowledged_at IS NULL AND said_count <= ? ORDER BY count").bind(run).bind(key).fetch_all(db.pool()).await;
+    let covered = match covered {
+        Ok(covered) => covered,
         Err(error) => return tracing::warn!(run, "the Codex outbox could not be read; the turn end is said at a later look: {error:#}"),
     };
-    let Some(seen) = seen_of(db, checks, run, task, key, from, failed).await else { return };
+    let from = covered.first().map_or(key, |(count, _)| *count).min(key);
+    // What the covered turn ends' own rows say of them (a lost daemon's), each by its count: never another's.
+    let notes: Vec<String> = covered.iter().filter_map(|(count, note)| note.as_ref().map(|note| format!("turn end {count}: {note}"))).collect();
+    let note = (!notes.is_empty()).then(|| format!("{}; task_read shows daemon_lost while it stands", notes.join("; ")));
+    let Some(seen) = seen_of(db, checks, run, task, key, from, failed, note).await else { return };
     match journal(Said::TurnEnd(seen)).await {
         Ok(journal_id) => {
             let acknowledged = sqlx::query("UPDATE codex_turn_outbox SET journal_id = ?, acknowledged_at = ? WHERE run_id = ? AND said_count <= ? AND acknowledged_at IS NULL")

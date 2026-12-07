@@ -1301,7 +1301,8 @@ impl Watcher {
         let because = format!("its process {pid} is gone (daemon {generation})");
         let lost = crate::native::codex::runs::lose(&self.db, workers.fences(), run, &generation, &because, &survivors).await?;
         if let Some(lost) = &lost {
-            tracing::warn!(run, generation, counted = lost.counted.is_some(), survivors, "a Codex run's daemon was found dead while the run was not at rest; the run is lost");
+            // The census's command lines are the controller's to read (task_read), not the app log's.
+            tracing::warn!(run, generation, counted = lost.counted.is_some(), "a Codex run's daemon was found dead while the run was not at rest; the run is lost");
         }
         Ok(lost.is_some())
     }

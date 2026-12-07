@@ -602,7 +602,9 @@ END;
 ///   journal key `run-<run>-turn-<said_count>`, and `said_at`), and, once the
 ///   control journal answered that it holds that key, the journal row's id
 ///   and `acknowledged_at`. A said row with no acknowledgement is journaled
-///   again; an unsaid one is said.
+///   again; an unsaid one is said. `note`: what the event that covers it
+///   must also say of this very turn end (the daemon that ran it was lost),
+///   kept as written whatever the turn's receipt becomes.
 /// - `codex_turns.provisional`: a turn end inferred from the death of the
 ///   daemon that ran the turn (`interrupted`, `error` naming the death),
 ///   until the thread's saved history shows that turn; never a checkpoint of
@@ -635,6 +637,7 @@ CREATE TABLE IF NOT EXISTS codex_turn_outbox (
     said_at         TEXT,
     journal_id      INTEGER,
     acknowledged_at TEXT,
+    note            TEXT,
     CHECK ((said_count IS NULL) = (said_at IS NULL)),
     CHECK (acknowledged_at IS NULL OR (said_count IS NOT NULL AND journal_id IS NOT NULL)),
     UNIQUE (run_id, thread_id, turn_id)

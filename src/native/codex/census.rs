@@ -8,7 +8,7 @@
 //! macOS only, as the worker is (`proc_listallpids`, `proc_pidinfo`); the
 //! restart tool's own process helpers are not imported.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Whether the process a daemon generation names is alive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +103,7 @@ fn bsd_info(pid: u32) -> Result<libc::proc_bsdinfo, Option<i32>> {
 
 /// The processes of session `session` (the dead daemon's pid) and those
 /// whose working folder is `worktree` or inside it, this process excepted.
+#[cfg(target_os = "macos")]
 pub fn census(session: u32, worktree: &Path) -> Result<Vec<Survivor>, String> {
     let inside = worktree.canonicalize().unwrap_or_else(|_| worktree.to_path_buf());
     let me = std::process::id();
@@ -120,6 +121,12 @@ pub fn census(session: u32, worktree: &Path) -> Result<Vec<Survivor>, String> {
     }
     found.sort_by_key(|s| s.pid);
     Ok(found)
+}
+
+/// No census is made on another system: said so, never "none found".
+#[cfg(not(target_os = "macos"))]
+pub fn census(_session: u32, _worktree: &Path) -> Result<Vec<Survivor>, String> {
+    Err("a census of a worker daemon's processes is made on macOS only".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -140,13 +147,8 @@ fn all_pids() -> Result<Vec<u32>, String> {
     Ok(pids.into_iter().filter(|pid| *pid > 0).map(|pid| pid as u32).collect())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn all_pids() -> Result<Vec<u32>, String> {
-    Err("a census of a worker daemon's processes is made on macOS only".into())
-}
-
 #[cfg(target_os = "macos")]
-fn working_directory(pid: u32) -> Option<PathBuf> {
+fn working_directory(pid: u32) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
     let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
@@ -158,12 +160,7 @@ fn working_directory(pid: u32) -> Option<PathBuf> {
     // SAFETY: the kernel wrote the whole structure.
     let info = unsafe { info.assume_init() };
     let bytes: Vec<u8> = info.pvi_cdir.vip_path.iter().flatten().take_while(|c| **c != 0).map(|c| *c as u8).collect();
-    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn working_directory(_: u32) -> Option<PathBuf> {
-    None
+    (!bytes.is_empty()).then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
 }
 
 /// The process's arguments (`KERN_PROCARGS2`), joined by spaces.
@@ -200,11 +197,6 @@ fn command_line(pid: u32) -> Option<String> {
     let joined = args.join(" ");
     let end = crate::text::floor_char_boundary(&joined, 512.min(joined.len()));
     Some(joined[..end].to_string())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn command_line(_: u32) -> Option<String> {
-    None
 }
 
 #[cfg(all(test, target_os = "macos"))]
