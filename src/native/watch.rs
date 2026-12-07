@@ -731,11 +731,12 @@ impl Watcher {
         kept.looks += 1;
         let (mut changes, mut to_do) = (Vec::new(), ToDo::default());
         // A Codex worker's runs are observed through their daemons, not the list.
-        let codex_busy = self.observe_codex(&mut changes).await?;
-        // What the journal has not acknowledged of the Codex runs' turn ends, ended runs' too.
+        // What the journal has not acknowledged of the Codex runs' turn ends, ended runs' too: first,
+        // so that an observation that fails does not keep it back.
         if let Some(replay) = &self.replay {
             replay().await;
         }
+        let codex_busy = self.observe_codex(&mut changes).await?;
         // The runs first, then the list: see the module's words on the order.
         let runs = self.runs().await?;
         // All ended_at values use now()'s UTC representation. An unbounded duration includes every end.

@@ -36,6 +36,7 @@
 
 use super::*;
 use crate::storage::{AttentionRow, NewControlEvent, CONTROL_EVENT_MAX_ROWS, CONTROL_EVENT_RETENTION_DAYS, JOURNAL_SESSION};
+use anyhow::Context as _;
 use std::sync::atomic::AtomicU32;
 /// Detail text is cut here: a reader wanting the whole thing reads the row.
 const DETAIL_BYTES: usize = 200;
@@ -263,10 +264,7 @@ impl ControlEventJournal {
             // the count are its identity. The session id is the project's own pseudo-session, which
             // a watch may name; no real session has a colon in its id's first six characters.
             SignalingEvent::NativeTurnEnd { project, task, number, run, count, from, failed, first_check } => {
-                if let Err(failed) = self.native_turn_end(&storage, project, *task, *number, *run, *count, *from, failed.as_deref(), first_check.as_deref()).await {
-                    tracing::warn!(run, count, "a native turn end could not be journaled: {failed:#}");
-                }
-                return;
+                return self.insert_once(&storage, Self::turn_end_row(project, *task, *number, *run, *count, *from, failed.as_deref(), first_check.as_deref())).await;
             }
             // One row for each failure of a run: the run and the failure's time are its identity.
             SignalingEvent::NativeApiAnswers { project, task, number, run, failed_at, checked_at, model: _, because } => {
@@ -379,28 +377,9 @@ impl ControlEventJournal {
         self.insert(&storage, row).await;
     }
 
-    /// Journal a native task's counted turn ends `from` to `count` under the
-    /// key `run-<run>-turn-<count>`, strictly: through the run's delivery
-    /// receipt (`app_settings['native_turn_end_receipt:<project>:<run>'] =
-    /// {"count", "journal_id"}`), in one transaction with the row
-    /// ([`Storage::insert_control_event_under_receipt`]). A receipt whose
-    /// count is this one or higher covers it (a run's counts only grow, and
-    /// every saying comes through here): nothing is written, and the row
-    /// that covered it is the answer. Otherwise the row and the receipt are
-    /// written and the watches told. The answer is the covering row's id;
-    /// an error wrote nothing.
-    pub async fn native_turn_end(
-        &self,
-        storage: &Storage,
-        project: &str,
-        task: i64,
-        number: i64,
-        run: i64,
-        count: i64,
-        from: i64,
-        failed: Option<&str>,
-        first_check: Option<&str>,
-    ) -> anyhow::Result<i64> {
+    /// The `native_turn_end` row of a native task's turn ends `from` to
+    /// `count`, under the key `run-<run>-turn-<count>`.
+    fn turn_end_row(project: &str, task: i64, number: i64, run: i64, count: i64, from: i64, failed: Option<&str>, first_check: Option<&str>) -> NewControlEvent {
         let how = match failed {
             Some(error) => format!("; the run's last turn was ended by an API error ({error})"),
             None => String::new(),
@@ -409,7 +388,7 @@ impl ControlEventJournal {
             Some(at) => format!("{how}; bot-hq checks whether the API answers again at {} UTC", at.with_timezone(&chrono::Utc).format("%H:%M:%S")),
             None => how,
         };
-        let row = NewControlEvent {
+        NewControlEvent {
             session_id: crate::storage::native_event_session(project),
             kind: "native_turn_end".into(),
             ref_id: Some(format!("run-{run}-turn-{count}")),
@@ -418,10 +397,42 @@ impl ControlEventJournal {
                 turn_ends_said(from, count)
             ))),
             ..Default::default()
+        }
+    }
+
+    /// Journal a Codex run's counted turn ends `from` to `count` strictly,
+    /// for the planner's outbox: answered with the id of a journal row once
+    /// the turn ends are durably in the journal, or an error with nothing
+    /// written ([`Storage::insert_control_event_under_receipt`], one
+    /// transaction). A row under the same key answers. Beside it, the run's
+    /// delivery receipt `app_settings['native_turn_end_receipt:<project>:<run>']
+    /// = {"base": B, "count": N, "journal_id": J}` says every turn end of the
+    /// run from B to N is in the journal (B: where the first event journaled
+    /// here began). It answers an event inside B..=N without a row, so a key
+    /// swept away by the retention is not journaled again; it is moved only
+    /// by an event that leaves no gap (`B <= from <= N + 1`). Any other event
+    /// is journaled under its key and leaves the receipt as it was: a turn
+    /// end never covered is never answered as delivered. A receipt without
+    /// numbers for all three refuses. Claude runs do not come here: their
+    /// broadcast keeps the row-key lookup ([`Self::record`]).
+    pub async fn codex_turn_end(&self, storage: &Storage, seen: &crate::native::area::TurnEndSeen) -> anyhow::Result<i64> {
+        use crate::storage::ReceiptDecision;
+        let (count, from) = (seen.count, seen.from);
+        let row = Self::turn_end_row(&seen.project, seen.task, seen.number, seen.run, count, from, seen.failed.as_deref(), seen.first_check.as_deref());
+        let receipt = format!("native_turn_end_receipt:{}:{}", seen.project, seen.run);
+        let decide = |held: Option<&serde_json::Value>| -> anyhow::Result<ReceiptDecision> {
+            let Some(held) = held else { return Ok(ReceiptDecision::Insert(Some(serde_json::json!({"base": from, "count": count})))) };
+            let number = |field: &str| held.get(field).and_then(serde_json::Value::as_i64).with_context(|| format!("the delivery receipt names no {field}"));
+            let (base, said, id) = (number("base")?, number("count")?, number("journal_id")?);
+            Ok(if base <= from && count <= said {
+                ReceiptDecision::Covered(id)
+            } else if base <= from && from <= said + 1 {
+                ReceiptDecision::Insert(Some(serde_json::json!({"base": base, "count": count})))
+            } else {
+                ReceiptDecision::Insert(None)
+            })
         };
-        let receipt = format!("native_turn_end_receipt:{project}:{run}");
-        let covers = |held: &serde_json::Value| held.get("count").and_then(serde_json::Value::as_i64).is_some_and(|said| said >= count);
-        match storage.insert_control_event_under_receipt(&row, &receipt, covers, serde_json::json!({"count": count})).await? {
+        match storage.insert_control_event_under_receipt(&row, &receipt, decide).await? {
             crate::storage::Receipted::Covered(id) => Ok(id),
             crate::storage::Receipted::Inserted(id) => {
                 self.inserted(storage, id, row).await;
@@ -469,10 +480,7 @@ impl ControlEventJournal {
             JournalRequest::TurnEnd(seen, answer) => {
                 let written = match self.storage().await {
                     None => Err(anyhow::anyhow!("the journal has no storage")),
-                    Some(storage) => {
-                        self.native_turn_end(&storage, &seen.project, seen.task, seen.number, seen.run, seen.count, seen.from, seen.failed.as_deref(), seen.first_check.as_deref())
-                            .await
-                    }
+                    Some(storage) => self.codex_turn_end(&storage, &seen).await,
                 };
                 let _ = answer.send(written);
             }
@@ -548,16 +556,16 @@ impl SignalingBridge {
         ready_rx
     }
 
-    /// Journal a Codex run's counted turn ends and answer only once the row
+    /// Journal a Codex run's counted turn ends and answer only once they are
     /// (or the delivery receipt that already covers it) is durable: the id
     /// of the journal row that holds the event. Through the journal task
-    /// ([`ControlEventJournal::native_turn_end`]); an error when the task is
+    /// ([`ControlEventJournal::codex_turn_end`]); an error when the task is
     /// not running or the write failed, with nothing written.
     pub async fn journal_native_turn_end(&self, seen: crate::native::area::TurnEndSeen) -> anyhow::Result<i64> {
-        let requests = anyhow::Context::context(self.journal_requests.get(), "the control-event journal is not running")?;
+        let requests = self.journal_requests.get().context("the control-event journal is not running")?;
         let (answer, answered) = tokio::sync::oneshot::channel();
         requests.send(JournalRequest::TurnEnd(seen, answer)).map_err(|_| anyhow::anyhow!("the control-event journal has stopped"))?;
-        anyhow::Context::context(answered.await, "the control-event journal stopped before it answered")?
+        answered.await.context("the control-event journal stopped before it answered")?
     }
 
     /// A journal handle driven by the test instead of the task.
@@ -916,43 +924,76 @@ mod tests {
         crate::native::area::TurnEndSeen { project: "pilot".into(), task: 31, number: 11, run, count, from, failed: None, first_check: None }
     }
 
-    /// The strict path: the row and the run's delivery receipt in one
-    /// transaction; a count the receipt covers (again, or lower than one
-    /// already journaled) is answered with the covering row and writes
-    /// nothing, even after both retention sweeps took every row; a receipt
-    /// that cannot be read writes nothing and answers an error.
+    /// The strict path for a Codex run: the row and the run's delivery
+    /// receipt in one transaction. An event inside the receipt's range (said
+    /// again, or a lower count an earlier event covered) is answered with a
+    /// row and writes nothing, even after both retention sweeps took every
+    /// row; a lower count below the receipt's base, or an event past a gap,
+    /// is journaled under its own key and moves the receipt only when it
+    /// leaves no gap; a receipt that is not JSON, or JSON without its
+    /// numbers, writes nothing and answers an error.
     #[tokio::test]
-    async fn a_native_turn_end_is_journaled_once_under_its_runs_delivery_receipt() {
+    async fn a_codex_turn_end_is_journaled_once_under_its_runs_delivery_receipt() {
         let (_bridge, storage, journal) = fixture().await;
         let said = |seen: crate::native::area::TurnEndSeen| {
             let (journal, storage) = (journal.clone(), storage.clone());
-            async move { journal.native_turn_end(&storage, &seen.project, seen.task, seen.number, seen.run, seen.count, seen.from, None, None).await }
+            async move { journal.codex_turn_end(&storage, &seen).await }
         };
-        let receipt = || async { storage.get_setting("native_turn_end_receipt:pilot:33").await.unwrap() };
+        let receipt = |run: i64| {
+            let storage = storage.clone();
+            async move { serde_json::from_str::<serde_json::Value>(&storage.get_setting(&format!("native_turn_end_receipt:pilot:{run}")).await.unwrap().unwrap()).unwrap() }
+        };
+        let keys = || async { rows(&storage).await.into_iter().filter_map(|r| r.ref_id).collect::<Vec<_>>() };
         let first = said(turn_end_of(33, 5, 4)).await.unwrap();
-        let held: serde_json::Value = serde_json::from_str(&receipt().await.unwrap()).unwrap();
-        assert_eq!(held, serde_json::json!({"count": 5, "journal_id": first}));
+        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 5, "journal_id": first}));
         let only = rows(&storage).await;
-        assert_eq!(only.iter().map(|r| r.ref_id.as_deref()).collect::<Vec<_>>(), [Some("run-33-turn-5")]);
+        assert_eq!(keys().await, ["run-33-turn-5"]);
         assert!(only[0].detail.as_deref().unwrap().contains("has ended turns (its turn ends 4–5)"), "{only:?}");
-        // Said again, and a lower count after a higher one: the receipt answers; no row.
+        // Said again: its row answers. A covered lower count: the receipt answers. No row either way.
         assert_eq!(said(turn_end_of(33, 5, 5)).await.unwrap(), first);
-        assert_eq!(said(turn_end_of(33, 3, 1)).await.unwrap(), first);
+        assert_eq!(said(turn_end_of(33, 4, 4)).await.unwrap(), first);
         assert_eq!(rows(&storage).await.len(), 1);
         // Both sweeps take every row: the receipt still covers the count.
         storage.purge_control_events("9999-01-01T00:00:00Z", 0).await.unwrap();
         assert!(rows(&storage).await.is_empty());
         assert_eq!(said(turn_end_of(33, 5, 5)).await.unwrap(), first);
         assert!(rows(&storage).await.is_empty(), "a swept turn end was journaled again");
-        // A higher count, and another run: each its own row and receipt.
-        let next = said(turn_end_of(33, 6, 6)).await.unwrap();
-        let other = said(turn_end_of(34, 1, 1)).await.unwrap();
-        assert!(next > first && other > next);
-        assert_eq!(rows(&storage).await.len(), 2);
-        // A receipt that cannot be read: an error, and nothing written.
-        storage.set_setting("native_turn_end_receipt:pilot:35", "not a receipt").await.unwrap();
-        assert!(said(turn_end_of(35, 1, 1)).await.is_err());
-        assert_eq!(rows(&storage).await.len(), 2);
+        // A lower count the receipt never covered (below its base): journaled, receipt unmoved.
+        let lower = said(turn_end_of(33, 3, 1)).await.unwrap();
+        assert!(lower > first);
+        assert_eq!(keys().await, ["run-33-turn-3"]);
+        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 5, "journal_id": first}));
+        // Past a gap (6 not said): journaled, receipt unmoved; the event that fills it moves it.
+        let past = said(turn_end_of(33, 8, 7)).await.unwrap();
+        assert_eq!(receipt(33).await["count"], 5);
+        let filled = said(turn_end_of(33, 6, 6)).await.unwrap();
+        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 6, "journal_id": filled}));
+        assert!(filled > past && past > lower);
+        assert_eq!(keys().await, ["run-33-turn-3", "run-33-turn-8", "run-33-turn-6"]);
+        // Another run: its own receipt.
+        said(turn_end_of(34, 1, 1)).await.unwrap();
+        assert_eq!(receipt(34).await["count"], 1);
+        // A receipt that is not JSON, or JSON without its numbers: an error, and nothing written.
+        for (run, bad) in [(35, "not a receipt"), (36, r#"{"journal_id": 1}"#), (37, r#"{"base": 1, "count": "5", "journal_id": 1}"#)] {
+            storage.set_setting(&format!("native_turn_end_receipt:pilot:{run}"), bad).await.unwrap();
+            assert!(said(turn_end_of(run, 1, 1)).await.is_err(), "{bad}");
+        }
+        assert_eq!(rows(&storage).await.len(), 4);
+    }
+
+    /// A Claude run's broadcast keeps the lookup by its row's key, with no
+    /// receipt: a lower count said after a higher one is journaled, and a
+    /// key already in the journal is not written twice.
+    #[tokio::test]
+    async fn a_claude_turn_end_broadcast_is_kept_by_its_rows_key_alone() {
+        let (_bridge, storage, journal) = fixture().await;
+        let ended = |count: i64, from: i64| SignalingEvent::NativeTurnEnd { project: "pilot".into(), task: 31, number: 11, run: 50, count, from, failed: None, first_check: None };
+        for event in [ended(5, 5), ended(3, 3), ended(5, 5)] {
+            journal.record(&event).await;
+        }
+        let keys: Vec<_> = rows(&storage).await.into_iter().filter_map(|r| r.ref_id).collect();
+        assert_eq!(keys, ["run-50-turn-5", "run-50-turn-3"]);
+        assert_eq!(storage.get_setting("native_turn_end_receipt:pilot:50").await.unwrap(), None);
     }
 
     /// Through the journal's own task: the answer comes once the row is

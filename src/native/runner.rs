@@ -8070,6 +8070,58 @@ mod tests {
         assert_eq!(w.one::<i64>("SELECT told_turn_ends FROM runs").await, 3);
     }
 
+    /// Through the real journal: its answer is lost after it wrote the row
+    /// and the receipt, and the retention sweeps take the row before the
+    /// next look; the replay is answered by the receipt, with no second row,
+    /// and acknowledges the turn end. The next turn end is its own row.
+    #[tokio::test]
+    async fn a_codex_turn_end_whose_journal_answer_was_lost_is_answered_by_the_receipt_once_swept() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let runner = Arc::new(codex_runner(&w, &daemons));
+        assert_eq!(runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().code, "started");
+        let thread = w.one::<String>("SELECT thread_id FROM codex_runs").await;
+        let bridge = crate::signaling::SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        let classic = bridge.control_event_journal_for_tests();
+        let lose = Arc::new(AtomicBool::new(true));
+        let journal: crate::native::area::Journal = {
+            let (classic, storage, lose) = (classic.clone(), storage.clone(), lose.clone());
+            Arc::new(move |seen| {
+                let (classic, storage, lose) = (classic.clone(), storage.clone(), lose.clone());
+                Box::pin(async move {
+                    let id = classic.codex_turn_end(&storage, &seen).await?;
+                    anyhow::ensure!(!lose.load(Ordering::SeqCst), "the answer was lost, as the test asked");
+                    Ok(id)
+                })
+            })
+        };
+        let checks = w.queue.api_checks().clone();
+        let watcher = crate::native::watch::Watcher::new(w.db.clone(), w.fake.clone(), runner.clone(), w.queue.clone(), w.path("records"))
+            .telling(crate::native::area::counted_by(w.db.clone(), None, Some(journal.clone()), checks.clone()))
+            .replaying(crate::native::area::replay_by(w.db.clone(), Some(journal), checks));
+        let turn_ends = || async { storage.control_events_page(0, None, Some(&["native_turn_end".to_string()]), 100).await.unwrap().events };
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        let written = turn_ends().await;
+        assert_eq!(written.len(), 1);
+        assert_eq!(w.one::<Option<String>>("SELECT acknowledged_at FROM codex_turn_outbox").await, None, "acknowledged without an answer");
+        storage.purge_control_events("9999-01-01T00:00:00Z", 0).await.unwrap();
+        lose.store(false, Ordering::SeqCst);
+        watcher.tick().await.unwrap();
+        assert!(turn_ends().await.is_empty(), "the swept turn end was journaled again");
+        assert_eq!(w.one::<Option<i64>>("SELECT journal_id FROM codex_turn_outbox").await, Some(written[0].id), "acknowledged by the row the receipt names");
+        // The next turn end: its own row.
+        let (_, sent) = runner.follow_up(w.task, "And more.", Actor::User).await.unwrap();
+        assert_eq!(sent.code, "delivered", "{sent:?}");
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        let next = turn_ends().await;
+        assert_eq!(next.iter().map(|r| r.ref_id.clone().unwrap()).collect::<Vec<_>>(), [format!("run-{}-turn-2", w.one::<i64>("SELECT run_id FROM codex_runs").await)]);
+        assert!(next[0].detail.as_deref().unwrap().contains("has ended a turn (its turn end 2)"), "{next:?}");
+    }
+
     /// Stop holds the task, interrupts the exact turn, ends the listed
     /// terminals and sees the run quiet; one not seen quiet is unknown.
     #[tokio::test]

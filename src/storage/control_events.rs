@@ -77,41 +77,66 @@ pub struct AttentionRow {
 /// What [`Storage::insert_control_event_under_receipt`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Receipted {
-    /// The delivery receipt already covered the event: nothing was written,
-    /// and this is the id of the journal row that covered it.
+    /// The event was already in the journal (a row under its key, or a
+    /// receipt that covers it): nothing was written, and this is the id of
+    /// the row that holds it.
     Covered(i64),
-    /// The row was written, with the receipt that now covers it.
+    /// The row was written (with the receipt, when one was to be moved).
     Inserted(i64),
 }
 
+/// What the caller of [`Storage::insert_control_event_under_receipt`] makes
+/// of the receipt held (none, or its JSON).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReceiptDecision {
+    /// It covers the event: this row holds it.
+    Covered(i64),
+    /// Write the row; and the receipt as given (the new row's id put in as
+    /// `journal_id`), or leave it as it is.
+    Insert(Option<serde_json::Value>),
+}
+
 impl Storage {
-    /// Journal `event` unless the delivery receipt `receipt_key` (an
-    /// `app_settings` row, `{..., "journal_id": J}`) already covers it, as
-    /// `covered` reads the receipt; otherwise write the row and the receipt
-    /// (`mark` with the new row's id as `journal_id`), in ONE transaction:
-    /// the row is never written without the receipt that covers it, and a
-    /// receipt that cannot be read refuses with nothing written. Unlike a
-    /// lookup of the row, the receipt outlives the retention sweep.
+    /// Journal `event` unless it is already in the journal, in ONE
+    /// transaction: a row under its key (kind, session, `ref_id`) answers
+    /// with that row; else the delivery receipt `receipt_key` (an
+    /// `app_settings` row of JSON) is read and `decide` says whether it
+    /// covers the event or the row is to be written, with the receipt moved
+    /// or not. A receipt that cannot be read, or that `decide` refuses,
+    /// answers an error with nothing written. Unlike the row, the receipt
+    /// outlives the retention sweep.
     pub async fn insert_control_event_under_receipt(
         &self,
         event: &NewControlEvent,
         receipt_key: &str,
-        covered: impl FnOnce(&serde_json::Value) -> bool,
-        mut mark: serde_json::Value,
+        decide: impl FnOnce(Option<&serde_json::Value>) -> Result<ReceiptDecision>,
     ) -> Result<Receipted> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.context("beginning a receipted journal write")?;
+        if let Some(ref_id) = event.ref_id.as_deref() {
+            let held: Option<i64> = sqlx::query_scalar("SELECT id FROM control_events WHERE kind = ? AND session_id = ? AND ref_id = ? ORDER BY id LIMIT 1")
+                .bind(&event.kind)
+                .bind(&event.session_id)
+                .bind(ref_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("looking for the event's row")?;
+            if let Some(id) = held {
+                return Ok(Receipted::Covered(id));
+            }
+        }
         let held: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
             .bind(receipt_key)
             .fetch_optional(&mut *tx)
             .await
             .with_context(|| format!("reading the delivery receipt {receipt_key}"))?;
-        if let Some(held) = held {
-            let receipt: serde_json::Value = serde_json::from_str(&held).with_context(|| format!("the delivery receipt {receipt_key} is unreadable"))?;
-            if covered(&receipt) {
-                let id = receipt.get("journal_id").and_then(serde_json::Value::as_i64).with_context(|| format!("the delivery receipt {receipt_key} names no journal row"))?;
-                return Ok(Receipted::Covered(id));
-            }
-        }
+        let held: Option<serde_json::Value> = match held {
+            None => None,
+            Some(held) => Some(serde_json::from_str(&held).with_context(|| format!("the delivery receipt {receipt_key} is unreadable"))?),
+        };
+        let mark = match decide(held.as_ref()).with_context(|| format!("the delivery receipt {receipt_key} is refused"))? {
+            ReceiptDecision::Covered(id) => return Ok(Receipted::Covered(id)),
+            ReceiptDecision::Insert(mark) => mark,
+        };
         let id = sqlx::query(
             "INSERT INTO control_events (at, session_id, kind, agent, ref_id, detail, source_session, source_slug) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -128,8 +153,10 @@ impl Storage {
         .await
         .context("journaling a control event")?
         .last_insert_rowid();
-        mark["journal_id"] = serde_json::json!(id);
-        Self::set_setting_on(&mut tx, receipt_key, &mark.to_string()).await?;
+        if let Some(mut mark) = mark {
+            mark["journal_id"] = serde_json::json!(id);
+            Self::set_setting_on(&mut tx, receipt_key, &mark.to_string()).await?;
+        }
         tx.commit().await.context("committing a receipted journal write")?;
         Ok(Receipted::Inserted(id))
     }
