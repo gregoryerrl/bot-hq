@@ -8221,7 +8221,7 @@ mod tests {
                         let mut cols = line.split('\t');
                         let code = cols.next()?.chars().next()?;
                         let path = cols.next()?;
-                        (matches!(code, 'M' | 'D' | 'R') && path.starts_with("migrations/") && path.ends_with(".sql")).then(|| path.to_string())
+                        (matches!(code, 'M' | 'D' | 'R' | 'T') && path.starts_with("migrations/") && path.ends_with(".sql")).then(|| path.to_string())
                     })
                     .collect()
             }),
@@ -8319,6 +8319,32 @@ mod tests {
         assert_eq!((edited.state, edited.code), ("failed", "immutable_file"), "{edited:?}");
         assert!(edited.text.contains("migrations/0001_a.sql"), "{edited:?}");
         assert!(now() == kept);
+        // An added line that begins with two pluses, and lines an attribute would have git call binary, are read.
+        std::fs::write(tree.join("migrations/0001_a.sql"), "CREATE TABLE a (x);\n").unwrap();
+        std::fs::write(tree.join("plus.txt"), "++Forbidden-Word\n").unwrap();
+        let plus = runner.commit_codex(w.task, run, "add: plus", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!((plus.state, plus.code), ("failed", "forbidden_word"), "{plus:?}");
+        assert!(now() == kept);
+        std::fs::remove_file(tree.join("plus.txt")).unwrap();
+        for attributes in ["secret.txt -diff\n", "secret.txt binary\n"] {
+            std::fs::write(tree.join(".gitattributes"), attributes).unwrap();
+            std::fs::write(tree.join("secret.txt"), "a Forbidden-Word inside\n").unwrap();
+            let hidden = runner.commit_codex(w.task, run, "add: secret", Actor::User, &commit_screens()).await.unwrap();
+            assert_eq!((hidden.state, hidden.code), ("failed", "forbidden_word"), "{attributes}: {hidden:?}");
+            assert!(now() == kept);
+        }
+        std::fs::remove_file(tree.join("secret.txt")).unwrap();
+        std::fs::remove_file(tree.join(".gitattributes")).unwrap();
+        // A committed migration made a link: a type change.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(tree.join("migrations/0001_a.sql")).unwrap();
+            std::os::unix::fs::symlink("../staged.txt", tree.join("migrations/0001_a.sql")).unwrap();
+            let linked = runner.commit_codex(w.task, run, "change: the migration", Actor::User, &commit_screens()).await.unwrap();
+            assert_eq!((linked.state, linked.code), ("failed", "immutable_file"), "{linked:?}");
+            assert!(now() == kept);
+            std::fs::remove_file(tree.join("migrations/0001_a.sql")).unwrap();
+        }
         assert_eq!(git(&tree, &["diff", "--cached", "--name-only"]), "staged.txt", "the user's staging was lost");
         assert!(!gitdir_of(&tree).join("index.lock").exists());
 
@@ -8329,7 +8355,10 @@ mod tests {
         let files = git(&tree, &["show", "--name-only", "--format=", "HEAD"]);
         assert!(files.contains("migrations/0002_b.sql") && files.contains("staged.txt"), "{files}");
         let states: Vec<(String, String)> = sqlx::query_as("SELECT state, code FROM codex_commits ORDER BY id").fetch_all(w.db.pool()).await.unwrap();
-        assert_eq!(states.iter().map(|(s, c)| format!("{s} {c}")).collect::<Vec<_>>(), ["succeeded committed", "failed forbidden_word", "failed immutable_file", "succeeded committed"]);
+        let states: Vec<String> = states.iter().map(|(s, c)| format!("{s} {c}")).collect();
+        assert_eq!(states.first().map(String::as_str), Some("succeeded committed"));
+        assert_eq!(states.last().map(String::as_str), Some("succeeded committed"));
+        assert!(states[1..states.len() - 1].iter().all(|s| s.starts_with("failed ")), "{states:?}");
     }
 
     /// What git would hand to a program, or an operation under way, refuses
@@ -8445,6 +8474,32 @@ mod tests {
         assert_eq!((row.0.as_str(), row.1.as_deref()), ("succeeded", Some(pending.as_str())));
     }
 
+    /// A commit made whose record cannot be finished: the answer is still
+    /// `committed` with its hash, says so, and the row is left `running`
+    /// for the next commit to settle by the branch.
+    #[tokio::test]
+    async fn a_codex_commit_made_is_answered_with_its_hash_when_its_record_fails() {
+        let w = World::new().await;
+        let (runner, _daemons, run, tree, branch) = codex_committable(&w).await;
+        sqlx::query("CREATE TRIGGER no_finish BEFORE UPDATE OF state ON codex_commits WHEN NEW.state = 'succeeded' BEGIN SELECT RAISE(ABORT, 'the planner refused the write'); END")
+            .execute(w.db.pool())
+            .await
+            .unwrap();
+        std::fs::write(tree.join("f.txt"), "f\n").unwrap();
+        let answer = runner.commit_codex(w.task, run, "add: f", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!((answer.state, answer.code), ("committed", "committed"), "{answer:?}");
+        let hash = answer.hash.clone().unwrap();
+        assert_eq!(git(&tree, &["rev-parse", &format!("refs/heads/{branch}")]), hash);
+        assert!(answer.text.contains("could not be finished") && answer.text.contains("the planner refused the write"), "{answer:?}");
+        assert_eq!(w.one::<String>("SELECT state FROM codex_commits").await, "running");
+        sqlx::query("DROP TRIGGER no_finish").execute(w.db.pool()).await.unwrap();
+        std::fs::write(tree.join("g.txt"), "g\n").unwrap();
+        let next = runner.commit_codex(w.task, run, "add: g", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!(next.code, "committed", "{next:?}");
+        assert!(next.reconciled[0].contains(&format!("committed {hash}")), "{:?}", next.reconciled);
+        assert_eq!(w.one::<String>("SELECT state FROM codex_commits WHERE id = 1").await, "succeeded");
+    }
+
     /// Commits a stop of the app left `running` are shown so, and settled by
     /// the next commit of the run before it does anything else: one whose
     /// commit the branch is at was made (its empty lock, still the very
@@ -8459,6 +8514,9 @@ mod tests {
         std::fs::write(tree.join("d.txt"), "d\n").unwrap();
         let first = runner.commit_codex(w.task, run, "add: d", Actor::User, &commit_screens()).await.unwrap();
         let tip = first.hash.clone().unwrap();
+        // Staged since: the index does not hold the commit's tree.
+        std::fs::write(tree.join("staged.txt"), "staged\n").unwrap();
+        git(&tree, &["add", "staged.txt"]);
         let lock = gitdir.join("index.lock");
         std::fs::write(&lock, "").unwrap();
         let identity = crate::native::checkout::lock_identity(&std::fs::metadata(&lock).unwrap());
@@ -8486,6 +8544,8 @@ mod tests {
         assert_eq!(next.code, "committed", "{next:?}");
         assert_eq!(next.reconciled.len(), 3, "{next:?}");
         assert!(next.reconciled[0].contains(&format!("committed {tip}")) && next.reconciled[0].contains("was removed"), "{:?}", next.reconciled);
+        assert!(next.reconciled[0].contains("does not hold its tree") && next.reconciled[0].contains("nothing was reset"), "{:?}", next.reconciled);
+        assert!(w.one::<Option<String>>("SELECT index_pending FROM codex_commits WHERE id = 2").await.is_some());
         assert!(next.reconciled[1].contains("before the branch moved") && next.reconciled[2].contains("before a commit was made"), "{:?}", next.reconciled);
         let states: Vec<(String, String, i64)> = sqlx::query_as("SELECT state, code, branch_moved FROM codex_commits ORDER BY id").fetch_all(w.db.pool()).await.unwrap();
         let states: Vec<String> = states.iter().map(|(s, c, m)| format!("{s} {c} {m}")).collect();

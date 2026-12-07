@@ -65,9 +65,27 @@ impl CommitAnswer {
     }
 }
 
-/// The words for an index left behind its branch.
+/// The words for an index that does not hold the commit's tree once the
+/// branch is at it. Nothing is reset: what the index holds may be the
+/// entries from before the commit, or what was staged since, and aligning it
+/// is the user's.
 fn index_pending_words(hash: &str, worktree: &Path, why: &str) -> String {
-    format!("the branch is at {hash}; the index still holds the pre-commit entries ({why}); `git -C {} read-tree HEAD` repairs it", worktree.display())
+    let at = worktree.display();
+    format!(
+        "the branch is at {hash}, and the index does not hold its tree ({why}); nothing was reset. `git -C {at} diff --cached HEAD` shows how the index differs (the commit's own changes appear there undone); `git -C {at} read-tree HEAD` makes it the commit's tree, and drops anything staged since"
+    )
+}
+
+/// Files of one commit's own (its copy of the index and its message),
+/// removed however the commit ends.
+struct OwnFiles(Vec<PathBuf>);
+
+impl Drop for OwnFiles {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 impl Runner {
@@ -152,11 +170,8 @@ impl Runner {
             .await?;
         let dir = self.places.native_dir.join("commits");
         let (staging, message_file) = (dir.join(format!("{row}.index")), dir.join(format!("{row}.message")));
-        let tidy = || {
-            for file in [&staging, &message_file] {
-                let _ = std::fs::remove_file(file);
-            }
-        };
+        let own = OwnFiles(vec![staging.clone(), message_file.clone()]);
+        let tidy = || drop(OwnFiles(own.0.clone()));
         // What follows up to the branch's move changes nothing of the user's: any failure takes the lock back.
         let made = async {
             crate::native::db::private_dir(&dir)?;
@@ -222,9 +237,12 @@ impl Runner {
                 return Ok(CommitAnswer { state: "unknown", ..CommitAnswer::refused("outcome_unknown", why) }.with(Some(row), &branch, &reconciled));
             }
         }
-        sqlx::query("UPDATE codex_commits SET branch_moved = 1 WHERE id = ?").bind(row).execute(self.db.pool()).await?;
+        // From here the commit is made: what is not recorded of it is said beside its hash, never a failure.
+        let mut unrecorded = Vec::new();
+        if let Err(failed) = sqlx::query("UPDATE codex_commits SET branch_moved = 1 WHERE id = ?").bind(row).execute(self.db.pool()).await {
+            unrecorded.push(format!("{failed}"));
+        }
         self.at_commit_step("index");
-        // From here the commit is made: an index that cannot be put in place is said, never a failure.
         let index_pending = match lock.install(&staging) {
             Ok(()) => None,
             Err(why) => {
@@ -240,8 +258,14 @@ impl Runner {
                 (None, None)
             }
         };
-        let text = format!("committed {} on {branch} (not pushed){}", made.commit, if index_pending.is_some() { "; the index is not in place" } else { "" });
-        self.commit_ended(row, "succeeded", "committed", &text, index_pending.as_deref()).await?;
+        let mut text = format!("committed {} on {branch} (not pushed){}", made.commit, if index_pending.is_some() { "; the index is not in place" } else { "" });
+        if let Err(failed) = self.commit_ended(row, "succeeded", "committed", &text, index_pending.as_deref()).await {
+            unrecorded.push(format!("{failed:#}"));
+        }
+        if !unrecorded.is_empty() {
+            tracing::warn!(target: "native", run = run.id, row, errors = %unrecorded.join("; "), "a commit made was not recorded whole");
+            text.push_str(&format!("; its record (commit {row}) could not be finished ({}), and stays running until the next task_commit of the run settles it", unrecorded.join("; ")));
+        }
         Ok(CommitAnswer { state: "committed", code: "committed", text, commit: Some(row), hash: Some(made.commit), branch: Some(branch), author, committer, index_pending, reconciled })
     }
 
@@ -333,11 +357,12 @@ impl Runner {
             let at = self.checkouts.commit_branch_at(worktree, &branch).await?;
             let (state, code, mut text, pending) = match (&hash, &at) {
                 (Some(hash), Some(at)) if hash == at => {
-                    let behind = match &parent {
-                        Some(parent) => self.checkouts.commit_index_holds(worktree, parent).await.unwrap_or(false),
-                        None => false,
+                    // Whether the index was put in place is read off the index itself: does it hold the commit's tree?
+                    let pending = match self.checkouts.commit_index_holds(worktree, hash).await {
+                        Ok(true) => None,
+                        Ok(false) => Some(index_pending_words(hash, worktree, "the app stopped around putting it in place, or something was staged since")),
+                        Err(failed) => Some(index_pending_words(hash, worktree, &format!("the index could not be read: {failed:#}"))),
                     };
-                    let pending = behind.then(|| index_pending_words(hash, worktree, "the app stopped before it was put in place"));
                     ("succeeded", "committed", format!("commit {row}: committed {hash} on {branch}, found at its next commit"), pending)
                 }
                 (None, _) => ("failed", "interrupted", format!("commit {row}: stopped before a commit was made; nothing was committed"), None),

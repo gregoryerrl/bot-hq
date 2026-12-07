@@ -481,16 +481,17 @@ fn glob_match(path: &str, pat: &str) -> bool {
 }
 
 /// Parse `git diff --cached --name-status` and return committed immutable files
-/// being MODIFIED / DELETED / RENAMED (status M/D/R). Newly-ADDED files (A) — a
-/// new migration — are fine; only edits to an already-committed immutable file
-/// are violations.
+/// being MODIFIED / DELETED / RENAMED / TYPE-CHANGED (status M/D/R/T: a file
+/// made a link, or a link a file, changes what is read at its path).
+/// Newly-ADDED files (A) — a new migration — are fine; only edits to an
+/// already-committed immutable file are violations.
 pub(crate) fn immutable_violations(name_status: &str) -> Vec<String> {
     let mut hits = Vec::new();
     for line in name_status.lines() {
         let mut cols = line.split('\t');
         let code = cols.next().and_then(|s| s.chars().next()).unwrap_or(' ');
         // A (added) and C (copied) leave the committed file's bytes intact.
-        if !matches!(code, 'M' | 'D' | 'R') {
+        if !matches!(code, 'M' | 'D' | 'R' | 'T') {
             continue;
         }
         // M/D: the path is the next column. R: `old<TAB>new` — the OLD path
@@ -2754,6 +2755,11 @@ mod tests {
             immutable_violations(
                 "R100\tmigrations/0021_findings.sql\tmigrations/0099_renamed.sql"
             ),
+            vec!["migrations/0021_findings.sql".to_string()]
+        );
+        // A committed migration made a link (or a link a file): a type change.
+        assert_eq!(
+            immutable_violations("T\tmigrations/0021_findings.sql"),
             vec!["migrations/0021_findings.sql".to_string()]
         );
         // Newly-added migration is fine (append-only); non-migration edits too.

@@ -103,6 +103,27 @@ pub struct Made {
     pub commit: String,
 }
 
+/// The lines a patch adds: every `+` line inside a hunk, its content
+/// whatever it begins with (an added `++x` is `+++x` in the patch). A file's
+/// header lines (`+++ b/path`) stand between its `diff --git` and its first
+/// `@@`, and are never taken for content.
+fn added_lines(patch: &str) -> String {
+    let mut in_header = false;
+    let mut out = Vec::new();
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            in_header = true;
+        } else if line.starts_with("@@") {
+            in_header = false;
+        } else if !in_header {
+            if let Some(added) = line.strip_prefix('+') {
+                out.push(added);
+            }
+        }
+    }
+    out.join("\n")
+}
+
 /// Arguments as git is given them.
 fn os<'a>(args: &[&'a str]) -> Vec<&'a OsStr> {
     args.iter().map(|arg| OsStr::new(*arg)).collect()
@@ -118,6 +139,14 @@ pub struct IndexLock {
     file: std::fs::File,
     /// What the lock was as created: see [`lock_identity`].
     pub identity: String,
+}
+
+/// A lock that is dropped (an error, a cancelled call) is taken back when it
+/// is still this commit's file; one renamed onto the index is not there.
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// A lock file's identity as recorded: its inode (where there is one) and
@@ -307,9 +336,7 @@ impl Checkouts {
         })
     }
 
-    /// Whether the user's index of `worktree` still holds the tree of
-    /// `commit` (after a commit was made on the branch from it, the index is
-    /// then behind).
+    /// Whether the user's index of `worktree` holds the tree of `commit`.
     pub async fn commit_index_holds(&self, worktree: &Path, commit: &str) -> Result<bool> {
         let args = os(&["diff-index", "--cached", "--quiet", "--end-of-options", commit]);
         let out = self.isolated(worktree, &args, &[], 4096).await?;
@@ -348,13 +375,14 @@ impl Checkouts {
             return Ok(Err(("nothing_to_commit", "the run's worktree holds nothing its branch does not have; nothing was committed".into())));
         }
         // The lines the commit adds, read whole, or no commit.
-        let args = os(&["diff-tree", "-p", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "-r", "--end-of-options", parent.as_str(), tree.as_str()]);
+        // `--text`: an attribute (`binary`, `-diff`) cannot turn a file's hunks into "Binary files differ".
+        let args = os(&["diff-tree", "-p", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "-r", "--end-of-options", parent.as_str(), tree.as_str()]);
         let diff = self.isolated(worktree, &args, &[], DIFF_BYTES).await?;
         if diff.code != Some(0) || diff.truncated {
             let why = if diff.truncated { format!("the diff is larger than {} MiB", DIFF_BYTES / (1024 * 1024)) } else { diff.reason() };
             return Ok(Err(("diff_unread", format!("what the commit adds could not be read whole ({why}), so it is not screened and nothing was committed"))));
         }
-        let added: String = String::from_utf8_lossy(&diff.stdout).lines().filter(|line| line.starts_with('+') && !line.starts_with("+++")).map(|line| &line[1..]).collect::<Vec<_>>().join("\n");
+        let added = added_lines(&String::from_utf8_lossy(&diff.stdout));
         if let Some(word) = (screens.content)(&added) {
             return Ok(Err(("forbidden_word", format!("a line the commit adds carries `{word}`, which the project's policy keeps out of commits; nothing was committed"))));
         }
@@ -435,6 +463,12 @@ mod tests {
     fn an_identity_is_read_without_its_date() {
         assert_eq!(ident_of("A Person <a@example.invalid> 1700000000 +0100"), Some(Ident { name: "A Person".into(), email: "a@example.invalid".into() }));
         assert_eq!(ident_of("nobody"), None);
+    }
+
+    #[test]
+    fn every_line_a_hunk_adds_is_read_and_no_header() {
+        let patch = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -0,0 +1,2 @@\n+plain\n+++starts with two pluses\ndiff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n";
+        assert_eq!(added_lines(patch), "plain\n++starts with two pluses\nnew");
     }
 
     #[test]
