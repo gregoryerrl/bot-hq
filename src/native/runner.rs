@@ -3235,6 +3235,10 @@ impl Runner {
             let text = format!("the run's removal is under way ({removal}) and did not finish; nothing is sent to it. Remove it again to finish");
             return Ok(Report::nothing("removal_unfinished", text));
         }
+        // Its daemon lost while it was not at rest: nothing is sent until a Deliver now continues it.
+        if let Some(lost) = self.codex_lost(run.id).await? {
+            return Ok(Report::nothing("daemon_lost", format!("{lost}. The message waits")));
+        }
         // A run a pause interrupted is continued here, once that can be told: its message is
         // queued before what waits is counted, and goes with this very pump.
         let owed = self.continue_owed_codex(task, run).await?;
@@ -3445,6 +3449,11 @@ impl Runner {
         use crate::native::codex::runs::Halted;
         self.set_hold(task.id, true).await?;
         const HELD: &str = "The task is on hold: nothing is sent to it until you take the hold off.";
+        // A lost run: no daemon is started for a stop, and bot-hq stops nothing of what the lost one started.
+        if let Some(lost) = self.codex_lost(run.id).await? {
+            let text = format!("whether what run {}'s lost daemon started has stopped is not known, and bot-hq stops none of it: {lost}. {HELD}", run.name);
+            return self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", text).await;
+        }
         match self.codex_halt(task, run).await? {
             Ok(Halted::Quiet { interrupted, terminated }) => {
                 self.settle_earlier(run.id, op, "stop").await?;
@@ -3458,7 +3467,7 @@ impl Runner {
 
     /// [`Self::deliver_now_of`] for a Codex run: made quiet, its rest
     /// proven, then its waiting message sent ([`Self::pump_codex`]).
-    async fn deliver_now_codex(&self, op: i64, task: &Task, run: &Run) -> Result<Report> {
+    async fn deliver_now_codex(&self, op: i64, task: &Task, run: &Run, by: Actor) -> Result<Report> {
         use crate::native::codex::runs::Halted;
         let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM follow_ups WHERE run_id = ? AND state = 'queued'").bind(run.id).fetch_one(self.db.pool()).await?;
         if waiting == 0 {
@@ -3471,6 +3480,12 @@ impl Runner {
             let text = format!("the project is paused (since {since}), and nothing is sent to its runs meanwhile. Nothing was stopped. Resume the project first");
             return self.finish(op, Some(run.id), State::Failed, "project_paused", text).await;
         }
+        // A lost run is continued first: its daemon started, its own thread resumed; then made quiet as any run.
+        if self.codex_lost(run.id).await?.is_some() {
+            if let Err((code, why)) = self.recover_codex(task, run, by).await? {
+                return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. The message waits")).await;
+            }
+        }
         match self.codex_halt(task, run).await? {
             Ok(Halted::Quiet { .. }) => self.settle_earlier(run.id, op, "stop").await?,
             Ok(Halted::Unknown { text }) => return self.finish(op, Some(run.id), State::Unknown, "outcome_unknown", format!("the run was told to stop, and was not seen quiet: {text}. The message waits")).await,
@@ -3478,6 +3493,47 @@ impl Runner {
         }
         let sent = self.pump_one(task.id, Some(op)).await?;
         self.finish(op, Some(run.id), if sent.state == State::Nothing { State::Failed } else { sent.state }, sent.code, sent.text).await
+    }
+
+    /// A Codex run's `daemon_lost` words while it is lost (not continued).
+    async fn codex_lost(&self, run: i64) -> Result<Option<String>> {
+        let lost: Option<(String, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT lost_at, lost_because, lost_survivors FROM codex_runs WHERE run_id = ? AND lost_at IS NOT NULL AND lost_continued_at IS NULL")
+                .bind(run)
+                .fetch_optional(self.db.pool())
+                .await?;
+        Ok(lost.map(|(at, because, survivors)| crate::native::codex::runs::lost_text(&at, because.as_deref(), survivors.as_deref())))
+    }
+
+    /// Continue a lost Codex run for a Deliver now (by `by`): a census made
+    /// now finds nothing the lost daemon may have left (else nothing is
+    /// started), the daemon is started and checked for the run's proven
+    /// worktree, and the run's own thread resumed there
+    /// ([`crate::native::codex::runs::Worker::recover`], which makes the
+    /// census again under the run's fence).
+    async fn recover_codex(&self, task: &Task, run: &Run, by: Actor) -> Result<std::result::Result<(), (&'static str, String)>> {
+        use crate::native::codex::runs::{census_refuses, lost_session, Worker};
+        let Some(workers) = self.codex.clone() else {
+            return Ok(Err(("model_codex", "this app holds no Codex worker daemons".into())));
+        };
+        let Some(home) = run.account_dir.clone() else {
+            return Ok(Err(("codex_unrecorded", "the Codex run names no worker home".into())));
+        };
+        let Some(worktree) = self.codex_proven_worktree(&task.project, &run.name).await else {
+            return Ok(Err(("worktree_not_owned", "the run's worktree is not proven its own, so its thread is not resumed and nothing was continued".into())));
+        };
+        let census = |session: u32| workers.census(session, &worktree);
+        let session = lost_session(&self.db, run.id).await?;
+        if let Some(refused) = census_refuses(session, census(session)) {
+            return Ok(Err(refused));
+        }
+        let conn = match workers.ready(Path::new(&home), &worktree).await {
+            Ok(conn) => conn,
+            Err((code, why)) => return Ok(Err((code, format!("{why}; nothing was continued")))),
+        };
+        let generation = || conn.generation_now();
+        let worker = Worker { db: &self.db, call: conn.call(), generation: &generation, fences: workers.fences() };
+        worker.recover(run.id, &worktree, by.word(), &census).await
     }
 
     /// [`Self::stop_for_pause`] for a Codex run: what it was doing is
@@ -3541,6 +3597,11 @@ impl Runner {
         let Some(project) = self.project(&task.project).await? else {
             return self.finish(op, Some(run.id), State::Failed, "no_project", format!("the project `{}` is not known", task.project)).await;
         };
+        // A lost run is not removed (and no daemon started for it): what its lost daemon started may still work in its worktree.
+        if let Some(lost) = self.codex_lost(run.id).await? {
+            let text = format!("{lost}. Nothing was removed, and its worktree is kept: Deliver now continues the run, and it can be removed once it is seen quiet");
+            return self.finish(op, Some(run.id), State::Failed, "daemon_lost", text).await;
+        }
         let (workers, conn, worktree) = match self.codex_reach(task, run, true).await? {
             Ok(reached) => reached,
             Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. Nothing was removed")).await,
@@ -3569,13 +3630,17 @@ impl Runner {
         if removal.as_deref() == Some("worktree_removing") && worktree.is_some() {
             sqlx::query("UPDATE codex_runs SET removal = NULL WHERE run_id = ? AND removal = 'worktree_removing'").bind(run.id).execute(self.db.pool()).await?;
         }
+        // Seen quiet and the removal claimed in one hold of the run's fence: nothing is sent or
+        // resumed between the proof and the claim, and the claim keeps every message back.
         if !resumed {
-            if let Some(why) = worker.quiet_now(run.id, worktree.as_deref()).await? {
+            if let Some(why) = worker.claim_removal(run.id, worktree.as_deref()).await? {
                 return self.finish(op, Some(run.id), State::Failed, "still_working", format!("the run is not seen quiet ({why}). Nothing was removed. Stop it first")).await;
             }
         }
         let keep = if resumed { run_report::Keep::NoReport } else { self.keep_report(run.id).await };
         if let run_report::Keep::Failed(why) = &keep {
+            // Nothing of the worktree was touched: the claim is taken back.
+            sqlx::query("UPDATE codex_runs SET removal = NULL WHERE run_id = ? AND removal = 'worktree_removing'").bind(run.id).execute(self.db.pool()).await?;
             let text = format!("the run's {} could not be kept, and its worktree would go: {why}. Nothing was removed", run_report::FILE);
             return self.finish(op, Some(run.id), State::Failed, "report_not_kept", text).await;
         }
@@ -3585,8 +3650,7 @@ impl Runner {
         };
         let kept = self.kept_note(run.id, &keep).await;
         self.follow_ups.rests().moved(run.id);
-        // Written before the worktree is touched: a removal stopped part way is found again.
-        sqlx::query("UPDATE codex_runs SET removal = 'worktree_removing' WHERE run_id = ?").bind(run.id).execute(self.db.pool()).await?;
+        // The claim was written before the worktree is touched: a removal stopped part way is found again.
         let gone = match self.checkouts.remove_run_worktree(&project.checkout_path, &root, &made, &branch, kept_bytes.as_deref()).await {
             Ok(checkout::Removal::Removed { .. }) => "its worktree was removed (its branch is kept)",
             Ok(checkout::Removal::Gone) => "its worktree was already gone",
@@ -4748,7 +4812,7 @@ impl Runner {
             Err(refused) => return Ok(refused),
         };
         if let Some(run) = self.live_run(task_id).await?.filter(|run| run.codex) {
-            return self.deliver_now_codex(op, &task, &run).await;
+            return self.deliver_now_codex(op, &task, &run, by).await;
         }
         let (run, session) = match self.session_of(task_id).await {
             Ok(found) => found,
@@ -8127,6 +8191,97 @@ mod tests {
         let note = journal.notes.lock().unwrap().last().cloned().flatten().unwrap();
         assert!(note.starts_with("turn end 2: "), "{note}");
         assert!(w.one::<bool>("SELECT COUNT(*) = 2 FROM codex_turn_outbox WHERE acknowledged_at IS NOT NULL").await);
+    }
+
+    /// A Codex run at work whose daemon died, lost at a look by a watcher
+    /// that says through `journal`; a process of the dead daemon's still
+    /// found by the census.
+    async fn codex_lost(w: &World, journal: &FakeJournal) -> (Arc<Runner>, Arc<crate::native::codex::fake::FakeDaemons>, crate::native::watch::Watcher, String) {
+        let (runner, daemons, _, thread) = codex_at_work(w).await;
+        let watcher = journaling(w, &runner, journal);
+        *daemons.survivors.lock().unwrap() = vec![crate::native::codex::census::Survivor { pid: 4242, command: "/bin/sleep 900".into() }];
+        daemons.die();
+        watcher.tick().await.unwrap();
+        assert!(w.one::<Option<String>>("SELECT lost_at FROM codex_runs").await.is_some());
+        (runner, daemons, watcher, thread)
+    }
+
+    /// A lost run's message waits (`daemon_lost`): no look and no pump
+    /// sends it or starts a daemon. Deliver now refuses while a census made
+    /// now still finds what the lost daemon started (named by pid and
+    /// command, nothing started); once it finds none, Deliver now starts the
+    /// daemon, resumes the run's own thread in its worktree, makes it quiet
+    /// (the provisional turn settled by its saved history, its count
+    /// unchanged) and sends the message on that thread. The loss stays on
+    /// record, continued by the user, and its notice, refused by the journal
+    /// before, is still told after.
+    #[tokio::test]
+    async fn a_lost_codex_run_is_continued_by_deliver_now_once_its_census_finds_nothing() {
+        let w = World::new().await;
+        let journal = FakeJournal::default();
+        journal.failing.store(true, Ordering::SeqCst);
+        let (runner, daemons, watcher, thread) = codex_lost(&w, &journal).await;
+        let run: i64 = w.one("SELECT run_id FROM codex_runs").await;
+        let (sends, resumes) = (daemons.daemon.calls_of("turn/start"), daemons.daemon.calls_of("thread/resume"));
+        let (tag, waits) = runner.follow_up(w.task, "Go on.", Actor::User).await.unwrap();
+        assert_eq!(waits.code, "daemon_lost", "{waits:?}");
+        assert!(waits.text.contains("pid 4242: /bin/sleep 900"), "{waits:?}");
+        watcher.tick().await.unwrap();
+        assert_eq!(runner.pump(w.task).await.unwrap().code, "daemon_lost");
+        assert_eq!((daemons.daemon.calls_of("turn/start"), daemons.starts.load(Ordering::SeqCst)), (sends, 0));
+
+        // The census still finds the lost daemon's process: refused by name, nothing started.
+        let refused = runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!((refused.state, refused.code), (State::Failed, "daemon_survivors"), "{refused:?}");
+        assert!(refused.text.contains("census now: pid 4242: /bin/sleep 900") && refused.text.contains("The message waits"), "{refused:?}");
+        assert_eq!((daemons.starts.load(Ordering::SeqCst), daemons.daemon.calls_of("thread/resume")), (0, resumes));
+        assert_eq!(w.one::<String>("SELECT state FROM follow_ups").await, "queued");
+
+        // It has exited: continued.
+        daemons.survivors.lock().unwrap().clear();
+        let sent = runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!((sent.state, sent.code), (State::Succeeded, "delivered"), "{sent:?}");
+        assert_eq!(daemons.starts.load(Ordering::SeqCst), 1);
+        assert!(daemons.daemon.calls_of("thread/resume") > resumes);
+        assert!(last_sent(&daemons).contains(&tag));
+        assert_eq!(w.one::<String>("SELECT state FROM follow_ups").await, "accepted");
+        let sent_on: Vec<String> = daemons.daemon.with(|s| s.calls.iter().filter(|(m, _)| m == "turn/start").map(|(_, p)| p["threadId"].as_str().unwrap_or_default().to_string()).collect());
+        assert!(sent_on.iter().all(|t| *t == thread), "a new thread was used: {sent_on:?}");
+        let (lost_at, by, continued): (Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT lost_at, lost_continued_by, lost_continued_at FROM codex_runs").fetch_one(w.db.pool()).await.unwrap();
+        assert!(lost_at.is_some() && continued.is_some(), "the loss was not kept on record");
+        assert_eq!(by.as_deref(), Some("user"));
+        let first: (String, i64) = sqlx::query_as("SELECT status, provisional FROM codex_turns WHERE run_id = ? ORDER BY id LIMIT 1").bind(run).fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(first, ("interrupted".to_string(), 0));
+        assert_eq!(w.one::<i64>("SELECT turn_ends FROM runs").await, 1, "the settled turn was counted again");
+        let shown = crate::native::board::board(&w.db, "pilot").await.unwrap().unwrap().tasks[0].run.clone().unwrap().codex.unwrap();
+        assert!(shown.daemon_lost.is_none());
+
+        // The journal answers now: the loss's notice, owed since, is told.
+        let asked = journal.lost.lock().unwrap().len();
+        journal.failing.store(false, Ordering::SeqCst);
+        watcher.tick().await.unwrap();
+        assert!(journal.lost.lock().unwrap().len() > asked);
+        assert!(w.one::<Option<String>>("SELECT lost_told_at FROM codex_runs").await.is_some());
+    }
+
+    /// A lost run is never removed (its worktree is kept), and a stop starts
+    /// no daemon: the task is held and the stop's outcome is not known.
+    #[tokio::test]
+    async fn a_lost_codex_run_is_not_removed_and_its_stop_starts_no_daemon() {
+        let w = World::new().await;
+        let journal = FakeJournal::default();
+        let (runner, daemons, _watcher, _) = codex_lost(&w, &journal).await;
+        let stopped = runner.stop(w.task, Actor::User).await.unwrap();
+        assert_eq!((stopped.state, stopped.code), (State::Unknown, "outcome_unknown"), "{stopped:?}");
+        assert!(stopped.text.contains("pid 4242: /bin/sleep 900"), "{stopped:?}");
+        assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
+        let removed = runner.remove(w.task, Actor::User, None).await.unwrap();
+        assert_eq!((removed.state, removed.code), (State::Failed, "daemon_lost"), "{removed:?}");
+        let worktree: String = w.one("SELECT worktree_path FROM runs").await;
+        assert!(Path::new(&worktree).exists(), "the lost run's worktree was removed");
+        assert_eq!(w.one::<Option<String>>("SELECT removal FROM codex_runs").await, None);
+        assert_eq!(daemons.starts.load(Ordering::SeqCst), 0, "a daemon was started");
     }
 
     /// No loss while the run's daemon is alive or its life cannot be told,

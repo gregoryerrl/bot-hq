@@ -117,14 +117,22 @@ struct Row {
     lost_at: Option<String>,
     lost_because: Option<String>,
     lost_survivors: Option<String>,
+    /// When a Deliver now continued the lost run ([`Worker::recover`]): the
+    /// loss is kept on record (its notice may still be owed), and fences
+    /// nothing any more.
+    lost_continued_at: Option<String>,
 }
 
 impl Row {
-    /// What a lost run's refusals and its sight say.
+    /// What a lost run's refusals and its sight say, while it is lost (not
+    /// continued).
     fn lost(&self) -> Option<String> {
-        self.lost_at.as_ref().map(|at| lost_text(at, self.lost_because.as_deref(), self.lost_survivors.as_deref()))
+        self.lost_at.as_ref().filter(|_| self.lost_continued_at.is_none()).map(|at| lost_text(at, self.lost_because.as_deref(), self.lost_survivors.as_deref()))
     }
 }
+
+/// The SQL of a run that is not lost: never lost, or continued since.
+pub const NOT_LOST: &str = "(lost_at IS NULL OR lost_continued_at IS NOT NULL)";
 
 /// The words of a lost run (`daemon_lost`), with the census's pids and
 /// command lines as recorded, for a controller to relay as they are.
@@ -134,6 +142,29 @@ pub fn lost_text(at: &str, because: Option<&str>, survivors: Option<&str>) -> St
         because.unwrap_or("no reason recorded"),
         survivors.unwrap_or("not made")
     )
+}
+
+/// Why a census made to continue a lost run refuses it
+/// ([`Worker::recover`]): a process it found (each named by pid and
+/// command line), or a census that could not be made. `None`: none found.
+pub fn census_refuses(session: u32, made: std::result::Result<Vec<super::census::Survivor>, String>) -> Option<(&'static str, String)> {
+    match made {
+        Err(why) => Some(("daemon_lost", format!("the census of what the lost daemon (pid {session}) may have left could not be made ({why}); nothing was continued"))),
+        Ok(found) if !found.is_empty() => Some((
+            "daemon_survivors",
+            format!(
+                "what the lost daemon (pid {session}) started may still run — census now: {}; nothing was continued. Deliver now continues the run once the census finds none",
+                super::census::named(&found)
+            ),
+        )),
+        Ok(_) => None,
+    }
+}
+
+/// The lost daemon's pid of a run (its session, for a census), from the generation it recorded.
+pub async fn lost_session(db: &NativeDb, run: i64) -> Result<u32> {
+    let generation: Option<String> = sqlx::query_scalar("SELECT lost_generation FROM codex_runs WHERE run_id = ?").bind(run).fetch_optional(db.pool()).await?.flatten();
+    Ok(generation.as_deref().and_then(super::census::parse_generation).map_or(0, |(pid, _)| pid))
 }
 
 /// What [`lose`] did.
@@ -157,13 +188,13 @@ pub struct Lost {
 pub async fn lose(db: &NativeDb, fences: &Fences, run: i64, generation: &str, because: &str, survivors: &str) -> Result<Option<Lost>> {
     let _fence = fences.of(run).await;
     let row: Row = sqlx::query_as(
-        "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors FROM codex_runs WHERE run_id = ?",
+        "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors, lost_continued_at FROM codex_runs WHERE run_id = ?",
     )
     .bind(run)
     .fetch_one(db.pool())
     .await
     .context("reading the Codex run")?;
-    if row.lost_at.is_some() || row.rested_at.is_some() || row.daemon_generation.as_deref() != Some(generation) {
+    if row.lost().is_some() || row.rested_at.is_some() || row.daemon_generation.as_deref() != Some(generation) {
         return Ok(None);
     }
     let at = now();
@@ -202,7 +233,7 @@ pub async fn lose(db: &NativeDb, fences: &Fences, run: i64, generation: &str, be
         "UPDATE codex_runs SET lost_at = ?, lost_because = ?, lost_generation = ?, lost_survivors = ?, lost_told_at = NULL, lost_continued_by = NULL, lost_continued_at = NULL,
                 active_turn = NULL, daemon_generation = NULL,
                 dispatch_state = CASE WHEN dispatch_state IN ('sending', 'sent') THEN 'uncertain' ELSE dispatch_state END
-          WHERE run_id = ? AND lost_at IS NULL AND rested_at IS NULL AND daemon_generation = ?",
+          WHERE run_id = ? AND (lost_at IS NULL OR lost_continued_at IS NOT NULL) AND rested_at IS NULL AND daemon_generation = ?",
     )
     .bind(&at)
     .bind(because)
@@ -359,7 +390,7 @@ impl Worker<'_> {
             return Ok(Dispatched::Refused { code: NO_LONGER_ASKED, text: format!("{refused:#}") });
         }
         let row: Row = sqlx::query_as(
-            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors FROM codex_runs WHERE run_id = ?",
+            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors, lost_continued_at FROM codex_runs WHERE run_id = ?",
         )
         .bind(run)
         .fetch_one(self.db.pool())
@@ -424,7 +455,7 @@ impl Worker<'_> {
                     daemon_generation = ?
               WHERE run_id = ? AND thread_id = ? AND cleanup_doubt IS NULL
                 AND (dispatch_state = 'none' OR (dispatch_state = 'accepted' AND active_turn IS NULL))
-                AND (rested_at IS NOT NULL OR daemon_generation IS ?) AND removal IS NULL AND lost_at IS NULL",
+                AND (rested_at IS NOT NULL OR daemon_generation IS ?) AND removal IS NULL AND (lost_at IS NULL OR lost_continued_at IS NOT NULL)",
         )
         .bind(tag)
         .bind(now())
@@ -492,7 +523,7 @@ impl Worker<'_> {
     pub async fn observe(&self, run: i64) -> Result<Observed> {
         let _fence = self.fences.of(run).await;
         let row: Row = sqlx::query_as(
-            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors FROM codex_runs WHERE run_id = ?",
+            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors, lost_continued_at FROM codex_runs WHERE run_id = ?",
         )
         .bind(run)
         .fetch_one(self.db.pool())
@@ -670,7 +701,7 @@ impl Worker<'_> {
     pub async fn prove_unloaded_rest(&self, run: i64, worktree: &Path) -> Result<std::result::Result<(), String>> {
         let _fence = self.fences.of(run).await;
         let row: Row = sqlx::query_as(
-            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors FROM codex_runs WHERE run_id = ?",
+            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors, lost_continued_at FROM codex_runs WHERE run_id = ?",
         )
         .bind(run)
         .fetch_one(self.db.pool())
@@ -744,7 +775,7 @@ impl Worker<'_> {
         let written = sqlx::query(
             "UPDATE codex_runs SET rested_at = ?, unsubscribed_at = CASE WHEN ? THEN ? END
               WHERE run_id = ? AND rested_at IS NULL AND cleanup_doubt IS NULL AND active_turn IS NULL AND dispatch_state IN ('none', 'accepted') AND daemon_generation = ?
-                AND removal IS NULL AND lost_at IS NULL AND run_id IN (SELECT id FROM runs WHERE ended_at IS NULL)",
+                AND removal IS NULL AND (lost_at IS NULL OR lost_continued_at IS NOT NULL) AND run_id IN (SELECT id FROM runs WHERE ended_at IS NULL)",
         )
         .bind(&at)
         .bind(let_go)
@@ -816,7 +847,7 @@ impl Worker<'_> {
     pub async fn halt(&self, run: i64, worktree: Option<&Path>) -> Result<Halted> {
         let _fence = self.fences.of(run).await;
         let row: Row = sqlx::query_as(
-            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors FROM codex_runs WHERE run_id = ?",
+            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors, lost_continued_at FROM codex_runs WHERE run_id = ?",
         )
         .bind(run)
         .fetch_one(self.db.pool())
@@ -919,6 +950,98 @@ impl Worker<'_> {
         })
     }
 
+    /// Claim the run's removal (`removal = 'worktree_removing'`) in the
+    /// same hold of its fence as the proof that it is quiet, so that no
+    /// dispatch or resume comes between the proof and the claim: `None`
+    /// when it is claimed, else why not (nothing written but a doubt the
+    /// proof may keep). A lost run is never quiet, so never claimed.
+    pub async fn claim_removal(&self, run: i64, worktree: Option<&Path>) -> Result<Option<String>> {
+        let _fence = self.fences.of(run).await;
+        if let Quiet::Never(why) | Quiet::NotYet(why) = self.prove_quiet(run, worktree).await? {
+            return Ok(Some(why));
+        }
+        let claimed = sqlx::query("UPDATE codex_runs SET removal = 'worktree_removing' WHERE run_id = ? AND removal IS NULL AND (lost_at IS NULL OR lost_continued_at IS NOT NULL)")
+            .bind(run)
+            .execute(self.db.pool())
+            .await?
+            .rows_affected();
+        Ok(if claimed == 1 { None } else { Some("the run's removal is under way already, or the run was lost meanwhile".into()) })
+    }
+
+    /// Continue a lost run (Deliver now; the daemon this worker reaches was
+    /// started for it): under the run's fence, a census made now
+    /// (`census(session)`, the lost daemon's pid as the session) finds
+    /// nothing of what the lost daemon may have left, or nothing is
+    /// continued (a census that cannot be made refuses too); the run's own
+    /// thread is resumed in `worktree` (the run's, proven by the caller;
+    /// held to the worker's posture) under one daemon generation, never a
+    /// new thread; then the loss is marked continued by `by` (kept on
+    /// record, its notice still owed if it is) and the run recorded under
+    /// this daemon, not at rest: its rest is the next observation's to prove.
+    /// `Ok(Ok(()))` too when the run is not lost.
+    pub async fn recover(
+        &self,
+        run: i64,
+        worktree: &Path,
+        by: &str,
+        census: &(dyn Fn(u32) -> std::result::Result<Vec<super::census::Survivor>, String> + Sync),
+    ) -> Result<std::result::Result<(), (&'static str, String)>> {
+        let _fence = self.fences.of(run).await;
+        let row: Row = sqlx::query_as(
+            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors, lost_continued_at FROM codex_runs WHERE run_id = ?",
+        )
+        .bind(run)
+        .fetch_one(self.db.pool())
+        .await
+        .context("reading the Codex run")?;
+        if row.lost().is_none() {
+            return Ok(Ok(()));
+        }
+        let lost_at = row.lost_at.clone().unwrap_or_default();
+        let Some(thread) = row.thread_id.clone() else {
+            return Ok(Err(("daemon_lost", "the lost run has no thread on record to resume; nothing was continued".into())));
+        };
+        let session = lost_session(self.db, run).await?;
+        if let Some(refused) = census_refuses(session, census(session)) {
+            return Ok(Err(refused));
+        }
+        let before = match (self.generation)() {
+            Ok(generation) => generation,
+            Err((code, why)) => return Ok(Err((code, format!("{why}; nothing was continued")))),
+        };
+        match self.call.call("thread/resume", protocol::thread_resume(&thread, worktree)).await {
+            Ok(answer) => match super::daemon::check_thread(&answer, worktree) {
+                Ok(named) if named == thread => {}
+                Ok(named) => return Ok(Err(("thread_not_resumed", format!("resuming {thread} answered for thread {named}; nothing was continued, and no new thread is made")))),
+                Err((_, text)) => {
+                    self.doubt(run, &format!("the resumed thread's posture was refused: {text}")).await?;
+                    return Ok(Err(("thread_not_resumed", format!("{text}; nothing was continued"))));
+                }
+            },
+            Err(failure) => {
+                let text = format!("the run's thread {thread} could not be resumed ({failure}); nothing was continued, and no new thread is made");
+                return Ok(Err(("thread_not_resumed", text)));
+            }
+        }
+        let after = (self.generation)();
+        if after.as_ref().ok() != Some(&before) {
+            return Ok(Err(("daemon_replaced", format!("the daemon changed from {before} to {after:?} while the thread was resumed; nothing was continued"))));
+        }
+        let written = sqlx::query(
+            "UPDATE codex_runs SET lost_continued_by = ?, lost_continued_at = ?, daemon_generation = ?, active_turn = NULL, rested_at = NULL
+              WHERE run_id = ? AND lost_at = ? AND lost_continued_at IS NULL",
+        )
+        .bind(by)
+        .bind(now())
+        .bind(&before)
+        .bind(run)
+        .bind(&lost_at)
+        .execute(self.db.pool())
+        .await?
+        .rows_affected();
+        Ok(if written == 1 { Ok(()) } else { Err(("daemon_lost", "the run changed while it was continued; nothing was continued".into())) })
+    }
+
     /// The one proof that a run is quiet (a stop, a removal, a release),
     /// under the fence its caller holds; fail-closed:
     /// - no doubt stands on the run (a doubt is never read past);
@@ -935,7 +1058,7 @@ impl Worker<'_> {
     /// - the daemon's generation the same from the first read to the last.
     async fn prove_quiet(&self, run: i64, worktree: Option<&Path>) -> Result<Quiet> {
         let row: Row = sqlx::query_as(
-            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors FROM codex_runs WHERE run_id = ?",
+            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt, lost_at, lost_because, lost_survivors, lost_continued_at FROM codex_runs WHERE run_id = ?",
         )
         .bind(run)
         .fetch_one(self.db.pool())

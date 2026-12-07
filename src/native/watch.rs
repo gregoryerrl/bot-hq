@@ -1165,7 +1165,7 @@ impl Watcher {
                 any_lost |= self.lose_if_dead(workers.as_ref(), run).await?;
             }
             let state: Option<(Option<String>, Option<String>, Option<String>, bool)> = sqlx::query_as(
-                "SELECT lost_at, lost_because, lost_survivors, rested_at IS NOT NULL AND cleanup_doubt IS NULL FROM codex_runs WHERE run_id = ?",
+                "SELECT CASE WHEN lost_continued_at IS NULL THEN lost_at END, lost_because, lost_survivors, rested_at IS NOT NULL AND cleanup_doubt IS NULL FROM codex_runs WHERE run_id = ?",
             )
             .bind(run)
             .fetch_optional(self.db.pool())
@@ -1281,7 +1281,7 @@ impl Watcher {
         use crate::native::codex::census;
         let found: Option<(Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT c.daemon_generation, r.worktree_path FROM codex_runs c JOIN runs r ON r.id = c.run_id
-              WHERE c.run_id = ? AND c.lost_at IS NULL AND c.rested_at IS NULL AND c.thread_id IS NOT NULL",
+              WHERE c.run_id = ? AND (c.lost_at IS NULL OR c.lost_continued_at IS NOT NULL) AND c.rested_at IS NULL AND c.thread_id IS NOT NULL",
         )
         .bind(run)
         .fetch_optional(self.db.pool())
@@ -1320,7 +1320,7 @@ impl Watcher {
     async fn tell_codex(&self, run: i64) -> Result<()> {
         let Some(counted) = &self.counted else { return Ok(()) };
         let found: Option<(i64, i64, bool)> = sqlx::query_as(
-            "SELECT r.turn_ends, r.told_turn_ends, (c.rested_at IS NOT NULL AND c.cleanup_doubt IS NULL) OR c.lost_at IS NOT NULL FROM runs r JOIN codex_runs c ON c.run_id = r.id WHERE r.id = ?",
+            "SELECT r.turn_ends, r.told_turn_ends, (c.rested_at IS NOT NULL AND c.cleanup_doubt IS NULL) OR (c.lost_at IS NOT NULL AND c.lost_continued_at IS NULL) FROM runs r JOIN codex_runs c ON c.run_id = r.id WHERE r.id = ?",
         )
         .bind(run)
         .fetch_optional(self.db.pool())

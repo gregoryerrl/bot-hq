@@ -464,7 +464,7 @@ const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.s
 const RUNS: &str = "SELECT r.account_dir, r.model_row, r.model_label, r.model_asked, r.effort_asked, r.model_seen, r.effort_seen, r.model_seen_at, r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.identity_doubt, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
         r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure, r.failed_turn_at, r.failed_turn_error, r.retries, r.retry_at, r.runtime,
         c.run_id AS codex_run, c.thread_id AS codex_thread, c.thread_status AS codex_status, c.dispatch_state AS codex_dispatch, c.rested_at AS codex_rested_at, c.cleanup_doubt AS codex_doubt, c.observe_error AS codex_observe_error, c.removal AS codex_removal,
-        c.lost_at AS codex_lost_at, c.lost_because AS codex_lost_because, c.lost_survivors AS codex_lost_survivors,
+        CASE WHEN c.lost_continued_at IS NULL THEN c.lost_at END AS codex_lost_at, c.lost_because AS codex_lost_because, c.lost_survivors AS codex_lost_survivors,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'uncertain') AS uncertain,

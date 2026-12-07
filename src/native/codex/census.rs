@@ -29,13 +29,21 @@ pub struct Survivor {
     pub command: String,
 }
 
+/// How many survivors are named one by one ([`named`]).
+pub const NAMED_AT_MOST: usize = 16;
+
 /// The survivors as the texts and records name them: `pid N: command; …`,
-/// or "none found" (never "none left").
+/// or "none found" (never "none left"); past [`NAMED_AT_MOST`], how many
+/// more were found and not named, said so.
 pub fn named(survivors: &[Survivor]) -> String {
     if survivors.is_empty() {
         return "none found".into();
     }
-    survivors.iter().map(|s| format!("pid {}: {}", s.pid, s.command)).collect::<Vec<_>>().join("; ")
+    let mut said = survivors.iter().take(NAMED_AT_MOST).map(|s| format!("pid {}: {}", s.pid, s.command)).collect::<Vec<_>>().join("; ");
+    if survivors.len() > NAMED_AT_MOST {
+        said.push_str(&format!("; and {} more found, not named here", survivors.len() - NAMED_AT_MOST));
+    }
+    said
 }
 
 /// The pid and the start (`seconds.micros`) of a generation key
@@ -163,6 +171,10 @@ fn working_directory(pid: u32) -> Option<std::path::PathBuf> {
     (!bytes.is_empty()).then(|| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
 }
 
+/// How much of a command line is kept ([`command_line`]).
+#[cfg(target_os = "macos")]
+const COMMAND_BYTES: usize = 512;
+
 /// The process's arguments (`KERN_PROCARGS2`), joined by spaces.
 #[cfg(target_os = "macos")]
 fn command_line(pid: u32) -> Option<String> {
@@ -195,8 +207,12 @@ fn command_line(pid: u32) -> Option<String> {
         return None;
     }
     let joined = args.join(" ");
-    let end = crate::text::floor_char_boundary(&joined, 512.min(joined.len()));
-    Some(joined[..end].to_string())
+    if joined.len() <= COMMAND_BYTES {
+        return Some(joined);
+    }
+    // Cut, and said to be.
+    let end = crate::text::floor_char_boundary(&joined, COMMAND_BYTES);
+    Some(format!("{}… (cut at {COMMAND_BYTES} bytes)", &joined[..end]))
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -232,5 +248,7 @@ mod tests {
         assert!(found.iter().any(|s| s.pid == there.id() && s.command == "/bin/sleep 31"), "{found:?}");
         assert!(!found.iter().any(|s| s.pid == away.id()), "{found:?}");
         assert_eq!(named(&[]), "none found");
+        let many: Vec<Survivor> = (1..=NAMED_AT_MOST as u32 + 2).map(|pid| Survivor { pid, command: "x".into() }).collect();
+        assert!(named(&many).ends_with("pid 16: x; and 2 more found, not named here"), "{}", named(&many));
     }
 }
