@@ -87,13 +87,12 @@ pub enum Receipted {
 
 /// What the caller of [`Storage::insert_control_event_under_receipt`] makes
 /// of the receipt held (none, or its JSON).
-#[derive(Debug, Clone, PartialEq)]
 pub enum ReceiptDecision {
     /// It covers the event: this row holds it.
     Covered(i64),
-    /// Write the row; and the receipt as given (the new row's id put in as
-    /// `journal_id`), or leave it as it is.
-    Insert(Option<serde_json::Value>),
+    /// Write the row, and then the receipt this makes of the new row's id
+    /// (in the same transaction).
+    Insert(Box<dyn FnOnce(i64) -> serde_json::Value + Send>),
 }
 
 impl Storage {
@@ -153,10 +152,7 @@ impl Storage {
         .await
         .context("journaling a control event")?
         .last_insert_rowid();
-        if let Some(mut mark) = mark {
-            mark["journal_id"] = serde_json::json!(id);
-            Self::set_setting_on(&mut tx, receipt_key, &mark.to_string()).await?;
-        }
+        Self::set_setting_on(&mut tx, receipt_key, &mark(id).to_string()).await?;
         tx.commit().await.context("committing a receipted journal write")?;
         Ok(Receipted::Inserted(id))
     }

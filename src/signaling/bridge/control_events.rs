@@ -406,30 +406,48 @@ impl ControlEventJournal {
     /// written ([`Storage::insert_control_event_under_receipt`], one
     /// transaction). A row under the same key answers. Beside it, the run's
     /// delivery receipt `app_settings['native_turn_end_receipt:<project>:<run>']
-    /// = {"base": B, "count": N, "journal_id": J}` says every turn end of the
-    /// run from B to N is in the journal (B: where the first event journaled
-    /// here began). It answers an event inside B..=N without a row, so a key
-    /// swept away by the retention is not journaled again; it is moved only
-    /// by an event that leaves no gap (`B <= from <= N + 1`). Any other event
-    /// is journaled under its key and leaves the receipt as it was: a turn
-    /// end never covered is never answered as delivered. A receipt without
-    /// numbers for all three refuses. Claude runs do not come here: their
-    /// broadcast keeps the row-key lookup ([`Self::record`]).
+    /// = {"base": B, "count": N, "journal_id": J, "beyond": {"<count>": row}}`
+    /// says every turn end of the run from B to N is in the journal (B: where
+    /// the first event journaled here began), and so is each event named
+    /// beyond that range, by its count. It answers such an event without a
+    /// row, so a key swept away by the retention is not journaled again. The
+    /// range is moved only by an event that leaves no gap (`B <= from <= N +
+    /// 1`; what it then takes in is dropped from `beyond`); any other event
+    /// is journaled under its key and named in `beyond`, the range left as
+    /// it was: a turn end never covered is never answered as delivered. A
+    /// receipt without its numbers refuses. Claude runs do not come here:
+    /// their broadcast keeps the row-key lookup ([`Self::record`]).
     pub async fn codex_turn_end(&self, storage: &Storage, seen: &crate::native::area::TurnEndSeen) -> anyhow::Result<i64> {
         use crate::storage::ReceiptDecision;
         let (count, from) = (seen.count, seen.from);
         let row = Self::turn_end_row(&seen.project, seen.task, seen.number, seen.run, count, from, seen.failed.as_deref(), seen.first_check.as_deref());
         let receipt = format!("native_turn_end_receipt:{}:{}", seen.project, seen.run);
         let decide = |held: Option<&serde_json::Value>| -> anyhow::Result<ReceiptDecision> {
-            let Some(held) = held else { return Ok(ReceiptDecision::Insert(Some(serde_json::json!({"base": from, "count": count})))) };
+            let Some(held) = held else {
+                return Ok(ReceiptDecision::Insert(Box::new(move |id| serde_json::json!({"base": from, "count": count, "journal_id": id, "beyond": {}}))));
+            };
             let number = |field: &str| held.get(field).and_then(serde_json::Value::as_i64).with_context(|| format!("the delivery receipt names no {field}"));
             let (base, said, id) = (number("base")?, number("count")?, number("journal_id")?);
+            let beyond = held.get("beyond").and_then(serde_json::Value::as_object).context("the delivery receipt names no events beyond its range")?;
+            let mut kept = serde_json::Map::new();
+            for (key, row) in beyond {
+                let (Ok(at), Some(row)) = (key.parse::<i64>(), row.as_i64()) else { anyhow::bail!("the delivery receipt names an event beyond its range unreadably ({key})") };
+                kept.insert(at.to_string(), serde_json::json!(row));
+            }
+            if let Some(row) = kept.get(&count.to_string()).and_then(serde_json::Value::as_i64) {
+                return Ok(ReceiptDecision::Covered(row));
+            }
             Ok(if base <= from && count <= said {
                 ReceiptDecision::Covered(id)
             } else if base <= from && from <= said + 1 {
-                ReceiptDecision::Insert(Some(serde_json::json!({"base": base, "count": count})))
+                // The range moves up to this count; what lay beyond it and is now inside is covered by the range.
+                kept.retain(|key, _| key.parse::<i64>().is_ok_and(|at| at < base || at > count));
+                ReceiptDecision::Insert(Box::new(move |row| serde_json::json!({"base": base, "count": count, "journal_id": row, "beyond": kept})))
             } else {
-                ReceiptDecision::Insert(None)
+                ReceiptDecision::Insert(Box::new(move |row| {
+                    kept.insert(count.to_string(), serde_json::json!(row));
+                    serde_json::json!({"base": base, "count": said, "journal_id": id, "beyond": kept})
+                }))
             })
         };
         match storage.insert_control_event_under_receipt(&row, &receipt, decide).await? {
@@ -945,7 +963,7 @@ mod tests {
         };
         let keys = || async { rows(&storage).await.into_iter().filter_map(|r| r.ref_id).collect::<Vec<_>>() };
         let first = said(turn_end_of(33, 5, 4)).await.unwrap();
-        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 5, "journal_id": first}));
+        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 5, "journal_id": first, "beyond": {}}));
         let only = rows(&storage).await;
         assert_eq!(keys().await, ["run-33-turn-5"]);
         assert!(only[0].detail.as_deref().unwrap().contains("has ended turns (its turn ends 4–5)"), "{only:?}");
@@ -958,27 +976,42 @@ mod tests {
         assert!(rows(&storage).await.is_empty());
         assert_eq!(said(turn_end_of(33, 5, 5)).await.unwrap(), first);
         assert!(rows(&storage).await.is_empty(), "a swept turn end was journaled again");
-        // A lower count the receipt never covered (below its base): journaled, receipt unmoved.
+        // A lower count the receipt never covered (below its base): journaled, named beyond the range.
         let lower = said(turn_end_of(33, 3, 1)).await.unwrap();
         assert!(lower > first);
         assert_eq!(keys().await, ["run-33-turn-3"]);
-        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 5, "journal_id": first}));
-        // Past a gap (6 not said): journaled, receipt unmoved; the event that fills it moves it.
+        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 5, "journal_id": first, "beyond": {"3": lower}}));
+        // Past a gap (6 not said): journaled, named beyond the range.
         let past = said(turn_end_of(33, 8, 7)).await.unwrap();
-        assert_eq!(receipt(33).await["count"], 5);
+        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 5, "journal_id": first, "beyond": {"3": lower, "8": past}}));
+        // Their rows swept, and their answers lost: said again, each is answered by the receipt, with no row.
+        storage.purge_control_events("9999-01-01T00:00:00Z", 0).await.unwrap();
+        assert_eq!(said(turn_end_of(33, 3, 1)).await.unwrap(), lower);
+        assert_eq!(said(turn_end_of(33, 8, 7)).await.unwrap(), past);
+        assert!(rows(&storage).await.is_empty(), "a swept turn end beyond the range was journaled again");
+        // The event that fills the gap moves the range; what lies beyond it stays named.
         let filled = said(turn_end_of(33, 6, 6)).await.unwrap();
-        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 6, "journal_id": filled}));
         assert!(filled > past && past > lower);
-        assert_eq!(keys().await, ["run-33-turn-3", "run-33-turn-8", "run-33-turn-6"]);
+        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 6, "journal_id": filled, "beyond": {"3": lower, "8": past}}));
+        // And one that takes a named event into the range drops it from beyond.
+        let joined = said(turn_end_of(33, 9, 7)).await.unwrap();
+        assert_eq!(receipt(33).await, serde_json::json!({"base": 4, "count": 9, "journal_id": joined, "beyond": {"3": lower}}));
+        assert_eq!(keys().await, ["run-33-turn-6", "run-33-turn-9"]);
         // Another run: its own receipt.
         said(turn_end_of(34, 1, 1)).await.unwrap();
         assert_eq!(receipt(34).await["count"], 1);
         // A receipt that is not JSON, or JSON without its numbers: an error, and nothing written.
-        for (run, bad) in [(35, "not a receipt"), (36, r#"{"journal_id": 1}"#), (37, r#"{"base": 1, "count": "5", "journal_id": 1}"#)] {
+        for (run, bad) in [
+            (35, "not a receipt"),
+            (36, r#"{"journal_id": 1}"#),
+            (37, r#"{"base": 1, "count": "5", "journal_id": 1, "beyond": {}}"#),
+            (38, r#"{"base": 1, "count": 5, "journal_id": 1}"#),
+            (39, r#"{"base": 1, "count": 5, "journal_id": 1, "beyond": {"x": 2}}"#),
+        ] {
             storage.set_setting(&format!("native_turn_end_receipt:pilot:{run}"), bad).await.unwrap();
             assert!(said(turn_end_of(run, 1, 1)).await.is_err(), "{bad}");
         }
-        assert_eq!(rows(&storage).await.len(), 4);
+        assert_eq!(rows(&storage).await.len(), 3);
     }
 
     /// A Claude run's broadcast keeps the lookup by its row's key, with no
