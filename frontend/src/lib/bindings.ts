@@ -2433,7 +2433,14 @@ removal: string | null;
  * command line), in `daemon_lost` words. Nothing is sent and nothing is
  * removed until a Deliver now continues it.
  */
-daemon_lost: string | null }
+daemon_lost: string | null; 
+/**
+ * The newest host-run commit of the run's worktree (`task_commit`), in
+ * words: its number, how it stands (`running (unreconciled…)` until the
+ * next commit of the run settles one a stop of the app left), the
+ * commit, the branch, its code, and an index left behind its branch.
+ */
+last_commit: string | null }
 /**
  * The answer to a connect: the voice service's SDP and the connection's
  * number, which the dialog matches realtime events against.

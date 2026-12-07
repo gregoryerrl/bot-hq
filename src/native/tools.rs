@@ -597,6 +597,10 @@ fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
                 thread[name] = json!(short(value, PATH_BYTES));
             }
         }
+        // Whole, with its commit and an index's repair command.
+        if let Some(commit) = &codex.last_commit {
+            thread["last_commit"] = json!(short(commit, LOST_BYTES));
+        }
         // Whole, pids and command lines: a controller relays it as it is.
         if let Some(lost) = &codex.daemon_lost {
             thread["daemon_lost"] = json!(short(lost, LOST_BYTES));
@@ -1685,6 +1689,7 @@ mod tests {
                 observe_error: None,
                 removal: None,
                 daemon_lost: None,
+                last_commit: Some("commit 2: succeeded abc on bhq/x (committed)".into()),
             }),
             ..not_known_run()
         };
@@ -1692,7 +1697,7 @@ mod tests {
         assert_eq!(shown["runtime"], "codex");
         assert_eq!(
             shown["codex"],
-            json!({"thread": "019a-thread", "status": "idle", "dispatch": "accepted", "at_rest_since": "2026-12-06T10:00:00.000Z", "cleanup_doubt": "the daemon changed"})
+            json!({"thread": "019a-thread", "status": "idle", "dispatch": "accepted", "at_rest_since": "2026-12-06T10:00:00.000Z", "cleanup_doubt": "the daemon changed", "last_commit": "commit 2: succeeded abc on bhq/x (committed)"})
         );
         let claude = run_shown(&not_known_run(), false, PREVIEWS[0]);
         assert!(claude.get("runtime").is_none() && claude.get("codex").is_none());

@@ -43,6 +43,9 @@ use serde_json::Value;
 use crate::meeting::external::{clip_chars, run_bounded, Output};
 use crate::native::claude_cli::task_env;
 
+mod commit;
+pub use commit::{lock_identity, CommitPlace, Ident, IndexLock, Made, Refusal, Screens};
+
 /// What a hook installed by bot-hq's policy layer carries.
 const MANAGED_MARKER: &str = "managed-by: bot-hq policy-check";
 

@@ -679,7 +679,8 @@ export type TaskAction =
   | "give_up";
 
 /** What keeps a Codex worker's run back: a doubt about its commands, a
- *  removal that did not finish, and a lost daemon. */
+ *  removal that did not finish, a lost daemon; and a commit of bot-hq's
+ *  whose index is behind its branch, or not settled yet. */
 function codexNotes(codex: CodexRunView): Note[] {
   const notes: Note[] = [];
   if (codex.cleanup_doubt !== null) {
@@ -690,6 +691,10 @@ function codexNotes(codex: CodexRunView): Note[] {
   }
   if (codex.daemon_lost !== null) {
     notes.push({ tone: "error", text: `Its worker's daemon was lost: ${codex.daemon_lost}.` });
+  }
+  // A commit bot-hq made that left the index behind its branch, or that a stop of the app left unsettled.
+  if (codex.last_commit !== null && (codex.last_commit.includes("index_pending") || codex.last_commit.includes("running (unreconciled"))) {
+    notes.push({ tone: "warning", text: `Its last commit by bot-hq: ${codex.last_commit}.` });
   }
   return notes;
 }

@@ -172,6 +172,9 @@ use crate::native::registry::{self, IdentityDoubt, Lists, Sight, Unclear};
 use crate::native::report as run_report;
 use crate::native::rest::{self, Standing, Word};
 
+mod commit;
+pub use commit::{CommitAnswer, MESSAGE_BYTES};
+
 /// Who asked for an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Actor {
@@ -1144,6 +1147,11 @@ pub struct Runner {
     /// worktree place, after the look and before its answer is acted on.
     #[cfg(test)]
     after_the_codex_place: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// For the tests: called once by the next commit of a Codex run at the
+    /// step named (`move`: before its branch is moved; `index`: after, before
+    /// its index is put in place).
+    #[cfg(test)]
+    commit_steps: std::sync::Mutex<HashMap<&'static str, Box<dyn FnOnce() + Send>>>,
 }
 
 impl Runner {
@@ -1171,6 +1179,8 @@ impl Runner {
             after_the_claim: Default::default(),
             #[cfg(test)]
             after_the_codex_place: Default::default(),
+            #[cfg(test)]
+            commit_steps: Default::default(),
         }
     }
 
@@ -8195,6 +8205,293 @@ mod tests {
         let note = journal.notes.lock().unwrap().last().cloned().flatten().unwrap();
         assert!(note.starts_with("turn end 2: "), "{note}");
         assert!(w.one::<bool>("SELECT COUNT(*) = 2 FROM codex_turn_outbox WHERE acknowledged_at IS NOT NULL").await);
+    }
+
+    /// The project's policy as the tests screen commits by: `Forbidden-Word`
+    /// kept out of messages and added lines, committed migrations append-only.
+    fn commit_screens() -> crate::native::checkout::Screens {
+        let word = |text: &str| text.contains("Forbidden-Word").then(|| "Forbidden-Word".to_string());
+        crate::native::checkout::Screens {
+            message: Box::new(word),
+            content: Box::new(word),
+            immutable: Box::new(|status: &str| {
+                status
+                    .lines()
+                    .filter_map(|line| {
+                        let mut cols = line.split('\t');
+                        let code = cols.next()?.chars().next()?;
+                        let path = cols.next()?;
+                        (matches!(code, 'M' | 'D' | 'R') && path.starts_with("migrations/") && path.ends_with(".sql")).then(|| path.to_string())
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    /// A Codex run at rest after its first turn, the user's checkout with an
+    /// identity of its own: the runner, the run, its worktree and its branch.
+    async fn codex_committable(w: &World) -> (Arc<Runner>, Arc<crate::native::codex::fake::FakeDaemons>, i64, PathBuf, String) {
+        git(&w.path("user"), &["config", "user.name", "User One"]);
+        git(&w.path("user"), &["config", "user.email", "one@example.invalid"]);
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let runner = Arc::new(codex_runner(w, &daemons));
+        let started = runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap();
+        assert_eq!(started.code, "started", "{started:?}");
+        let thread = w.one::<String>("SELECT thread_id FROM codex_runs").await;
+        let watcher = crate::native::watch::Watcher::new(w.db.clone(), w.fake.clone(), runner.clone(), w.queue.clone(), w.path("records"));
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        assert!(w.one::<Option<String>>("SELECT rested_at FROM codex_runs").await.is_some(), "the run was not seen at rest");
+        let tree = PathBuf::from(w.one::<String>("SELECT worktree_path FROM runs").await);
+        let branch = format!("bhq/{}", w.one::<String>("SELECT name_tag FROM runs").await);
+        (runner, daemons, started.run.unwrap(), tree, branch)
+    }
+
+    fn gitdir_of(tree: &Path) -> PathBuf {
+        PathBuf::from(git(tree, &["rev-parse", "--absolute-git-dir"]))
+    }
+
+    /// Everything in the worktree, REPORT.md with it, is committed on the
+    /// run's branch with the message given, as the user's checkout commits
+    /// (author and committer), never pushed; the index is put in place, so
+    /// the worktree is clean after; nothing is left of the commit's own
+    /// files; the row says so and task_read shows it. A second commit with
+    /// nothing new makes none.
+    #[tokio::test]
+    async fn a_codex_run_is_committed_on_its_branch_as_the_users_checkout_commits() {
+        let w = World::new().await;
+        let (runner, _daemons, run, tree, branch) = codex_committable(&w).await;
+        let base = git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(tree.join("work.txt"), "done\n").unwrap();
+        std::fs::write(tree.join("REPORT.md"), "# Report\n").unwrap();
+        let answer = runner.commit_codex(w.task, run, "add: the work", Actor::Controller, &commit_screens()).await.unwrap();
+        assert_eq!((answer.state, answer.code), ("committed", "committed"), "{answer:?}");
+        let hash = answer.hash.clone().unwrap();
+        assert_eq!(git(&tree, &["rev-parse", &format!("refs/heads/{branch}")]), hash);
+        assert_eq!(git(&tree, &["rev-parse", "HEAD^"]), base);
+        assert_eq!(answer.author.as_deref(), Some("User One <one@example.invalid>"));
+        assert_eq!(answer.committer, answer.author);
+        assert_eq!(git(&tree, &["log", "-1", "--format=%an <%ae>|%cn <%ce>|%B"]), "User One <one@example.invalid>|User One <one@example.invalid>|add: the work");
+        let files = git(&tree, &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(files.lines().any(|f| f == "REPORT.md") && files.lines().any(|f| f == "work.txt"), "{files}");
+        assert_eq!(git(&tree, &["status", "--porcelain"]), "", "the index was left behind its branch");
+        assert!(answer.index_pending.is_none() && answer.reconciled.is_empty());
+        assert!(!gitdir_of(&tree).join("index.lock").exists());
+        assert_eq!(std::fs::read_dir(w.path("data/native/commits")).unwrap().count(), 0, "the commit's own files were left");
+        let row: (String, i64, String, Option<String>) = sqlx::query_as("SELECT state, branch_moved, requested_by, commit_hash FROM codex_commits").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!(row, ("succeeded".into(), 1, "driver".into(), Some(hash.clone())));
+        let shown = crate::native::board::board(&w.db, "pilot").await.unwrap().unwrap().tasks[0].run.clone().unwrap().codex.unwrap().last_commit.unwrap();
+        assert!(shown.contains("succeeded") && shown.contains(&hash), "{shown}");
+
+        let again = runner.commit_codex(w.task, run, "add: more", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!((again.state, again.code), ("failed", "nothing_to_commit"), "{again:?}");
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), hash);
+    }
+
+    /// A forbidden message, a forbidden added line and an edit of a
+    /// committed migration each refuse the commit with the branch and the
+    /// index byte for byte as they were, what the user staged kept staged;
+    /// a new migration is committed, the user's staging with it.
+    #[tokio::test]
+    async fn a_refused_codex_commit_leaves_the_branch_and_the_index_as_they_were() {
+        let w = World::new().await;
+        let (runner, _daemons, run, tree, _branch) = codex_committable(&w).await;
+        let index = gitdir_of(&tree).join("index");
+        std::fs::create_dir_all(tree.join("migrations")).unwrap();
+        std::fs::write(tree.join("migrations/0001_a.sql"), "CREATE TABLE a (x);\n").unwrap();
+        let first = runner.commit_codex(w.task, run, "add: a migration", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!(first.code, "committed", "{first:?}");
+        std::fs::write(tree.join("staged.txt"), "mine\n").unwrap();
+        git(&tree, &["add", "staged.txt"]);
+        let now = || (git(&tree, &["rev-parse", "HEAD"]), std::fs::read(&index).unwrap());
+        let kept = now();
+
+        let said = runner.commit_codex(w.task, run, "add: Forbidden-Word", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!((said.state, said.code), ("refused", "forbidden_word"), "{said:?}");
+        assert!(now() == kept);
+        std::fs::write(tree.join("note.txt"), "a Forbidden-Word here\n").unwrap();
+        let added = runner.commit_codex(w.task, run, "add: a note", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!((added.state, added.code), ("failed", "forbidden_word"), "{added:?}");
+        assert!(now() == kept);
+        std::fs::remove_file(tree.join("note.txt")).unwrap();
+        std::fs::write(tree.join("migrations/0001_a.sql"), "CREATE TABLE a (y);\n").unwrap();
+        let edited = runner.commit_codex(w.task, run, "fix: the migration", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!((edited.state, edited.code), ("failed", "immutable_file"), "{edited:?}");
+        assert!(edited.text.contains("migrations/0001_a.sql"), "{edited:?}");
+        assert!(now() == kept);
+        assert_eq!(git(&tree, &["diff", "--cached", "--name-only"]), "staged.txt", "the user's staging was lost");
+        assert!(!gitdir_of(&tree).join("index.lock").exists());
+
+        std::fs::write(tree.join("migrations/0001_a.sql"), "CREATE TABLE a (x);\n").unwrap();
+        std::fs::write(tree.join("migrations/0002_b.sql"), "CREATE TABLE b (x);\n").unwrap();
+        let next = runner.commit_codex(w.task, run, "add: another migration", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!(next.code, "committed", "{next:?}");
+        let files = git(&tree, &["show", "--name-only", "--format=", "HEAD"]);
+        assert!(files.contains("migrations/0002_b.sql") && files.contains("staged.txt"), "{files}");
+        let states: Vec<(String, String)> = sqlx::query_as("SELECT state, code FROM codex_commits ORDER BY id").fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(states.iter().map(|(s, c)| format!("{s} {c}")).collect::<Vec<_>>(), ["succeeded committed", "failed forbidden_word", "failed immutable_file", "succeeded committed"]);
+    }
+
+    /// What git would hand to a program, or an operation under way, refuses
+    /// the commit: an index lock someone holds (left as it is), a merge in
+    /// progress, a filter set in the clone's configuration, a setting read
+    /// from outside the clone. A `.gitattributes` naming a filter that is
+    /// set nowhere is inert: the file is committed as it is.
+    #[tokio::test]
+    async fn a_codex_commit_refuses_what_git_would_hand_to_a_program_or_an_operation_under_way() {
+        let w = World::new().await;
+        let (runner, _daemons, run, tree, _branch) = codex_committable(&w).await;
+        let gitdir = gitdir_of(&tree);
+        std::fs::write(tree.join("a.txt"), "a\n").unwrap();
+        let screens = commit_screens();
+        let commit = || runner.commit_codex(w.task, run, "add: a", Actor::User, &screens);
+
+        std::fs::write(gitdir.join("index.lock"), "theirs").unwrap();
+        let locked = commit().await.unwrap();
+        assert_eq!((locked.state, locked.code), ("failed", "index_locked"), "{locked:?}");
+        assert_eq!(std::fs::read_to_string(gitdir.join("index.lock")).unwrap(), "theirs", "someone's lock was touched");
+        std::fs::remove_file(gitdir.join("index.lock")).unwrap();
+
+        std::fs::write(gitdir.join("MERGE_HEAD"), git(&tree, &["rev-parse", "HEAD"])).unwrap();
+        assert_eq!(commit().await.unwrap().code, "git_busy");
+        std::fs::remove_file(gitdir.join("MERGE_HEAD")).unwrap();
+
+        git(&w.checkout(), &["config", "filter.x.clean", "cat"]);
+        let filter = commit().await.unwrap();
+        assert_eq!((filter.state, filter.code), ("refused", "git_drivers"), "{filter:?}");
+        assert!(filter.text.contains("filter.x.clean"), "{filter:?}");
+        git(&w.checkout(), &["config", "--unset", "filter.x.clean"]);
+
+        std::fs::write(w.path("outside.cfg"), "[core]\n\tbare = false\n").unwrap();
+        git(&w.checkout(), &["config", "include.path", w.path("outside.cfg").to_str().unwrap()]);
+        assert_eq!(commit().await.unwrap().code, "git_drivers");
+        git(&w.checkout(), &["config", "--unset", "include.path"]);
+
+        std::fs::write(tree.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+        let inert = commit().await.unwrap();
+        assert_eq!(inert.code, "committed", "{inert:?}");
+        assert_eq!(git(&tree, &["show", "HEAD:a.txt"]), "a");
+    }
+
+    /// Only the run asked of, a Codex run, at rest: a run at work and a run
+    /// that is not the task's now are refused, nothing written.
+    #[tokio::test]
+    async fn a_codex_run_that_is_not_at_rest_or_not_the_one_asked_of_is_not_committed() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let runner = Arc::new(codex_runner(&w, &daemons));
+        let run = runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().run.unwrap();
+        let working = runner.commit_codex(w.task, run, "add: x", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!((working.state, working.code), ("refused", "not_at_rest"), "{working:?}");
+        let other = runner.commit_codex(w.task, run + 1, "add: x", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!(other.code, "run_changed", "{other:?}");
+        assert_eq!(runner.commit_codex(w.task, run, "  ", Actor::User, &commit_screens()).await.unwrap().code, "message_refused");
+        assert_eq!(runner.commit_codex(w.task, run, &"x".repeat(MESSAGE_BYTES + 1), Actor::User, &commit_screens()).await.unwrap().code, "message_refused");
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM codex_commits").await, 0);
+    }
+
+    /// The branch moved by someone else between the commit's making and its
+    /// move: the swap fails, the branch stays where they put it, the index
+    /// as it was and no lock left.
+    #[tokio::test]
+    async fn a_codex_branch_moved_meanwhile_is_not_moved_again() {
+        let w = World::new().await;
+        let (runner, _daemons, run, tree, branch) = codex_committable(&w).await;
+        let index = gitdir_of(&tree).join("index");
+        let before = std::fs::read(&index).unwrap();
+        std::fs::write(tree.join("b.txt"), "b\n").unwrap();
+        let theirs = Arc::new(Kept::new(String::new()));
+        let (at, kept, refname) = (tree.clone(), theirs.clone(), format!("refs/heads/{branch}"));
+        runner.at_the_commit_step(
+            "move",
+            Box::new(move || {
+                let made = git(&at, &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "theirs"]);
+                git(&at, &["update-ref", &refname, &made]);
+                *kept.lock().unwrap() = made;
+            }),
+        );
+        let moved = runner.commit_codex(w.task, run, "add: b", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!((moved.state, moved.code), ("failed", "branch_moved"), "{moved:?}");
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), *theirs.lock().unwrap());
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+        assert!(!gitdir_of(&tree).join("index.lock").exists());
+    }
+
+    /// An index that cannot be put in place once the branch moved: the
+    /// commit is said made, with the repair, and the lock is taken back.
+    #[tokio::test]
+    async fn a_codex_commit_whose_index_cannot_be_put_in_place_is_said_committed_with_the_repair() {
+        let w = World::new().await;
+        let (runner, _daemons, run, tree, branch) = codex_committable(&w).await;
+        let gitdir = gitdir_of(&tree);
+        std::fs::write(tree.join("c.txt"), "c\n").unwrap();
+        let index = gitdir.join("index");
+        runner.at_the_commit_step(
+            "index",
+            Box::new(move || {
+                std::fs::remove_file(&index).unwrap();
+                std::fs::create_dir(&index).unwrap();
+                std::fs::write(index.join("in-the-way"), "x").unwrap();
+            }),
+        );
+        let answer = runner.commit_codex(w.task, run, "add: c", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!((answer.state, answer.code), ("committed", "committed"), "{answer:?}");
+        let hash = answer.hash.clone().unwrap();
+        let pending = answer.index_pending.clone().unwrap();
+        assert!(pending.contains(&hash) && pending.contains("read-tree HEAD"), "{pending}");
+        assert_eq!(git(&tree, &["rev-parse", &format!("refs/heads/{branch}")]), hash);
+        assert!(!gitdir.join("index.lock").exists());
+        let row: (String, Option<String>) = sqlx::query_as("SELECT state, index_pending FROM codex_commits").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((row.0.as_str(), row.1.as_deref()), ("succeeded", Some(pending.as_str())));
+    }
+
+    /// Commits a stop of the app left `running` are shown so, and settled by
+    /// the next commit of the run before it does anything else: one whose
+    /// commit the branch is at was made (its empty lock, still the very
+    /// file it recorded, removed); one whose branch is at its parent, and
+    /// one that made no commit yet, were not.
+    #[tokio::test]
+    async fn codex_commits_a_stop_left_running_are_settled_by_the_next_commit() {
+        let w = World::new().await;
+        let (runner, _daemons, run, tree, branch) = codex_committable(&w).await;
+        let gitdir = gitdir_of(&tree);
+        let base = git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(tree.join("d.txt"), "d\n").unwrap();
+        let first = runner.commit_codex(w.task, run, "add: d", Actor::User, &commit_screens()).await.unwrap();
+        let tip = first.hash.clone().unwrap();
+        let lock = gitdir.join("index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let identity = crate::native::checkout::lock_identity(&std::fs::metadata(&lock).unwrap());
+        for (hash, parent, lock_path, identity) in [
+            (Some(tip.clone()), Some(base.clone()), Some(lock.to_string_lossy().to_string()), Some(identity)),
+            (Some("0".repeat(40)), Some(tip.clone()), None, None),
+            (None, None, None, None),
+        ] {
+            sqlx::query("INSERT INTO codex_commits (run_id, requested_by, message, branch, parent, commit_hash, state, lock_path, lock_identity, started_at) VALUES (?, 'user', 'm', ?, ?, ?, 'running', ?, ?, 'then')")
+                .bind(run)
+                .bind(&branch)
+                .bind(parent)
+                .bind(hash)
+                .bind(lock_path)
+                .bind(identity)
+                .execute(w.db.pool())
+                .await
+                .unwrap();
+        }
+        let shown = crate::native::board::board(&w.db, "pilot").await.unwrap().unwrap().tasks[0].run.clone().unwrap().codex.unwrap().last_commit.unwrap();
+        assert!(shown.contains("running (unreconciled"), "{shown}");
+
+        std::fs::write(tree.join("e.txt"), "e\n").unwrap();
+        let next = runner.commit_codex(w.task, run, "add: e", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!(next.code, "committed", "{next:?}");
+        assert_eq!(next.reconciled.len(), 3, "{next:?}");
+        assert!(next.reconciled[0].contains(&format!("committed {tip}")) && next.reconciled[0].contains("was removed"), "{:?}", next.reconciled);
+        assert!(next.reconciled[1].contains("before the branch moved") && next.reconciled[2].contains("before a commit was made"), "{:?}", next.reconciled);
+        let states: Vec<(String, String, i64)> = sqlx::query_as("SELECT state, code, branch_moved FROM codex_commits ORDER BY id").fetch_all(w.db.pool()).await.unwrap();
+        let states: Vec<String> = states.iter().map(|(s, c, m)| format!("{s} {c} {m}")).collect();
+        assert_eq!(states, ["succeeded committed 1", "succeeded committed 1", "failed interrupted 0", "failed interrupted 0", "succeeded committed 1"]);
+        assert!(!lock.exists());
+        assert_eq!(git(&tree, &["rev-parse", "HEAD^"]), tip);
     }
 
     /// A Codex run at work whose daemon died, lost at a look by a watcher

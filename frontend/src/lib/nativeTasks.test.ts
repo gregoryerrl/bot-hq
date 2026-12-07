@@ -344,7 +344,7 @@ describe("what a session is seen doing now, apart from what was seen before", ()
   });
 
   it("offers a Codex worker's run what a session is offered, by its thread, and never a terminal", () => {
-    const codex = { thread: "019a-thread", thread_status: "idle", dispatch: "accepted", rested_at: "2026-12-06T10:00:00Z", cleanup_doubt: null, observe_error: null, removal: null, daemon_lost: null };
+    const codex = { thread: "019a-thread", thread_status: "idle", dispatch: "accepted", rested_at: "2026-12-06T10:00:00Z", cleanup_doubt: null, observe_error: null, removal: null, daemon_lost: null, last_commit: null };
     const of = (over: Partial<RunView>) => actionsFor(task({ status: "running", run: run({ waiting: 1, session: null, short: null, runtime: "codex", codex, refused: ["open"], ...over }) }));
     expect(of({ sight: "idle" })).toEqual(["message", "deliver_now", "hold", "stop", "remove"]);
     expect(of({ sight: "working" })).not.toContain("open");
@@ -364,6 +364,12 @@ describe("what a session is seen doing now, apart from what was seen before", ()
     const said = sightNotes(run({ session: null, runtime: "codex", codex: { ...codex, daemon_lost: lost } }));
     expect(said.map((note) => note.tone)).toEqual(["error"]);
     expect(said[0].text).toContain("pid 49548: codex-code-mode-host --listen grpc+stdio://");
+    // A commit whose index is behind its branch is said; a settled one is not.
+    const pending = "commit 2: succeeded abc on bhq/x (committed); index_pending: the branch is at abc; `git -C /w read-tree HEAD` repairs it";
+    const behind = sightNotes(run({ session: null, runtime: "codex", codex: { ...codex, last_commit: pending } }));
+    expect(behind.map((note) => note.tone)).toEqual(["warning"]);
+    expect(behind[0].text).toContain("read-tree HEAD");
+    expect(sightNotes(run({ session: null, runtime: "codex", codex: { ...codex, last_commit: "commit 1: succeeded abc on bhq/x (committed)" } }))).toEqual([]);
   });
 });
 

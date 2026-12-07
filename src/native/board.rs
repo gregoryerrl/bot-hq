@@ -299,6 +299,11 @@ pub struct CodexRunView {
     /// command line), in `daemon_lost` words. Nothing is sent and nothing is
     /// removed until a Deliver now continues it.
     pub daemon_lost: Option<String>,
+    /// The newest host-run commit of the run's worktree (`task_commit`), in
+    /// words: its number, how it stands (`running (unreconciled…)` until the
+    /// next commit of the run settles one a stop of the app left), the
+    /// commit, the branch, its code, and an index left behind its branch.
+    pub last_commit: Option<String>,
 }
 
 /// A turn that an API error ended ([`RunView::failed_turn`]).
@@ -465,6 +470,8 @@ const RUNS: &str = "SELECT r.account_dir, r.model_row, r.model_label, r.model_as
         r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure, r.failed_turn_at, r.failed_turn_error, r.retries, r.retry_at, r.runtime,
         c.run_id AS codex_run, c.thread_id AS codex_thread, c.thread_status AS codex_status, c.dispatch_state AS codex_dispatch, c.rested_at AS codex_rested_at, c.cleanup_doubt AS codex_doubt, c.observe_error AS codex_observe_error, c.removal AS codex_removal,
         CASE WHEN c.lost_continued_at IS NULL THEN c.lost_at END AS codex_lost_at, c.lost_because AS codex_lost_because, c.lost_survivors AS codex_lost_survivors,
+        (SELECT 'commit ' || k.id || ': ' || CASE k.state WHEN 'running' THEN 'running (unreconciled, or under way now)' ELSE k.state END || COALESCE(' ' || k.commit_hash, '') || ' on ' || k.branch || COALESCE(' (' || k.code || ')', '') || COALESCE('; index_pending: ' || k.index_pending, '')
+         FROM codex_commits k WHERE k.run_id = r.id ORDER BY k.id DESC LIMIT 1) AS codex_last_commit,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'uncertain') AS uncertain,
@@ -576,6 +583,7 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
                     Ok(crate::native::codex::runs::lost_text(&at, row.try_get::<Option<String>, _>("codex_lost_because")?.as_deref(), row.try_get::<Option<String>, _>("codex_lost_survivors")?.as_deref()))
                 })
                 .transpose()?,
+            last_commit: row.try_get("codex_last_commit")?,
         }),
     };
     Ok(RunView {
@@ -967,6 +975,7 @@ mod tests {
                 observe_error: None,
                 removal: Some("worktree_removing".into()),
                 daemon_lost: None,
+                last_commit: None,
             })
         );
         let shown = serde_json::to_value(&codex).unwrap();

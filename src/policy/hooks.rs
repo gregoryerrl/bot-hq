@@ -484,7 +484,7 @@ fn glob_match(path: &str, pat: &str) -> bool {
 /// being MODIFIED / DELETED / RENAMED (status M/D/R). Newly-ADDED files (A) — a
 /// new migration — are fine; only edits to an already-committed immutable file
 /// are violations.
-fn immutable_violations(name_status: &str) -> Vec<String> {
+pub(crate) fn immutable_violations(name_status: &str) -> Vec<String> {
     let mut hits = Vec::new();
     for line in name_status.lines() {
         let mut cols = line.split('\t');

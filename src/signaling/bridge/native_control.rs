@@ -69,6 +69,7 @@ const OPERATIONS: &[(&str, &str, Kind, By)] = &[
     ("task_stop", "native_task_stop", Kind::Change, By::Here),
     ("task_hold", "native_task_hold", Kind::Change, By::Here),
     ("task_release", "native_task_release", Kind::Change, By::Here),
+    ("task_commit", "native_task_commit", Kind::Change, By::Here),
     ("task_remove", "native_task_remove", Kind::Change, By::Here),
     ("message_send_again", "native_message_send_again", Kind::Change, By::Here),
     ("message_cancel", "native_message_cancel", Kind::Change, By::Here),
@@ -297,7 +298,7 @@ fn made(answer: &Value, into: &mut Map<String, Value>) {
     let Some(object) = answer.as_object() else { return };
     for (key, value) in object {
         match key.as_str() {
-            "op" | "run" | "tag" | "request" | "task" | "number" | "view" | "terminal" if value.is_i64() || value.is_u64() || value.is_string() => {
+            "op" | "run" | "tag" | "request" | "task" | "number" | "view" | "terminal" | "commit" | "hash" if value.is_i64() || value.is_u64() || value.is_string() => {
                 into.entry(key.clone()).or_insert_with(|| value.clone());
             }
             "state" | "code" | "outcome" | "status" | "typed" | "attempt" if value.is_string() => {
@@ -315,7 +316,7 @@ fn made(answer: &Value, into: &mut Map<String, Value>) {
         }
     }
     // After the answer's own words: what it holds of an operation.
-    for inner in ["answer", "report", "sent_again"] {
+    for inner in ["answer", "report", "sent_again", "commit"] {
         if let Some(inner) = object.get(inner) {
             made(inner, into);
         }
@@ -334,8 +335,9 @@ fn was_made(recorded: &Value) -> bool {
     if matches!(recorded["operation"].as_str(), Some("message_send_again")) {
         return recorded["outcome"] == "queued";
     }
+    // An operation's state; a host-run commit's own word for one made is `committed`.
     if let Some(state) = recorded["state"].as_str() {
-        return state == "succeeded";
+        return state == "succeeded" || state == "committed";
     }
     // A message dropped, a terminal opened or closed: each says so itself.
     ["dropped", "opened", "closed"].iter().find_map(|word| recorded[*word].as_bool()).unwrap_or(true)
@@ -665,6 +667,22 @@ impl SignalingBridge {
         }
     }
 
+    /// What a host-run commit is screened by: the project's policy as its
+    /// git hooks resolve it (the commit-message words, the content words of
+    /// the lines it adds, the committed append-only files). The override
+    /// `BOTHQ_ALLOW_IMMUTABLE_EDIT` is not read: no commit of bot-hq's edits
+    /// a committed migration.
+    fn commit_screens(&self, project: &str) -> Result<crate::native::checkout::Screens> {
+        let data = self.data_dir().context("the data directory is unavailable, so the project's policy cannot be read; nothing was committed")?;
+        let policy = std::sync::Arc::new(crate::policy::Policy::resolve(data, Some(project), None)?);
+        let (message, content) = (policy.clone(), policy);
+        Ok(crate::native::checkout::Screens {
+            message: Box::new(move |text| message.first_forbidden_word(text).map(str::to_string)),
+            content: Box::new(move |text| content.first_forbidden_word_in_content(text).map(str::to_string)),
+            immutable: Box::new(crate::policy::hooks::immutable_violations),
+        })
+    }
+
     /// What is asked of one task of the project, the user's way.
     async fn native_of_a_task(&self, operation: &'static str, project: &str, task: i64, mut args: Map<String, Value>, owner: &Arc<NativeHandle>, by: Actor) -> Result<Value> {
         let report = |report: crate::native::runner::Report| -> Result<Value> { Ok(json!({"project": project, "task": task, "report": ReportView::from(report)})) };
@@ -687,6 +705,17 @@ impl SignalingBridge {
                     "task_stop" => area.stop(task, run, by).await?,
                     _ => area.release(task, run, by).await?,
                 })
+            }
+            "task_commit" => {
+                let run = needed(&mut args, "run")?;
+                let message = match args.remove("message") {
+                    Some(Value::String(message)) => message,
+                    _ => anyhow::bail!("`message` is needed, as text: the commit's message"),
+                };
+                nothing_left(&args, operation)?;
+                let screens = self.commit_screens(project)?;
+                let answer = owner.admit()?.commit(task, run, &message, by, &screens).await?;
+                Ok(json!({"project": project, "task": task, "run": run, "commit": answer, "means": "A commit bot-hq made on the run's own branch in its worktree, as the project's checkout commits (author and committer), screened by the project's policy first; never pushed. `state`: committed, refused or failed (nothing changed), or unknown (the next task_commit of the run settles it)."}))
             }
             "task_remove" => {
                 let run = whole(&mut args, "run")?;
@@ -901,6 +930,9 @@ mod tests {
         into.insert("task".into(), json!(3));
         made(&json!({"task": 4, "report": {"op": 7, "run": null, "state": "failed", "code": "run_changed", "text": "Nothing was done"}}), &mut into);
         assert_eq!(Value::Object(into), json!({"task": 3, "op": 7, "state": "failed", "code": "run_changed", "said": "Nothing was done"}), "what the request named stands, and a null is no id");
+        let mut into = Map::new();
+        made(&json!({"project": "pilot", "task": 4, "run": 9, "commit": {"state": "committed", "code": "committed", "text": "committed abc on bhq/x", "commit": 2, "hash": "abc", "branch": "bhq/x"}}), &mut into);
+        assert_eq!(Value::Object(into), json!({"task": 4, "run": 9, "state": "committed", "code": "committed", "said": "committed abc on bhq/x", "commit": 2, "hash": "abc"}), "a commit's row and hash are named");
     }
 
     /// Whether a call's record says its change was made. An answer alone
@@ -922,6 +954,9 @@ mod tests {
             (json!({"operation": "message_send_again", "outcome": "run_over"}), false),
             (json!({"operation": "task_hold", "hold": true}), true),
             (json!({"operation": "project_set_limit"}), true),
+            (json!({"operation": "task_commit", "commit": 3, "state": "committed", "code": "committed", "hash": "abc"}), true),
+            (json!({"operation": "task_commit", "commit": 3, "state": "unknown", "code": "outcome_unknown"}), false),
+            (json!({"operation": "task_commit", "state": "refused", "code": "forbidden_word"}), false),
         ] {
             assert_eq!(was_made(&recorded), made, "{recorded}");
         }

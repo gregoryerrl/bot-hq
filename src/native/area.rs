@@ -1041,6 +1041,15 @@ impl Native {
         report
     }
 
+    /// See [`Runner::commit_codex`]: the run's worktree committed on its
+    /// branch, screened by the project's policy as the caller resolved it.
+    pub async fn commit(&self, task: i64, run: i64, message: &str, by: Actor, screens: &crate::native::checkout::Screens) -> anyhow::Result<crate::native::runner::CommitAnswer> {
+        crate::native::asked::still().await?;
+        let answer = self.runner.commit_codex(task, run, message, by, screens).await;
+        self.changed_task(task).await;
+        answer
+    }
+
     /// See [`Runner::release_of`].
     pub async fn release(&self, task: i64, of: Option<i64>, by: Actor) -> anyhow::Result<Report> {
         crate::native::asked::still().await?;
