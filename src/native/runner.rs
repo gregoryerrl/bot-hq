@@ -8288,6 +8288,33 @@ mod tests {
         assert_eq!(git(&tree, &["rev-parse", "HEAD"]), hash);
     }
 
+    /// A change git's cached look at a file would hide (the same size, the
+    /// same modification time, as when an edit lands in the second the index
+    /// last recorded it, on a git that keeps whole seconds) is still read
+    /// from the file and committed: the commit never takes a file's stat
+    /// for its content.
+    #[tokio::test]
+    async fn a_codex_commit_reads_a_change_its_files_stat_would_hide() {
+        let w = World::new().await;
+        let (runner, _daemons, run, tree, _branch) = codex_committable(&w).await;
+        // Dated well before any index is written, so no index ever counts its entry racy.
+        let recorded = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        let dated = |text: &str| {
+            std::fs::write(tree.join("a.txt"), text).unwrap();
+            std::fs::File::options().write(true).open(tree.join("a.txt")).unwrap().set_modified(recorded).unwrap();
+        };
+        dated("x\n");
+        let first = runner.commit_codex(w.task, run, "add: a", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!(first.code, "committed", "{first:?}");
+        git(&tree, &["config", "core.trustctime", "false"]);
+        dated("y\n");
+        // Git's own cached look sees nothing changed.
+        assert_eq!(git(&tree, &["diff-files", "--name-only"]), "");
+        let second = runner.commit_codex(w.task, run, "fix: a", Actor::User, &commit_screens()).await.unwrap();
+        assert_eq!(second.code, "committed", "{second:?}");
+        assert_eq!(git(&tree, &["show", "HEAD:a.txt"]), "y");
+    }
+
     /// A forbidden message, a forbidden added line and an edit of a
     /// committed migration each refuse the commit with the branch and the
     /// index byte for byte as they were, what the user staged kept staged;

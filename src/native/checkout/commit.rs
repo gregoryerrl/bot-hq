@@ -361,7 +361,15 @@ impl Checkouts {
             return Ok(Err(("worktree_not_owned", format!("the run's branch {branch} names no commit; nothing was committed"))));
         };
         match std::fs::copy(place.index(), staging) {
-            Ok(_) => {}
+            // Every entry of the copy made racy: its index's time is set to the first second after
+            // the epoch (git reads 0 as no time), so `add` compares each tracked file's content
+            // rather than trusting its cached stat — a same-size edit inside the second the index
+            // recorded it (git keeps whole seconds unless built otherwise) is still read.
+            Ok(_) => std::fs::File::options()
+                .write(true)
+                .open(staging)
+                .and_then(|file| file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)))
+                .with_context(|| format!("dating {} back", staging.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let _ = std::fs::remove_file(staging);
             }
