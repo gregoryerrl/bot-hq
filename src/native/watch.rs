@@ -1191,6 +1191,10 @@ impl Watcher {
                         if !observed.counted.is_empty() {
                             tracing::info!(run, counted = observed.counted.len(), "turn ends of a Codex run were counted");
                         }
+                        // The newest context reading of a counted turn, kept at every look.
+                        if let Some(thread) = sqlx::query_scalar::<_, Option<String>>("SELECT thread_id FROM codex_runs WHERE run_id = ?").bind(run).fetch_optional(self.db.pool()).await?.flatten() {
+                            crate::native::codex::runs::keep_context(&self.db, run, &conn.usage(&thread)).await?;
+                        }
                         // Its turns ended while no client was connected, and the daemon let the
                         // thread go: its terminals are listed only once it is resumed, in the
                         // run's own worktree, and its rest is proven so.
@@ -4687,6 +4691,61 @@ mod tests {
         assert_eq!(daemons.daemon.calls_of("thread/resume"), 0, "resumed outside a proven worktree");
         assert!(sqlx::query_scalar::<_, Option<String>>("SELECT rested_at FROM codex_runs WHERE run_id = 2").fetch_one(w.db.pool()).await.unwrap().is_none());
         assert_eq!(sqlx::query_scalar::<_, String>("SELECT sight FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), "no_process");
+    }
+
+    /// A Codex run's context reading is kept at every look, of a counted
+    /// turn only: one heard after its turn was counted lands at the next
+    /// look; one of a turn not counted yet, or under another thread, never
+    /// stands for the run; an earlier turn's never replaces a later turn's;
+    /// and the reading says when it is not of the run's newest counted turn.
+    #[tokio::test]
+    async fn a_codex_runs_context_reading_is_kept_for_its_counted_turns_only() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let (runner, thread) = codex_run(&w, &daemons).await;
+        let (watcher, _told) = telling_codex(&w, runner, w.follow_ups.clone());
+        let reading = |turn: &str, input: i64, seen: &str| crate::native::codex::workers::Usage { turn: turn.into(), window: Some(475_000), last_input: Some(input), total: Some(input * 2), seen_at: seen.into() };
+        let context = || async {
+            let board = crate::native::board::detail(&w.db, 2).await.unwrap().unwrap();
+            board.runs.into_iter().find(|r| r.run.id == 2).unwrap().run.codex.unwrap().context
+        };
+        let first = daemons.daemon.thread(&thread).turns.last().unwrap().id.clone();
+        // Heard while its turn is in flight: not counted, not kept.
+        daemons.daemon.with(|s| s.usage.insert(thread.clone(), vec![reading(&first, 1_000, "t1")]));
+        watcher.tick().await.unwrap();
+        assert_eq!(context().await, None);
+        // The turn ends and is counted at a look that hears no reading of it.
+        daemons.daemon.with(|s| s.usage.clear());
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        assert_eq!(context().await, None);
+        // A reading heard after the count, and one under another thread naming the same turn.
+        daemons.daemon.with(|s| {
+            s.usage.insert("another".into(), vec![reading(&first, 9_999, "t9")]);
+            s.usage.insert(thread.clone(), vec![reading(&first, 2_000, "t2")]);
+        });
+        watcher.tick().await.unwrap();
+        let kept = context().await.unwrap();
+        assert_eq!((kept.turn.as_str(), kept.window, kept.last_input, kept.total, kept.seen_at.as_str(), kept.of_newest_turn), (first.as_str(), Some(475_000), Some(2_000), Some(4_000), "t2", true));
+        // A later turn is counted with no reading of its own: the kept one is said to be of an earlier turn.
+        daemons.daemon.push_turn(&thread, "completed", "fu-000000000001");
+        let second = daemons.daemon.thread(&thread).turns.last().unwrap().id.clone();
+        watcher.tick().await.unwrap();
+        let kept = context().await.unwrap();
+        assert_eq!((kept.turn.as_str(), kept.of_newest_turn), (first.as_str(), false));
+        // Its reading lands; an earlier turn's heard after it never replaces it.
+        daemons.daemon.with(|s| s.usage.insert(thread.clone(), vec![reading(&second, 3_000, "t3")]));
+        watcher.tick().await.unwrap();
+        daemons.daemon.with(|s| s.usage.insert(thread.clone(), vec![reading(&second, 3_000, "t3"), reading(&first, 5_000, "t5")]));
+        watcher.tick().await.unwrap();
+        daemons.daemon.with(|s| s.usage.insert(thread.clone(), vec![reading(&first, 5_500, "t7")]));
+        watcher.tick().await.unwrap();
+        let kept = context().await.unwrap();
+        assert_eq!((kept.turn.as_str(), kept.last_input, kept.of_newest_turn), (second.as_str(), Some(3_000), true));
+        // A later reading of the same turn replaces it.
+        daemons.daemon.with(|s| s.usage.insert(thread.clone(), vec![reading(&second, 3_500, "t6")]));
+        watcher.tick().await.unwrap();
+        assert_eq!(context().await.unwrap().last_input, Some(3_500));
     }
 
     /// Run 2 of task 2 in `w`: a Codex run whose brief its daemon took on

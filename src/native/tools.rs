@@ -597,6 +597,11 @@ fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
                 thread[name] = json!(short(value, PATH_BYTES));
             }
         }
+        // The newest context reading of a counted turn, or null: no reading for this run's turns.
+        thread["context"] = match &codex.context {
+            Some(context) => json!({"window": context.window, "last_input": context.last_input, "total": context.total, "turn": short(&context.turn, 128), "seen_at": context.seen_at, "of_newest_turn": context.of_newest_turn}),
+            None => Value::Null,
+        };
         // Whole, with its commit and an index's repair command.
         if let Some(commit) = &codex.last_commit {
             thread["last_commit"] = json!(short(commit, LOST_BYTES));
@@ -1690,6 +1695,7 @@ mod tests {
                 removal: None,
                 daemon_lost: None,
                 last_commit: Some("commit 2: succeeded abc on bhq/x (committed)".into()),
+                context: None,
             }),
             ..not_known_run()
         };
@@ -1697,7 +1703,7 @@ mod tests {
         assert_eq!(shown["runtime"], "codex");
         assert_eq!(
             shown["codex"],
-            json!({"thread": "019a-thread", "status": "idle", "dispatch": "accepted", "at_rest_since": "2026-12-06T10:00:00.000Z", "cleanup_doubt": "the daemon changed", "last_commit": "commit 2: succeeded abc on bhq/x (committed)"})
+            json!({"thread": "019a-thread", "status": "idle", "dispatch": "accepted", "at_rest_since": "2026-12-06T10:00:00.000Z", "cleanup_doubt": "the daemon changed", "context": null, "last_commit": "commit 2: succeeded abc on bhq/x (committed)"})
         );
         let claude = run_shown(&not_known_run(), false, PREVIEWS[0]);
         assert!(claude.get("runtime").is_none() && claude.get("codex").is_none());

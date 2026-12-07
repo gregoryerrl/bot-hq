@@ -24,6 +24,56 @@ pub trait Daemon: Send + Sync {
     fn generation_now(&self) -> Result<String, Refusal>;
     /// The CLI's and the daemon's versions, as attested.
     fn versions(&self) -> (Option<String>, Option<String>);
+    /// The newest context readings this connection heard of `thread`
+    /// (`thread/tokenUsage/updated`), one per turn, oldest first, at most
+    /// [`USAGE_TURNS`]: never another thread's.
+    fn usage(&self, _thread: &str) -> Vec<Usage> {
+        Vec::new()
+    }
+}
+
+/// One context reading of a thread's turn, as the daemon sent it: the
+/// window Codex runs the thread with (`modelContextWindow`: its own share of
+/// the model's window), the last model call's input, the thread's running
+/// total, and when it was heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Usage {
+    pub turn: String,
+    pub window: Option<i64>,
+    pub last_input: Option<i64>,
+    pub total: Option<i64>,
+    pub seen_at: String,
+}
+
+/// How many turns' readings are kept per thread: a reading of a counted turn
+/// is still there when a newer turn has begun before the next look.
+pub const USAGE_TURNS: usize = 4;
+
+/// The readings a connection heard, by thread.
+type Usages = Arc<std::sync::Mutex<HashMap<String, std::collections::VecDeque<Usage>>>>;
+
+/// Keep a `thread/tokenUsage/updated` notification's reading under its own
+/// thread and turn (a later one of the same turn replaces it). One without a
+/// thread or a turn is not kept.
+fn heard_usage(usages: &Usages, params: &serde_json::Value) {
+    let (Some(thread), Some(turn)) = (params["threadId"].as_str(), params["turnId"].as_str()) else {
+        return;
+    };
+    let usage = &params["tokenUsage"];
+    let reading = Usage {
+        turn: turn.to_string(),
+        window: usage["modelContextWindow"].as_i64(),
+        last_input: usage["last"]["inputTokens"].as_i64(),
+        total: usage["total"]["totalTokens"].as_i64(),
+        seen_at: crate::native::db::now(),
+    };
+    let mut usages = usages.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let kept = usages.entry(thread.to_string()).or_default();
+    kept.retain(|one| one.turn != reading.turn);
+    kept.push_back(reading);
+    while kept.len() > USAGE_TURNS {
+        kept.pop_front();
+    }
 }
 
 /// The worker homes' daemons as the planner holds them: [`Workers`], or the
@@ -58,6 +108,7 @@ pub struct Conn {
     pub generation: String,
     pub cli: Option<String>,
     pub server: Option<String>,
+    usages: Usages,
 }
 
 impl Daemon for Conn {
@@ -78,6 +129,10 @@ impl Daemon for Conn {
 
     fn versions(&self) -> (Option<String>, Option<String>) {
         (self.cli.clone(), self.server.clone())
+    }
+
+    fn usage(&self, thread: &str) -> Vec<Usage> {
+        self.usages.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(thread).map(|kept| kept.iter().cloned().collect()).unwrap_or_default()
     }
 }
 
@@ -172,7 +227,8 @@ impl Workers {
         // after its opening; the same both times, or nothing is said to be that daemon's.
         let generation = home.generation()?.key();
         let (client, incoming) = connect(&socket).await?;
-        drain(incoming);
+        let usages = Usages::default();
+        drain(incoming, usages.clone());
         let init = client.initialize(env!("CARGO_PKG_VERSION")).await.map_err(failure)?;
         let account = client.request("account/read", json!({})).await.map_err(failure)?;
         daemon::attest_opening(&init, &account, &home)?;
@@ -180,7 +236,7 @@ impl Workers {
         if after != generation || home.socket()? != socket {
             return Err(("daemon_replaced", format!("the worker daemon was replaced while it was connected to ({generation} → {after})")));
         }
-        Ok(Conn { client, home, generation, cli: version.cli.clone(), server: version.app_server.clone() })
+        Ok(Conn { client, home, generation, cli: version.cli.clone(), server: version.app_server.clone(), usages })
     }
 
     async fn attest(conn: &Conn, worktree: &Path) -> Result<(), Refusal> {
@@ -215,15 +271,18 @@ fn failure(failed: super::rpc::Failure) -> Refusal {
     ("daemon_call", failed.to_string())
 }
 
-/// What the daemon sends unasked is read and dropped: what a run did is read
-/// from its thread's own record. A request of the daemon's is answered by
-/// the client itself ([`super::rpc::answer_server_request`]) and logged here.
-fn drain(mut incoming: tokio::sync::mpsc::UnboundedReceiver<Incoming>) {
+/// What the daemon sends unasked is read and dropped, but a context reading
+/// (`thread/tokenUsage/updated`, kept by thread and turn: [`heard_usage`]):
+/// what a run did is read from its thread's own record. A request of the
+/// daemon's is answered by the client itself
+/// ([`super::rpc::answer_server_request`]) and logged here.
+fn drain(mut incoming: tokio::sync::mpsc::UnboundedReceiver<Incoming>, usages: Usages) {
     tokio::spawn(async move {
         while let Some(heard) = incoming.recv().await {
             match heard {
                 Incoming::Answered(asked) => tracing::info!(method = %asked.method, "a Codex worker's daemon asked something; it was refused"),
                 Incoming::Closed => break,
+                Incoming::Notification(note) if note.method == "thread/tokenUsage/updated" => heard_usage(&usages, &note.params),
                 Incoming::Notification(_) => {}
             }
         }
@@ -233,6 +292,28 @@ fn drain(mut incoming: tokio::sync::mpsc::UnboundedReceiver<Incoming>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Readings are kept by thread and turn: a later reading of a turn
+    /// replaces its earlier one, another thread's never mixes in, at most
+    /// [`USAGE_TURNS`] turns are kept, and a reading naming no turn is not.
+    #[test]
+    fn context_readings_are_kept_by_thread_and_turn() {
+        let usages = Usages::default();
+        let note = |thread: &str, turn: &str, last: i64| json!({"threadId": thread, "turnId": turn, "tokenUsage": {"total": {"totalTokens": last * 2}, "last": {"inputTokens": last}, "modelContextWindow": 475_000}});
+        heard_usage(&usages, &note("a", "t1", 10));
+        heard_usage(&usages, &note("a", "t1", 20));
+        heard_usage(&usages, &note("b", "t9", 99));
+        heard_usage(&usages, &json!({"threadId": "a", "tokenUsage": {}}));
+        let a: Vec<_> = usages.lock().unwrap()["a"].iter().cloned().collect();
+        assert_eq!(a.len(), 1);
+        assert_eq!((a[0].turn.as_str(), a[0].window, a[0].last_input, a[0].total), ("t1", Some(475_000), Some(20), Some(40)));
+        for turn in ["t2", "t3", "t4", "t5"] {
+            heard_usage(&usages, &note("a", turn, 1));
+        }
+        let turns: Vec<String> = usages.lock().unwrap()["a"].iter().map(|one| one.turn.clone()).collect();
+        assert_eq!(turns, ["t2", "t3", "t4", "t5"]);
+        assert_eq!(usages.lock().unwrap()["b"][0].last_input, Some(99));
+    }
 
     /// Against a real worker home (no model turn), two runs on one home:
     /// every dispatch's check opens a connection of its own, and the

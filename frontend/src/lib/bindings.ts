@@ -2392,6 +2392,31 @@ export type ClaudeOverrides = { _all?: AgentOverride;
  */
 per_role?: Partial<{ [key in string]: AgentOverride }> }
 /**
+ * A Codex run's context reading ([`CodexRunView::context`]).
+ */
+export type CodexContextView = { 
+/**
+ * The window Codex runs the thread with (`modelContextWindow`: its own
+ * share of the model's window, not the model's published size).
+ */
+window: number | null; 
+/**
+ * The last model call's input tokens: how full the context was then.
+ */
+last_input: number | null; 
+/**
+ * The thread's running total of tokens.
+ */
+total: number | null; 
+/**
+ * The turn it is a reading of, and when it was heard.
+ */
+turn: string; seen_at: string; 
+/**
+ * Whether that turn is the run's newest counted turn.
+ */
+of_newest_turn: boolean }
+/**
  * A Codex worker's run as bot-hq recorded it ([`RunView::codex`]).
  */
 export type CodexRunView = { 
@@ -2440,7 +2465,12 @@ daemon_lost: string | null;
  * next commit of the run settles one a stop of the app left), the
  * commit, the branch, its code, and an index left behind its branch.
  */
-last_commit: string | null }
+last_commit: string | null; 
+/**
+ * The newest context reading of one of its counted turns, as the
+ * daemon sent it; `null` when there is none for this run's turns.
+ */
+context: CodexContextView | null }
 /**
  * The answer to a connect: the voice service's SDP and the connection's
  * number, which the dialog matches realtime events against.

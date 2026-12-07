@@ -304,6 +304,26 @@ pub struct CodexRunView {
     /// next commit of the run settles one a stop of the app left), the
     /// commit, the branch, its code, and an index left behind its branch.
     pub last_commit: Option<String>,
+    /// The newest context reading of one of its counted turns, as the
+    /// daemon sent it; `null` when there is none for this run's turns.
+    pub context: Option<CodexContextView>,
+}
+
+/// A Codex run's context reading ([`CodexRunView::context`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct CodexContextView {
+    /// The window Codex runs the thread with (`modelContextWindow`: its own
+    /// share of the model's window, not the model's published size).
+    pub window: Option<i64>,
+    /// The last model call's input tokens: how full the context was then.
+    pub last_input: Option<i64>,
+    /// The thread's running total of tokens.
+    pub total: Option<i64>,
+    /// The turn it is a reading of, and when it was heard.
+    pub turn: String,
+    pub seen_at: String,
+    /// Whether that turn is the run's newest counted turn.
+    pub of_newest_turn: bool,
 }
 
 /// A turn that an API error ended ([`RunView::failed_turn`]).
@@ -472,6 +492,8 @@ const RUNS: &str = "SELECT r.account_dir, r.model_row, r.model_label, r.model_as
         CASE WHEN c.lost_continued_at IS NULL THEN c.lost_at END AS codex_lost_at, c.lost_because AS codex_lost_because, c.lost_survivors AS codex_lost_survivors,
         (SELECT 'commit ' || k.id || ': ' || CASE k.state WHEN 'running' THEN 'running (unreconciled, or under way now)' ELSE k.state END || COALESCE(' ' || k.commit_hash, '') || ' on ' || k.branch || COALESCE(' (' || k.code || ')', '') || COALESCE('; index_pending: ' || k.index_pending, '')
          FROM codex_commits k WHERE k.run_id = r.id ORDER BY k.id DESC LIMIT 1) AS codex_last_commit,
+        c.context_window AS codex_context_window, c.context_last_input AS codex_context_last_input, c.context_total AS codex_context_total, c.context_turn AS codex_context_turn, c.context_seen_at AS codex_context_seen_at,
+        (SELECT k.turn_id FROM codex_turns k WHERE k.run_id = r.id ORDER BY k.id DESC LIMIT 1) AS codex_newest_turn,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'uncertain') AS uncertain,
@@ -584,6 +606,17 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
                 })
                 .transpose()?,
             last_commit: row.try_get("codex_last_commit")?,
+            context: match (row.try_get::<Option<String>, _>("codex_context_turn")?, row.try_get::<Option<String>, _>("codex_context_seen_at")?) {
+                (Some(turn), Some(seen_at)) => Some(CodexContextView {
+                    window: row.try_get("codex_context_window")?,
+                    last_input: row.try_get("codex_context_last_input")?,
+                    total: row.try_get("codex_context_total")?,
+                    of_newest_turn: row.try_get::<Option<String>, _>("codex_newest_turn")?.as_deref() == Some(turn.as_str()),
+                    turn,
+                    seen_at,
+                }),
+                _ => None,
+            },
         }),
     };
     Ok(RunView {
@@ -976,6 +1009,7 @@ mod tests {
                 removal: Some("worktree_removing".into()),
                 daemon_lost: None,
                 last_commit: None,
+                context: None,
             })
         );
         let shown = serde_json::to_value(&codex).unwrap();

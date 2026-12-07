@@ -60,6 +60,8 @@ pub struct State {
     /// One call of this method waits: the first is told when it is reached,
     /// and the call goes on once the second is told.
     pub pause: Option<(&'static str, Arc<Notify>, Arc<Notify>)>,
+    /// The context readings a connection has heard, by thread, oldest first.
+    pub usage: HashMap<String, Vec<super::workers::Usage>>,
     next: u32,
 }
 
@@ -372,6 +374,10 @@ impl super::workers::Daemon for FakeConn {
 
     fn versions(&self) -> (Option<String>, Option<String>) {
         (Some("0.172.0".into()), Some("0.172.0".into()))
+    }
+
+    fn usage(&self, thread: &str) -> Vec<super::workers::Usage> {
+        self.daemon.with(|s| s.usage.get(thread).cloned().unwrap_or_default())
     }
 }
 

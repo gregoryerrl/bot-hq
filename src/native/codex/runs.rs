@@ -161,6 +161,52 @@ pub fn census_refuses(session: u32, made: std::result::Result<Vec<super::census:
     }
 }
 
+/// Keep the newest context reading of one of the run's COUNTED turns: of
+/// `readings` (the connection's for the run's thread, in the order heard),
+/// the one whose turn has the newest receipt on the run (the later heard of
+/// two of the same turn), written when that receipt is not older than the
+/// one of the reading kept, so an earlier turn's never replaces a later
+/// turn's and a later reading of the same turn does. A reading of a turn
+/// not counted yet waits for a look after its count; one of another thread
+/// never reaches here. Asked at every look, so a reading that raced its
+/// turn's count lands at the next. True when it wrote.
+pub async fn keep_context(db: &NativeDb, run: i64, readings: &[super::workers::Usage]) -> Result<bool> {
+    let mut newest: Option<(i64, &super::workers::Usage)> = None;
+    for reading in readings {
+        let receipt: Option<i64> = sqlx::query_scalar(
+            "SELECT k.id FROM codex_turns k JOIN codex_runs c ON c.run_id = k.run_id AND c.thread_id = k.thread_id WHERE k.run_id = ? AND k.turn_id = ? ORDER BY k.id DESC LIMIT 1",
+        )
+        .bind(run)
+        .bind(&reading.turn)
+        .fetch_optional(db.pool())
+        .await?;
+        if let Some(receipt) = receipt {
+            if newest.is_none_or(|(kept, _)| receipt >= kept) {
+                newest = Some((receipt, reading));
+            }
+        }
+    }
+    let Some((receipt, reading)) = newest else { return Ok(false) };
+    let written = sqlx::query(
+        "UPDATE codex_runs SET context_window = ?, context_last_input = ?, context_total = ?, context_turn = ?, context_seen_at = ?
+          WHERE run_id = ? AND (context_turn IS NULL
+             OR COALESCE((SELECT MAX(k.id) FROM codex_turns k WHERE k.run_id = codex_runs.run_id AND k.turn_id = codex_runs.context_turn), 0) <= ?)
+            AND (context_turn IS NOT ? OR context_seen_at IS NOT ?)",
+    )
+    .bind(reading.window)
+    .bind(reading.last_input)
+    .bind(reading.total)
+    .bind(&reading.turn)
+    .bind(&reading.seen_at)
+    .bind(run)
+    .bind(receipt)
+    .bind(&reading.turn)
+    .bind(&reading.seen_at)
+    .execute(db.pool())
+    .await?;
+    Ok(written.rows_affected() == 1)
+}
+
 /// The lost daemon's pid of a run (its session, for a census), from the generation it recorded.
 pub async fn lost_session(db: &NativeDb, run: i64) -> Result<u32> {
     let generation: Option<String> = sqlx::query_scalar("SELECT lost_generation FROM codex_runs WHERE run_id = ?").bind(run).fetch_optional(db.pool()).await?.flatten();

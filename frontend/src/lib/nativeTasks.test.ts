@@ -344,7 +344,7 @@ describe("what a session is seen doing now, apart from what was seen before", ()
   });
 
   it("offers a Codex worker's run what a session is offered, by its thread, and never a terminal", () => {
-    const codex = { thread: "019a-thread", thread_status: "idle", dispatch: "accepted", rested_at: "2026-12-06T10:00:00Z", cleanup_doubt: null, observe_error: null, removal: null, daemon_lost: null, last_commit: null };
+    const codex = { thread: "019a-thread", thread_status: "idle", dispatch: "accepted", rested_at: "2026-12-06T10:00:00Z", cleanup_doubt: null, observe_error: null, removal: null, daemon_lost: null, last_commit: null, context: null };
     const of = (over: Partial<RunView>) => actionsFor(task({ status: "running", run: run({ waiting: 1, session: null, short: null, runtime: "codex", codex, refused: ["open"], ...over }) }));
     expect(of({ sight: "idle" })).toEqual(["message", "deliver_now", "hold", "stop", "remove"]);
     expect(of({ sight: "working" })).not.toContain("open");
