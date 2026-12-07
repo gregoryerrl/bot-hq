@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// The schema this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// What schema 3 makes beside the two columns of `tasks`: a new file and an
 /// upgraded one get the same text.
@@ -591,6 +591,107 @@ END;
 "#;
 
 
+/// Schema 10 (2026-12-07): what a Codex worker's turn ends, a daemon's death
+/// and a host-run commit leave on record, in one transaction with the new
+/// stamp ([`CODEX_10_TABLES`], [`CODEX_10_COLUMNS`], [`BACKFILL_9_TO_10`]).
+/// A new file runs the same text after [`CODEX_RUNS`], so the two layouts are
+/// the same.
+///
+/// - `codex_turn_outbox`, one row per counted Codex turn end, made in the
+///   transaction that counts it: the event that covers it (`said_count`, its
+///   journal key `run-<run>-turn-<said_count>`, and `said_at`), and, once the
+///   control journal answered that it holds that key, the journal row's id
+///   and `acknowledged_at`. A said row with no acknowledgement is journaled
+///   again; an unsaid one is said.
+/// - `codex_turns.provisional`: a turn end inferred from the death of the
+///   daemon that ran the turn (`interrupted`, `error` naming the death),
+///   until the thread's saved history shows that turn; never a checkpoint of
+///   that history.
+/// - On `codex_runs`: the death of its daemon while it was not at rest
+///   (`lost_at`, `lost_because`, `lost_generation`, what the census of what
+///   that daemon may have left found, `lost_survivors`; when the loss was
+///   told, `lost_told_at`; who continued it with Deliver now, and when), and
+///   the newest context reading of one of its counted turns (`context_*`,
+///   with that turn's id and when it was seen).
+/// - `codex_commits`, one row per host-run commit of a run's worktree: the
+///   message, the branch, the parent, tree and commit it made (written before
+///   the branch is moved, so a lost answer can be found again), whether the
+///   branch moved, an index left to finalize, and how it ended.
+///
+/// **The backfill.** A Codex run of schema 9 has one `codex_turns` receipt
+/// per counted turn end, so a receipt's rank by id is its count. Those
+/// above `told_turn_ends` were counted and never said: each gets an unsaid
+/// outbox row, an ended run's included. Those at or below it were said by a
+/// build that kept no acknowledgement; they are history, and get none.
+const CODEX_10_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS codex_turn_outbox (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id          INTEGER NOT NULL REFERENCES runs(id),
+    thread_id       TEXT NOT NULL,
+    turn_id         TEXT NOT NULL,
+    count           INTEGER NOT NULL CHECK (count > 0),
+    created_at      TEXT NOT NULL,
+    said_count      INTEGER CHECK (said_count IS NULL OR said_count >= count),
+    said_at         TEXT,
+    journal_id      INTEGER,
+    acknowledged_at TEXT,
+    CHECK ((said_count IS NULL) = (said_at IS NULL)),
+    CHECK (acknowledged_at IS NULL OR said_count IS NOT NULL),
+    UNIQUE (run_id, thread_id, turn_id)
+);
+
+CREATE INDEX IF NOT EXISTS codex_turn_outbox_open ON codex_turn_outbox (acknowledged_at, run_id, said_count);
+
+CREATE TABLE IF NOT EXISTS codex_commits (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id        INTEGER NOT NULL REFERENCES runs(id),
+    requested_by  TEXT NOT NULL CHECK (requested_by IN ('user','driver')),
+    message       TEXT NOT NULL,
+    branch        TEXT NOT NULL,
+    parent        TEXT,
+    tree          TEXT,
+    commit_hash   TEXT,
+    state         TEXT NOT NULL CHECK (state IN ('running','succeeded','failed','unknown')),
+    branch_moved  INTEGER NOT NULL DEFAULT 0 CHECK (branch_moved IN (0, 1)),
+    index_pending TEXT,
+    lock_path     TEXT,
+    lock_identity TEXT,
+    code          TEXT,
+    text          TEXT,
+    started_at    TEXT NOT NULL,
+    finished_at   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS codex_commits_of_run ON codex_commits (run_id, id);
+"#;
+
+/// Schema 10's columns, last in `codex_turns` and `codex_runs` ([`CODEX_10_TABLES`]).
+const CODEX_10_COLUMNS: &str = r#"
+ALTER TABLE codex_turns ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0 CHECK (provisional IN (0, 1));
+
+ALTER TABLE codex_runs ADD COLUMN lost_at TEXT;
+ALTER TABLE codex_runs ADD COLUMN lost_because TEXT;
+ALTER TABLE codex_runs ADD COLUMN lost_generation TEXT;
+ALTER TABLE codex_runs ADD COLUMN lost_survivors TEXT;
+ALTER TABLE codex_runs ADD COLUMN lost_told_at TEXT;
+ALTER TABLE codex_runs ADD COLUMN lost_continued_by TEXT CHECK (lost_continued_by IN ('user','driver'));
+ALTER TABLE codex_runs ADD COLUMN lost_continued_at TEXT;
+ALTER TABLE codex_runs ADD COLUMN context_window INTEGER;
+ALTER TABLE codex_runs ADD COLUMN context_last_input INTEGER;
+ALTER TABLE codex_runs ADD COLUMN context_total INTEGER;
+ALTER TABLE codex_runs ADD COLUMN context_turn TEXT;
+ALTER TABLE codex_runs ADD COLUMN context_seen_at TEXT;
+"#;
+
+/// Schema 10's backfill ([`CODEX_10_TABLES`]): a turn end said again by nothing is never duplicated.
+const BACKFILL_9_TO_10: &str = r#"
+INSERT OR IGNORE INTO codex_turn_outbox (run_id, thread_id, turn_id, count, created_at)
+SELECT ranked.run_id, ranked.thread_id, ranked.turn_id, ranked.rank, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+  FROM (SELECT run_id, thread_id, turn_id, ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY id) AS rank FROM codex_turns) AS ranked
+  JOIN runs r ON r.id = ranked.run_id
+ WHERE r.runtime = 'codex' AND ranked.rank > r.told_turn_ends AND ranked.rank <= r.turn_ends;
+"#;
+
 /// The time as this database stores it: UTC, RFC 3339, to the millisecond.
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -659,7 +760,7 @@ fn journal_beside(path: &Path) -> bool {
     })
 }
 
-/// A new file (0), this build's schema, and every older schema (1 to 7,
+/// A new file (0), this build's schema, and every older schema (1 to 9,
 /// which this build brings to its own) pass; anything else was written by
 /// another build.
 fn refuse_unless_supported(found: i64) -> Result<()> {
@@ -742,10 +843,10 @@ impl NativeDb {
             pool.close().await;
             return Err(refusal);
         }
-        // A file at schema 1 to 8 takes every step up to this schema and the new stamp in one
+        // A file at schema 1 to 9 takes every step up to this schema and the new stamp in one
         // transaction: it stays at the schema it had, as it was, or is at this schema whole.
-        if (1..=8).contains(&found) {
-            let mut tx = pool.begin().await.context("starting the step to native schema 9")?;
+        if (1..=9).contains(&found) {
+            let mut tx = pool.begin().await.context("starting the step to native schema 10")?;
             if found == 1 {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_1_TO_2)).await.context("adding native schema 2's columns")?;
             }
@@ -769,11 +870,16 @@ impl NativeDb {
             if found <= 7 {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_7_TO_8)).await.context("adding native schema 8's columns of a run")?;
             }
-            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_8_TO_9)).await.context("adding native schema 9's runtime of a run")?;
-            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_RUNS)).await.context("adding native schema 9's records of Codex runs")?;
-            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_GUARDS)).await.context("adding native schema 9's guards of Codex runs")?;
-            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 9")?;
-            tx.commit().await.context("saving the step to native schema 9")?;
+            if found <= 8 {
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_8_TO_9)).await.context("adding native schema 9's runtime of a run")?;
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_RUNS)).await.context("adding native schema 9's records of Codex runs")?;
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_GUARDS)).await.context("adding native schema 9's guards of Codex runs")?;
+            }
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_10_TABLES)).await.context("adding native schema 10's outbox and commits of Codex runs")?;
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_10_COLUMNS)).await.context("adding native schema 10's losses and context of Codex runs")?;
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(BACKFILL_9_TO_10)).await.context("putting native schema 9's unsaid turn ends in the outbox for schema 10")?;
+            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 10")?;
+            tx.commit().await.context("saving the step to native schema 10")?;
             return Ok(Self { pool, closing: Default::default() });
         }
         // The stamp is written with the tables, so a stamped file is whole. An
@@ -810,6 +916,28 @@ impl NativeDb {
             bail!("the native database has no schema stamp and tables of an older layout than schema {SCHEMA_VERSION}: it is left as it is");
         }
         sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_GUARDS)).await.context("creating native guards of Codex runs")?;
+        // Schema 10's columns are added once: a file that has none of them takes them, one that
+        // has every one of them keeps them, and one with some of them is refused as above.
+        let tenth: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM pragma_table_info('codex_turns') WHERE name = 'provisional')
+                  + (SELECT COUNT(*) FROM pragma_table_info('codex_runs') WHERE name IN ('lost_at', 'lost_because', 'lost_generation', 'lost_survivors', 'lost_told_at', 'lost_continued_by', 'lost_continued_at', 'context_window', 'context_last_input', 'context_total', 'context_turn', 'context_seen_at'))",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("looking at native schema 10's columns")?;
+        match tenth {
+            0 => {
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_10_COLUMNS)).await.context("creating native schema 10's columns of Codex runs")?;
+            }
+            13 => {}
+            _ => {
+                drop(tx);
+                pool.close().await;
+                bail!("the native database has no schema stamp and some of schema {SCHEMA_VERSION}'s columns: it is left as it is");
+            }
+        }
+        sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_10_TABLES)).await.context("creating native records of Codex outboxes and commits")?;
+        sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(BACKFILL_9_TO_10)).await.context("putting unsaid turn ends in the outbox")?;
         sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
             .execute(&mut *tx)
             .await
@@ -1763,6 +1891,8 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         let (made, from_1, from_2) = (NativeDb::open(&new).await.unwrap(), NativeDb::open(&one).await.unwrap(), NativeDb::open(&two).await.unwrap());
         let objects = archive_objects_of(made.pool()).await;
         assert_eq!(objects.iter().map(|(kind, name, _)| format!("{kind} {name}")).collect::<Vec<_>>(), [
+            "index codex_commits_of_run",
+            "index codex_turn_outbox_open",
             "index codex_turns_of_run",
             "index runs_codex_worktree",
             "index start_requests_claim",
@@ -1969,7 +2099,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(raw(&path, "runs").await.0, 4);
 
         let db = NativeDb::open(&path).await.expect("a schema 4 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (9, 9));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
         let kept: (String, String, String, Option<String>, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name_tag, sight, last_seen_at, unknown_because, last_alive_sight, last_alive_at FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(kept, ("bhq-pilot-t3-r1-ab12".into(), "idle".into(), "2026-11-23T10:00:00.000Z".into(), None, Some("idle".into()), Some("2026-11-23T10:00:00.000Z".into())));
@@ -2008,7 +2138,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(raw(&path, "runs").await.0, 5);
 
         let db = NativeDb::open(&path).await.expect("a schema 5 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (9, 9));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
         let kept: (String, String, Option<String>, Option<String>, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name_tag, sight, unknown_because, last_alive_sight, last_alive_at, identity_doubt FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(
@@ -2064,7 +2194,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(before.0, 6);
 
         let db = NativeDb::open(&path).await.expect("a schema 6 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (9, 9));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
         let kept: (String, String, Option<String>, i64, Option<String>) =
             sqlx::query_as("SELECT name_tag, sight, identity_doubt, turn_ends, turn_end_at FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(
@@ -2142,7 +2272,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(before.0, 7);
 
         let db = NativeDb::open(&path).await.expect("a schema 7 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (9, 9));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
         let kept: (String, String, Option<String>, i64, Option<String>, Option<String>, Option<String>, i64) =
             sqlx::query_as("SELECT name_tag, sight, identity_doubt, turn_ends, recovered_to, failed_turn_at, failed_turn_error, retries FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(
@@ -2248,7 +2378,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert!(before.0.iter().all(|(table, rows)| !rows.is_empty() || *table == "projects_native"), "every table of the fixture has rows to keep: {before:?}");
 
         let db = NativeDb::open(&path).await.expect("a schema 8 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (9, 9));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
         assert_eq!(every_row(db.pool(), &tables).await, before.0, "a table's rows changed");
         // A run's row is what it was in each of schema 8's columns, with `runtime` added last.
         assert_eq!(rows_of(db.pool(), "runs", &before.2).await, before.1, "a run's values changed");
@@ -2326,6 +2456,154 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         receipt("u1", "completed").execute(db.pool()).await.unwrap();
         assert!(receipt("u1", "completed").execute(db.pool()).await.is_err(), "a turn end counted twice");
         assert!(receipt("u2", "inProgress").execute(db.pool()).await.is_err(), "a turn that has not ended");
+    }
+
+    /// A schema 9 file with three Codex runs: run 31 alive, three turn ends
+    /// counted and one said; run 32 ended, both said; run 33 ended, two
+    /// counted and none said.
+    async fn schema_9_file(path: &Path) {
+        schema_8_file(path).await;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(path)).await.unwrap();
+        for step in [UPGRADE_8_TO_9, CODEX_RUNS, CODEX_GUARDS] {
+            sqlx::raw_sql(step).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (40, 'pilot', 40, 'tasks/040-x.md', 'x', 'running', 'then', 'then')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (run, ended, counted, told) in [(31, None, 3, 1), (32, Some("then"), 2, 2), (33, Some("then"), 2, 0)] {
+            sqlx::query("INSERT INTO runs (id, task_id, name_tag, worktree_path, runtime, turn_ends, told_turn_ends, ended_at) VALUES (?, 40, ?, ?, 'codex', ?, ?, ?)")
+                .bind(run)
+                .bind(format!("bhq-pilot-t40-r{run}"))
+                .bind(format!("/w/{run}"))
+                .bind(counted)
+                .bind(told)
+                .bind(ended)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO codex_runs (run_id, home, thread_id, created_at) VALUES (?, '/h', ?, 'then')").bind(run).bind(format!("th-{run}")).execute(&pool).await.unwrap();
+            for turn in 1..=counted {
+                sqlx::query("INSERT INTO codex_turns (run_id, thread_id, turn_id, status, seen_at) VALUES (?, ?, ?, 'completed', 'then')")
+                    .bind(run)
+                    .bind(format!("th-{run}"))
+                    .bind(format!("tu-{run}-{turn}"))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        sqlx::query("PRAGMA user_version = 9").execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    /// Schema 10 adds the outbox, the losses, the context readings and the
+    /// commits of Codex runs. Brought from schema 9, every row keeps all it
+    /// had, and each turn end counted and never said gets an unsaid outbox
+    /// row, an ended run's too; those said before are history and get none.
+    #[tokio::test]
+    async fn a_schema_9_file_is_brought_to_schema_10_with_its_unsaid_turn_ends_in_the_outbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_9_file(&path).await;
+        let tables = ["projects_native", "tasks", "task_archive_events", "ops", "follow_ups", "start_requests", "turn_end_receipts", "copies", "runs", "codex_runs", "codex_turns"];
+        let before = {
+            let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+            let mut kept = Vec::new();
+            for table in tables {
+                let named = columns(&pool, table).await;
+                kept.push((table, named.clone(), rows_of(&pool, table, &named).await));
+            }
+            pool.close().await;
+            kept
+        };
+        assert_eq!(raw(&path, "runs").await.0, 9);
+
+        let db = NativeDb::open(&path).await.expect("a schema 9 file was not opened");
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
+        for (table, named, rows) in &before {
+            assert_eq!(&rows_of(db.pool(), table, named).await, rows, "{table}: a row changed");
+        }
+        let outbox: Vec<(i64, String, i64, Option<i64>, Option<String>)> =
+            sqlx::query_as("SELECT run_id, turn_id, count, said_count, acknowledged_at FROM codex_turn_outbox ORDER BY run_id, count").fetch_all(db.pool()).await.unwrap();
+        assert_eq!(
+            outbox,
+            [(31, "tu-31-2".to_string(), 2, None, None), (31, "tu-31-3".to_string(), 3, None, None), (33, "tu-33-1".to_string(), 1, None, None), (33, "tu-33-2".to_string(), 2, None, None)]
+        );
+        let provisional: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM codex_turns WHERE provisional <> 0").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(provisional, 0);
+        let fresh = NativeDb::memory().await.unwrap();
+        for table in ["runs", "codex_runs", "codex_turns", "codex_turn_outbox", "codex_commits"] {
+            assert_eq!(columns(db.pool(), table).await, columns(fresh.pool(), table).await, "{table}: a file brought to schema 10 has a new file's columns");
+        }
+        assert_eq!(archive_objects_of(db.pool()).await, archive_objects_of(fresh.pool()).await, "the same indexes and triggers");
+        db.close().await;
+
+        let db = NativeDb::open(&path).await.expect("a file brought to schema 10 was not opened again");
+        let again: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM codex_turn_outbox").fetch_one(db.pool()).await.unwrap();
+        assert_eq!(again, 4, "a second open backfilled again");
+        db.close().await;
+    }
+
+    /// A step to schema 10 that cannot be taken whole is not taken at all.
+    #[tokio::test]
+    async fn a_step_to_schema_10_that_fails_leaves_the_file_at_schema_9() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_9_file(&path).await;
+        // The step's last column of a Codex run is there already: the columns before it, the
+        // outbox and its backfill would otherwise be kept.
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        sqlx::query("ALTER TABLE codex_runs ADD COLUMN context_seen_at TEXT").execute(&pool).await.unwrap();
+        pool.close().await;
+        let before = (raw(&path, "codex_runs").await, raw(&path, "codex_turns").await);
+        assert_eq!(before.0 .0, 9);
+
+        let failed = NativeDb::open(&path).await.err().expect("a step that cannot be taken whole was taken");
+        assert!(format!("{failed:#}").contains("schema 10"), "{failed:#}");
+        assert_eq!((raw(&path, "codex_runs").await, raw(&path, "codex_turns").await), before, "a column of the step was kept");
+        assert!(raw(&path, "codex_turn_outbox").await.1.is_empty(), "the outbox of a step not taken was kept");
+        assert!(raw(&path, "codex_commits").await.1.is_empty(), "the commits of a step not taken were kept");
+    }
+
+    /// The database holds the outbox's and the commits' shape whatever writes them.
+    #[tokio::test]
+    async fn the_outbox_and_the_commits_are_held_in_shape() {
+        let db = NativeDb::memory().await.unwrap();
+        let task = task(&db, "pilot", 1, "running").await.unwrap();
+        let run = sqlx::query("INSERT INTO runs (task_id, name_tag, worktree_path, runtime) VALUES (?, 'bhq-pilot-t1-r1-c0de', '/w/r1', 'codex')")
+            .bind(task)
+            .execute(db.pool())
+            .await
+            .unwrap()
+            .last_insert_rowid();
+        let row = |turn: &'static str, count: i64, said: Option<i64>, said_at: Option<&'static str>, acked: Option<&'static str>| {
+            sqlx::query("INSERT INTO codex_turn_outbox (run_id, thread_id, turn_id, count, created_at, said_count, said_at, acknowledged_at) VALUES (?, 't', ?, ?, 'now', ?, ?, ?)")
+                .bind(run)
+                .bind(turn)
+                .bind(count)
+                .bind(said)
+                .bind(said_at)
+                .bind(acked)
+        };
+        row("u1", 1, None, None, None).execute(db.pool()).await.unwrap();
+        assert!(row("u1", 2, None, None, None).execute(db.pool()).await.is_err(), "one turn twice in the outbox");
+        assert!(row("u2", 0, None, None, None).execute(db.pool()).await.is_err(), "a count of nothing");
+        assert!(row("u3", 3, Some(2), Some("now"), None).execute(db.pool()).await.is_err(), "said under an event that does not cover it");
+        assert!(row("u4", 4, Some(4), None, None).execute(db.pool()).await.is_err(), "said with no time");
+        assert!(row("u5", 5, None, None, Some("now")).execute(db.pool()).await.is_err(), "acknowledged unsaid");
+        row("u6", 6, Some(7), Some("now"), Some("now")).execute(db.pool()).await.unwrap();
+
+        let commit = |state: &'static str, by: &'static str| {
+            sqlx::query("INSERT INTO codex_commits (run_id, requested_by, message, branch, state, started_at) VALUES (?, ?, 'm', 'bhq/x', ?, 'now')").bind(run).bind(by).bind(state)
+        };
+        commit("running", "driver").execute(db.pool()).await.unwrap();
+        assert!(commit("pushed", "driver").execute(db.pool()).await.is_err());
+        assert!(commit("running", "codex").execute(db.pool()).await.is_err());
+        sqlx::query("INSERT INTO codex_runs (run_id, home, created_at) VALUES (?, '/h', 'now')").bind(run).execute(db.pool()).await.unwrap();
+        assert!(sqlx::query("UPDATE codex_runs SET lost_continued_by = 'worker' WHERE run_id = ?").bind(run).execute(db.pool()).await.is_err());
+        sqlx::query("INSERT INTO codex_turns (run_id, thread_id, turn_id, status, seen_at) VALUES (?, 't', 'u1', 'interrupted', 'now')").bind(run).execute(db.pool()).await.unwrap();
+        assert!(sqlx::query("UPDATE codex_turns SET provisional = 2").execute(db.pool()).await.is_err());
     }
 
     #[tokio::test]
