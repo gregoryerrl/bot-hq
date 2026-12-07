@@ -8300,6 +8300,7 @@ mod tests {
         release.notify_one();
         let report = delivering.await.unwrap().unwrap();
         assert_eq!((report.state, report.code), (State::Failed, "no_longer_asked"), "{report:?}");
+        assert_eq!(daemons.starts.load(Ordering::SeqCst), 0, "the daemon was started for whoever lost the word");
         assert_eq!(daemons.daemon.calls_of("thread/resume"), resumes, "the thread was resumed for whoever lost the word");
         assert!(w.one::<Option<String>>("SELECT lost_continued_at FROM codex_runs").await.is_none());
         assert_eq!(w.one::<String>("SELECT state FROM follow_ups").await, "queued");

@@ -387,6 +387,12 @@ impl super::workers::Daemons for FakeDaemons {
             if let Some(refusal) = self.refuse_ready.lock().unwrap().clone() {
                 return Err(refusal);
             }
+            // As `daemon::ensure_serving`: a daemon is started only for whoever may still ask.
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Err(no_longer) = crate::native::asked::still().await {
+                    return Err((super::runs::NO_LONGER_ASKED, format!("{no_longer:#}; the worker daemon was not started")));
+                }
+            }
             self.serve();
             Ok(Arc::new(FakeConn { daemon: self.daemon.clone(), generation: self.generation.clone() }) as Arc<dyn super::workers::Daemon>)
         })

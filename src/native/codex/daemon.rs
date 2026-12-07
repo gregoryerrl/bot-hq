@@ -372,18 +372,30 @@ pub async fn ensure_serving(
     app_env: &[(OsString, OsString)],
 ) -> Result<DaemonVersion, Refusal> {
     home.check_pinned()?;
-    let ask = |verb: &'static str| run_daemon_command(daemon_command(program, home, verb, app_env.iter().cloned()));
-    let asked = ask("version").await.ok().and_then(|out| DaemonVersion::parse(&out));
-    let version = match asked {
-        Some(version) if version.serving() => version,
-        _ => {
-            let out = ask("start").await?;
-            DaemonVersion::parse(&out)
-                .ok_or_else(|| refuse("daemon_command", "`daemon start` gave no status line"))?
-        }
-    };
+    let version = serving_or_started(|verb| run_daemon_command(daemon_command(program, home, verb, app_env.iter().cloned()))).await?;
     attest_version(&version)?;
     Ok(version)
+}
+
+/// `daemon version`, and `daemon start` when it is not serving: started
+/// only while whoever asked may still ask ([`crate::native::asked::still`],
+/// asked again at the start itself, after the version probe was waited on).
+async fn serving_or_started<F, A>(ask: F) -> Result<DaemonVersion, Refusal>
+where
+    F: Fn(&'static str) -> A,
+    A: std::future::Future<Output = Result<String, Refusal>>,
+{
+    let asked = ask("version").await.ok().and_then(|out| DaemonVersion::parse(&out));
+    Ok(match asked {
+        Some(version) if version.serving() => version,
+        _ => {
+            if let Err(no_longer) = crate::native::asked::still().await {
+                return Err((super::runs::NO_LONGER_ASKED, format!("{no_longer:#}; the worker daemon was not started")));
+            }
+            let out = ask("start").await?;
+            DaemonVersion::parse(&out).ok_or_else(|| refuse("daemon_command", "`daemon start` gave no status line"))?
+        }
+    })
 }
 
 /// The worker daemon as it is, never started: `daemon version`, serving at
@@ -792,6 +804,47 @@ mod tests {
         let stopped = DaemonVersion::parse("{\"status\":\"stopped\",\"cliVersion\":\"0.172.0\"}").unwrap();
         assert_eq!(attest_version(&stopped).unwrap_err().0, "daemon_down");
         assert!(DaemonVersion::parse("failed to connect").is_none());
+    }
+
+    /// Whoever asked loses the word while the version probe is waited on:
+    /// the daemon that is not serving is not started. Still asked, it is.
+    #[tokio::test]
+    async fn a_daemon_is_not_started_for_an_asker_who_lost_the_word_during_its_probe() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        for revoke in [true, false] {
+            let revoked = Arc::new(AtomicBool::new(false));
+            let asked: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+            let may: crate::native::asked::StillMay = {
+                let revoked = revoked.clone();
+                Arc::new(move || {
+                    let revoked = revoked.load(Ordering::SeqCst);
+                    Box::pin(async move { if revoked { anyhow::bail!("the controller lost its grant") } else { Ok(()) } })
+                })
+            };
+            let ask = |verb: &'static str| {
+                let (asked, revoked) = (asked.clone(), revoked.clone());
+                async move {
+                    asked.lock().unwrap().push(verb);
+                    Ok(match verb {
+                        "version" => {
+                            // The grant goes while the probe runs.
+                            revoked.store(revoke, Ordering::SeqCst);
+                            "{\"status\":\"stopped\",\"cliVersion\":\"0.172.0\"}".to_string()
+                        }
+                        _ => "{\"status\":\"started\",\"cliVersion\":\"0.172.0\"}".to_string(),
+                    })
+                }
+            };
+            let got = crate::native::asked::under(may, serving_or_started(ask)).await;
+            if revoke {
+                assert_eq!(got.unwrap_err().0, "no_longer_asked");
+                assert_eq!(asked.lock().unwrap().as_slice(), ["version"], "the daemon was started");
+            } else {
+                assert!(got.unwrap().serving());
+                assert_eq!(asked.lock().unwrap().as_slice(), ["version", "start"]);
+            }
+        }
     }
 
     /// A home for the checks that read no folder.

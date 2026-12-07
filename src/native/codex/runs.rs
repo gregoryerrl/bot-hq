@@ -1006,10 +1006,6 @@ impl Worker<'_> {
         if row.lost().is_none() {
             return Ok(Ok(()));
         }
-        // Whoever asked may have lost the word while the daemon was started and the fence waited on.
-        if let Err(no_longer) = crate::native::asked::still().await {
-            return Ok(Err((NO_LONGER_ASKED, format!("{no_longer:#}; nothing was continued"))));
-        }
         let lost_at = row.lost_at.clone().unwrap_or_default();
         let Some(thread) = row.thread_id.clone() else {
             return Ok(Err(("daemon_lost", "the lost run has no thread on record to resume; nothing was continued".into())));
@@ -1022,6 +1018,11 @@ impl Worker<'_> {
             Ok(generation) => generation,
             Err((code, why)) => return Ok(Err((code, format!("{why}; nothing was continued")))),
         };
+        // Whoever asked may have lost the word while the daemon was started, the fence waited on
+        // and the census made: asked at the resume itself, with nothing awaited after it.
+        if let Err(no_longer) = crate::native::asked::still().await {
+            return Ok(Err((NO_LONGER_ASKED, format!("{no_longer:#}; nothing was continued"))));
+        }
         match self.call.call("thread/resume", protocol::thread_resume(&thread, worktree)).await {
             Ok(answer) => match super::daemon::check_thread(&answer, worktree) {
                 Ok(named) if named == thread => {}
