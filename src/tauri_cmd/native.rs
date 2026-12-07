@@ -444,9 +444,9 @@ pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn
         config.models = Arc::new(storage);
         config.turn_ends = Some(Arc::new(move |seen| journal.native_turn_end(seen)));
         // A Codex worker's, through the journal's task, answered once durable (the outbox's acknowledgement).
-        config.journal = Some(Arc::new(move |seen| {
+        config.journal = Some(Arc::new(move |said| {
             let strict = Arc::clone(&strict);
-            Box::pin(async move { strict.journal_native_turn_end(seen).await })
+            Box::pin(async move { strict.journal_codex(said).await })
         }));
         // A pass of the check of whether the API answers again that bot-hq may not act on, likewise.
         config.api_answers = Some(Arc::new(move |seen| answers.native_api_answers(seen)));

@@ -386,6 +386,20 @@ pub async fn ensure_serving(
     Ok(version)
 }
 
+/// The worker daemon as it is, never started: `daemon version`, serving at
+/// the pinned version, or refused `daemon_down` (an observation, a stop).
+pub async fn serving(program: &OsString, home: &WorkerHome, app_env: &[(OsString, OsString)]) -> Result<DaemonVersion, Refusal> {
+    home.check_pinned()?;
+    let out = run_daemon_command(daemon_command(program, home, "version", app_env.iter().cloned())).await.ok();
+    match out.as_deref().and_then(DaemonVersion::parse) {
+        Some(version) if version.serving() => {
+            attest_version(&version)?;
+            Ok(version)
+        }
+        _ => Err(refuse("daemon_down", "the worker daemon is not serving (nothing but a start, a delivery or Deliver now starts it)")),
+    }
+}
+
 /// The effective configuration `config/read` (with `includeLayers` and the
 /// task's worktree as `cwd`) reports is the worker posture: approval never,
 /// the [`PROFILE`] profile as the default with its read and write roots

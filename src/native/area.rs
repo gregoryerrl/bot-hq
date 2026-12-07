@@ -157,16 +157,43 @@ pub struct TurnEndSeen {
     pub from: i64,
     pub failed: Option<String>,
     pub first_check: Option<String>,
+    /// What else the saying must carry: a Codex run's lost daemon, while the
+    /// turn it ran is counted on its provisional receipt
+    /// ([`crate::native::codex::runs::lose`]).
+    pub note: Option<String>,
+}
+
+/// A Codex run's daemon found dead while the run was not at rest
+/// ([`crate::native::codex::runs::lose`]), as it is said outside the area
+/// (`native_run_lost`, whether or not a turn was counted): `lost_at` names
+/// the loss, `because` its reason; the census is the run's to show
+/// (`task_read`'s `daemon_lost`), whole, as a journal row's detail is cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLostSeen {
+    pub project: String,
+    pub task: i64,
+    pub number: i64,
+    pub run: i64,
+    pub lost_at: String,
+    pub because: String,
+}
+
+/// What a Codex run's journal is asked to hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Said {
+    TurnEnd(TurnEndSeen),
+    RunLost(RunLostSeen),
 }
 
 /// Whoever is told of a turn's end outside the area. It is called from the
 /// hook's server and from the watcher, and must not wait.
 pub type TurnEnds = Arc<dyn Fn(TurnEndSeen) + Send + Sync>;
 
-/// The journal a Codex run's counted turn ends are said through, answered:
-/// the id of the journal row that holds the event (written durably with the
-/// run's delivery receipt), or why it was not written. It may wait.
-pub type Journal = Arc<dyn Fn(TurnEndSeen) -> BoxFuture<'static, anyhow::Result<i64>> + Send + Sync>;
+/// The journal a Codex run's counted turn ends and its lost daemon are said
+/// through, answered: the id of the journal row that holds the event
+/// (written durably with the run's delivery receipt), or why it was not
+/// written. It may wait.
+pub type Journal = Arc<dyn Fn(Said) -> BoxFuture<'static, anyhow::Result<i64>> + Send + Sync>;
 
 impl Config {
     /// The area as the app runs it: the real `claude`, and the usual waits.
@@ -1183,8 +1210,19 @@ async fn seen_of(db: &NativeDb, checks: &crate::native::followups::ApiChecks, ru
         .flatten()
         .and_then(|failed_at| checks.next_at(run, &failed_at)),
     };
+    // A Codex run whose daemon was lost while a turn ran: that turn is counted on a provisional receipt.
+    let note = sqlx::query_scalar::<_, String>(
+        "SELECT c.lost_at FROM codex_runs c
+          WHERE c.run_id = ? AND c.lost_at IS NOT NULL AND EXISTS (SELECT 1 FROM codex_turns t WHERE t.run_id = c.run_id AND t.provisional = 1)",
+    )
+    .bind(run)
+    .fetch_optional(db.pool())
+    .await
+    .ok()
+    .flatten()
+    .map(|at| format!("its worker daemon was found gone at {at}: the turn it ran is counted interrupted; task_read shows daemon_lost"));
     match named {
-        Ok(Some((project, number))) => Some(TurnEndSeen { project, task, number, run, count, from, failed, first_check }),
+        Ok(Some((project, number))) => Some(TurnEndSeen { project, task, number, run, count, from, failed, first_check, note }),
         Ok(None) => {
             tracing::warn!(run, task, "a counted turn end's task is not on record, and it is not said");
             None
@@ -1270,7 +1308,7 @@ async fn journal_codex(db: &NativeDb, journal: &Journal, checks: &crate::native:
         Err(error) => return tracing::warn!(run, "the Codex outbox could not be read; the turn end is said at a later look: {error:#}"),
     };
     let Some(seen) = seen_of(db, checks, run, task, key, from, failed).await else { return };
-    match journal(seen).await {
+    match journal(Said::TurnEnd(seen)).await {
         Ok(journal_id) => {
             let acknowledged = sqlx::query("UPDATE codex_turn_outbox SET journal_id = ?, acknowledged_at = ? WHERE run_id = ? AND said_count <= ? AND acknowledged_at IS NULL")
                 .bind(journal_id)
@@ -1288,7 +1326,8 @@ async fn journal_codex(db: &NativeDb, journal: &Journal, checks: &crate::native:
 }
 
 /// What the watcher replays at each look ([`Watcher::replaying`]): the
-/// Codex outbox ([`replay_outbox`]). `None` when the app named no journal.
+/// Codex outbox and the losses not told ([`replay_outbox`]). `None` when
+/// the app named no journal.
 #[cfg(unix)]
 pub(crate) fn replay_by(db: NativeDb, journal: Option<Journal>, checks: crate::native::followups::ApiChecks) -> Option<crate::native::watch::Replay> {
     let journal = journal?;
@@ -1331,6 +1370,35 @@ pub(crate) async fn replay_outbox(db: &NativeDb, journal: &Journal, checks: &cra
         vec![]
     }) {
         journal_codex(db, journal, checks, run, task, key, failed).await;
+    }
+    // A lost daemon is told after the turn end that counted what it ran, ended runs' too.
+    type Lost = (i64, i64, String, i64, String, Option<String>);
+    let lost: Result<Vec<Lost>, _> = sqlx::query_as(
+        "SELECT c.run_id, r.task_id, t.project, t.number, c.lost_at, c.lost_because
+           FROM codex_runs c JOIN runs r ON r.id = c.run_id JOIN tasks t ON t.id = r.task_id
+          WHERE c.lost_at IS NOT NULL AND c.lost_told_at IS NULL ORDER BY c.run_id",
+    )
+    .fetch_all(db.pool())
+    .await;
+    for (run, task, project, number, lost_at, because) in lost.unwrap_or_else(|error| {
+        tracing::warn!("the lost Codex runs could not be read: {error:#}");
+        vec![]
+    }) {
+        let because = because.unwrap_or_else(|| "no reason recorded".into());
+        match journal(Said::RunLost(RunLostSeen { project, task, number, run, lost_at: lost_at.clone(), because })).await {
+            Ok(_) => {
+                let told = sqlx::query("UPDATE codex_runs SET lost_told_at = ? WHERE run_id = ? AND lost_at = ?")
+                    .bind(crate::native::db::now())
+                    .bind(run)
+                    .bind(&lost_at)
+                    .execute(db.pool())
+                    .await;
+                if let Err(error) = told {
+                    tracing::warn!(run, "a journaled loss of a Codex run's daemon could not be put on record; the replay finds it covered: {error:#}");
+                }
+            }
+            Err(error) => tracing::warn!(run, "the loss of a Codex run's daemon could not be journaled; it is replayed at the next look: {error:#}"),
+        }
     }
 }
 
@@ -1736,7 +1804,7 @@ mod tests {
             })
         };
         let counts = || async { sqlx::query_scalar::<_, i64>("SELECT turn_ends FROM runs WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
-        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, from: count, failed: None, first_check: None };
+        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, from: count, failed: None, first_check: None, note: None };
         // A saying names every turn end it covers: those a hold kept back, and the newest.
         let covering = |from: i64, count: i64| TurnEndSeen { from, ..seen(count) };
 
@@ -1852,7 +1920,7 @@ mod tests {
                 String::from_utf8(out).unwrap()
             })
         };
-        let seen = |from: i64, count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, from, failed: None, first_check: None };
+        let seen = |from: i64, count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, from, failed: None, first_check: None, note: None };
 
         // Turn end 1 leaves a build in flight: held, for longer than this app lives.
         let area = Native::bring_up(config(Duration::from_secs(60)), Wanted::told(false)).await.expect("the area starts");
@@ -1896,7 +1964,7 @@ mod tests {
             }
         };
         let counts = || async { sqlx::query_scalar::<_, i64>("SELECT turn_ends FROM runs WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
-        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, from: count, failed: None, first_check: None };
+        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, from: count, failed: None, first_check: None, note: None };
 
         // A turn ended ten minutes ago, and no hook reported it.
         writes(&[prompt_row(SESSION, &from_now(-1200), "Fix the export button."), turn_end_row(SESSION, &from_now(-600))]);
@@ -1953,6 +2021,7 @@ mod tests {
             from: count,
             failed: failed.map(str::to_string),
             first_check: first_check.map(str::to_string),
+            note: None,
         };
         assert_eq!(
             *also.lock().unwrap(),

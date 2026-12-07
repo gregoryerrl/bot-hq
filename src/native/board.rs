@@ -294,6 +294,11 @@ pub struct CodexRunView {
     /// How far a removal got that did not finish (`worktree_removing`,
     /// `worktree_removed`): nothing is sent to the run meanwhile.
     pub removal: Option<String>,
+    /// Its worker daemon found gone while the run was not at rest: when,
+    /// why, and the census of what that daemon may have left (pid and
+    /// command line), in `daemon_lost` words. Nothing is sent and nothing is
+    /// removed until a Deliver now continues it.
+    pub daemon_lost: Option<String>,
 }
 
 /// A turn that an API error ended ([`RunView::failed_turn`]).
@@ -459,6 +464,7 @@ const TASKS: &str = "SELECT t.id, t.project, t.number, t.title, t.file_path, t.s
 const RUNS: &str = "SELECT r.account_dir, r.model_row, r.model_label, r.model_asked, r.effort_asked, r.model_seen, r.effort_seen, r.model_seen_at, r.id, r.task_id, r.name_tag, r.claude_session_id, r.short_id, r.sight, r.unknown_because, r.identity_doubt, r.last_alive_sight, r.last_alive_at, r.waiting_for, r.last_seen_at, r.attached, r.last_line, r.asking,
         r.started_at, r.ended_at, r.worktree_path, r.branch, r.base_commit, r.waits_because, r.turn_ends, r.told_turn_ends, r.told_unsure, r.failed_turn_at, r.failed_turn_error, r.retries, r.retry_at, r.runtime,
         c.run_id AS codex_run, c.thread_id AS codex_thread, c.thread_status AS codex_status, c.dispatch_state AS codex_dispatch, c.rested_at AS codex_rested_at, c.cleanup_doubt AS codex_doubt, c.observe_error AS codex_observe_error, c.removal AS codex_removal,
+        c.lost_at AS codex_lost_at, c.lost_because AS codex_lost_because, c.lost_survivors AS codex_lost_survivors,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued') AS waiting,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'claimed') AS on_their_way,
         (SELECT COUNT(*) FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'uncertain') AS uncertain,
@@ -564,6 +570,12 @@ fn run_of(row: &SqliteRow) -> Result<RunView> {
             cleanup_doubt: row.try_get("codex_doubt")?,
             observe_error: row.try_get("codex_observe_error")?,
             removal: row.try_get("codex_removal")?,
+            daemon_lost: row
+                .try_get::<Option<String>, _>("codex_lost_at")?
+                .map(|at| -> Result<String> {
+                    Ok(crate::native::codex::runs::lost_text(&at, row.try_get::<Option<String>, _>("codex_lost_because")?.as_deref(), row.try_get::<Option<String>, _>("codex_lost_survivors")?.as_deref()))
+                })
+                .transpose()?,
         }),
     };
     Ok(RunView {
@@ -954,6 +966,7 @@ mod tests {
                 cleanup_doubt: None,
                 observe_error: None,
                 removal: Some("worktree_removing".into()),
+                daemon_lost: None,
             })
         );
         let shown = serde_json::to_value(&codex).unwrap();

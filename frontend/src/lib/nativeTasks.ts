@@ -678,8 +678,8 @@ export type TaskAction =
   | "remove"
   | "give_up";
 
-/** What keeps a Codex worker's run back: a doubt about its commands, and a
- *  removal that did not finish. */
+/** What keeps a Codex worker's run back: a doubt about its commands, a
+ *  removal that did not finish, and a lost daemon. */
 function codexNotes(codex: CodexRunView): Note[] {
   const notes: Note[] = [];
   if (codex.cleanup_doubt !== null) {
@@ -687,6 +687,9 @@ function codexNotes(codex: CodexRunView): Note[] {
   }
   if (codex.removal !== null) {
     notes.push({ tone: "warning", text: "Its removal did not finish: nothing is sent to it. Remove it again to finish." });
+  }
+  if (codex.daemon_lost !== null) {
+    notes.push({ tone: "error", text: `Its worker's daemon was lost: ${codex.daemon_lost}.` });
   }
   return notes;
 }

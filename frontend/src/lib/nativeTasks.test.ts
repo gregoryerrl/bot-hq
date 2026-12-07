@@ -344,7 +344,7 @@ describe("what a session is seen doing now, apart from what was seen before", ()
   });
 
   it("offers a Codex worker's run what a session is offered, by its thread, and never a terminal", () => {
-    const codex = { thread: "019a-thread", thread_status: "idle", dispatch: "accepted", rested_at: "2026-12-06T10:00:00Z", cleanup_doubt: null, observe_error: null, removal: null };
+    const codex = { thread: "019a-thread", thread_status: "idle", dispatch: "accepted", rested_at: "2026-12-06T10:00:00Z", cleanup_doubt: null, observe_error: null, removal: null, daemon_lost: null };
     const of = (over: Partial<RunView>) => actionsFor(task({ status: "running", run: run({ waiting: 1, session: null, short: null, runtime: "codex", codex, refused: ["open"], ...over }) }));
     expect(of({ sight: "idle" })).toEqual(["message", "deliver_now", "hold", "stop", "remove"]);
     expect(of({ sight: "working" })).not.toContain("open");
@@ -359,6 +359,11 @@ describe("what a session is seen doing now, apart from what was seen before", ()
     const notes = sightNotes(run({ session: null, runtime: "codex", codex: { ...codex, cleanup_doubt: "the daemon changed", removal: "worktree_removing" } }));
     expect(notes.map((note) => note.tone)).toEqual(["error", "warning"]);
     expect(notes[0].text).toContain("the daemon changed");
+    // A lost daemon is said with its census, whole.
+    const lost = "daemon_lost: the worker daemon was found gone at 2026-12-07T03:00:00.000Z (its process 48666 is gone); census: pid 49548: codex-code-mode-host --listen grpc+stdio://";
+    const said = sightNotes(run({ session: null, runtime: "codex", codex: { ...codex, daemon_lost: lost } }));
+    expect(said.map((note) => note.tone)).toEqual(["error"]);
+    expect(said[0].text).toContain("pid 49548: codex-code-mode-host --listen grpc+stdio://");
   });
 });
 

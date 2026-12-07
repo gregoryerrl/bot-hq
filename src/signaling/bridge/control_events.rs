@@ -64,6 +64,7 @@ fn cut(text: &str) -> String {
 /// A write the journal task answers ([`SignalingBridge::journal_native_turn_end`]).
 pub(crate) enum JournalRequest {
     TurnEnd(crate::native::area::TurnEndSeen, tokio::sync::oneshot::Sender<anyhow::Result<i64>>),
+    RunLost(crate::native::area::RunLostSeen, tokio::sync::oneshot::Sender<anyhow::Result<i64>>),
 }
 
 /// What a `native_turn_end` row says the run did: one turn end, or every
@@ -264,7 +265,7 @@ impl ControlEventJournal {
             // the count are its identity. The session id is the project's own pseudo-session, which
             // a watch may name; no real session has a colon in its id's first six characters.
             SignalingEvent::NativeTurnEnd { project, task, number, run, count, from, failed, first_check } => {
-                return self.insert_once(&storage, Self::turn_end_row(project, *task, *number, *run, *count, *from, failed.as_deref(), first_check.as_deref())).await;
+                return self.insert_once(&storage, Self::turn_end_row(project, *task, *number, *run, *count, *from, failed.as_deref(), first_check.as_deref(), None)).await;
             }
             // One row for each failure of a run: the run and the failure's time are its identity.
             SignalingEvent::NativeApiAnswers { project, task, number, run, failed_at, checked_at, model: _, because } => {
@@ -379,13 +380,17 @@ impl ControlEventJournal {
 
     /// The `native_turn_end` row of a native task's turn ends `from` to
     /// `count`, under the key `run-<run>-turn-<count>`.
-    fn turn_end_row(project: &str, task: i64, number: i64, run: i64, count: i64, from: i64, failed: Option<&str>, first_check: Option<&str>) -> NewControlEvent {
+    fn turn_end_row(project: &str, task: i64, number: i64, run: i64, count: i64, from: i64, failed: Option<&str>, first_check: Option<&str>, note: Option<&str>) -> NewControlEvent {
         let how = match failed {
             Some(error) => format!("; the run's last turn was ended by an API error ({error})"),
             None => String::new(),
         };
         let how = match first_check.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()) {
             Some(at) => format!("{how}; bot-hq checks whether the API answers again at {} UTC", at.with_timezone(&chrono::Utc).format("%H:%M:%S")),
+            None => how,
+        };
+        let how = match note {
+            Some(note) => format!("{how}; {note}"),
             None => how,
         };
         NewControlEvent {
@@ -420,7 +425,7 @@ impl ControlEventJournal {
     pub async fn codex_turn_end(&self, storage: &Storage, seen: &crate::native::area::TurnEndSeen) -> anyhow::Result<i64> {
         use crate::storage::ReceiptDecision;
         let (count, from) = (seen.count, seen.from);
-        let row = Self::turn_end_row(&seen.project, seen.task, seen.number, seen.run, count, from, seen.failed.as_deref(), seen.first_check.as_deref());
+        let row = Self::turn_end_row(&seen.project, seen.task, seen.number, seen.run, count, from, seen.failed.as_deref(), seen.first_check.as_deref(), seen.note.as_deref());
         let receipt = format!("native_turn_end_receipt:{}:{}", seen.project, seen.run);
         let decide = |held: Option<&serde_json::Value>| -> anyhow::Result<ReceiptDecision> {
             let Some(held) = held else {
@@ -449,6 +454,46 @@ impl ControlEventJournal {
                     serde_json::json!({"base": base, "count": said, "journal_id": id, "beyond": kept})
                 }))
             })
+        };
+        match storage.insert_control_event_under_receipt(&row, &receipt, decide).await? {
+            crate::storage::Receipted::Covered(id) => Ok(id),
+            crate::storage::Receipted::Inserted(id) => {
+                self.inserted(storage, id, row).await;
+                Ok(id)
+            }
+        }
+    }
+
+    /// Journal the loss of a Codex run's daemon strictly, as
+    /// [`Self::codex_turn_end`] does a turn end: `native_run_lost` under the
+    /// key `run-<run>-lost-<lost_at>`, answered with the id of the row that
+    /// holds it. The run's receipt `app_settings['native_run_lost_receipt:
+    /// <project>:<run>'] = {"lost_at": T, "journal_id": J}` names the newest
+    /// loss journaled and answers it once its row is swept; a receipt without
+    /// them refuses.
+    pub async fn codex_run_lost(&self, storage: &Storage, seen: &crate::native::area::RunLostSeen) -> anyhow::Result<i64> {
+        use crate::storage::ReceiptDecision;
+        let row = NewControlEvent {
+            session_id: crate::storage::native_event_session(&seen.project),
+            kind: "native_run_lost".into(),
+            ref_id: Some(format!("run-{}-lost-{}", seen.run, seen.lost_at)),
+            detail: Some(cut(&format!(
+                "task {} (task id {}, run {}) of `{}`: its worker daemon was found gone at {} ({}). app_control native task_read shows daemon_lost with the census.",
+                seen.number, seen.task, seen.run, seen.project, seen.lost_at, seen.because
+            ))),
+            ..Default::default()
+        };
+        let receipt = format!("native_run_lost_receipt:{}:{}", seen.project, seen.run);
+        let lost_at = seen.lost_at.clone();
+        let decide = move |held: Option<&serde_json::Value>| -> anyhow::Result<ReceiptDecision> {
+            if let Some(held) = held {
+                let at = held.get("lost_at").and_then(serde_json::Value::as_str).context("the loss receipt names no lost_at")?;
+                let id = held.get("journal_id").and_then(serde_json::Value::as_i64).context("the loss receipt names no journal_id")?;
+                if at == lost_at {
+                    return Ok(ReceiptDecision::Covered(id));
+                }
+            }
+            Ok(ReceiptDecision::Insert(Box::new(move |id| serde_json::json!({"lost_at": lost_at, "journal_id": id}))))
         };
         match storage.insert_control_event_under_receipt(&row, &receipt, decide).await? {
             crate::storage::Receipted::Covered(id) => Ok(id),
@@ -499,6 +544,13 @@ impl ControlEventJournal {
                 let written = match self.storage().await {
                     None => Err(anyhow::anyhow!("the journal has no storage")),
                     Some(storage) => self.codex_turn_end(&storage, &seen).await,
+                };
+                let _ = answer.send(written);
+            }
+            JournalRequest::RunLost(seen, answer) => {
+                let written = match self.storage().await {
+                    None => Err(anyhow::anyhow!("the journal has no storage")),
+                    Some(storage) => self.codex_run_lost(&storage, &seen).await,
                 };
                 let _ = answer.send(written);
             }
@@ -580,9 +632,20 @@ impl SignalingBridge {
     /// ([`ControlEventJournal::codex_turn_end`]); an error when the task is
     /// not running or the write failed, with nothing written.
     pub async fn journal_native_turn_end(&self, seen: crate::native::area::TurnEndSeen) -> anyhow::Result<i64> {
+        self.journal_codex(crate::native::area::Said::TurnEnd(seen)).await
+    }
+
+    /// Journal what a Codex run's outbox says ([`crate::native::area::Said`]):
+    /// a turn end ([`Self::journal_native_turn_end`]) or the loss of its
+    /// daemon ([`ControlEventJournal::codex_run_lost`]), answered as durable.
+    pub async fn journal_codex(&self, said: crate::native::area::Said) -> anyhow::Result<i64> {
         let requests = self.journal_requests.get().context("the control-event journal is not running")?;
         let (answer, answered) = tokio::sync::oneshot::channel();
-        requests.send(JournalRequest::TurnEnd(seen, answer)).map_err(|_| anyhow::anyhow!("the control-event journal has stopped"))?;
+        let request = match said {
+            crate::native::area::Said::TurnEnd(seen) => JournalRequest::TurnEnd(seen, answer),
+            crate::native::area::Said::RunLost(seen) => JournalRequest::RunLost(seen, answer),
+        };
+        requests.send(request).map_err(|_| anyhow::anyhow!("the control-event journal has stopped"))?;
         answered.await.context("the control-event journal stopped before it answered")?
     }
 
@@ -939,7 +1002,45 @@ mod tests {
     }
 
     fn turn_end_of(run: i64, count: i64, from: i64) -> crate::native::area::TurnEndSeen {
-        crate::native::area::TurnEndSeen { project: "pilot".into(), task: 31, number: 11, run, count, from, failed: None, first_check: None }
+        crate::native::area::TurnEndSeen { project: "pilot".into(), task: 31, number: 11, run, count, from, failed: None, first_check: None, note: None }
+    }
+
+    /// The loss of a Codex run's daemon is journaled once under its
+    /// receipt: said again, its row (or, once swept, the receipt) answers
+    /// with no new row; a later loss of the run is a row of its own; a
+    /// receipt without its fields refuses. A watch must name the kind.
+    #[tokio::test]
+    async fn a_codex_run_lost_is_journaled_once_under_its_receipt() {
+        let (_bridge, storage, journal) = fixture().await;
+        let lost = |lost_at: &str| crate::native::area::RunLostSeen {
+            project: "pilot".into(),
+            task: 31,
+            number: 11,
+            run: 33,
+            lost_at: lost_at.into(),
+            because: "its process 100 is gone (daemon 100@boot/1.0)".into(),
+        };
+        let said = |seen: crate::native::area::RunLostSeen| {
+            let (journal, storage) = (journal.clone(), storage.clone());
+            async move { journal.codex_run_lost(&storage, &seen).await }
+        };
+        let first = said(lost("2026-12-07T03:00:00.000Z")).await.unwrap();
+        let only = rows(&storage).await;
+        assert_eq!(only.len(), 1);
+        assert_eq!((only[0].kind.as_str(), only[0].ref_id.as_deref()), ("native_run_lost", Some("run-33-lost-2026-12-07T03:00:00.000Z")));
+        assert!(only[0].detail.as_deref().unwrap().contains("its worker daemon was found gone at 2026-12-07T03:00:00.000Z"), "{only:?}");
+        assert_eq!(said(lost("2026-12-07T03:00:00.000Z")).await.unwrap(), first);
+        storage.purge_control_events("9999-01-01T00:00:00Z", 0).await.unwrap();
+        assert_eq!(said(lost("2026-12-07T03:00:00.000Z")).await.unwrap(), first);
+        assert!(rows(&storage).await.is_empty(), "a swept loss was journaled again");
+        let second = said(lost("2026-12-07T04:00:00.000Z")).await.unwrap();
+        assert!(second > first);
+        assert_eq!(rows(&storage).await.len(), 1);
+        storage.set_setting("native_run_lost_receipt:pilot:33", "{\"journal_id\": 5}").await.unwrap();
+        assert!(said(lost("2026-12-07T05:00:00.000Z")).await.is_err());
+        assert_eq!(rows(&storage).await.len(), 1, "a refused loss wrote a row");
+        assert!(crate::storage::WATCHABLE_KINDS.contains(&"native_run_lost"));
+        assert!(!crate::storage::default_kind_matches("native_run_lost", None), "a watch that does not name it is woken");
     }
 
     /// The strict path for a Codex run: the row and the run's delivery

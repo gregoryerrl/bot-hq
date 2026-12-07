@@ -6,6 +6,7 @@
 //! for that and closed after; the held connection carries the dispatch only
 //! when the daemon checked is the one it is connected to.
 
+use super::census;
 use super::daemon::{self, Refusal, WorkerHome};
 use super::rpc::{Client, Incoming};
 use super::runs::{Call, Fences};
@@ -31,11 +32,22 @@ pub trait Daemons: Send + Sync {
     /// The daemon of `home`, attested for a run in `worktree` (asked before
     /// every dispatch).
     fn ready<'a>(&'a self, home: &'a Path, worktree: &'a Path) -> BoxFuture<'a, Result<Arc<dyn Daemon>, Refusal>>;
-    /// The daemon of `home` for an observation: the open connection, or a
-    /// new one, opened and checked as at first.
-    fn open_conn<'a>(&'a self, home: &'a Path) -> BoxFuture<'a, Result<Arc<dyn Daemon>, Refusal>>;
+    /// The daemon of `home` for an observation, a stop or a removal: the
+    /// open connection, or a new one, opened and checked as at first. Only
+    /// a daemon that is serving: nothing but `start` (a removal's archive)
+    /// starts one that is not, so an observation never hides a daemon's
+    /// death by starting another (refused `daemon_down`).
+    fn open_conn<'a>(&'a self, home: &'a Path, start: bool) -> BoxFuture<'a, Result<Arc<dyn Daemon>, Refusal>>;
     /// The runs' fences ([`Fences`]).
     fn fences(&self) -> &Fences;
+    /// Whether the daemon process a generation names is alive ([`census::alive`]).
+    fn alive(&self, generation: &str) -> census::Alive {
+        census::alive(generation)
+    }
+    /// What may still run of what a dead daemon started ([`census::census`]).
+    fn census(&self, session: u32, worktree: &Path) -> Result<Vec<census::Survivor>, String> {
+        census::census(session, worktree)
+    }
 }
 
 /// One open, attested connection to a worker home's daemon.
@@ -74,8 +86,8 @@ impl Daemons for Workers {
         Box::pin(async move { self.ready_conn(home, worktree).await.map(|conn| conn as Arc<dyn Daemon>) })
     }
 
-    fn open_conn<'a>(&'a self, home: &'a Path) -> BoxFuture<'a, Result<Arc<dyn Daemon>, Refusal>> {
-        Box::pin(async move { self.conn_of(home).await.map(|conn| conn as Arc<dyn Daemon>) })
+    fn open_conn<'a>(&'a self, home: &'a Path, start: bool) -> BoxFuture<'a, Result<Arc<dyn Daemon>, Refusal>> {
+        Box::pin(async move { self.conn_of(home, start).await.map(|conn| conn as Arc<dyn Daemon>) })
     }
 
     fn fences(&self) -> &Fences {
@@ -124,7 +136,7 @@ impl Workers {
     /// one before, if any, was to a daemon that is gone, or had closed).
     pub async fn ready_conn(&self, home: &Path, worktree: &Path) -> Result<Arc<Conn>, Refusal> {
         let mut conns = self.conns.lock().await;
-        let checked = self.open(home).await?;
+        let checked = self.open(home, true).await?;
         Self::attest(&checked, worktree).await?;
         if let Some(held) = conns.get(home) {
             if !held.client.is_closed() && held.generation == checked.generation && held.generation_now().is_ok() {
@@ -138,22 +150,23 @@ impl Workers {
 
     /// The connection already open to `home`'s daemon while it is still
     /// open and the daemon is still the generation it was opened to, for an
-    /// observation; otherwise a new one, opened and checked from the start.
-    pub async fn conn_of(&self, home: &Path) -> Result<Arc<Conn>, Refusal> {
+    /// observation; otherwise a new one, opened and checked from the start
+    /// (the daemon started first only when `start`).
+    pub async fn conn_of(&self, home: &Path, start: bool) -> Result<Arc<Conn>, Refusal> {
         let mut conns = self.conns.lock().await;
         if let Some(conn) = conns.get(home).filter(|conn| !conn.client.is_closed() && conn.generation_now().is_ok()) {
             return Ok(conn.clone());
         }
         conns.remove(home);
-        let conn = Arc::new(self.open(home).await?);
+        let conn = Arc::new(self.open(home, start).await?);
         conns.insert(home.to_path_buf(), conn.clone());
         Ok(conn)
     }
 
-    async fn open(&self, given: &Path) -> Result<Conn, Refusal> {
+    async fn open(&self, given: &Path, start: bool) -> Result<Conn, Refusal> {
         self.opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let home = WorkerHome::check(given, &self.user_home)?;
-        let version = daemon::ensure_serving(&self.program, &home, &self.app_env).await?;
+        let version = if start { daemon::ensure_serving(&self.program, &home, &self.app_env).await? } else { daemon::serving(&self.program, &home, &self.app_env).await? };
         let socket = home.socket()?;
         // The generation that answers on this socket: read before the connection and again
         // after its opening; the same both times, or nothing is said to be that daemon's.
@@ -242,7 +255,7 @@ mod tests {
         assert_eq!(workers.opened.load(Ordering::Relaxed), 2, "the second dispatch was not checked on a connection of its own");
         assert!(Arc::ptr_eq(&first, &second), "the connection carrying the first run's thread was replaced");
         assert!(!first.client.is_closed());
-        let observed = workers.conn_of(&home).await.unwrap();
+        let observed = workers.conn_of(&home, false).await.unwrap();
         assert!(Arc::ptr_eq(&observed, &first));
         assert_eq!(workers.opened.load(Ordering::Relaxed), 2);
         assert_eq!(observed.generation_now().unwrap(), observed.generation);

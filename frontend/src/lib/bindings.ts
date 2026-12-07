@@ -2426,7 +2426,14 @@ observe_error: string | null;
  * How far a removal got that did not finish (`worktree_removing`,
  * `worktree_removed`): nothing is sent to the run meanwhile.
  */
-removal: string | null }
+removal: string | null; 
+/**
+ * Its worker daemon found gone while the run was not at rest: when,
+ * why, and the census of what that daemon may have left (pid and
+ * command line), in `daemon_lost` words. Nothing is sent and nothing is
+ * removed until a Deliver now continues it.
+ */
+daemon_lost: string | null }
 /**
  * The answer to a connect: the voice service's SDP and the connection's
  * number, which the dialog matches realtime events against.

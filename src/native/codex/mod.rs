@@ -8,6 +8,7 @@
 //! the classic participant connector (`crate::agents::codex`): its patterns
 //! are copied, never imported (`tests/native_border_test.rs`).
 
+pub mod census;
 pub mod daemon;
 #[cfg(test)]
 pub mod fake;

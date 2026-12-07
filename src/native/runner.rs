@@ -3389,10 +3389,13 @@ impl Runner {
         self.checkouts.prove_run_worktree(&known.checkout_path, &root, &made, &format!("bhq/{name}")).await.ok()
     }
 
-    /// A Codex run's daemon, as an observation or a stop reaches it (the
-    /// opening checks only: a stop is not refused for a home that drifted),
-    /// and the run's worktree when it is proven still its own.
-    async fn codex_reach(&self, task: &Task, run: &Run) -> Result<std::result::Result<(Arc<dyn crate::native::codex::workers::Daemons>, Arc<dyn crate::native::codex::workers::Daemon>, Option<PathBuf>), (&'static str, String)>> {
+    /// A Codex run's daemon, as a stop, a release or a removal reaches it
+    /// (the opening checks only: a stop is not refused for a home that
+    /// drifted), and the run's worktree when it is proven still its own. A
+    /// daemon that is not serving is started only when `start` (a removal,
+    /// whose last step archives the thread); a stop or a release is refused
+    /// `daemon_down` instead.
+    async fn codex_reach(&self, task: &Task, run: &Run, start: bool) -> Result<std::result::Result<(Arc<dyn crate::native::codex::workers::Daemons>, Arc<dyn crate::native::codex::workers::Daemon>, Option<PathBuf>), (&'static str, String)>> {
         let Some(workers) = self.codex.clone() else {
             return Ok(Err(("model_codex", "this app holds no Codex worker daemons".into())));
         };
@@ -3409,7 +3412,7 @@ impl Runner {
             }
             None => None,
         };
-        let conn = match workers.open_conn(Path::new(&home)).await {
+        let conn = match workers.open_conn(Path::new(&home), start).await {
             Ok(conn) => conn,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -3421,7 +3424,7 @@ impl Runner {
     /// its interrupted turn counted) before anything is sent to it.
     async fn codex_halt(&self, task: &Task, run: &Run) -> Result<std::result::Result<crate::native::codex::runs::Halted, (&'static str, String)>> {
         use crate::native::codex::runs::{Halted, Worker};
-        let (workers, conn, worktree) = match self.codex_reach(task, run).await? {
+        let (workers, conn, worktree) = match self.codex_reach(task, run, false).await? {
             Ok(reached) => reached,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -3538,7 +3541,7 @@ impl Runner {
         let Some(project) = self.project(&task.project).await? else {
             return self.finish(op, Some(run.id), State::Failed, "no_project", format!("the project `{}` is not known", task.project)).await;
         };
-        let (workers, conn, worktree) = match self.codex_reach(task, run).await? {
+        let (workers, conn, worktree) = match self.codex_reach(task, run, true).await? {
             Ok(reached) => reached,
             Err((code, why)) => return self.finish(op, Some(run.id), State::Failed, code, format!("{why}. Nothing was removed")).await,
         };
@@ -5626,7 +5629,7 @@ impl Runner {
             let dispatch: String = sqlx::query_scalar("SELECT dispatch_state FROM codex_runs WHERE run_id = ?").bind(run.id).fetch_one(self.db.pool()).await?;
             if dispatch != "none" {
                 let task = self.task(task_id).await?;
-                let why = match self.codex_reach(&task, &run).await? {
+                let why = match self.codex_reach(&task, &run, false).await? {
                     Err((_, why)) => Some(why),
                     Ok((workers, conn, worktree)) => {
                         let generation = || conn.generation_now();
@@ -7976,14 +7979,27 @@ mod tests {
     struct FakeJournal {
         asked: Arc<std::sync::Mutex<Vec<(i64, i64)>>>,
         failing: Arc<std::sync::atomic::AtomicBool>,
+        /// The notes of the turn ends asked, in order.
+        notes: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        /// The losses asked, in order.
+        lost: Arc<std::sync::Mutex<Vec<crate::native::area::RunLostSeen>>>,
     }
 
     impl FakeJournal {
         fn journal(&self) -> crate::native::area::Journal {
             let me = self.clone();
-            Arc::new(move |seen: crate::native::area::TurnEndSeen| {
+            Arc::new(move |said: crate::native::area::Said| {
                 let me = me.clone();
                 Box::pin(async move {
+                    let seen = match said {
+                        crate::native::area::Said::TurnEnd(seen) => seen,
+                        crate::native::area::Said::RunLost(lost) => {
+                            me.lost.lock().unwrap().push(lost);
+                            anyhow::ensure!(!me.failing.load(Ordering::SeqCst), "the journal refused, as the test asked");
+                            return Ok(2000);
+                        }
+                    };
+                    me.notes.lock().unwrap().push(seen.note.clone());
                     let mut asked = me.asked.lock().unwrap();
                     asked.push((seen.from, seen.count));
                     if me.failing.load(Ordering::SeqCst) {
@@ -7997,6 +8013,133 @@ mod tests {
         fn asked(&self) -> Vec<(i64, i64)> {
             self.asked.lock().unwrap().clone()
         }
+    }
+
+    /// A watcher of `runner` that says through `journal` and replays it.
+    fn journaling(w: &World, runner: &Arc<Runner>, journal: &FakeJournal) -> crate::native::watch::Watcher {
+        let checks = w.queue.api_checks().clone();
+        crate::native::watch::Watcher::new(w.db.clone(), w.fake.clone(), runner.clone(), w.queue.clone(), w.path("records"))
+            .telling(crate::native::area::counted_by(w.db.clone(), None, Some(journal.journal()), checks.clone()))
+            .replaying(crate::native::area::replay_by(w.db.clone(), Some(journal.journal()), checks))
+    }
+
+    /// The worker daemon dies while the run's turn is at work: the run is
+    /// lost once — the turn counted `interrupted` on a provisional receipt
+    /// (its outbox row journaled at once, naming the death), the census of
+    /// the dead daemon's session and the run's worktree recorded and shown
+    /// whole, `native_run_lost` journaled — and a look after that loses
+    /// nothing again. Observation never starts a daemon. When the daemon
+    /// serves again, the thread's saved history settles the provisional
+    /// receipt (its count unchanged) and a turn behind it is still counted.
+    #[tokio::test]
+    async fn a_codex_daemon_that_dies_mid_turn_loses_its_run_once_and_counts_the_turn_provisionally() {
+        let w = World::new().await;
+        let (runner, daemons, _, thread) = codex_at_work(&w).await;
+        let run: i64 = w.one("SELECT run_id FROM codex_runs").await;
+        let worktree: String = w.one("SELECT worktree_path FROM runs").await;
+        let journal = FakeJournal::default();
+        let watcher = journaling(&w, &runner, &journal);
+        *daemons.survivors.lock().unwrap() = vec![crate::native::codex::census::Survivor { pid: 4242, command: "/bin/sleep 900".into() }];
+        let brief = daemons.daemon.thread(&thread).turns[0].id.clone();
+
+        daemons.die();
+        watcher.tick().await.unwrap();
+        let receipt: (String, String, Option<String>, i64) =
+            sqlx::query_as("SELECT turn_id, status, error, provisional FROM codex_turns WHERE run_id = ?").bind(run).fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((receipt.0.as_str(), receipt.1.as_str(), receipt.3), (brief.as_str(), "interrupted", 1));
+        assert!(receipt.2.as_deref().is_some_and(|e| e.starts_with("daemon_lost: its process 100 is gone")), "{receipt:?}");
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs").fetch_one(w.db.pool()).await.unwrap(), (1, 1));
+        let (active, generation, survivors, told): (Option<String>, Option<String>, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT active_turn, daemon_generation, lost_survivors, lost_told_at FROM codex_runs").fetch_one(w.db.pool()).await.unwrap();
+        assert_eq!((active, generation, survivors.as_deref()), (None, None, Some("pid 4242: /bin/sleep 900")));
+        assert!(told.is_some(), "the loss was not told");
+        assert_eq!(daemons.censused.lock().unwrap().as_slice(), [(100, PathBuf::from(&worktree))]);
+        assert_eq!(journal.asked(), [(1, 1)]);
+        assert!(journal.notes.lock().unwrap()[0].as_deref().is_some_and(|n| n.contains("found gone") && n.contains("counted interrupted")));
+        let lost = journal.lost.lock().unwrap().clone();
+        assert_eq!(lost.len(), 1);
+        assert_eq!((lost[0].run, lost[0].because.as_str()), (run, "its process 100 is gone (daemon 100@boot/1.0)"));
+        assert!(w.one::<bool>("SELECT acknowledged_at IS NOT NULL FROM codex_turn_outbox").await);
+        assert_eq!(w.one::<String>("SELECT sight FROM runs").await, "unknown");
+        let shown = crate::native::board::board(&w.db, "pilot").await.unwrap().unwrap().tasks[0].run.clone().unwrap().codex.unwrap().daemon_lost.unwrap();
+        assert!(shown.starts_with("daemon_lost: ") && shown.contains("census: pid 4242: /bin/sleep 900"), "{shown}");
+        assert_eq!(daemons.starts.load(Ordering::SeqCst), 0, "an observation started a daemon");
+
+        // A second look: nothing lost, counted or told again.
+        watcher.tick().await.unwrap();
+        assert_eq!((journal.asked().len(), journal.lost.lock().unwrap().len(), daemons.censused.lock().unwrap().len()), (1, 1, 1));
+        assert_eq!(w.one::<i64>("SELECT turn_ends FROM runs").await, 1);
+
+        // The daemon serves again (another run's start): the saved history settles the brief's turn
+        // and a turn after it that ended unseen is counted after it.
+        daemons.down.store(false, Ordering::SeqCst);
+        *daemons.generation.lock().unwrap() = "101@boot/2.0".into();
+        daemons.daemon.end_turn(&thread, "completed");
+        daemons.daemon.push_turn(&thread, "interrupted", "by-another-client");
+        watcher.tick().await.unwrap();
+        let receipts: Vec<(String, String, i64)> = sqlx::query_as("SELECT turn_id, status, provisional FROM codex_turns WHERE run_id = ? ORDER BY id").bind(run).fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(receipts.len(), 2, "{receipts:?}");
+        assert_eq!((receipts[0].0.as_str(), receipts[0].1.as_str(), receipts[0].2), (brief.as_str(), "completed", 0));
+        assert_eq!((receipts[1].1.as_str(), receipts[1].2), ("interrupted", 0));
+        assert_eq!(w.one::<i64>("SELECT turn_ends FROM runs").await, 2, "the settled turn was counted again");
+        assert!(w.one::<Option<String>>("SELECT lost_at FROM codex_runs").await.is_some(), "the loss is continued by Deliver now only");
+        assert_eq!(w.one::<String>("SELECT sight FROM runs").await, "unknown");
+    }
+
+    /// No loss while the run's daemon is alive or its life cannot be told,
+    /// whether or not it serves; a daemon replaced while the run was not at
+    /// rest, the old one dead, loses the run (no doubt is left beside it).
+    #[tokio::test]
+    async fn a_codex_run_is_lost_only_when_its_recorded_daemon_is_dead() {
+        for alive in [crate::native::codex::census::Alive::Yes, crate::native::codex::census::Alive::Unknown] {
+            let w = World::new().await;
+            let (runner, daemons, watcher, _) = codex_at_work(&w).await;
+            let _ = runner;
+            daemons.alive.lock().unwrap().insert("100@boot/1.0".into(), alive);
+            daemons.down.store(true, Ordering::SeqCst);
+            watcher.tick().await.unwrap();
+            assert!(w.one::<Option<String>>("SELECT lost_at FROM codex_runs").await.is_none(), "{alive:?}: lost");
+            assert_eq!(w.one::<String>("SELECT sight FROM runs").await, "unknown");
+            assert_eq!(w.one::<i64>("SELECT turn_ends FROM runs").await, 0);
+        }
+        let w = World::new().await;
+        let (_runner, daemons, watcher, _) = codex_at_work(&w).await;
+        daemons.alive.lock().unwrap().insert("100@boot/1.0".into(), crate::native::codex::census::Alive::No);
+        *daemons.generation.lock().unwrap() = "101@boot/2.0".into();
+        watcher.tick().await.unwrap();
+        let (lost, doubt): (Option<String>, Option<String>) = sqlx::query_as("SELECT lost_at, cleanup_doubt FROM codex_runs").fetch_one(w.db.pool()).await.unwrap();
+        assert!(lost.is_some() && doubt.is_none(), "{lost:?} {doubt:?}");
+        assert_eq!(w.one::<i64>("SELECT turn_ends FROM runs").await, 1);
+    }
+
+    /// The daemon dies after a follow-up was sent and its answer lost (the
+    /// dispatch not known taken): no turn is invented and nothing counted;
+    /// the run is lost with its dispatch `uncertain`, and the loss is told by
+    /// `native_run_lost` alone.
+    #[tokio::test]
+    async fn a_codex_daemon_lost_with_its_dispatch_unknown_is_told_by_the_loss_alone() {
+        let w = World::new().await;
+        let (runner, daemons, _, thread) = codex_at_rest(&w).await;
+        let journal = FakeJournal::default();
+        let watcher = journaling(&w, &runner, &journal);
+        watcher.tick().await.unwrap();
+        let asked = journal.asked().len();
+        daemons.daemon.with(|s| {
+            s.lose.insert("turn/start");
+            s.stale_turns = 1;
+        });
+        let (_, sent) = runner.follow_up(w.task, "And more.", Actor::User).await.unwrap();
+        assert_eq!(w.one::<String>("SELECT dispatch_state FROM codex_runs").await, "uncertain", "{sent:?}");
+        let _ = thread;
+        let counted = w.one::<i64>("SELECT turn_ends FROM runs").await;
+        daemons.die();
+        watcher.tick().await.unwrap();
+        assert!(w.one::<Option<String>>("SELECT lost_at FROM codex_runs").await.is_some());
+        assert_eq!(w.one::<String>("SELECT dispatch_state FROM codex_runs").await, "uncertain");
+        assert_eq!(w.one::<i64>("SELECT turn_ends FROM runs").await, counted, "a turn was invented");
+        assert_eq!(w.one::<i64>("SELECT count(*) FROM codex_turns WHERE provisional = 1").await, 0);
+        assert_eq!(journal.asked().len(), asked, "a turn end was said");
+        assert_eq!(journal.lost.lock().unwrap().len(), 1);
     }
 
     /// A Codex run's counted turn end is a durable outbox row from the
@@ -8088,9 +8231,10 @@ mod tests {
         let lose = Arc::new(AtomicBool::new(true));
         let journal: crate::native::area::Journal = {
             let (classic, storage, lose) = (classic.clone(), storage.clone(), lose.clone());
-            Arc::new(move |seen| {
+            Arc::new(move |said| {
                 let (classic, storage, lose) = (classic.clone(), storage.clone(), lose.clone());
                 Box::pin(async move {
+                    let crate::native::area::Said::TurnEnd(seen) = said else { anyhow::bail!("no loss in this test") };
                     let id = classic.codex_turn_end(&storage, &seen).await?;
                     anyhow::ensure!(!lose.load(Ordering::SeqCst), "the answer was lost, as the test asked");
                     Ok(id)

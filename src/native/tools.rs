@@ -150,6 +150,8 @@ const FILE_FLOOR: usize = 7 * 1024;
 /// refusal.
 const TITLE_BYTES: usize = 300;
 const PATH_BYTES: usize = 400;
+/// A lost Codex run's words with its census ([`crate::native::board::CodexRunView::daemon_lost`]).
+const LOST_BYTES: usize = 8 * 1024;
 const WORD_BYTES: usize = 40;
 const ACCOUNT_BYTES: usize = 2_000;
 
@@ -594,6 +596,10 @@ fn session_now(run: &RunView, shown: &mut Map<String, Value>) {
             if let Some(value) = value {
                 thread[name] = json!(short(value, PATH_BYTES));
             }
+        }
+        // Whole, pids and command lines: a controller relays it as it is.
+        if let Some(lost) = &codex.daemon_lost {
+            thread["daemon_lost"] = json!(short(lost, LOST_BYTES));
         }
         shown.insert("codex".into(), thread);
     }
@@ -1678,6 +1684,7 @@ mod tests {
                 cleanup_doubt: Some("the daemon changed".into()),
                 observe_error: None,
                 removal: None,
+                daemon_lost: None,
             }),
             ..not_known_run()
         };

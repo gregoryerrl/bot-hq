@@ -1156,13 +1156,33 @@ impl Watcher {
         .fetch_all(self.db.pool())
         .await?;
         let workers = self.runner.codex().cloned();
-        let mut busy = false;
+        let (mut busy, mut any_lost) = (false, false);
         for (run, task, project, home, was, name) in rows {
             use crate::native::codex::runs::Sight as Codex;
+            // The daemon the run recorded, found dead while the run was not at rest: the run is lost
+            // ([`crate::native::codex::runs::lose`]) before anything else is read of it.
+            if let Some(workers) = &workers {
+                any_lost |= self.lose_if_dead(workers.as_ref(), run).await?;
+            }
+            let state: Option<(Option<String>, Option<String>, Option<String>, bool)> = sqlx::query_as(
+                "SELECT lost_at, lost_because, lost_survivors, rested_at IS NOT NULL AND cleanup_doubt IS NULL FROM codex_runs WHERE run_id = ?",
+            )
+            .bind(run)
+            .fetch_optional(self.db.pool())
+            .await?;
+            let (lost, at_rest) = match state {
+                Some((Some(at), because, survivors, _)) => (Some(crate::native::codex::runs::lost_text(&at, because.as_deref(), survivors.as_deref())), false),
+                Some((None, _, _, at_rest)) => (None, at_rest),
+                None => (None, false),
+            };
             let seen = match (home.as_deref().map(Path::new), &workers) {
                 (None, _) => Codex::Unknown("the run names no worker home".into()),
                 (_, None) => Codex::Unknown("this app holds no Codex worker daemons".into()),
-                (Some(home), Some(workers)) => match workers.open_conn(home).await {
+                (Some(home), Some(workers)) => match workers.open_conn(home, false).await {
+                    // Lost: its words, until a Deliver now continues it.
+                    Err(_) if lost.is_some() => Codex::Unknown(lost.clone().unwrap_or_default()),
+                    // At rest, its daemon not serving: nothing of it runs.
+                    Err((code, _)) if at_rest && code == "daemon_down" => Codex::NotLoaded,
                     Err((_, why)) => Codex::Unknown(why),
                     Ok(conn) => {
                         let generation = || conn.generation_now();
@@ -1227,7 +1247,8 @@ impl Watcher {
                     Sight::Unknown.as_str()
                 }
             };
-            busy |= matches!(seen, Codex::Working | Codex::Waiting | Codex::Unknown(_));
+            // A lost run is fenced: nothing of it is at work that a sooner look would see.
+            busy |= matches!(seen, Codex::Working | Codex::Waiting | Codex::Unknown(_)) && lost.is_none();
             if was.as_deref() != Some(word) {
                 let written = sqlx::query("UPDATE runs SET sight = ?, unknown_because = NULL, waiting_for = NULL WHERE id = ? AND ended_at IS NULL")
                     .bind(word)
@@ -1239,7 +1260,50 @@ impl Watcher {
                 }
             }
         }
+        // A loss is told now, not at the next look.
+        if any_lost {
+            if let Some(replay) = &self.replay {
+                replay().await;
+            }
+        }
         Ok(busy)
+    }
+
+    /// Lose a Codex run whose recorded daemon is dead ([`Alive::No`]) while
+    /// it is not at rest and not lost already: the census of what that
+    /// daemon may have left (its session, the run's worktree) is made and
+    /// recorded with the loss ([`crate::native::codex::runs::lose`]). A
+    /// daemon whose life cannot be told keeps today's doubt. Whether the run
+    /// was lost now.
+    ///
+    /// [`Alive::No`]: crate::native::codex::census::Alive::No
+    async fn lose_if_dead(&self, workers: &dyn crate::native::codex::workers::Daemons, run: i64) -> Result<bool> {
+        use crate::native::codex::census;
+        let found: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT c.daemon_generation, r.worktree_path FROM codex_runs c JOIN runs r ON r.id = c.run_id
+              WHERE c.run_id = ? AND c.lost_at IS NULL AND c.rested_at IS NULL AND c.thread_id IS NOT NULL",
+        )
+        .bind(run)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some((Some(generation), worktree)) = found else { return Ok(false) };
+        if workers.alive(&generation) != census::Alive::No {
+            return Ok(false);
+        }
+        let pid = census::parse_generation(&generation).map(|(pid, _)| pid).unwrap_or(0);
+        let survivors = match &worktree {
+            Some(worktree) => match workers.census(pid, Path::new(worktree)) {
+                Ok(found) => census::named(&found),
+                Err(why) => format!("not made: {why}"),
+            },
+            None => "not made: the run has no worktree on record".to_string(),
+        };
+        let because = format!("its process {pid} is gone (daemon {generation})");
+        let lost = crate::native::codex::runs::lose(&self.db, workers.fences(), run, &generation, &because, &survivors).await?;
+        if let Some(lost) = &lost {
+            tracing::warn!(run, generation, counted = lost.counted.is_some(), survivors, "a Codex run's daemon was found dead while the run was not at rest; the run is lost");
+        }
+        Ok(lost.is_some())
     }
 
     /// Say a Codex run's turn ends that are counted and not yet said
@@ -1249,12 +1313,13 @@ impl Watcher {
     /// observation after the count and cleared by any dispatch); held
     /// back while work of its own may still be in flight (a turn at work, a
     /// listed terminal, a doubt about what its daemon started) until it is,
-    /// or until the hold runs out ([`FollowUps::hold_turn_end`]; the look
+    /// or until the hold runs out; said at once, too, when the run is lost
+    /// (nothing of it is at work through a daemon any more) ([`FollowUps::hold_turn_end`]; the look
     /// says a hold that ran out).
     async fn tell_codex(&self, run: i64) -> Result<()> {
         let Some(counted) = &self.counted else { return Ok(()) };
         let found: Option<(i64, i64, bool)> = sqlx::query_as(
-            "SELECT r.turn_ends, r.told_turn_ends, c.rested_at IS NOT NULL AND c.cleanup_doubt IS NULL FROM runs r JOIN codex_runs c ON c.run_id = r.id WHERE r.id = ?",
+            "SELECT r.turn_ends, r.told_turn_ends, (c.rested_at IS NOT NULL AND c.cleanup_doubt IS NULL) OR c.lost_at IS NOT NULL FROM runs r JOIN codex_runs c ON c.run_id = r.id WHERE r.id = ?",
         )
         .bind(run)
         .fetch_optional(self.db.pool())
@@ -4582,7 +4647,9 @@ mod tests {
             watcher.tick().await.unwrap();
             watcher.tick().await.unwrap();
             assert_eq!(told.lock().unwrap().as_slice(), [2], "rested {rested}: the untold count was told once");
-            assert_eq!(sqlx::query_scalar::<_, String>("SELECT sight FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), "unknown");
+            // At rest, its daemon not serving: nothing of it runs. Not at rest: not known.
+            let sight = if rested { "no_process" } else { "unknown" };
+            assert_eq!(sqlx::query_scalar::<_, String>("SELECT sight FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), sight);
         }
         // Not rested, and the hold has not run out: held, not told.
         let w = World::new().await;

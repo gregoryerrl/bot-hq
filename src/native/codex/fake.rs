@@ -316,6 +316,16 @@ pub struct FakeDaemons {
     pub attested: Mutex<Vec<std::path::PathBuf>>,
     /// The refusal `open_conn` answers with, when set (a daemon down, a home signed out).
     pub refuse_open: Mutex<Option<super::daemon::Refusal>>,
+    /// The daemon is not serving: an observation is refused `daemon_down`;
+    /// `ready` (or a removal's open) starts it again.
+    pub down: std::sync::atomic::AtomicBool,
+    /// How many times a daemon was started.
+    pub starts: std::sync::atomic::AtomicUsize,
+    /// What `alive` answers of a generation (`Yes` when not named).
+    pub alive: Mutex<HashMap<String, super::census::Alive>>,
+    /// What the census finds, and what it was asked of (the session, the worktree).
+    pub survivors: Mutex<Vec<super::census::Survivor>>,
+    pub censused: Mutex<Vec<(u32, std::path::PathBuf)>>,
     fences: super::runs::Fences,
 }
 
@@ -333,6 +343,11 @@ impl FakeDaemons {
             refuse_ready: Mutex::new(None),
             attested: Mutex::new(Vec::new()),
             refuse_open: Mutex::new(None),
+            down: Default::default(),
+            starts: Default::default(),
+            alive: Default::default(),
+            survivors: Default::default(),
+            censused: Default::default(),
             fences: Default::default(),
         }
     }
@@ -364,14 +379,20 @@ impl super::workers::Daemons for FakeDaemons {
             if let Some(refusal) = self.refuse_ready.lock().unwrap().clone() {
                 return Err(refusal);
             }
+            self.serve();
             Ok(Arc::new(FakeConn { daemon: self.daemon.clone(), generation: self.generation.clone() }) as Arc<dyn super::workers::Daemon>)
         })
     }
 
-    fn open_conn<'a>(&'a self, _home: &'a std::path::Path) -> BoxFuture<'a, Result<Arc<dyn super::workers::Daemon>, super::daemon::Refusal>> {
+    fn open_conn<'a>(&'a self, _home: &'a std::path::Path, start: bool) -> BoxFuture<'a, Result<Arc<dyn super::workers::Daemon>, super::daemon::Refusal>> {
         Box::pin(async move {
             if let Some(refusal) = self.refuse_open.lock().unwrap().clone() {
                 return Err(refusal);
+            }
+            if start {
+                self.serve();
+            } else if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(("daemon_down", "the worker daemon is not serving".into()));
             }
             Ok(Arc::new(FakeConn { daemon: self.daemon.clone(), generation: self.generation.clone() }) as Arc<dyn super::workers::Daemon>)
         })
@@ -379,5 +400,38 @@ impl super::workers::Daemons for FakeDaemons {
 
     fn fences(&self) -> &super::runs::Fences {
         &self.fences
+    }
+
+    fn alive(&self, generation: &str) -> super::census::Alive {
+        self.alive.lock().unwrap().get(generation).copied().unwrap_or(super::census::Alive::Yes)
+    }
+
+    fn census(&self, session: u32, worktree: &std::path::Path) -> Result<Vec<super::census::Survivor>, String> {
+        self.censused.lock().unwrap().push((session, worktree.to_path_buf()));
+        Ok(self.survivors.lock().unwrap().clone())
+    }
+}
+
+impl FakeDaemons {
+    /// The daemon dies: its process (of the generation now) is gone, it is
+    /// not serving, and its threads are not loaded by anybody.
+    pub fn die(&self) {
+        let generation = self.generation.lock().unwrap().clone();
+        self.alive.lock().unwrap().insert(generation, super::census::Alive::No);
+        self.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.daemon.with(|s| {
+            for thread in s.threads.values_mut() {
+                thread.status = "notLoaded";
+            }
+        });
+    }
+
+    /// A daemon is started when it is not serving: a new generation.
+    fn serve(&self) {
+        if self.down.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut generation = self.generation.lock().unwrap();
+            *generation = format!("{}@boot/2.0", 100 + self.starts.load(std::sync::atomic::Ordering::SeqCst));
+        }
     }
 }

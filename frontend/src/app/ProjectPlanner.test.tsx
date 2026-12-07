@@ -389,7 +389,7 @@ describe("ProjectPlanner", () => {
   });
 
   it("offers a Codex worker's run its Stop and Deliver now by its thread, and says how its thread stands", async () => {
-    const codex = { thread: "019a-thread", thread_status: "active", dispatch: "accepted", rested_at: null, cleanup_doubt: null, observe_error: null, removal: null };
+    const codex = { thread: "019a-thread", thread_status: "active", dispatch: "accepted", rested_at: null, cleanup_doubt: null, observe_error: null, removal: null, daemon_lost: null };
     answers({
       native_health: ready,
       native_tasks: board([task({ id: 3, number: 3, status: "running", run: run({ session: null, short: null, sight: "working", runtime: "codex", codex, refused: ["open"], waiting: 1 }) })]),

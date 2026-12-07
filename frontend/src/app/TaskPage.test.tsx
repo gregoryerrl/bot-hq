@@ -711,7 +711,7 @@ describe("TaskPage — messages", () => {
 
   // A message is for a session: the runner takes none for a run that has none yet.
   it("offers a Codex worker's run its controls by its thread, and no terminal", async () => {
-    const codex = { thread: "019a-thread", thread_status: "idle", dispatch: "accepted", rested_at: "2026-12-06T10:00:00Z", cleanup_doubt: null, observe_error: null, removal: null };
+    const codex = { thread: "019a-thread", thread_status: "idle", dispatch: "accepted", rested_at: "2026-12-06T10:00:00Z", cleanup_doubt: null, observe_error: null, removal: null, daemon_lost: null };
     const live = run({ session: null, short: null, sight: "working", runtime: "codex", codex, refused: ["open"], waiting: 1 });
     answers({ native_task_detail: page(task({ run: live }), { runs: [{ run: live, messages: [message()], copies: [], requested: null }] }) });
     renderPage();
