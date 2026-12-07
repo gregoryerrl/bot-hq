@@ -468,9 +468,10 @@ impl ControlEventJournal {
     /// [`Self::codex_turn_end`] does a turn end: `native_run_lost` under the
     /// key `run-<run>-lost-<lost_at>`, answered with the id of the row that
     /// holds it. The run's receipt `app_settings['native_run_lost_receipt:
-    /// <project>:<run>'] = {"lost_at": T, "journal_id": J}` names the newest
-    /// loss journaled and answers it once its row is swept; a receipt without
-    /// them refuses.
+    /// <project>:<run>'] = {"losses": {"<lost_at>": J, …}}` names every loss
+    /// of the run journaled, by its time, and answers each once its row is
+    /// swept (a later loss adds to it, never replaces it); a receipt without
+    /// its map, or with a loss unreadable, refuses.
     pub async fn codex_run_lost(&self, storage: &Storage, seen: &crate::native::area::RunLostSeen) -> anyhow::Result<i64> {
         use crate::storage::ReceiptDecision;
         let row = NewControlEvent {
@@ -486,14 +487,21 @@ impl ControlEventJournal {
         let receipt = format!("native_run_lost_receipt:{}:{}", seen.project, seen.run);
         let lost_at = seen.lost_at.clone();
         let decide = move |held: Option<&serde_json::Value>| -> anyhow::Result<ReceiptDecision> {
+            let mut losses = serde_json::Map::new();
             if let Some(held) = held {
-                let at = held.get("lost_at").and_then(serde_json::Value::as_str).context("the loss receipt names no lost_at")?;
-                let id = held.get("journal_id").and_then(serde_json::Value::as_i64).context("the loss receipt names no journal_id")?;
-                if at == lost_at {
-                    return Ok(ReceiptDecision::Covered(id));
+                let named = held.get("losses").and_then(serde_json::Value::as_object).context("the loss receipt names no losses")?;
+                for (at, row) in named {
+                    let row = row.as_i64().with_context(|| format!("the loss receipt names the loss of {at} unreadably"))?;
+                    if *at == lost_at {
+                        return Ok(ReceiptDecision::Covered(row));
+                    }
+                    losses.insert(at.clone(), serde_json::json!(row));
                 }
             }
-            Ok(ReceiptDecision::Insert(Box::new(move |id| serde_json::json!({"lost_at": lost_at, "journal_id": id}))))
+            Ok(ReceiptDecision::Insert(Box::new(move |id| {
+                losses.insert(lost_at, serde_json::json!(id));
+                serde_json::json!({"losses": losses})
+            })))
         };
         match storage.insert_control_event_under_receipt(&row, &receipt, decide).await? {
             crate::storage::Receipted::Covered(id) => Ok(id),
@@ -1036,9 +1044,16 @@ mod tests {
         let second = said(lost("2026-12-07T04:00:00.000Z")).await.unwrap();
         assert!(second > first);
         assert_eq!(rows(&storage).await.len(), 1);
+        // A later loss never takes the earlier one's place: both swept, each is answered by its own.
+        storage.purge_control_events("9999-01-01T00:00:00Z", 0).await.unwrap();
+        assert_eq!(said(lost("2026-12-07T03:00:00.000Z")).await.unwrap(), first);
+        assert_eq!(said(lost("2026-12-07T04:00:00.000Z")).await.unwrap(), second);
+        assert!(rows(&storage).await.is_empty(), "a swept loss was journaled again");
+        let receipt: serde_json::Value = serde_json::from_str(&storage.get_setting("native_run_lost_receipt:pilot:33").await.unwrap().unwrap()).unwrap();
+        assert_eq!(receipt, serde_json::json!({"losses": {"2026-12-07T03:00:00.000Z": first, "2026-12-07T04:00:00.000Z": second}}));
         storage.set_setting("native_run_lost_receipt:pilot:33", "{\"journal_id\": 5}").await.unwrap();
         assert!(said(lost("2026-12-07T05:00:00.000Z")).await.is_err());
-        assert_eq!(rows(&storage).await.len(), 1, "a refused loss wrote a row");
+        assert!(rows(&storage).await.is_empty(), "a refused loss wrote a row");
         assert!(crate::storage::WATCHABLE_KINDS.contains(&"native_run_lost"));
         assert!(!crate::storage::default_kind_matches("native_run_lost", None), "a watch that does not name it is woken");
     }

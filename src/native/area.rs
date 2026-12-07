@@ -1365,25 +1365,25 @@ pub(crate) async fn replay_outbox(db: &NativeDb, journal: &Journal, checks: &cra
         journal_codex(db, journal, checks, run, task, key, failed).await;
     }
     // A lost daemon is told after the turn end that counted what it ran, ended runs' too.
-    type Lost = (i64, i64, String, i64, String, Option<String>);
+    // Each loss on its own row: one told never covers another, and a later loss never replaces an untold one.
+    type Lost = (i64, i64, i64, String, i64, String, String);
     let lost: Result<Vec<Lost>, _> = sqlx::query_as(
-        "SELECT c.run_id, r.task_id, t.project, t.number, c.lost_at, c.lost_because
-           FROM codex_runs c JOIN runs r ON r.id = c.run_id JOIN tasks t ON t.id = r.task_id
-          WHERE c.lost_at IS NOT NULL AND c.lost_told_at IS NULL ORDER BY c.run_id",
+        "SELECT l.id, l.run_id, r.task_id, t.project, t.number, l.lost_at, l.because
+           FROM codex_run_losses l JOIN runs r ON r.id = l.run_id JOIN tasks t ON t.id = r.task_id
+          WHERE l.told_at IS NULL ORDER BY l.id",
     )
     .fetch_all(db.pool())
     .await;
-    for (run, task, project, number, lost_at, because) in lost.unwrap_or_else(|error| {
+    for (loss, run, task, project, number, lost_at, because) in lost.unwrap_or_else(|error| {
         tracing::warn!("the lost Codex runs could not be read: {error:#}");
         vec![]
     }) {
-        let because = because.unwrap_or_else(|| "no reason recorded".into());
-        match journal(Said::RunLost(RunLostSeen { project, task, number, run, lost_at: lost_at.clone(), because })).await {
-            Ok(_) => {
-                let told = sqlx::query("UPDATE codex_runs SET lost_told_at = ? WHERE run_id = ? AND lost_at = ?")
+        match journal(Said::RunLost(RunLostSeen { project, task, number, run, lost_at, because })).await {
+            Ok(journal_id) => {
+                let told = sqlx::query("UPDATE codex_run_losses SET journal_id = ?, told_at = ? WHERE id = ? AND told_at IS NULL")
+                    .bind(journal_id)
                     .bind(crate::native::db::now())
-                    .bind(run)
-                    .bind(&lost_at)
+                    .bind(loss)
                     .execute(db.pool())
                     .await;
                 if let Err(error) = told {

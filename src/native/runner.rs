@@ -3512,7 +3512,7 @@ impl Runner {
     /// ([`crate::native::codex::runs::Worker::recover`], which makes the
     /// census again under the run's fence).
     async fn recover_codex(&self, task: &Task, run: &Run, by: Actor) -> Result<std::result::Result<(), (&'static str, String)>> {
-        use crate::native::codex::runs::{census_refuses, lost_session, Worker};
+        use crate::native::codex::runs::{census_refuses, lost_session, Worker, NO_LONGER_ASKED};
         let Some(workers) = self.codex.clone() else {
             return Ok(Err(("model_codex", "this app holds no Codex worker daemons".into())));
         };
@@ -3526,6 +3526,10 @@ impl Runner {
         let session = lost_session(&self.db, run.id).await?;
         if let Some(refused) = census_refuses(session, census(session)) {
             return Ok(Err(refused));
+        }
+        // Whoever asked may have lost the word while this waited: no daemon is started for them then.
+        if let Err(no_longer) = crate::native::asked::still().await {
+            return Ok(Err((NO_LONGER_ASKED, format!("{no_longer:#}; nothing was continued"))));
         }
         let conn = match workers.ready(Path::new(&home), &worktree).await {
             Ok(conn) => conn,
@@ -8114,7 +8118,7 @@ mod tests {
         assert!(receipt.2.as_deref().is_some_and(|e| e.starts_with("daemon_lost: its process 100 is gone")), "{receipt:?}");
         assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs").fetch_one(w.db.pool()).await.unwrap(), (1, 1));
         let (active, generation, survivors, told): (Option<String>, Option<String>, Option<String>, Option<String>) =
-            sqlx::query_as("SELECT active_turn, daemon_generation, lost_survivors, lost_told_at FROM codex_runs").fetch_one(w.db.pool()).await.unwrap();
+            sqlx::query_as("SELECT c.active_turn, c.daemon_generation, c.lost_survivors, l.told_at FROM codex_runs c JOIN codex_run_losses l ON l.run_id = c.run_id").fetch_one(w.db.pool()).await.unwrap();
         assert_eq!((active, generation, survivors.as_deref()), (None, None, Some("pid 4242: /bin/sleep 900")));
         assert!(told.is_some(), "the loss was not told");
         assert_eq!(daemons.censused.lock().unwrap().as_slice(), [(100, PathBuf::from(&worktree))]);
@@ -8262,7 +8266,68 @@ mod tests {
         journal.failing.store(false, Ordering::SeqCst);
         watcher.tick().await.unwrap();
         assert!(journal.lost.lock().unwrap().len() > asked);
-        assert!(w.one::<Option<String>>("SELECT lost_told_at FROM codex_runs").await.is_some());
+        assert!(w.one::<Option<String>>("SELECT told_at FROM codex_run_losses").await.is_some());
+    }
+
+    /// The controller who asked for a Deliver now loses the word while the
+    /// daemon is being started for it: the run's thread is not resumed and
+    /// the run stays lost, its message waiting.
+    #[tokio::test]
+    async fn a_lost_codex_run_is_not_continued_for_an_asker_who_lost_the_word_meanwhile() {
+        let w = World::new().await;
+        let journal = FakeJournal::default();
+        let (runner, daemons, _watcher, _) = codex_lost(&w, &journal).await;
+        daemons.survivors.lock().unwrap().clear();
+        runner.follow_up(w.task, "Go on.", Actor::User).await.unwrap();
+        let resumes = daemons.daemon.calls_of("thread/resume");
+        let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        *daemons.ready_pause.lock().unwrap() = Some((reached.clone(), release.clone()));
+        let revoked = Arc::new(AtomicBool::new(false));
+        let may: crate::native::asked::StillMay = {
+            let revoked = revoked.clone();
+            Arc::new(move || {
+                let revoked = revoked.load(Ordering::SeqCst);
+                Box::pin(async move { if revoked { anyhow::bail!("the controller lost its grant") } else { Ok(()) } })
+            })
+        };
+        let task = w.task;
+        let delivering = tokio::spawn({
+            let runner = runner.clone();
+            crate::native::asked::under(may, async move { runner.deliver_now(task, Actor::Controller).await })
+        });
+        reached.notified().await;
+        revoked.store(true, Ordering::SeqCst);
+        release.notify_one();
+        let report = delivering.await.unwrap().unwrap();
+        assert_eq!((report.state, report.code), (State::Failed, "no_longer_asked"), "{report:?}");
+        assert_eq!(daemons.daemon.calls_of("thread/resume"), resumes, "the thread was resumed for whoever lost the word");
+        assert!(w.one::<Option<String>>("SELECT lost_continued_at FROM codex_runs").await.is_none());
+        assert_eq!(w.one::<String>("SELECT state FROM follow_ups").await, "queued");
+    }
+
+    /// Two losses of one run's daemon while the journal refuses: each is
+    /// kept on its own row, and each is told once the journal answers.
+    #[tokio::test]
+    async fn two_losses_of_a_codex_run_during_a_journal_outage_are_each_told() {
+        let w = World::new().await;
+        let journal = FakeJournal::default();
+        journal.failing.store(true, Ordering::SeqCst);
+        let (runner, daemons, watcher, _) = codex_lost(&w, &journal).await;
+        daemons.survivors.lock().unwrap().clear();
+        runner.follow_up(w.task, "Go on.", Actor::User).await.unwrap();
+        let sent = runner.deliver_now(w.task, Actor::User).await.unwrap();
+        assert_eq!(sent.code, "delivered", "{sent:?}");
+        watcher.tick().await.unwrap();
+        daemons.die();
+        watcher.tick().await.unwrap();
+        let losses: Vec<(String, Option<String>)> = sqlx::query_as("SELECT lost_at, told_at FROM codex_run_losses ORDER BY id").fetch_all(w.db.pool()).await.unwrap();
+        assert_eq!(losses.len(), 2, "{losses:?}");
+        assert!(losses.iter().all(|(_, told)| told.is_none()));
+        journal.failing.store(false, Ordering::SeqCst);
+        watcher.tick().await.unwrap();
+        let told: Vec<String> = journal.lost.lock().unwrap().iter().map(|lost| lost.lost_at.clone()).collect();
+        assert!(losses.iter().all(|(at, _)| told.contains(at)), "{told:?} {losses:?}");
+        assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM codex_run_losses WHERE told_at IS NOT NULL AND journal_id IS NOT NULL").await, 2);
     }
 
     /// A lost run is never removed (its worktree is kept), and a stop starts

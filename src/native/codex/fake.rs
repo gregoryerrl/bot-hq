@@ -326,6 +326,8 @@ pub struct FakeDaemons {
     /// What the census finds, and what it was asked of (the session, the worktree).
     pub survivors: Mutex<Vec<super::census::Survivor>>,
     pub censused: Mutex<Vec<(u32, std::path::PathBuf)>>,
+    /// `ready` waits here when set: it tells the first, then waits for the second.
+    pub ready_pause: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     fences: super::runs::Fences,
 }
 
@@ -348,6 +350,7 @@ impl FakeDaemons {
             alive: Default::default(),
             survivors: Default::default(),
             censused: Default::default(),
+            ready_pause: Default::default(),
             fences: Default::default(),
         }
     }
@@ -375,6 +378,11 @@ impl super::workers::Daemon for FakeConn {
 impl super::workers::Daemons for FakeDaemons {
     fn ready<'a>(&'a self, _home: &'a std::path::Path, worktree: &'a std::path::Path) -> BoxFuture<'a, Result<Arc<dyn super::workers::Daemon>, super::daemon::Refusal>> {
         Box::pin(async move {
+            let pause = self.ready_pause.lock().unwrap().clone();
+            if let Some((reached, release)) = pause {
+                reached.notify_one();
+                release.notified().await;
+            }
             self.attested.lock().unwrap().push(worktree.to_path_buf());
             if let Some(refusal) = self.refuse_ready.lock().unwrap().clone() {
                 return Err(refusal);

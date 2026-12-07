@@ -230,7 +230,7 @@ pub async fn lose(db: &NativeDb, fences: &Fences, run: i64, generation: &str, be
         }
     }
     let written = sqlx::query(
-        "UPDATE codex_runs SET lost_at = ?, lost_because = ?, lost_generation = ?, lost_survivors = ?, lost_told_at = NULL, lost_continued_by = NULL, lost_continued_at = NULL,
+        "UPDATE codex_runs SET lost_at = ?, lost_because = ?, lost_generation = ?, lost_survivors = ?, lost_continued_by = NULL, lost_continued_at = NULL,
                 active_turn = NULL, daemon_generation = NULL,
                 dispatch_state = CASE WHEN dispatch_state IN ('sending', 'sent') THEN 'uncertain' ELSE dispatch_state END
           WHERE run_id = ? AND (lost_at IS NULL OR lost_continued_at IS NOT NULL) AND rested_at IS NULL AND daemon_generation = ?",
@@ -248,6 +248,15 @@ pub async fn lose(db: &NativeDb, fences: &Fences, run: i64, generation: &str, be
         losing.rollback().await?;
         return Ok(None);
     }
+    // Its notice, owed until the journal answers for this very loss, whatever later losses of the run.
+    sqlx::query("INSERT INTO codex_run_losses (run_id, lost_at, because, generation, survivors) VALUES (?, ?, ?, ?, ?)")
+        .bind(run)
+        .bind(&at)
+        .bind(because)
+        .bind(generation)
+        .bind(survivors)
+        .execute(&mut *losing)
+        .await?;
     losing.commit().await?;
     Ok(Some(Lost { at, counted }))
 }
@@ -997,6 +1006,10 @@ impl Worker<'_> {
         if row.lost().is_none() {
             return Ok(Ok(()));
         }
+        // Whoever asked may have lost the word while the daemon was started and the fence waited on.
+        if let Err(no_longer) = crate::native::asked::still().await {
+            return Ok(Err((NO_LONGER_ASKED, format!("{no_longer:#}; nothing was continued"))));
+        }
         let lost_at = row.lost_at.clone().unwrap_or_default();
         let Some(thread) = row.thread_id.clone() else {
             return Ok(Err(("daemon_lost", "the lost run has no thread on record to resume; nothing was continued".into())));
@@ -1026,6 +1039,10 @@ impl Worker<'_> {
         let after = (self.generation)();
         if after.as_ref().ok() != Some(&before) {
             return Ok(Err(("daemon_replaced", format!("the daemon changed from {before} to {after:?} while the thread was resumed; nothing was continued"))));
+        }
+        // And while the thread was resumed: the loss is not lifted for whoever may no longer ask.
+        if let Err(no_longer) = crate::native::asked::still().await {
+            return Ok(Err((NO_LONGER_ASKED, format!("{no_longer:#}; the thread was resumed, and the run was not continued: it stays lost"))));
         }
         let written = sqlx::query(
             "UPDATE codex_runs SET lost_continued_by = ?, lost_continued_at = ?, daemon_generation = ?, active_turn = NULL, rested_at = NULL

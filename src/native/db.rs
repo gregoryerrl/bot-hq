@@ -611,10 +611,15 @@ END;
 ///   that history.
 /// - On `codex_runs`: the death of its daemon while it was not at rest
 ///   (`lost_at`, `lost_because`, `lost_generation`, what the census of what
-///   that daemon may have left found, `lost_survivors`; when the loss was
-///   told, `lost_told_at`; who continued it with Deliver now, and when), and
+///   that daemon may have left found, `lost_survivors`; who continued it
+///   with Deliver now, and when), and
 ///   the newest context reading of one of its counted turns (`context_*`,
 ///   with that turn's id and when it was seen).
+/// - `codex_run_losses`, one row per loss of a run's daemon, made in the
+///   transaction that records it: when, why, the generation and the census;
+///   once the control journal answered that it holds that loss's event, the
+///   journal row's id and `told_at`. A loss not told is told again, whatever
+///   later losses of the run (the run's `lost_*` hold only the newest).
 /// - `codex_commits`, one row per host-run commit of a run's worktree: the
 ///   message, the branch, the parent, tree and commit it made (written before
 ///   the branch is moved, so a lost answer can be found again), whether the
@@ -666,6 +671,19 @@ CREATE TABLE IF NOT EXISTS codex_commits (
 );
 
 CREATE INDEX IF NOT EXISTS codex_commits_of_run ON codex_commits (run_id, id);
+
+CREATE TABLE IF NOT EXISTS codex_run_losses (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id      INTEGER NOT NULL REFERENCES runs(id),
+    lost_at     TEXT NOT NULL,
+    because     TEXT NOT NULL,
+    generation  TEXT NOT NULL,
+    survivors   TEXT NOT NULL,
+    journal_id  INTEGER,
+    told_at     TEXT,
+    CHECK ((journal_id IS NULL) = (told_at IS NULL)),
+    UNIQUE (run_id, lost_at)
+);
 "#;
 
 /// Schema 10's columns, last in `codex_turns` and `codex_runs` ([`CODEX_10_TABLES`]).
@@ -676,7 +694,6 @@ ALTER TABLE codex_runs ADD COLUMN lost_at TEXT;
 ALTER TABLE codex_runs ADD COLUMN lost_because TEXT;
 ALTER TABLE codex_runs ADD COLUMN lost_generation TEXT;
 ALTER TABLE codex_runs ADD COLUMN lost_survivors TEXT;
-ALTER TABLE codex_runs ADD COLUMN lost_told_at TEXT;
 ALTER TABLE codex_runs ADD COLUMN lost_continued_by TEXT CHECK (lost_continued_by IN ('user','driver'));
 ALTER TABLE codex_runs ADD COLUMN lost_continued_at TEXT;
 ALTER TABLE codex_runs ADD COLUMN context_window INTEGER;
@@ -923,7 +940,7 @@ impl NativeDb {
         // has every one of them keeps them, and one with some of them is refused as above.
         let tenth: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM pragma_table_info('codex_turns') WHERE name = 'provisional')
-                  + (SELECT COUNT(*) FROM pragma_table_info('codex_runs') WHERE name IN ('lost_at', 'lost_because', 'lost_generation', 'lost_survivors', 'lost_told_at', 'lost_continued_by', 'lost_continued_at', 'context_window', 'context_last_input', 'context_total', 'context_turn', 'context_seen_at'))",
+                  + (SELECT COUNT(*) FROM pragma_table_info('codex_runs') WHERE name IN ('lost_at', 'lost_because', 'lost_generation', 'lost_survivors', 'lost_continued_by', 'lost_continued_at', 'context_window', 'context_last_input', 'context_total', 'context_turn', 'context_seen_at'))",
         )
         .fetch_one(&mut *tx)
         .await
@@ -932,7 +949,7 @@ impl NativeDb {
             0 => {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_10_COLUMNS)).await.context("creating native schema 10's columns of Codex runs")?;
             }
-            13 => {}
+            12 => {}
             _ => {
                 drop(tx);
                 pool.close().await;
@@ -2536,7 +2553,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         let provisional: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM codex_turns WHERE provisional <> 0").fetch_one(db.pool()).await.unwrap();
         assert_eq!(provisional, 0);
         let fresh = NativeDb::memory().await.unwrap();
-        for table in ["runs", "codex_runs", "codex_turns", "codex_turn_outbox", "codex_commits"] {
+        for table in ["runs", "codex_runs", "codex_turns", "codex_turn_outbox", "codex_commits", "codex_run_losses"] {
             assert_eq!(columns(db.pool(), table).await, columns(fresh.pool(), table).await, "{table}: a file brought to schema 10 has a new file's columns");
         }
         assert_eq!(archive_objects_of(db.pool()).await, archive_objects_of(fresh.pool()).await, "the same indexes and triggers");
