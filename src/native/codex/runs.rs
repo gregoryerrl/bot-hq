@@ -169,7 +169,8 @@ pub fn census_refuses(session: u32, made: std::result::Result<Vec<super::census:
 /// turn's and a later reading of the same turn does. A reading of a turn
 /// not counted yet waits for a look after its count; one of another thread
 /// never reaches here. Asked at every look, so a reading that raced its
-/// turn's count lands at the next. True when it wrote.
+/// turn's count lands at the next; two readings of one turn heard in the
+/// same millisecond are told apart by their figures. True when it wrote.
 pub async fn keep_context(db: &NativeDb, run: i64, readings: &[super::workers::Usage]) -> Result<bool> {
     let mut newest: Option<(i64, &super::workers::Usage)> = None;
     for reading in readings {
@@ -191,7 +192,7 @@ pub async fn keep_context(db: &NativeDb, run: i64, readings: &[super::workers::U
         "UPDATE codex_runs SET context_window = ?, context_last_input = ?, context_total = ?, context_turn = ?, context_seen_at = ?
           WHERE run_id = ? AND (context_turn IS NULL
              OR COALESCE((SELECT MAX(k.id) FROM codex_turns k WHERE k.run_id = codex_runs.run_id AND k.turn_id = codex_runs.context_turn), 0) <= ?)
-            AND (context_turn IS NOT ? OR context_seen_at IS NOT ?)",
+            AND (context_turn IS NOT ? OR context_seen_at IS NOT ? OR context_window IS NOT ? OR context_last_input IS NOT ? OR context_total IS NOT ?)",
     )
     .bind(reading.window)
     .bind(reading.last_input)
@@ -202,6 +203,9 @@ pub async fn keep_context(db: &NativeDb, run: i64, readings: &[super::workers::U
     .bind(receipt)
     .bind(&reading.turn)
     .bind(&reading.seen_at)
+    .bind(reading.window)
+    .bind(reading.last_input)
+    .bind(reading.total)
     .execute(db.pool())
     .await?;
     Ok(written.rows_affected() == 1)

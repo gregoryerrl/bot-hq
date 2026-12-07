@@ -4746,6 +4746,10 @@ mod tests {
         daemons.daemon.with(|s| s.usage.insert(thread.clone(), vec![reading(&second, 3_500, "t6")]));
         watcher.tick().await.unwrap();
         assert_eq!(context().await.unwrap().last_input, Some(3_500));
+        // One heard in the same millisecond with other figures replaces it too.
+        daemons.daemon.with(|s| s.usage.insert(thread.clone(), vec![reading(&second, 3_700, "t6")]));
+        watcher.tick().await.unwrap();
+        assert_eq!(context().await.unwrap().last_input, Some(3_700));
     }
 
     /// Run 2 of task 2 in `w`: a Codex run whose brief its daemon took on
