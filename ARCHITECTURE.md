@@ -4081,11 +4081,12 @@ classic connector `agents::codex` is copied in pattern, never imported).
 - **The daemon.** Codex's app-server daemon of the worker home, started with
   `codex app-server daemon start` under a cleared environment (a short list
   of the user's variables and `CODEX_HOME`) when it is not serving; bot-hq
-  never stops, restarts or updates it, and kills nothing it ran. Only a
-  removal and the continuation of a lost run (Deliver now, below) start a
-  daemon that is not serving; an observation, a Stop or a release reach it
-  only when it serves (`Daemons::open_conn(home, start)`), else
-  `daemon_down`. JSON-RPC, one message per WebSocket
+  never stops, restarts or updates it, and sends no signal to anything it
+  ran (a Stop asks the daemon to end the commands it lists, below). A start,
+  a dispatch (the brief, a follow-up, Deliver now's message), a removal and
+  the continuation of a lost run may start a daemon that is not serving; an
+  observation, a Stop or a release reach it only when it serves
+  (`Daemons::open_conn(home, start)`), else `daemon_down`. JSON-RPC, one message per WebSocket
   text frame, over the daemon's private Unix socket (`ws.rs`, `rpc.rs`);
   never TCP. Every request the server makes is answered at once (approvals
   declined, permissions granted nothing, everything else unsupported): a
@@ -4155,7 +4156,7 @@ classic connector `agents::codex` is copied in pattern, never imported).
   generation; an observation that straddles a change counts nothing. Each
   terminal turn is counted once, with its receipt in `codex_turns`, in the
   change that adds it to `runs.turn_ends`, and reaches a watching controller
-  as `native_turn_end`. **The wake is acknowledged (slice 2):** the same
+  as `native_turn_end`. **The event is acknowledged as journaled (slice 2):** the same
   change writes the turn end's row in `codex_turn_outbox`; saying it moves
   `told_turn_ends` and marks the unsaid rows with the count that covers
   them; the event (key `run-<run>-turn-<count>`, `from`–`count` when it
@@ -4166,7 +4167,9 @@ classic connector `agents::codex` is copied in pattern, never imported).
   count journaled outside it) written in the same transaction as the row,
   so an answer lost after the write, or a row since swept, is answered by
   the receipt and never journaled twice. The journal row's id is the
-  acknowledgement; every look replays what is said and unacknowledged, and
+  acknowledgement that the event is in the journal; waking a watching
+  controller from that row is the journal's own delivery, a separate step
+  (as for any event). Every look replays what is said and unacknowledged, and
   says what was counted and never said (an ended run's included), before it
   observes. A turn end that landed while no client was connected, or while
   bot-hq was down, is read from the thread's saved history at the next look
@@ -4200,8 +4203,10 @@ classic connector `agents::codex` is copied in pattern, never imported).
   keyed by the loss's time), and `task_read` shows `codex.daemon_lost` with
   the census whole. Stop holds the task and starts nothing; removal is
   refused `daemon_lost`. Only Deliver now continues it: a census made now
-  finds nothing still running (else `daemon_survivors`, each named; bot-hq
-  kills nothing), whoever asked still asks, the daemon is started and
+  finds none of what the dead daemon left (else `daemon_survivors`, each
+  named, and bot-hq ends none of them; the census sees the daemon's session
+  and the worktree, so an empty census means none found there, not that
+  nothing runs), whoever asked still asks, the daemon is started and
   attested, the census is made again under the run's fence, the run's own
   thread is resumed in its worktree (never a new thread), and the message
   goes as for any run. The loss stays on record, continued by whom and when.
