@@ -210,6 +210,8 @@ pub enum SignalingEvent {
         number: i64,
         run: i64,
         count: i64,
+        /// The first turn end the event covers (`count` when it is one).
+        from: i64,
         failed: Option<String>,
         /// When bot-hq first checks whether the API answers again after
         /// that error, when it is to (`native::area::TurnEndSeen`).

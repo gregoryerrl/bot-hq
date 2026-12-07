@@ -3378,6 +3378,17 @@ impl Runner {
         self.queue_continue(run, &by).await
     }
 
+    /// The worktree of the Codex run `name` of `project`, when what is at
+    /// its place is proven the worktree Git lists for the run's branch, as
+    /// bot-hq made it ([`Checkouts::prove_run_worktree`]): the folder a
+    /// thread of the run may be resumed in.
+    pub(crate) async fn codex_proven_worktree(&self, project: &str, name: &str) -> Option<PathBuf> {
+        let known = self.project(project).await.ok().flatten()?;
+        let root = checkout::run_worktrees_under(&self.places.native_dir);
+        let made = checkout::run_worktree_under(&self.places.native_dir, project, name).ok()?;
+        self.checkouts.prove_run_worktree(&known.checkout_path, &root, &made, &format!("bhq/{name}")).await.ok()
+    }
+
     /// A Codex run's daemon, as an observation or a stop reaches it (the
     /// opening checks only: a stop is not refused for a home that drifted),
     /// and the run's worktree when it is proven still its own.
@@ -7894,6 +7905,69 @@ mod tests {
         watcher.tick().await.unwrap();
         assert_eq!(w.one::<String>("SELECT sight FROM runs").await, "working");
         (runner, daemons, watcher, thread)
+    }
+
+    /// Turn ends that land while bot-hq is not connected (its daemon could
+    /// not be opened, and let the thread go once the turns were over) are
+    /// caught up at the next look that reaches the daemon: counted once each,
+    /// in the order they ended, from the thread's saved history; the run's
+    /// rest is proven by resuming its thread in its own worktree, so the
+    /// count is told at once, once; a look after that counts nothing.
+    #[tokio::test]
+    async fn turn_ends_that_land_while_bot_hq_is_not_connected_are_counted_once_and_told_at_rest() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let runner = Arc::new(codex_runner(&w, &daemons));
+        assert_eq!(runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().code, "started");
+        let thread = w.one::<String>("SELECT thread_id FROM codex_runs").await;
+        let run: i64 = w.one("SELECT run_id FROM codex_runs").await;
+        let told = Arc::new(std::sync::Mutex::new(Vec::<(i64, i64)>::new()));
+        let counted: crate::native::followups::Counted = {
+            let (told, db) = (Arc::clone(&told), w.db.clone());
+            Arc::new(move |run| {
+                let (told, db) = (Arc::clone(&told), db.clone());
+                Box::pin(async move {
+                    let said: Option<(i64, i64)> = sqlx::query_as("SELECT told_turn_ends + 1, turn_ends FROM runs WHERE id = ? AND told_turn_ends < turn_ends").bind(run).fetch_optional(db.pool()).await.unwrap();
+                    sqlx::query("UPDATE runs SET told_turn_ends = turn_ends WHERE id = ?").bind(run).execute(db.pool()).await.unwrap();
+                    told.lock().unwrap().extend(said);
+                })
+            })
+        };
+        let watcher = crate::native::watch::Watcher::new(w.db.clone(), w.fake.clone(), runner.clone(), w.queue.clone(), w.path("records")).telling(Some(counted));
+        watcher.tick().await.unwrap();
+        assert_eq!(w.one::<String>("SELECT sight FROM runs").await, "working");
+
+        // bot-hq loses its connection; the brief's turn ends, a second turn is taken and ends, and the
+        // daemon lets the thread go: nothing of it is seen.
+        *daemons.refuse_open.lock().unwrap() = Some(("daemon_down", "the worker daemon does not answer".into()));
+        daemons.daemon.end_turn(&thread, "completed");
+        daemons.daemon.push_turn(&thread, "failed", "by-another-client");
+        daemons.daemon.with(|s| s.threads.get_mut(&thread).unwrap().status = "notLoaded");
+        watcher.tick().await.unwrap();
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs").fetch_one(w.db.pool()).await.unwrap(), (0, 0));
+        assert!(told.lock().unwrap().is_empty());
+
+        // Connected again: both are counted, in order, with their receipts; the rest is proven by a
+        // resume in the run's worktree; one saying covers both.
+        *daemons.refuse_open.lock().unwrap() = None;
+        let resumes = daemons.daemon.calls_of("thread/resume");
+        watcher.tick().await.unwrap();
+        let receipts: Vec<(String, String)> = sqlx::query_as("SELECT turn_id, status FROM codex_turns WHERE run_id = ? ORDER BY id").bind(run).fetch_all(w.db.pool()).await.unwrap();
+        let turns: Vec<String> = daemons.daemon.thread(&thread).turns.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(receipts, [(turns[0].clone(), "completed".to_string()), (turns[1].clone(), "failed".to_string())]);
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs").fetch_one(w.db.pool()).await.unwrap(), (2, 2));
+        assert_eq!(daemons.daemon.calls_of("thread/resume"), resumes + 1, "the rest was proven by one resume");
+        let resumed_in = daemons.daemon.with(|s| s.calls.iter().rev().find(|(m, _)| m == "thread/resume").unwrap().1["cwd"].clone());
+        let worktree: String = w.one("SELECT worktree_path FROM runs").await;
+        assert_eq!(resumed_in, json!(Path::new(&worktree).canonicalize().unwrap()));
+        assert!(w.one::<Option<String>>("SELECT rested_at FROM codex_runs").await.is_some());
+        assert_eq!(told.lock().unwrap().as_slice(), [(1, 2)], "told once, at once, of the turn ends 1–2");
+
+        // A second look counts nothing, tells nothing and resumes nothing.
+        watcher.tick().await.unwrap();
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs").fetch_one(w.db.pool()).await.unwrap(), (2, 2));
+        assert_eq!(told.lock().unwrap().len(), 1);
+        assert_eq!(daemons.daemon.calls_of("thread/resume"), resumes + 1);
     }
 
     /// Stop holds the task, interrupts the exact turn, ends the listed

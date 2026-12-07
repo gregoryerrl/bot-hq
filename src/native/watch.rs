@@ -1130,16 +1130,16 @@ impl Watcher {
     /// run's sight. Whether one is at work, or not known, so that the next
     /// look comes soon.
     async fn observe_codex(&self, changes: &mut Vec<Change>) -> Result<bool> {
-        type Row = (i64, i64, String, Option<String>, Option<String>);
+        type Row = (i64, i64, String, Option<String>, Option<String>, String);
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT r.id, r.task_id, t.project, r.account_dir, r.sight FROM runs r JOIN tasks t ON t.id = r.task_id
+            "SELECT r.id, r.task_id, t.project, r.account_dir, r.sight, r.name_tag FROM runs r JOIN tasks t ON t.id = r.task_id
               WHERE r.ended_at IS NULL AND r.runtime = 'codex' ORDER BY r.id",
         )
         .fetch_all(self.db.pool())
         .await?;
         let workers = self.runner.codex().cloned();
         let mut busy = false;
-        for (run, task, project, home, was) in rows {
+        for (run, task, project, home, was, name) in rows {
             use crate::native::codex::runs::Sight as Codex;
             let seen = match (home.as_deref().map(Path::new), &workers) {
                 (None, _) => Codex::Unknown("the run names no worker home".into()),
@@ -1149,9 +1149,25 @@ impl Watcher {
                     Ok(conn) => {
                         let generation = || conn.generation_now();
                         let worker = crate::native::codex::runs::Worker { db: &self.db, call: conn.call(), generation: &generation, fences: workers.fences() };
-                        let observed = worker.observe(run).await?;
+                        let mut observed = worker.observe(run).await?;
                         if !observed.counted.is_empty() {
                             tracing::info!(run, counted = observed.counted.len(), "turn ends of a Codex run were counted");
+                        }
+                        // Its turns ended while no client was connected, and the daemon let the
+                        // thread go: its terminals are listed only once it is resumed, in the
+                        // run's own worktree, and its rest is proven so.
+                        let owed: bool = sqlx::query_scalar("SELECT rested_at IS NULL AND cleanup_doubt IS NULL FROM codex_runs WHERE run_id = ?")
+                            .bind(run)
+                            .fetch_optional(self.db.pool())
+                            .await?
+                            .unwrap_or(false);
+                        if observed.sight == Codex::NotLoaded && owed {
+                            if let Some(worktree) = self.runner.codex_proven_worktree(&project, &name).await {
+                                match worker.prove_unloaded_rest(run, &worktree).await? {
+                                    Ok(()) => observed.at_rest = true,
+                                    Err(why) => tracing::debug!(run, "the rest of a Codex run whose thread is not loaded is not proven: {why}"),
+                                }
+                            }
                         }
                         // A brief whose answer was lost, now seen taken: its start is settled; a
                         // follow-up's, its message has arrived.
@@ -4563,6 +4579,28 @@ mod tests {
         watcher.tick().await.unwrap();
         assert!(told.lock().unwrap().is_empty());
         assert_eq!(follow_ups.held_runs(), [2], "the bounded hold was not armed from the saved count");
+    }
+
+    /// A turn that ended while no client was connected, on a thread its
+    /// daemon let go: counted once from saved history; with no worktree
+    /// proven the run's own, its thread is never resumed to prove its rest,
+    /// and the count is held as for any run not at rest.
+    #[tokio::test]
+    async fn a_codex_turn_end_caught_up_without_a_proven_worktree_is_counted_and_held() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let (runner, thread) = codex_run(&w, &daemons).await;
+        let (watcher, told) = telling_codex(&w, runner, w.follow_ups.clone());
+        daemons.daemon.end_turn(&thread, "completed");
+        daemons.daemon.with(|s| s.threads.get_mut(&thread).unwrap().status = "notLoaded");
+        watcher.tick().await.unwrap();
+        watcher.tick().await.unwrap();
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), (1, 0));
+        assert!(told.lock().unwrap().is_empty(), "told with its rest unproven");
+        assert_eq!(w.follow_ups.held_runs(), [2]);
+        assert_eq!(daemons.daemon.calls_of("thread/resume"), 0, "resumed outside a proven worktree");
+        assert!(sqlx::query_scalar::<_, Option<String>>("SELECT rested_at FROM codex_runs WHERE run_id = 2").fetch_one(w.db.pool()).await.unwrap().is_none());
+        assert_eq!(sqlx::query_scalar::<_, String>("SELECT sight FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), "no_process");
     }
 
     /// Run 2 of task 2 in `w`: a Codex run whose brief its daemon took on

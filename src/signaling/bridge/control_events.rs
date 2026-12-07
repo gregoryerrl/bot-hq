@@ -60,6 +60,16 @@ fn cut(text: &str) -> String {
     redacted[..end].to_string()
 }
 
+/// What a `native_turn_end` row says the run did: one turn end, or every
+/// one it covers (those a saying left out are named by the next one).
+fn turn_ends_said(from: i64, count: i64) -> String {
+    if from < count {
+        format!("has ended turns (its turn ends {from}–{count})")
+    } else {
+        format!("has ended a turn (its turn end {count})")
+    }
+}
+
 impl ControlEventJournal {
     fn new(bridge: &Arc<SignalingBridge>) -> Arc<Self> {
         Arc::new(Self {
@@ -247,7 +257,7 @@ impl ControlEventJournal {
             // One row for each turn end of a run, however often its count is said: the run and
             // the count are its identity. The session id is the project's own pseudo-session, which
             // a watch may name; no real session has a colon in its id's first six characters.
-            SignalingEvent::NativeTurnEnd { project, task, number, run, count, failed, first_check } => {
+            SignalingEvent::NativeTurnEnd { project, task, number, run, count, from, failed, first_check } => {
                 let how = match failed {
                     Some(error) => format!("; the run's last turn was ended by an API error ({error})"),
                     None => String::new(),
@@ -261,7 +271,7 @@ impl ControlEventJournal {
                         session_id: crate::storage::native_event_session(project),
                         kind: "native_turn_end".into(),
                         ref_id: Some(format!("run-{run}-turn-{count}")),
-                        detail: Some(cut(&format!("task {number} (task id {task}, run {run}) of `{project}` has ended a turn (its turn end {count}){how}. app_control native task_read shows what it last said."))),
+                        detail: Some(cut(&format!("task {number} (task id {task}, run {run}) of `{project}` {}{how}. app_control native task_read shows what it last said.", turn_ends_said(*from, *count)))),
                         ..Default::default()
                     })
                     .await;
@@ -514,13 +524,14 @@ mod tests {
             let refused = bridge.control_watch_upsert(&storage, &actor, "bad", Some(vec![bad.into()]), None, false).await.unwrap_err().to_string();
             assert!(refused.contains("does not exist"), "{bad}: {refused}");
         }
-        let ended = |count: i64, failed: Option<&str>| SignalingEvent::NativeTurnEnd { project: "pilot".into(), task: 31, number: 11, run: 33, count, failed: failed.map(str::to_string), first_check: None };
+        let ended = |count: i64, failed: Option<&str>| SignalingEvent::NativeTurnEnd { project: "pilot".into(), task: 31, number: 11, run: 33, count, from: count, failed: failed.map(str::to_string), first_check: None };
         let checked = SignalingEvent::NativeTurnEnd {
             project: "pilot".into(),
             task: 31,
             number: 11,
             run: 33,
             count: 6,
+            from: 5,
             failed: Some("overloaded".into()),
             first_check: Some("2026-11-24T12:03:27Z".into()),
         };
@@ -535,6 +546,8 @@ mod tests {
         let (first, second, third) = (rows[0].detail.as_deref().unwrap(), rows[1].detail.as_deref().unwrap(), rows[2].detail.as_deref().unwrap());
         assert!(first.starts_with("task 11 (task id 31, run 33) of `pilot` has ended a turn (its turn end 4).") && !first.contains("API error"), "{first}");
         assert!(second.contains("was ended by an API error (server_error)") && !second.contains("checks"), "{second}");
+        // A saying that covers turn ends an earlier one left out names them all.
+        assert!(third.starts_with("task 11 (task id 31, run 33) of `pilot` has ended turns (its turn ends 5–6); the run's last turn"), "{third}");
         assert!(third.contains("(overloaded); bot-hq checks whether the API answers again at 12:03:27 UTC."), "{third}");
         let page = storage.control_events_page(0, Some(&["native:pilot".to_string()]), Some(&["native_turn_end".to_string()]), 10).await.unwrap();
         assert_eq!(page.events.len(), 3);

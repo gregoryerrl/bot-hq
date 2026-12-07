@@ -358,6 +358,7 @@ impl SignalingBridge {
             number: seen.number,
             run: seen.run,
             count: seen.count,
+            from: seen.from,
             failed: seen.failed,
             first_check: seen.first_check,
         });
@@ -1198,7 +1199,7 @@ mod chain {
         let journal = w.bridge.control_event_journal_for_tests();
         let mark = w.storage.last_control_event().await.unwrap().map_or(0, |e| e.0);
         journal
-            .record(&SignalingEvent::NativeTurnEnd { project: "pilot".into(), task, number: 1, run: 5, count: 1, failed: None, first_check: None })
+            .record(&SignalingEvent::NativeTurnEnd { project: "pilot".into(), task, number: 1, run: 5, count: 1, from: 1, failed: None, first_check: None })
             .await;
         let request: AppControlRequest = serde_json::from_value(json!({"action": "since", "session_id": "native:pilot", "since_id": mark})).unwrap();
         let read = w.bridge.app_control("s1", "hands", request, w.proof.as_ref()).await.unwrap()["result"].clone();

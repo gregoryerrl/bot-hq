@@ -513,6 +513,98 @@ impl Worker<'_> {
         Ok(Observed { sight, counted, at_rest })
     }
 
+    /// Prove the rest of a run whose thread its daemon no longer holds
+    /// loaded (its turns ended while no client was connected, and the daemon
+    /// let the thread go): an observation cannot list a thread's terminals
+    /// unless it is loaded, so the thread is resumed in `worktree` (the
+    /// run's own, proven by the caller; held to the worker's posture), then
+    /// read idle with no turn of the newest at work and its terminal list,
+    /// read to its end, empty, all under the daemon generation that last
+    /// observed it; only then is its rest written and the thread let go of
+    /// again. Under the run's fence; refused (with why, nothing written but
+    /// a posture doubt) when the run is not one whose rest is owed: its rest
+    /// already proven, a doubt, a dispatch not settled, a turn on record not
+    /// ended, or a daemon replaced since it was observed.
+    pub async fn prove_unloaded_rest(&self, run: i64, worktree: &Path) -> Result<std::result::Result<(), String>> {
+        let _fence = self.fences.of(run).await;
+        let row: Row = sqlx::query_as(
+            "SELECT thread_id, daemon_generation, dispatch_tag, dispatch_state, active_turn, rested_at, cleanup_doubt FROM codex_runs WHERE run_id = ?",
+        )
+        .bind(run)
+        .fetch_one(self.db.pool())
+        .await
+        .context("reading the Codex run")?;
+        let Some(thread) = row.thread_id.clone() else { return Ok(Err("the run has no thread".into())) };
+        if row.rested_at.is_some() {
+            return Ok(Ok(()));
+        }
+        if let Some(doubt) = &row.cleanup_doubt {
+            return Ok(Err(format!("a doubt about the run stands: {doubt}")));
+        }
+        if !matches!(row.dispatch_state.as_str(), "none" | "accepted") || row.active_turn.is_some() {
+            return Ok(Err("the run's last dispatch is not settled, or a turn of it is not seen ended".into()));
+        }
+        let before = match (self.generation)() {
+            Ok(generation) => generation,
+            Err((_, why)) => return Ok(Err(why)),
+        };
+        if row.daemon_generation.as_deref() != Some(before.as_str()) {
+            return Ok(Err(format!("the daemon is {before}, not the one that last observed the run ({:?})", row.daemon_generation)));
+        }
+        match self.status(&thread).await {
+            Ok(ThreadStatus::NotLoaded) => {}
+            Ok(other) => return Ok(Err(format!("the thread is {}, not unloaded", other.word()))),
+            Err(failed) => return Ok(Err(format!("{failed:#}"))),
+        }
+        match self.call.call("thread/resume", protocol::thread_resume(&thread, worktree)).await {
+            Ok(answer) => match super::daemon::check_thread(&answer, worktree) {
+                Ok(named) if named == thread => {}
+                Ok(named) => return Ok(Err(format!("resuming {thread} answered for thread {named}"))),
+                Err((_, text)) => {
+                    self.doubt(run, &format!("the resumed thread's posture was refused: {text}")).await?;
+                    return Ok(Err(text));
+                }
+            },
+            Err(failure) => return Ok(Err(format!("the thread could not be resumed to list its terminals: {failure}"))),
+        }
+        match self.status(&thread).await {
+            Ok(ThreadStatus::Idle) => {}
+            Ok(other) => return Ok(Err(format!("the resumed thread is {}, not idle", other.word()))),
+            Err(failed) => return Ok(Err(format!("{failed:#}"))),
+        }
+        let newest = match self.call.call("thread/turns/list", protocol::turns_list(&thread, None)).await.map_err(anyhow::Error::from).and_then(|page| protocol::read_turns(&page)) {
+            Ok((turns, _)) => turns,
+            Err(failed) => return Ok(Err(format!("{failed:#}"))),
+        };
+        if let Some(open) = newest.iter().find(|turn| turn.status.ended().is_none()) {
+            return Ok(Err(format!("turn {} of the resumed thread is not over", open.id)));
+        }
+        if !self.no_terminals(&thread).await? {
+            return Ok(Err("the resumed thread lists a background terminal, or its list could not be read to its end".into()));
+        }
+        let after = (self.generation)();
+        if after.as_ref().ok() != Some(&before) {
+            let why = format!("the daemon changed from {before} to {after:?} while the run's terminals were listed; what the old one started is not listed");
+            self.doubt(run, &why).await?;
+            return Ok(Err(why));
+        }
+        let let_go = self.call.call("thread/unsubscribe", protocol::thread_unsubscribe(&thread)).await.is_ok();
+        let at = now();
+        let written = sqlx::query(
+            "UPDATE codex_runs SET rested_at = ?, unsubscribed_at = CASE WHEN ? THEN ? END
+              WHERE run_id = ? AND rested_at IS NULL AND cleanup_doubt IS NULL AND active_turn IS NULL AND dispatch_state IN ('none', 'accepted') AND daemon_generation = ?",
+        )
+        .bind(&at)
+        .bind(let_go)
+        .bind(&at)
+        .bind(run)
+        .bind(&before)
+        .execute(self.db.pool())
+        .await?
+        .rows_affected();
+        Ok(if written == 1 { Ok(()) } else { Err("the run changed while its rest was proven".into()) })
+    }
+
     /// The thread's turns, newest first, down to the first one already
     /// counted; and whether the read reached that turn or the start.
     async fn turns_since(&self, thread: &str, known: &[String]) -> Result<(Vec<Turn>, bool)> {
@@ -1128,6 +1220,65 @@ mod tests {
         w.daemon.end_turn(&thread, "completed");
         assert!(w.worker().observe(11).await.unwrap().at_rest);
         thread
+    }
+
+    /// The rest of a run whose thread was let go while no client was
+    /// connected is proven only by a resume in its worktree, read idle with
+    /// nothing listed under the daemon that observed it; never past a
+    /// terminal, a replaced daemon, a turn on record not ended or a posture
+    /// refused (which leaves a doubt).
+    #[tokio::test]
+    async fn an_unloaded_threads_rest_is_proven_only_by_a_resume_that_finds_nothing_at_work() {
+        let unloaded = |w: &World, thread: &str| w.daemon.with(|s| s.threads.get_mut(thread).unwrap().status = "notLoaded");
+        // The turn ends while nobody is connected, and the thread is let go.
+        let w = World::new().await;
+        let thread = w.started().await;
+        w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap();
+        w.daemon.end_turn(&thread, "completed");
+        unloaded(&w, &thread);
+        let seen = w.worker().observe(11).await.unwrap();
+        assert_eq!((seen.sight, seen.counted.len(), seen.at_rest), (Sight::NotLoaded, 1, false));
+        // A terminal listed once it is resumed: not proven; nothing written.
+        w.daemon.with(|s| s.threads.get_mut(&thread).unwrap().terminals = vec!["pid-1".into()]);
+        assert!(w.worker().prove_unloaded_rest(11, Path::new(WT)).await.unwrap().is_err());
+        assert_eq!(w.field("rested_at").await, None);
+        // Under another daemon than the one that observed it: not even resumed.
+        w.daemon.with(|s| s.threads.get_mut(&thread).unwrap().terminals.clear());
+        unloaded(&w, &thread);
+        let resumes = w.daemon.calls_of("thread/resume");
+        w.replace_daemon("200@boot/2.0");
+        assert!(w.worker().prove_unloaded_rest(11, Path::new(WT)).await.unwrap().unwrap_err().contains("not the one that last observed"));
+        assert_eq!(w.daemon.calls_of("thread/resume"), resumes);
+        w.replace_daemon("100@boot/1.0");
+        // Proven: resumed in the worktree, idle, nothing listed; let go of again.
+        w.worker().prove_unloaded_rest(11, Path::new(WT)).await.unwrap().unwrap();
+        assert!(w.field("rested_at").await.is_some());
+        assert_eq!(w.daemon.calls_of("thread/resume"), resumes + 1);
+        assert_eq!(w.daemon.with(|s| s.calls.last().unwrap().0.clone()), "thread/unsubscribe");
+        // Proven already: nothing more is asked of the daemon.
+        let calls = w.daemon.with(|s| s.calls.len());
+        w.worker().prove_unloaded_rest(11, Path::new(WT)).await.unwrap().unwrap();
+        assert_eq!(w.daemon.with(|s| s.calls.len()), calls);
+
+        // A turn on record not seen ended: refused before any resume.
+        let w = World::new().await;
+        let thread = w.started().await;
+        w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap();
+        unloaded(&w, &thread);
+        assert!(w.worker().prove_unloaded_rest(11, Path::new(WT)).await.unwrap().is_err());
+        assert_eq!(w.daemon.calls_of("thread/resume"), 0);
+
+        // The resumed thread held to another posture: a doubt, never a rest.
+        let w = World::new().await;
+        let thread = w.started().await;
+        w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap();
+        w.daemon.end_turn(&thread, "completed");
+        unloaded(&w, &thread);
+        w.worker().observe(11).await.unwrap();
+        w.daemon.with(|s| s.wrong_posture = true);
+        assert!(w.worker().prove_unloaded_rest(11, Path::new(WT)).await.unwrap().is_err());
+        assert!(w.field("cleanup_doubt").await.is_some());
+        assert_eq!(w.field("rested_at").await, None);
     }
 
     const FU: &str = "fu-0a1b2c3d4e5f";

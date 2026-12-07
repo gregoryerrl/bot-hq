@@ -148,6 +148,9 @@ pub struct TurnEndSeen {
     pub number: i64,
     pub run: i64,
     pub count: i64,
+    /// The first turn end this saying covers: the run's turn ends `from`
+    /// to `count` are said by it (one turn end when the two are equal).
+    pub from: i64,
     pub failed: Option<String>,
     pub first_check: Option<String>,
 }
@@ -1109,14 +1112,8 @@ fn counted_by(db: NativeDb, also: Option<TurnEnds>, checks: crate::native::follo
     Some(Arc::new(move |run: i64| {
         let (db, also, checks) = (db.clone(), also.clone(), checks.clone());
         Box::pin(async move {
-            let said: Result<Option<(i64, i64, Option<String>)>, _> = sqlx::query_as(
-                "UPDATE runs SET told_turn_ends = MAX(told_turn_ends, turn_ends) WHERE id = ? AND turn_ends > 0
-                 RETURNING task_id, turn_ends, CASE WHEN failed_turn_at IS NOT NULL THEN COALESCE(failed_turn_error, 'unknown') END",
-            )
-            .bind(run)
-            .fetch_optional(db.pool())
-            .await;
-            let (task, count, failed) = match said {
+            let said = say_count(&db, run).await;
+            let (task, count, from, failed) = match said {
                 Ok(Some(said)) => said,
                 Ok(None) => return,
                 Err(error) => {
@@ -1143,12 +1140,33 @@ fn counted_by(db: NativeDb, also: Option<TurnEnds>, checks: crate::native::follo
                 .and_then(|failed_at| checks.next_at(run, &failed_at)),
             };
             match named {
-                Ok(Some((project, number))) => also(TurnEndSeen { project, task, number, run, count, failed, first_check }),
+                Ok(Some((project, number))) => also(TurnEndSeen { project, task, number, run, count, from, failed, first_check }),
                 Ok(None) => tracing::warn!(run, task, "a counted turn end's task is not on record, and it is not said"),
                 Err(error) => tracing::warn!(run, task, "a counted turn end's task could not be read, and it is not said: {error:#}"),
             }
         })
     }))
+}
+
+/// Put the run's counted turn ends on record as said, in one transaction
+/// that reads what was said before: the run's task, its newest count, the
+/// first turn end not said before (the newest one when all were), and the
+/// error its last turn failed with. `None` when nothing is counted.
+#[cfg(unix)]
+async fn say_count(db: &NativeDb, run: i64) -> anyhow::Result<Option<(i64, i64, i64, Option<String>)>> {
+    let mut saying = db.begin_writing().await?;
+    let Some(told): Option<i64> = sqlx::query_scalar("SELECT told_turn_ends FROM runs WHERE id = ?").bind(run).fetch_optional(&mut *saying).await? else {
+        return Ok(None);
+    };
+    let said: Option<(i64, i64, Option<String>)> = sqlx::query_as(
+        "UPDATE runs SET told_turn_ends = MAX(told_turn_ends, turn_ends) WHERE id = ? AND turn_ends > 0
+         RETURNING task_id, turn_ends, CASE WHEN failed_turn_at IS NOT NULL THEN COALESCE(failed_turn_error, 'unknown') END",
+    )
+    .bind(run)
+    .fetch_optional(&mut *saying)
+    .await?;
+    saying.commit().await?;
+    Ok(said.map(|(task, count, failed)| (task, count, (told + 1).min(count), failed)))
 }
 
 /// The project a task belongs to. `None` when that cannot be told: whoever
@@ -1552,7 +1570,9 @@ mod tests {
             })
         };
         let counts = || async { sqlx::query_scalar::<_, i64>("SELECT turn_ends FROM runs WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
-        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None, first_check: None };
+        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, from: count, failed: None, first_check: None };
+        // A saying names every turn end it covers: those a hold kept back, and the newest.
+        let covering = |from: i64, count: i64| TurnEndSeen { from, ..seen(count) };
 
         // Three turn ends with a command still running: each answered at once, counted, and not said.
         let began = std::time::Instant::now();
@@ -1568,7 +1588,7 @@ mod tests {
         // The hold runs out: said once, by the run's newest count.
         eventually("the run is said once its hold has run out", || !heard.lock().unwrap().is_empty()).await;
         assert!(began.elapsed() >= held, "it was said after {:?}, before its hold of {held:?} had run out", began.elapsed());
-        assert_eq!(*heard.lock().unwrap(), [seen(3)]);
+        assert_eq!(*heard.lock().unwrap(), [covering(1, 3)]);
 
         // Its work is done: this turn end names nothing in flight, is answered at once, and is said, as any.
         let (printed, took) = hook(0).await.unwrap();
@@ -1579,7 +1599,7 @@ mod tests {
         // A count may be said more than once; no other count was.
         let mut said = heard.lock().unwrap().clone();
         said.dedup();
-        assert_eq!(said, [seen(3), seen(4)]);
+        assert_eq!(said, [covering(1, 3), seen(4)]);
 
         // A new command runs in the background, and nothing more happens in the session: the
         // turn end that leaves it in flight is held, and said once its own hold has run out.
@@ -1595,7 +1615,7 @@ mod tests {
         assert!(began.elapsed() >= held, "it was said after {:?}, before its hold of {held:?} had run out", began.elapsed());
         let mut said = heard.lock().unwrap().clone();
         said.dedup();
-        assert_eq!(said, [seen(3), seen(4), seen(5)]);
+        assert_eq!(said, [covering(1, 3), seen(4), seen(5)]);
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
 
@@ -1666,7 +1686,7 @@ mod tests {
                 String::from_utf8(out).unwrap()
             })
         };
-        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None, first_check: None };
+        let seen = |from: i64, count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, from, failed: None, first_check: None };
 
         // Turn end 1 leaves a build in flight: held, for longer than this app lives.
         let area = Native::bring_up(config(Duration::from_secs(60)), Wanted::told(false)).await.expect("the area starts");
@@ -1680,7 +1700,7 @@ mod tests {
         let area = Native::bring_up(config(held), Wanted::told(false)).await.expect("the area starts again");
         let began = std::time::Instant::now();
         assert_eq!(hook(1).await.unwrap(), "");
-        eventually("the run is said once its new hold has run out", || heard.lock().unwrap().contains(&seen(2))).await;
+        eventually("the run is said once its new hold has run out", || heard.lock().unwrap().contains(&seen(1, 2))).await;
         assert!(began.elapsed() >= held, "it was said after {:?}, before its hold of {held:?} had run out", began.elapsed());
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
@@ -1710,7 +1730,7 @@ mod tests {
             }
         };
         let counts = || async { sqlx::query_scalar::<_, i64>("SELECT turn_ends FROM runs WHERE id = 1").fetch_one(area.db.pool()).await.unwrap() };
-        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, failed: None, first_check: None };
+        let seen = |count: i64| TurnEndSeen { project: "pilot".into(), task: 1, number: 1, run: 1, count, from: count, failed: None, first_check: None };
 
         // A turn ended ten minutes ago, and no hook reported it.
         writes(&[prompt_row(SESSION, &from_now(-1200), "Fix the export button."), turn_end_row(SESSION, &from_now(-600))]);
@@ -1764,12 +1784,13 @@ mod tests {
             number: 11,
             run: 1,
             count,
+            from: count,
             failed: failed.map(str::to_string),
             first_check: first_check.map(str::to_string),
         };
         assert_eq!(
             *also.lock().unwrap(),
-            [seen(4, None, None), seen(5, Some("server_error"), None), seen(6, Some("server_error"), Some(first.as_str())), seen(7, Some("server_error"), None)]
+            [TurnEndSeen { from: 1, ..seen(4, None, None) }, seen(5, Some("server_error"), None), seen(6, Some("server_error"), Some(first.as_str())), seen(7, Some("server_error"), None)]
         );
         assert_eq!(area.end(soon()).await, Ok(vec![]));
     }
