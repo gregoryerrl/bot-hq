@@ -60,6 +60,11 @@ fn cut(text: &str) -> String {
     redacted[..end].to_string()
 }
 
+/// A write the journal task answers ([`SignalingBridge::journal_native_turn_end`]).
+pub(crate) enum JournalRequest {
+    TurnEnd(crate::native::area::TurnEndSeen, tokio::sync::oneshot::Sender<anyhow::Result<i64>>),
+}
+
 /// What a `native_turn_end` row says the run did: one turn end, or every
 /// one it covers (those a saying left out are named by the next one).
 fn turn_ends_said(from: i64, count: i64) -> String {
@@ -258,23 +263,10 @@ impl ControlEventJournal {
             // the count are its identity. The session id is the project's own pseudo-session, which
             // a watch may name; no real session has a colon in its id's first six characters.
             SignalingEvent::NativeTurnEnd { project, task, number, run, count, from, failed, first_check } => {
-                let how = match failed {
-                    Some(error) => format!("; the run's last turn was ended by an API error ({error})"),
-                    None => String::new(),
-                };
-                let how = match first_check.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()) {
-                    Some(at) => format!("{how}; bot-hq checks whether the API answers again at {} UTC", at.with_timezone(&chrono::Utc).format("%H:%M:%S")),
-                    None => how,
-                };
-                return self
-                    .insert_once(&storage, NewControlEvent {
-                        session_id: crate::storage::native_event_session(project),
-                        kind: "native_turn_end".into(),
-                        ref_id: Some(format!("run-{run}-turn-{count}")),
-                        detail: Some(cut(&format!("task {number} (task id {task}, run {run}) of `{project}` {}{how}. app_control native task_read shows what it last said.", turn_ends_said(*from, *count)))),
-                        ..Default::default()
-                    })
-                    .await;
+                if let Err(failed) = self.native_turn_end(&storage, project, *task, *number, *run, *count, *from, failed.as_deref(), first_check.as_deref()).await {
+                    tracing::warn!(run, count, "a native turn end could not be journaled: {failed:#}");
+                }
+                return;
             }
             // One row for each failure of a run: the run and the failure's time are its identity.
             SignalingEvent::NativeApiAnswers { project, task, number, run, failed_at, checked_at, model: _, because } => {
@@ -387,6 +379,57 @@ impl ControlEventJournal {
         self.insert(&storage, row).await;
     }
 
+    /// Journal a native task's counted turn ends `from` to `count` under the
+    /// key `run-<run>-turn-<count>`, strictly: through the run's delivery
+    /// receipt (`app_settings['native_turn_end_receipt:<project>:<run>'] =
+    /// {"count", "journal_id"}`), in one transaction with the row
+    /// ([`Storage::insert_control_event_under_receipt`]). A receipt whose
+    /// count is this one or higher covers it (a run's counts only grow, and
+    /// every saying comes through here): nothing is written, and the row
+    /// that covered it is the answer. Otherwise the row and the receipt are
+    /// written and the watches told. The answer is the covering row's id;
+    /// an error wrote nothing.
+    pub async fn native_turn_end(
+        &self,
+        storage: &Storage,
+        project: &str,
+        task: i64,
+        number: i64,
+        run: i64,
+        count: i64,
+        from: i64,
+        failed: Option<&str>,
+        first_check: Option<&str>,
+    ) -> anyhow::Result<i64> {
+        let how = match failed {
+            Some(error) => format!("; the run's last turn was ended by an API error ({error})"),
+            None => String::new(),
+        };
+        let how = match first_check.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()) {
+            Some(at) => format!("{how}; bot-hq checks whether the API answers again at {} UTC", at.with_timezone(&chrono::Utc).format("%H:%M:%S")),
+            None => how,
+        };
+        let row = NewControlEvent {
+            session_id: crate::storage::native_event_session(project),
+            kind: "native_turn_end".into(),
+            ref_id: Some(format!("run-{run}-turn-{count}")),
+            detail: Some(cut(&format!(
+                "task {number} (task id {task}, run {run}) of `{project}` {}{how}. app_control native task_read shows what it last said.",
+                turn_ends_said(from, count)
+            ))),
+            ..Default::default()
+        };
+        let receipt = format!("native_turn_end_receipt:{project}:{run}");
+        let covers = |held: &serde_json::Value| held.get("count").and_then(serde_json::Value::as_i64).is_some_and(|said| said >= count);
+        match storage.insert_control_event_under_receipt(&row, &receipt, covers, serde_json::json!({"count": count})).await? {
+            crate::storage::Receipted::Covered(id) => Ok(id),
+            crate::storage::Receipted::Inserted(id) => {
+                self.inserted(storage, id, row).await;
+                Ok(id)
+            }
+        }
+    }
+
     async fn insert(&self, storage: &Storage, row: NewControlEvent) {
         let id = match storage.insert_control_event(&row).await {
             Ok(id) => id,
@@ -395,6 +438,12 @@ impl ControlEventJournal {
                 return;
             }
         };
+        self.inserted(storage, id, row).await;
+    }
+
+    /// What follows a row's insert: the retention sweep now and then, and
+    /// the watches.
+    async fn inserted(&self, storage: &Storage, id: i64, row: NewControlEvent) {
         if self.inserts.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY == SWEEP_EVERY - 1 {
             self.sweep(storage).await;
         }
@@ -411,6 +460,22 @@ impl ControlEventJournal {
         };
         if let Some(bridge) = self.bridge.upgrade() {
             self.watches.on_event(&bridge, storage, &event).await;
+        }
+    }
+
+    /// Answer one strict request of the journal task.
+    pub(crate) async fn answer(&self, request: JournalRequest) {
+        match request {
+            JournalRequest::TurnEnd(seen, answer) => {
+                let written = match self.storage().await {
+                    None => Err(anyhow::anyhow!("the journal has no storage")),
+                    Some(storage) => {
+                        self.native_turn_end(&storage, &seen.project, seen.task, seen.number, seen.run, seen.count, seen.from, seen.failed.as_deref(), seen.first_check.as_deref())
+                            .await
+                    }
+                };
+                let _ = answer.send(written);
+            }
         }
     }
 
@@ -459,15 +524,21 @@ impl SignalingBridge {
     pub fn spawn_control_event_journal(self: &Arc<Self>) -> tokio::sync::oneshot::Receiver<()> {
         let journal = ControlEventJournal::new(self);
         let mut events = self.subscribe();
+        // The strict requests come into this same task: every journal insert stays one at a time.
+        let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let _ = self.journal_requests.set(requests_tx);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             journal.start().await;
             let _ = ready_tx.send(());
             loop {
-                match events.recv().await {
-                    Ok(event) => journal.record(&event).await,
-                    Err(broadcast::error::RecvError::Lagged(n)) => journal.gap(n).await,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                tokio::select! {
+                    event = events.recv() => match event {
+                        Ok(event) => journal.record(&event).await,
+                        Err(broadcast::error::RecvError::Lagged(n)) => journal.gap(n).await,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    Some(request) = requests.recv() => journal.answer(request).await,
                 }
                 if journal.bridge.upgrade().is_none() {
                     break;
@@ -475,6 +546,18 @@ impl SignalingBridge {
             }
         });
         ready_rx
+    }
+
+    /// Journal a Codex run's counted turn ends and answer only once the row
+    /// (or the delivery receipt that already covers it) is durable: the id
+    /// of the journal row that holds the event. Through the journal task
+    /// ([`ControlEventJournal::native_turn_end`]); an error when the task is
+    /// not running or the write failed, with nothing written.
+    pub async fn journal_native_turn_end(&self, seen: crate::native::area::TurnEndSeen) -> anyhow::Result<i64> {
+        let requests = anyhow::Context::context(self.journal_requests.get(), "the control-event journal is not running")?;
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        requests.send(JournalRequest::TurnEnd(seen, answer)).map_err(|_| anyhow::anyhow!("the control-event journal has stopped"))?;
+        anyhow::Context::context(answered.await, "the control-event journal stopped before it answered")?
     }
 
     /// A journal handle driven by the test instead of the task.
@@ -827,5 +910,65 @@ mod tests {
         }
         assert!(seen, "the task journals the broadcast");
         assert_eq!(rows(&storage).await[0].kind, "journal_restart", "the task started with its marker");
+    }
+
+    fn turn_end_of(run: i64, count: i64, from: i64) -> crate::native::area::TurnEndSeen {
+        crate::native::area::TurnEndSeen { project: "pilot".into(), task: 31, number: 11, run, count, from, failed: None, first_check: None }
+    }
+
+    /// The strict path: the row and the run's delivery receipt in one
+    /// transaction; a count the receipt covers (again, or lower than one
+    /// already journaled) is answered with the covering row and writes
+    /// nothing, even after both retention sweeps took every row; a receipt
+    /// that cannot be read writes nothing and answers an error.
+    #[tokio::test]
+    async fn a_native_turn_end_is_journaled_once_under_its_runs_delivery_receipt() {
+        let (_bridge, storage, journal) = fixture().await;
+        let said = |seen: crate::native::area::TurnEndSeen| {
+            let (journal, storage) = (journal.clone(), storage.clone());
+            async move { journal.native_turn_end(&storage, &seen.project, seen.task, seen.number, seen.run, seen.count, seen.from, None, None).await }
+        };
+        let receipt = || async { storage.get_setting("native_turn_end_receipt:pilot:33").await.unwrap() };
+        let first = said(turn_end_of(33, 5, 4)).await.unwrap();
+        let held: serde_json::Value = serde_json::from_str(&receipt().await.unwrap()).unwrap();
+        assert_eq!(held, serde_json::json!({"count": 5, "journal_id": first}));
+        let only = rows(&storage).await;
+        assert_eq!(only.iter().map(|r| r.ref_id.as_deref()).collect::<Vec<_>>(), [Some("run-33-turn-5")]);
+        assert!(only[0].detail.as_deref().unwrap().contains("has ended turns (its turn ends 4–5)"), "{only:?}");
+        // Said again, and a lower count after a higher one: the receipt answers; no row.
+        assert_eq!(said(turn_end_of(33, 5, 5)).await.unwrap(), first);
+        assert_eq!(said(turn_end_of(33, 3, 1)).await.unwrap(), first);
+        assert_eq!(rows(&storage).await.len(), 1);
+        // Both sweeps take every row: the receipt still covers the count.
+        storage.purge_control_events("9999-01-01T00:00:00Z", 0).await.unwrap();
+        assert!(rows(&storage).await.is_empty());
+        assert_eq!(said(turn_end_of(33, 5, 5)).await.unwrap(), first);
+        assert!(rows(&storage).await.is_empty(), "a swept turn end was journaled again");
+        // A higher count, and another run: each its own row and receipt.
+        let next = said(turn_end_of(33, 6, 6)).await.unwrap();
+        let other = said(turn_end_of(34, 1, 1)).await.unwrap();
+        assert!(next > first && other > next);
+        assert_eq!(rows(&storage).await.len(), 2);
+        // A receipt that cannot be read: an error, and nothing written.
+        storage.set_setting("native_turn_end_receipt:pilot:35", "not a receipt").await.unwrap();
+        assert!(said(turn_end_of(35, 1, 1)).await.is_err());
+        assert_eq!(rows(&storage).await.len(), 2);
+    }
+
+    /// Through the journal's own task: the answer comes once the row is
+    /// durable, and the same turn end broadcast after it is not written
+    /// twice. With no task running, the answer is an error.
+    #[tokio::test]
+    async fn the_journal_task_answers_a_strict_turn_end_once_it_is_durable() {
+        let (bridge, storage, _journal) = fixture().await;
+        assert!(bridge.journal_native_turn_end(turn_end_of(40, 1, 1)).await.is_err(), "answered with no journal task");
+        bridge.spawn_control_event_journal().await.expect("the start ran");
+        let id = bridge.journal_native_turn_end(turn_end_of(40, 2, 1)).await.unwrap();
+        let held = rows(&storage).await;
+        assert!(held.iter().any(|r| r.id == id && r.ref_id.as_deref() == Some("run-40-turn-2")), "{held:?}");
+        bridge.native_turn_end(turn_end_of(40, 2, 2));
+        assert_eq!(bridge.journal_native_turn_end(turn_end_of(40, 2, 2)).await.unwrap(), id, "the broadcast and the request are one task's, in order");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(rows(&storage).await.iter().filter(|r| r.kind == "native_turn_end").count(), 1);
     }
 }

@@ -649,6 +649,10 @@ pub struct SignalingBridge {
     /// action `native` (`native_control`). Unset in tests and before the app
     /// has made the area's owner.
     native: std::sync::OnceLock<(Weak<crate::native::area::NativeHandle>, Weak<SignalingBridge>)>,
+    /// The way into the control-event journal's task for a write that is
+    /// answered once it is durable (`journal_native_turn_end`). Set when the
+    /// task is started; unset in tests that drive the journal themselves.
+    journal_requests: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<control_events::JournalRequest>>,
     /// One at a time for the native changes that are asked under a
     /// `request_id`: the look for an earlier call under that id and this
     /// call's own word of it are one step (`native_control`).
@@ -932,6 +936,7 @@ impl SignalingBridge {
             app_handle: std::sync::OnceLock::new(),
             app_state: std::sync::OnceLock::new(),
             native: std::sync::OnceLock::new(),
+            journal_requests: std::sync::OnceLock::new(),
             native_requests: Mutex::new(()),
             machine_auth: machine_state::AuthCache::default(),
             machine_record_scans: Arc::new(tokio::sync::Semaphore::new(2)),

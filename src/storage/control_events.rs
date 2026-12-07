@@ -74,7 +74,66 @@ pub struct AttentionRow {
     pub at: String,
 }
 
+/// What [`Storage::insert_control_event_under_receipt`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Receipted {
+    /// The delivery receipt already covered the event: nothing was written,
+    /// and this is the id of the journal row that covered it.
+    Covered(i64),
+    /// The row was written, with the receipt that now covers it.
+    Inserted(i64),
+}
+
 impl Storage {
+    /// Journal `event` unless the delivery receipt `receipt_key` (an
+    /// `app_settings` row, `{..., "journal_id": J}`) already covers it, as
+    /// `covered` reads the receipt; otherwise write the row and the receipt
+    /// (`mark` with the new row's id as `journal_id`), in ONE transaction:
+    /// the row is never written without the receipt that covers it, and a
+    /// receipt that cannot be read refuses with nothing written. Unlike a
+    /// lookup of the row, the receipt outlives the retention sweep.
+    pub async fn insert_control_event_under_receipt(
+        &self,
+        event: &NewControlEvent,
+        receipt_key: &str,
+        covered: impl FnOnce(&serde_json::Value) -> bool,
+        mut mark: serde_json::Value,
+    ) -> Result<Receipted> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.context("beginning a receipted journal write")?;
+        let held: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
+            .bind(receipt_key)
+            .fetch_optional(&mut *tx)
+            .await
+            .with_context(|| format!("reading the delivery receipt {receipt_key}"))?;
+        if let Some(held) = held {
+            let receipt: serde_json::Value = serde_json::from_str(&held).with_context(|| format!("the delivery receipt {receipt_key} is unreadable"))?;
+            if covered(&receipt) {
+                let id = receipt.get("journal_id").and_then(serde_json::Value::as_i64).with_context(|| format!("the delivery receipt {receipt_key} names no journal row"))?;
+                return Ok(Receipted::Covered(id));
+            }
+        }
+        let id = sqlx::query(
+            "INSERT INTO control_events (at, session_id, kind, agent, ref_id, detail, source_session, source_slug) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(now_utc())
+        .bind(&event.session_id)
+        .bind(&event.kind)
+        .bind(&event.agent)
+        .bind(&event.ref_id)
+        .bind(&event.detail)
+        .bind(&event.source_session)
+        .bind(&event.source_slug)
+        .execute(&mut *tx)
+        .await
+        .context("journaling a control event")?
+        .last_insert_rowid();
+        mark["journal_id"] = serde_json::json!(id);
+        Self::set_setting_on(&mut tx, receipt_key, &mark.to_string()).await?;
+        tx.commit().await.context("committing a receipted journal write")?;
+        Ok(Receipted::Inserted(id))
+    }
+
     pub async fn insert_control_event(&self, event: &NewControlEvent) -> Result<i64> {
         let res = sqlx::query(
             "INSERT INTO control_events (at, session_id, kind, agent, ref_id, detail, source_session, source_slug) \

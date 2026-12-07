@@ -107,6 +107,10 @@ pub struct Config {
     /// Who is told of a turn's end that was counted on a run: the app's own
     /// journal for controllers. `None`: nobody, and no turn end is held back.
     pub turn_ends: Option<TurnEnds>,
+    /// The journal a Codex worker's counted turn ends are said through and
+    /// acknowledged by (the outbox, [`replay_outbox`]). `None`: they are said
+    /// to [`Self::turn_ends`] as a Claude run's are, unacknowledged.
+    pub journal: Option<Journal>,
     /// Who is told of a pass of the API check bot-hq may not act on (#189):
     /// the app's own journal for controllers (`native_api_answers`).
     /// `None`: nobody.
@@ -159,6 +163,11 @@ pub struct TurnEndSeen {
 /// hook's server and from the watcher, and must not wait.
 pub type TurnEnds = Arc<dyn Fn(TurnEndSeen) + Send + Sync>;
 
+/// The journal a Codex run's counted turn ends are said through, answered:
+/// the id of the journal row that holds the event (written durably with the
+/// run's delivery receipt), or why it was not written. It may wait.
+pub type Journal = Arc<dyn Fn(TurnEndSeen) -> BoxFuture<'static, anyhow::Result<i64>> + Send + Sync>;
+
 impl Config {
     /// The area as the app runs it: the real `claude`, and the usual waits.
     /// `wanted`: the app's word that it is closing, which ends the `claude`
@@ -187,6 +196,7 @@ impl Config {
             watch_pace: watch::Pace::default(),
             view_pace: view::Pace::default(),
             turn_ends: None,
+            journal: None,
             api_answers: None,
             // The app's own: `codex` on its PATH and its user's home (macOS only, as the pilot).
             codex: if cfg!(target_os = "macos") { crate::native::codex::workers::Workers::of_the_app().map(|workers| Arc::new(workers) as Arc<dyn crate::native::codex::workers::Daemons>) } else { None },
@@ -270,6 +280,8 @@ pub struct Native {
     watcher: Arc<Watcher>,
     /// Who is told of a counted turn end ([`Config::turn_ends`]).
     turn_ends: Option<TurnEnds>,
+    /// The journal a Codex run's turn ends are said through ([`Config::journal`]).
+    journal: Option<Journal>,
     /// `None` when the start stopped before the watcher was set to look.
     watching: Option<Watching>,
     /// `None` when the start stopped before the server listened.
@@ -320,14 +332,20 @@ impl Native {
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
         // A turn's end the watcher counts from a session's record is said as one the hook's
         // server counted is, and so is a run whose hold has run out.
-        let told = counted_by(db.clone(), config.turn_ends.clone(), follow_ups.api_checks().clone());
-        let watcher =
-            Arc::new(Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home)).with_pace(config.watch_pace).telling(told));
+        let told = counted_by(db.clone(), config.turn_ends.clone(), config.journal.clone(), follow_ups.api_checks().clone());
+        // And what a Codex run's journal did not acknowledge is asked again at every look.
+        let replay = replay_by(db.clone(), config.journal.clone(), follow_ups.api_checks().clone());
+        let watcher = Arc::new(
+            Watcher::new(db.clone(), config.claude, Arc::clone(&runner), follow_ups.clone(), transcript::projects_dir(&config.home))
+                .with_pace(config.watch_pace)
+                .telling(told)
+                .replaying(replay),
+        );
         let tasks = Arc::new(Tasks::new(db.clone(), config.files));
         let waiting_tick = config.watch_pace.look;
         let (last_push, library_pace) = (config.last_push, config.library_pace);
-        let turn_ends = config.turn_ends;
-        let mut area = Self { db, follow_ups, runner, tasks, serving: None, waiting_tick, views, watcher, turn_ends, watching: None,
+        let (turn_ends, journal) = (config.turn_ends, config.journal);
+        let mut area = Self { db, follow_ups, runner, tasks, serving: None, waiting_tick, views, watcher, turn_ends, journal, watching: None,
             hooks: None,
             changes: broadcast::channel(64).0,
             last_push,
@@ -390,7 +408,7 @@ impl Native {
         }
         // Every turn's end the hook's server counts is said to whoever the app named
         // ([`Config::turn_ends`]), once its question is answered.
-        let counted = counted_by(self.db.clone(), self.turn_ends.clone(), self.follow_ups.api_checks().clone());
+        let counted = counted_by(self.db.clone(), self.turn_ends.clone(), self.journal.clone(), self.follow_ups.api_checks().clone());
         self.hooks = Some(tokio::sync::Mutex::new(HookServer::bind_with(socket, self.follow_ups.clone(), counted).await?));
         // Making the server waited: the word may have come meanwhile. Asked again, so that
         // nothing is set to look for an app that is closing.
@@ -1105,13 +1123,28 @@ impl Ends for Native {
 /// (`FollowUps::hold_turn_end`) moves with what is said, and a turn end
 /// counted after that statement is never taken as said. The same count can
 /// be said more than once: whoever is told keeps what it has by the run and
-/// the count. `None` when there is nobody to tell.
+/// the count. A Codex worker's run, when the app named a journal
+/// ([`Config::journal`]), is said through it instead, acknowledged
+/// ([`say_codex`]). `None` when there is nobody to tell.
 #[cfg(unix)]
-fn counted_by(db: NativeDb, also: Option<TurnEnds>, checks: crate::native::followups::ApiChecks) -> Option<Counted> {
-    let also = also?;
+pub(crate) fn counted_by(db: NativeDb, also: Option<TurnEnds>, journal: Option<Journal>, checks: crate::native::followups::ApiChecks) -> Option<Counted> {
+    if also.is_none() && journal.is_none() {
+        return None;
+    }
     Some(Arc::new(move |run: i64| {
-        let (db, also, checks) = (db.clone(), also.clone(), checks.clone());
+        let (db, also, journal, checks) = (db.clone(), also.clone(), journal.clone(), checks.clone());
         Box::pin(async move {
+            if let Some(journal) = &journal {
+                match sqlx::query_scalar::<_, String>("SELECT runtime FROM runs WHERE id = ?").bind(run).fetch_optional(db.pool()).await {
+                    Ok(Some(runtime)) if runtime == "codex" => return say_codex(&db, journal, &checks, run).await,
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(run, "a counted turn end's run could not be read, and it is not said: {error:#}");
+                        return;
+                    }
+                }
+            }
+            let Some(also) = also else { return };
             let said = say_count(&db, run).await;
             let (task, count, from, failed) = match said {
                 Ok(Some(said)) => said,
@@ -1121,31 +1154,46 @@ fn counted_by(db: NativeDb, also: Option<TurnEnds>, checks: crate::native::follo
                     return;
                 }
             };
-            let named: Result<Option<(String, i64)>, _> =
-                sqlx::query_as("SELECT project, number FROM tasks WHERE id = ?").bind(task).fetch_optional(db.pool()).await;
-            // The first check of whether the API answers again, where the run is one to check now.
-            let first_check = match failed.as_deref().filter(|error| crate::native::followups::PASSING_ERRORS.contains(error)) {
-                None => None,
-                Some(_) => sqlx::query_scalar::<_, String>(
-                    "SELECT r.failed_turn_at FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
-                      WHERE r.id = ? AND r.ended_at IS NULL AND r.failed_turn_at IS NOT NULL AND r.attached = 0
-                        AND t.status = 'running' AND t.hold = 0 AND p.paused_at IS NULL
-                        AND EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued')",
-                )
-                .bind(run)
-                .fetch_optional(db.pool())
-                .await
-                .ok()
-                .flatten()
-                .and_then(|failed_at| checks.next_at(run, &failed_at)),
-            };
-            match named {
-                Ok(Some((project, number))) => also(TurnEndSeen { project, task, number, run, count, from, failed, first_check }),
-                Ok(None) => tracing::warn!(run, task, "a counted turn end's task is not on record, and it is not said"),
-                Err(error) => tracing::warn!(run, task, "a counted turn end's task could not be read, and it is not said: {error:#}"),
+            if let Some(seen) = seen_of(&db, &checks, run, task, count, from, failed).await {
+                also(seen);
             }
         })
     }))
+}
+
+/// What is said of a run's turn ends `from` to `count`: its task's project
+/// and number, the error its last turn failed with, and the first check of
+/// whether the API answers again, where the run is one to check now. `None`
+/// (and a warning) when its task cannot be read.
+#[cfg(unix)]
+async fn seen_of(db: &NativeDb, checks: &crate::native::followups::ApiChecks, run: i64, task: i64, count: i64, from: i64, failed: Option<String>) -> Option<TurnEndSeen> {
+    let named: Result<Option<(String, i64)>, _> = sqlx::query_as("SELECT project, number FROM tasks WHERE id = ?").bind(task).fetch_optional(db.pool()).await;
+    let first_check = match failed.as_deref().filter(|error| crate::native::followups::PASSING_ERRORS.contains(error)) {
+        None => None,
+        Some(_) => sqlx::query_scalar::<_, String>(
+            "SELECT r.failed_turn_at FROM runs r JOIN tasks t ON t.id = r.task_id LEFT JOIN projects_native p ON p.project = t.project
+              WHERE r.id = ? AND r.ended_at IS NULL AND r.failed_turn_at IS NOT NULL AND r.attached = 0
+                AND t.status = 'running' AND t.hold = 0 AND p.paused_at IS NULL
+                AND EXISTS (SELECT 1 FROM follow_ups f WHERE f.run_id = r.id AND f.state = 'queued')",
+        )
+        .bind(run)
+        .fetch_optional(db.pool())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|failed_at| checks.next_at(run, &failed_at)),
+    };
+    match named {
+        Ok(Some((project, number))) => Some(TurnEndSeen { project, task, number, run, count, from, failed, first_check }),
+        Ok(None) => {
+            tracing::warn!(run, task, "a counted turn end's task is not on record, and it is not said");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(run, task, "a counted turn end's task could not be read, and it is not said: {error:#}");
+            None
+        }
+    }
 }
 
 /// Put the run's counted turn ends on record as said, in one transaction
@@ -1167,6 +1215,123 @@ async fn say_count(db: &NativeDb, run: i64) -> anyhow::Result<Option<(i64, i64, 
     .await?;
     saying.commit().await?;
     Ok(said.map(|(task, count, failed)| (task, count, (told + 1).min(count), failed)))
+}
+
+/// Say a Codex run's counted turn ends through the journal, acknowledged:
+/// one transaction advances `runs.told_turn_ends` and marks every outbox row
+/// of the run not said yet as said under the run's newest count (the key of
+/// the event that covers it, `run-<run>-turn-<count>`); then the journal is
+/// asked ([`journal_codex`]). Whatever fails is left for the next look's
+/// replay ([`replay_outbox`]).
+#[cfg(unix)]
+async fn say_codex(db: &NativeDb, journal: &Journal, checks: &crate::native::followups::ApiChecks, run: i64) {
+    let said = async {
+        let mut saying = db.begin_writing().await?;
+        let said: Option<(i64, i64, Option<String>)> = sqlx::query_as(
+            "UPDATE runs SET told_turn_ends = MAX(told_turn_ends, turn_ends) WHERE id = ? AND turn_ends > 0
+             RETURNING task_id, turn_ends, CASE WHEN failed_turn_at IS NOT NULL THEN COALESCE(failed_turn_error, 'unknown') END",
+        )
+        .bind(run)
+        .fetch_optional(&mut *saying)
+        .await?;
+        if let Some((_, count, _)) = &said {
+            sqlx::query("UPDATE codex_turn_outbox SET said_count = ?, said_at = ? WHERE run_id = ? AND said_count IS NULL AND count <= ?")
+                .bind(count)
+                .bind(crate::native::db::now())
+                .bind(run)
+                .bind(count)
+                .execute(&mut *saying)
+                .await?;
+        }
+        saying.commit().await?;
+        anyhow::Ok(said)
+    }
+    .await;
+    match said {
+        Ok(Some((task, count, failed))) => journal_codex(db, journal, checks, run, task, count, failed).await,
+        Ok(None) => {}
+        Err(error) => tracing::warn!(run, "a counted Codex turn end could not be put on record as said; it is said at a later look: {error:#}"),
+    }
+}
+
+/// Ask the journal for the event of key `run-<run>-turn-<key>`: it covers
+/// every turn end of the run not acknowledged and said under `key` or an
+/// earlier one (`from` is the lowest of their counts), so an event names
+/// the turn ends an earlier failed saying left out. Only the journal's
+/// answer (the id of the row that holds the event, written durably with the
+/// run's delivery receipt) acknowledges those rows; an error leaves them
+/// for the replay.
+#[cfg(unix)]
+async fn journal_codex(db: &NativeDb, journal: &Journal, checks: &crate::native::followups::ApiChecks, run: i64, task: i64, key: i64, failed: Option<String>) {
+    let from: Result<Option<i64>, _> =
+        sqlx::query_scalar("SELECT MIN(count) FROM codex_turn_outbox WHERE run_id = ? AND acknowledged_at IS NULL AND said_count <= ?").bind(run).bind(key).fetch_one(db.pool()).await;
+    let from = match from {
+        Ok(from) => from.unwrap_or(key).min(key),
+        Err(error) => return tracing::warn!(run, "the Codex outbox could not be read; the turn end is said at a later look: {error:#}"),
+    };
+    let Some(seen) = seen_of(db, checks, run, task, key, from, failed).await else { return };
+    match journal(seen).await {
+        Ok(journal_id) => {
+            let acknowledged = sqlx::query("UPDATE codex_turn_outbox SET journal_id = ?, acknowledged_at = ? WHERE run_id = ? AND said_count <= ? AND acknowledged_at IS NULL")
+                .bind(journal_id)
+                .bind(crate::native::db::now())
+                .bind(run)
+                .bind(key)
+                .execute(db.pool())
+                .await;
+            if let Err(error) = acknowledged {
+                tracing::warn!(run, key, "a journaled Codex turn end could not be acknowledged; the replay finds it covered: {error:#}");
+            }
+        }
+        Err(error) => tracing::warn!(run, key, "a Codex turn end could not be journaled; it is replayed at the next look: {error:#}"),
+    }
+}
+
+/// What the watcher replays at each look ([`Watcher::replaying`]): the
+/// Codex outbox ([`replay_outbox`]). `None` when the app named no journal.
+#[cfg(unix)]
+pub(crate) fn replay_by(db: NativeDb, journal: Option<Journal>, checks: crate::native::followups::ApiChecks) -> Option<crate::native::watch::Replay> {
+    let journal = journal?;
+    Some(Arc::new(move || {
+        let (db, journal, checks) = (db.clone(), journal.clone(), checks.clone());
+        Box::pin(async move { replay_outbox(&db, &journal, &checks).await })
+    }))
+}
+
+/// Replay the Codex outbox, over every run, ended ones included: the turn
+/// ends of a run that has ended and were never said are said now (no hold
+/// waits on it); every key said and not acknowledged is asked of the journal
+/// again, oldest first (a delivery receipt that already covers it answers
+/// at once, with no new row). Those of a live run not said yet stay with
+/// the telling and its hold.
+#[cfg(unix)]
+pub(crate) async fn replay_outbox(db: &NativeDb, journal: &Journal, checks: &crate::native::followups::ApiChecks) {
+    let ended: Result<Vec<i64>, _> = sqlx::query_scalar(
+        "SELECT DISTINCT o.run_id FROM codex_turn_outbox o JOIN runs r ON r.id = o.run_id WHERE o.said_count IS NULL AND r.ended_at IS NOT NULL ORDER BY o.run_id",
+    )
+    .fetch_all(db.pool())
+    .await;
+    for run in ended.unwrap_or_else(|error| {
+        tracing::warn!("the Codex outbox could not be read: {error:#}");
+        vec![]
+    }) {
+        say_codex(db, journal, checks, run).await;
+    }
+    type Open = (i64, i64, i64, Option<String>);
+    let open: Result<Vec<Open>, _> = sqlx::query_as(
+        "SELECT o.run_id, r.task_id, o.said_count, CASE WHEN r.failed_turn_at IS NOT NULL THEN COALESCE(r.failed_turn_error, 'unknown') END
+           FROM codex_turn_outbox o JOIN runs r ON r.id = o.run_id
+          WHERE o.acknowledged_at IS NULL AND o.said_count IS NOT NULL
+          GROUP BY o.run_id, o.said_count ORDER BY o.run_id, o.said_count",
+    )
+    .fetch_all(db.pool())
+    .await;
+    for (run, task, key, failed) in open.unwrap_or_else(|error| {
+        tracing::warn!("the Codex outbox could not be read: {error:#}");
+        vec![]
+    }) {
+        journal_codex(db, journal, checks, run, task, key, failed).await;
+    }
 }
 
 /// The project a task belongs to. `None` when that cannot be told: whoever
@@ -1463,6 +1628,7 @@ mod tests {
                 // No long wait for a client that does not leave.
                 view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
                 turn_ends: None,
+                journal: None,
                 api_answers: None,
                 codex: None,
             }
@@ -1757,9 +1923,9 @@ mod tests {
         let w = World::new();
         let area = w.up().await;
         w.a_running_task(&area).await;
-        assert!(counted_by(area.db.clone(), None, area.follow_ups.api_checks().clone()).is_none());
+        assert!(counted_by(area.db.clone(), None, None, area.follow_ups.api_checks().clone()).is_none());
         let (also, sink) = listening();
-        let counted = counted_by(area.db.clone(), Some(sink), area.follow_ups.api_checks().clone()).expect("somebody is told");
+        let counted = counted_by(area.db.clone(), Some(sink), None, area.follow_ups.api_checks().clone()).expect("somebody is told");
         counted(1).await;
         counted(7).await;
         assert_eq!(*also.lock().unwrap(), [], "a run with no turn end, or no run at all, was said");

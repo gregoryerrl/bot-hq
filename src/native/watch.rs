@@ -104,6 +104,9 @@ use crate::native::rest;
 use crate::native::runner::{list_caught_up, own_worktree_seen, same_place, Runner, State, NAME_OPENS};
 use crate::native::transcript::{Facts, Follow, Look, Question, LOOK_BYTES};
 
+/// What a look replays ([`Watcher::replaying`]).
+pub type Replay = std::sync::Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 /// Something a look found changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -564,6 +567,8 @@ pub struct Watcher {
     /// Who is told that a turn's end was counted on a run from its record,
     /// as the hook's server tells them of one a hook reported.
     counted: Option<Counted>,
+    /// What is replayed at each look: the Codex outbox's turn ends the journal has not acknowledged ([`Self::replaying`]).
+    replay: Option<Replay>,
     /// The runs a turn of which a look found ended, until a look hands them
     /// on to be done ([`ToDo::keeps`]): a look that failed half-way loses none.
     turn_ended: std::sync::Mutex<std::collections::BTreeSet<i64>>,
@@ -596,13 +601,21 @@ impl Watcher {
     pub fn new(db: NativeDb, claude: Arc<dyn ClaudeCli>, runner: Arc<Runner>, follow_ups: FollowUps, projects_dir: PathBuf) -> Self {
         let (changes, _) = broadcast::channel(256);
         let kept = Kept { looks: 0, list_readable: None, turn_ends: follow_ups.turn_ends(), records: HashMap::new(), doubts: HashMap::new() };
-        Self { db, claude, runner, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept), tried: Default::default(), flight: Default::default(), health: Default::default(), counted: None, turn_ended: Default::default() }
+        Self { db, claude, runner, follow_ups, projects_dir, pace: Pace::default(), changes, kept: tokio::sync::Mutex::new(kept), tried: Default::default(), flight: Default::default(), health: Default::default(), counted: None, replay: None, turn_ended: Default::default() }
     }
 
     /// Who is told when a turn's end that no hook reported was counted on a
     /// run from its session's record.
     pub fn telling(mut self, counted: Option<Counted>) -> Self {
         self.counted = counted;
+        self
+    }
+
+    /// What is replayed at each look, the first after a start included:
+    /// the Codex outbox's turn ends the journal has not acknowledged
+    /// (`area::replay_outbox`).
+    pub fn replaying(mut self, replay: Option<Replay>) -> Self {
+        self.replay = replay;
         self
     }
 
@@ -719,6 +732,10 @@ impl Watcher {
         let (mut changes, mut to_do) = (Vec::new(), ToDo::default());
         // A Codex worker's runs are observed through their daemons, not the list.
         let codex_busy = self.observe_codex(&mut changes).await?;
+        // What the journal has not acknowledged of the Codex runs' turn ends, ended runs' too.
+        if let Some(replay) = &self.replay {
+            replay().await;
+        }
         // The runs first, then the list: see the module's words on the order.
         let runs = self.runs().await?;
         // All ended_at values use now()'s UTC representation. An unbounded duration includes every end.

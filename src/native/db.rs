@@ -636,7 +636,7 @@ CREATE TABLE IF NOT EXISTS codex_turn_outbox (
     journal_id      INTEGER,
     acknowledged_at TEXT,
     CHECK ((said_count IS NULL) = (said_at IS NULL)),
-    CHECK (acknowledged_at IS NULL OR said_count IS NOT NULL),
+    CHECK (acknowledged_at IS NULL OR (said_count IS NOT NULL AND journal_id IS NOT NULL)),
     UNIQUE (run_id, thread_id, turn_id)
 );
 
@@ -2578,12 +2578,13 @@ CREATE TABLE IF NOT EXISTS driver_requests (
             .unwrap()
             .last_insert_rowid();
         let row = |turn: &'static str, count: i64, said: Option<i64>, said_at: Option<&'static str>, acked: Option<&'static str>| {
-            sqlx::query("INSERT INTO codex_turn_outbox (run_id, thread_id, turn_id, count, created_at, said_count, said_at, acknowledged_at) VALUES (?, 't', ?, ?, 'now', ?, ?, ?)")
+            sqlx::query("INSERT INTO codex_turn_outbox (run_id, thread_id, turn_id, count, created_at, said_count, said_at, journal_id, acknowledged_at) VALUES (?, 't', ?, ?, 'now', ?, ?, ?, ?)")
                 .bind(run)
                 .bind(turn)
                 .bind(count)
                 .bind(said)
                 .bind(said_at)
+                .bind(acked.map(|_| 41_i64))
                 .bind(acked)
         };
         row("u1", 1, None, None, None).execute(db.pool()).await.unwrap();
@@ -2593,6 +2594,9 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert!(row("u4", 4, Some(4), None, None).execute(db.pool()).await.is_err(), "said with no time");
         assert!(row("u5", 5, None, None, Some("now")).execute(db.pool()).await.is_err(), "acknowledged unsaid");
         row("u6", 6, Some(7), Some("now"), Some("now")).execute(db.pool()).await.unwrap();
+        // An acknowledgement names the journal row that holds it: one without would drop the turn end from every replay.
+        let unnamed = sqlx::query("INSERT INTO codex_turn_outbox (run_id, thread_id, turn_id, count, created_at, said_count, said_at, acknowledged_at) VALUES (?, 't', 'u7', 7, 'now', 7, 'now', 'now')");
+        assert!(unnamed.bind(run).execute(db.pool()).await.is_err(), "acknowledged with no journal row");
 
         let commit = |state: &'static str, by: &'static str| {
             sqlx::query("INSERT INTO codex_commits (run_id, requested_by, message, branch, state, started_at) VALUES (?, ?, 'm', 'bhq/x', ?, 'now')").bind(run).bind(by).bind(state)

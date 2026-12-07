@@ -1099,6 +1099,7 @@ mod chain {
             watch_pace: watch::Pace { look: Duration::from_millis(5), quiet: Duration::from_millis(5), ..watch::Pace::default() },
             view_pace: view::Pace { leave: Duration::from_millis(100), end: Duration::from_millis(200), retry: Duration::from_millis(50) },
             turn_ends: None,
+            journal: None,
             api_answers: None,
             codex,
         };

@@ -7970,6 +7970,106 @@ mod tests {
         assert_eq!(daemons.daemon.calls_of("thread/resume"), resumes + 1);
     }
 
+    /// A journal for the outbox tests: what it was asked, in order, and
+    /// whether it answers with a row's id or fails.
+    #[derive(Clone, Default)]
+    struct FakeJournal {
+        asked: Arc<std::sync::Mutex<Vec<(i64, i64)>>>,
+        failing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FakeJournal {
+        fn journal(&self) -> crate::native::area::Journal {
+            let me = self.clone();
+            Arc::new(move |seen: crate::native::area::TurnEndSeen| {
+                let me = me.clone();
+                Box::pin(async move {
+                    let mut asked = me.asked.lock().unwrap();
+                    asked.push((seen.from, seen.count));
+                    if me.failing.load(Ordering::SeqCst) {
+                        anyhow::bail!("the journal refused, as the test asked");
+                    }
+                    Ok(1000 + asked.len() as i64)
+                })
+            })
+        }
+
+        fn asked(&self) -> Vec<(i64, i64)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    /// A Codex run's counted turn end is a durable outbox row from the
+    /// counting transaction on; it is acknowledged only by the journal's
+    /// answer, and what the journal did not answer is asked again at every
+    /// look (a later saying names the turn ends an earlier failed one left
+    /// out); acknowledged, nothing is asked again, by this watcher or the
+    /// next app's. An ended run's turn ends never said are said by the
+    /// replay.
+    #[tokio::test]
+    async fn a_codex_turn_end_is_acknowledged_only_by_the_journal_and_replayed_until_it_is() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let runner = Arc::new(codex_runner(&w, &daemons));
+        assert_eq!(runner.start_selected(w.task, "Do it.", Actor::Controller, saved_selection(), None).await.unwrap().code, "started");
+        let thread = w.one::<String>("SELECT thread_id FROM codex_runs").await;
+        let run: i64 = w.one("SELECT run_id FROM codex_runs").await;
+        let journal = FakeJournal::default();
+        let watching = |journal: &FakeJournal| {
+            let checks = w.queue.api_checks().clone();
+            crate::native::watch::Watcher::new(w.db.clone(), w.fake.clone(), runner.clone(), w.queue.clone(), w.path("records"))
+                .telling(crate::native::area::counted_by(w.db.clone(), None, Some(journal.journal()), checks.clone()))
+                .replaying(crate::native::area::replay_by(w.db.clone(), Some(journal.journal()), checks))
+        };
+        let watcher = watching(&journal);
+        type Outbox = Vec<(i64, Option<i64>, Option<i64>, bool)>;
+        let outbox = || async {
+            sqlx::query_as::<_, (i64, Option<i64>, Option<i64>, bool)>("SELECT count, said_count, journal_id, acknowledged_at IS NOT NULL FROM codex_turn_outbox WHERE run_id = ? ORDER BY count")
+                .bind(run)
+                .fetch_all(w.db.pool())
+                .await
+                .unwrap()
+        };
+
+        // The journal fails: the turn end is counted and said, and stays unacknowledged; each look asks again.
+        journal.failing.store(true, Ordering::SeqCst);
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        let o: Outbox = outbox().await;
+        assert_eq!(o, [(1, Some(1), None, false)]);
+        let asked = journal.asked().len();
+        assert!(asked >= 1);
+        watcher.tick().await.unwrap();
+        assert!(journal.asked().len() > asked, "not asked again at the next look");
+        assert_eq!(journal.asked().iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>(), [&(1, 1)]);
+
+        // A second turn ends while the first is still unanswered: its saying covers both.
+        let (_, sent) = runner.follow_up(w.task, "And more.", Actor::User).await.unwrap();
+        assert_eq!(sent.code, "delivered", "{sent:?}");
+        daemons.daemon.end_turn(&thread, "completed");
+        watcher.tick().await.unwrap();
+        assert!(journal.asked().contains(&(1, 2)), "the second saying did not name the turn end the first left out: {:?}", journal.asked());
+        assert_eq!(outbox().await, [(1, Some(1), None, false), (2, Some(2), None, false)]);
+
+        // The journal answers: every said key is acknowledged with the row that holds it.
+        journal.failing.store(false, Ordering::SeqCst);
+        watcher.tick().await.unwrap();
+        let o = outbox().await;
+        assert!(o.iter().all(|(_, _, id, acked)| *acked && id.is_some()), "{o:?}");
+        let asked = journal.asked().len();
+        watcher.tick().await.unwrap();
+        watching(&journal).tick().await.unwrap();
+        assert_eq!(journal.asked().len(), asked, "an acknowledged turn end was asked again");
+
+        // The run ends with a turn end counted and never said: the replay says it.
+        sqlx::query("UPDATE runs SET turn_ends = 3, ended_at = 'then' WHERE id = ?").bind(run).execute(w.db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO codex_turn_outbox (run_id, thread_id, turn_id, count, created_at) VALUES (?, ?, 'tu-late', 3, 'then')").bind(run).bind(&thread).execute(w.db.pool()).await.unwrap();
+        watching(&journal).tick().await.unwrap();
+        assert_eq!(journal.asked().last(), Some(&(3, 3)));
+        assert_eq!(outbox().await.last(), Some(&(3, Some(3), Some(1000 + journal.asked().len() as i64), true)));
+        assert_eq!(w.one::<i64>("SELECT told_turn_ends FROM runs").await, 3);
+    }
+
     /// Stop holds the task, interrupts the exact turn, ends the listed
     /// terminals and sees the run quiet; one not seen quiet is unknown.
     #[tokio::test]

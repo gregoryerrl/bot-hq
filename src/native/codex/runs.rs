@@ -449,6 +449,15 @@ impl Worker<'_> {
                     .bind(run)
                     .fetch_one(&mut *counting)
                     .await?;
+                // And in the outbox, in the same transaction: said and acknowledged through the journal.
+                sqlx::query("INSERT INTO codex_turn_outbox (run_id, thread_id, turn_id, count, created_at) VALUES (?, ?, ?, ?, ?)")
+                    .bind(run)
+                    .bind(&thread)
+                    .bind(&turn.id)
+                    .bind(count)
+                    .bind(&at)
+                    .execute(&mut *counting)
+                    .await?;
                 counted.push(CountedTurn { turn: turn.id.clone(), status, count });
             }
         }
@@ -538,6 +547,12 @@ impl Worker<'_> {
         if row.rested_at.is_some() {
             return Ok(Ok(()));
         }
+        // A removal under way, or a run ended: the worktree the caller proved may be going.
+        let (removal, ended): (Option<String>, bool) =
+            sqlx::query_as("SELECT c.removal, r.ended_at IS NOT NULL FROM codex_runs c JOIN runs r ON r.id = c.run_id WHERE c.run_id = ?").bind(run).fetch_one(self.db.pool()).await?;
+        if removal.is_some() || ended {
+            return Ok(Err("the run has ended, or its removal is under way".into()));
+        }
         if let Some(doubt) = &row.cleanup_doubt {
             return Ok(Err(format!("a doubt about the run stands: {doubt}")));
         }
@@ -592,7 +607,8 @@ impl Worker<'_> {
         let at = now();
         let written = sqlx::query(
             "UPDATE codex_runs SET rested_at = ?, unsubscribed_at = CASE WHEN ? THEN ? END
-              WHERE run_id = ? AND rested_at IS NULL AND cleanup_doubt IS NULL AND active_turn IS NULL AND dispatch_state IN ('none', 'accepted') AND daemon_generation = ?",
+              WHERE run_id = ? AND rested_at IS NULL AND cleanup_doubt IS NULL AND active_turn IS NULL AND dispatch_state IN ('none', 'accepted') AND daemon_generation = ?
+                AND removal IS NULL AND run_id IN (SELECT id FROM runs WHERE ended_at IS NULL)",
         )
         .bind(&at)
         .bind(let_go)
@@ -1259,6 +1275,17 @@ mod tests {
         let calls = w.daemon.with(|s| s.calls.len());
         w.worker().prove_unloaded_rest(11, Path::new(WT)).await.unwrap().unwrap();
         assert_eq!(w.daemon.with(|s| s.calls.len()), calls);
+
+        // A removal under way: refused before any resume, its worktree may be going.
+        let w = World::new().await;
+        let thread = w.started().await;
+        w.worker().dispatch(11, &thread, "brief-1", "x", None).await.unwrap();
+        w.daemon.end_turn(&thread, "completed");
+        unloaded(&w, &thread);
+        w.worker().observe(11).await.unwrap();
+        sqlx::query("UPDATE codex_runs SET removal = 'worktree_removing' WHERE run_id = 11").execute(w.db.pool()).await.unwrap();
+        assert!(w.worker().prove_unloaded_rest(11, Path::new(WT)).await.unwrap().unwrap_err().contains("removal"));
+        assert_eq!((w.daemon.calls_of("thread/resume"), w.field("rested_at").await), (0, None));
 
         // A turn on record not seen ended: refused before any resume.
         let w = World::new().await;
