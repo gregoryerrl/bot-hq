@@ -246,6 +246,36 @@ pub fn own_clone(native_dir: &Path, repo: &Path) -> std::result::Result<(), Refu
             return Err(not(format!("its `.git/{borrowed}` would read history from somewhere else")));
         }
     }
+    local_store(&own_git.join("objects")).map_err(not)?;
+    Ok(())
+}
+
+/// Whether the object store at `objects` is the clone's own: a real folder
+/// with no link anywhere in it (a linked fan-out or pack folder, or a
+/// linked object or pack, would have git read another repository's store).
+fn local_store(objects: &Path) -> std::result::Result<(), String> {
+    let mut folders = vec![objects.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(folder) = folders.pop() {
+        let meta = std::fs::symlink_metadata(&folder).map_err(|e| format!("reading {}: {e}", folder.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("its object store has {} as a link or not a folder", folder.display()));
+        }
+        for entry in std::fs::read_dir(&folder).map_err(|e| format!("reading {}: {e}", folder.display()))? {
+            let entry = entry.map_err(|e| format!("reading {}: {e}", folder.display()))?;
+            seen += 1;
+            if seen > 4 * MAX_FILES {
+                return Err("its object store holds more entries than a review reads through".into());
+            }
+            let kind = entry.file_type().map_err(|e| format!("reading {}: {e}", entry.path().display()))?;
+            if kind.is_symlink() {
+                return Err(format!("its object store links {} elsewhere", entry.path().display()));
+            }
+            if kind.is_dir() {
+                folders.push(entry.path());
+            }
+        }
+    }
     Ok(())
 }
 

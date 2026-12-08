@@ -236,9 +236,10 @@ impl Bench {
         let sha = request_sha256("pilot", &request.target, "row", Some("low"), prior, 600);
         let prior = self.reviews.prior("pilot", prior).await.unwrap();
         let accepted = self.reviews.accept(&request, &pinned, &sha).await.unwrap();
-        self.reviews.dispatch(accepted.review, &self.repo, &prior).await.unwrap();
-        let thread = self.field(accepted.review, "thread_id").await.unwrap_or_default();
-        (accepted.review, thread)
+        let review = accepted.review;
+        self.reviews.dispatch(accepted, &self.repo, &prior).await.unwrap();
+        let thread = self.field(review, "thread_id").await.unwrap_or_default();
+        (review, thread)
     }
 
     async fn field(&self, review: i64, column: &str) -> Option<String> {
@@ -326,8 +327,8 @@ async fn the_same_request_is_one_review_and_its_id_with_another_request_is_refus
     let request = b.request("q1");
     let pinned = pin(&b.db, &b.repo, "pilot", &request.target).await.unwrap();
     let sha = request_sha256("pilot", &request.target, "row", Some("low"), None, 600);
-    let first = b.reviews.accept(&request, &pinned, &sha).await.unwrap();
-    assert_eq!(b.reviews.accept(&request, &pinned, &sha).await.unwrap(), life::Accepted { review: first.review, again: true });
+    let first = b.reviews.accept(&request, &pinned, &sha).await.unwrap().accepted();
+    assert_eq!(b.reviews.accept(&request, &pinned, &sha).await.unwrap().accepted(), life::Accepted { review: first.review, again: true });
     let other = request_sha256("pilot", &request.target, "row", Some("high"), None, 600);
     assert_eq!(b.reviews.accept(&request, &pinned, &other).await.unwrap_err().0, "request_id_reused");
 }
@@ -354,7 +355,11 @@ async fn after_a_restart_what_was_not_sent_ends_and_what_runs_is_watched_and_an_
     let queued = {
         let request = b.request("q2");
         let pinned = pin(&b.db, &b.repo, "pilot", &request.target).await.unwrap();
-        b.reviews.accept(&request, &pinned, "h").await.unwrap().review
+        // Accepted, and bot-hq stopped before anything settled it: its guard never ran.
+        let taken = b.reviews.accept(&request, &pinned, "h").await.unwrap();
+        let review = taken.review;
+        std::mem::forget(taken);
+        review
     };
     b.refuse_tell.store(true, std::sync::atomic::Ordering::SeqCst);
     // A second bring-up of the area: its own watch over the same records.
@@ -566,8 +571,9 @@ async fn a_stop_written_before_a_restart_is_asked_again_by_the_exact_turn() {
     let first = Arc::new(Reviews { db: b.db.clone(), daemons: b.fake.clone(), root: b.reviews.root.clone(), every: Duration::from_secs(3600), tell: b.reviews.tell.clone() });
     let request = b.request("q1");
     let pinned = pin(&b.db, &b.repo, "pilot", &request.target).await.unwrap();
-    let review = first.accept(&request, &pinned, "h1").await.unwrap().review;
-    first.dispatch(review, &b.repo, &[]).await.unwrap();
+    let taken = first.accept(&request, &pinned, "h1").await.unwrap();
+    let review = taken.review;
+    first.dispatch(taken, &b.repo, &[]).await.unwrap();
     let thread = b.field(review, "thread_id").await.unwrap();
     let turn = b.fake.daemon.thread(&thread).turns[0].id.clone();
     // bot-hq stopped between writing the stop and sending it.
@@ -596,7 +602,7 @@ async fn a_dispatch_dropped_part_way_is_settled_without_a_restart_and_never_sent
     let accepted = b.reviews.accept(&request, &pinned, "h1").await.unwrap();
     let reviews = b.reviews.clone();
     let (repo, review) = (b.repo.clone(), accepted.review);
-    let call = tokio::spawn(async move { reviews.dispatch(review, &repo, &[]).await });
+    let call = tokio::spawn(async move { reviews.dispatch(accepted, &repo, &[]).await });
     reached.notified().await;
     call.abort();
     assert!(call.await.unwrap_err().is_cancelled());
@@ -611,7 +617,7 @@ async fn a_dispatch_dropped_part_way_is_settled_without_a_restart_and_never_sent
     let accepted = b.reviews.accept(&request, &pinned, "h2").await.unwrap();
     let reviews = b.reviews.clone();
     let (repo, review) = (b.repo.clone(), accepted.review);
-    let call = tokio::spawn(async move { reviews.dispatch(review, &repo, &[]).await });
+    let call = tokio::spawn(async move { reviews.dispatch(accepted, &repo, &[]).await });
     reached.notified().await;
     call.abort();
     let _ = call.await;
@@ -634,4 +640,98 @@ async fn a_turn_started_by_an_answer_without_its_id_is_found_by_its_tag() {
     b.fake.daemon.answer_turn(&thread, "completed", &answer(vec![], vec![]));
     assert_eq!(b.ended(review).await, "completed");
     assert_eq!(b.fake.daemon.calls_of("turn/start"), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_clone_whose_object_store_is_linked_elsewhere_is_refused() {
+    let (_native, root, clone) = native_with_clone();
+    let (elsewhere, _, _) = repo();
+    let objects = clone.join(".git/objects");
+    // The whole store a link to another repository's.
+    std::fs::rename(&objects, clone.join(".git/objects-own")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join(".git/objects"), &objects).unwrap();
+    let refused = own_clone(&root, &clone).unwrap_err();
+    assert!(refused.0 == "review_no_clone" && refused.1.contains("object store"), "{refused:?}");
+    std::fs::remove_file(&objects).unwrap();
+    std::fs::rename(clone.join(".git/objects-own"), &objects).unwrap();
+    own_clone(&root, &clone).unwrap();
+    // Its pack folder, or one object, a link.
+    let pack = objects.join("pack");
+    std::fs::rename(&pack, objects.join("pack-own")).unwrap();
+    std::os::unix::fs::symlink(objects.join("pack-own"), &pack).unwrap();
+    assert_eq!(own_clone(&root, &clone).unwrap_err().0, "review_no_clone");
+    std::fs::remove_file(&pack).unwrap();
+    std::fs::rename(objects.join("pack-own"), &pack).unwrap();
+    std::fs::create_dir_all(objects.join("ab")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join(".git/HEAD"), objects.join("ab/cdef")).unwrap();
+    assert_eq!(own_clone(&root, &clone).unwrap_err().0, "review_no_clone");
+}
+
+#[tokio::test]
+async fn a_review_accepted_by_a_call_cancelled_at_any_point_is_never_left_queued() {
+    let b = Bench::new().await;
+    // A database on disk: an in-memory one lives in its one connection, which a cancelled query may close.
+    let dir = tempfile::tempdir().unwrap();
+    let db = NativeDb::open(&dir.path().join("native/native.db")).await.unwrap();
+    let reviews = Arc::new(Reviews { db: db.clone(), daemons: b.fake.clone(), root: b.reviews.root.clone(), every: Duration::from_millis(20), tell: None });
+    let pinned = pin(&b.db, &b.repo, "pilot", &b.request("x").target).await.unwrap();
+    for n in 0..24 {
+        let (reviews, request, pinned) = (reviews.clone(), b.request(&format!("c{n}")), pinned.clone());
+        let call = tokio::spawn(async move {
+            let taken = reviews.accept(&request, &pinned, "h").await;
+            // Cancelled before the answer is used: the guard it carries goes with it.
+            std::future::pending::<()>().await;
+            drop(taken);
+        });
+        // Cancelled at a moment of its own each time: before the lookup, during it, during the
+        // write, after the write and before its answer is read, after that.
+        tokio::time::sleep(Duration::from_micros(500 * n)).await;
+        call.abort();
+        let _ = call.await;
+    }
+    let left = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM reviews WHERE ended_at IS NULL").fetch_one(db.pool()).await.unwrap() };
+    for _ in 0..100 {
+        if left().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(left().await, 0, "an accepted review was left open with nothing to settle it");
+    let written: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reviews").fetch_one(db.pool()).await.unwrap();
+    let settled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reviews WHERE because = 'dispatch_lost'").fetch_one(db.pool()).await.unwrap();
+    assert_eq!(written, settled, "every review written was settled");
+    assert!(written > 0, "no cancellation came after the write: the case was not reached");
+}
+
+#[tokio::test]
+async fn a_recorded_turn_the_listing_does_not_show_is_stopped_by_its_id_and_ended_unobserved() {
+    let b = Bench::new().await;
+    let (review, _) = b.start("q1", None).await;
+    let past = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    sqlx::query("UPDATE reviews SET turn_id = 'tu-gone', deadline_at = ? WHERE id = ?").bind(&past).bind(review).execute(b.db.pool()).await.unwrap();
+    assert!(!b.reviews.look(review).await.unwrap());
+    assert_eq!((b.field(review, "state").await.as_deref(), b.field(review, "because").await.as_deref()), (Some("stopping"), Some("deadline")));
+    let asked = b.fake.daemon.with(|s| s.calls.iter().any(|(m, p)| m == "turn/interrupt" && p["turnId"] == "tu-gone"));
+    assert!(asked, "the recorded turn was not asked to stop");
+    sqlx::query("UPDATE reviews SET deadline_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").bind(review).execute(b.db.pool()).await.unwrap();
+    assert_eq!(b.ended(review).await, "interrupted");
+    assert_eq!(b.field(review, "because").await.as_deref(), Some("unobservable"));
+    assert!(b.fake.daemon.with(|s| s.archived.is_empty()), "archived on the assumption that it stopped");
+}
+
+#[tokio::test]
+async fn a_turn_stopped_at_its_deadline_that_completes_after_is_timed_out_and_never_judged() {
+    let b = Bench::new().await;
+    let (review, thread) = b.start("q1", None).await;
+    b.fake.daemon.with(|s| s.stubborn = true);
+    sqlx::query("UPDATE reviews SET deadline_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").bind(review).execute(b.db.pool()).await.unwrap();
+    assert!(!b.reviews.look(review).await.unwrap());
+    assert_eq!(b.field(review, "because").await.as_deref(), Some("deadline"));
+    b.fake.daemon.with(|s| s.stubborn = false);
+    b.fake.daemon.answer_turn(&thread, "completed", &answer(vec![finding("a.txt", "head", 5, 5)], vec![]));
+    assert_eq!(b.ended(review).await, "timed_out");
+    assert_eq!((b.field(review, "because").await.as_deref(), b.field(review, "findings").await), (Some("deadline"), None));
+    assert!(b.field(review, "raw").await.unwrap().contains("a.txt"), "the late answer is kept to read");
+    assert!(b.field(review, "snapshot_path").await.is_some());
 }

@@ -101,14 +101,13 @@ impl Runner {
             prior_review_id: ask.prior_review_id,
             deadline_secs: deadline,
         };
-        let accepted = match reviews.accept(&request, &pinned, &sha).await {
-            Ok(accepted) => accepted,
+        let taken = match reviews.accept(&request, &pinned, &sha).await {
+            Ok(taken) => taken,
             Err(refused) => return Ok(Err(refused)),
         };
-        // No wait between the two: the dispatch arms its settling guard first.
-        if !accepted.again {
-            reviews.dispatch(accepted.review, &repo, &prior).await?;
-        }
+        // The accepted review carries its settling guard into the dispatch.
+        let accepted = taken.accepted();
+        reviews.dispatch(taken, &repo, &prior).await?;
         Ok(Ok(accepted))
     }
 

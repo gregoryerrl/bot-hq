@@ -53,6 +53,32 @@ pub struct Accepted {
     pub again: bool,
 }
 
+/// An accepted review as [`Reviews::accept`] hands it over: with the guard
+/// that settles a new one ([`Reviews::settle`]) if it is dropped before
+/// [`Reviews::dispatch`] takes it, whatever drops it (a caller cancelled
+/// while the row was being written, or the answer never read).
+pub struct Taken {
+    pub review: i64,
+    pub again: bool,
+    settle: Settle,
+}
+
+impl std::fmt::Debug for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Taken").field("review", &self.review).field("again", &self.again).finish()
+    }
+}
+
+impl Taken {
+    fn again(review: i64) -> Self {
+        Self { review, again: true, settle: Settle { reviews: None, review } }
+    }
+
+    pub fn accepted(&self) -> Accepted {
+        Accepted { review: self.review, again: self.again }
+    }
+}
+
 pub struct Reviews {
     pub db: NativeDb,
     pub daemons: Arc<dyn Daemons>,
@@ -98,6 +124,7 @@ struct Row {
     created_at: String,
     deadline_at: Option<String>,
     stop_asked_at: Option<String>,
+    because: Option<String>,
 }
 
 /// Whether a review's thread was seen at rest ([`Reviews::quiet`]).
@@ -123,7 +150,7 @@ impl Drop for Settle {
 impl Reviews {
     async fn row(&self, review: i64) -> Result<Row> {
         sqlx::query_as(
-            "SELECT id, target, model, home, effort, state, snapshot_path, snapshot_sha256, daemon_generation, thread_id, turn_id, created_at, deadline_at, stop_asked_at
+            "SELECT id, target, model, home, effort, state, snapshot_path, snapshot_sha256, daemon_generation, thread_id, turn_id, created_at, deadline_at, stop_asked_at, because
                FROM reviews WHERE id = ?",
         )
         .bind(review)
@@ -175,36 +202,51 @@ impl Reviews {
     /// Accept a request: the review it made before when this request id
     /// has one (the same request, or refused), else a new review, pinned
     /// now. Nothing is sent to a model here.
-    pub async fn accept(&self, request: &Request, pinned: &Pinned, sha: &str) -> std::result::Result<Accepted, Refusal> {
+    ///
+    /// A new row is written in a task of its own, which hands it back
+    /// holding its settling guard: dropped with that answer, the guard
+    /// settles the review, so a caller cancelled at any point after the
+    /// write (the row committed and its id not yet read included) leaves no
+    /// review queued until a restart.
+    pub async fn accept(self: &Arc<Self>, request: &Request, pinned: &Pinned, sha: &str) -> std::result::Result<Taken, Refusal> {
         if let Some(found) = self.known(&request.project, &request.request_id, sha).await? {
-            return Ok(found);
+            return Ok(Taken::again(found.review));
         }
-        let inserted = sqlx::query(
-            "INSERT INTO reviews (project, request_id, request_sha256, requested_by, target, model_row, model, home, effort, prior_review_id, state, deadline_secs, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
-        )
-        .bind(&request.project)
-        .bind(&request.request_id)
-        .bind(sha)
-        .bind(request.requested_by)
-        .bind(serde_json::to_string(pinned).unwrap_or_default())
-        .bind(&request.model_row)
-        .bind(&request.model)
-        .bind(request.home.to_string_lossy().as_ref())
-        .bind(&request.effort)
-        .bind(request.prior_review_id)
-        .bind(i64::from(request.deadline_secs))
-        .bind(now())
-        .execute(self.db.pool())
-        .await;
-        match inserted {
-            Ok(done) => Ok(Accepted { review: done.last_insert_rowid(), again: false }),
-            // A request with the same id that came in between.
-            Err(e) if e.as_database_error().is_some_and(|d| d.is_unique_violation()) => {
-                self.known(&request.project, &request.request_id, sha).await?.ok_or_else(|| ("review_failed", "a request id was taken and then not found".into()))
+        let (reviews, request, target, sha) = (Arc::clone(self), request.clone(), serde_json::to_string(pinned).unwrap_or_default(), sha.to_string());
+        let written = tokio::spawn(async move {
+            let inserted = sqlx::query(
+                "INSERT INTO reviews (project, request_id, request_sha256, requested_by, target, model_row, model, home, effort, prior_review_id, state, deadline_secs, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+            )
+            .bind(&request.project)
+            .bind(&request.request_id)
+            .bind(&sha)
+            .bind(request.requested_by)
+            .bind(&target)
+            .bind(&request.model_row)
+            .bind(&request.model)
+            .bind(request.home.to_string_lossy().as_ref())
+            .bind(&request.effort)
+            .bind(request.prior_review_id)
+            .bind(i64::from(request.deadline_secs))
+            .bind(now())
+            .execute(reviews.db.pool())
+            .await;
+            match inserted {
+                Ok(done) => {
+                    let review = done.last_insert_rowid();
+                    Ok(Taken { review, again: false, settle: Settle { reviews: Some(reviews), review } })
+                }
+                // A request with the same id that came in between.
+                Err(e) if e.as_database_error().is_some_and(|d| d.is_unique_violation()) => reviews
+                    .known(&request.project, &request.request_id, &sha)
+                    .await?
+                    .map(|found| Taken::again(found.review))
+                    .ok_or_else(|| ("review_failed", "a request id was taken and then not found".into())),
+                Err(e) => Err(("review_failed", format!("{e:#}"))),
             }
-            Err(e) => Err(("review_failed", format!("{e:#}"))),
-        }
+        });
+        written.await.map_err(|e| ("review_failed", format!("{e:#}")))?
     }
 
     /// Prepare and dispatch an accepted review, in the caller's task (so the
@@ -212,16 +254,18 @@ impl Reviews {
     /// then watch it in a task of its own. A review that cannot go on is
     /// ended here, with why.
     ///
-    /// Called with no wait after [`Self::accept`]: its first step arms a
-    /// guard, so a review is settled ([`Self::settle`]) whatever becomes of
+    /// It takes over [`Self::accept`]'s guard, so a review is settled ([`Self::settle`]) whatever becomes of
     /// this call: an error after acceptance, or a caller that is dropped
     /// part way (an `app_control` call cancelled), leaves no review stranded
     /// until a restart.
-    pub async fn dispatch(self: &Arc<Self>, review: i64, repo: &Path, prior: &[Prior]) -> Result<()> {
-        let mut guard = Settle { reviews: Some(Arc::clone(self)), review };
+    pub async fn dispatch(self: &Arc<Self>, taken: Taken, repo: &Path, prior: &[Prior]) -> Result<()> {
+        let Taken { review, again, mut settle } = taken;
+        if again {
+            return Ok(());
+        }
         let sent = self.send(review, repo, prior).await;
         if sent.is_ok() {
-            guard.reviews = None;
+            settle.reviews = None;
         }
         sent
     }
@@ -406,8 +450,28 @@ impl Reviews {
         };
         let late = row.deadline_at.as_deref().is_some_and(|at| secs_since(at) >= 0);
         let Some(turn) = turn else {
+            // A turn on record that the listing does not show: stopped by its recorded id at the
+            // deadline, and past the deadline's grace ended unobserved (its folder kept, never
+            // delivered, its thread not archived on the assumption that it stopped).
+            if let Some(recorded) = row.turn_id.as_deref() {
+                if !late {
+                    return Ok(false);
+                }
+                if unseen_too_long {
+                    self.end(review, "interrupted", Some("unobservable"), Some(&format!("turn {recorded} was not listed by the daemon past the deadline")), None, None).await?;
+                    return Ok(true);
+                }
+                self.stop_for_deadline(&row).await?;
+                if let Err(e) = conn.call().call("turn/interrupt", protocol::turn_interrupt(&thread, recorded)).await {
+                    tracing::warn!(review, "a late review's turn could not be asked to stop: {e}");
+                }
+                if let Rest::NotYet(why) = self.quiet(&conn, &row, &thread, &turns).await {
+                    self.unquiet(&row, &why).await?;
+                }
+                return Ok(false);
+            }
             // Never taken: after a minute with nothing of it on the thread, it is not coming.
-            if row.turn_id.is_none() && secs_since(&row.created_at) > 60 {
+            if secs_since(&row.created_at) > 60 {
                 if let Rest::NotYet(why) = self.quiet(&conn, &row, &thread, &turns).await {
                     self.unquiet(&row, &why).await?;
                     return Ok(false);
@@ -424,8 +488,8 @@ impl Reviews {
             if row.state == "stopping" || late {
                 // Asked at every look, and so again after a restart: the exact turn to stop, and
                 // every command the thread lists to end. A stop not seen is said, never assumed.
-                if row.state != "stopping" {
-                    sqlx::query("UPDATE reviews SET state = 'stopping', stop_asked_at = ? WHERE id = ? AND state IN ('running','dispatching')").bind(now()).bind(review).execute(self.db.pool()).await?;
+                if late {
+                    self.stop_for_deadline(&row).await?;
                 }
                 if let Rest::NotYet(why) = self.quiet(&conn, &row, &thread, &turns).await {
                     self.unquiet(&row, &why).await?;
@@ -439,15 +503,22 @@ impl Reviews {
             self.unquiet(&row, &why).await?;
             return Ok(false);
         }
+        // A turn that was at work when the deadline stopped it is timed out, whatever it ended
+        // as since: an answer that came after the stop is kept to read, never judged or delivered.
+        let stopped_for_deadline = row.because.as_deref().is_some_and(|because| because.starts_with("deadline"));
         match turn.status {
             TurnStatus::InProgress => Ok(false),
+            _ if stopped_for_deadline => {
+                let raw = protocol::agent_text(&page, &turn.id).map(|raw| super::bounded(&raw));
+                self.end_on(&conn, &row, "timed_out", Some("deadline"), turn.error.as_deref(), None, raw.as_deref()).await?;
+                Ok(true)
+            }
             TurnStatus::Failed => {
                 self.end_on(&conn, &row, "failed", Some("turn_failed"), turn.error.as_deref(), None, None).await?;
                 Ok(true)
             }
             TurnStatus::Interrupted => {
-                let (state, because) = if late { ("timed_out", "deadline") } else { ("interrupted", "turn_interrupted") };
-                self.end_on(&conn, &row, state, Some(because), turn.error.as_deref(), None, None).await?;
+                self.end_on(&conn, &row, "interrupted", Some("turn_interrupted"), turn.error.as_deref(), None, None).await?;
                 Ok(true)
             }
             TurnStatus::Completed => {
@@ -542,6 +613,21 @@ impl Reviews {
         Err("the review's command list did not end".into())
     }
 
+    /// The deadline passed with the turn at work (or unseen): the review is
+    /// `stopping` for that reason (`because: deadline`), once, kept through
+    /// every later look and a restart.
+    async fn stop_for_deadline(&self, row: &Row) -> Result<()> {
+        sqlx::query(
+            "UPDATE reviews SET state = 'stopping', stop_asked_at = COALESCE(stop_asked_at, ?), because = COALESCE(because, 'deadline')
+              WHERE id = ? AND state IN ('dispatching','running','stopping')",
+        )
+        .bind(now())
+        .bind(row.id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
+    }
+
     /// A review whose thread is not yet at rest stays open, `stopping`, and
     /// is looked at again; past [`STOP_GRACE_SECS`] it says so
     /// (`stop_unconfirmed`, with why) and stays open: its folder is neither
@@ -551,7 +637,7 @@ impl Reviews {
         let unconfirmed = secs_since(&asked) > STOP_GRACE_SECS;
         sqlx::query(
             "UPDATE reviews SET state = 'stopping', stop_asked_at = COALESCE(stop_asked_at, ?),
-                    because = CASE WHEN ? THEN 'stop_unconfirmed' ELSE because END,
+                    because = CASE WHEN NOT ? THEN because WHEN because LIKE 'deadline%' THEN 'deadline_stop_unconfirmed' ELSE 'stop_unconfirmed' END,
                     error = CASE WHEN ? THEN ? ELSE error END
               WHERE id = ? AND state IN ('dispatching','running','stopping')",
         )

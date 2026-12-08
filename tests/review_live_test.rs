@@ -151,9 +151,10 @@ async fn fixture_review() {
             };
             let pinned = pin(&db, &repo, "live", &target).await.unwrap();
             let sha = request_sha256("live", &target, "live", Some("low"), prior, 600);
-            let review = reviews.accept(&request, &pinned, &sha).await.unwrap().review;
             let prior = reviews.prior("live", prior).await.unwrap();
-            reviews.dispatch(review, &repo, &prior).await.unwrap();
+            let taken = reviews.accept(&request, &pinned, &sha).await.unwrap();
+            let review = taken.review;
+            reviews.dispatch(taken, &repo, &prior).await.unwrap();
             let started = std::time::Instant::now();
             reviews.wait(review, 660_000).await.unwrap();
             let row: (String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) =

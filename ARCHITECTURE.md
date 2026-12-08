@@ -4276,7 +4276,8 @@ worker); no Claude reviewer and no desktop command.
   (`review::own_clone`, Part A's proof for hooks): the clone is reached from
   the native folder through real folders only, its `.git` is a folder of
   its own that git takes as its repository, top and common folder, and it
-  borrows no objects (no alternates, no grafts). Every git call drops each
+  borrows no objects (no alternates, no grafts, no link anywhere in
+  `.git/objects`). Every git call drops each
   inherited `GIT_*` variable, reads no system or user configuration,
   honours no replace object and fetches nothing (`git_command`).
 - **Pinned, then copied.** The target (`range {base, head}`, `run {task,
@@ -4316,10 +4317,17 @@ worker); no Claude reviewer and no desktop command.
   again before the thread and before the turn, in the caller's own task).
   An ending is final (`reviews_end_is_final`). Watching uses an open
   connection and never starts a daemon. At bring-up the area ends what was
-  not sent and watches the rest again (`Reviews::recover`); a dispatch whose
-  call errs or is dropped after acceptance is settled the same way at once
-  (`Reviews::settle`, armed before the first wait), and a turn whose start
-  answer was lost or malformed is found by its client id, never sent again.
+  not sent and watches the rest again (`Reviews::recover`); a review whose
+  call errs or is dropped after it was accepted is settled the same way at
+  once (`Reviews::settle`): its row is written in a task of its own that
+  hands it back holding the settling guard (`life::Taken`), so a caller
+  cancelled even between the write and reading its id leaves nothing
+  queued; a turn whose start answer was lost or malformed is found by its
+  client id, never sent again. A turn on record that the daemon does not
+  list is stopped by its recorded id at the deadline and ended `interrupted`
+  (`unobservable`, never archived) past the deadline's grace. A turn at work
+  when the deadline stopped it (`because: deadline`) ends `timed_out`
+  whatever it ends as: an answer after the stop is kept raw, never judged.
 - **At rest before it is read.** No ending is written on a daemon before
   the thread is at rest (`Reviews::quiet`): every turn not over is
   interrupted by its id and every command `thread/backgroundTerminals/list`
