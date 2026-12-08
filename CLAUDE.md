@@ -128,6 +128,9 @@ done; work is now incremental.
   from the task worktree root. Set `BOT_HQ_BIN` to the absolute path of a
   built bot-hq executable, `BOT_HQ_DATA_DIR` to the project's data directory
   (default `~/.bot-hq`), and `MSG_FILE` to the exact proposed message file.
+  (The native clone's own hooks now run the same screen automatically on
+  every `git commit` and fail closed — ARCHITECTURE.md §Native tasks; the
+  explicit run below stays the check a task records.)
 
   ```sh
   "$BOT_HQ_BIN" policy-check commit-msg --data-dir "$BOT_HQ_DATA_DIR" --project bot-hq --msg-file "$MSG_FILE"

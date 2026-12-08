@@ -3072,7 +3072,24 @@ folder; its runs are in the Context Library's notes, not here.
   `checkouts/<project>/`, and the user's own checkout is never written to. A
   checkout in which git would run a hook carrying bot-hq's managed marker is
   refused (read through git itself, so `core.hooksPath` and a template
-  count). The native checkout is never reset, cleaned, stashed or switched to
+  count). **The clone carries native commit hooks of its own**
+  (`Checkouts::arm_hooks`, 2026-12-08): `commit-msg`, `pre-commit` and
+  `pre-merge-commit` in its `.git/hooks` (one folder every `claude -w` and run
+  worktree of it shares; measured: `git rev-parse --git-path hooks` in a
+  `claude -w` worktree answers the clone's), marked `managed-by: bot-hq
+  native-check` and running the app's own program's `policy-check
+  native-commit-msg` / `native-pre-commit` for the project. They screen what
+  `task_commit` screens — the message's forbidden words, the content words in
+  every line the index adds against HEAD (raw diff, `--text`, hunk-aware), and
+  edits to committed `migrations/*.sql` — with no session and no override
+  variable, and they fail CLOSED: an error is exit 2, and the hook passes only
+  on exit 0 with the line `bot-hq native-check: passed` (an older bot-hq says
+  nothing for a subcommand it does not know). Written when the project is made
+  known, before every start and every wake/resume, and for every known
+  project as the area comes up; a hook it did not write at those names, or a
+  hooks folder outside the clone's git folder, refuses the start or wake and
+  is left as it is. No `pre-push` (a task may push its own branch); a commit
+  style is prose, not checked. The native checkout is never reset, cleaned, stashed or switched to
   another branch: `refresh` fetches, and moves the default branch only as a
   fast-forward of a clean tree that writes over no file of the checkout's
   own. **The clone commits as the user's checkout of the project does**
