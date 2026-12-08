@@ -408,6 +408,10 @@ async fn a_review_of_a_run_reads_its_branch_against_where_it_branched_from() {
 }
 
 /// A native folder holding a project's clone, made as bot-hq makes one.
+/// Unix only, as the clone proof's tests are link tests (and a reviewer
+/// runs on macOS only): on Windows the canonical temporary path is a
+/// `\\?\` one, which Git for Windows refuses as a clone's destination.
+#[cfg(unix)]
 fn native_with_clone() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let (source, _, _) = repo();
     let native = tempfile::tempdir().unwrap();
@@ -418,16 +422,14 @@ fn native_with_clone() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (native, root, clone)
 }
 
+#[cfg(unix)]
 #[test]
 fn only_the_projects_own_clone_is_read() {
     let (_native, root, clone) = native_with_clone();
     own_clone(&root, &clone).unwrap();
     // A clone reached through a link: the link's target is another repository.
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&clone, root.join("linked")).unwrap();
-        assert_eq!(own_clone(&root, &root.join("linked")).unwrap_err().0, "review_no_clone");
-    }
+    std::os::unix::fs::symlink(&clone, root.join("linked")).unwrap();
+    assert_eq!(own_clone(&root, &root.join("linked")).unwrap_err().0, "review_no_clone");
     // A `.git` that is a file leading elsewhere.
     let other = root.join("other");
     std::fs::create_dir(&other).unwrap();
