@@ -342,15 +342,17 @@ fn native_passed(code: i32) -> Result<i32> {
 }
 
 /// The native clone's commit-msg: the project's forbidden words in the
-/// message, as `task_commit` screens it. No session; every read that fails
-/// is an error (the caller refuses on it).
+/// whole message file, as `task_commit` screens its message. `#` lines are
+/// read too: git keeps them under its `whitespace` cleanup (the default for
+/// a message not edited in an editor), and a check that guessed the mode
+/// could pass a line git commits (EYES 7a86cfaf). No session; every read
+/// that fails is an error (the caller refuses on it).
 fn run_native_commit_msg(data_dir: &Path, project: Option<&str>, msg_path: &Path) -> Result<i32> {
     let project = project.ok_or_else(|| anyhow!("--project is required"))?;
     let policy = Policy::resolve(data_dir, Some(project), None)?;
     let msg = std::fs::read(msg_path).with_context(|| format!("reading the commit message file {}", msg_path.display()))?;
     let msg = String::from_utf8_lossy(&msg);
-    let cleaned: String = msg.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
-    match policy.first_forbidden_word(&cleaned) {
+    match policy.first_forbidden_word(&msg) {
         None => Ok(0),
         Some(word) => {
             eprintln!(
@@ -382,7 +384,7 @@ fn run_native_pre_commit(data_dir: &Path, project: Option<&str>, repo: &Path) ->
         Err(_) => git_strict(repo, &["hash-object", "-t", "tree", "--stdin"])?.trim().to_string(),
     };
     let status = git_strict(repo, &["diff", "--cached", "--name-status", "-z", "--no-renames", "--end-of-options", &base])?;
-    let hits = immutable_violations(&name_status_lines(&status)?);
+    let hits = immutable_in_z(&status)?;
     if !hits.is_empty() {
         eprintln!(
             "{}",
@@ -411,14 +413,28 @@ fn run_native_pre_commit(data_dir: &Path, project: Option<&str>, repo: &Path) ->
     }
 }
 
-/// `git diff --name-status -z` fields → `S<TAB>path` lines (one path each:
-/// renames are off). An odd field count is an error.
-fn name_status_lines(z: &str) -> Result<String> {
-    let fields: Vec<&str> = z.split('\0').filter(|f| !f.is_empty()).collect();
-    if fields.len() % 2 != 0 {
-        return Err(anyhow!("git's list of changed files could not be read"));
+/// The committed append-only files a `git diff --name-status -z
+/// --no-renames` listing changes (M/D/T; renames are off, so a moved file is
+/// a D), each path matched whole as git wrote it between NULs — a tab or a
+/// newline in a name stays part of it (EYES 45f83478). A listing that does
+/// not pair up is an error.
+fn immutable_in_z(z: &str) -> Result<Vec<String>> {
+    let mut fields = z.split('\0');
+    let mut hits = Vec::new();
+    loop {
+        let Some(code) = fields.next() else { break };
+        if code.is_empty() {
+            match fields.next() {
+                None => break,
+                Some(_) => return Err(anyhow!("git's list of changed files could not be read")),
+            }
+        }
+        let path = fields.next().filter(|p| !p.is_empty()).ok_or_else(|| anyhow!("git's list of changed files could not be read"))?;
+        if matches!(code.chars().next(), Some('M' | 'D' | 'T')) && IMMUTABLE_GLOBS.iter().any(|g| glob_match(path, g)) {
+            hits.push(path.to_string());
+        }
     }
-    Ok(fields.chunks(2).map(|pair| format!("{}\t{}", pair[0], pair[1])).collect::<Vec<_>>().join("\n"))
+    Ok(hits)
 }
 
 /// Run git in `repo`: its stdout (lossy), or an error naming what it said.
@@ -2708,6 +2724,15 @@ mod tests {
     use tempfile::tempdir;
 
     /// The native area keeps the pass line as well (it does not read this layer).
+    #[test]
+    fn the_native_migration_check_matches_each_path_whole() {
+        let z = "M\0migrations/0001\tfirst.sql\0D\0migrations/0002\nsecond.sql\0A\0migrations/0003.sql\0M\0src/x.sql\0T\0migrations/0004.sql\0";
+        assert_eq!(immutable_in_z(z).unwrap(), ["migrations/0001\tfirst.sql", "migrations/0002\nsecond.sql", "migrations/0004.sql"]);
+        assert!(immutable_in_z("").unwrap().is_empty());
+        assert!(immutable_in_z("M\0").is_err(), "a code with no path");
+        assert!(immutable_in_z("M\0\0x\0").is_err());
+    }
+
     #[test]
     fn the_native_pass_line_is_one_line_in_both_places() {
         assert_eq!(NATIVE_PASSED, crate::native::checkout::NATIVE_PASSED);

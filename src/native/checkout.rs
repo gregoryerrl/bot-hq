@@ -680,10 +680,35 @@ impl Checkouts {
     /// native hooks did not write (it is kept as it is).
     pub async fn arm_hooks(&self, checkout: &Path, hooks: &NativeHooks) -> Result<Armed> {
         let _owner = self.own(checkout).await;
-        self.refuse_managed_hooks(checkout).await?;
-        let dir = checkout.join(self.git(checkout, ["rev-parse", "--git-path", "hooks"], LOCAL).await?);
+        // The folder named is the clone itself, with a git folder of its own in it: a path read
+        // from the planner's records is not taken on git's word, which would find a repository
+        // above it or a `.git` file leading anywhere (EYES 07f7fdab).
+        let own_git = checkout.join(".git");
+        let real_dir = std::fs::symlink_metadata(&own_git).map(|meta| meta.is_dir()).unwrap_or(false);
+        ensure!(real_dir, "{} has no git folder of its own (`.git` is missing, a file or a link); bot-hq writes no hook for it, so no task is started", checkout.display());
+        let top = self.git(checkout, ["rev-parse", "--show-toplevel"], LOCAL).await?;
+        ensure!(same_dir(Path::new(&top), checkout), "{} is not the top of its checkout; bot-hq writes no hook for it, so no task is started", checkout.display());
         let common = checkout.join(self.git(checkout, ["rev-parse", "--git-common-dir"], LOCAL).await?);
         let common = common.canonicalize().with_context(|| format!("finding the git folder of {}", checkout.display()))?;
+        ensure!(
+            own_git.canonicalize().ok().as_deref() == Some(common.as_path()),
+            "git keeps the repository of {} at {}, not in its own `.git`; bot-hq writes no hook for it, so no task is started",
+            checkout.display(),
+            common.display()
+        );
+        // Any hooks path set: a relative one is read from wherever git runs, so a worktree of
+        // the clone would look in a folder of its own and run nothing (EYES 8af49cf1).
+        let set = self.run(checkout, ["config", "--get-all", "core.hooksPath"], LOCAL).await?;
+        match set {
+            (Some(1), _, _) => {}
+            (Some(0), paths, _) => bail!(
+                "git is set to read the hooks of {} from {paths:?} (`core.hooksPath`), not the clone's own folder that every worktree of it shares; bot-hq writes no hook there, so no task is started until the setting is gone",
+                checkout.display()
+            ),
+            (_, _, reason) => bail!("git: {reason}"),
+        }
+        self.refuse_managed_hooks(checkout).await?;
+        let dir = checkout.join(self.git(checkout, ["rev-parse", "--git-path", "hooks"], LOCAL).await?);
         match std::fs::symlink_metadata(&dir) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
                 bail!("git reads the hooks of {} from {}, which is not a folder of its own; bot-hq writes no hook there, so no task is started", checkout.display(), dir.display())
@@ -1456,9 +1481,31 @@ mod tests {
         fs::create_dir_all(&shared).unwrap();
         git(&dest, &["config", "core.hooksPath", shared.to_str().unwrap()]);
         let refused = w.checkouts.arm_hooks(&dest, &hooks).await.unwrap_err();
-        assert!(format!("{refused:#}").contains("outside its own git folder"), "{refused:#}");
+        assert!(format!("{refused:#}").contains("core.hooksPath"), "{refused:#}");
         assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+        // Nor any hooks path at all: a relative one that names the clone's own folder is read
+        // from a worktree's own top there, where no hook is.
+        git(&dest, &["config", "core.hooksPath", ".git/hooks"]);
+        assert!(w.checkouts.arm_hooks(&dest, &hooks).await.is_err(), "a relative hooks path was taken");
+        assert!(!dest.join(".git/hooks/commit-msg").exists());
         git(&dest, &["config", "--unset", "core.hooksPath"]);
+
+        // A folder of the planner's records that is not the clone's top: a folder inside it.
+        fs::create_dir_all(dest.join("sub")).unwrap();
+        let refused = w.checkouts.arm_hooks(&dest.join("sub"), &hooks).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("git folder of its own"), "{refused:#}");
+        // A checkout whose `.git` is a file leading to a repository elsewhere.
+        let other = w.path("elsewhere");
+        git(w.dir.path(), &["init", "-q", "-b", "main", "--separate-git-dir", w.path("elsewhere.git").to_str().unwrap(), other.to_str().unwrap()]);
+        let refused = w.checkouts.arm_hooks(&other, &hooks).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("git folder of its own"), "{refused:#}");
+        assert!(!w.path("elsewhere.git/hooks/commit-msg").exists());
+        // A `.git` that is a link to a repository elsewhere.
+        let linked = w.path("linked");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(w.path("elsewhere.git"), linked.join(".git")).unwrap();
+        assert!(w.checkouts.arm_hooks(&linked, &hooks).await.is_err());
+        assert!(!w.path("elsewhere.git/hooks/commit-msg").exists());
 
         // Nor is a hooks folder that is a link to one.
         fs::remove_dir_all(dest.join(".git/hooks")).unwrap();

@@ -440,6 +440,10 @@ fn the_native_hooks_screen_commits_with_the_built_binary() {
     let (ok, said) = b.commit("b.txt", b"fine\n", "mention Zorblax here");
     assert!(!ok && said.contains("Zorblax") && said.contains("BLOCKED"), "{said}");
 
+    // A `#` line of a message given on the command line is kept by git, so it is screened.
+    let (ok, said) = b.commit("b.txt", b"fine\n", "add b\n\n# Zorblax");
+    assert!(!ok && said.contains("Zorblax"), "a # line: {said}");
+
     let (ok, said) = b.commit("c.txt", b"a Zorblax line\n", "add c");
     assert!(!ok && said.contains("Zorblax"), "{said}");
 
@@ -454,6 +458,13 @@ fn the_native_hooks_screen_commits_with_the_built_binary() {
     assert!(!ok && said.contains("0001 first.sql"), "{said}");
     let (ok, said) = b.commit("migrations/0002 second.sql", b"CREATE TABLE u (a);\n", "add a migration");
     assert!(ok, "a new migration: {said}");
+
+    // A committed migration whose name holds a tab is matched whole.
+    std::fs::write(b.repo.path().join("migrations/0003\tthird.sql"), "CREATE TABLE v (a);\n").unwrap();
+    assert!(git_in(b.repo.path(), std::path::Path::new("/dev/null"), &["add", "-A"]).status.success());
+    assert!(git_in(b.repo.path(), std::path::Path::new("/dev/null"), &["commit", "-q", "-m", "seed a migration"]).status.success());
+    let (ok, said) = b.commit("migrations/0003\tthird.sql", b"CREATE TABLE v (a, b);\n", "edit it");
+    assert!(!ok && said.contains("third.sql"), "a tab in a migration's name: {said}");
 
     // A removed line that carried the word passes.
     std::fs::write(b.repo.path().join("old.txt"), "Zorblax\n").unwrap();

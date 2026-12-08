@@ -3086,9 +3086,12 @@ folder; its runs are in the Context Library's notes, not here.
   on exit 0 with the line `bot-hq native-check: passed` (an older bot-hq says
   nothing for a subcommand it does not know). Written when the project is made
   known, before every start and every wake/resume, and for every known
-  project as the area comes up; a hook it did not write at those names, or a
-  hooks folder outside the clone's git folder, refuses the start or wake and
-  is left as it is. No `pre-push` (a task may push its own branch); a commit
+  project as the area comes up; a hook it did not write at those names, a
+  recorded folder that is not the clone's top with its own real `.git`, or
+  any `core.hooksPath` setting (a relative one is read from each worktree's
+  own top, where no hook is), refuses the start or wake and is left as it
+  is. The message is screened whole, `#` lines included (git keeps them for
+  a message not edited in an editor). No `pre-push` (a task may push its own branch); a commit
   style is prose, not checked. The native checkout is never reset, cleaned, stashed or switched to
   another branch: `refresh` fetches, and moves the default branch only as a
   fast-forward of a clean tree that writes over no file of the checkout's
