@@ -82,6 +82,7 @@ try {
         --test restart_test `
         --test retired_identifier_test `
         --test retired_symbol_prose_test `
+        --test review_live_test `
         --test signaling_test `
         --test storage_test @args
     $integration = $LASTEXITCODE

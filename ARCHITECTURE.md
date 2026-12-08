@@ -2973,7 +2973,7 @@ folder; its runs are in the Context Library's notes, not here.
   any other path.
 - **State on disk: `<data_dir>/.local/native/`.** `native.db` is the area's
   own SQLite file, created in place and stamped with `PRAGMA user_version`
-  (schema 10). The planner manages this file independently of the main database.
+  (schema 11). The planner manages this file independently of the main database.
   A file at schema 1 through 9 is brought to 10
   when it is opened, in one transaction that only adds and then sets the
   stamp (schema 2: `runs.own_worktree`, `turn_ends`, `turn_end_at`,
@@ -3008,7 +3008,10 @@ folder; its runs are in the Context Library's notes, not here.
   `context_seen_at`); and the tables `codex_turn_outbox`, `codex_run_losses`
   and `codex_commits` (§A Codex worker). The step gives each Codex run's
   turn ends counted and never said (above `told_turn_ends`) an unsaid outbox
-  row; those said before get none. All intervening
+  row; those said before get none. Schema 11 adds the tables `reviews` and
+  `review_outbox`, the index `reviews_open` and the trigger
+  `reviews_end_is_final` (§Review on call); a schema 10 file that already
+  has any of them is refused, whole. All intervening
   upgrades and the stamp commit together.
   A file with tables and no stamp is not one this code made (the stamp is
   written with the tables): it is refused. A file at a schema version this
@@ -4260,6 +4263,69 @@ classic connector `agents::codex` is copied in pattern, never imported).
   (`kill -9`), a host commit of a real run, the live context window (about
   475,000 expected for the row's model) and compaction; Linux. Disclosed
   gap: between a successful ownership proof and the live report read.
+
+### Review on call (`src/native/review.rs`; Stage B item 4, v1)
+
+A controller asks a reviewer model to read a project's committed work and
+answer findings in a fixed shape: `app_control` `native` `review_start`,
+`review_read`, `review_deliver` (§A classic session's controller). v1 has
+one reviewer, a saved Codex row on the worker home's daemon (§A Codex
+worker); no Claude reviewer and no desktop command.
+
+- **Pinned, then copied.** The target (`range {base, head}`, `run {task,
+  run}`: the run's branch against `runs.base_commit`, or `file {path, rev?}`)
+  is resolved to commits in the project's native clone when the review is
+  accepted and kept with it (`reviews.target`). `review::snapshot` writes
+  them into `<native>/reviews/<id>/`: `src/` the head tree, `base/` the base
+  version of each changed file, `input/patch.diff` (three lines of context)
+  and `input/manifest.json` (every file with its line count, the changed
+  paths with their hunks, what was left out). Only regular blobs are
+  written, each path checked (`path_ok`: relative, no `..`, no `.git`) and
+  made with `create_new` under folders bot-hq made, never through a link;
+  symlinks and submodules are listed as omitted. The whole is bounded
+  first (400 MiB, 100,000 files, a 2 MiB patch). A task's worktree is never
+  read: what a run has not committed is not reviewed.
+- **Posture, measured.** The review runs in the worker's attested posture
+  (`daemon::check_thread`, the `bhq-worker` profile), cwd the review folder.
+  Measured on Codex 0.172.0 on December 8: that posture denies reads
+  outside the folder, writes outside it and the network, and allows writes
+  inside it; `sandbox: read-only` reads the whole disk; the profile with a
+  read-only turn policy runs no command at all. So the folder is made
+  read-only (files 0444, folders 0555) and fingerprinted (`fingerprint`:
+  every entry, its kind and its content's hash) before the turn and again
+  after; a change ends the review `snapshot_altered`, its answer kept to
+  read and never delivered.
+- **Durable states.** `queued` (pinned, written) → `preparing` (the copy) →
+  `dispatching` (the thread written before the turn is asked, the turn's
+  client id `review:<id>`) → `running` → `stopping` (the deadline passed:
+  `turn/interrupt` sent) → one ending: `completed`, `invalid_output`,
+  `snapshot_altered`, `failed`, `timed_out`, `interrupted` (the daemon lost
+  or replaced, a turn never admitted, a review not yet sent when bot-hq
+  stopped) or `cancelled` (the asker lost its word: `asked::still()` is put
+  again before the thread and before the turn, in the caller's own task).
+  An ending is final (`reviews_end_is_final`). Watching uses an open
+  connection and never starts a daemon. At bring-up the area ends what was
+  not sent and watches the rest again (`Reviews::recover`).
+- **Checked answers.** `review::validate`: the answer must be the schema's
+  object; every finding must name a file of the copy on the side it names
+  and lines inside it, or the whole answer is `invalid_output` (raw kept);
+  inside a hunk is `anchored: true`; at most 50 kept (`cut`); a prior
+  review's finding the reviewer did not answer is added as `cannot_verify`.
+  Secret-shaped text is taken out of everything kept, as for a run's report.
+  The copy is removed once an answer was read (`completed`,
+  `invalid_output`) and kept otherwise.
+- **Said once.** An ending and its `review_outbox` row are one change; the
+  outbox is said through the area's journal (`Said::ReviewDone`) as
+  `native_review_done` under the receipt
+  `native_review_done_receipt:<project>:<id>`, and acknowledged with the
+  journal row; unacknowledged rows are said again at each replay.
+- **Idempotent by the planner.** `review_start`'s `request_id` is the
+  planner's (`UNIQUE(project, request_id)` with the request's hash, without
+  `wait_ms`): the same request answers its review as it stands and sends
+  nothing; another request under the id is refused (`request_id_reused`).
+- **Delivery.** `review_deliver` hands a completed review with at least one
+  finding to a run of a task of the same project as a follow-up written for
+  that run (`Runner::follow_up_of`), once (`reviews.delivered_*`).
 
 ### A classic session's controller in the planner (`app_control`, action `native`)
 
