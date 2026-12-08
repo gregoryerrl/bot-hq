@@ -173,6 +173,8 @@ use crate::native::report as run_report;
 use crate::native::rest::{self, Standing, Word};
 
 mod commit;
+mod review;
+pub use review::{delivery_text, ReviewAsk};
 pub use commit::{CommitAnswer, MESSAGE_BYTES};
 
 /// Who asked for an operation.
@@ -1133,6 +1135,10 @@ pub struct Runner {
     /// The Codex worker homes' daemons, for a start on a saved Codex row
     /// ([`Self::with_codex`]). Without them such a start is refused.
     codex: Option<Arc<dyn crate::native::codex::workers::Daemons>>,
+    /// The reviews on call, made at their first use ([`Self::reviews`]), and
+    /// who is told of their ends ([`Self::tell_reviews_with`]).
+    reviews: std::sync::OnceLock<Arc<crate::native::review::life::Reviews>>,
+    review_tell: std::sync::OnceLock<crate::native::review::life::Tell>,
     /// The copies bot-hq keeps of the runs' reports, and the one way a
     /// report is read to be shown ([`run_report::Store`]).
     reports: Arc<run_report::Store>,
@@ -1180,6 +1186,8 @@ impl Runner {
             pauses: Default::default(),
             setups: Default::default(),
             detach: Default::default(),
+            reviews: Default::default(),
+            review_tell: Default::default(),
             codex: None,
             reports,
             models: Arc::new(crate::native::models::NoModels),
@@ -8140,6 +8148,7 @@ mod tests {
                             anyhow::ensure!(!me.failing.load(Ordering::SeqCst), "the journal refused, as the test asked");
                             return Ok(2000);
                         }
+                        crate::native::area::Said::ReviewDone(_) => return Ok(3000),
                     };
                     me.notes.lock().unwrap().push(seen.note.clone());
                     let mut asked = me.asked.lock().unwrap();
@@ -8313,6 +8322,46 @@ mod tests {
 
     fn gitdir_of(tree: &Path) -> PathBuf {
         PathBuf::from(git(tree, &["rev-parse", "--absolute-git-dir"]))
+    }
+
+    /// A review of what a Codex run committed: pinned to the run's branch
+    /// against where it branched, sent on the worker daemon, its answer
+    /// checked, read, and delivered to the run as a follow-up once.
+    #[tokio::test]
+    async fn a_review_of_a_codex_runs_commits_is_checked_read_and_delivered_once() {
+        let w = World::new().await;
+        let (runner, daemons, run, tree, _) = codex_committable(&w).await;
+        std::fs::write(tree.join("work.txt"), "one\ntwo\n").unwrap();
+        let committed = runner.commit_codex(w.task, run, "add: the work", Actor::Controller, &commit_screens()).await.unwrap();
+        assert_eq!(committed.state, "committed", "{committed:?}");
+        let project = w.one::<String>("SELECT project FROM tasks").await;
+        let ask = |id: &str, model: &str| ReviewAsk {
+            request_id: id.into(),
+            target: crate::native::review::Target::Run { task: w.task, run },
+            model_id: model.into(),
+            effort: Some("low".into()),
+            prior_review_id: None,
+            deadline_secs: None,
+        };
+        assert_eq!(runner.review_start(&project, ask("q0", "nobody"), Actor::Controller).await.unwrap().unwrap_err().0, "model_unknown");
+        let accepted = runner.review_start(&project, ask("q1", "builder"), Actor::Controller).await.unwrap().unwrap();
+        let review = accepted.review;
+        let thread = w.one::<String>(&format!("SELECT thread_id FROM reviews WHERE id = {review}")).await;
+        let pinned = w.one::<String>(&format!("SELECT target FROM reviews WHERE id = {review}")).await;
+        assert!(pinned.contains(committed.hash.as_deref().unwrap()), "{pinned}");
+        let answer = json!({"summary": "s", "coverage": "c", "prior_findings": [], "findings": [
+            {"priority": "P2", "title": "two", "impact": "i", "evidence": "e", "path": "work.txt", "side": "head", "line_start": 2, "line_end": 2}
+        ]});
+        daemons.daemon.answer_turn(&thread, "completed", &answer.to_string());
+        assert!(runner.reviews().unwrap().look(review).await.unwrap());
+        let read = runner.review_read(&project, review).await.unwrap().unwrap();
+        assert_eq!((read["state"].as_str(), read["findings"][0]["anchored"].as_bool()), (Some("completed"), Some(true)), "{read}");
+        assert_eq!(runner.review_start(&project, ask("q1", "builder"), Actor::Controller).await.unwrap().unwrap(), crate::native::review::life::Accepted { review, again: true });
+        assert_eq!(runner.review_deliver(&project, review, w.task, run + 1, Actor::Controller).await.unwrap().unwrap_err().0, "review_no_run");
+        let (tag, _) = runner.review_deliver(&project, review, w.task, run, Actor::Controller).await.unwrap().unwrap();
+        let text = w.one::<String>(&format!("SELECT text FROM follow_ups WHERE tag = '{tag}'")).await;
+        assert!(text.contains(&format!("R{review}-F1 [P2] two — work.txt (head side) lines 2–2")) && text.contains("no merge or publication authority"), "{text}");
+        assert_eq!(runner.review_deliver(&project, review, w.task, run, Actor::Controller).await.unwrap().unwrap_err().0, "review_delivered");
     }
 
     /// Everything in the worktree, REPORT.md with it, is committed on the

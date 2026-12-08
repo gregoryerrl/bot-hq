@@ -769,7 +769,7 @@ CREATE TABLE IF NOT EXISTS reviews (
     delivered_run      INTEGER,
     delivered_by       TEXT CHECK (delivered_by IN ('user','driver')),
     delivered_at       TEXT,
-    delivery_follow_up INTEGER,
+    delivery_follow_up TEXT,
     CHECK ((ended_at IS NULL) = (state IN ('queued','preparing','dispatching','running','stopping'))),
     CHECK (state <> 'completed' OR findings IS NOT NULL),
     CHECK (findings IS NULL OR state = 'completed'),

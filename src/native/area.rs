@@ -183,6 +183,8 @@ pub struct RunLostSeen {
 pub enum Said {
     TurnEnd(TurnEndSeen),
     RunLost(RunLostSeen),
+    /// A review on call ended ([`crate::native::review::life`]): `native_review_done`.
+    ReviewDone(crate::native::review::life::DoneSeen),
 }
 
 /// Whoever is told of a turn's end outside the area. It is called from the
@@ -358,6 +360,12 @@ impl Native {
         let runner = Arc::new(runner);
         // Every known project's clone carries its commit hooks before anything of a task runs.
         runner.arm_all_hooks().await;
+        // A review's end is said through the same journal as a Codex run's; the reviews a
+        // stopped app left are taken up again (ended, watched or said).
+        if let Some(journal) = config.journal.clone() {
+            runner.tell_reviews_with(review_tell(journal));
+        }
+        runner.recover_reviews().await;
         // The views before anything else of the runner's is used: they give it the way to end a task's view.
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
         // A turn's end the watcher counts from a session's record is said as one the hook's
@@ -1053,6 +1061,33 @@ impl Native {
         answer
     }
 
+    /// See [`Runner::review_start`]; waits up to `wait_ms` for the review to end.
+    pub async fn review_start(&self, project: &str, ask: crate::native::runner::ReviewAsk, wait_ms: u64, by: Actor) -> anyhow::Result<std::result::Result<serde_json::Value, (&'static str, String)>> {
+        crate::native::asked::still().await?;
+        let accepted = match self.runner.review_start(project, ask, by).await? {
+            Ok(accepted) => accepted,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        self.runner.review_wait(accepted.review, wait_ms).await?;
+        let mut read = self.runner.review_read(project, accepted.review).await?.unwrap_or(serde_json::Value::Null);
+        read["again"] = serde_json::json!(accepted.again);
+        Ok(Ok(read))
+    }
+
+    /// See [`Runner::review_read`]; waits up to `wait_ms` for the review to end.
+    pub async fn review_read(&self, project: &str, review: i64, wait_ms: u64) -> anyhow::Result<Option<serde_json::Value>> {
+        self.runner.review_wait(review, wait_ms).await?;
+        self.runner.review_read(project, review).await
+    }
+
+    /// See [`Runner::review_deliver`].
+    pub async fn review_deliver(&self, project: &str, review: i64, task: i64, run: i64, by: Actor) -> anyhow::Result<std::result::Result<(String, Report), (&'static str, String)>> {
+        crate::native::asked::still().await?;
+        let delivered = self.runner.review_deliver(project, review, task, run, by).await?;
+        self.nudge_task(task).await;
+        Ok(delivered)
+    }
+
     /// See [`Runner::release_of`].
     pub async fn release(&self, task: i64, of: Option<i64>, by: Actor) -> anyhow::Result<Report> {
         crate::native::asked::still().await?;
@@ -1405,6 +1440,13 @@ pub(crate) async fn replay_outbox(db: &NativeDb, journal: &Journal, checks: &cra
             Err(error) => tracing::warn!(run, "the loss of a Codex run's daemon could not be journaled; it is replayed at the next look: {error:#}"),
         }
     }
+    // A review's end that was not acknowledged is said again.
+    crate::native::review::life::say_with(db, &review_tell(journal.clone())).await;
+}
+
+/// What a review's end is said through: the journal a Codex run's events are.
+pub(crate) fn review_tell(journal: Journal) -> crate::native::review::life::Tell {
+    Arc::new(move |seen| journal(Said::ReviewDone(seen)))
 }
 
 /// The project a task belongs to. `None` when that cannot be told: whoever

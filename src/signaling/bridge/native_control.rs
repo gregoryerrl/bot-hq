@@ -71,6 +71,9 @@ const OPERATIONS: &[(&str, &str, Kind, By)] = &[
     ("task_release", "native_task_release", Kind::Change, By::Here),
     ("task_commit", "native_task_commit", Kind::Change, By::Here),
     ("task_remove", "native_task_remove", Kind::Change, By::Here),
+    ("review_start", "native_review_start", Kind::Change, By::Here),
+    ("review_read", "native_review_read", Kind::Read, By::Here),
+    ("review_deliver", "native_review_deliver", Kind::Change, By::Here),
     ("message_send_again", "native_message_send_again", Kind::Change, By::Here),
     ("message_cancel", "native_message_cancel", Kind::Change, By::Here),
     ("pause_all", "native_pause_all", Kind::Change, By::Here),
@@ -275,6 +278,20 @@ fn needed(args: &mut Map<String, Value>, name: &str) -> Result<i64> {
     whole(args, name)?.with_context(|| format!("`{name}` is needed"))
 }
 
+/// What a review's target may be.
+const TARGET_SHAPES: &str = "`target` is {\"kind\": \"range\", \"base\", \"head\"} (revisions of the project's native clone), {\"kind\": \"run\", \"task\", \"run\"} (what the run committed on its branch since it branched) or {\"kind\": \"file\", \"path\", \"rev\"?} (one file read whole)";
+
+/// What a review's answer means.
+const REVIEW_MEANS: &str = "A review on call: a reviewer model read the pinned commits in a read-only copy and answered findings bot-hq checked (each names a file, a side and lines of that copy; anchored false: outside the change). state: queued, preparing, dispatching, running, stopping, then completed, invalid_output (raw kept), snapshot_altered (the reviewer's copy changed: never delivered), failed, timed_out, interrupted or cancelled. native_review_done is journaled at its end. A review carries no merge or publication authority.";
+
+/// How long a call waits for a review to end: 0 (the default) to 110 000 ms.
+fn wait_ms(args: &mut Map<String, Value>) -> Result<u64> {
+    match args.remove("wait_ms") {
+        None | Some(Value::Null) => Ok(0),
+        Some(value) => value.as_u64().filter(|ms| *ms <= 110_000).context("`wait_ms` is a whole number from 0 to 110000"),
+    }
+}
+
 /// Nothing may be left of a request once its operation has taken what it
 /// knows: a field that is not the operation's is a mistake to say, never
 /// something to pass over.
@@ -298,7 +315,7 @@ fn made(answer: &Value, into: &mut Map<String, Value>) {
     let Some(object) = answer.as_object() else { return };
     for (key, value) in object {
         match key.as_str() {
-            "op" | "run" | "tag" | "request" | "task" | "number" | "view" | "terminal" | "commit" | "hash" if value.is_i64() || value.is_u64() || value.is_string() => {
+            "op" | "run" | "tag" | "request" | "task" | "number" | "view" | "terminal" | "commit" | "hash" | "review" if value.is_i64() || value.is_u64() || value.is_string() => {
                 into.entry(key.clone()).or_insert_with(|| value.clone());
             }
             "state" | "code" | "outcome" | "status" | "typed" | "attempt" if value.is_string() => {
@@ -441,6 +458,9 @@ impl SignalingBridge {
         // A change may be asked under an id of the caller's own: asked again under it, it is not
         // made again. Only a change takes one; on a read the field is no field of the operation.
         let request_id = match (kind, args.get("request_id")) {
+            // A review's request id is the planner's own: a retry that waits another while is the
+            // same request, and answers the review as it stands (`review_start`).
+            _ if operation == "review_start" => None,
             (Kind::Read, _) | (Kind::Change, None | Some(Value::Null)) => None,
             (Kind::Change, Some(Value::String(id))) if !id.is_empty() && id.len() <= 120 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte)) => Some(id.clone()),
             (Kind::Change, Some(_)) => anyhow::bail!("`request_id` is 1 to 120 characters of letters, digits and - _ . :"),
@@ -657,6 +677,46 @@ impl SignalingBridge {
                 nothing_left(&args, operation)?;
                 let found = owner.admit()?.look(&project).await?;
                 Ok(json!({"project": project, "complete": found.complete, "problems": found.problems.into_iter().map(|(path, why)| json!({"path": path, "why": why})).collect::<Vec<_>>()}))
+            }
+            "review_start" => {
+                let request_id = text(&mut args, "request_id")?;
+                anyhow::ensure!(request_id.len() <= 120 && request_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte)), "`request_id` is 1 to 120 characters of letters, digits and - _ . :");
+                detail.insert("request_id".into(), json!(request_id));
+                let target: crate::native::review::Target = serde_json::from_value(args.remove("target").context(TARGET_SHAPES)?).map_err(|e| anyhow::anyhow!("{TARGET_SHAPES} ({e})"))?;
+                let model_id = text(&mut args, "model_id")?;
+                let effort = match args.remove("effort") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(effort)) => Some(effort),
+                    Some(_) => anyhow::bail!("`effort` is text"),
+                };
+                let prior_review_id = whole(&mut args, "prior_review_id")?;
+                let deadline_secs = whole(&mut args, "deadline_secs")?.map(|secs| u32::try_from(secs).unwrap_or(u32::MAX));
+                let wait = wait_ms(&mut args)?;
+                nothing_left(&args, operation)?;
+                let ask = crate::native::runner::ReviewAsk { request_id, target, model_id, effort, prior_review_id, deadline_secs };
+                match owner.admit()?.review_start(&project, ask, wait, by).await? {
+                    Ok(read) => Ok(json!({"did": true, "project": project, "review": read["review"], "state": read["state"], "again": read["again"], "read": read, "means": REVIEW_MEANS})),
+                    Err((code, text)) => Ok(json!({"did": false, "project": project, "code": code, "text": text})),
+                }
+            }
+            "review_read" => {
+                let review = needed(&mut args, "review")?;
+                let wait = wait_ms(&mut args)?;
+                nothing_left(&args, operation)?;
+                let read = owner.admit()?.review_read(&project, review, wait).await?.with_context(|| format!("there is no review {review} of `{project}`"))?;
+                Ok(json!({"project": project, "review": review, "read": read, "means": REVIEW_MEANS}))
+            }
+            "review_deliver" => {
+                let review = needed(&mut args, "review")?;
+                let task = needed(&mut args, "task")?;
+                let run = needed(&mut args, "run")?;
+                nothing_left(&args, operation)?;
+                detail.insert("task".into(), json!(task));
+                self.native_task_of(owner, &project, task).await?;
+                match owner.admit()?.review_deliver(&project, review, task, run, by).await? {
+                    Ok((tag, report)) => Ok(json!({"did": true, "project": project, "review": review, "task": task, "run": run, "tag": tag, "report": ReportView::from(report), "means": "The review's findings were queued for the run as a follow-up (tag), handed over as any follow-up is."})),
+                    Err((code, text)) => Ok(json!({"did": false, "project": project, "review": review, "code": code, "text": text})),
+                }
             }
             _ => {
                 let task = needed(&mut args, "task")?;
@@ -897,7 +957,7 @@ mod tests {
             assert!(seen.insert(*name), "{name} is listed twice");
             assert_eq!(audit_name(&json!({"operation": name})), *audit);
         }
-        const READS: [&str; 7] = ["health", "projects", "tasks_list", "task_read", "task_report", "terminal_read", "setup_read"];
+        const READS: [&str; 8] = ["health", "projects", "tasks_list", "task_read", "task_report", "terminal_read", "setup_read", "review_read"];
         for read in READS {
             assert!(!changes(&json!({"operation": read})), "{read} asked for a ticket");
         }

@@ -65,6 +65,7 @@ fn cut(text: &str) -> String {
 pub(crate) enum JournalRequest {
     TurnEnd(crate::native::area::TurnEndSeen, tokio::sync::oneshot::Sender<anyhow::Result<i64>>),
     RunLost(crate::native::area::RunLostSeen, tokio::sync::oneshot::Sender<anyhow::Result<i64>>),
+    ReviewDone(crate::native::review::life::DoneSeen, tokio::sync::oneshot::Sender<anyhow::Result<i64>>),
 }
 
 /// What a `native_turn_end` row says the run did: one turn end, or every
@@ -512,6 +513,43 @@ impl ControlEventJournal {
         }
     }
 
+    /// Journal a review's end strictly: `native_review_done` under the key
+    /// `review-<id>`, answered with the id of the row that holds it. The
+    /// review's receipt `app_settings['native_review_done_receipt:<project>:
+    /// <id>'] = {"journal_id": J}` answers it again once its row is swept;
+    /// a receipt without its id refuses.
+    pub async fn review_done(&self, storage: &Storage, seen: &crate::native::review::life::DoneSeen) -> anyhow::Result<i64> {
+        use crate::storage::ReceiptDecision;
+        let found = match (seen.state.as_str(), seen.findings) {
+            ("completed", Some(n)) => format!("completed with {n} finding(s)"),
+            (state, _) => format!("ended {state}{}", seen.because.as_deref().map(|b| format!(" ({b})")).unwrap_or_default()),
+        };
+        let row = NewControlEvent {
+            session_id: crate::storage::native_event_session(&seen.project),
+            kind: "native_review_done".into(),
+            ref_id: Some(format!("review-{}", seen.review)),
+            detail: Some(cut(&format!(
+                "review {} of `{}` (request {}) {found}. app_control native review_read shows it; review_deliver hands a completed one's findings to a run.",
+                seen.review, seen.project, seen.request_id
+            ))),
+            ..Default::default()
+        };
+        let receipt = format!("native_review_done_receipt:{}:{}", seen.project, seen.review);
+        let decide = move |held: Option<&serde_json::Value>| -> anyhow::Result<ReceiptDecision> {
+            if let Some(held) = held {
+                return Ok(ReceiptDecision::Covered(held.get("journal_id").and_then(serde_json::Value::as_i64).context("the review's receipt names no journal row")?));
+            }
+            Ok(ReceiptDecision::Insert(Box::new(|id| serde_json::json!({"journal_id": id}))))
+        };
+        match storage.insert_control_event_under_receipt(&row, &receipt, decide).await? {
+            crate::storage::Receipted::Covered(id) => Ok(id),
+            crate::storage::Receipted::Inserted(id) => {
+                self.inserted(storage, id, row).await;
+                Ok(id)
+            }
+        }
+    }
+
     async fn insert(&self, storage: &Storage, row: NewControlEvent) {
         let id = match storage.insert_control_event(&row).await {
             Ok(id) => id,
@@ -559,6 +597,13 @@ impl ControlEventJournal {
                 let written = match self.storage().await {
                     None => Err(anyhow::anyhow!("the journal has no storage")),
                     Some(storage) => self.codex_run_lost(&storage, &seen).await,
+                };
+                let _ = answer.send(written);
+            }
+            JournalRequest::ReviewDone(seen, answer) => {
+                let written = match self.storage().await {
+                    None => Err(anyhow::anyhow!("the journal has no storage")),
+                    Some(storage) => self.review_done(&storage, &seen).await,
                 };
                 let _ = answer.send(written);
             }
@@ -652,6 +697,7 @@ impl SignalingBridge {
         let request = match said {
             crate::native::area::Said::TurnEnd(seen) => JournalRequest::TurnEnd(seen, answer),
             crate::native::area::Said::RunLost(seen) => JournalRequest::RunLost(seen, answer),
+            crate::native::area::Said::ReviewDone(seen) => JournalRequest::ReviewDone(seen, answer),
         };
         requests.send(request).map_err(|_| anyhow::anyhow!("the control-event journal has stopped"))?;
         answered.await.context("the control-event journal stopped before it answered")?
@@ -1056,6 +1102,26 @@ mod tests {
         assert!(rows(&storage).await.is_empty(), "a refused loss wrote a row");
         assert!(crate::storage::WATCHABLE_KINDS.contains(&"native_run_lost"));
         assert!(!crate::storage::default_kind_matches("native_run_lost", None), "a watch that does not name it is woken");
+    }
+
+    /// A review's end is journaled once under its receipt, swept or not; a
+    /// watch must name the kind.
+    #[tokio::test]
+    async fn a_review_done_is_journaled_once_under_its_receipt() {
+        let (_bridge, storage, journal) = fixture().await;
+        let seen = crate::native::review::life::DoneSeen { project: "pilot".into(), review: 4, request_id: "q1".into(), state: "completed".into(), because: None, findings: Some(2) };
+        let first = journal.review_done(&storage, &seen).await.unwrap();
+        let only = rows(&storage).await;
+        assert_eq!((only.len(), only[0].kind.as_str(), only[0].ref_id.as_deref()), (1, "native_review_done", Some("review-4")));
+        assert!(only[0].detail.as_deref().unwrap().contains("completed with 2 finding(s)"), "{only:?}");
+        assert_eq!(journal.review_done(&storage, &seen).await.unwrap(), first);
+        storage.purge_control_events("9999-01-01T00:00:00Z", 0).await.unwrap();
+        assert_eq!(journal.review_done(&storage, &seen).await.unwrap(), first);
+        assert!(rows(&storage).await.is_empty(), "a swept review end was journaled again");
+        storage.set_setting("native_review_done_receipt:pilot:4", "{}").await.unwrap();
+        assert!(journal.review_done(&storage, &seen).await.is_err());
+        assert!(crate::storage::WATCHABLE_KINDS.contains(&"native_review_done"));
+        assert!(!crate::storage::default_kind_matches("native_review_done", None));
     }
 
     /// The strict path for a Codex run: the row and the run's delivery
