@@ -1971,7 +1971,8 @@ impl Runner {
     /// Put the project's native clone's commit hooks right ([`Checkouts::arm_hooks`]).
     /// Only at the folder the project's clone is made in
     /// ([`checkout::dest_under`]): a path read from the planner's records
-    /// that names anything else is refused (EYES b907ed37).
+    /// that names anything else is refused (EYES b907ed37), and so is one
+    /// reached through a link anywhere below the native folder (EYES ef27c0d4).
     async fn arm_hooks(&self, checkout: &Path, project: &str) -> Result<checkout::Armed> {
         let Some(hooks) = self.places.hooks_for(project) else { return Ok(checkout::Armed::default()) };
         let expected = checkout::dest_under(&self.places.native_dir, project)?;
@@ -1981,6 +1982,7 @@ impl Runner {
             checkout.display(),
             expected.display()
         );
+        checkout::no_link_on_the_way(&self.places.native_dir, checkout)?;
         self.checkouts.arm_hooks(checkout, &hooks).await
     }
 
@@ -10514,6 +10516,7 @@ mod tests {
         assert!(w.runner.follow_up(w.task, "  ", Actor::User).await.is_err());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_commit_hooks_are_put_only_in_the_projects_own_clone() {
         let w = World::new().await;
@@ -10524,11 +10527,20 @@ mod tests {
         assert!(!w.path("user/.git/hooks/commit-msg").exists());
         // Another project's name for this clone.
         assert!(w.runner.arm_hooks(&w.checkout(), "other").await.is_err());
-        // At bring-up every known project is armed, and says how.
+        // The folder of every clone made a link to somewhere else: nothing is written through it.
+        std::fs::rename(w.path("data/native/checkouts"), w.path("data/elsewhere")).unwrap();
+        std::os::unix::fs::symlink(w.path("data/elsewhere"), w.path("data/native/checkouts")).unwrap();
+        std::fs::remove_file(w.path("data/elsewhere/pilot/.git/hooks/commit-msg")).unwrap();
+        let refused = w.runner.arm_hooks(&w.checkout(), "pilot").await.unwrap_err();
+        assert!(format!("{refused:#}").contains("a link or not a folder"), "{refused:#}");
+        assert!(!w.path("data/elsewhere/pilot/.git/hooks/commit-msg").exists());
+        std::fs::remove_file(w.path("data/native/checkouts")).unwrap();
+        std::fs::rename(w.path("data/elsewhere"), w.path("data/native/checkouts")).unwrap();
+        // At bring-up every known project is armed, and says how: the hook taken away above is back.
         let said = w.runner.arm_all_hooks().await;
         assert_eq!(said.len(), 1);
         assert_eq!(said[0].0, "pilot");
-        assert!(said[0].1.as_ref().is_ok_and(|armed| armed.unchanged.len() == 3), "{said:?}");
+        assert!(said[0].1.as_ref().is_ok_and(|armed| armed.written == ["commit-msg"] && armed.unchanged.len() == 2), "{said:?}");
     }
 
     #[tokio::test]

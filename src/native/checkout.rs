@@ -392,7 +392,7 @@ fn under_by_plain_steps(root: &Path, dest: &Path) -> Result<()> {
 
 /// Whether the folders from `root` (which must exist) down to `path` are
 /// real folders: no link anywhere on the way.
-fn no_link_on_the_way(root: &Path, path: &Path) -> Result<()> {
+pub(crate) fn no_link_on_the_way(root: &Path, path: &Path) -> Result<()> {
     let rest = path.strip_prefix(root).with_context(|| format!("{} is not under {}", path.display(), root.display()))?;
     let mut at = root.to_path_buf();
     let meta = std::fs::symlink_metadata(&at).with_context(|| format!("reading {}", at.display()))?;
