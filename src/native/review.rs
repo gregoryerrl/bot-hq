@@ -126,7 +126,7 @@ fn refuse(code: &'static str, text: impl Into<String>) -> Refusal {
 /// not read, replace objects are not honoured, nothing is fetched for a
 /// missing object, and no hook, monitor or pager runs.
 fn git_command(repo: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::process::command("git");
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
             command.env_remove(name);

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn git_in(repo: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").current_dir(repo).args(args).output().unwrap();
+    let out = crate::process::command("git").current_dir(repo).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
@@ -413,7 +413,7 @@ fn native_with_clone() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let native = tempfile::tempdir().unwrap();
     let root = native.path().canonicalize().unwrap();
     let clone = root.join("pilot");
-    let out = Command::new("git").args(["clone", "-q", "--no-local"]).arg(source.path()).arg(&clone).output().unwrap();
+    let out = crate::process::command("git").args(["clone", "-q", "--no-local"]).arg(source.path()).arg(&clone).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     (native, root, clone)
 }
