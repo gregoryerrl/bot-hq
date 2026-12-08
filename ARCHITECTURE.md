@@ -4272,11 +4272,22 @@ answer findings in a fixed shape: `app_control` `native` `review_start`,
 one reviewer, a saved Codex row on the worker home's daemon (§A Codex
 worker); no Claude reviewer and no desktop command.
 
+- **Only the project's own clone.** Before anything of it is read
+  (`review::own_clone`, Part A's proof for hooks): the clone is reached from
+  the native folder through real folders only, its `.git` is a folder of
+  its own that git takes as its repository, top and common folder, and it
+  borrows no objects (no alternates, no grafts). Every git call drops each
+  inherited `GIT_*` variable, reads no system or user configuration,
+  honours no replace object and fetches nothing (`git_command`).
 - **Pinned, then copied.** The target (`range {base, head}`, `run {task,
-  run}`: the run's branch against `runs.base_commit`, or `file {path, rev?}`)
-  is resolved to commits in the project's native clone when the review is
-  accepted and kept with it (`reviews.target`). `review::snapshot` writes
-  them into `<native>/reviews/<id>/`: `src/` the head tree, `base/` the base
+  run}`: the run's branch against `runs.base_commit` — a Codex run's
+  `bhq/<name>`, a Claude Code run's the branch git lists for its own
+  worktree, else `worktree-<name>` — or `file {path, rev?}`) is resolved to
+  commits, their trees and the SHA-256 of the exact patch between the trees
+  when the review is accepted, and kept with it (`reviews.target`;
+  `review_read` shows them and the copy's fingerprint). `review::snapshot`
+  makes the copy from the trees, refusing a patch with another digest
+  (`review_pin_changed`), into `<native>/reviews/<id>/`: `src/` the head tree, `base/` the base
   version of each changed file, `input/patch.diff` (three lines of context)
   and `input/manifest.json` (every file with its line count, the changed
   paths with their hunks, what was left out). Only regular blobs are
@@ -4297,15 +4308,26 @@ worker); no Claude reviewer and no desktop command.
   read and never delivered.
 - **Durable states.** `queued` (pinned, written) → `preparing` (the copy) →
   `dispatching` (the thread written before the turn is asked, the turn's
-  client id `review:<id>`) → `running` → `stopping` (the deadline passed:
-  `turn/interrupt` sent) → one ending: `completed`, `invalid_output`,
+  client id `review:<id>`) → `running` → `stopping` (the deadline passed,
+  or the turn ended with the thread not yet at rest) → one ending: `completed`, `invalid_output`,
   `snapshot_altered`, `failed`, `timed_out`, `interrupted` (the daemon lost
   or replaced, a turn never admitted, a review not yet sent when bot-hq
   stopped) or `cancelled` (the asker lost its word: `asked::still()` is put
   again before the thread and before the turn, in the caller's own task).
   An ending is final (`reviews_end_is_final`). Watching uses an open
   connection and never starts a daemon. At bring-up the area ends what was
-  not sent and watches the rest again (`Reviews::recover`).
+  not sent and watches the rest again (`Reviews::recover`); a dispatch whose
+  call errs or is dropped after acceptance is settled the same way at once
+  (`Reviews::settle`, armed before the first wait), and a turn whose start
+  answer was lost or malformed is found by its client id, never sent again.
+- **At rest before it is read.** No ending is written on a daemon before
+  the thread is at rest (`Reviews::quiet`): every turn not over is
+  interrupted by its id and every command `thread/backgroundTerminals/list`
+  shows is terminated, then the list, read to its end, is empty. Only then
+  is the copy fingerprinted, the answer judged, the thread archived and the
+  copy removed. Until then the review stays `stopping` and both are asked
+  again at every look (after a restart too); a minute on it says
+  `because: stop_unconfirmed` and stays open, never ended on the assumption.
 - **Checked answers.** `review::validate`: the answer must be the schema's
   object; every finding must name a file of the copy on the side it names
   and lines inside it, or the whole answer is `invalid_output` (raw kept);
@@ -4324,8 +4346,14 @@ worker); no Claude reviewer and no desktop command.
   `wait_ms`): the same request answers its review as it stands and sends
   nothing; another request under the id is refused (`request_id_reused`).
 - **Delivery.** `review_deliver` hands a completed review with at least one
-  finding to a run of a task of the same project as a follow-up written for
-  that run (`Runner::follow_up_of`), once (`reviews.delivered_*`).
+  finding to the live run of a task of the same project as a follow-up
+  written for that run, once: under the task's turn, the claim
+  (`reviews.delivered_*`) and the follow-up (`FollowUps::enqueue_within`)
+  are one change, sent on only after it commits.
+- **Bounded reads.** `review_read` pages the findings and the prior
+  review's answers from `offset` (24 KiB a page, one at least) and a raw
+  answer from `raw_offset` (16 KiB); `review_start`'s read is the first
+  page. The project is checked before any wait.
 
 ### A classic session's controller in the planner (`app_control`, action `native`)
 
