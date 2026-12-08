@@ -702,8 +702,12 @@ impl SignalingBridge {
             "review_read" => {
                 let review = needed(&mut args, "review")?;
                 let wait = wait_ms(&mut args)?;
+                let at = |found: Option<i64>, name: &str| -> Result<usize> {
+                    usize::try_from(found.unwrap_or(0)).with_context(|| format!("`{name}` is a whole number from 0"))
+                };
+                let page = crate::native::runner::ReviewPage { offset: at(whole(&mut args, "offset")?, "offset")?, raw_offset: at(whole(&mut args, "raw_offset")?, "raw_offset")? };
                 nothing_left(&args, operation)?;
-                let read = owner.admit()?.review_read(&project, review, wait).await?.with_context(|| format!("there is no review {review} of `{project}`"))?;
+                let read = owner.admit()?.review_read(&project, review, page, wait).await?.with_context(|| format!("there is no review {review} of `{project}`"))?;
                 Ok(json!({"project": project, "review": review, "read": read, "means": REVIEW_MEANS}))
             }
             "review_deliver" => {

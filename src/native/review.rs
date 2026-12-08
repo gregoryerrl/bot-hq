@@ -65,7 +65,10 @@ pub enum Target {
     File { path: String, rev: Option<String> },
 }
 
-/// A target pinned to commits, once, when the review is accepted.
+/// A target pinned to commits, once, when the review is accepted: the
+/// commits, their trees, and the SHA-256 of the exact patch between the
+/// trees. The snapshot is made from the trees, and its patch must have that
+/// digest, or no review is sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pinned {
     pub target: Target,
@@ -74,6 +77,10 @@ pub struct Pinned {
     pub head: String,
     /// The file a `file` review is about.
     pub focus: Option<String>,
+    pub head_tree: String,
+    pub base_tree: Option<String>,
+    /// The digest of the patch from `base_tree` to `head_tree` (`None` for a file read whole).
+    pub patch_sha256: Option<String>,
 }
 
 /// One file of the snapshot.
@@ -113,16 +120,34 @@ fn refuse(code: &'static str, text: impl Into<String>) -> Refusal {
     (code, text.into())
 }
 
-/// Run git in `repo` (nothing of the user's git configuration that runs a
-/// program: no external diff, no text conversion, no pager); its stdout,
-/// bounded, when it exits with 0.
-fn git(repo: &Path, args: &[&str], most: usize) -> Result<Vec<u8>> {
-    let mut child = Command::new("git")
+/// git, run in `repo` and nowhere else: every `GIT_*` variable bot-hq was
+/// started with is dropped (none can name another repository, object store,
+/// index or configuration), the system's and the user's configuration are
+/// not read, replace objects are not honoured, nothing is fetched for a
+/// missing object, and no hook, monitor or pager runs.
+fn git_command(repo: &Path) -> Command {
+    let mut command = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    command
         .current_dir(repo)
-        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--no-pager", "--no-optional-locks"])
-        .args(args)
+        .args(["--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", "--no-pager", "--no-optional-locks"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    command
+}
+
+/// Run git in `repo` ([`git_command`]: no external diff, no text conversion,
+/// no pager); its stdout, bounded, when it exits with 0.
+fn git(repo: &Path, args: &[&str], most: usize) -> Result<Vec<u8>> {
+    let mut child = git_command(repo)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -161,28 +186,119 @@ pub fn commit_of(repo: &Path, rev: &str) -> std::result::Result<String, Refusal>
     }
 }
 
+/// The tree of `commit` in `repo`.
+fn tree_of(repo: &Path, commit: &str) -> std::result::Result<String, Refusal> {
+    let asked = format!("{commit}^{{tree}}");
+    let out = git(repo, &["rev-parse", "--verify", "--quiet", "--end-of-options", &asked], 256).map_err(|e| refuse("review_unknown_rev", format!("{commit} has no tree: {e:#}")))?;
+    let tree = String::from_utf8_lossy(&out).trim().to_string();
+    if tree.len() >= 40 && tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(tree)
+    } else {
+        Err(refuse("review_bad_rev", format!("{commit} names the tree {tree:?}")))
+    }
+}
+
+/// Pin resolved commits: their trees and, for a change, the digest of the
+/// exact patch between the trees (refused past its bound here, before
+/// anything is accepted).
+pub fn pinned(repo: &Path, target: Target, base: Option<String>, head: String, focus: Option<String>) -> std::result::Result<Pinned, Refusal> {
+    let head_tree = tree_of(repo, &head)?;
+    let base_tree = base.as_deref().map(|base| tree_of(repo, base)).transpose()?;
+    let patch_sha256 = match &base_tree {
+        Some(base_tree) => Some(format!("{:x}", Sha256::digest(patch(repo, base_tree, &head_tree)?))),
+        None => None,
+    };
+    Ok(Pinned { target, base, head, focus, head_tree, base_tree, patch_sha256 })
+}
+
+/// Whether `repo` is the project's own native clone under `native_dir`, as
+/// a hook is written only for one (Part A's proof): reached from
+/// `native_dir` through real folders only, with a `.git` folder of its own
+/// (not a file or a link) that git takes as its repository, its top and its
+/// common folder, and no object store borrowed from elsewhere (alternates)
+/// or history grafted in. Refused before anything of it is read for a model.
+pub fn own_clone(native_dir: &Path, repo: &Path) -> std::result::Result<(), Refusal> {
+    let not = |why: String| refuse("review_no_clone", format!("{} is not the project's own native clone: {why}; nothing of it is reviewed", repo.display()));
+    crate::native::checkout::no_link_on_the_way(native_dir, repo).map_err(|e| not(format!("{e:#}")))?;
+    let own_git = repo.join(".git");
+    let real_dir = std::fs::symlink_metadata(&own_git).map(|meta| meta.is_dir()).unwrap_or(false);
+    if !real_dir {
+        return Err(not("`.git` is missing, a file or a link".into()));
+    }
+    let ask = |args: &[&str]| -> std::result::Result<PathBuf, Refusal> {
+        let out = git(repo, args, 4096).map_err(|e| not(format!("{e:#}")))?;
+        let said = PathBuf::from(String::from_utf8_lossy(&out).trim());
+        let said = if said.is_absolute() { said } else { repo.join(said) };
+        said.canonicalize().map_err(|e| not(format!("git names {}: {e}", said.display())))
+    };
+    let (repo_real, git_real) = (repo.canonicalize().map_err(|e| not(e.to_string()))?, own_git.canonicalize().map_err(|e| not(e.to_string()))?);
+    if ask(&["rev-parse", "--show-toplevel"])? != repo_real {
+        return Err(not("git takes another folder as the top of its checkout".into()));
+    }
+    for (asked, what) in [("--absolute-git-dir", "repository"), ("--git-common-dir", "common folder")] {
+        let found = ask(&["rev-parse", asked])?;
+        if found != git_real {
+            return Err(not(format!("git keeps its {what} at {}, not in its own `.git`", found.display())));
+        }
+    }
+    for borrowed in ["objects/info/alternates", "objects/info/http-alternates", "info/grafts"] {
+        if std::fs::symlink_metadata(own_git.join(borrowed)).is_ok() {
+            return Err(not(format!("its `.git/{borrowed}` would read history from somewhere else")));
+        }
+    }
+    Ok(())
+}
+
+/// The branch a run's commits are on: the one recorded for it; a Codex
+/// run's `bhq/<name>`; a Claude Code run's, the branch git lists for the
+/// run's own worktree when one is recorded, else `worktree-<name>` (the
+/// branch Claude Code makes for `-w <name>`).
+fn run_branch(repo: &Path, recorded: Option<String>, runtime: &str, name: &str, own_worktree: Option<&str>) -> String {
+    if let Some(branch) = recorded {
+        return branch;
+    }
+    if runtime == "codex" {
+        return format!("bhq/{name}");
+    }
+    own_worktree.and_then(|own| listed_branch(repo, Path::new(own))).unwrap_or_else(|| format!("worktree-{name}"))
+}
+
+/// The branch `git worktree list` names for the worktree at `own` (its
+/// administrative record in the clone, never the worktree's files).
+fn listed_branch(repo: &Path, own: &Path) -> Option<String> {
+    let own = own.canonicalize().ok()?;
+    let out = git(repo, &["worktree", "list", "--porcelain", "-z"], 4 * 1024 * 1024).ok()?;
+    let mut at: Option<PathBuf> = None;
+    for field in out.split(|b| *b == 0) {
+        let field = String::from_utf8_lossy(field);
+        if let Some(path) = field.strip_prefix("worktree ") {
+            at = PathBuf::from(path).canonicalize().ok();
+        } else if let Some(branch) = field.strip_prefix("branch refs/heads/") {
+            if at.as_deref() == Some(own.as_path()) {
+                return Some(branch.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Pin a target to commits in the project's native clone `repo`. A run is
 /// read from the planner: its task must be the one named and of `project`,
 /// and what it is reviewed on is its branch's commit now against the commit
 /// it branched from.
 pub async fn pin(db: &crate::native::db::NativeDb, repo: &Path, project: &str, target: &Target) -> std::result::Result<Pinned, Refusal> {
-    let (repo, owned) = (repo.to_path_buf(), target.clone());
-    let resolve = |rev: String| {
-        let repo = repo.clone();
-        async move { tokio::task::spawn_blocking(move || commit_of(&repo, &rev)).await.map_err(|e| refuse("review_failed", format!("{e:#}")))? }
-    };
-    match target {
-        Target::Range { base, head } => Ok(Pinned { target: owned, base: Some(resolve(base.clone()).await?), head: resolve(head.clone()).await?, focus: None }),
+    let (base, head, focus) = match target {
+        Target::Range { base, head } => (Some(base.clone()), head.clone(), None),
         Target::File { path, rev } => {
             if !path_ok(path) {
                 return Err(refuse("review_bad_path", format!("{path:?} is not a path in the tree")));
             }
-            let head = resolve(rev.clone().unwrap_or_else(|| "HEAD".into())).await?;
-            Ok(Pinned { target: owned, base: None, head, focus: Some(path.clone()) })
+            (None, rev.clone().unwrap_or_else(|| "HEAD".into()), Some(path.clone()))
         }
         Target::Run { task, run } => {
-            let found: Option<(Option<String>, Option<String>, String)> = sqlx::query_as(
-                "SELECT r.base_commit, r.branch, r.name_tag FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = ? AND r.task_id = ? AND t.project = ?",
+            type Found = (Option<String>, Option<String>, String, String, Option<String>);
+            let found: Option<Found> = sqlx::query_as(
+                "SELECT r.base_commit, r.branch, r.name_tag, r.runtime, r.own_worktree FROM runs r JOIN tasks t ON t.id = r.task_id WHERE r.id = ? AND r.task_id = ? AND t.project = ?",
             )
             .bind(run)
             .bind(task)
@@ -190,17 +306,25 @@ pub async fn pin(db: &crate::native::db::NativeDb, repo: &Path, project: &str, t
             .fetch_optional(db.pool())
             .await
             .map_err(|e| refuse("review_failed", format!("{e:#}")))?;
-            let Some((base, branch, name)) = found else {
+            let Some((base, branch, name, runtime, own)) = found else {
                 return Err(refuse("review_no_run", format!("run {run} is not a run of task {task} of {project}")));
             };
             let Some(base) = base else {
                 return Err(refuse("review_no_base", format!("run {run} has no recorded commit it branched from")));
             };
-            let branch = branch.unwrap_or_else(|| format!("bhq/{name}"));
-            let head = resolve(format!("refs/heads/{branch}")).await?;
-            Ok(Pinned { target: owned, base: Some(resolve(base).await?), head, focus: None })
+            let repo = repo.to_path_buf();
+            let branch = tokio::task::spawn_blocking(move || run_branch(&repo, branch, &runtime, &name, own.as_deref())).await.map_err(|e| refuse("review_failed", format!("{e:#}")))?;
+            (Some(base), format!("refs/heads/{branch}"), None)
         }
-    }
+    };
+    let (repo, target) = (repo.to_path_buf(), target.clone());
+    tokio::task::spawn_blocking(move || {
+        let base = base.map(|base| commit_of(&repo, &base)).transpose()?;
+        let head = commit_of(&repo, &head)?;
+        pinned(&repo, target, base, head, focus)
+    })
+    .await
+    .map_err(|e| refuse("review_failed", format!("{e:#}")))?
 }
 
 /// Whether `path` is one the snapshot may make: relative, plain components,
@@ -253,7 +377,7 @@ fn changed_paths(repo: &Path, base: &str, head: &str) -> Result<BTreeMap<String,
 
 /// The patch from `base` to `head` with three lines of context, refused past [`MAX_PATCH_BYTES`].
 fn patch(repo: &Path, base: &str, head: &str) -> std::result::Result<Vec<u8>, Refusal> {
-    git(repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--text", "-U3", base, head, "--"], MAX_PATCH_BYTES)
+    git(repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--text", "--src-prefix=a/", "--dst-prefix=b/", "-U3", base, head, "--"], MAX_PATCH_BYTES)
         .map_err(|e| refuse("review_too_large", format!("the patch could not be taken whole within {MAX_PATCH_BYTES} bytes: {e:#}")))
 }
 
@@ -316,9 +440,8 @@ fn make_dirs(root: &Path, dir: &Path) -> Result<()> {
 
 /// Write each `(oid, path)` blob of `repo` under `root`, new files only; their line counts.
 fn write_blobs(repo: &Path, root: &Path, blobs: &[(String, String)]) -> Result<Vec<u64>> {
-    let mut child = Command::new("git")
-        .current_dir(repo)
-        .args(["-c", "core.fsmonitor=false", "--no-pager", "cat-file", "--batch"])
+    let mut child = git_command(repo)
+        .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -363,7 +486,7 @@ fn write_blobs(repo: &Path, root: &Path, blobs: &[(String, String)]) -> Result<V
 /// the bounds before anything is written.
 pub fn snapshot(repo: &Path, pinned: &Pinned, dir: &Path) -> std::result::Result<Manifest, Refusal> {
     let failed = |e: anyhow::Error| refuse("review_snapshot_failed", format!("{e:#}"));
-    let head_entries = ls_tree(repo, &pinned.head).map_err(failed)?;
+    let head_entries = ls_tree(repo, &pinned.head_tree).map_err(failed)?;
     let mut manifest = Manifest { head: pinned.head.clone(), base: pinned.base.clone(), focus: pinned.focus.clone(), ..Default::default() };
     let (mut head_blobs, mut total) = (Vec::new(), 0u64);
     for entry in head_entries {
@@ -387,9 +510,13 @@ pub fn snapshot(repo: &Path, pinned: &Pinned, dir: &Path) -> std::result::Result
     }
     let mut patch_bytes = Vec::new();
     let mut base_blobs = Vec::new();
-    if let Some(base) = &pinned.base {
-        let changed = changed_paths(repo, base, &pinned.head).map_err(failed)?;
-        patch_bytes = patch(repo, base, &pinned.head)?;
+    if let Some(base) = &pinned.base_tree {
+        let changed = changed_paths(repo, base, &pinned.head_tree).map_err(failed)?;
+        patch_bytes = patch(repo, base, &pinned.head_tree)?;
+        let digest = format!("{:x}", Sha256::digest(&patch_bytes));
+        if pinned.patch_sha256.as_deref() != Some(digest.as_str()) {
+            return Err(refuse("review_pin_changed", format!("the patch between the pinned trees has the digest {digest}, not the pinned {}", pinned.patch_sha256.as_deref().unwrap_or("none"))));
+        }
         let mut ranges = hunks(&patch_bytes);
         for entry in ls_tree(repo, base).map_err(failed)? {
             if changed.contains_key(&entry.path) && matches!(entry.mode.as_str(), "100644" | "100755") && entry.kind == "blob" {

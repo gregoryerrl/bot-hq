@@ -37,6 +37,8 @@ pub struct State {
     pub threads: HashMap<String, FakeThread>,
     /// Methods whose answer is lost after the call took effect.
     pub lose: HashSet<&'static str>,
+    /// Methods whose call takes effect and is answered with an empty object.
+    pub garble: HashSet<&'static str>,
     /// Methods refused with an error, nothing done.
     pub refuse: HashSet<&'static str>,
     /// Every call is never sent.
@@ -303,6 +305,9 @@ impl FakeDaemon {
         };
         if s.lose.contains(method) {
             return Err(Failure::Timeout { method: method.into(), after: Duration::from_secs(30) });
+        }
+        if s.garble.contains(method) {
+            return Ok(json!({}));
         }
         Ok(answer)
     }

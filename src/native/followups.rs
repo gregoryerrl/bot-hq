@@ -458,6 +458,16 @@ impl FollowUps {
 
     /// Queue a message for a run. Returns its tag.
     pub async fn enqueue(&self, run_id: i64, text: &str, from: Sender) -> Result<String> {
+        let mut change = self.db.begin_writing().await?;
+        let tag = Self::enqueue_within(&mut change, run_id, text, from).await?;
+        change.commit().await?;
+        Ok(tag)
+    }
+
+    /// [`Self::enqueue`], as a part of the caller's change: what else the
+    /// caller writes there (a review's delivery) is kept with the message or
+    /// lost with it.
+    pub async fn enqueue_within(within: &mut sqlx::SqliteConnection, run_id: i64, text: &str, from: Sender) -> Result<String> {
         ensure!(!text.trim().is_empty(), "a follow-up needs some text");
         ensure!(!text.contains('\0'), "a follow-up cannot hold a NUL character");
         ensure!(text.len() <= MAX_TEXT_BYTES, "a follow-up is at most {MAX_TEXT_BYTES} bytes; this one is {}", text.len());
@@ -466,21 +476,19 @@ impl FollowUps {
         ensure!(!text.contains(&format!("{MARK_OPENS}{TAG_OPENS}")), "a follow-up cannot hold the mark of a follow-up (\"{MARK_OPENS}{TAG_OPENS}…\")");
         let tag = new_tag();
         let from = sender_word(from)?;
-        let mut change = self.db.begin_writing().await?;
         // Somebody's own word for the session comes instead of bot-hq's "continue", not behind
         // or before it: a message of bot-hq's own that still waits (after an API error, after a
         // pause) is taken back in the change that queues this.
-        Self::withdraw_own_within(&mut change, run_id).await?;
+        Self::withdraw_own_within(&mut *within, run_id).await?;
         sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (?, ?, ?, ?, 'queued', ?)")
             .bind(run_id)
             .bind(&tag)
             .bind(text)
             .bind(from)
             .bind(now())
-            .execute(&mut *change)
+            .execute(&mut *within)
             .await
             .with_context(|| format!("queueing a follow-up for run {run_id}"))?;
-        change.commit().await?;
         Ok(tag)
     }
 

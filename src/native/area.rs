@@ -1069,15 +1069,20 @@ impl Native {
             Err(refused) => return Ok(Err(refused)),
         };
         self.runner.review_wait(accepted.review, wait_ms).await?;
-        let mut read = self.runner.review_read(project, accepted.review).await?.unwrap_or(serde_json::Value::Null);
+        // The first page, bounded as any read is.
+        let mut read = self.runner.review_read(project, accepted.review, crate::native::runner::ReviewPage::default()).await?.unwrap_or(serde_json::Value::Null);
         read["again"] = serde_json::json!(accepted.again);
         Ok(Ok(read))
     }
 
-    /// See [`Runner::review_read`]; waits up to `wait_ms` for the review to end.
-    pub async fn review_read(&self, project: &str, review: i64, wait_ms: u64) -> anyhow::Result<Option<serde_json::Value>> {
+    /// See [`Runner::review_read`]; waits up to `wait_ms` for the review to
+    /// end, once it is known to be a review of `project`.
+    pub async fn review_read(&self, project: &str, review: i64, page: crate::native::runner::ReviewPage, wait_ms: u64) -> anyhow::Result<Option<serde_json::Value>> {
+        if !self.runner.review_of(project, review).await? {
+            return Ok(None);
+        }
         self.runner.review_wait(review, wait_ms).await?;
-        self.runner.review_read(project, review).await
+        self.runner.review_read(project, review, page).await
     }
 
     /// See [`Runner::review_deliver`].

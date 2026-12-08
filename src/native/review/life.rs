@@ -65,7 +65,7 @@ pub struct Reviews {
 
 const OPEN: &str = "state IN ('queued','preparing','dispatching','running','stopping')";
 
-/// How long a stop is waited for before the review is ended as timed out anyway.
+/// How long a stop is waited for before it is said to be unconfirmed (the review stays open).
 const STOP_GRACE_SECS: i64 = 60;
 /// How long after the deadline a review that cannot be looked at is ended.
 const UNSEEN_GRACE_SECS: i64 = 300;
@@ -98,6 +98,26 @@ struct Row {
     created_at: String,
     deadline_at: Option<String>,
     stop_asked_at: Option<String>,
+}
+
+/// Whether a review's thread was seen at rest ([`Reviews::quiet`]).
+enum Rest {
+    Quiet,
+    NotYet(String),
+}
+
+/// Settles a review when dropped still armed: see [`Reviews::dispatch`].
+struct Settle {
+    reviews: Option<Arc<Reviews>>,
+    review: i64,
+}
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        if let Some(reviews) = self.reviews.take() {
+            reviews.settle(self.review);
+        }
+    }
 }
 
 impl Reviews {
@@ -133,23 +153,31 @@ impl Reviews {
         }
     }
 
+    /// The review `request_id` made before in `project`, when it made one:
+    /// answered again when `sha` is the request it was made for, refused
+    /// when it asked for something else. Read before anything the request
+    /// names is resolved again, so a retry answers the review it made even
+    /// when a branch or a saved row it named is gone since.
+    pub async fn known(&self, project: &str, request_id: &str, sha: &str) -> std::result::Result<Option<Accepted>, Refusal> {
+        let found: Option<(i64, String)> = sqlx::query_as("SELECT id, request_sha256 FROM reviews WHERE project = ? AND request_id = ?")
+            .bind(project)
+            .bind(request_id)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(|e| ("review_failed", format!("{e:#}")))?;
+        match found {
+            None => Ok(None),
+            Some((review, had)) if had == sha => Ok(Some(Accepted { review, again: true })),
+            Some((review, _)) => Err(("request_id_reused", format!("request id {request_id} named review {review}, which asked for something else"))),
+        }
+    }
+
     /// Accept a request: the review it made before when this request id
     /// has one (the same request, or refused), else a new review, pinned
     /// now. Nothing is sent to a model here.
     pub async fn accept(&self, request: &Request, pinned: &Pinned, sha: &str) -> std::result::Result<Accepted, Refusal> {
-        let failed = |e: sqlx::Error| ("review_failed", format!("{e:#}"));
-        let existing = |db: NativeDb, project: String, id: String| async move {
-            sqlx::query_as::<_, (i64, String)>("SELECT id, request_sha256 FROM reviews WHERE project = ? AND request_id = ?").bind(project).bind(id).fetch_optional(db.pool()).await
-        };
-        let known = |(review, had): (i64, String)| {
-            if had == sha {
-                Ok(Accepted { review, again: true })
-            } else {
-                Err(("request_id_reused", format!("request id {} named review {review}, which asked for something else", request.request_id)))
-            }
-        };
-        if let Some(found) = existing(self.db.clone(), request.project.clone(), request.request_id.clone()).await.map_err(failed)? {
-            return known(found);
+        if let Some(found) = self.known(&request.project, &request.request_id, sha).await? {
+            return Ok(found);
         }
         let inserted = sqlx::query(
             "INSERT INTO reviews (project, request_id, request_sha256, requested_by, target, model_row, model, home, effort, prior_review_id, state, deadline_secs, created_at)
@@ -173,10 +201,9 @@ impl Reviews {
             Ok(done) => Ok(Accepted { review: done.last_insert_rowid(), again: false }),
             // A request with the same id that came in between.
             Err(e) if e.as_database_error().is_some_and(|d| d.is_unique_violation()) => {
-                let found = existing(self.db.clone(), request.project.clone(), request.request_id.clone()).await.map_err(failed)?;
-                found.map(known).unwrap_or_else(|| Err(("review_failed", "a request id was taken and then not found".into())))
+                self.known(&request.project, &request.request_id, sha).await?.ok_or_else(|| ("review_failed", "a request id was taken and then not found".into()))
             }
-            Err(e) => Err(failed(e)),
+            Err(e) => Err(("review_failed", format!("{e:#}"))),
         }
     }
 
@@ -184,7 +211,43 @@ impl Reviews {
     /// caller's word is asked again before the thread and before the turn),
     /// then watch it in a task of its own. A review that cannot go on is
     /// ended here, with why.
+    ///
+    /// Called with no wait after [`Self::accept`]: its first step arms a
+    /// guard, so a review is settled ([`Self::settle`]) whatever becomes of
+    /// this call: an error after acceptance, or a caller that is dropped
+    /// part way (an `app_control` call cancelled), leaves no review stranded
+    /// until a restart.
     pub async fn dispatch(self: &Arc<Self>, review: i64, repo: &Path, prior: &[Prior]) -> Result<()> {
+        let mut guard = Settle { reviews: Some(Arc::clone(self)), review };
+        let sent = self.send(review, repo, prior).await;
+        if sent.is_ok() {
+            guard.reviews = None;
+        }
+        sent
+    }
+
+    /// Settle a review whose dispatch did not finish: one that was not sent
+    /// ends `interrupted` (its snapshot kept); one with a thread is watched,
+    /// its turn found by its tag (never sent again); one that ended is left.
+    pub fn settle(self: &Arc<Self>, review: i64) {
+        let reviews = Arc::clone(self);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        runtime.spawn(async move {
+            let state: Result<String> = sqlx::query_scalar("SELECT state FROM reviews WHERE id = ?").bind(review).fetch_one(reviews.db.pool()).await.map_err(Into::into);
+            match state.as_deref() {
+                Ok("queued" | "preparing") => {
+                    if let Err(e) = reviews.end(review, "interrupted", Some("dispatch_lost"), Some("the call that was sending the review ended before it was sent"), None, None).await {
+                        tracing::warn!(review, "a review whose dispatch ended could not be settled: {e:#}");
+                    }
+                }
+                Ok("dispatching" | "running" | "stopping") => reviews.watch(review),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(review, "a review whose dispatch ended could not be read: {e:#}"),
+            }
+        });
+    }
+
+    async fn send(self: &Arc<Self>, review: i64, repo: &Path, prior: &[Prior]) -> Result<()> {
         let row = self.row(review).await?;
         if row.state != "queued" {
             return Ok(());
@@ -256,10 +319,13 @@ impl Reviews {
         let mut params = protocol::turn_start(&thread, &super::prompt(&pinned, &manifest, prior), &tag_of(review), row.effort.as_deref());
         params["outputSchema"] = super::output_schema();
         match conn.call().call("turn/start", params).await {
-            Ok(answer) => {
-                let turn = protocol::started_turn(&answer)?;
-                sqlx::query("UPDATE reviews SET state = 'running', turn_id = ? WHERE id = ? AND state = 'dispatching'").bind(&turn).bind(review).execute(self.db.pool()).await?;
-            }
+            Ok(answer) => match protocol::started_turn(&answer) {
+                Ok(turn) => {
+                    sqlx::query("UPDATE reviews SET state = 'running', turn_id = ? WHERE id = ? AND state = 'dispatching'").bind(&turn).bind(review).execute(self.db.pool()).await?;
+                }
+                // Taken, by an answer that does not say which turn: the watch finds it by its tag.
+                Err(e) => tracing::warn!(review, "a review's turn was answered without its id: {e:#}"),
+            },
             // Sent, and not known to have been taken: the watch finds the turn by its tag, or ends the review.
             Err(e) if e.outcome_unknown() => tracing::warn!(review, "a review's turn may or may not have been taken: {e}"),
             Err(e) => {
@@ -338,9 +404,14 @@ impl Reviews {
             Some(id) => turns.iter().find(|t| &t.id == id),
             None => turns.iter().find(|t| t.client_id.as_deref() == Some(tag.as_str())),
         };
+        let late = row.deadline_at.as_deref().is_some_and(|at| secs_since(at) >= 0);
         let Some(turn) = turn else {
             // Never taken: after a minute with nothing of it on the thread, it is not coming.
             if row.turn_id.is_none() && secs_since(&row.created_at) > 60 {
+                if let Rest::NotYet(why) = self.quiet(&conn, &row, &thread, &turns).await {
+                    self.unquiet(&row, &why).await?;
+                    return Ok(false);
+                }
                 self.end_on(&conn, &row, "interrupted", Some("not_admitted"), Some("the daemon has no turn of this review"), None, None).await?;
                 return Ok(true);
             }
@@ -349,28 +420,33 @@ impl Reviews {
         if row.turn_id.is_none() {
             sqlx::query("UPDATE reviews SET state = 'running', turn_id = ? WHERE id = ? AND state = 'dispatching'").bind(&turn.id).bind(review).execute(self.db.pool()).await?;
         }
-        match turn.status {
-            TurnStatus::InProgress => {
-                let late = row.deadline_at.as_deref().is_some_and(|at| secs_since(at) >= 0);
-                if row.state == "stopping" {
-                    if row.stop_asked_at.as_deref().is_some_and(|at| secs_since(at) > STOP_GRACE_SECS) {
-                        self.end_on(&conn, &row, "timed_out", Some("stop_unconfirmed"), Some("the turn was asked to stop and had not stopped a minute later"), None, None).await?;
-                        return Ok(true);
-                    }
-                } else if late {
+        if turn.status == TurnStatus::InProgress {
+            if row.state == "stopping" || late {
+                // Asked at every look, and so again after a restart: the exact turn to stop, and
+                // every command the thread lists to end. A stop not seen is said, never assumed.
+                if row.state != "stopping" {
                     sqlx::query("UPDATE reviews SET state = 'stopping', stop_asked_at = ? WHERE id = ? AND state IN ('running','dispatching')").bind(now()).bind(review).execute(self.db.pool()).await?;
-                    if let Err(e) = conn.call().call("turn/interrupt", json!({"threadId": thread, "turnId": turn.id})).await {
-                        tracing::warn!(review, "a late review's turn could not be asked to stop: {e}");
-                    }
                 }
-                Ok(false)
+                if let Rest::NotYet(why) = self.quiet(&conn, &row, &thread, &turns).await {
+                    self.unquiet(&row, &why).await?;
+                }
             }
+            return Ok(false);
+        }
+        // The turn is over. Nothing of the review may still be at work (a background command
+        // could still change its folder) before the folder is read, judged or removed.
+        if let Rest::NotYet(why) = self.quiet(&conn, &row, &thread, &turns).await {
+            self.unquiet(&row, &why).await?;
+            return Ok(false);
+        }
+        match turn.status {
+            TurnStatus::InProgress => Ok(false),
             TurnStatus::Failed => {
                 self.end_on(&conn, &row, "failed", Some("turn_failed"), turn.error.as_deref(), None, None).await?;
                 Ok(true)
             }
             TurnStatus::Interrupted => {
-                let (state, because) = if row.state == "stopping" { ("timed_out", "deadline") } else { ("interrupted", "turn_interrupted") };
+                let (state, because) = if late { ("timed_out", "deadline") } else { ("interrupted", "turn_interrupted") };
                 self.end_on(&conn, &row, state, Some(because), turn.error.as_deref(), None, None).await?;
                 Ok(true)
             }
@@ -401,6 +477,92 @@ impl Reviews {
                 Ok(true)
             }
         }
+    }
+
+    /// Bring the review's thread to rest, as far as this look can: every
+    /// turn of it that is not over is asked to stop by its exact id, every
+    /// command its background list shows is ended, and the list, read to its
+    /// end, is then empty. Only that is [`Rest::Quiet`].
+    async fn quiet(&self, conn: &Arc<dyn Daemon>, row: &Row, thread: &str, turns: &[protocol::Turn]) -> Rest {
+        for open in turns.iter().filter(|t| t.status.ended().is_none()) {
+            if let Err(e) = conn.call().call("turn/interrupt", protocol::turn_interrupt(thread, &open.id)).await {
+                tracing::warn!(review = row.id, "a review's turn could not be asked to stop: {e}");
+            }
+        }
+        let listed = match self.terminals(conn, row, thread).await {
+            Ok(listed) => listed,
+            Err(why) => return Rest::NotYet(why),
+        };
+        for process in &listed {
+            if let Err(e) = conn.call().call("thread/backgroundTerminals/terminate", protocol::terminal_terminate(thread, process)).await {
+                tracing::warn!(review = row.id, "a review's command could not be ended: {e}");
+            }
+        }
+        if let Some(open) = turns.iter().find(|t| t.status.ended().is_none()) {
+            return Rest::NotYet(format!("turn {} is still at work", open.id));
+        }
+        if listed.is_empty() {
+            return Rest::Quiet;
+        }
+        match self.terminals(conn, row, thread).await {
+            Ok(left) if left.is_empty() => Rest::Quiet,
+            Ok(left) => Rest::NotYet(format!("{} background command(s) of the review are still listed", left.len())),
+            Err(why) => Rest::NotYet(why),
+        }
+    }
+
+    /// Every background command the review's thread lists, read to the end
+    /// of the list. A thread the daemon let go of is taken up again in the
+    /// review's own folder (in the worker's posture) to have its list read.
+    async fn terminals(&self, conn: &Arc<dyn Daemon>, row: &Row, thread: &str) -> std::result::Result<Vec<String>, String> {
+        let (mut all, mut cursor, mut resumed) = (Vec::new(), None::<String>, false);
+        for _ in 0..protocol::MAX_PAGES {
+            match conn.call().call("thread/backgroundTerminals/list", protocol::terminals_list(thread, cursor.as_deref())).await {
+                Ok(page) => {
+                    let (listed, next) = protocol::read_terminals(&page).map_err(|e| format!("{e:#}"))?;
+                    all.extend(listed.into_iter().map(|t| t.process_id));
+                    match next {
+                        None => return Ok(all),
+                        Some(next) => cursor = Some(next),
+                    }
+                }
+                Err(Failure::Rpc { error, .. }) if protocol::not_loaded(&error) && !resumed => {
+                    let dir = row.snapshot_path.as_deref().ok_or("the thread is not loaded, and the review has no folder to take it up again in")?;
+                    let answer = conn.call().call("thread/resume", protocol::thread_resume(thread, Path::new(dir))).await.map_err(|e| format!("the thread could not be taken up again to list its commands: {e}"))?;
+                    match crate::native::codex::daemon::check_thread(&answer, Path::new(dir)) {
+                        Ok(named) if named == thread => {}
+                        Ok(named) => return Err(format!("taking up {thread} again answered for {named}")),
+                        Err((_, text)) => return Err(text),
+                    }
+                    (all, cursor, resumed) = (Vec::new(), None, true);
+                }
+                Err(e) => return Err(format!("the review's commands could not be listed: {e}")),
+            }
+        }
+        Err("the review's command list did not end".into())
+    }
+
+    /// A review whose thread is not yet at rest stays open, `stopping`, and
+    /// is looked at again; past [`STOP_GRACE_SECS`] it says so
+    /// (`stop_unconfirmed`, with why) and stays open: its folder is neither
+    /// read nor removed, and its thread is not archived, on the assumption.
+    async fn unquiet(&self, row: &Row, why: &str) -> Result<()> {
+        let asked = row.stop_asked_at.clone().unwrap_or_else(now);
+        let unconfirmed = secs_since(&asked) > STOP_GRACE_SECS;
+        sqlx::query(
+            "UPDATE reviews SET state = 'stopping', stop_asked_at = COALESCE(stop_asked_at, ?),
+                    because = CASE WHEN ? THEN 'stop_unconfirmed' ELSE because END,
+                    error = CASE WHEN ? THEN ? ELSE error END
+              WHERE id = ? AND state IN ('dispatching','running','stopping')",
+        )
+        .bind(&asked)
+        .bind(unconfirmed)
+        .bind(unconfirmed)
+        .bind(super::bounded(why))
+        .bind(row.id)
+        .execute(self.db.pool())
+        .await?;
+        Ok(())
     }
 
     async fn prior_of(&self, review: i64) -> Result<Vec<Prior>> {

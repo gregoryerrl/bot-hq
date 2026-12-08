@@ -37,8 +37,8 @@ fn repo() -> (tempfile::TempDir, String, String) {
     (dir, base, head)
 }
 
-fn range(base: &str, head: &str) -> Pinned {
-    Pinned { target: Target::Range { base: base.into(), head: head.into() }, base: Some(base.into()), head: head.into(), focus: None }
+fn range(dir: &Path, base: &str, head: &str) -> Pinned {
+    pinned(dir, Target::Range { base: base.into(), head: head.into() }, Some(base.into()), head.into(), None).unwrap()
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn a_snapshot_holds_the_head_tree_the_changed_base_files_and_the_patch_and_nothi
     let (dir, base, head) = repo();
     let out = tempfile::tempdir().unwrap();
     let snap = out.path().join("1");
-    let manifest = snapshot(dir.path(), &range(&base, &head), &snap).unwrap();
+    let manifest = snapshot(dir.path(), &range(dir.path(), &base, &head), &snap).unwrap();
     assert_eq!(manifest.head_files.keys().collect::<Vec<_>>(), ["a.txt", "c.txt", "d/e.txt"]);
     assert_eq!(manifest.base_files.keys().collect::<Vec<_>>(), ["a.txt", "b.txt"]);
     assert_eq!(manifest.head_files["c.txt"].lines, 2, "a last line with no newline is a line");
@@ -64,7 +64,7 @@ fn a_snapshot_holds_the_head_tree_the_changed_base_files_and_the_patch_and_nothi
     let listed: Manifest = serde_json::from_slice(&std::fs::read(snap.join("input/manifest.json")).unwrap()).unwrap();
     assert_eq!(listed, manifest);
     // A folder that is there already is not written into.
-    assert_eq!(snapshot(dir.path(), &range(&base, &head), &snap).unwrap_err().0, "review_snapshot_failed");
+    assert_eq!(snapshot(dir.path(), &range(dir.path(), &base, &head), &snap).unwrap_err().0, "review_snapshot_failed");
 }
 
 #[cfg(unix)]
@@ -73,7 +73,7 @@ fn a_sealed_snapshot_changes_its_fingerprint_when_anything_in_it_changes() {
     let (dir, base, head) = repo();
     let out = tempfile::tempdir().unwrap();
     let snap = out.path().join("1");
-    snapshot(dir.path(), &range(&base, &head), &snap).unwrap();
+    snapshot(dir.path(), &range(dir.path(), &base, &head), &snap).unwrap();
     seal(&snap).unwrap();
     let print = fingerprint(&snap).unwrap();
     assert!(std::fs::write(snap.join("src/a.txt"), "x").is_err(), "a sealed file was written");
@@ -109,9 +109,9 @@ fn a_patch_past_its_bound_and_an_unknown_rev_are_refused() {
     git_in(dir.path(), &["add", "-A"]);
     git_in(dir.path(), &["commit", "-qm", "big"]);
     let head = git_in(dir.path(), &["rev-parse", "HEAD"]);
-    let out = tempfile::tempdir().unwrap();
-    assert_eq!(snapshot(dir.path(), &range(&base, &head), &out.path().join("1")).unwrap_err().0, "review_too_large");
-    assert!(!out.path().join("1").exists(), "a refused snapshot wrote something");
+    // Refused when it is pinned, before anything is accepted or written.
+    let asked = Target::Range { base: base.clone(), head: head.clone() };
+    assert_eq!(pinned(dir.path(), asked, Some(base.clone()), head.clone(), None).unwrap_err().0, "review_too_large");
     assert_eq!(commit_of(dir.path(), "nope").unwrap_err().0, "review_unknown_rev");
     assert_eq!(commit_of(dir.path(), "--all").unwrap_err().0, "review_bad_rev");
     assert_eq!(commit_of(dir.path(), "HEAD~2").unwrap(), base);
@@ -119,7 +119,7 @@ fn a_patch_past_its_bound_and_an_unknown_rev_are_refused() {
 
 fn manifest_of(dir: &Path, base: &str, head: &str) -> Manifest {
     let out = tempfile::tempdir().unwrap();
-    snapshot(dir, &range(base, head), &out.path().join("1")).unwrap()
+    snapshot(dir, &range(dir, base, head), &out.path().join("1")).unwrap()
 }
 
 fn finding(path: &str, side: &str, start: i64, end: i64) -> Value {
@@ -168,7 +168,7 @@ fn a_prior_finding_the_reviewer_did_not_answer_is_marked_and_one_answered_twice_
     assert_eq!(valid.prior_findings.iter().map(|p| (p.id.as_str(), p.status.as_str())).collect::<Vec<_>>(), [("R1-F1", "fixed"), ("R1-F2", "cannot_verify")]);
     let twice = answer(vec![], vec![json!({"id": "R1-F1", "status": "fixed", "note": ""}), json!({"id": "R1-F1", "status": "still_open", "note": ""})]);
     assert!(validate(2, &twice, &manifest, &prior).unwrap_err().contains("twice"));
-    let text = prompt(&range(&base, &head), &manifest, &prior);
+    let text = prompt(&range(dir.path(), &base, &head), &manifest, &prior);
     assert!(text.contains("R1-F2 [P1] t — a.txt head lines 5–5") && text.contains("read only"), "{text}");
 }
 
@@ -234,8 +234,8 @@ impl Bench {
         request.prior_review_id = prior;
         let pinned = pin(&self.db, &self.repo, "pilot", &request.target).await.unwrap();
         let sha = request_sha256("pilot", &request.target, "row", Some("low"), prior, 600);
-        let accepted = self.reviews.accept(&request, &pinned, &sha).await.unwrap();
         let prior = self.reviews.prior("pilot", prior).await.unwrap();
+        let accepted = self.reviews.accept(&request, &pinned, &sha).await.unwrap();
         self.reviews.dispatch(accepted.review, &self.repo, &prior).await.unwrap();
         let thread = self.field(accepted.review, "thread_id").await.unwrap_or_default();
         (accepted.review, thread)
@@ -400,4 +400,238 @@ async fn a_review_of_a_run_reads_its_branch_against_where_it_branched_from() {
     assert_eq!(pin(&b.db, &b.repo, "other", &Target::Run { task, run }).await.unwrap_err().0, "review_no_run");
     let file = pin(&b.db, &b.repo, "pilot", &Target::File { path: "c.txt".into(), rev: None }).await.unwrap();
     assert_eq!((file.base, file.focus.as_deref()), (None, Some("c.txt")));
+}
+
+/// A native folder holding a project's clone, made as bot-hq makes one.
+fn native_with_clone() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let (source, _, _) = repo();
+    let native = tempfile::tempdir().unwrap();
+    let root = native.path().canonicalize().unwrap();
+    let clone = root.join("pilot");
+    let out = Command::new("git").args(["clone", "-q", "--no-local"]).arg(source.path()).arg(&clone).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    (native, root, clone)
+}
+
+#[test]
+fn only_the_projects_own_clone_is_read() {
+    let (_native, root, clone) = native_with_clone();
+    own_clone(&root, &clone).unwrap();
+    // A clone reached through a link: the link's target is another repository.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&clone, root.join("linked")).unwrap();
+        assert_eq!(own_clone(&root, &root.join("linked")).unwrap_err().0, "review_no_clone");
+    }
+    // A `.git` that is a file leading elsewhere.
+    let other = root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join(".git"), format!("gitdir: {}\n", clone.join(".git").display())).unwrap();
+    assert_eq!(own_clone(&root, &other).unwrap_err().0, "review_no_clone");
+    // A folder inside the clone: git would take the clone above it.
+    std::fs::create_dir(clone.join("sub")).unwrap();
+    std::fs::create_dir(clone.join("sub/.git")).unwrap();
+    assert_eq!(own_clone(&root, &clone.join("sub")).unwrap_err().0, "review_no_clone");
+    // Objects borrowed from another store.
+    std::fs::write(clone.join(".git/objects/info/alternates"), "/elsewhere/objects\n").unwrap();
+    let refused = own_clone(&root, &clone).unwrap_err();
+    assert!(refused.0 == "review_no_clone" && refused.1.contains("alternates"), "{refused:?}");
+}
+
+#[test]
+fn git_runs_with_nothing_of_the_environment_that_selects_a_repository() {
+    let (dir, _, head) = repo();
+    let command = git_command(dir.path());
+    let set: BTreeMap<String, Option<String>> =
+        command.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+    for (name, value) in [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_NO_REPLACE_OBJECTS", "1"), ("GIT_NO_LAZY_FETCH", "1")] {
+        assert_eq!(set.get(name).cloned().flatten().as_deref(), Some(value), "{name}");
+    }
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy().into_owned();
+        if name.starts_with("GIT_") && !set.contains_key(&name) {
+            panic!("{name} is passed on to git");
+        }
+    }
+    // A replace object is not honoured: the head reads as it was committed.
+    let base = git_in(dir.path(), &["rev-parse", "HEAD~1"]);
+    git_in(dir.path(), &["replace", &head, &base]);
+    assert_eq!(tree_of(dir.path(), &head).unwrap(), git_in(dir.path(), &["--no-replace-objects", "rev-parse", &format!("{head}^{{tree}}")]));
+}
+
+#[test]
+fn the_pins_hold_the_trees_and_the_patchs_digest_and_the_copy_must_match_them() {
+    let (dir, base, head) = repo();
+    let pinned = range(dir.path(), &base, &head);
+    assert_eq!(pinned.head_tree, git_in(dir.path(), &["rev-parse", &format!("{head}^{{tree}}")]));
+    assert_eq!(pinned.base_tree.as_deref(), Some(git_in(dir.path(), &["rev-parse", &format!("{base}^{{tree}}")]).as_str()));
+    let digest = pinned.patch_sha256.clone().unwrap();
+    assert_eq!(digest.len(), 64);
+    let out = tempfile::tempdir().unwrap();
+    let patch = {
+        snapshot(dir.path(), &pinned, &out.path().join("1")).unwrap();
+        std::fs::read(out.path().join("1/input/patch.diff")).unwrap()
+    };
+    assert_eq!(format!("{:x}", Sha256::digest(&patch)), digest, "the copy's patch is the pinned one");
+    let mut other = pinned.clone();
+    other.patch_sha256 = Some("0".repeat(64));
+    assert_eq!(snapshot(dir.path(), &other, &out.path().join("2")).unwrap_err().0, "review_pin_changed");
+    assert!(!out.path().join("2").exists());
+    let file = pinned_file(dir.path());
+    assert_eq!((file.base_tree, file.patch_sha256), (None, None));
+}
+
+fn pinned_file(dir: &Path) -> Pinned {
+    let head = git_in(dir, &["rev-parse", "HEAD"]);
+    pinned(dir, Target::File { path: "c.txt".into(), rev: None }, None, head, Some("c.txt".into())).unwrap()
+}
+
+#[tokio::test]
+async fn a_claude_codes_run_is_read_on_the_branch_its_worktree_is_on() {
+    let b = Bench::new().await;
+    let task = sqlx::query("INSERT INTO tasks (project, number, file_path, title, status, created_at, updated_at) VALUES ('pilot', 1, 'tasks/001-x.md', 'x', 'running', 'n', 'n')")
+        .execute(b.db.pool())
+        .await
+        .unwrap()
+        .last_insert_rowid();
+    let run_of = |name: &'static str, runtime: &'static str, own: Option<String>| {
+        let (db, base) = (b.db.clone(), b.base.clone());
+        async move {
+            sqlx::query("INSERT INTO runs (task_id, name_tag, base_commit, runtime, own_worktree) VALUES (?, ?, ?, ?, ?)")
+                .bind(task)
+                .bind(name)
+                .bind(base)
+                .bind(runtime)
+                .bind(own)
+                .execute(db.pool())
+                .await
+                .unwrap()
+                .last_insert_rowid()
+        }
+    };
+    // Claude Code's `-w <name>` branch, with no worktree recorded.
+    git_in(&b.repo, &["branch", "worktree-run-2", &b.head]);
+    let run = run_of("run-2", "claude_code", None).await;
+    let pinned = pin(&b.db, &b.repo, "pilot", &Target::Run { task, run }).await.unwrap();
+    assert_eq!((pinned.base.as_deref(), pinned.head.as_str()), (Some(b.base.as_str()), b.head.as_str()));
+    // A Claude Code run whose own worktree is on another branch: that branch.
+    let worktree = b.repo.join(".claude/worktrees/run-3");
+    git_in(&b.repo, &["worktree", "add", "-q", "-b", "moved-on", worktree.to_str().unwrap(), &b.base]);
+    std::fs::write(worktree.join("z.txt"), "z\n").unwrap();
+    git_in(&worktree, &["add", "z.txt"]);
+    git_in(&worktree, &["commit", "-qm", "z"]);
+    let moved = git_in(&worktree, &["rev-parse", "HEAD"]);
+    let run = run_of("run-3", "claude_code", Some(worktree.to_string_lossy().into_owned())).await;
+    assert_eq!(pin(&b.db, &b.repo, "pilot", &Target::Run { task, run }).await.unwrap().head, moved);
+    // A Codex run's branch is bot-hq's own; one that is not there is refused.
+    let run = run_of("run-4", "codex", None).await;
+    assert_eq!(pin(&b.db, &b.repo, "pilot", &Target::Run { task, run }).await.unwrap_err().0, "review_unknown_rev");
+    git_in(&b.repo, &["branch", "bhq/run-4", &b.head]);
+    assert_eq!(pin(&b.db, &b.repo, "pilot", &Target::Run { task, run }).await.unwrap().head, b.head);
+}
+
+/// Add a background command to the review's thread, as the reviewer's own shell would leave one.
+fn leave_command(b: &Bench, thread: &str) {
+    b.fake.daemon.with(|s| s.threads.get_mut(thread).unwrap().terminals.push("p-1".into()));
+}
+
+#[tokio::test]
+async fn a_completed_turn_is_judged_only_once_every_command_of_it_has_ended() {
+    let b = Bench::new().await;
+    let (review, thread) = b.start("q1", None).await;
+    let dir = PathBuf::from(b.field(review, "snapshot_path").await.unwrap());
+    leave_command(&b, &thread);
+    b.fake.daemon.with(|s| s.stubborn = true);
+    b.fake.daemon.answer_turn(&thread, "completed", &answer(vec![finding("a.txt", "head", 5, 5)], vec![]));
+    assert!(!b.reviews.look(review).await.unwrap(), "judged with a command still listed");
+    assert_eq!(b.field(review, "state").await.as_deref(), Some("stopping"));
+    assert!(dir.exists() && b.fake.daemon.with(|s| s.archived.is_empty()), "the folder or the thread went before the rest was seen");
+    assert!(b.fake.daemon.calls_of("thread/backgroundTerminals/terminate") >= 1);
+    // A minute on, the stop is said to be unconfirmed, and the review stays open.
+    sqlx::query("UPDATE reviews SET stop_asked_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").bind(review).execute(b.db.pool()).await.unwrap();
+    assert!(!b.reviews.look(review).await.unwrap());
+    assert_eq!((b.field(review, "state").await.as_deref(), b.field(review, "because").await.as_deref()), (Some("stopping"), Some("stop_unconfirmed")));
+    assert!(b.field(review, "ended_at").await.is_none() && b.fake.daemon.with(|s| s.archived.is_empty()));
+    // The command ends: the answer is judged.
+    b.fake.daemon.with(|s| s.stubborn = false);
+    assert_eq!(b.ended(review).await, "completed");
+    assert!(!dir.exists());
+    assert_eq!(b.fake.daemon.with(|s| s.archived.clone()), [thread]);
+}
+
+#[tokio::test]
+async fn a_stop_written_before_a_restart_is_asked_again_by_the_exact_turn() {
+    let b = Bench::new().await;
+    // The first bring-up looks once, and is gone before it looks again.
+    let first = Arc::new(Reviews { db: b.db.clone(), daemons: b.fake.clone(), root: b.reviews.root.clone(), every: Duration::from_secs(3600), tell: b.reviews.tell.clone() });
+    let request = b.request("q1");
+    let pinned = pin(&b.db, &b.repo, "pilot", &request.target).await.unwrap();
+    let review = first.accept(&request, &pinned, "h1").await.unwrap().review;
+    first.dispatch(review, &b.repo, &[]).await.unwrap();
+    let thread = b.field(review, "thread_id").await.unwrap();
+    let turn = b.fake.daemon.thread(&thread).turns[0].id.clone();
+    // bot-hq stopped between writing the stop and sending it.
+    sqlx::query("UPDATE reviews SET state = 'stopping', stop_asked_at = ?, deadline_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").bind(now_text()).bind(review).execute(b.db.pool()).await.unwrap();
+    leave_command(&b, &thread);
+    let again = Arc::new(Reviews { db: b.db.clone(), daemons: b.fake.clone(), root: b.reviews.root.clone(), every: Duration::from_millis(20), tell: b.reviews.tell.clone() });
+    again.recover().await.unwrap();
+    assert_eq!(b.ended(review).await, "timed_out");
+    let asked = b.fake.daemon.with(|s| s.calls.iter().filter(|(m, _)| m == "turn/interrupt").map(|(_, p)| p["turnId"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+    assert!(!asked.is_empty() && asked.iter().all(|t| *t == turn), "{asked:?}");
+    assert!(b.fake.daemon.thread(&thread).terminals.is_empty(), "a command outlived the review");
+}
+
+fn now_text() -> String {
+    crate::native::db::now()
+}
+
+#[tokio::test]
+async fn a_dispatch_dropped_part_way_is_settled_without_a_restart_and_never_sent_twice() {
+    let b = Bench::new().await;
+    // Dropped while the daemon is being made ready: nothing was sent, the review ends.
+    let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    *b.fake.ready_pause.lock().unwrap() = Some((reached.clone(), release.clone()));
+    let request = b.request("q1");
+    let pinned = pin(&b.db, &b.repo, "pilot", &request.target).await.unwrap();
+    let accepted = b.reviews.accept(&request, &pinned, "h1").await.unwrap();
+    let reviews = b.reviews.clone();
+    let (repo, review) = (b.repo.clone(), accepted.review);
+    let call = tokio::spawn(async move { reviews.dispatch(review, &repo, &[]).await });
+    reached.notified().await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert_eq!(b.ended(review).await, "interrupted");
+    assert_eq!(b.field(review, "because").await.as_deref(), Some("dispatch_lost"));
+    *b.fake.ready_pause.lock().unwrap() = None;
+
+    // Dropped while the turn is being asked: the turn is found by its tag, never asked again.
+    let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    b.fake.daemon.with(|s| s.pause = Some(("turn/start", reached.clone(), release.clone())));
+    let request = b.request("q2");
+    let accepted = b.reviews.accept(&request, &pinned, "h2").await.unwrap();
+    let reviews = b.reviews.clone();
+    let (repo, review) = (b.repo.clone(), accepted.review);
+    let call = tokio::spawn(async move { reviews.dispatch(review, &repo, &[]).await });
+    reached.notified().await;
+    call.abort();
+    let _ = call.await;
+    assert_eq!(b.field(review, "state").await.as_deref(), Some("dispatching"));
+    // The turn never reached the daemon: after a minute it is not coming.
+    sqlx::query("UPDATE reviews SET created_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").bind(review).execute(b.db.pool()).await.unwrap();
+    assert_eq!(b.ended(review).await, "interrupted");
+    assert_eq!(b.field(review, "because").await.as_deref(), Some("not_admitted"));
+    // The one ask was held before the fake took it (it records what it answers): none came after.
+    assert_eq!(b.fake.daemon.calls_of("turn/start"), 0, "the turn was asked again");
+}
+
+#[tokio::test]
+async fn a_turn_started_by_an_answer_without_its_id_is_found_by_its_tag() {
+    let b = Bench::new().await;
+    b.fake.daemon.with(|s| s.garble.insert("turn/start"));
+    let (review, thread) = b.start("q1", None).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(b.field(review, "state").await.as_deref(), Some("running"));
+    b.fake.daemon.answer_turn(&thread, "completed", &answer(vec![], vec![]));
+    assert_eq!(b.ended(review).await, "completed");
+    assert_eq!(b.fake.daemon.calls_of("turn/start"), 1);
 }

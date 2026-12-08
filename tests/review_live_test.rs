@@ -164,6 +164,14 @@ async fn fixture_review() {
     };
     let (first, state) = run("live-1", Target::Range { base: base.clone(), head: head.clone() }, None).await;
     assert_eq!(state, "completed");
+    // The planted defect (`range(len(xs) + 1)`, head line 3, read at line 4) is found where it is.
+    let findings: String = sqlx::query_scalar("SELECT findings FROM reviews WHERE id = ?").bind(first).fetch_one(db.pool()).await.unwrap();
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&findings).unwrap();
+    let planted = findings.iter().any(|f| {
+        let (start, end) = (f["line_start"].as_u64().unwrap_or(0), f["line_end"].as_u64().unwrap_or(0));
+        f["path"] == "sum.py" && f["side"] == "head" && f["anchored"] == true && start <= 4 && end >= 3
+    });
+    assert!(planted, "no anchored finding on sum.py head lines 3–4: {findings:?}");
     if std::env::var("BOT_HQ_REVIEW_PRIOR").as_deref() == Ok("1") {
         std::fs::write(r.join("sum.py"), "def total(xs):\n    s = 0\n    for i in range(len(xs)):\n        s += xs[i]\n    return s\n").unwrap();
         git_in(r, &["commit", "-qam", "fix the range"]);

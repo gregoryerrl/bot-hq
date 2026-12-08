@@ -174,7 +174,7 @@ use crate::native::rest::{self, Standing, Word};
 
 mod commit;
 mod review;
-pub use review::{delivery_text, ReviewAsk};
+pub use review::{delivery_text, ReviewAsk, ReviewPage, RAW_PAGE_BYTES, READ_PAGE_BYTES};
 pub use commit::{CommitAnswer, MESSAGE_BYTES};
 
 /// Who asked for an operation.
@@ -8330,7 +8330,7 @@ mod tests {
     #[tokio::test]
     async fn a_review_of_a_codex_runs_commits_is_checked_read_and_delivered_once() {
         let w = World::new().await;
-        let (runner, daemons, run, tree, _) = codex_committable(&w).await;
+        let (runner, daemons, run, tree, branch) = codex_committable(&w).await;
         std::fs::write(tree.join("work.txt"), "one\ntwo\n").unwrap();
         let committed = runner.commit_codex(w.task, run, "add: the work", Actor::Controller, &commit_screens()).await.unwrap();
         assert_eq!(committed.state, "committed", "{committed:?}");
@@ -8354,14 +8354,88 @@ mod tests {
         ]});
         daemons.daemon.answer_turn(&thread, "completed", &answer.to_string());
         assert!(runner.reviews().unwrap().look(review).await.unwrap());
-        let read = runner.review_read(&project, review).await.unwrap().unwrap();
+        let read = runner.review_read(&project, review, ReviewPage::default()).await.unwrap().unwrap();
         assert_eq!((read["state"].as_str(), read["findings"][0]["anchored"].as_bool()), (Some("completed"), Some(true)), "{read}");
+        let clone = checkout::dest_under(&w.path("data/native"), &project).unwrap();
+        let tree_of = |commit: &str| git(&clone, &["rev-parse", &format!("{commit}^{{tree}}")]);
+        assert_eq!(read["pinned"]["head_tree"].as_str(), Some(tree_of(committed.hash.as_deref().unwrap()).as_str()), "{read}");
+        assert_eq!(read["pinned"]["patch_sha256"].as_str().map(str::len), Some(64));
+        assert_eq!(read["snapshot_sha256"].as_str().map(str::len), Some(64));
+
+        // A retry answers its review even once the branch it named is gone; a new request is refused.
+        git(&clone, &["update-ref", "-d", &format!("refs/heads/{branch}")]);
         assert_eq!(runner.review_start(&project, ask("q1", "builder"), Actor::Controller).await.unwrap().unwrap(), crate::native::review::life::Accepted { review, again: true });
+        assert_eq!(runner.review_start(&project, ask("q2", "builder"), Actor::Controller).await.unwrap().unwrap_err().0, "review_unknown_rev");
+        git(&clone, &["update-ref", &format!("refs/heads/{branch}"), committed.hash.as_deref().unwrap()]);
+
+        // Delivered once, whichever of two calls at once gets there; a retry names where it went.
         assert_eq!(runner.review_deliver(&project, review, w.task, run + 1, Actor::Controller).await.unwrap().unwrap_err().0, "review_no_run");
-        let (tag, _) = runner.review_deliver(&project, review, w.task, run, Actor::Controller).await.unwrap().unwrap();
+        let (one, two) = tokio::join!(runner.review_deliver(&project, review, w.task, run, Actor::Controller), runner.review_deliver(&project, review, w.task, run, Actor::Controller));
+        let tag = match (one.unwrap(), two.unwrap()) {
+            (Ok((tag, _)), Err(refused)) | (Err(refused), Ok((tag, _))) => {
+                assert_eq!(refused.0, "review_delivered", "{refused:?}");
+                tag
+            }
+            (one, two) => panic!("{:?} / {:?}", one.map(|(t, _)| t), two.map(|(t, _)| t)),
+        };
         let text = w.one::<String>(&format!("SELECT text FROM follow_ups WHERE tag = '{tag}'")).await;
         assert!(text.contains(&format!("R{review}-F1 [P2] two — work.txt (head side) lines 2–2")) && text.contains("no merge or publication authority"), "{text}");
-        assert_eq!(runner.review_deliver(&project, review, w.task, run, Actor::Controller).await.unwrap().unwrap_err().0, "review_delivered");
+        assert_eq!(w.one::<i64>(&format!("SELECT COUNT(*) FROM follow_ups WHERE text LIKE 'Review R{review} %'")).await, 1);
+        let again = runner.review_deliver(&project, review, w.task, run, Actor::Controller).await.unwrap().unwrap_err();
+        assert!(again.0 == "review_delivered" && again.1.contains(&tag), "{again:?}");
+        assert_eq!(w.one::<i64>(&format!("SELECT COUNT(*) FROM follow_ups WHERE text LIKE 'Review R{review} %'")).await, 1);
+
+        // A long answer is read a bounded page at a time, every finding once, in order.
+        let big: Vec<serde_json::Value> = (1..=30)
+            .map(|n| json!({"id": format!("R{review}-F{n}"), "priority": "P3", "title": "t", "impact": "i", "evidence": "e".repeat(3000), "path": "work.txt", "side": "head", "line_start": 1, "line_end": 1, "anchored": true}))
+            .collect();
+        sqlx::query("UPDATE reviews SET findings = ? WHERE id = ?").bind(serde_json::to_string(&big).unwrap()).bind(review).execute(w.db.pool()).await.unwrap();
+        let (mut seen, mut offset, mut pages) = (Vec::new(), Some(0usize), 0);
+        while let Some(at) = offset {
+            let page = runner.review_read(&project, review, ReviewPage { offset: at, raw_offset: 0 }).await.unwrap().unwrap();
+            assert!(page["findings"].to_string().len() <= READ_PAGE_BYTES + 4096, "a page of {} bytes", page["findings"].to_string().len());
+            seen.extend(page["findings"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap().to_string()));
+            assert_eq!(page["findings_total"], json!(30));
+            offset = page["next_offset"].as_u64().map(|n| n as usize);
+            pages += 1;
+        }
+        assert!(pages > 1);
+        assert_eq!(seen, (1..=30).map(|n| format!("R{review}-F{n}")).collect::<Vec<_>>());
+        // A raw answer kept is paged too.
+        let target = w.one::<String>(&format!("SELECT target FROM reviews WHERE id = {review}")).await;
+        let raw = "é".repeat(40_000);
+        let kept = sqlx::query(
+            "INSERT INTO reviews (project, request_id, request_sha256, requested_by, target, model_row, model, home, state, because, deadline_secs, created_at, ended_at, raw)
+             VALUES (?, 'raw', 'h', 'driver', ?, 'builder', 'm', '/h', 'invalid_output', 'invalid_output', 600, 'n', 'n', ?)",
+        )
+        .bind(&project)
+        .bind(&target)
+        .bind(&raw)
+        .execute(w.db.pool())
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let (mut whole, mut at) = (String::new(), Some(0usize));
+        while let Some(from) = at {
+            let page = runner.review_read(&project, kept, ReviewPage { offset: 0, raw_offset: from }).await.unwrap().unwrap();
+            let piece = page["raw"].as_str().unwrap();
+            assert!(piece.len() <= RAW_PAGE_BYTES && page["raw_bytes"] == json!(raw.len()));
+            whole.push_str(piece);
+            at = page["next_raw_offset"].as_u64().map(|n| n as usize);
+        }
+        assert_eq!(whole, raw);
+        assert!(runner.review_read("other", review, ReviewPage::default()).await.unwrap().is_none());
+
+        // A clone reached through a link is refused before any daemon is asked.
+        #[cfg(unix)]
+        {
+            let asked = daemons.daemon.calls_of("thread/start");
+            let real = clone.with_file_name("moved-away");
+            std::fs::rename(&clone, &real).unwrap();
+            std::os::unix::fs::symlink(&real, &clone).unwrap();
+            assert_eq!(runner.review_start(&project, ask("q3", "builder"), Actor::Controller).await.unwrap().unwrap_err().0, "review_no_clone");
+            assert_eq!(daemons.daemon.calls_of("thread/start"), asked);
+        }
     }
 
     /// Everything in the worktree, REPORT.md with it, is committed on the
