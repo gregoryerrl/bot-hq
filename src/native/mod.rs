@@ -30,6 +30,7 @@ pub mod models;
 pub mod registry;
 pub mod report;
 pub mod rest;
+pub mod review;
 pub mod runner;
 pub mod taskfile;
 pub mod tasks;

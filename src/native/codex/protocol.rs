@@ -250,6 +250,20 @@ pub fn read_turns(answer: &Value) -> Result<(Vec<Turn>, Option<String>)> {
     Ok((turns, next_cursor(answer)?))
 }
 
+/// The text of the last agent message of `turn` in a `thread/turns/list`
+/// page read with full items: a turn's final answer.
+pub fn agent_text(page: &Value, turn: &str) -> Option<String> {
+    let found = page.get("data")?.as_array()?.iter().find(|t| t.get("id").and_then(Value::as_str) == Some(turn))?;
+    found
+        .get("items")?
+        .as_array()?
+        .iter()
+        .rev()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("agentMessage"))
+        .and_then(|item| item.get("text").and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
 /// The turn a `turn/start` answer names.
 pub fn started_turn(answer: &Value) -> Result<String> {
     answer.pointer("/turn/id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned).context("turn/start: no turn id")

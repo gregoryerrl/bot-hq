@@ -1,0 +1,543 @@
+//! A review's life: accepted, prepared, dispatched to the worker daemon,
+//! watched to its end, said through the outbox. Every state is written
+//! before what it names is done, so a restart finds each review where it
+//! stood ([`Reviews::recover`]).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use futures::future::BoxFuture;
+use serde_json::{json, Value};
+
+use super::{Manifest, Pinned, Prior, Refusal, Target, Validated};
+use crate::native::codex::protocol::{self, TurnStatus};
+use crate::native::codex::rpc::Failure;
+use crate::native::codex::workers::{Daemon, Daemons};
+use crate::native::db::{now, NativeDb};
+
+/// A review's end, as it is said outside the area (`native_review_done`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoneSeen {
+    pub project: String,
+    pub review: i64,
+    pub request_id: String,
+    pub state: String,
+    pub because: Option<String>,
+    pub findings: Option<i64>,
+}
+
+/// Whoever is told of a review's end: answered with the journal row that holds it.
+pub type Tell = Arc<dyn Fn(DoneSeen) -> BoxFuture<'static, Result<i64>> + Send + Sync>;
+
+/// What a caller asks, once the model row is resolved.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub project: String,
+    pub request_id: String,
+    pub requested_by: &'static str,
+    pub target: Target,
+    pub model_row: String,
+    pub model: String,
+    pub home: PathBuf,
+    pub effort: Option<String>,
+    pub prior_review_id: Option<i64>,
+    pub deadline_secs: u32,
+}
+
+/// What `start` answers: the review, and whether this request had made it before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accepted {
+    pub review: i64,
+    pub again: bool,
+}
+
+pub struct Reviews {
+    pub db: NativeDb,
+    pub daemons: Arc<dyn Daemons>,
+    /// `<native>/reviews`: one folder per review.
+    pub root: PathBuf,
+    /// How often a running review is looked at.
+    pub every: Duration,
+    pub tell: Option<Tell>,
+}
+
+const OPEN: &str = "state IN ('queued','preparing','dispatching','running','stopping')";
+
+/// How long a stop is waited for before the review is ended as timed out anyway.
+const STOP_GRACE_SECS: i64 = 60;
+/// How long after the deadline a review that cannot be looked at is ended.
+const UNSEEN_GRACE_SECS: i64 = 300;
+
+fn secs_since(at: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(at).map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds()).unwrap_or(i64::MAX)
+}
+
+fn after(secs: u32) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(i64::from(secs))).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn tag_of(review: i64) -> String {
+    format!("review:{review}")
+}
+
+#[derive(sqlx::FromRow, Debug, Clone)]
+struct Row {
+    id: i64,
+    target: String,
+    model: String,
+    home: String,
+    effort: Option<String>,
+    state: String,
+    snapshot_path: Option<String>,
+    snapshot_sha256: Option<String>,
+    daemon_generation: Option<String>,
+    thread_id: Option<String>,
+    turn_id: Option<String>,
+    created_at: String,
+    deadline_at: Option<String>,
+    stop_asked_at: Option<String>,
+}
+
+impl Reviews {
+    async fn row(&self, review: i64) -> Result<Row> {
+        sqlx::query_as(
+            "SELECT id, target, model, home, effort, state, snapshot_path, snapshot_sha256, daemon_generation, thread_id, turn_id, created_at, deadline_at, stop_asked_at
+               FROM reviews WHERE id = ?",
+        )
+        .bind(review)
+        .fetch_one(self.db.pool())
+        .await
+        .context("reading a review")
+    }
+
+    /// The prior review's findings, for a review that asks about them: the
+    /// same project's, and completed.
+    pub async fn prior(&self, project: &str, prior: Option<i64>) -> std::result::Result<Vec<Prior>, Refusal> {
+        let Some(prior) = prior else { return Ok(vec![]) };
+        let found: Option<(String, String, Option<String>)> = sqlx::query_as("SELECT project, state, findings FROM reviews WHERE id = ?")
+            .bind(prior)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(|e| ("review_failed", format!("{e:#}")))?;
+        match found {
+            Some((of, state, Some(findings))) if of == project && state == "completed" => {
+                let findings: Vec<super::Finding> = serde_json::from_str(&findings).map_err(|e| ("review_failed", format!("{e:#}")))?;
+                Ok(findings
+                    .into_iter()
+                    .map(|f| Prior { id: f.id, priority: f.priority, title: f.title, path: f.path, side: f.side, line_start: f.line_start, line_end: f.line_end })
+                    .collect())
+            }
+            _ => Err(("review_no_prior", format!("review {prior} is not a completed review of {project}"))),
+        }
+    }
+
+    /// Accept a request: the review it made before when this request id
+    /// has one (the same request, or refused), else a new review, pinned
+    /// now. Nothing is sent to a model here.
+    pub async fn accept(&self, request: &Request, pinned: &Pinned, sha: &str) -> std::result::Result<Accepted, Refusal> {
+        let failed = |e: sqlx::Error| ("review_failed", format!("{e:#}"));
+        let existing = |db: NativeDb, project: String, id: String| async move {
+            sqlx::query_as::<_, (i64, String)>("SELECT id, request_sha256 FROM reviews WHERE project = ? AND request_id = ?").bind(project).bind(id).fetch_optional(db.pool()).await
+        };
+        let known = |(review, had): (i64, String)| {
+            if had == sha {
+                Ok(Accepted { review, again: true })
+            } else {
+                Err(("request_id_reused", format!("request id {} named review {review}, which asked for something else", request.request_id)))
+            }
+        };
+        if let Some(found) = existing(self.db.clone(), request.project.clone(), request.request_id.clone()).await.map_err(failed)? {
+            return known(found);
+        }
+        let inserted = sqlx::query(
+            "INSERT INTO reviews (project, request_id, request_sha256, requested_by, target, model_row, model, home, effort, prior_review_id, state, deadline_secs, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+        )
+        .bind(&request.project)
+        .bind(&request.request_id)
+        .bind(sha)
+        .bind(request.requested_by)
+        .bind(serde_json::to_string(pinned).unwrap_or_default())
+        .bind(&request.model_row)
+        .bind(&request.model)
+        .bind(request.home.to_string_lossy().as_ref())
+        .bind(&request.effort)
+        .bind(request.prior_review_id)
+        .bind(i64::from(request.deadline_secs))
+        .bind(now())
+        .execute(self.db.pool())
+        .await;
+        match inserted {
+            Ok(done) => Ok(Accepted { review: done.last_insert_rowid(), again: false }),
+            // A request with the same id that came in between.
+            Err(e) if e.as_database_error().is_some_and(|d| d.is_unique_violation()) => {
+                let found = existing(self.db.clone(), request.project.clone(), request.request_id.clone()).await.map_err(failed)?;
+                found.map(known).unwrap_or_else(|| Err(("review_failed", "a request id was taken and then not found".into())))
+            }
+            Err(e) => Err(failed(e)),
+        }
+    }
+
+    /// Prepare and dispatch an accepted review, in the caller's task (so the
+    /// caller's word is asked again before the thread and before the turn),
+    /// then watch it in a task of its own. A review that cannot go on is
+    /// ended here, with why.
+    pub async fn dispatch(self: &Arc<Self>, review: i64, repo: &Path, prior: &[Prior]) -> Result<()> {
+        let row = self.row(review).await?;
+        if row.state != "queued" {
+            return Ok(());
+        }
+        let pinned: Pinned = serde_json::from_str(&row.target).context("a review's pins")?;
+        self.set(review, "preparing").await?;
+        let dir = self.root.join(review.to_string());
+        crate::native::db::private_dir(&self.root)?;
+        let (repo_owned, pinned_owned, dir_owned) = (repo.to_path_buf(), pinned.clone(), dir.clone());
+        let made = tokio::task::spawn_blocking(move || -> std::result::Result<(Manifest, String), Refusal> {
+            let manifest = super::snapshot(&repo_owned, &pinned_owned, &dir_owned)?;
+            #[cfg(unix)]
+            super::seal(&dir_owned).map_err(|e| ("review_snapshot_failed", format!("{e:#}")))?;
+            let print = super::fingerprint(&dir_owned).map_err(|e| ("review_snapshot_failed", format!("{e:#}")))?;
+            Ok((manifest, print))
+        })
+        .await?;
+        let (manifest, print) = match made {
+            Ok(made) => made,
+            Err((code, text)) => return self.end(review, "failed", Some(code), Some(&text), None, None).await,
+        };
+        let dir = dir.canonicalize()?;
+        sqlx::query("UPDATE reviews SET snapshot_path = ?, snapshot_sha256 = ? WHERE id = ?")
+            .bind(dir.to_string_lossy().as_ref())
+            .bind(&print)
+            .bind(review)
+            .execute(self.db.pool())
+            .await?;
+        if let Err(no) = crate::native::asked::still().await {
+            return self.end(review, "cancelled", Some("no_longer_asked"), Some(&format!("{no:#}")), None, None).await;
+        }
+        let conn = match self.daemons.ready(Path::new(&row.home), &dir).await {
+            Ok(conn) => conn,
+            Err((code, text)) => return self.end(review, "failed", Some(code), Some(&text), None, None).await,
+        };
+        let generation = match conn.generation_now() {
+            Ok(generation) => generation,
+            Err((code, text)) => return self.end(review, "failed", Some(code), Some(&text), None, None).await,
+        };
+        if let Err(no) = crate::native::asked::still().await {
+            return self.end(review, "cancelled", Some("no_longer_asked"), Some(&format!("{no:#}")), None, None).await;
+        }
+        let started = match conn.call().call("thread/start", protocol::thread_start(&dir, &row.model)).await {
+            Ok(started) => started,
+            Err(e) => return self.end(review, "failed", Some("thread_failed"), Some(&e.to_string()), None, None).await,
+        };
+        let thread = match crate::native::codex::daemon::check_thread(&started, &dir) {
+            Ok(thread) => thread,
+            Err((code, text)) => {
+                if let Some(id) = started.pointer("/thread/id").and_then(Value::as_str) {
+                    let _ = conn.call().call("thread/archive", json!({"threadId": id})).await;
+                }
+                return self.end(review, "failed", Some(code), Some(&text), None, None).await;
+            }
+        };
+        let deadline = after(row_deadline(&self.db, review).await?);
+        sqlx::query("UPDATE reviews SET state = 'dispatching', thread_id = ?, daemon_generation = ?, dispatched_at = ?, deadline_at = ? WHERE id = ? AND state = 'preparing'")
+            .bind(&thread)
+            .bind(&generation)
+            .bind(now())
+            .bind(deadline)
+            .bind(review)
+            .execute(self.db.pool())
+            .await?;
+        if let Err(no) = crate::native::asked::still().await {
+            let _ = conn.call().call("thread/archive", json!({"threadId": thread})).await;
+            return self.end(review, "cancelled", Some("no_longer_asked"), Some(&format!("{no:#}")), None, None).await;
+        }
+        let mut params = protocol::turn_start(&thread, &super::prompt(&pinned, &manifest, prior), &tag_of(review), row.effort.as_deref());
+        params["outputSchema"] = super::output_schema();
+        match conn.call().call("turn/start", params).await {
+            Ok(answer) => {
+                let turn = protocol::started_turn(&answer)?;
+                sqlx::query("UPDATE reviews SET state = 'running', turn_id = ? WHERE id = ? AND state = 'dispatching'").bind(&turn).bind(review).execute(self.db.pool()).await?;
+            }
+            // Sent, and not known to have been taken: the watch finds the turn by its tag, or ends the review.
+            Err(e) if e.outcome_unknown() => tracing::warn!(review, "a review's turn may or may not have been taken: {e}"),
+            Err(e) => {
+                let _ = conn.call().call("thread/archive", json!({"threadId": thread})).await;
+                return self.end(review, "failed", Some("turn_failed"), Some(&e.to_string()), None, None).await;
+            }
+        }
+        self.watch(review);
+        Ok(())
+    }
+
+    /// Watch a review to its end in a task of its own.
+    pub fn watch(self: &Arc<Self>, review: i64) {
+        let reviews = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                match reviews.look(review).await {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(review, "a review could not be looked at: {e:#}"),
+                }
+                tokio::time::sleep(reviews.every).await;
+            }
+        });
+    }
+
+    /// Look at a review once; `true` when it has ended.
+    pub async fn look(&self, review: i64) -> Result<bool> {
+        let row = self.row(review).await?;
+        if !["dispatching", "running", "stopping"].contains(&row.state.as_str()) {
+            return Ok(!["queued", "preparing"].contains(&row.state.as_str()));
+        }
+        let unseen_too_long = row.deadline_at.as_deref().is_some_and(|at| secs_since(at) > UNSEEN_GRACE_SECS);
+        let conn = match self.daemons.open_conn(Path::new(&row.home), false).await {
+            Ok(conn) => conn,
+            Err((code, text)) if matches!(code, "daemon_down" | "daemon_replaced") => {
+                self.end(review, "interrupted", Some("daemon_lost"), Some(&text), None, None).await?;
+                return Ok(true);
+            }
+            Err((code, text)) => {
+                if unseen_too_long {
+                    self.end(review, "interrupted", Some("unobservable"), Some(&format!("{code}: {text}")), None, None).await?;
+                    return Ok(true);
+                }
+                anyhow::bail!("{code}: {text}");
+            }
+        };
+        match conn.generation_now() {
+            Ok(now) if Some(&now) == row.daemon_generation.as_ref() => {}
+            Ok(now) => {
+                let text = format!("the worker daemon is {now}, not {} the review ran on", row.daemon_generation.as_deref().unwrap_or("?"));
+                self.end(review, "interrupted", Some("daemon_lost"), Some(&text), None, None).await?;
+                return Ok(true);
+            }
+            Err((_, text)) => {
+                self.end(review, "interrupted", Some("daemon_lost"), Some(&text), None, None).await?;
+                return Ok(true);
+            }
+        }
+        let thread = row.thread_id.clone().context("a dispatched review with no thread")?;
+        let page = match conn.call().call("thread/turns/list", protocol::turns_list(&thread, None)).await {
+            Ok(page) => page,
+            // The daemon has no turn of the thread on record yet.
+            Err(Failure::Rpc { error, .. }) if error.code == -32601 => json!({"data": []}),
+            Err(e) => {
+                if unseen_too_long {
+                    self.end(review, "interrupted", Some("unobservable"), Some(&e.to_string()), None, None).await?;
+                    return Ok(true);
+                }
+                return Err(e.into());
+            }
+        };
+        let (turns, _) = protocol::read_turns(&page)?;
+        let tag = tag_of(review);
+        let turn = match &row.turn_id {
+            Some(id) => turns.iter().find(|t| &t.id == id),
+            None => turns.iter().find(|t| t.client_id.as_deref() == Some(tag.as_str())),
+        };
+        let Some(turn) = turn else {
+            // Never taken: after a minute with nothing of it on the thread, it is not coming.
+            if row.turn_id.is_none() && secs_since(&row.created_at) > 60 {
+                self.end_on(&conn, &row, "interrupted", Some("not_admitted"), Some("the daemon has no turn of this review"), None, None).await?;
+                return Ok(true);
+            }
+            return Ok(false);
+        };
+        if row.turn_id.is_none() {
+            sqlx::query("UPDATE reviews SET state = 'running', turn_id = ? WHERE id = ? AND state = 'dispatching'").bind(&turn.id).bind(review).execute(self.db.pool()).await?;
+        }
+        match turn.status {
+            TurnStatus::InProgress => {
+                let late = row.deadline_at.as_deref().is_some_and(|at| secs_since(at) >= 0);
+                if row.state == "stopping" {
+                    if row.stop_asked_at.as_deref().is_some_and(|at| secs_since(at) > STOP_GRACE_SECS) {
+                        self.end_on(&conn, &row, "timed_out", Some("stop_unconfirmed"), Some("the turn was asked to stop and had not stopped a minute later"), None, None).await?;
+                        return Ok(true);
+                    }
+                } else if late {
+                    sqlx::query("UPDATE reviews SET state = 'stopping', stop_asked_at = ? WHERE id = ? AND state IN ('running','dispatching')").bind(now()).bind(review).execute(self.db.pool()).await?;
+                    if let Err(e) = conn.call().call("turn/interrupt", json!({"threadId": thread, "turnId": turn.id})).await {
+                        tracing::warn!(review, "a late review's turn could not be asked to stop: {e}");
+                    }
+                }
+                Ok(false)
+            }
+            TurnStatus::Failed => {
+                self.end_on(&conn, &row, "failed", Some("turn_failed"), turn.error.as_deref(), None, None).await?;
+                Ok(true)
+            }
+            TurnStatus::Interrupted => {
+                let (state, because) = if row.state == "stopping" { ("timed_out", "deadline") } else { ("interrupted", "turn_interrupted") };
+                self.end_on(&conn, &row, state, Some(because), turn.error.as_deref(), None, None).await?;
+                Ok(true)
+            }
+            TurnStatus::Completed => {
+                let raw = protocol::agent_text(&page, &turn.id).unwrap_or_default();
+                let kept = super::bounded(&raw);
+                let dir = row.snapshot_path.clone().map(PathBuf::from);
+                let print = match &dir {
+                    Some(dir) => {
+                        let dir = dir.clone();
+                        tokio::task::spawn_blocking(move || super::fingerprint(&dir)).await?.ok()
+                    }
+                    None => None,
+                };
+                if print.is_none() || print != row.snapshot_sha256 {
+                    self.end_on(&conn, &row, "snapshot_altered", Some("snapshot_altered"), Some("the review's folder changed while it ran: its answer is kept to read and is never delivered"), None, Some(&kept)).await?;
+                    return Ok(true);
+                }
+                let manifest: Manifest = match &dir {
+                    Some(dir) => serde_json::from_slice(&std::fs::read(dir.join("input/manifest.json"))?)?,
+                    None => Manifest::default(),
+                };
+                let prior = self.prior_of(review).await?;
+                match super::validate(review, &raw, &manifest, &prior) {
+                    Ok(valid) => self.end_on(&conn, &row, "completed", None, None, Some(&valid), Some(&kept)).await?,
+                    Err(why) => self.end_on(&conn, &row, "invalid_output", Some("invalid_output"), Some(&why), None, Some(&kept)).await?,
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    async fn prior_of(&self, review: i64) -> Result<Vec<Prior>> {
+        let (project, prior): (String, Option<i64>) = sqlx::query_as("SELECT project, prior_review_id FROM reviews WHERE id = ?").bind(review).fetch_one(self.db.pool()).await?;
+        self.prior(&project, prior).await.map_err(|(code, text)| anyhow::anyhow!("{code}: {text}"))
+    }
+
+    async fn set(&self, review: i64, state: &str) -> Result<()> {
+        sqlx::query(&format!("UPDATE reviews SET state = ? WHERE id = ? AND {OPEN}")).bind(state).bind(review).execute(self.db.pool()).await?;
+        Ok(())
+    }
+
+    /// End a review on its daemon: the thread archived, then the ending written.
+    #[allow(clippy::too_many_arguments)]
+    async fn end_on(&self, conn: &Arc<dyn Daemon>, row: &Row, state: &str, because: Option<&str>, error: Option<&str>, valid: Option<&Validated>, raw: Option<&str>) -> Result<()> {
+        if let Some(thread) = &row.thread_id {
+            if let Err(e) = conn.call().call("thread/archive", json!({"threadId": thread})).await {
+                tracing::warn!(review = row.id, "a review's thread could not be archived: {e}");
+            }
+        }
+        self.end(row.id, state, because, error, valid, raw).await
+    }
+
+    /// Write a review's ending and its outbox row in one change, then say it.
+    /// The snapshot goes with an answer that was read (completed or not
+    /// valid); it stays with every other ending, to be looked at.
+    pub async fn end(&self, review: i64, state: &str, because: Option<&str>, error: Option<&str>, valid: Option<&Validated>, raw: Option<&str>) -> Result<()> {
+        let mut tx = self.db.begin_writing().await?;
+        let ended = sqlx::query(&format!(
+            "UPDATE reviews SET state = ?, because = ?, error = ?, ended_at = ?, summary = ?, coverage = ?, findings = ?, prior_findings = ?, cut = ?, raw = ?
+              WHERE id = ? AND {OPEN}"
+        ))
+        .bind(state)
+        .bind(because)
+        .bind(error.map(super::bounded))
+        .bind(now())
+        .bind(valid.map(|v| v.summary.clone()))
+        .bind(valid.map(|v| v.coverage.clone()))
+        .bind(valid.map(|v| serde_json::to_string(&v.findings).unwrap_or_default()))
+        .bind(valid.map(|v| serde_json::to_string(&v.prior_findings).unwrap_or_default()))
+        .bind(valid.is_some_and(|v| v.cut))
+        .bind(raw)
+        .bind(review)
+        .execute(&mut *tx)
+        .await?;
+        if ended.rows_affected() == 1 {
+            sqlx::query("INSERT INTO review_outbox (review_id, state, created_at) VALUES (?, ?, ?)").bind(review).bind(state).bind(now()).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        if ended.rows_affected() == 1 && matches!(state, "completed" | "invalid_output") {
+            let dir: Option<String> = sqlx::query_scalar("SELECT snapshot_path FROM reviews WHERE id = ?").bind(review).fetch_one(self.db.pool()).await?;
+            if let Some(dir) = dir.map(PathBuf::from) {
+                let removed = tokio::task::spawn_blocking(move || -> Result<()> {
+                    #[cfg(unix)]
+                    super::unseal(&dir)?;
+                    std::fs::remove_dir_all(&dir)?;
+                    Ok(())
+                })
+                .await?;
+                match removed {
+                    Ok(()) => {
+                        sqlx::query("UPDATE reviews SET snapshot_path = NULL WHERE id = ?").bind(review).execute(self.db.pool()).await?;
+                    }
+                    Err(e) => tracing::warn!(review, "a review's snapshot could not be removed: {e:#}"),
+                }
+            }
+        }
+        self.say().await;
+        Ok(())
+    }
+
+    /// Say every ending the journal has not acknowledged, oldest first.
+    pub async fn say(&self) {
+        let Some(tell) = &self.tell else { return };
+        say_with(&self.db, tell).await;
+    }
+
+    /// After a restart: what had not started is ended (its snapshot kept),
+    /// what was dispatched is watched again, and what was never said is said.
+    pub async fn recover(self: &Arc<Self>) -> Result<()> {
+        let open: Vec<(i64, String)> = sqlx::query_as(&format!("SELECT id, state FROM reviews WHERE {OPEN} ORDER BY id")).fetch_all(self.db.pool()).await?;
+        for (review, state) in open {
+            if matches!(state.as_str(), "queued" | "preparing") {
+                self.end(review, "interrupted", Some("not_started"), Some("bot-hq stopped before the review was sent"), None, None).await?;
+            } else {
+                self.watch(review);
+            }
+        }
+        self.say().await;
+        Ok(())
+    }
+
+    /// Wait up to `ms` for a review to end.
+    pub async fn wait(&self, review: i64, ms: u64) -> Result<()> {
+        let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let ended: bool = sqlx::query_scalar("SELECT ended_at IS NOT NULL FROM reviews WHERE id = ?").bind(review).fetch_one(self.db.pool()).await?;
+            if ended || tokio::time::Instant::now() >= until {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250).min(until - tokio::time::Instant::now())).await;
+        }
+    }
+}
+
+async fn row_deadline(db: &NativeDb, review: i64) -> Result<u32> {
+    let secs: i64 = sqlx::query_scalar("SELECT deadline_secs FROM reviews WHERE id = ?").bind(review).fetch_one(db.pool()).await?;
+    Ok(u32::try_from(secs).unwrap_or(super::DEFAULT_DEADLINE_SECS))
+}
+
+/// Say every unacknowledged ending through `tell`, and acknowledge each with its journal row.
+pub async fn say_with(db: &NativeDb, tell: &Tell) {
+    type Open = (i64, String, String, String, Option<String>, Option<String>);
+    let open: std::result::Result<Vec<Open>, _> = sqlx::query_as(
+        "SELECT r.id, r.project, r.request_id, o.state, r.because, r.findings FROM review_outbox o JOIN reviews r ON r.id = o.review_id
+          WHERE o.acknowledged_at IS NULL ORDER BY o.review_id",
+    )
+    .fetch_all(db.pool())
+    .await;
+    for (review, project, request_id, state, because, findings) in open.unwrap_or_else(|e| {
+        tracing::warn!("the reviews' outbox could not be read: {e:#}");
+        vec![]
+    }) {
+        let findings = findings.and_then(|f| serde_json::from_str::<Vec<Value>>(&f).ok()).map(|f| f.len() as i64);
+        match tell(DoneSeen { project, review, request_id, state, because, findings }).await {
+            Ok(journal) => {
+                let acked = sqlx::query("UPDATE review_outbox SET journal_id = ?, acknowledged_at = ? WHERE review_id = ? AND acknowledged_at IS NULL")
+                    .bind(journal)
+                    .bind(now())
+                    .bind(review)
+                    .execute(db.pool())
+                    .await;
+                if let Err(e) = acked {
+                    tracing::warn!(review, "a review's ending was journaled and not acknowledged; the replay finds it covered: {e:#}");
+                }
+            }
+            Err(e) => tracing::warn!(review, "a review's ending could not be journaled; it is said again at the next look: {e:#}"),
+        }
+    }
+}

@@ -17,6 +17,8 @@ pub struct FakeTurn {
     pub status: &'static str,
     pub client_id: Option<String>,
     pub text: String,
+    /// The agent's last message, listed once the turn has ended.
+    pub answer: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,13 +100,24 @@ impl FakeDaemon {
         })
     }
 
+    /// The worker ends the thread's newest turn as `status`, answering `text`.
+    pub fn answer_turn(&self, thread: &str, status: &'static str, text: &str) {
+        self.with(|s| {
+            let t = s.threads.get_mut(thread).unwrap();
+            let turn = t.turns.last_mut().unwrap();
+            turn.status = status;
+            turn.answer = Some(text.to_string());
+            t.status = "idle";
+        })
+    }
+
     /// A turn the worker took and ended without bot-hq (as if sent before).
     pub fn push_turn(&self, thread: &str, status: &'static str, client_id: &str) {
         self.with(|s| {
             s.next += 1;
             let id = format!("tu-{}", s.next);
             let t = s.threads.get_mut(thread).unwrap();
-            t.turns.push(FakeTurn { id, status, client_id: Some(client_id.into()), text: String::new() });
+            t.turns.push(FakeTurn { id, status, client_id: Some(client_id.into()), text: String::new(), answer: None });
         })
     }
 
@@ -179,7 +192,7 @@ impl FakeDaemon {
                 }
                 let text = params["input"][0]["text"].as_str().unwrap_or_default().to_string();
                 let client_id = params.get("clientUserMessageId").and_then(Value::as_str).map(str::to_owned);
-                t.turns.push(FakeTurn { id: turn.clone(), status: "inProgress", client_id, text });
+                t.turns.push(FakeTurn { id: turn.clone(), status: "inProgress", client_id, text, answer: None });
                 t.status = "active";
                 json!({"turn": {"id": turn, "status": "inProgress", "items": []}})
             }
@@ -205,7 +218,11 @@ impl FakeDaemon {
                         if let Some(client) = &turn.client_id {
                             item["clientId"] = json!(client);
                         }
-                        json!({"id": turn.id, "status": turn.status, "items": [item]})
+                        let mut items = vec![item];
+                        if let (Some(answer), false) = (&turn.answer, turn.status == "inProgress") {
+                            items.push(json!({"type": "agentMessage", "id": format!("a-{}", turn.id), "text": answer}));
+                        }
+                        json!({"id": turn.id, "status": turn.status, "items": items})
                     })
                     .collect();
                 let next = (start + limit < newest_first.len()).then(|| (start + limit).to_string());
