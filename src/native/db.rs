@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 
 /// The schema this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// What schema 3 makes beside the two columns of `tasks`: a new file and an
 /// upgraded one get the same text.
@@ -712,6 +712,92 @@ SELECT ranked.run_id, ranked.thread_id, ranked.turn_id, ranked.rank, strftime('%
  WHERE r.runtime = 'codex' AND ranked.rank > r.told_turn_ends AND ranked.rank <= r.turn_ends;
 "#;
 
+/// How many columns schema 11's `reviews` and `review_outbox` have.
+const REVIEW_COLUMNS: i64 = 36;
+const REVIEW_OUTBOX_COLUMNS: i64 = 5;
+
+/// Schema 11: reviews on call, and the outbox that says each one's end.
+///
+/// - `reviews` is one review of a project's work by a reviewer model on the
+///   worker daemon. `request_id` is the caller's, unique within the project,
+///   with the hash of the request it named (`request_sha256`): the same id with
+///   another request is refused, and a retry gets the first review back with
+///   the pins it was given then (`target`, JSON: what was asked and the
+///   commits and blobs it was pinned to). Its state goes `queued` →
+///   `preparing` (the snapshot) → `dispatching` (the thread is written before
+///   its turn is asked for) → `running` (the turn) → `stopping` (an interrupt
+///   was sent) → one ending, and an ending is final (`reviews_end_is_final`).
+///   Only a `completed` review has findings, and only a `completed` one can be
+///   delivered to a run.
+/// - `review_outbox` holds each ending until the app's journal has it: written
+///   in the transaction that ends the review, said, then acknowledged with the
+///   journal row that holds it.
+const REVIEWS_11: &str = r#"
+CREATE TABLE IF NOT EXISTS reviews (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    project            TEXT NOT NULL,
+    request_id         TEXT NOT NULL,
+    request_sha256     TEXT NOT NULL,
+    requested_by       TEXT NOT NULL CHECK (requested_by IN ('user','driver')),
+    target             TEXT NOT NULL,
+    model_row          TEXT NOT NULL,
+    model              TEXT NOT NULL,
+    home               TEXT NOT NULL,
+    effort             TEXT,
+    prior_review_id    INTEGER REFERENCES reviews(id),
+    state              TEXT NOT NULL CHECK (state IN ('queued','preparing','dispatching','running','stopping','completed','invalid_output','snapshot_altered','failed','timed_out','interrupted','cancelled')),
+    because            TEXT,
+    deadline_secs      INTEGER NOT NULL CHECK (deadline_secs BETWEEN 60 AND 1200),
+    snapshot_path      TEXT,
+    snapshot_sha256    TEXT,
+    daemon_generation  TEXT,
+    thread_id          TEXT,
+    turn_id            TEXT,
+    created_at         TEXT NOT NULL,
+    dispatched_at      TEXT,
+    deadline_at        TEXT,
+    stop_asked_at      TEXT,
+    ended_at           TEXT,
+    summary            TEXT,
+    coverage           TEXT,
+    findings           TEXT,
+    prior_findings     TEXT,
+    cut                INTEGER NOT NULL DEFAULT 0 CHECK (cut IN (0, 1)),
+    raw                TEXT,
+    error              TEXT,
+    delivered_task     INTEGER,
+    delivered_run      INTEGER,
+    delivered_by       TEXT CHECK (delivered_by IN ('user','driver')),
+    delivered_at       TEXT,
+    delivery_follow_up INTEGER,
+    CHECK ((ended_at IS NULL) = (state IN ('queued','preparing','dispatching','running','stopping'))),
+    CHECK (state <> 'completed' OR findings IS NOT NULL),
+    CHECK (findings IS NULL OR state = 'completed'),
+    CHECK (turn_id IS NULL OR thread_id IS NOT NULL),
+    CHECK ((delivered_at IS NULL) = (delivered_run IS NULL)),
+    CHECK (delivered_at IS NULL OR state = 'completed'),
+    UNIQUE (project, request_id)
+);
+
+CREATE INDEX IF NOT EXISTS reviews_open ON reviews (state) WHERE ended_at IS NULL;
+
+CREATE TRIGGER IF NOT EXISTS reviews_end_is_final
+BEFORE UPDATE OF state ON reviews
+WHEN OLD.ended_at IS NOT NULL AND NEW.state IS NOT OLD.state
+BEGIN
+    SELECT RAISE(ABORT, 'a review that ended is not started again');
+END;
+
+CREATE TABLE IF NOT EXISTS review_outbox (
+    review_id       INTEGER PRIMARY KEY REFERENCES reviews(id),
+    state           TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    journal_id      INTEGER,
+    acknowledged_at TEXT,
+    CHECK ((journal_id IS NULL) = (acknowledged_at IS NULL))
+);
+"#;
+
 /// The time as this database stores it: UTC, RFC 3339, to the millisecond.
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -863,10 +949,10 @@ impl NativeDb {
             pool.close().await;
             return Err(refusal);
         }
-        // A file at schema 1 to 9 takes every step up to this schema and the new stamp in one
+        // A file at schema 1 to 10 takes every step up to this schema and the new stamp in one
         // transaction: it stays at the schema it had, as it was, or is at this schema whole.
-        if (1..=9).contains(&found) {
-            let mut tx = pool.begin().await.context("starting the step to native schema 10")?;
+        if (1..=10).contains(&found) {
+            let mut tx = pool.begin().await.context("starting the step to native schema 11")?;
             if found == 1 {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(UPGRADE_1_TO_2)).await.context("adding native schema 2's columns")?;
             }
@@ -895,11 +981,23 @@ impl NativeDb {
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_RUNS)).await.context("adding native schema 9's records of Codex runs")?;
                 sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_GUARDS)).await.context("adding native schema 9's guards of Codex runs")?;
             }
-            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_10_TABLES)).await.context("adding native schema 10's outbox and commits of Codex runs")?;
-            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_10_COLUMNS)).await.context("adding native schema 10's losses and context of Codex runs")?;
-            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(BACKFILL_9_TO_10)).await.context("putting native schema 9's unsaid turn ends in the outbox for schema 10")?;
-            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 10")?;
-            tx.commit().await.context("saving the step to native schema 10")?;
+            if found <= 9 {
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_10_TABLES)).await.context("adding native schema 10's outbox and commits of Codex runs")?;
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_10_COLUMNS)).await.context("adding native schema 10's losses and context of Codex runs")?;
+                sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(BACKFILL_9_TO_10)).await.context("putting native schema 9's unsaid turn ends in the outbox for schema 10")?;
+            }
+            // `CREATE … IF NOT EXISTS` would keep a `reviews` no build of this area made: the step
+            // is refused instead, whole.
+            let theirs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('reviews', 'review_outbox', 'reviews_open', 'reviews_end_is_final')")
+                .fetch_one(&mut *tx)
+                .await
+                .context("looking for native schema 11's reviews")?;
+            if theirs != 0 {
+                bail!("the native database at schema {found} already has a table or trigger of schema 11's reviews: the step to schema 11 is not taken");
+            }
+            sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(REVIEWS_11)).await.context("adding native schema 11's reviews")?;
+            sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}")).execute(&mut *tx).await.context("stamping native schema 11")?;
+            tx.commit().await.context("saving the step to native schema 11")?;
             return Ok(Self { pool, closing: Default::default() });
         }
         // The stamp is written with the tables, so a stamped file is whole. An
@@ -958,6 +1056,19 @@ impl NativeDb {
         }
         sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(CODEX_10_TABLES)).await.context("creating native records of Codex outboxes and commits")?;
         sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(BACKFILL_9_TO_10)).await.context("putting unsaid turn ends in the outbox")?;
+        // Schema 11's reviews: none, or all of the columns a new file has.
+        let eleventh: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM pragma_table_info('reviews')) * 100 + (SELECT COUNT(*) FROM pragma_table_info('review_outbox'))",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .context("looking at native schema 11's reviews")?;
+        if eleventh != 0 && eleventh != REVIEW_COLUMNS * 100 + REVIEW_OUTBOX_COLUMNS {
+            drop(tx);
+            pool.close().await;
+            bail!("the native database has no schema stamp and reviews of another layout than schema {SCHEMA_VERSION}'s: it is left as it is");
+        }
+        sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(REVIEWS_11)).await.context("creating native reviews")?;
         sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
             .execute(&mut *tx)
             .await
@@ -1914,6 +2025,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
             "index codex_commits_of_run",
             "index codex_turn_outbox_open",
             "index codex_turns_of_run",
+            "index reviews_open",
             "index runs_codex_worktree",
             "index start_requests_claim",
             "index start_requests_line",
@@ -1922,6 +2034,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
             "index turn_end_receipts_of_run",
             "table task_archive_events",
             "trigger codex_run_of_codex",
+            "trigger reviews_end_is_final",
             "trigger runs_runtime_is_fixed",
             "trigger tasks_archived_requires_done",
             "trigger tasks_archived_requires_done_insert",
@@ -2119,7 +2232,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(raw(&path, "runs").await.0, 4);
 
         let db = NativeDb::open(&path).await.expect("a schema 4 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (11, 11));
         let kept: (String, String, String, Option<String>, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name_tag, sight, last_seen_at, unknown_because, last_alive_sight, last_alive_at FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(kept, ("bhq-pilot-t3-r1-ab12".into(), "idle".into(), "2026-11-23T10:00:00.000Z".into(), None, Some("idle".into()), Some("2026-11-23T10:00:00.000Z".into())));
@@ -2158,7 +2271,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(raw(&path, "runs").await.0, 5);
 
         let db = NativeDb::open(&path).await.expect("a schema 5 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (11, 11));
         let kept: (String, String, Option<String>, Option<String>, Option<String>, Option<String>) =
             sqlx::query_as("SELECT name_tag, sight, unknown_because, last_alive_sight, last_alive_at, identity_doubt FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(
@@ -2214,7 +2327,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(before.0, 6);
 
         let db = NativeDb::open(&path).await.expect("a schema 6 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (11, 11));
         let kept: (String, String, Option<String>, i64, Option<String>) =
             sqlx::query_as("SELECT name_tag, sight, identity_doubt, turn_ends, turn_end_at FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(
@@ -2292,7 +2405,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(before.0, 7);
 
         let db = NativeDb::open(&path).await.expect("a schema 7 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (11, 11));
         let kept: (String, String, Option<String>, i64, Option<String>, Option<String>, Option<String>, i64) =
             sqlx::query_as("SELECT name_tag, sight, identity_doubt, turn_ends, recovered_to, failed_turn_at, failed_turn_error, retries FROM runs WHERE id = 11").fetch_one(db.pool()).await.unwrap();
         assert_eq!(
@@ -2398,7 +2511,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert!(before.0.iter().all(|(table, rows)| !rows.is_empty() || *table == "projects_native"), "every table of the fixture has rows to keep: {before:?}");
 
         let db = NativeDb::open(&path).await.expect("a schema 8 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (11, 11));
         assert_eq!(every_row(db.pool(), &tables).await, before.0, "a table's rows changed");
         // A run's row is what it was in each of schema 8's columns, with `runtime` added last.
         assert_eq!(rows_of(db.pool(), "runs", &before.2).await, before.1, "a run's values changed");
@@ -2540,7 +2653,7 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert_eq!(raw(&path, "runs").await.0, 9);
 
         let db = NativeDb::open(&path).await.expect("a schema 9 file was not opened");
-        assert_eq!((version(&db).await, SCHEMA_VERSION), (10, 10));
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (11, 11));
         for (table, named, rows) in &before {
             assert_eq!(&rows_of(db.pool(), table, named).await, rows, "{table}: a row changed");
         }
@@ -2733,5 +2846,110 @@ CREATE TABLE IF NOT EXISTS driver_requests (
         assert!(NativeDb::open(&path).await.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(raw(&path, "start_requests").await.1.is_empty());
+    }
+
+    async fn schema_10_file(path: &Path) {
+        schema_9_file(path).await;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(path)).await.unwrap();
+        for step in [CODEX_10_TABLES, CODEX_10_COLUMNS, BACKFILL_9_TO_10] {
+            sqlx::raw_sql(step).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO codex_commits (run_id, requested_by, message, branch, state, started_at) VALUES (31, 'driver', 'm', 'bhq/x', 'succeeded', 'then')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO codex_run_losses (run_id, lost_at, because, generation, survivors) VALUES (32, 'then', 'gone', 'g1', '[]')").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE codex_runs SET context_window = 475000 WHERE run_id = 31").execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA user_version = 10").execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+
+    /// Schema 11 adds the reviews and their outbox. Brought from schema 10,
+    /// every row of every table keeps all it had, and the file has a new
+    /// file's tables, indexes and triggers.
+    #[tokio::test]
+    async fn a_schema_10_file_is_brought_to_schema_11_with_its_rows_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_10_file(&path).await;
+        let tables = [
+            "projects_native", "tasks", "task_archive_events", "ops", "follow_ups", "start_requests", "turn_end_receipts", "copies", "runs", "codex_runs", "codex_turns",
+            "codex_turn_outbox", "codex_commits", "codex_run_losses", "driver_turns", "driver_requests",
+        ];
+        let before = {
+            let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+            let kept = every_row(&pool, &tables).await;
+            pool.close().await;
+            kept
+        };
+        assert!(before.iter().filter(|(_, rows)| !rows.is_empty()).count() >= 6, "the fixture holds rows: {before:?}");
+        assert_eq!(raw(&path, "reviews").await, (10, Vec::new()));
+
+        let db = NativeDb::open(&path).await.expect("a schema 10 file was not opened");
+        assert_eq!((version(&db).await, SCHEMA_VERSION), (11, 11));
+        assert_eq!(every_row(db.pool(), &tables).await, before, "a row changed");
+        let fresh = NativeDb::memory().await.unwrap();
+        for table in ["reviews", "review_outbox"] {
+            assert_eq!(columns(db.pool(), table).await, columns(fresh.pool(), table).await, "{table}");
+        }
+        assert_eq!(columns(fresh.pool(), "reviews").await.len() as i64, REVIEW_COLUMNS);
+        assert_eq!(columns(fresh.pool(), "review_outbox").await.len() as i64, REVIEW_OUTBOX_COLUMNS);
+        assert_eq!(archive_objects_of(db.pool()).await, archive_objects_of(fresh.pool()).await, "the same indexes and triggers");
+        db.close().await;
+        let db = NativeDb::open(&path).await.expect("a file brought to schema 11 was not opened again");
+        assert_eq!(version(&db).await, 11);
+        db.close().await;
+    }
+
+    /// A step to schema 11 that cannot be taken whole is not taken at all,
+    /// and a `reviews` no build of this area made is not adopted.
+    #[tokio::test]
+    async fn a_step_to_schema_11_that_fails_leaves_the_file_at_schema_10() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = NativeDb::file_under(dir.path());
+        schema_10_file(&path).await;
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        sqlx::query("CREATE TABLE reviews (x INTEGER)").execute(&pool).await.unwrap();
+        pool.close().await;
+        let before = (raw(&path, "reviews").await, std::fs::read(&path).unwrap());
+        assert_eq!(before.0 .0, 10);
+
+        let failed = NativeDb::open(&path).await.err().expect("a step onto someone else's reviews was taken");
+        assert!(format!("{failed:#}").contains("schema 11"), "{failed:#}");
+        assert_eq!(raw(&path, "reviews").await, before.0);
+        assert!(raw(&path, "review_outbox").await.1.is_empty(), "the outbox of a step not taken was kept");
+    }
+
+    /// The database holds a review's shape whatever writes it.
+    #[tokio::test]
+    async fn a_review_is_held_in_shape() {
+        let db = NativeDb::memory().await.unwrap();
+        let insert = |request: &'static str, state: &'static str, ended: Option<&'static str>, findings: Option<&'static str>| {
+            sqlx::query(
+                "INSERT INTO reviews (project, request_id, request_sha256, requested_by, target, model_row, model, home, state, deadline_secs, created_at, ended_at, findings)
+                 VALUES ('pilot', ?, 'h', 'driver', '{}', 'row', 'm', '/h', ?, 600, 'now', ?, ?)",
+            )
+            .bind(request)
+            .bind(state)
+            .bind(ended)
+            .bind(findings)
+        };
+        let id = insert("a", "queued", None, None).execute(db.pool()).await.unwrap().last_insert_rowid();
+        assert!(insert("a", "queued", None, None).execute(db.pool()).await.is_err(), "one request id twice in a project");
+        assert!(insert("b", "reviewing", None, None).execute(db.pool()).await.is_err(), "an unknown state");
+        assert!(insert("c", "completed", None, Some("[]")).execute(db.pool()).await.is_err(), "ended with no time");
+        assert!(insert("d", "running", Some("now"), None).execute(db.pool()).await.is_err(), "open with an end time");
+        assert!(insert("e", "completed", Some("now"), None).execute(db.pool()).await.is_err(), "completed with no findings");
+        assert!(insert("f", "failed", Some("now"), Some("[]")).execute(db.pool()).await.is_err(), "findings of a review that failed");
+        assert!(sqlx::query("UPDATE reviews SET deadline_secs = 5000 WHERE id = ?").bind(id).execute(db.pool()).await.is_err(), "a deadline past twenty minutes");
+        assert!(sqlx::query("UPDATE reviews SET turn_id = 't' WHERE id = ?").bind(id).execute(db.pool()).await.is_err(), "a turn with no thread");
+        sqlx::query("UPDATE reviews SET state = 'completed', ended_at = 'now', findings = '[]' WHERE id = ?").bind(id).execute(db.pool()).await.unwrap();
+        assert!(sqlx::query("UPDATE reviews SET state = 'running', ended_at = NULL, findings = NULL WHERE id = ?").bind(id).execute(db.pool()).await.is_err(), "an ending undone");
+        assert!(sqlx::query("UPDATE reviews SET delivered_at = 'now' WHERE id = ?").bind(id).execute(db.pool()).await.is_err(), "delivered to no run");
+        sqlx::query("UPDATE reviews SET delivered_at = 'now', delivered_run = 3, delivered_task = 1, delivered_by = 'driver' WHERE id = ?").bind(id).execute(db.pool()).await.unwrap();
+        let other = insert("g", "failed", Some("now"), None).execute(db.pool()).await.unwrap().last_insert_rowid();
+        assert!(sqlx::query("UPDATE reviews SET delivered_at = 'now', delivered_run = 3 WHERE id = ?").bind(other).execute(db.pool()).await.is_err(), "a review that failed delivered");
+        sqlx::query("INSERT INTO review_outbox (review_id, state, created_at) VALUES (?, 'completed', 'now')").bind(id).execute(db.pool()).await.unwrap();
+        assert!(sqlx::query("INSERT INTO review_outbox (review_id, state, created_at) VALUES (?, 'failed', 'now')").bind(id).execute(db.pool()).await.is_err(), "one review said twice");
+        assert!(sqlx::query("UPDATE review_outbox SET acknowledged_at = 'now' WHERE review_id = ?").bind(id).execute(db.pool()).await.is_err(), "acknowledged with no journal row");
+        sqlx::query("UPDATE review_outbox SET acknowledged_at = 'now', journal_id = 7 WHERE review_id = ?").bind(id).execute(db.pool()).await.unwrap();
+        assert!(sqlx::query("INSERT INTO review_outbox (review_id, state, created_at) VALUES (999, 'failed', 'now')").execute(db.pool()).await.is_err(), "the outbox of no review");
     }
 }
