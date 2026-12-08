@@ -680,6 +680,10 @@ impl Checkouts {
     /// native hooks did not write (it is kept as it is).
     pub async fn arm_hooks(&self, checkout: &Path, hooks: &NativeHooks) -> Result<Armed> {
         let _owner = self.own(checkout).await;
+        // The folder named is itself a folder, not a link that leads to another checkout (the
+        // user's own, say: EYES b907ed37).
+        let a_folder = std::fs::symlink_metadata(checkout).map(|meta| meta.is_dir()).unwrap_or(false);
+        ensure!(a_folder, "{} is not a folder of its own (missing, or a link); bot-hq writes no hook for it, so no task is started", checkout.display());
         // The folder named is the clone itself, with a git folder of its own in it: a path read
         // from the planner's records is not taken on git's word, which would find a repository
         // above it or a `.git` file leading anywhere (EYES 07f7fdab).
@@ -1506,6 +1510,14 @@ mod tests {
         std::os::unix::fs::symlink(w.path("elsewhere.git"), linked.join(".git")).unwrap();
         assert!(w.checkouts.arm_hooks(&linked, &hooks).await.is_err());
         assert!(!w.path("elsewhere.git/hooks/commit-msg").exists());
+
+        // A link in the clone's place, leading to another checkout (the user's own): refused,
+        // and nothing is written there.
+        let link = w.path("native/checkouts/linked");
+        std::os::unix::fs::symlink(w.path("user"), &link).unwrap();
+        let refused = w.checkouts.arm_hooks(&link, &hooks).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("a link"), "{refused:#}");
+        assert!(!w.path("user/.git/hooks/commit-msg").exists());
 
         // Nor is a hooks folder that is a link to one.
         fs::remove_dir_all(dest.join(".git/hooks")).unwrap();

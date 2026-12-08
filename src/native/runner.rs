@@ -1969,11 +1969,19 @@ impl Runner {
     }
 
     /// Put the project's native clone's commit hooks right ([`Checkouts::arm_hooks`]).
+    /// Only at the folder the project's clone is made in
+    /// ([`checkout::dest_under`]): a path read from the planner's records
+    /// that names anything else is refused (EYES b907ed37).
     async fn arm_hooks(&self, checkout: &Path, project: &str) -> Result<checkout::Armed> {
-        match self.places.hooks_for(project) {
-            Some(hooks) => self.checkouts.arm_hooks(checkout, &hooks).await,
-            None => Ok(checkout::Armed::default()),
-        }
+        let Some(hooks) = self.places.hooks_for(project) else { return Ok(checkout::Armed::default()) };
+        let expected = checkout::dest_under(&self.places.native_dir, project)?;
+        ensure!(
+            checkout == expected,
+            "the project's checkout is recorded at {}, not at {} where bot-hq makes it; bot-hq writes no hook there, so no task is started",
+            checkout.display(),
+            expected.display()
+        );
+        self.checkouts.arm_hooks(checkout, &hooks).await
     }
 
     /// Put each known project's native clone's commit hooks right, as the
@@ -10504,6 +10512,23 @@ mod tests {
         let other = w.new_task(2, "agreed").await;
         assert!(w.runner.follow_up(other, "too early", Actor::User).await.is_err());
         assert!(w.runner.follow_up(w.task, "  ", Actor::User).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_commit_hooks_are_put_only_in_the_projects_own_clone() {
+        let w = World::new().await;
+        assert!(w.runner.arm_hooks(&w.checkout(), "pilot").await.is_ok());
+        // A recorded path that is not where bot-hq makes the clone: the user's own checkout.
+        let refused = w.runner.arm_hooks(&w.path("user"), "pilot").await.unwrap_err();
+        assert!(format!("{refused:#}").contains("where bot-hq makes it"), "{refused:#}");
+        assert!(!w.path("user/.git/hooks/commit-msg").exists());
+        // Another project's name for this clone.
+        assert!(w.runner.arm_hooks(&w.checkout(), "other").await.is_err());
+        // At bring-up every known project is armed, and says how.
+        let said = w.runner.arm_all_hooks().await;
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, "pilot");
+        assert!(said[0].1.as_ref().is_ok_and(|armed| armed.unchanged.len() == 3), "{said:?}");
     }
 
     #[tokio::test]
