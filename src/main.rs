@@ -1312,6 +1312,12 @@ fn run_policy_check_cli(args: &[String]) -> Result<()> {
             eprintln!("bot-hq codex-gate: BLOCKED — {e}. Nothing runs until the hook's own invocation is right.");
             return 2;
         }
+        // The native clone's checks fail CLOSED too: a commit there has no
+        // other screen.
+        if let Some(sub) = args.first().filter(|sub| hooks::fails_closed(sub)) {
+            eprintln!("bot-hq {sub}: BLOCKED — {e}. The commit was not screened, so it is refused.");
+            return 2;
+        }
         eprintln!("bot-hq policy-check: {e}");
         0
     });

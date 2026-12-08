@@ -2096,7 +2096,7 @@ mod tests {
             let projects = tempfile::tempdir().unwrap();
             // A runner that believes the list at once, with its files in a folder of the test's own.
             let native = projects.path().join("native");
-            let places = Places { native_dir: native.clone(), exe: PathBuf::from("/Applications/bot-hq"), socket: native.join("hook.sock") };
+            let places = Places { native_dir: native.clone(), exe: PathBuf::from("/Applications/bot-hq"), data_dir: None, socket: native.join("hook.sock") };
             let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::ZERO };
             let runner = Arc::new(Runner::new(db.clone(), list.clone(), Checkouts::with_env(std::iter::empty()), follow_ups.clone(), places).with_waits(waits));
             let watcher = Arc::new(Watcher::new(db.clone(), list.clone(), runner.clone(), follow_ups.clone(), projects.path().join("records")).with_pace(pace));
@@ -4755,7 +4755,7 @@ mod tests {
     /// Run 2 of task 2 in `w`: a Codex run whose brief its daemon took on
     /// the thread returned, under a runner holding `daemons`.
     async fn codex_run(w: &World, daemons: &Arc<crate::native::codex::fake::FakeDaemons>) -> (Arc<Runner>, String) {
-        let places = Places { native_dir: w.projects.path().join("native"), exe: PathBuf::from("/Applications/bot-hq"), socket: w.projects.path().join("native/hook.sock") };
+        let places = Places { native_dir: w.projects.path().join("native"), exe: PathBuf::from("/Applications/bot-hq"), data_dir: None, socket: w.projects.path().join("native/hook.sock") };
         let runner = Arc::new(Runner::new(w.db.clone(), w.list.clone(), Checkouts::with_env(std::iter::empty()), w.follow_ups.clone(), places).with_codex(daemons.clone()));
         sqlx::query("INSERT INTO tasks (id, project, number, file_path, title, status, created_at, updated_at) VALUES (2, 'pilot', 2, 'tasks/2.md', 't', 'running', 'then', 'then')").execute(w.db.pool()).await.unwrap();
         sqlx::query("INSERT INTO runs (id, task_id, name_tag, started_at, account_dir, worktree_path, runtime) VALUES (2, 2, 'run-2', 'then', '/h/worker', '/w/pilot/run-2', 'codex')").execute(w.db.pool()).await.unwrap();

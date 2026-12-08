@@ -348,13 +348,16 @@ impl Native {
         if let Some(told) = config.api_answers.clone() {
             follow_ups.api_checks().tell_with(told);
         }
-        let places = Places { native_dir: dir.clone(), exe: config.exe, socket: dir.join("hook.sock") };
+        let data_dir = config.local_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| config.local_dir.clone());
+        let places = Places { native_dir: dir.clone(), exe: config.exe, data_dir: Some(data_dir), socket: dir.join("hook.sock") };
         let socket = places.socket.clone();
         let mut runner = Runner::new(db.clone(), Arc::clone(&config.claude), config.checkouts, follow_ups.clone(), places).with_models(config.models).with_waits(config.waits);
         if let Some(codex) = config.codex {
             runner = runner.with_codex(codex);
         }
         let runner = Arc::new(runner);
+        // Every known project's clone carries its commit hooks before anything of a task runs.
+        runner.arm_all_hooks().await;
         // The views before anything else of the runner's is used: they give it the way to end a task's view.
         let views = Views::pacing(Arc::clone(&runner), config.terminals, config.client, config.view_pace);
         // A turn's end the watcher counts from a session's record is said as one the hook's

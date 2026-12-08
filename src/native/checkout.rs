@@ -44,10 +44,70 @@ use crate::meeting::external::{clip_chars, run_bounded, Output};
 use crate::native::claude_cli::task_env;
 
 mod commit;
-pub use commit::{lock_identity, CommitPlace, Ident, IndexLock, Made, Refusal, Screens};
+pub use commit::{added_lines, lock_identity, CommitPlace, Ident, IndexLock, Made, Refusal, Screens};
 
 /// What a hook installed by bot-hq's policy layer carries.
 const MANAGED_MARKER: &str = "managed-by: bot-hq policy-check";
+
+/// What the native clone's own hooks carry ([`Checkouts::arm_hooks`]). It
+/// does not contain [`MANAGED_MARKER`], so those hooks are never refused.
+const NATIVE_MARKER: &str = "managed-by: bot-hq native-check";
+
+/// The line a native check prints alone on stdout when the commit may go on
+/// (`policy::hooks::NATIVE_PASSED`; the area does not read the policy layer,
+/// so the words are kept here as well and a test holds the two together).
+pub const NATIVE_PASSED: &str = "bot-hq native-check: passed";
+
+/// The hooks the native clone carries, and the check each runs: git's
+/// automatic merge runs `pre-merge-commit` instead of `pre-commit`, so it
+/// runs the same screen. No `pre-push` (a task may push its own branch) and
+/// no `post-commit`.
+const NATIVE_HOOKS: [(&str, &str, bool); 3] =
+    [("commit-msg", "native-commit-msg", true), ("pre-commit", "native-pre-commit", false), ("pre-merge-commit", "native-pre-commit", false)];
+
+/// What the native clone's hooks run: this bot-hq program's `policy-check`
+/// for the project, against the data folder its policy is read from.
+#[derive(Debug, Clone)]
+pub struct NativeHooks {
+    pub exe: PathBuf,
+    pub data_dir: PathBuf,
+    pub project: String,
+}
+
+/// Quoted for `sh`: inside single quotes, a single quote closed, escaped and reopened.
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The script of the native hook `name` ([`NATIVE_HOOKS`]): the check's
+/// stdout is taken, and the commit goes on only when the check exits 0 AND
+/// says [`NATIVE_PASSED`] — an older bot-hq, a missing program or anything
+/// else refuses it. What the check says on stderr reaches the committer.
+pub fn native_hook_body(name: &str, hooks: &NativeHooks) -> Option<String> {
+    let (_, check, takes_file) = NATIVE_HOOKS.iter().find(|(hook, _, _)| *hook == name)?;
+    let file = if *takes_file { " \"$1\"" } else { "" };
+    Some(format!(
+        "#!/bin/sh\n\
+         # {NATIVE_MARKER}\n\
+         # Written by bot-hq for the native tasks of {project}; it rewrites this file. Do not edit it.\n\
+         said=$({exe} policy-check {check} --data-dir {data} --project {project_q}{file}) || exit 1\n\
+         [ \"$said\" = {passed} ] && exit 0\n\
+         echo \"bot-hq native-check: BLOCKED — the check at \"{exe}\" did not confirm this commit (an older bot-hq?). Nothing was committed.\" >&2\n\
+         exit 1\n",
+        project = hooks.project.replace('\n', " "),
+        exe = sh_quote(&hooks.exe.to_string_lossy()),
+        data = sh_quote(&hooks.data_dir.to_string_lossy()),
+        project_q = sh_quote(&hooks.project),
+        passed = sh_quote(NATIVE_PASSED),
+    ))
+}
+
+/// What [`Checkouts::arm_hooks`] did to each native hook.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Armed {
+    pub written: Vec<String>,
+    pub unchanged: Vec<String>,
+}
 
 /// The keys git makes a commit's author and committer from, beside its
 /// environment: the general ones, and the ones for either of the two alone,
@@ -392,6 +452,21 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Make `path` executable by everyone who may read it (0755), unless it is already.
+fn executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).with_context(|| format!("reading the mode of {}", path.display()))?.permissions().mode();
+        if mode & 0o777 != 0o755 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).with_context(|| format!("making {} executable", path.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// A folder a clone is being made in. It is removed again unless the clone
 /// was put in place: when the clone fails, and when the caller gives up
 /// waiting (the future is dropped, which also stops git).
@@ -590,6 +665,79 @@ impl Checkouts {
         }
         managed.sort();
         Ok(managed)
+    }
+
+    /// Put the native hooks ([`NATIVE_HOOKS`]) in the folder git reads the
+    /// checkout's hooks from, which every worktree of it shares, so a commit
+    /// a task makes there itself is screened by the project's policy as
+    /// `task_commit` screens one. A hook of its own that is not what this
+    /// build writes is rewritten (in a file beside it, then put in place, so
+    /// a commit under way reads one whole script); one that is is left, and
+    /// made executable again if it lost that. Refused, with nothing written:
+    /// a hooks folder git reads from somewhere else than the checkout's own
+    /// git folder (a `core.hooksPath` other repositories may read), a hooks
+    /// folder that is a link, and a file at a hook's name that bot-hq's
+    /// native hooks did not write (it is kept as it is).
+    pub async fn arm_hooks(&self, checkout: &Path, hooks: &NativeHooks) -> Result<Armed> {
+        let _owner = self.own(checkout).await;
+        self.refuse_managed_hooks(checkout).await?;
+        let dir = checkout.join(self.git(checkout, ["rev-parse", "--git-path", "hooks"], LOCAL).await?);
+        let common = checkout.join(self.git(checkout, ["rev-parse", "--git-common-dir"], LOCAL).await?);
+        let common = common.canonicalize().with_context(|| format!("finding the git folder of {}", checkout.display()))?;
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                bail!("git reads the hooks of {} from {}, which is not a folder of its own; bot-hq writes no hook there, so no task is started", checkout.display(), dir.display())
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+        }
+        let parent_ok = dir.parent().and_then(|parent| parent.canonicalize().ok()).is_some_and(|parent| parent == common);
+        ensure!(
+            parent_ok && dir.file_name() == Some(OsStr::new("hooks")),
+            "git reads the hooks of {} from {}, outside its own git folder {}; bot-hq writes no hook there (other repositories may read it), so no task is started",
+            checkout.display(),
+            dir.display(),
+            common.display()
+        );
+        let mut found = Vec::new();
+        for (name, _, _) in NATIVE_HOOKS {
+            let path = dir.join(name);
+            let body = native_hook_body(name, hooks).expect("a native hook");
+            let held = match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+                Ok(meta) if !meta.is_file() => bail!("{} is not a file bot-hq wrote; it is kept, and no task is started until it is gone", path.display()),
+                Ok(_) => Some(std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?),
+            };
+            if let Some(held) = &held {
+                ensure!(
+                    String::from_utf8_lossy(held).contains(NATIVE_MARKER),
+                    "{} is a hook bot-hq did not write; a task's commits there could not be screened by the project's policy, so it is kept as it is and no task is started until it is gone",
+                    path.display()
+                );
+            }
+            found.push((name, path, body, held));
+        }
+        std::fs::create_dir_all(&dir).with_context(|| format!("making {}", dir.display()))?;
+        let mut armed = Armed::default();
+        for (name, path, body, held) in found {
+            if held.as_deref() == Some(body.as_bytes()) {
+                executable(&path)?;
+                armed.unchanged.push(name.to_string());
+                continue;
+            }
+            let beside = dir.join(format!(".{name}.bot-hq-{}", uuid::Uuid::new_v4().simple()));
+            let placed = std::fs::write(&beside, &body).with_context(|| format!("writing {}", beside.display())).and_then(|()| executable(&beside)).and_then(|()| {
+                std::fs::rename(&beside, &path).with_context(|| format!("placing {}", path.display()))
+            });
+            if placed.is_err() {
+                let _ = std::fs::remove_file(&beside);
+            }
+            placed?;
+            armed.written.push(name.to_string());
+        }
+        Ok(armed)
     }
 
     /// Give the native checkout the identity the user's checkout of the
@@ -1152,6 +1300,183 @@ mod tests {
         let found = w.checkouts.managed_hooks(&dest).await.unwrap();
         assert_eq!(found, [elsewhere.join("commit-msg")]);
         assert!(w.checkouts.ensure(&w.path("user"), &dest).await.is_err());
+    }
+
+    /// git as a task runs it, hooks and all: whether it succeeded, and what it said on stderr.
+    #[cfg(unix)]
+    fn git_as_a_task(cwd: &Path, args: &[&str]) -> (bool, String) {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    /// A stand-in for the bot-hq program: it writes its arguments to `log`,
+    /// and passes, refuses (a `deny` file beside it) or exits 0 saying
+    /// nothing (a `silent` file).
+    #[cfg(unix)]
+    fn stand_in(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(dir).unwrap();
+        let exe = dir.join("bot hq's");
+        let d = dir.display();
+        fs::write(
+            &exe,
+            format!("#!/bin/sh\nprintf '%s|' \"$@\" >> '{d}/log'; echo >> '{d}/log'\n[ -f '{d}/deny' ] && {{ echo 'refused by the stand-in' >&2; exit 1; }}\n[ -f '{d}/silent' ] && exit 0\necho '{NATIVE_PASSED}'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        exe
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_native_hooks_screen_every_commit_in_the_clone_and_its_worktrees() {
+        let w = World::new();
+        let dest = w.path("native/checkouts/pilot");
+        w.checkouts.ensure(&w.path("user"), &dest).await.unwrap();
+        let bin = w.path("bin");
+        let hooks = NativeHooks { exe: stand_in(&bin), data_dir: w.path("data dir"), project: "pi'lot".into() };
+
+        let armed = w.checkouts.arm_hooks(&dest, &hooks).await.unwrap();
+        assert_eq!(armed.written, ["commit-msg", "pre-commit", "pre-merge-commit"]);
+        for name in ["commit-msg", "pre-commit", "pre-merge-commit"] {
+            let path = dest.join(".git/hooks").join(name);
+            assert_eq!(fs::read_to_string(&path).unwrap(), native_hook_body(name, &hooks).unwrap());
+            assert_eq!(mode(&path), 0o755, "{name}");
+        }
+        assert!(w.checkouts.managed_hooks(&dest).await.unwrap().is_empty(), "the native hooks are not the classic ones");
+        w.checkouts.ensure(&w.path("user"), &dest).await.expect("an armed clone is still used");
+        assert!(native_hook_body("pre-push", &hooks).is_none());
+
+        // Armed again: nothing to write; a hook that lost its mode gets it back.
+        fs::set_permissions(dest.join(".git/hooks/pre-commit"), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        let again = w.checkouts.arm_hooks(&dest, &hooks).await.unwrap();
+        assert!(again.written.is_empty() && again.unchanged.len() == 3, "{again:?}");
+        assert_eq!(mode(&dest.join(".git/hooks/pre-commit")), 0o755);
+
+        // A commit in the clone runs both checks with the project and the data folder, quoted whole.
+        fs::write(dest.join("a.txt"), "a\n").unwrap();
+        git(&dest, &["add", "a.txt"]);
+        let (ok, said) = git_as_a_task(&dest, &["commit", "-q", "-m", "add a"]);
+        assert!(ok, "{said}");
+        let log = fs::read_to_string(bin.join("log")).unwrap();
+        let data = w.path("data dir").display().to_string();
+        assert!(log.contains(&format!("policy-check|native-pre-commit|--data-dir|{data}|--project|pi'lot|\n")), "{log}");
+        assert!(log.contains(&format!("policy-check|native-commit-msg|--data-dir|{data}|--project|pi'lot|.git/COMMIT_EDITMSG|\n")), "{log}");
+
+        // The same in a worktree made from the clone: one install covers it.
+        let tree = w.path("native/runs/one");
+        git(&dest, &["worktree", "add", "-q", "-b", "task-one", tree.to_str().unwrap()]);
+        assert_eq!(fs::canonicalize(tree.join(git(&tree, &["rev-parse", "--git-path", "hooks"]))).unwrap(), fs::canonicalize(dest.join(".git/hooks")).unwrap());
+        fs::write(bin.join("log"), "").unwrap();
+        fs::write(tree.join("b.txt"), "b\n").unwrap();
+        git(&tree, &["add", "b.txt"]);
+        let (ok, said) = git_as_a_task(&tree, &["commit", "-q", "-m", "add b"]);
+        assert!(ok, "{said}");
+        assert!(fs::read_to_string(bin.join("log")).unwrap().contains("native-pre-commit"));
+
+        // A refusal stops the commit, and its words reach the committer.
+        fs::write(tree.join("c.txt"), "c\n").unwrap();
+        git(&tree, &["add", "c.txt"]);
+        fs::write(bin.join("deny"), "").unwrap();
+        let (ok, said) = git_as_a_task(&tree, &["commit", "-q", "-m", "add c"]);
+        assert!(!ok && said.contains("refused by the stand-in"), "{said}");
+        fs::remove_file(bin.join("deny")).unwrap();
+
+        // A program that exits 0 without confirming (an older bot-hq) is a refusal.
+        fs::write(bin.join("silent"), "").unwrap();
+        let (ok, said) = git_as_a_task(&tree, &["commit", "-q", "-m", "add c"]);
+        assert!(!ok && said.contains("did not confirm"), "{said}");
+        fs::remove_file(bin.join("silent")).unwrap();
+
+        // An automatic merge runs the screen too.
+        git(&dest, &["checkout", "-q", "-b", "side"]);
+        fs::write(dest.join("d.txt"), "d\n").unwrap();
+        git(&dest, &["add", "d.txt"]);
+        git_as_a_task(&dest, &["commit", "-q", "-m", "add d"]);
+        git(&dest, &["checkout", "-q", "main"]);
+        fs::write(dest.join("e.txt"), "e\n").unwrap();
+        git(&dest, &["add", "e.txt"]);
+        git_as_a_task(&dest, &["commit", "-q", "-m", "add e"]);
+        fs::write(bin.join("deny"), "").unwrap();
+        let (ok, said) = git_as_a_task(&dest, &["merge", "-q", "--no-edit", "side"]);
+        assert!(!ok && said.contains("refused by the stand-in"), "{said}");
+        assert!(fs::read_to_string(bin.join("log")).unwrap().lines().last().unwrap().contains("native-pre-commit"));
+        fs::remove_file(bin.join("deny")).unwrap();
+        // The merge a refusal left is concluded by a commit, screened as any other.
+        let (ok, said) = git_as_a_task(&dest, &["commit", "-q", "--no-edit"]);
+        assert!(ok, "{said}");
+
+        // A program that is not there refuses.
+        let gone = NativeHooks { exe: w.path("no-such-bot-hq"), ..hooks.clone() };
+        let rewritten = w.checkouts.arm_hooks(&dest, &gone).await.unwrap();
+        assert_eq!(rewritten.written.len(), 3, "a hook of its own that differs is rewritten");
+        fs::write(tree.join("f.txt"), "f\n").unwrap();
+        git(&tree, &["add", "f.txt"]);
+        let (ok, _) = git_as_a_task(&tree, &["commit", "-q", "-m", "add f"]);
+        assert!(!ok, "a missing program let a commit through");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_native_hooks_are_not_written_over_what_bot_hq_did_not_write_or_outside_the_clone() {
+        let w = World::new();
+        let dest = w.path("native/checkouts/pilot");
+        w.checkouts.ensure(&w.path("user"), &dest).await.unwrap();
+        let hooks = NativeHooks { exe: stand_in(&w.path("bin")), data_dir: w.path("data"), project: "pilot".into() };
+
+        // A hook of somebody else's is kept, and nothing is written.
+        let theirs = dest.join(".git/hooks/pre-commit");
+        fs::write(&theirs, "#!/bin/sh\nexit 0\n").unwrap();
+        let refused = w.checkouts.arm_hooks(&dest, &hooks).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("did not write"), "{refused:#}");
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "#!/bin/sh\nexit 0\n");
+        assert!(!dest.join(".git/hooks/commit-msg").exists(), "a hook was written beside a refusal");
+        fs::remove_file(&theirs).unwrap();
+
+        // The classic hooks are still refused.
+        fs::write(dest.join(".git/hooks/pre-push"), "#!/bin/sh\n# managed-by: bot-hq policy-check\n").unwrap();
+        assert!(w.checkouts.arm_hooks(&dest, &hooks).await.is_err());
+        fs::remove_file(dest.join(".git/hooks/pre-push")).unwrap();
+
+        // A hooks folder other repositories may read is not written to.
+        let shared = w.path("shared-hooks");
+        fs::create_dir_all(&shared).unwrap();
+        git(&dest, &["config", "core.hooksPath", shared.to_str().unwrap()]);
+        let refused = w.checkouts.arm_hooks(&dest, &hooks).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("outside its own git folder"), "{refused:#}");
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+        git(&dest, &["config", "--unset", "core.hooksPath"]);
+
+        // Nor is a hooks folder that is a link to one.
+        fs::remove_dir_all(dest.join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(&shared, dest.join(".git/hooks")).unwrap();
+        assert!(w.checkouts.arm_hooks(&dest, &hooks).await.is_err());
+        assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+        fs::remove_file(dest.join(".git/hooks")).unwrap();
+
+        // A link at a hook's name is not followed.
+        fs::create_dir_all(dest.join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(shared.join("target"), dest.join(".git/hooks/commit-msg")).unwrap();
+        assert!(w.checkouts.arm_hooks(&dest, &hooks).await.is_err());
+        assert!(!shared.join("target").exists());
+        fs::remove_file(dest.join(".git/hooks/commit-msg")).unwrap();
+
+        // With the folder gone entirely, it is made.
+        fs::remove_dir_all(dest.join(".git/hooks")).unwrap();
+        assert_eq!(w.checkouts.arm_hooks(&dest, &hooks).await.unwrap().written.len(), 3);
     }
 
     #[cfg(unix)]

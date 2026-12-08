@@ -348,3 +348,175 @@ async fn both_native_hooks_queue_auto_publications_and_the_host_runs_them_once()
     assert_eq!(std::fs::read_to_string(marker).unwrap(), expected);
     server.shutdown();
 }
+
+/// git in `repo` apart from the user's configuration; `hooks` names the
+/// hooks folder (or `/dev/null` for none).
+#[cfg(unix)]
+fn git_in(repo: &std::path::Path, hooks: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new("git")
+        .current_dir(repo)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+        .arg("-c")
+        .arg(format!("core.hooksPath={}", hooks.display()))
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("BOT_HQ_SESSION_ID")
+        .output()
+        .unwrap()
+}
+
+/// A project `pilot` whose policy forbids `Zorblax` in messages and content,
+/// a repository with one commit (a committed migration), and the two native
+/// hooks written as the native clone carries them, around the BUILT binary.
+#[cfg(unix)]
+struct NativeBench {
+    data: tempfile::TempDir,
+    repo: tempfile::TempDir,
+    hooks: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl NativeBench {
+    fn new() -> Self {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data.path().join("library/projects/pilot")).unwrap();
+        std::fs::write(data.path().join("library/projects/pilot/policy.yaml"), "forbidden_in_commits:\n  - Zorblax\n").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let none = std::path::Path::new("/dev/null");
+        assert!(git_in(repo.path(), none, &["init", "-q", "-b", "main"]).status.success());
+        std::fs::create_dir_all(repo.path().join("migrations")).unwrap();
+        std::fs::write(repo.path().join("migrations/0001 first.sql"), "CREATE TABLE t (a);\n").unwrap();
+        assert!(git_in(repo.path(), none, &["add", "."]).status.success());
+        assert!(git_in(repo.path(), none, &["commit", "-q", "-m", "one"]).status.success());
+        let hooks = data.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let bench = Self { data, repo, hooks };
+        bench.write_hooks("pilot");
+        bench
+    }
+
+    /// The hooks the native area writes (`native_hook_body`), for `project`.
+    fn write_hooks(&self, project: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let spec = bot_hq::native::checkout::NativeHooks {
+            exe: env!("CARGO_BIN_EXE_bot-hq").into(),
+            data_dir: self.data.path().to_path_buf(),
+            project: project.into(),
+        };
+        for name in ["commit-msg", "pre-commit", "pre-merge-commit"] {
+            let path = self.hooks.join(name);
+            std::fs::write(&path, bot_hq::native::checkout::native_hook_body(name, &spec).unwrap()).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// Write `file`, stage everything and commit with `message`: (committed, stderr).
+    fn commit(&self, file: &str, text: &[u8], message: &str) -> (bool, String) {
+        let path = self.repo.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        assert!(git_in(self.repo.path(), &self.hooks, &["add", "-A"]).status.success());
+        let out = git_in(self.repo.path(), &self.hooks, &["commit", "-q", "-m", message]);
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        if !out.status.success() {
+            assert!(git_in(self.repo.path(), std::path::Path::new("/dev/null"), &["reset", "-q", "--hard", "HEAD"]).status.success());
+        }
+        (out.status.success(), said)
+    }
+}
+
+/// The native clone's hooks with the real binary: a clean commit passes; a
+/// forbidden word in the message, in an added line (also one whose text
+/// starts with `++`, and one in a file marked binary), or an edit to a
+/// committed migration is refused; a removed line passes.
+#[cfg(unix)]
+#[test]
+fn the_native_hooks_screen_commits_with_the_built_binary() {
+    let b = NativeBench::new();
+    let (ok, said) = b.commit("a.txt", b"clean\n", "add a clean file");
+    assert!(ok, "{said}");
+
+    let (ok, said) = b.commit("b.txt", b"fine\n", "mention Zorblax here");
+    assert!(!ok && said.contains("Zorblax") && said.contains("BLOCKED"), "{said}");
+
+    let (ok, said) = b.commit("c.txt", b"a Zorblax line\n", "add c");
+    assert!(!ok && said.contains("Zorblax"), "{said}");
+
+    let (ok, said) = b.commit("d.txt", b"++ Zorblax\n", "add d");
+    assert!(!ok && said.contains("Zorblax"), "an added line starting with ++: {said}");
+
+    std::fs::write(b.repo.path().join(".gitattributes"), "*.bin binary\n").unwrap();
+    let (ok, said) = b.commit("e.bin", b"Zorblax\n", "add e");
+    assert!(!ok && said.contains("Zorblax"), "a file marked binary: {said}");
+
+    let (ok, said) = b.commit("migrations/0001 first.sql", b"CREATE TABLE t (a, b);\n", "edit a migration");
+    assert!(!ok && said.contains("0001 first.sql"), "{said}");
+    let (ok, said) = b.commit("migrations/0002 second.sql", b"CREATE TABLE u (a);\n", "add a migration");
+    assert!(ok, "a new migration: {said}");
+
+    // A removed line that carried the word passes.
+    std::fs::write(b.repo.path().join("old.txt"), "Zorblax\n").unwrap();
+    assert!(git_in(b.repo.path(), std::path::Path::new("/dev/null"), &["add", "old.txt"]).status.success());
+    assert!(git_in(b.repo.path(), std::path::Path::new("/dev/null"), &["commit", "-q", "-m", "seed"]).status.success());
+    let (ok, said) = b.commit("old.txt", b"gone\n", "remove the word");
+    assert!(ok, "{said}");
+}
+
+/// The native checks fail CLOSED: a policy that cannot be read, a message
+/// file that is not there, or no project refuses (exit 2, BLOCKED), where
+/// the classic hook lets the same thing through.
+#[cfg(unix)]
+#[test]
+fn the_native_checks_fail_closed_and_say_a_pass() {
+    let b = NativeBench::new();
+    let data = b.data.path().to_str().unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_bot-hq")).current_dir(b.repo.path()).args(args).env_remove("BOT_HQ_SESSION_ID").output().unwrap();
+        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let msg = b.data.path().join("msg");
+    std::fs::write(&msg, "a clean message\n").unwrap();
+    let msg = msg.to_str().unwrap();
+
+    // A pass is said on stdout, alone.
+    let (code, out, _) = run(&["policy-check", "native-commit-msg", "--data-dir", data, "--project", "pilot", msg]);
+    assert_eq!((code, out.as_str()), (0, "bot-hq native-check: passed\n"));
+    assert_eq!(out.trim_end(), bot_hq::native::checkout::NATIVE_PASSED);
+    let (code, out, _) = run(&["policy-check", "native-pre-commit", "--data-dir", data, "--project", "pilot"]);
+    assert_eq!((code, out.as_str()), (0, "bot-hq native-check: passed\n"));
+
+    // No message file; no project.
+    let (code, out, err) = run(&["policy-check", "native-commit-msg", "--data-dir", data, "--project", "pilot", "/no/such/file"]);
+    assert!(code == 2 && out.is_empty() && err.contains("BLOCKED"), "{code} {err}");
+    let (code, out, err) = run(&["policy-check", "native-pre-commit", "--data-dir", data]);
+    assert!(code == 2 && out.is_empty() && err.contains("BLOCKED"), "{code} {err}");
+
+    // A policy that cannot be read: refused natively, let through by the classic hook.
+    std::fs::write(b.data.path().join("library/projects/pilot/policy.yaml"), "forbidden_in_commits: [unclosed\n").unwrap();
+    let (code, out, err) = run(&["policy-check", "native-commit-msg", "--data-dir", data, "--project", "pilot", msg]);
+    assert!(code == 2 && out.is_empty() && err.contains("BLOCKED"), "{code} {err}");
+    let (code, out, err) = run(&["policy-check", "native-pre-commit", "--data-dir", data, "--project", "pilot"]);
+    assert!(code == 2 && out.is_empty() && err.contains("BLOCKED"), "{code} {err}");
+    let (code, _, _) = run(&["policy-check", "commit-msg", "--data-dir", data, "--project", "pilot", msg]);
+    assert_eq!(code, 0, "the classic hook is unchanged");
+    let (ok, said) = b.commit("x.txt", b"x\n", "x");
+    assert!(!ok && said.contains("BLOCKED"), "a commit under an unreadable policy: {said}");
+}
+
+/// Before the first commit there is no HEAD: the index is screened against the empty tree.
+#[cfg(unix)]
+#[test]
+fn the_native_pre_commit_screens_a_first_commit() {
+    let b = NativeBench::new();
+    let fresh = tempfile::tempdir().unwrap();
+    assert!(git_in(fresh.path(), std::path::Path::new("/dev/null"), &["init", "-q", "-b", "main"]).status.success());
+    std::fs::write(fresh.path().join("a.txt"), "Zorblax\n").unwrap();
+    assert!(git_in(fresh.path(), &b.hooks, &["add", "a.txt"]).status.success());
+    let out = git_in(fresh.path(), &b.hooks, &["commit", "-q", "-m", "first"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("Zorblax"), "{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::write(fresh.path().join("a.txt"), "clean\n").unwrap();
+    assert!(git_in(fresh.path(), &b.hooks, &["add", "a.txt"]).status.success());
+    let out = git_in(fresh.path(), &b.hooks, &["commit", "-q", "-m", "first"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}

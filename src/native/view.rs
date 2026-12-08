@@ -717,7 +717,7 @@ mod tests {
                 .unwrap();
             let list = Arc::new(Listing::default());
             let native = dir.path().join("native");
-            let places = Places { native_dir: native.clone(), exe: PathBuf::from("/Applications/bot-hq"), socket: native.join("hook.sock") };
+            let places = Places { native_dir: native.clone(), exe: PathBuf::from("/Applications/bot-hq"), data_dir: None, socket: native.join("hook.sock") };
             let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::ZERO };
             let follow_ups = FollowUps::new(db.clone());
             let runner = Arc::new(Runner::new(db.clone(), list.clone(), Checkouts::with_env(std::iter::empty()), follow_ups.clone(), places).with_waits(waits));

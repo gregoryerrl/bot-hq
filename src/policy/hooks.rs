@@ -161,6 +161,18 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
         // answers for — and FAIL CLOSED, because on Codex nothing stands
         // behind this hook (`run_codex_gate`).
         "codex-gate" => run_codex_gate(&data_dir, project.as_deref(), sid, &hook_agent()),
+        // The native clone's hooks (`native::checkout::NativeHooks`): no
+        // session (the environment's id is not read), FAIL CLOSED (any error
+        // is a refusal, `run_policy_check_cli`), and a pass is said on stdout
+        // as [`NATIVE_PASSED`], which the hook requires — an older bot-hq
+        // answers an unknown subcommand with exit 0 and says nothing.
+        "native-commit-msg" => {
+            let path = msg_file
+                .or_else(|| positional.into_iter().next().map(PathBuf::from))
+                .ok_or_else(|| anyhow!("native-commit-msg needs the message file path"))?;
+            native_passed(run_native_commit_msg(&data_dir, project.as_deref(), &path)?)
+        }
+        "native-pre-commit" => native_passed(run_native_pre_commit(&data_dir, project.as_deref(), Path::new("."))?),
         // B1e: the mid-turn handoff reminder, on EVERY tool call of both
         // postures. Prints the due file's text as `additionalContext`, or
         // nothing; always exit 0 and never a permission decision — the Tool
@@ -310,6 +322,118 @@ fn run_pre_commit(
             Ok(1)
         }
     }
+}
+
+/// What a native check prints on stdout, alone, when the commit may go on.
+/// The native hooks pass only on exit 0 AND this line.
+pub const NATIVE_PASSED: &str = "bot-hq native-check: passed";
+
+/// Whether a `policy-check` subcommand fails closed on its own error.
+pub fn fails_closed(sub: &str) -> bool {
+    matches!(sub, "codex-gate" | "native-commit-msg" | "native-pre-commit")
+}
+
+/// Say a native check's pass on stdout; a refusal's words went to stderr.
+fn native_passed(code: i32) -> Result<i32> {
+    if code == 0 {
+        println!("{NATIVE_PASSED}");
+    }
+    Ok(code)
+}
+
+/// The native clone's commit-msg: the project's forbidden words in the
+/// message, as `task_commit` screens it. No session; every read that fails
+/// is an error (the caller refuses on it).
+fn run_native_commit_msg(data_dir: &Path, project: Option<&str>, msg_path: &Path) -> Result<i32> {
+    let project = project.ok_or_else(|| anyhow!("--project is required"))?;
+    let policy = Policy::resolve(data_dir, Some(project), None)?;
+    let msg = std::fs::read(msg_path).with_context(|| format!("reading the commit message file {}", msg_path.display()))?;
+    let msg = String::from_utf8_lossy(&msg);
+    let cleaned: String = msg.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
+    match policy.first_forbidden_word(&cleaned) {
+        None => Ok(0),
+        Some(word) => {
+            eprintln!(
+                "{}",
+                blocked_banner(
+                    "commit-msg",
+                    &format!("The commit message carries '{word}', which the policy of `{project}` keeps out of commits.\nRewrite the message, then retry. Do NOT bypass with --no-verify.\n")
+                )
+            );
+            Ok(1)
+        }
+    }
+}
+
+/// The native clone's pre-commit (also run as pre-merge-commit): what the
+/// index would commit against HEAD, screened as `task_commit` screens a
+/// commit — the committed append-only files it changes, then the project's
+/// content words in every line it adds. The diff is read raw (`--text`, no
+/// external diff or textconv; an attribute cannot hide a file's hunks) and
+/// its added lines taken hunk by hunk. No merge narrowing (over-screens a
+/// merge, the safe direction), no override variable, no session. Every read
+/// that fails is an error.
+fn run_native_pre_commit(data_dir: &Path, project: Option<&str>, repo: &Path) -> Result<i32> {
+    let project = project.ok_or_else(|| anyhow!("--project is required"))?;
+    let policy = Policy::resolve(data_dir, Some(project), None)?;
+    // Before the first commit there is no HEAD: the empty tree is what the index is compared with.
+    let base = match git_strict(repo, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) {
+        Ok(head) => head.trim().to_string(),
+        Err(_) => git_strict(repo, &["hash-object", "-t", "tree", "--stdin"])?.trim().to_string(),
+    };
+    let status = git_strict(repo, &["diff", "--cached", "--name-status", "-z", "--no-renames", "--end-of-options", &base])?;
+    let hits = immutable_violations(&name_status_lines(&status)?);
+    if !hits.is_empty() {
+        eprintln!(
+            "{}",
+            blocked_banner(
+                "pre-commit",
+                &format!("The commit would change committed append-only files ({}): a committed migration is never edited, a new one is added.\n", hits.join(", "))
+            )
+        );
+        return Ok(1);
+    }
+    let diff = git_strict(repo, &["diff", "--cached", "-p", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "--end-of-options", &base])?;
+    let added = crate::native::checkout::added_lines(&diff);
+    match policy.first_forbidden_word_in_content(&added) {
+        None => Ok(0),
+        Some(word) => {
+            let narrowing = content_refusal_note(&policy);
+            eprintln!(
+                "{}",
+                blocked_banner(
+                    "pre-commit",
+                    &format!("A line the commit adds carries '{word}', which the policy of `{project}` keeps out of commits.\nRemove it, then retry. Do NOT bypass with --no-verify.\n{narrowing}")
+                )
+            );
+            Ok(1)
+        }
+    }
+}
+
+/// `git diff --name-status -z` fields → `S<TAB>path` lines (one path each:
+/// renames are off). An odd field count is an error.
+fn name_status_lines(z: &str) -> Result<String> {
+    let fields: Vec<&str> = z.split('\0').filter(|f| !f.is_empty()).collect();
+    if fields.len() % 2 != 0 {
+        return Err(anyhow!("git's list of changed files could not be read"));
+    }
+    Ok(fields.chunks(2).map(|pair| format!("{}\t{}", pair[0], pair[1])).collect::<Vec<_>>().join("\n"))
+}
+
+/// Run git in `repo`: its stdout (lossy), or an error naming what it said.
+/// The empty tree's id is asked with nothing on stdin.
+fn git_strict(repo: &Path, args: &[&str]) -> Result<String> {
+    let out = crate::process::command("git")
+        .current_dir(repo)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .with_context(|| format!("running git {}", args.first().unwrap_or(&"")))?;
+    if !out.status.success() {
+        return Err(anyhow!("git {} failed: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(decode_git_stdout(out.stdout))
 }
 
 /// Extract just the added content from a unified diff. Filters out:
@@ -2582,6 +2706,14 @@ mod tests {
     use super::*;
     use std::process::Command;
     use tempfile::tempdir;
+
+    /// The native area keeps the pass line as well (it does not read this layer).
+    #[test]
+    fn the_native_pass_line_is_one_line_in_both_places() {
+        assert_eq!(NATIVE_PASSED, crate::native::checkout::NATIVE_PASSED);
+        assert!(fails_closed("native-commit-msg") && fails_closed("native-pre-commit") && fails_closed("codex-gate"));
+        assert!(!fails_closed("commit-msg") && !fails_closed("pre-commit"));
+    }
 
     fn init_repo(dir: &Path) {
         Command::new("git")

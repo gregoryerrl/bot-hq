@@ -107,7 +107,7 @@ pub struct Made {
 /// whatever it begins with (an added `++x` is `+++x` in the patch). A file's
 /// header lines (`+++ b/path`) stand between its `diff --git` and its first
 /// `@@`, and are never taken for content.
-fn added_lines(patch: &str) -> String {
+pub fn added_lines(patch: &str) -> String {
     let mut in_header = false;
     let mut out = Vec::new();
     for line in patch.lines() {

@@ -219,8 +219,14 @@ impl Actor {
 pub struct Places {
     /// `<data>/.local/native`: checkouts and runs live under it.
     pub native_dir: PathBuf,
-    /// The bot-hq program, for the turn-end hook's command.
+    /// The bot-hq program, for the turn-end hook's command and the native
+    /// clone's commit hooks.
     pub exe: PathBuf,
+    /// The data folder the project's policy is read from, for the native
+    /// clone's commit hooks (`<data>/.local/native` is `native_dir`). The app
+    /// always gives it (`area::Native::bring_up`); `None` is for a test whose
+    /// checkout is no git repository, and puts no hook anywhere.
+    pub data_dir: Option<PathBuf>,
     /// The turn-end hook's socket.
     pub socket: PathBuf,
 }
@@ -228,6 +234,11 @@ pub struct Places {
 impl Places {
     fn runs_dir(&self) -> PathBuf {
         self.native_dir.join("runs")
+    }
+
+    /// What the project's native clone's commit hooks run.
+    pub fn hooks_for(&self, project: &str) -> Option<checkout::NativeHooks> {
+        Some(checkout::NativeHooks { exe: self.exe.clone(), data_dir: self.data_dir.clone()?, project: project.to_string() })
     }
 }
 
@@ -1938,6 +1949,8 @@ impl Runner {
     pub async fn register(&self, project: &str, user_repo: &Path, rule_when_new: Option<&str>) -> Result<()> {
         let dest = checkout::dest_under(&self.places.native_dir, project)?;
         let made = self.checkouts.ensure(user_repo, &dest).await?;
+        // A task's own commits there are screened by the project's policy, from its first task on.
+        self.arm_hooks(&made.path, project).await?;
         // The clone commits as the repository does, from its first task on (feedback #188).
         self.checkouts.mirror_identity(user_repo, &made.path).await?;
         sqlx::query(
@@ -1953,6 +1966,37 @@ impl Runner {
         .execute(self.db.pool())
         .await?;
         Ok(())
+    }
+
+    /// Put the project's native clone's commit hooks right ([`Checkouts::arm_hooks`]).
+    async fn arm_hooks(&self, checkout: &Path, project: &str) -> Result<checkout::Armed> {
+        match self.places.hooks_for(project) {
+            Some(hooks) => self.checkouts.arm_hooks(checkout, &hooks).await,
+            None => Ok(checkout::Armed::default()),
+        }
+    }
+
+    /// Put each known project's native clone's commit hooks right, as the
+    /// app comes up: a session that ran on across a restart from an older
+    /// build commits under them from now on. One that cannot be armed is
+    /// said and left; its next start or wake arms it or refuses.
+    pub async fn arm_all_hooks(&self) -> Vec<(String, std::result::Result<checkout::Armed, String>)> {
+        let rows: Vec<(String, String)> = match sqlx::query_as("SELECT project, checkout_path FROM projects_native ORDER BY project").fetch_all(self.db.pool()).await {
+            Ok(rows) => rows,
+            Err(failed) => {
+                tracing::warn!(error = %failed, "native: the projects whose commit hooks to arm could not be read");
+                return Vec::new();
+            }
+        };
+        let mut said = Vec::new();
+        for (project, path) in rows {
+            let armed = self.arm_hooks(Path::new(&path), &project).await.map_err(|failed| format!("{failed:#}"));
+            if let Err(why) = &armed {
+                tracing::warn!(project = %project, reason = %why, "native: the clone's commit hooks could not be armed; its tasks' own commits are not screened until its next start or wake arms them");
+            }
+            said.push((project, armed));
+        }
+        said
     }
 
     /// Start a session for the task, with `prompt` as its brief.
@@ -2140,6 +2184,9 @@ impl Runner {
             Ok(checkout) => checkout,
             Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
         };
+        if let Err(failed) = self.arm_hooks(&checkout.path, &task.project).await {
+            return self.finish(op, None, State::Failed, "hooks_failed", format!("{failed:#}")).await;
+        }
         let (base, local_main) = match self.checkouts.task_base(&project.user_repo, &checkout.path).await {
             Ok(base) => base,
             Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
@@ -2631,6 +2678,9 @@ impl Runner {
             Ok(checkout) => checkout,
             Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
         };
+        if let Err(failed) = self.arm_hooks(&checkout.path, &task.project).await {
+            return self.finish(op, None, State::Failed, "hooks_failed", format!("{failed:#}")).await;
+        }
         let (base, local_main) = match self.checkouts.task_base(&project.user_repo, &checkout.path).await {
             Ok(base) => base,
             Err(failed) => return self.finish(op, None, State::Failed, "checkout_failed", format!("{failed:#}")).await,
@@ -4599,6 +4649,10 @@ impl Runner {
             LocalSettings::Some(local) => Some(local),
             LocalSettings::Broken(why) => return Ok(Some(NotNow { code: "local_settings_broken", text: format!("{why}.") })),
         };
+        // The session commits in a worktree of the project's clone: its hooks are put right first.
+        if let Err(failed) = self.arm_hooks(&project.checkout_path, &task.project).await {
+            return Ok(Some(NotNow { code: "hooks_failed", text: format!("the project's commit hooks could not be put in place: {failed:#}.") }));
+        }
         let effort: Option<String> = sqlx::query_scalar("SELECT CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload,'$.chosen.effort'), json_extract(payload,'$.selection.effort')) END FROM ops WHERE run_id=? AND kind='start' ORDER BY id DESC LIMIT 1")
             .bind(run.id).fetch_optional(self.db.pool()).await?.flatten();
         if let Err(failed) = launch::write_settings_for_start(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket, false, effort.as_deref()) {
@@ -7191,7 +7245,7 @@ mod tests {
             let db = NativeDb::open(&NativeDb::file_under(&root.join("data"))).await.unwrap();
             let fake = Arc::new(Fake::new(db.clone()));
             let queue = FollowUps::new(db.clone());
-            let places = Places { native_dir: root.join("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: root.join("data/native/hook.sock") };
+            let places = Places { native_dir: root.join("data/native"), exe: PathBuf::from("/Applications/bot-hq"), data_dir: Some(PathBuf::from("/nonexistent-bot-hq-data")), socket: root.join("data/native/hook.sock") };
             let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed, settle_again: Duration::ZERO };
             let runner = Arc::new(Runner::new(db.clone(), fake.clone(), Checkouts::with_env(env.clone()), queue.clone(), places).with_waits(waits));
             runner.register("pilot", &root.join("user"), None).await.unwrap();
@@ -7272,13 +7326,13 @@ mod tests {
 
         /// Another runner over the same database and the same stand-in, with other waits.
         fn with_waits(&self, waits: Waits) -> Runner {
-            let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
+            let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), data_dir: Some(PathBuf::from("/nonexistent-bot-hq-data")), socket: self.path("data/native/hook.sock") };
             Runner::new(self.db.clone(), self.fake.clone(), self.checkouts(), self.queue.clone(), places).with_waits(waits)
         }
 
         /// A runner as an app that was restarted has it: a new one, over the same database.
         fn restarted(&self, settle: Duration) -> Runner {
-            let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
+            let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), data_dir: Some(PathBuf::from("/nonexistent-bot-hq-data")), socket: self.path("data/native/hook.sock") };
             let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle, placed: Duration::ZERO, settle_again: Duration::ZERO };
             Runner::new(self.db.clone(), self.fake.clone(), self.checkouts(), self.queue.clone(), places).with_waits(waits)
         }
@@ -10357,6 +10411,16 @@ mod tests {
         assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
         assert_eq!(w.one::<Option<String>>("SELECT base_commit FROM runs").await, Some(newest.clone()));
         assert_eq!(git(&w.checkout(), &["rev-parse", "HEAD"]), newest);
+        // The clone carries the project's commit hooks, run by the app's own program.
+        for name in ["commit-msg", "pre-commit", "pre-merge-commit"] {
+            let hook = std::fs::read_to_string(w.checkout().join(".git/hooks").join(name)).unwrap();
+            assert!(hook.contains("managed-by: bot-hq native-check") && hook.contains("'/Applications/bot-hq' policy-check native-"), "{name}: {hook}");
+        }
+        // A hook at one of those names that bot-hq did not write stops a start, and is kept.
+        let w = World::new().await;
+        std::fs::write(w.checkout().join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Failed, "hooks_failed"));
+        assert_eq!(std::fs::read_to_string(w.checkout().join(".git/hooks/pre-commit")).unwrap(), "#!/bin/sh\nexit 0\n");
 
         // The user's local settings for the project come along; a broken file stops the start.
         let w = World::new().await;
@@ -10461,7 +10525,7 @@ mod tests {
 
         // The run's settings file was written again for the wake, by the app as it is now: here, one
         // whose program has moved since the start.
-        let moved = Places { native_dir: w.path("data/native"), exe: PathBuf::from("/Applications/bot-hq 2/bot-hq"), socket: w.path("data/native/hook.sock") };
+        let moved = Places { native_dir: w.path("data/native"), exe: PathBuf::from("/Applications/bot-hq 2/bot-hq"), data_dir: Some(PathBuf::from("/nonexistent-bot-hq-data")), socket: w.path("data/native/hook.sock") };
         let later = Runner::new(w.db.clone(), w.fake.clone(), w.checkouts(), w.queue.clone(), moved);
         w.show(SESSIONS[0], Shown::NoProcess);
         w.long_ago().await; // the first wake was long ago, by the later app's clock
@@ -10471,6 +10535,9 @@ mod tests {
         let hook = written["hooks"]["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
         assert!(hook.starts_with("'/Applications/bot-hq 2/bot-hq' native-hook turn-end ") && hook.ends_with(" --run 1"), "{hook}");
         assert_eq!(written["hooks"]["Stop"].as_array().unwrap().len(), 1, "the hook was added a second time");
+        // And the clone's commit hooks were put right for the wake: they run the moved program.
+        let commit_msg = std::fs::read_to_string(w.checkout().join(".git/hooks/commit-msg")).unwrap();
+        assert!(commit_msg.contains("'/Applications/bot-hq 2/bot-hq' policy-check native-commit-msg"), "{commit_msg}");
 
         // The user's local settings file is broken now: the session is not woken with the old file.
         w.show(SESSIONS[0], Shown::NoProcess);
@@ -10480,6 +10547,12 @@ mod tests {
         assert_eq!(word(&report), (State::Nothing, "local_settings_broken"), "{report:?}");
         assert_eq!((w.fake.commands().len(), w.states().await.last().cloned()), (2, Some("queued 0".to_string())));
         std::fs::remove_file(w.path("user/.claude/settings.local.json")).unwrap();
+        // A hook bot-hq did not write in the clone: the session is not woken until it is gone.
+        let theirs = w.checkout().join(".git/hooks/pre-merge-commit");
+        std::fs::write(&theirs, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Nothing, "hooks_failed"));
+        assert_eq!((w.fake.commands().len(), w.states().await.last().cloned()), (2, Some("queued 0".to_string())));
+        std::fs::remove_file(&theirs).unwrap();
         assert_eq!(word(&w.runner.pump(w.task).await.unwrap()), (State::Succeeded, "woke"));
 
         // One message per wake: a second one waits for the turn's end, like any other.
@@ -14530,7 +14603,7 @@ mod tests {
         for how in [Shown::NoProcess, Shown::Working] {
             let w = started().await;
             w.show(SESSIONS[0], how);
-            let moved = Places { native_dir: w.path("data/native"), exe: PathBuf::from("/Applications/bot-hq 2/bot-hq"), socket: w.path("data/native/hook.sock") };
+            let moved = Places { native_dir: w.path("data/native"), exe: PathBuf::from("/Applications/bot-hq 2/bot-hq"), data_dir: Some(PathBuf::from("/nonexistent-bot-hq-data")), socket: w.path("data/native/hook.sock") };
             let later = Runner::new(w.db.clone(), w.fake.clone(), w.checkouts(), w.queue.clone(), moved);
             assert!(w.open_as(&later, w.task, None, Ok("a terminal")).await.0.is_ok(), "{how:?}");
             let written: Value = serde_json::from_str(&std::fs::read_to_string(w.path("data/native/runs/1/settings.json")).unwrap()).unwrap();
@@ -16296,7 +16369,7 @@ mod tests {
             let env = [("PATH", std::env::var("PATH").unwrap()), ("HOME", self.path("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
                 .into_iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-            let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), socket: self.path("data/native/hook.sock") };
+            let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), data_dir: Some(PathBuf::from("/nonexistent-bot-hq-data")), socket: self.path("data/native/hook.sock") };
             let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::ZERO };
             Arc::new(Runner::new(self.db.clone(), self.fake.clone(), Checkouts::with_env(env), self.queue.clone(), places).with_waits(waits))
         }
