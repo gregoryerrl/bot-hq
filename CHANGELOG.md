@@ -539,6 +539,22 @@ the checkbox grants managed helpers only. Existing processes adopt this at resta
 
 ### Fixed
 
+- **A Codex worker keeps working when the `codex` on your PATH is updated.**
+  bot-hq asked the worker daemon's version, and started it, with the `codex`
+  found on the app's PATH; once that CLI was newer than the worker's pinned
+  0.172.0, every Codex worker message and every review on call was refused
+  (`daemon_version`), although the worker home's daemon still ran the pinned
+  package. bot-hq now runs the worker home's own pinned copy of the CLI (the
+  `bin/codex` of the package the home selects, the program the daemon itself
+  runs), so the `codex` on your PATH, which the classic Codex participants
+  keep using, can be updated freely. Before each command bot-hq checks that
+  copy: a regular file you own, that nobody else may write and you may run,
+  under folders from the worker home down that nobody else may write, and on
+  macOS with no access control list on any of them (one can let others write
+  whatever the permissions say). A copy that fails a check is refused
+  (`worker_cli`), with what to do, and nothing is run. A version mismatch now
+  names the program that was asked.
+
 - **A participant stopped by a provider limit resumes at the reset the limit
   names.** When Claude Code's own limit message names a reset this Mac can
   read (for example `resets 12:40pm (Asia/Manila)`), the halt is now a

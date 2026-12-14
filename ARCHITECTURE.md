@@ -4101,8 +4101,29 @@ classic connector `agents::codex` is copied in pattern, never imported).
   the thread kept; asked again under the run's fence; then the brief as the
   first turn. A refusal before the brief removes the worktree again and ends
   the run.
+- **The worker's CLI is the home's own pinned copy** (`WorkerHome::cli`):
+  `daemon version` and `daemon start` run `<release>/bin/codex` of the
+  `local-` package the home's `current` selects — the binary the daemon
+  itself runs (`managedCodexPath`), so running it as the CLI trusts nothing
+  new — never the `codex` on the app's PATH. That one is the classic
+  connector's, updated on its own schedule; asked of a newer one, `daemon
+  version` reports a CLI other than 0.172.0 and every dispatch is refused
+  (December 14, 2026: PATH's 0.177.4 against the pinned 0.172.0; a start
+  from a pinned copy was probed in a scratch home: no sign-in needed, no
+  updater, the pin unchanged). The copy is resolved and checked again
+  right before each command, so the start after a version probe is never
+  authorized by the probe's check: a regular file (not a link) the user
+  owns, that nobody else may write and the user may run, at its own real
+  path inside that release; the home, `packages`, `app-server-daemon`,
+  `releases`, the release and `bin` real folders the user owns that nobody
+  else may write; and on macOS no extended access control list on any of
+  them, since one can grant others write access whatever the mode bits say
+  (`acl_get_link_np`). A failure refuses `worker_cli` and runs nothing; a
+  failed check never reads as a stopped daemon. The classic connector
+  (`agents::codex`) keeps PATH's `codex`.
 - **The daemon.** Codex's app-server daemon of the worker home, started with
-  `codex app-server daemon start` under a cleared environment (a short list
+  `codex app-server daemon start` (the home's own CLI, above) under a
+  cleared environment (a short list
   of the user's variables and `CODEX_HOME`) when it is not serving; bot-hq
   never stops, restarts or updates it, and sends no signal to anything it
   ran (a Stop asks the daemon to end the commands it lists, below). A start,
