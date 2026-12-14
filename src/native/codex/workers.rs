@@ -151,8 +151,6 @@ impl Daemons for Workers {
 }
 
 pub struct Workers {
-    /// The `codex` program, found on the app's PATH.
-    program: OsString,
     /// The app's environment, from which a daemon command takes only what
     /// it names ([`daemon::daemon_command`]).
     app_env: Vec<(OsString, OsString)>,
@@ -165,14 +163,17 @@ pub struct Workers {
 }
 
 impl Workers {
-    pub fn new(program: OsString, app_env: Vec<(OsString, OsString)>, user_home: PathBuf) -> Self {
-        Self { program, app_env, user_home, conns: Default::default(), fences: Fences::default(), opened: Default::default() }
+    pub fn new(app_env: Vec<(OsString, OsString)>, user_home: PathBuf) -> Self {
+        Self { app_env, user_home, conns: Default::default(), fences: Fences::default(), opened: Default::default() }
     }
 
-    /// The app's own: `codex` on its PATH, its environment, its user's home.
+    /// The app's own: its environment and its user's home. A worker home's
+    /// daemon commands run that home's own pinned CLI
+    /// ([`WorkerHome::cli`](super::daemon::WorkerHome::cli)), never the
+    /// `codex` on the app's PATH.
     pub fn of_the_app() -> Option<Self> {
         let user_home = crate::paths::home_dir().ok()?;
-        Some(Self::new("codex".into(), std::env::vars_os().collect(), user_home))
+        Some(Self::new(std::env::vars_os().collect(), user_home))
     }
 
     /// The connection to `home`'s daemon, attested for a run in `worktree`:
@@ -221,7 +222,7 @@ impl Workers {
     async fn open(&self, given: &Path, start: bool) -> Result<Conn, Refusal> {
         self.opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let home = WorkerHome::check(given, &self.user_home)?;
-        let version = if start { daemon::ensure_serving(&self.program, &home, &self.app_env).await? } else { daemon::serving(&self.program, &home, &self.app_env).await? };
+        let version = if start { daemon::ensure_serving(&home, &self.app_env).await? } else { daemon::serving(&home, &self.app_env).await? };
         let socket = home.socket()?;
         // The generation that answers on this socket: read before the connection and again
         // after its opening; the same both times, or nothing is said to be that daemon's.

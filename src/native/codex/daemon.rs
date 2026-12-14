@@ -21,6 +21,14 @@
 //! **Never stopped, restarted or updated here.** `daemon start` is the only
 //! verb that changes anything, and only when `daemon version` says stopped.
 //!
+//! **The worker's CLI is its home's own pinned copy** ([`WorkerHome::cli`]):
+//! `bin/codex` in the package the home selects, the very binary the daemon
+//! runs, checked before every command. Never the `codex` on the app's PATH:
+//! that one serves the classic connector, is updated on its own schedule,
+//! and a newer one there would make `daemon version` report a CLI that is
+//! not [`PINNED`] and refuse every worker turn (measured December 14, 2026:
+//! PATH's 0.177.4 against the home's pinned 0.172.0).
+//!
 //! **A daemon's generation** is the process serving the socket: its pid with
 //! the start time and boot the daemon itself records in `daemon.pid`. A
 //! restart or a forced death gives a new one, and work the old one ran may
@@ -176,6 +184,21 @@ impl WorkerHome {
         Ok(current)
     }
 
+    /// The worker's CLI: `bin/codex` in the package [`Self::check_pinned`]
+    /// selects — the binary the daemon itself runs (`managedCodexPath`), so
+    /// running it as the CLI trusts nothing new. Checked before it is run: a
+    /// regular file (not a link) the user owns, that nobody else may write
+    /// and the user may run, whose real path is that very file; every folder
+    /// from the home down to it a real folder the user owns that nobody else
+    /// may write; on macOS, none of them with an access control list (one can
+    /// let others write whatever the mode says). Resolved again for every
+    /// command, so a check made before an earlier command never stands for a
+    /// later one.
+    pub fn cli(&self) -> Result<PathBuf, Refusal> {
+        let release = self.check_pinned()?;
+        cli_in(&self.path, &release)
+    }
+
     /// The socket to connect to: the home's control link resolved, checked
     /// to be a socket the user owns that nobody else may open, in a folder
     /// nobody else may enter. The resolved path is returned, so a link
@@ -254,6 +277,109 @@ fn private_folder(path: &Path, what: &str, _closed: Closed) -> Result<(), Refusa
     Err(refuse("worker_unsupported", format!("{what} `{}`: Codex workers run on macOS only", path.display())))
 }
 
+/// The refusal of a worker's CLI that failed its checks: nothing is run.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn cli_refused(program: &Path, why: impl std::fmt::Display) -> Refusal {
+    refuse(
+        "worker_cli",
+        format!(
+            "the worker's CLI `{}` is not run: {why}; pin the worker home again from a {PINNED} CLI (`CODEX_HOME=<home> codex app-server daemon update --from-cli`)",
+            program.display()
+        ),
+    )
+}
+
+/// What is wrong with a CLI file, from its metadata: `None` when it is a
+/// regular file `me` owns, that nobody else may write and `me` may run.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn cli_file_fault(file_type: std::fs::FileType, uid: u32, mode: u32, me: u32) -> Option<&'static str> {
+    if file_type.is_symlink() {
+        Some("it is a link")
+    } else if !file_type.is_file() {
+        Some("it is not a regular file")
+    } else if uid != me {
+        Some("the user does not own it")
+    } else if mode & 0o022 != 0 {
+        Some("others may write it")
+    } else if mode & 0o100 == 0 {
+        Some("the user may not run it")
+    } else {
+        None
+    }
+}
+
+/// `<release>/bin/codex`, checked as [`WorkerHome::cli`] says.
+#[cfg(unix)]
+fn cli_in(home: &Path, release: &Path) -> Result<PathBuf, Refusal> {
+    use std::os::unix::fs::MetadataExt;
+    let bin = release.join("bin");
+    let program = bin.join("codex");
+    let packages = home.join("packages");
+    let daemon = packages.join("app-server-daemon");
+    let releases = daemon.join("releases");
+    for folder in [home, &packages, &daemon, &releases, release, &bin] {
+        private_folder(folder, "the folder", Closed::ToWriting).map_err(|(_, why)| cli_refused(&program, why))?;
+        no_access_list(folder, &program)?;
+    }
+    let meta = std::fs::symlink_metadata(&program).map_err(|e| cli_refused(&program, format!("it cannot be read: {e}")))?;
+    if let Some(fault) = cli_file_fault(meta.file_type(), meta.uid(), meta.mode(), current_uid()) {
+        return Err(cli_refused(&program, fault));
+    }
+    no_access_list(&program, &program)?;
+    let real = std::fs::canonicalize(&program).map_err(|e| cli_refused(&program, format!("its real path cannot be read: {e}")))?;
+    let real_release = std::fs::canonicalize(release).map_err(|e| cli_refused(&program, format!("its package's real path cannot be read: {e}")))?;
+    if real != program || !real.starts_with(&real_release) {
+        return Err(cli_refused(&program, format!("its real path is `{}`, outside its package", real.display())));
+    }
+    Ok(program)
+}
+
+#[cfg(not(unix))]
+fn cli_in(_home: &Path, _release: &Path) -> Result<PathBuf, Refusal> {
+    Err(refuse("worker_unsupported", "a Codex worker runs on macOS only"))
+}
+
+/// Refused when `path` carries an access control list.
+#[cfg(unix)]
+fn no_access_list(path: &Path, program: &Path) -> Result<(), Refusal> {
+    match extended_acl(path) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(cli_refused(program, format!("`{}` has an access control list (remove it with `chmod -N`)", path.display()))),
+        Err(e) => Err(cli_refused(program, format!("the access control list of `{}` cannot be read: {e}", path.display()))),
+    }
+}
+
+/// Whether `path` itself (a link is not followed) has an extended access
+/// control list. macOS answers no list with `ENOENT`.
+#[cfg(target_os = "macos")]
+fn extended_acl(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(obj: *mut libc::c_void) -> libc::c_int;
+    }
+    /// `ACL_TYPE_EXTENDED`, from `<sys/acl.h>`.
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+    // SAFETY: `c_path` is a NUL-terminated path that outlives the call; a
+    // list it returns is freed exactly once, below.
+    let list = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
+    if list.is_null() {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENOENT) { Ok(false) } else { Err(error) };
+    }
+    // SAFETY: `list` came from `acl_get_link_np` and is not used again.
+    unsafe { acl_free(list) };
+    Ok(true)
+}
+
+/// Elsewhere a Codex worker does not run (its daemons are held on macOS
+/// only); the mode bits are what is checked.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn extended_acl(_path: &Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
 /// The process serving a daemon's socket, as the daemon records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generation {
@@ -306,13 +432,14 @@ impl DaemonVersion {
     }
 }
 
-/// The daemon is serving, and the CLI, the selected package and the server
-/// all run [`PINNED`].
-pub fn attest_version(version: &DaemonVersion) -> Result<(), Refusal> {
+/// The daemon is serving, and the CLI (`program`, the one that was asked),
+/// the selected package and the server all run [`PINNED`].
+pub fn attest_version(version: &DaemonVersion, program: &Path) -> Result<(), Refusal> {
     if !version.serving() {
         return Err(refuse("daemon_down", format!("the worker daemon is `{}`", version.status)));
     }
-    for (what, value) in [("CLI", &version.cli), ("selected package", &version.managed), ("app server", &version.app_server)] {
+    let cli = format!("CLI `{}`", program.display());
+    for (what, value) in [(cli.as_str(), &version.cli), ("selected package", &version.managed), ("app server", &version.app_server)] {
         if value.as_deref() != Some(PINNED) {
             return Err(refuse(
                 "daemon_version",
@@ -327,7 +454,7 @@ pub fn attest_version(version: &DaemonVersion) -> Result<(), Refusal> {
 /// program, its arguments and its whole environment (the app's
 /// [`DAEMON_VARIABLES`] and `CODEX_HOME`, nothing else).
 pub fn daemon_command(
-    program: &OsString,
+    program: &std::ffi::OsStr,
     home: &WorkerHome,
     verb: &str,
     app_env: impl IntoIterator<Item = (OsString, OsString)>,
@@ -338,7 +465,7 @@ pub fn daemon_command(
         .collect();
     env.push(("CODEX_HOME".into(), home.path().as_os_str().to_owned()));
     let args = ["app-server", "daemon", verb].into_iter().map(OsString::from).collect();
-    (program.clone(), args, env)
+    (program.to_os_string(), args, env)
 }
 
 /// Run a daemon command, bounded. Its own process group; killed at the limit.
@@ -365,34 +492,49 @@ pub async fn run_daemon_command(command: (OsString, Vec<OsString>, Vec<(OsString
 /// The worker daemon serving, at the pinned version: `daemon version`, and
 /// `daemon start` only when it is not serving. A stopped daemon's `version`
 /// fails with no JSON (its socket is gone: measured on 0.172.0), which reads
-/// as not serving. Never `restart`, `stop` or `update`.
-pub async fn ensure_serving(
-    program: &OsString,
-    home: &WorkerHome,
-    app_env: &[(OsString, OsString)],
-) -> Result<DaemonVersion, Refusal> {
-    home.check_pinned()?;
-    let version = serving_or_started(|verb| run_daemon_command(daemon_command(program, home, verb, app_env.iter().cloned()))).await?;
-    attest_version(&version)?;
+/// as not serving. Never `restart`, `stop` or `update`. Each command runs
+/// the home's own CLI ([`WorkerHome::cli`]), resolved and checked anew
+/// right before it: the start, which waits on the probe and on whoever
+/// asked, is never authorized by the probe's check. A CLI that fails its
+/// checks refuses there and then; only a version command that ran and
+/// failed reads as a daemon not serving.
+pub async fn ensure_serving(home: &WorkerHome, app_env: &[(OsString, OsString)]) -> Result<DaemonVersion, Refusal> {
+    let asked = std::sync::Mutex::new(None::<PathBuf>);
+    let version = serving_or_started(|verb| {
+        let asked = &asked;
+        async move {
+            let program = home.cli()?;
+            *asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(program.clone());
+            Ok(run_daemon_command(daemon_command(program.as_os_str(), home, verb, app_env.iter().cloned())).await)
+        }
+    })
+    .await?;
+    let program = asked
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ok_or_else(|| refuse("daemon_command", "no daemon command was run"))?;
+    attest_version(&version, &program)?;
     Ok(version)
 }
 
 /// `daemon version`, and `daemon start` when it is not serving: started
 /// only while whoever asked may still ask ([`crate::native::asked::still`],
 /// asked again at the start itself, after the version probe was waited on).
+/// `ask` answers the command's own outcome inside its `Ok`; its `Err` is a
+/// refusal before any command ran, and ends it all.
 async fn serving_or_started<F, A>(ask: F) -> Result<DaemonVersion, Refusal>
 where
     F: Fn(&'static str) -> A,
-    A: std::future::Future<Output = Result<String, Refusal>>,
+    A: std::future::Future<Output = Result<Result<String, Refusal>, Refusal>>,
 {
-    let asked = ask("version").await.ok().and_then(|out| DaemonVersion::parse(&out));
+    let asked = ask("version").await?.ok().and_then(|out| DaemonVersion::parse(&out));
     Ok(match asked {
         Some(version) if version.serving() => version,
         _ => {
             if let Err(no_longer) = crate::native::asked::still().await {
                 return Err((super::runs::NO_LONGER_ASKED, format!("{no_longer:#}; the worker daemon was not started")));
             }
-            let out = ask("start").await?;
+            let out = ask("start").await??;
             DaemonVersion::parse(&out).ok_or_else(|| refuse("daemon_command", "`daemon start` gave no status line"))?
         }
     })
@@ -400,12 +542,12 @@ where
 
 /// The worker daemon as it is, never started: `daemon version`, serving at
 /// the pinned version, or refused `daemon_down` (an observation, a stop).
-pub async fn serving(program: &OsString, home: &WorkerHome, app_env: &[(OsString, OsString)]) -> Result<DaemonVersion, Refusal> {
-    home.check_pinned()?;
-    let out = run_daemon_command(daemon_command(program, home, "version", app_env.iter().cloned())).await.ok();
+pub async fn serving(home: &WorkerHome, app_env: &[(OsString, OsString)]) -> Result<DaemonVersion, Refusal> {
+    let program = home.cli()?;
+    let out = run_daemon_command(daemon_command(program.as_os_str(), home, "version", app_env.iter().cloned())).await.ok();
     match out.as_deref().and_then(DaemonVersion::parse) {
         Some(version) if version.serving() => {
-            attest_version(&version)?;
+            attest_version(&version, &program)?;
             Ok(version)
         }
         _ => Err(refuse("daemon_down", "the worker daemon is not serving (nothing but a start, a delivery or Deliver now starts it)")),
@@ -798,11 +940,17 @@ mod tests {
     fn the_version_is_read_from_the_last_json_line_and_must_be_pinned() {
         let started = "{\"timestampMs\":1,\"stage\":\"pid_write\"}\n{\"status\":\"started\",\"cliVersion\":\"0.172.0\",\"managedCodexVersion\":\"0.172.0\",\"appServerVersion\":\"0.172.0\"}\n";
         let version = DaemonVersion::parse(started).unwrap();
-        assert!(attest_version(&version).is_ok());
+        let program = Path::new("/w/home/packages/app-server-daemon/releases/local-x/bin/codex");
+        assert!(attest_version(&version, program).is_ok());
         let drifted = started.replace("\"appServerVersion\":\"0.172.0\"", "\"appServerVersion\":\"0.174.0\"");
-        assert_eq!(attest_version(&DaemonVersion::parse(&drifted).unwrap()).unwrap_err().0, "daemon_version");
+        assert_eq!(attest_version(&DaemonVersion::parse(&drifted).unwrap(), program).unwrap_err().0, "daemon_version");
+        // A CLI mismatch names the program that was asked.
+        let newer_cli = started.replace("\"cliVersion\":\"0.172.0\"", "\"cliVersion\":\"0.177.4\"");
+        let (code, why) = attest_version(&DaemonVersion::parse(&newer_cli).unwrap(), program).unwrap_err();
+        assert_eq!(code, "daemon_version");
+        assert!(why.contains(&format!("CLI `{}` is 0.177.4", program.display())), "{why}");
         let stopped = DaemonVersion::parse("{\"status\":\"stopped\",\"cliVersion\":\"0.172.0\"}").unwrap();
-        assert_eq!(attest_version(&stopped).unwrap_err().0, "daemon_down");
+        assert_eq!(attest_version(&stopped, program).unwrap_err().0, "daemon_down");
         assert!(DaemonVersion::parse("failed to connect").is_none());
     }
 
@@ -826,14 +974,14 @@ mod tests {
                 let (asked, revoked) = (asked.clone(), revoked.clone());
                 async move {
                     asked.lock().unwrap().push(verb);
-                    Ok(match verb {
+                    Ok(Ok(match verb {
                         "version" => {
                             // The grant goes while the probe runs.
                             revoked.store(revoke, Ordering::SeqCst);
                             "{\"status\":\"stopped\",\"cliVersion\":\"0.172.0\"}".to_string()
                         }
                         _ => "{\"status\":\"started\",\"cliVersion\":\"0.172.0\"}".to_string(),
-                    })
+                    }))
                 }
             };
             let got = crate::native::asked::under(may, serving_or_started(ask)).await;
@@ -875,8 +1023,9 @@ mod tests {
             ("TMPDIR", "/var/t/"),
         ]
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-        let (program, args, env) = daemon_command(&"codex".into(), &home, "version", app);
-        assert_eq!(program, "codex");
+        let cli = Path::new("/w/home/packages/app-server-daemon/releases/local-x/bin/codex");
+        let (program, args, env) = daemon_command(cli.as_os_str(), &home, "version", app);
+        assert_eq!(program, cli.as_os_str());
         assert_eq!(args, ["app-server", "daemon", "version"]);
         let names: Vec<_> = env.iter().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["PATH", "HOME", "TMPDIR", "CODEX_HOME"]);
@@ -1063,6 +1212,229 @@ mod tests {
         assert!(attest_daemon_settings(&on.to_string()).is_err() && attest_live(&connected, &none).is_err());
     }
 
+    /// A home pinned as `daemon update --from-cli` leaves one, under a
+    /// temporary folder: `current` → `releases/local-x`, whose `bin/codex`
+    /// is `script` (a `/bin/sh` program).
+    #[cfg(unix)]
+    struct PinnedHome {
+        _root: tempfile::TempDir,
+        home: WorkerHome,
+        release: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl PinnedHome {
+        fn new(script: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir().unwrap();
+            let path = std::fs::canonicalize(root.path()).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let releases = path.join("packages/app-server-daemon/releases");
+            let release = releases.join("local-x");
+            std::fs::create_dir_all(release.join("bin")).unwrap();
+            for folder in [path.join("packages"), path.join("packages/app-server-daemon"), releases.clone(), release.clone(), release.join("bin")] {
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            std::os::unix::fs::symlink(&release, path.join("packages/app-server-daemon/current")).unwrap();
+            let program = release.join("bin/codex");
+            write_program(&program, script);
+            Self { _root: root, home: WorkerHome { path }, release }
+        }
+
+        fn program(&self) -> PathBuf {
+            self.release.join("bin/codex")
+        }
+    }
+
+    /// A `/bin/sh` program at `path`, run once so that it can be run at once
+    /// later (see `claude_cli`'s stand-in: a fresh program file is slow to
+    /// start on macOS, and busy on Linux while a forked child holds it).
+    #[cfg(unix)]
+    fn write_program(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n[ \"$1\" = warm-up ] && exit 0\n{script}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut tries = 0;
+        let warmed = loop {
+            match std::process::Command::new(path).arg("warm-up").status() {
+                Err(busy) if busy.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                started => break started.unwrap(),
+            }
+        };
+        assert!(warmed.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_workers_cli_is_the_pinned_packages_own_codex() {
+        let pinned = PinnedHome::new("exit 0");
+        assert_eq!(pinned.home.cli().unwrap(), pinned.program());
+        // An unpinned home has no CLI.
+        std::fs::remove_file(pinned.home.path().join("packages/app-server-daemon/current")).unwrap();
+        assert_eq!(pinned.home.cli().unwrap_err().0, "daemon_unpinned");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_that_fails_its_checks_is_refused_and_says_what_to_do() {
+        use std::os::unix::fs::PermissionsExt;
+        let refused = |pinned: &PinnedHome, why: &str| {
+            let (code, words) = pinned.home.cli().unwrap_err();
+            assert_eq!(code, "worker_cli", "{why}: {words}");
+            assert!(words.contains("update --from-cli"), "{why}: {words}");
+        };
+        let mode = |path: &Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        // The program is a link (to a copy elsewhere).
+        let pinned = PinnedHome::new("exit 0");
+        let elsewhere = pinned.home.path().join("elsewhere-codex");
+        std::fs::rename(pinned.program(), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, pinned.program()).unwrap();
+        refused(&pinned, "a link");
+
+        // Missing; a folder in its place.
+        let pinned = PinnedHome::new("exit 0");
+        std::fs::remove_file(pinned.program()).unwrap();
+        refused(&pinned, "missing");
+        std::fs::create_dir(pinned.program()).unwrap();
+        refused(&pinned, "a folder");
+
+        // Others may write it; the user may not run it.
+        let pinned = PinnedHome::new("exit 0");
+        mode(&pinned.program(), 0o775);
+        refused(&pinned, "group-writable");
+        mode(&pinned.program(), 0o757);
+        refused(&pinned, "world-writable");
+        mode(&pinned.program(), 0o644);
+        refused(&pinned, "not executable");
+
+        // A folder on the way that others may write: the home, the package, `bin`.
+        for folder in ["", "packages", "packages/app-server-daemon/releases/local-x", "packages/app-server-daemon/releases/local-x/bin"] {
+            let pinned = PinnedHome::new("exit 0");
+            mode(&pinned.home.path().join(folder), 0o777);
+            refused(&pinned, &format!("`{folder}` open to writing"));
+        }
+
+        // `bin` is a link to a folder elsewhere.
+        let pinned = PinnedHome::new("exit 0");
+        let outside = pinned.home.path().join("outside-bin");
+        std::fs::rename(pinned.release.join("bin"), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, pinned.release.join("bin")).unwrap();
+        refused(&pinned, "`bin` a link");
+
+        // The selected release folder is itself a link to a folder elsewhere.
+        let pinned = PinnedHome::new("exit 0");
+        let outside = pinned.home.path().join("outside-release");
+        std::fs::rename(&pinned.release, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &pinned.release).unwrap();
+        refused(&pinned, "the release a link");
+    }
+
+    /// A file the user does not own, read from its metadata (a test cannot
+    /// give a file away), and each other fault.
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_file_owned_by_another_is_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("codex");
+        std::fs::write(&file, "").unwrap();
+        let file_type = std::fs::symlink_metadata(&file).unwrap().file_type();
+        let me = current_uid();
+        assert_eq!(cli_file_fault(file_type, me, 0o100755, me), None);
+        assert_eq!(cli_file_fault(file_type, me + 1, 0o100755, me), Some("the user does not own it"));
+        assert_eq!(cli_file_fault(file_type, me, 0o100775, me), Some("others may write it"));
+        assert_eq!(cli_file_fault(file_type, me, 0o100644, me), Some("the user may not run it"));
+        let folder_type = std::fs::symlink_metadata(dir.path()).unwrap().file_type();
+        assert_eq!(cli_file_fault(folder_type, me, 0o40755, me), Some("it is not a regular file"));
+    }
+
+    /// macOS: an access control list on the program or on a folder on its
+    /// way is refused, whatever the mode bits say.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_cli_with_an_access_control_list_is_refused() {
+        let add = |path: &Path| {
+            let status = std::process::Command::new("/bin/chmod").arg("+a").arg("everyone allow write").arg(path).status().unwrap();
+            assert!(status.success());
+        };
+        let pinned = PinnedHome::new("exit 0");
+        assert!(!extended_acl(&pinned.program()).unwrap());
+        add(&pinned.program());
+        assert!(extended_acl(&pinned.program()).unwrap());
+        let (code, words) = pinned.home.cli().unwrap_err();
+        assert_eq!(code, "worker_cli");
+        assert!(words.contains("access control list"), "{words}");
+
+        let pinned = PinnedHome::new("exit 0");
+        add(&pinned.release.join("bin"));
+        assert_eq!(pinned.home.cli().unwrap_err().0, "worker_cli", "a folder on the way");
+    }
+
+    /// The `codex` on the app's PATH reports another version and is never
+    /// run: the daemon's version is asked of the home's own CLI, and the
+    /// start too, each resolved again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_codex_on_the_apps_path_changes_nothing() {
+        let pinned = PinnedHome::new(&format!(
+            r#"echo "$3" >> "$CODEX_HOME/asked"
+case "$3" in
+  version) [ -f "$CODEX_HOME/up" ] && s=running || {{ echo 'no socket' >&2; exit 1; }} ;;
+  start) : > "$CODEX_HOME/up"; s=started ;;
+esac
+echo '{{"status":"'$s'","cliVersion":"{PINNED}","managedCodexVersion":"{PINNED}","appServerVersion":"{PINNED}"}}'"#
+        ));
+        let path_dir = tempfile::tempdir().unwrap();
+        let marker = path_dir.path().join("path-codex-ran");
+        write_program(
+            &path_dir.path().join("codex"),
+            &format!(r#": > '{}'
+echo '{{"status":"running","cliVersion":"0.177.4","managedCodexVersion":"{PINNED}","appServerVersion":"{PINNED}"}}'"#, marker.display()),
+        );
+        let app_env: Vec<(OsString, OsString)> =
+            vec![("PATH".into(), format!("{}:/usr/bin:/bin", path_dir.path().display()).into()), ("HOME".into(), "/nowhere".into())];
+
+        // Stopped: `serving` observes, and refuses; nothing is started.
+        assert_eq!(serving(&pinned.home, &app_env).await.unwrap_err().0, "daemon_down");
+        let started = crate::native::asked::under(std::sync::Arc::new(|| Box::pin(async { Ok(()) })), ensure_serving(&pinned.home, &app_env)).await.unwrap();
+        assert_eq!((started.status.as_str(), started.cli.as_deref()), ("started", Some(PINNED)));
+        let running = serving(&pinned.home, &app_env).await.unwrap();
+        assert_eq!((running.status.as_str(), running.cli.as_deref()), ("running", Some(PINNED)));
+        let asked = std::fs::read_to_string(pinned.home.path().join("asked")).unwrap();
+        assert_eq!(asked.lines().collect::<Vec<_>>(), ["version", "version", "start", "version"]);
+        assert!(!marker.exists(), "the codex on the app's PATH was run");
+
+        // A pinned home whose own CLI fails its checks runs nothing at all.
+        let mode = |path: &Path, mode: u32| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        mode(&pinned.program(), 0o777);
+        assert_eq!(serving(&pinned.home, &app_env).await.unwrap_err().0, "worker_cli");
+        assert_eq!(ensure_serving(&pinned.home, &app_env).await.unwrap_err().0, "worker_cli");
+        assert_eq!(std::fs::read_to_string(pinned.home.path().join("asked")).unwrap(), asked, "a refused CLI was run");
+        assert!(!marker.exists());
+    }
+
+    /// The start that follows the version probe is checked again: a CLI that
+    /// fails its checks between the two is not run for the start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_start_after_the_probe_checks_the_cli_again() {
+        let pinned = PinnedHome::new(&format!(
+            r#"echo "$3" >> "$CODEX_HOME/asked"
+[ "$3" = version ] && chmod 777 "$0" && exit 1
+echo '{{"status":"started","cliVersion":"{PINNED}","managedCodexVersion":"{PINNED}","appServerVersion":"{PINNED}"}}'"#
+        ));
+        let app_env: Vec<(OsString, OsString)> = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        let got = crate::native::asked::under(std::sync::Arc::new(|| Box::pin(async { Ok(()) })), ensure_serving(&pinned.home, &app_env)).await;
+        assert_eq!(got.unwrap_err().0, "worker_cli");
+        assert_eq!(std::fs::read_to_string(pinned.home.path().join("asked")).unwrap(), "version\n", "the start ran on a CLI that failed its checks");
+    }
+
     /// Against a real worker home, with no model turn: the home, the pin,
     /// the daemon's versions (started if stopped), the socket, the
     /// generation, the opening, the effective posture for `worktree`, and one
@@ -1079,7 +1451,8 @@ mod tests {
         let home = WorkerHome::check(&given, &user_home).unwrap();
         println!("package {}", home.check_pinned().unwrap().display());
         let app_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-        let version = ensure_serving(&"codex".into(), &home, &app_env).await.unwrap();
+        println!("cli {}", home.cli().unwrap().display());
+        let version = ensure_serving(&home, &app_env).await.unwrap();
         println!("version {version:?}");
         let socket = home.socket().unwrap();
         let generation = home.generation().unwrap();
