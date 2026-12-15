@@ -973,6 +973,7 @@ impl Driver {
                                 }
                                 Err(e) => {
                                     warn!(agent = %self.agent_name, %e, "thread/inject_items failed; the handoff rides the next page");
+                                    reinjected.push(AgentEvent::HandoffHeld { has_doc, words });
                                     handoff = Some(text);
                                 }
                             }
@@ -982,7 +983,10 @@ impl Driver {
                     // from the breadcrumb record the hook left (feedback #121) —
                     // or that no record matches, which is its own finding.
                     let diagnosis = gate_hook_failed(&inc).then(|| self.hook_failure_diagnosis(&inc));
-                    for ev in translated.into_iter().chain(reinjected) {
+                    // What was put back (or held) goes FIRST: the pump keeps
+                    // it until the `Compacted` it belongs to, as it does the
+                    // post-compaction hook's report on claude-code's stream.
+                    for ev in reinjected.into_iter().chain(translated) {
                         let ev = match (ev, &diagnosis) {
                             (AgentEvent::Notice(text), Some(why)) => AgentEvent::Notice(format!("{text} {why}")),
                             (ev, _) => ev,
@@ -1711,14 +1715,17 @@ mod tests {
         assert!(text.contains("UNREAD_GATE_RESULT_SURVIVES_COMPACTION"), "{text}");
         assert_eq!(req["params"]["items"][0]["role"], "user");
         h.fake.answer(&req, json!({})).await;
-        assert!(matches!(next_event(&mut h).await, AgentEvent::Compacted { .. }));
+        // What was put back comes before the boundary, as the pump reads it.
         assert!(matches!(next_event(&mut h).await, AgentEvent::HandoffInjected { has_doc: true }));
         assert!(matches!(next_event(&mut h).await, AgentEvent::UserWordsInjected { count: 2 }));
+        assert!(matches!(next_event(&mut h).await, AgentEvent::Compacted { .. }));
         // Refused: the text goes in front of the next page.
         h.fake.write(json!({"method": "thread/compacted", "params": {"threadId": "thr", "turnId": "t1"}})).await;
         let req = h.fake.read().await;
         assert_eq!(req["method"], "thread/inject_items");
         h.fake.write(json!({"id": req["id"], "error": {"code": -32600, "message": "no"}})).await;
+        // Refused: reported as held, with the words held beside it.
+        assert!(matches!(next_event(&mut h).await, AgentEvent::HandoffHeld { has_doc: true, words: Some(2) }));
         assert!(matches!(next_event(&mut h).await, AgentEvent::Compacted { .. }));
         h.input.send(OutgoingUserMessage::text("next page")).await.unwrap();
         h.fake.hooks_armed().await;
@@ -1747,8 +1754,8 @@ mod tests {
         assert_eq!(req["method"], "thread/inject_items");
         assert!(req["params"]["items"][0]["content"][0]["text"].as_str().unwrap().contains("ITEM HANDOFF"));
         h.fake.answer(&req, json!({})).await;
-        assert!(matches!(next_event(&mut h).await, AgentEvent::Compacted { .. }));
         assert!(matches!(next_event(&mut h).await, AgentEvent::HandoffInjected { has_doc: true }));
+        assert!(matches!(next_event(&mut h).await, AgentEvent::Compacted { .. }));
         h.fake.write(json!({"method": "thread/compacted", "params": {"threadId": "thr", "turnId": "t0"}})).await;
         h.fake.silent_for(std::time::Duration::from_millis(300)).await;
     }
@@ -1775,6 +1782,7 @@ mod tests {
         let inject = h.fake.read().await;
         assert_eq!(inject["method"], "thread/inject_items");
         h.fake.write(json!({"id": inject["id"], "error": {"code": -32600, "message": "no"}})).await;
+        assert!(matches!(next_event(&mut h).await, AgentEvent::HandoffHeld { has_doc: true, words: None }));
         assert!(matches!(next_event(&mut h).await, AgentEvent::Compacted { .. }));
         h.fake.turn_interrupted("t1").await;
         assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { .. }), "the turn's end is reported");

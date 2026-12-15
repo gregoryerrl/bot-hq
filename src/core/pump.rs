@@ -651,13 +651,23 @@ pub(crate) fn group_thousands(n: u64) -> String {
     out
 }
 
-/// The channel row for a participant whose context claude-code just compacted
+/// What became of a participant's handoff at a compaction, as its runtime
+/// reported it before the boundary: put back (claude-code's post-compaction
+/// hook printed it, or Codex took it through `thread/inject_items`), or held
+/// for the front of the next dealt page (Codex refused the injection).
+/// `has_doc` is false when the text was the "you have no handoff doc" one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffReport {
+    PutBack { has_doc: bool },
+    Held { has_doc: bool },
+}
+
+/// The channel row for a participant whose context was just compacted
 /// (feedback #81: "nothing tells the other participants that a peer was just
 /// compacted" — they inferred it from a peer re-asking settled questions).
 ///
-/// `handoff` is what bot-hq's post-compaction hook reported on the stream
-/// before the boundary: `Some(true)` it printed the handoff doc, `Some(false)`
-/// it printed the no-doc text, `None` it did not report at all (a participant
+/// `handoff` is what the runtime reported before the boundary
+/// ([`HandoffReport`]), `None` when nothing reported at all (a participant
 /// spawned by a build without the hook). The row says which, so "the doc was
 /// put back" is an observation and never an assumption.
 ///
@@ -668,7 +678,7 @@ pub fn compaction_notice(
     trigger: Option<&str>,
     pre_tokens: Option<u64>,
     post_tokens: Option<u64>,
-    handoff: Option<bool>,
+    handoff: Option<HandoffReport>,
     user_words: Option<usize>,
 ) -> String {
     let how = match trigger {
@@ -693,13 +703,27 @@ pub fn compaction_notice(
         None => String::new(),
     };
     let handoff = match handoff {
-        Some(true) => format!(
+        Some(HandoffReport::PutBack { has_doc: true }) => format!(
             "bot-hq put its handoff doc `{doc}` back into its context{}.",
             words(", and", "since the doc was written, verbatim")
         ),
-        Some(false) => format!(
+        Some(HandoffReport::PutBack { has_doc: false }) => format!(
             "It has no handoff doc (`{doc}`), so the summary is all it carries from before{}.",
             words(" — plus", "in this session, put back verbatim")
+        ),
+        Some(HandoffReport::Held { has_doc: true }) => format!(
+            "Its handoff doc `{doc}` could not be put back into its context (the injection was \
+             refused), so bot-hq holds it{} for the front of its next dealt page; until that \
+             page it works from the summary alone.",
+            words(", with", "since the doc was written, verbatim,")
+        ),
+        Some(HandoffReport::Held { has_doc: false }) => format!(
+            "It has no handoff doc (`{doc}`), so the summary is all it carries from before{}.",
+            words(
+                " — and",
+                "in this session could not be put back (the injection was refused): bot-hq \
+                 holds them for the front of its next dealt page"
+            )
         ),
         None => format!(
             "No handoff doc was put back: its post-compaction hook did not report (`{doc}` is \
@@ -1340,7 +1364,7 @@ pub async fn pump_agent(
     // What bot-hq's post-compaction hook reported since the last compaction row
     // (`AgentEvent::HandoffInjected`): it precedes the boundary on the stream,
     // so it is held here until the `Compacted` it belongs to arrives.
-    let mut handoff_injected: Option<bool> = None;
+    let mut handoff_injected: Option<HandoffReport> = None;
     // Likewise the second hook's report: how many of the user's messages were
     // put back verbatim (`AgentEvent::UserWordsInjected`).
     let mut user_words_injected: Option<usize> = None;
@@ -1511,7 +1535,12 @@ pub async fn pump_agent(
         // model call, in the middle of a turn, or in a turn nobody dealt, and
         // none of those is the participant starting to speak.
         if let AgentEvent::HandoffInjected { has_doc } = event {
-            handoff_injected = Some(has_doc);
+            handoff_injected = Some(HandoffReport::PutBack { has_doc });
+            continue;
+        }
+        if let AgentEvent::HandoffHeld { has_doc, words } = event {
+            handoff_injected = Some(HandoffReport::Held { has_doc });
+            user_words_injected = words;
             continue;
         }
         if let AgentEvent::UserWordsInjected { count } = event {
@@ -1936,6 +1965,7 @@ pub async fn pump_agent(
             | AgentEvent::AssistantUsage { .. }
             | AgentEvent::Compacted { .. }
             | AgentEvent::HandoffInjected { .. }
+            | AgentEvent::HandoffHeld { .. }
             | AgentEvent::UserWordsInjected { .. } => {}
             AgentEvent::Text(text) => {
                 match storage
@@ -5530,7 +5560,9 @@ mod tests {
     /// line, like the context rows.
     #[test]
     fn the_compaction_row_states_the_tokens_and_what_happened_to_the_handoff_doc() {
-        let n = compaction_notice("hands", Some("auto"), Some(970_716), Some(17_629), Some(true), None);
+        const PUT: HandoffReport = HandoffReport::PutBack { has_doc: true };
+        const NO_DOC: HandoffReport = HandoffReport::PutBack { has_doc: false };
+        let n = compaction_notice("hands", Some("auto"), Some(970_716), Some(17_629), Some(PUT), None);
         for needle in [
             "⚠ hands's context was compacted because it filled (970,716 → 17,629 tokens).",
             "works from a summary",
@@ -5539,19 +5571,31 @@ mod tests {
             assert!(n.contains(needle), "row lacks {needle:?}: {n}");
         }
         assert!(!n.contains("the user's"), "no words hook report, no words claim: {n}");
-        let n = compaction_notice("eyes", Some("manual"), Some(23_527), None, Some(false), None);
+        let n = compaction_notice("eyes", Some("manual"), Some(23_527), None, Some(NO_DOC), None);
         assert!(n.contains("compacted on request (23,527 tokens before)."), "got: {n}");
         assert!(n.contains("It has no handoff doc (`handoff-eyes`)"), "got: {n}");
         let n = compaction_notice("hands", None, None, None, None, None);
         assert!(n.starts_with("⚠ hands's context was compacted. "), "got: {n}");
         assert!(n.contains("No handoff doc was put back") && n.contains("did not report"), "got: {n}");
         // The user's words put back are counted in the row, in every doc state.
-        let n = compaction_notice("hands", Some("auto"), None, None, Some(true), Some(3));
+        let n = compaction_notice("hands", Some("auto"), None, None, Some(PUT), Some(3));
         assert!(n.ends_with("back into its context, and the user's 3 messages since the doc was written, verbatim."), "got: {n}");
-        let n = compaction_notice("eyes", None, None, None, Some(false), Some(1));
+        let n = compaction_notice("eyes", None, None, None, Some(NO_DOC), Some(1));
         assert!(n.ends_with("from before — plus the user's 1 message in this session, put back verbatim."), "got: {n}");
         let n = compaction_notice("eyes", None, None, None, None, Some(2));
         assert!(n.ends_with("session_doc_read) — but it got the user's 2 messages in this session, put back verbatim."), "got: {n}");
+        // Held (a Codex injection refused): said as held for the next dealt
+        // page, never as put back and never as a hook that did not report.
+        for (report, words, end) in [
+            (HandoffReport::Held { has_doc: true }, Some(2), "Its handoff doc `handoff-hands` could not be put back into its context (the injection was refused), so bot-hq holds it, with the user's 2 messages since the doc was written, verbatim, for the front of its next dealt page; until that page it works from the summary alone."),
+            (HandoffReport::Held { has_doc: true }, None, "so bot-hq holds it for the front of its next dealt page; until that page it works from the summary alone."),
+            (HandoffReport::Held { has_doc: false }, Some(1), "It has no handoff doc (`handoff-hands`), so the summary is all it carries from before — and the user's 1 message in this session could not be put back (the injection was refused): bot-hq holds them for the front of its next dealt page."),
+            (HandoffReport::Held { has_doc: false }, None, "It has no handoff doc (`handoff-hands`), so the summary is all it carries from before."),
+        ] {
+            let held = compaction_notice("hands", Some("auto"), None, None, Some(report), words);
+            assert!(held.ends_with(end), "got: {held}");
+            assert!(!held.contains("did not report") && !held.contains("put it") && !held.contains("back into its context, and"), "got: {held}");
+        }
         for imperative in ["Re-read", "You must", "Check that", "Write "] {
             assert!(!n.contains(imperative), "a state line, not an instruction: {n}");
         }
@@ -5588,11 +5632,24 @@ mod tests {
             .send(AgentEvent::Compacted { trigger: Some("auto".into()), pre_tokens: None, post_tokens: None })
             .await
             .unwrap();
+        // A Codex participant whose injection was refused: held, words too.
+        ev_tx.send(AgentEvent::HandoffHeld { has_doc: true, words: Some(3) }).await.unwrap();
+        ev_tx
+            .send(AgentEvent::Compacted { trigger: Some("auto".into()), pre_tokens: None, post_tokens: None })
+            .await
+            .unwrap();
         drop(ev_tx);
         task.await.unwrap();
 
         let compactions = system_rows(&storage, "context was compacted").await;
-        assert_eq!(compactions.len(), 2, "one row per compaction: {compactions:?}");
+        assert_eq!(compactions.len(), 3, "one row per compaction: {compactions:?}");
+        assert!(
+            compactions[2].contains("holds it, with the user's 3 messages since the doc was written")
+                && compactions[2].contains("front of its next dealt page")
+                && !compactions[2].contains("did not report"),
+            "the held handoff is said as held: {}",
+            compactions[2]
+        );
         assert!(
             compactions[0].contains("970,716 → 17,629 tokens")
                 && compactions[0].contains("put its handoff doc `handoff-hands` back")

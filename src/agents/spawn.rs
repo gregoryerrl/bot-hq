@@ -471,6 +471,12 @@ pub enum AgentEvent {
     /// [`Self::Compacted`] it belongs to. `has_doc` is false when the file was
     /// the "you have no handoff doc" text.
     HandoffInjected { has_doc: bool },
+    /// A runtime that puts the handoff back itself (Codex, through
+    /// `thread/inject_items`) was refused: the same text is held for the
+    /// front of the participant's next dealt page. `has_doc` as above;
+    /// `words` counts the user's messages held with it. Precedes the
+    /// [`Self::Compacted`] it belongs to.
+    HandoffHeld { has_doc: bool, words: Option<usize> },
     /// The NEXT completion ends this ring turn, as the connector knows it: an
     /// interrupted Codex turn reported ahead of a queued newer turn. The driver
     /// sends it right before that completion; the supervisor may forward its
