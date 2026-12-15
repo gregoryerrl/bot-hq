@@ -1886,7 +1886,13 @@ pub async fn pump_agent(
                 if let Some(activity) = &cfg.activity {
                     activity.stray_ended(&cfg.slug, stray);
                 }
-                if std::mem::take(&mut stray_paused_stop) {
+                // A turn that opened before the Pause and ended while paused
+                // with no event between is said too: the Pause's own
+                // interrupt cut its model request, so no event came to ask
+                // its stop here (the live check of the installed build).
+                let paused_end = std::mem::take(&mut stray_paused_stop)
+                    || cfg.activity.as_ref().is_some_and(|a| a.is_paused());
+                if paused_end {
                     // Said as it ended (EYES, A2 review): "stopped" only when
                     // the turn's end says it was cut off — a turn that finished
                     // by itself while its stop was on the way, or a process
@@ -4364,6 +4370,74 @@ mod tests {
                 .collect();
             assert_eq!(ends.len(), 1, "{ending}: {ends:?}");
             assert!(ends[0].contains(said), "{ending}: {}", ends[0]);
+        }
+    }
+
+    /// #216 A2, the installed build's live check: a self-started turn that
+    /// opened BEFORE the Pause and was cut by the Pause's own interrupt sends
+    /// no further event, so nothing asked its stop here — its end, reached
+    /// while paused, is still said as it ended. A stray that ends unpaused
+    /// says nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stray_opened_before_the_pause_and_ended_while_paused_is_told() {
+        for (ending, said) in [
+            ("stopped", Some("it was stopped;")),
+            ("finished", Some("it finished by itself before its stop took effect;")),
+            ("exited", Some("its process ended;")),
+            ("unpaused", None),
+        ] {
+            let (storage, state) = setup().await;
+            let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+            let cell = Arc::new(std::sync::atomic::AtomicU64::new(15));
+            cfg.turn_epoch = Some(Arc::clone(&cell));
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            cfg.bridge = Some(Arc::clone(&bridge));
+            let activity = crate::core::ActivityTracker::new(
+                "s1",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                Arc::clone(&bridge),
+                vec!["hands".to_string(), "eyes".to_string()],
+            );
+            cfg.activity = Some(Arc::clone(&activity));
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+            ev_tx.send(AgentEvent::Text("dealt".into())).await.unwrap();
+            ev_tx.send(turn_end()).await.unwrap();
+            assert_eq!(next_epoch(&mut ring_rx).await, 15);
+            // The self-started turn opens unpaused.
+            ev_tx.send(AgentEvent::Text("notified".into())).await.unwrap();
+            for _ in 0..200 {
+                if activity.stray_in_flight("hands").is_some() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(activity.stray_in_flight("hands"), Some(1), "{ending}");
+            // The Pause lands; its interrupt leaves no event before the end.
+            if ending != "unpaused" {
+                activity.set_paused(true);
+            }
+            match ending {
+                "stopped" => ev_tx.send(stopped_end()).await.unwrap(),
+                "exited" => ev_tx.send(AgentEvent::Exited("gone".into())).await.unwrap(),
+                _ => ev_tx.send(turn_end()).await.unwrap(),
+            }
+            if ending != "exited" {
+                assert_eq!(next_epoch(&mut ring_rx).await, 0, "{ending}: the stray completes unbound");
+            }
+            drop(ev_tx);
+            let _ = task.await;
+            assert_eq!(activity.stray_in_flight("hands"), None, "{ending}");
+            let ends: Vec<_> = storage.messages_for_session("s1", None).await.unwrap().iter()
+                .filter(|m| m.content.contains("started a turn on its own while the session was paused"))
+                .map(|m| m.content.clone())
+                .collect();
+            match said {
+                Some(said) => {
+                    assert_eq!(ends.len(), 1, "{ending}: {ends:?}");
+                    assert!(ends[0].contains(said), "{ending}: {}", ends[0]);
+                }
+                None => assert!(ends.is_empty(), "{ending}: {ends:?}"),
+            }
         }
     }
 
