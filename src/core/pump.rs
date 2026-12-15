@@ -603,8 +603,8 @@ pub fn context_threshold_notice(
     *announced = crossed;
     let pct = used.saturating_mul(100) / window;
     let where_ = match compaction_point(window).saturating_sub(used) {
-        0 => "at the point where claude-code compacts it".to_string(),
-        left => format!("about {} tokens before claude-code compacts it", group_thousands(left)),
+        0 => "at the point where it is compacted".to_string(),
+        left => format!("about {} tokens before it is compacted", group_thousands(left)),
     };
     Some(format!(
         "⚠ {slug}'s context is at {pct} % ({used} of {window} tokens) as of its last turn, \
@@ -5229,7 +5229,7 @@ mod tests {
             .expect("907,412 crosses the first row");
         for needle in [
             "⚠ hands's context is at 90 % (907,412 of 1,000,000 tokens) as of its last turn,",
-            "about 59,588 tokens before claude-code compacts it.",
+            "about 59,588 tokens before it is compacted.",
             "This row repeats after each compaction.",
         ] {
             assert!(n.contains(needle), "notice lacks {needle:?}: {n}");
@@ -5237,6 +5237,9 @@ mod tests {
         for imperative in ["Write your", "write your", "Update your", "refresh your"] {
             assert!(!n.contains(imperative), "a state line, not an instruction: {n}");
         }
+        // The row is the same for every runtime: a Codex participant's
+        // context is compacted by Codex, never by claude-code.
+        assert!(!n.contains("claude-code"), "names no runtime: {n}");
         assert_eq!(announced, 907_000);
         // The same threshold again says nothing.
         assert!(context_threshold_notice("hands", &reading(930_000, 1_000_000), &mut announced).is_none());
@@ -5248,7 +5251,7 @@ mod tests {
         // Past the point itself: said as such, never "about 0 tokens".
         let mut past = 907_000u64;
         let n = context_threshold_notice("hands", &reading(970_000, 1_000_000), &mut past).unwrap();
-        assert!(n.contains("at the point where claude-code compacts it."), "got: {n}");
+        assert!(n.contains("at the point where it is compacted."), "got: {n}");
         // Hovering under the first row does not re-arm (EYES D2): only a
         // reading under half the first threshold does.
         assert!(context_threshold_notice("hands", &reading(700_000, 1_000_000), &mut announced).is_none());

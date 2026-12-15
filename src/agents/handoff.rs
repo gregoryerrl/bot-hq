@@ -380,8 +380,8 @@ pub fn due_text(participant: &str, used: u64, window: u64, at: &str) -> String {
     let pct = used.saturating_mul(100).checked_div(window).unwrap_or(0);
     let point = crate::core::pump::compaction_point(window);
     let left = match point.saturating_sub(used) {
-        0 => "at the point where claude-code compacts it".to_string(),
-        n => format!("about {} tokens before claude-code compacts it", crate::core::pump::group_thousands(n)),
+        0 => "at the point where it is compacted".to_string(),
+        n => format!("about {} tokens before it is compacted", crate::core::pump::group_thousands(n)),
     };
     format!(
         "{DUE_MARKER} at {pct} % ({} of {} tokens) as of {at}, mid-turn — {left}. Rewrite your \
@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn the_due_reminder_is_context_only_and_names_the_doc() {
         let text = super::due_text("hands", 910_000, 1_000_000, "2026-10-13T01:02:03.000Z");
-        assert!(text.starts_with("[bot-hq] Your context is at 91 % (910,000 of 1,000,000 tokens) as of 2026-10-13T01:02:03.000Z, mid-turn — about 57,000 tokens before claude-code compacts it."), "{text}");
+        assert!(text.starts_with("[bot-hq] Your context is at 91 % (910,000 of 1,000,000 tokens) as of 2026-10-13T01:02:03.000Z, mid-turn — about 57,000 tokens before it is compacted."), "{text}");
         assert!(text.contains("Rewrite your handoff doc `handoff-hands` NOW with session_doc_write (no phase)"), "{text}");
         assert!(text.contains("repeats on every tool call until that doc is written"), "{text}");
         let out = super::due_hook_output(&text);
@@ -565,7 +565,8 @@ mod tests {
         assert_eq!(super::due_path(dir, "../s-1", "hands"), None);
         assert_eq!(super::due_path(dir, "s-1", "an agent"), None);
         // At the compaction point the wording changes, and a zero window never divides.
-        assert!(super::due_text("eyes", 980_000, 1_000_000, "t").contains("at the point where claude-code compacts it"));
+        assert!(super::due_text("eyes", 980_000, 1_000_000, "t").contains("at the point where it is compacted"));
+        assert!(!super::due_text("eyes", 900_000, 1_000_000, "t").contains("claude-code"), "names no runtime");
         assert!(super::due_text("eyes", 5, 0, "t").starts_with("[bot-hq] Your context is at 0 %"));
     }
 
