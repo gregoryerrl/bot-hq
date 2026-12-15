@@ -3266,8 +3266,8 @@ impl AppState {
                 session_id,
                 MessageKind::SystemNotice,
                 format!(
-                    "[System: {agent_slug} started a turn on its own while the session was paused and did not \
-                     stop when asked — its runtime was ended. Resume starts it again.]"
+                    "[System: a turn {agent_slug} started on its own ran on while the session was paused and did \
+                     not stop when asked — its runtime was ended. Resume starts it again.]"
                 ),
                 None,
             )

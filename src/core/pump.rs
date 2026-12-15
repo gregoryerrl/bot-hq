@@ -1941,7 +1941,7 @@ pub async fn pump_agent(
                         &cfg.session_id,
                         MessageKind::SystemNotice,
                         format!(
-                            "[System: {} started a turn on its own while the session was paused — {how}; \
+                            "[System: a turn {} started on its own ended while the session was paused — {how}; \
                              it acts on what it was told at its first turn after Resume.]",
                             cfg.slug
                         ),
@@ -4395,7 +4395,7 @@ mod tests {
             assert!(told[0].content.contains("not when the call began"), "{}", told[0].content);
             assert!(told[0].content.contains("bot-hq has asked this turn, which it started by itself, to stop"), "{}", told[0].content);
             let ends: Vec<_> = rows.iter()
-                .filter(|m| m.content.contains("started a turn on its own while the session was paused"))
+                .filter(|m| m.content.contains("started on its own ended while the session was paused"))
                 .map(|m| m.content.clone())
                 .collect();
             assert_eq!(ends.len(), 1, "{ending}: {ends:?}");
@@ -4458,13 +4458,15 @@ mod tests {
             let _ = task.await;
             assert_eq!(activity.stray_in_flight("hands"), None, "{ending}");
             let ends: Vec<_> = storage.messages_for_session("s1", None).await.unwrap().iter()
-                .filter(|m| m.content.contains("started a turn on its own while the session was paused"))
+                .filter(|m| m.content.contains("started on its own ended while the session was paused"))
                 .map(|m| m.content.clone())
                 .collect();
             match said {
                 Some(said) => {
                     assert_eq!(ends.len(), 1, "{ending}: {ends:?}");
                     assert!(ends[0].contains(said), "{ending}: {}", ends[0]);
+                    // Said by when it ended: it started BEFORE the Pause.
+                    assert!(ends[0].starts_with("[System: a turn hands started on its own ended while the session was paused"), "{}", ends[0]);
                 }
                 None => assert!(ends.is_empty(), "{ending}: {ends:?}"),
             }
