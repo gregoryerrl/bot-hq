@@ -127,6 +127,11 @@ pub fn config_overrides(cfg: &SpawnConfig, codex: &CodexSpawn) -> Vec<String> {
         "project_doc_fallback_filenames=[\"CLAUDE.md\"]".to_string(),
         "shell_environment_policy.inherit=\"all\"".to_string(),
         "shell_environment_policy.exclude=[\"BOT_HQ_MCP_TOKEN\"]".to_string(),
+        // Codex's own filter of names holding KEY, SECRET or TOKEN, on
+        // explicitly (#217 C2a): what a startup step or bot-hq sets after the
+        // spawn's removal does not reach a command by such a name. Accepted by
+        // 0.177.4 (`config/read`); a value of another type stops the server.
+        "shell_environment_policy.ignore_default_excludes=false".to_string(),
         "history.persistence=\"none\"".to_string(),
         "web_search=\"live\"".to_string(),
         "memories.generate_memories=false".to_string(),
@@ -240,6 +245,10 @@ pub fn build_codex_command(cfg: &SpawnConfig, codex: &CodexSpawn) -> tokio::proc
             cmd.env_remove(&name);
         }
     }
+    // The boundary (#217 C2a): the app's private variables out, before the
+    // variables bot-hq sets below (the MCP token, kept from commands by the
+    // `exclude` above).
+    crate::agents::spawn::remove_private_env(&mut cmd, std::env::vars_os());
     cmd.arg("app-server").arg("--listen").arg("stdio://");
     for feature in DISABLED_FEATURES {
         cmd.arg("--disable").arg(feature);
@@ -1413,6 +1422,7 @@ mod tests {
             "project_doc_fallback_filenames=[\"CLAUDE.md\"]",
             "shell_environment_policy.inherit=\"all\"",
             "shell_environment_policy.exclude=[\"BOT_HQ_MCP_TOKEN\"]",
+            "shell_environment_policy.ignore_default_excludes=false",
             "history.persistence=\"none\"",
             "memories.generate_memories=false",
             // The sub-agent tools follow the model catalog unless this switch is
