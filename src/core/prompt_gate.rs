@@ -4,7 +4,7 @@
 //! Claude Code runs its `UserPromptSubmit` hook before EVERY turn's first model
 //! call: one bot-hq dealt on stdin, and one the CLI started by itself — a
 //! background command that ended (by exit or by kill), a `Monitor` source that
-//! ended, a `CronCreate` job that fired (probed on CLI 2.1.347, s-1215guard). A
+//! ended, a `CronCreate` job that fired (probed on CLI 2.1.347). A
 //! hook that exits 2 stops that turn before any request: the `result` reads
 //! `UserPromptSubmit operation blocked by hook` with zero tokens, and quotes the
 //! hook's stderr. The hook (`policy-check prompt-gate`) asks the running app
