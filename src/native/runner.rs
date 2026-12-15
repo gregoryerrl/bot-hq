@@ -605,6 +605,20 @@ pub struct PausedSession {
     /// was working, or waiting for an answer.
     pub resumes: bool,
     pub text: String,
+    /// A `not_confirmed` stop that is owed once bot-hq's own start, wake,
+    /// stop or opening of THIS run settles (#216, EYES c8b44dcf):
+    /// [`Runner::finish_pause_of`] tries it again then. Never set for a
+    /// session whose ownership is in doubt (the list does not tell, a
+    /// retirement, a client that would not end).
+    pub owed_on_settling: bool,
+}
+
+/// A stop a Pause owes one run ([`Runner::finish_owed_pause`]).
+#[derive(Debug, Clone)]
+struct OwedPause {
+    project: String,
+    since: String,
+    task: i64,
 }
 
 /// What a resume came to ([`Runner::resume`]).
@@ -1130,6 +1144,14 @@ pub struct Runner {
     /// its last: a resume asked while a pause is still stopping comes after
     /// it, whole.
     pauses: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The stops a Pause owes runs whose own start, wake, stop or opening
+    /// was not settled when it looked (#216, EYES c8b44dcf), by run: asked
+    /// again at the watcher's looks ([`Self::finish_owed_pause`]) until
+    /// they come to something, or the Pause is gone. Memory only: an app
+    /// that comes back has no Pause latch of its own to finish either
+    /// (`projects_native.paused_at` stands, and a Pause asked again stops
+    /// what is alive).
+    owed_pauses: std::sync::Mutex<HashMap<i64, OwedPause>>,
     /// See [`Self::set_detach`].
     detach: std::sync::OnceLock<std::sync::Weak<dyn Detach>>,
     /// The Codex worker homes' daemons, for a start on a saved Codex row
@@ -1184,6 +1206,7 @@ impl Runner {
             tasks: Default::default(),
             projects: Default::default(),
             pauses: Default::default(),
+            owed_pauses: Default::default(),
             setups: Default::default(),
             detach: Default::default(),
             reviews: Default::default(),
@@ -3623,7 +3646,7 @@ impl Runner {
     /// anything, as for any run.
     async fn pause_codex(&self, task: &Task, run: &Run, by: Actor) -> Result<PausedSession> {
         use crate::native::codex::runs::Halted;
-        let came_to = |outcome: &'static str, resumes: bool, text: String| PausedSession { task: task.id, number: task.number, run: Some(run.id), outcome, resumes, text };
+        let came_to = |outcome: &'static str, resumes: bool, text: String| PausedSession { task: task.id, number: task.number, run: Some(run.id), outcome, resumes, text, owed_on_settling: false };
         let (sight, active): (Option<String>, Option<String>) =
             sqlx::query_as("SELECT r.sight, c.active_turn FROM runs r JOIN codex_runs c ON c.run_id = r.id WHERE r.id = ?").bind(run.id).fetch_one(self.db.pool()).await?;
         let (was, owed) = match (sight.as_deref(), &active) {
@@ -5260,6 +5283,16 @@ impl Runner {
         for task in tasks {
             sessions.push(self.stop_for_pause(task, by).await?);
         }
+        // What could not be confirmed only because bot-hq's own operation on the run was not
+        // settled is owed: finished once that settles, while this Pause stands.
+        {
+            let mut owed = self.owed_pauses.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for session in sessions.iter().filter(|session| session.owed_on_settling) {
+                if let Some(run) = session.run {
+                    owed.insert(run, OwedPause { project: project.to_string(), since: since.clone(), task: session.task });
+                }
+            }
+        }
         Ok(Paused { project: project.to_string(), since: Some(since), by: by_whom, newly, sessions })
     }
 
@@ -5267,7 +5300,10 @@ impl Runner {
     /// the task and the project's turn.
     async fn stop_for_pause(&self, task_id: i64, by: Actor) -> Result<PausedSession> {
         let task = self.task(task_id).await?;
-        let came_to = |run: Option<i64>, outcome: &'static str, resumes: bool, text: String| PausedSession { task: task_id, number: task.number, run, outcome, resumes, text };
+        let came_to = |run: Option<i64>, outcome: &'static str, resumes: bool, text: String| PausedSession { task: task_id, number: task.number, run, outcome, resumes, text, owed_on_settling: false };
+        // Not confirmed only because bot-hq's own operation on this run is not
+        // settled yet: the stop is owed when it is (EYES c8b44dcf).
+        let owed = |run: i64, text: String| PausedSession { task: task_id, number: task.number, run: Some(run), outcome: "not_confirmed", resumes: false, text, owed_on_settling: true };
         let Some(run) = self.live_run(task_id).await? else {
             return Ok(came_to(None, "no_process", false, "its run is over".into()));
         };
@@ -5275,7 +5311,7 @@ impl Runner {
             return self.pause_codex(&task, &run, by).await;
         }
         let Some(session) = run.session.clone() else {
-            return Ok(came_to(Some(run.id), "not_confirmed", false, "its start is not settled: whether a session was launched for it is not known yet".into()));
+            return Ok(owed(run.id, "its start is not settled: whether a session was launched for it is not known yet".into()));
         };
         // Something begun for the session that is not settled may still set it going, or stop it:
         // nothing is added to that, and nothing is confirmed of it.
@@ -5286,7 +5322,7 @@ impl Runner {
             None => None,
         };
         if let Some(what) = unsettled {
-            return Ok(came_to(Some(run.id), "not_confirmed", false, not_settled(what)));
+            return Ok(owed(run.id, not_settled(what)));
         }
         // Its terminal first, whatever the list shows of the session: a client that is still
         // there wakes a sleeping session at the next key. The pause is on record, so no new one
@@ -5302,7 +5338,7 @@ impl Runner {
         // An opening that is still not settled once its view was seen out (its client could not
         // be made, or its end is not known) may yet wake the session.
         if !client_left && self.attach_unsettled(run.id).await? {
-            return Ok(came_to(Some(run.id), "not_confirmed", false, not_settled("an opening in a terminal")));
+            return Ok(owed(run.id, not_settled("an opening in a terminal")));
         }
         // The run as it is now: its view's end is written on it.
         let Some(run) = self.live_run(task_id).await? else {
@@ -5322,7 +5358,10 @@ impl Runner {
         // A session that was started or woken a moment ago may not show its process yet.
         if !sight.is_alive() && self.going(&run).await? != Going::No {
             let text = "it was started or woken a moment ago, and Claude Code's list may not show its process yet: nothing is confirmed of it. Pause again in a moment";
-            return Ok(came_to(Some(run.id), "not_confirmed", false, text.into()));
+            if client_left {
+                return Ok(came_to(Some(run.id), "not_confirmed", false, text.into()));
+            }
+            return Ok(owed(run.id, text.into()));
         }
         // What a retirement leaves says neither that a worker runs nor that none does. It is
         // settled as a message would have it settled: Claude Code's own stop, and its row seen
@@ -5402,6 +5441,68 @@ impl Runner {
                 Ok(came_to(Some(run.id), "not_confirmed", resumes, text))
             }
         }
+    }
+
+    /// The runs a Pause owes a stop: `(run, task, project)`, for the
+    /// watcher to ask [`Self::finish_owed_pause`] of.
+    pub fn owed_pause_runs(&self) -> Vec<(i64, i64, String)> {
+        let owed = self.owed_pauses.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        owed.iter().map(|(run, one)| (*run, one.task, one.project.clone())).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owe_pause_for_test(&self, run: i64, task: i64, project: &str, since: &str) {
+        self.owed_pauses.lock().unwrap().insert(run, OwedPause { project: project.into(), since: since.into(), task });
+    }
+
+    /// Ask again the stop a Pause owes `run` ([`Self::finish_pause_of`]):
+    /// kept while it is still owed, forgotten once it came to something or
+    /// was fenced. Its outcome goes to the log; `None` always (nothing for
+    /// a window to show beside the task's own state).
+    pub async fn finish_owed_pause(&self, run: i64) -> Result<Option<Report>> {
+        let Some(one) = self.owed_pauses.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&run).cloned() else {
+            return Ok(None);
+        };
+        let came = self.finish_pause_of(&one.project, &one.since, one.task, run).await?;
+        let still_owed = came.as_ref().is_some_and(|session| session.owed_on_settling);
+        if !still_owed {
+            let mut owed = self.owed_pauses.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Only the entry this asked of: a newer Pause's own is left.
+            if owed.get(&run).is_some_and(|now| now.since == one.since) {
+                owed.remove(&run);
+            }
+        }
+        match came {
+            Some(session) => tracing::info!(target: "native", run, task = one.task, outcome = session.outcome, still_owed, "a stop a pause owed: {}", session.text),
+            None => tracing::info!(target: "native", run, task = one.task, "a stop a pause owed is not owed any more: the pause is gone, or the run is not the task's live one"),
+        }
+        Ok(None)
+    }
+
+    /// The stop a Pause owed run `run` of task `task_id` because bot-hq's own
+    /// start, wake, stop or opening of it was not settled
+    /// ([`PausedSession::owed_on_settling`]), tried again (#216, EYES
+    /// c8b44dcf): only while THE SAME Pause stands (`paused_at` is still
+    /// `since`: a Resume, or a Resume and a new Pause, fences it) and only for
+    /// that run. Taken in the order [`Self::pause`] takes it: the project's
+    /// pause, the task, the project's turn. `None`: fenced, nothing done.
+    pub async fn finish_pause_of(&self, project: &str, since: &str, task_id: i64, run: i64) -> Result<Option<PausedSession>> {
+        let _pausing = self.one_pause_of(project).await;
+        let same = || async {
+            let at: Option<Option<String>> = sqlx::query_scalar("SELECT paused_at FROM projects_native WHERE project = ?").bind(project).fetch_optional(self.db.pool()).await?;
+            anyhow::Ok(at.flatten().as_deref() == Some(since))
+        };
+        if !same().await? {
+            return Ok(None);
+        }
+        let _task = self.one_at_a_time(task_id).await;
+        let _turn = self.one_activation_in(project).await;
+        if !same().await? || self.live_run(task_id).await?.map(|live| live.id) != Some(run) {
+            return Ok(None);
+        }
+        let by: Option<String> = sqlx::query_scalar("SELECT paused_by FROM projects_native WHERE project = ?").bind(project).fetch_one(self.db.pool()).await?;
+        let by = if by.as_deref().is_some_and(|who| who.starts_with("driver")) { Actor::Driver } else { Actor::User };
+        Ok(Some(self.stop_for_pause(task_id, by).await?))
     }
 
     /// Continue a run that a pause interrupted, once it can be told that it
@@ -12581,6 +12682,49 @@ mod tests {
         assert_eq!((again.resumed, again.why, again.continued.len()), (false, Some("not_paused"), 0));
         assert_eq!(w.fake.commands(), [] as [String; 0]);
         assert_eq!(w.one::<i64>("SELECT COUNT(*) FROM follow_ups WHERE by_bot_hq = 'resume_after_pause'").await, 2);
+    }
+
+    /// #216 (EYES c8b44dcf): a stop a Pause could not confirm only because
+    /// bot-hq's own wake of the run was not settled is OWED: once that wake
+    /// is settled (its message is in the session's own record) the stop is
+    /// made for that run, without a second Pause — and only while the same
+    /// Pause stands: a Pause taken off (or replaced) fences it, and nothing
+    /// is told to the session. A session whose ownership is in doubt (the
+    /// list does not tell) owes nothing.
+    #[tokio::test]
+    async fn a_stop_a_pause_owes_an_unsettled_wake_is_made_once_it_settles() {
+        for fenced in [false, true] {
+            let w = started().await;
+            w.long_ago().await;
+            sqlx::query("INSERT INTO follow_ups (id, run_id, tag, text, from_actor, state, claim_route, claimed_at, offers, created_at) VALUES (1, 1, 'fu-000000000001', 'go on', 'user', 'claimed', 'resume', 'c1', 1, 'm1')").execute(w.db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO ops (task_id, run_id, kind, requested_by, payload, state, started_at) VALUES (1, 1, 'resume', 'user', '{\"tag\":\"fu-000000000001\",\"offer\":1}', 'unknown', 'then')").execute(w.db.pool()).await.unwrap();
+            let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+            assert_eq!((paused.sessions[0].outcome, paused.sessions[0].owed_on_settling, w.fake.commands().len()), ("not_confirmed", true, 0), "{paused:?}");
+            assert_eq!(w.runner.owed_pause_runs(), vec![(1, w.task, "pilot".to_string())]);
+            // Still not settled: still owed, nothing told.
+            assert_eq!(w.runner.finish_owed_pause(1).await.unwrap(), None);
+            assert_eq!((w.runner.owed_pause_runs().len(), w.fake.commands().len()), (1, 0));
+            // The wake arrives: its message is in the session's record.
+            sqlx::query("UPDATE follow_ups SET state = 'accepted', accepted_at = 'a1' WHERE tag = 'fu-000000000001'").execute(w.db.pool()).await.unwrap();
+            if fenced {
+                // The Pause was taken off, and another made: not the same Pause.
+                sqlx::query("UPDATE projects_native SET paused_at = 'a later pause' WHERE project = 'pilot'").execute(w.db.pool()).await.unwrap();
+            }
+            assert_eq!(w.runner.finish_owed_pause(1).await.unwrap(), None);
+            assert!(w.runner.owed_pause_runs().is_empty(), "{fenced}: forgotten either way");
+            if fenced {
+                assert_eq!(w.fake.commands(), [] as [String; 0], "fenced: nothing told to the session");
+            } else {
+                assert_eq!(w.fake.commands(), [format!("stop {}", short(SESSIONS[0]))], "the owed stop, once");
+            }
+        }
+        // Ownership in doubt: the list does not tell. Reported, and nothing owed.
+        let w = started().await;
+        w.long_ago().await;
+        w.show_unsaid(SESSIONS[0]);
+        let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
+        assert_eq!((paused.sessions[0].outcome, paused.sessions[0].owed_on_settling), ("not_known", false), "{paused:?}");
+        assert!(w.runner.owed_pause_runs().is_empty());
     }
 
     /// What a pause does not confirm (EYES-2 2c8abfb2): a session with

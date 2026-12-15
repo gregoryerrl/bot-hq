@@ -295,6 +295,9 @@ enum Kind {
     /// Check whether the API answers again after a turn that a passing API
     /// error ended, when a check is due ([`crate::native::followups::ApiChecks`]).
     Probe,
+    /// Finish a stop a project's Pause owes a run whose own start, wake,
+    /// stop or opening was not settled when it looked (#216, EYES c8b44dcf).
+    PauseOwed,
 }
 
 #[derive(Debug)]
@@ -790,6 +793,13 @@ impl Watcher {
                 }
             }
         }
+        // A stop a Pause owes a run is asked again at every look, paced like any ask, until the
+        // runner says it came to something or the Pause is gone (#216, EYES c8b44dcf).
+        for (run, task, project) in self.runner.owed_pause_runs() {
+            if let Some(under_way) = self.due(Kind::PauseOwed, run, "owed", true) {
+                to_do.asks.push(Ask { kind: Kind::PauseOwed, project, task, run, was: "owed".into(), said: None, record: None, _under_way: under_way });
+            }
+        }
         if let Some(listed) = &listed {
             for (folder, local) in listed.each() {
                 self.by_name(folder, local, &mut changes, &mut to_do).await?;
@@ -897,6 +907,7 @@ impl Watcher {
             Kind::Pump => self.runner.pump(ask.task).await.map(Some),
             Kind::Start => self.runner.look_again(ask.task).await,
             Kind::Probe => self.runner.api_check(ask.task, ask.record.clone()).await,
+            Kind::PauseOwed => self.runner.finish_owed_pause(ask.run).await,
         };
         let code = match &answer {
             Ok(Some(report)) => report.code,
@@ -4357,6 +4368,20 @@ mod tests {
         assert_eq!(w.list.woken(), [], "a wake was made after the stop was asked for");
         assert_eq!(watching.stop(Duration::from_secs(20)).await, Ok(()));
         assert_eq!(w.list.reads(), 1, "the runner was asked, or another look was made");
+    }
+
+    /// #216 (EYES c8b44dcf): a stop a project's Pause owes a run is asked
+    /// at a look, and the runner's answer decides whether it stays owed —
+    /// here the Pause it was owed for does not stand, so it is forgotten.
+    #[tokio::test]
+    async fn a_stop_a_pause_owes_is_asked_at_a_look() {
+        let w = World::new().await;
+        w.runner.owe_pause_for_test(1, 1, "pilot", "a pause that is gone");
+        w.list.shows(vec![working(SESSIONS[0])]);
+        let looked = w.watcher.look().await.unwrap();
+        assert!(looked.to_do.asks.iter().any(|ask| ask.kind == Kind::PauseOwed && ask.run == 1 && ask.task == 1), "{:?}", looked.to_do.asks);
+        w.watcher.act(looked.to_do).await;
+        assert!(w.runner.owed_pause_runs().is_empty());
     }
 
     /// Finding 0b008ceb: each thing the runner is asked has its answer kept,
