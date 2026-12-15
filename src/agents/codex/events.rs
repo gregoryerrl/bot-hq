@@ -40,11 +40,25 @@ pub struct Translator {
     configured_window: Option<u64>,
     /// The clamp notice is said once per thread.
     clamp_said: bool,
+    /// The last compaction signal heard, to tell a compaction's two signals
+    /// from two compactions ([`Translator::compaction`]).
+    last_compaction: Option<CompactionSignal>,
+}
+
+/// One of the two signals Codex 0.177 gives for a compaction: the deprecated
+/// `thread/compacted` notification and its replacement, a completed item of
+/// type `contextCompaction`. Which of them a version sends — one, the other
+/// or both — is not documented, so each counts and a pair counts once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompactionSignal {
+    item: bool,
+    turn: Option<String>,
+    paired: bool,
 }
 
 impl Translator {
     pub fn new(model: impl Into<String>, login_command: impl Into<String>) -> Self {
-        Self { usage: None, model: model.into(), login_command: login_command.into(), configured_window: None, clamp_said: false }
+        Self { usage: None, model: model.into(), login_command: login_command.into(), configured_window: None, clamp_said: false, last_compaction: None }
     }
 
     /// The window the row asked for, so a report below it can be named.
@@ -66,7 +80,7 @@ impl Translator {
         self.clamp_said = true;
         let maximum = reported * 100 / super::spawn::USABLE_WINDOW_PERCENT;
         Some(format!(
-            "{}: Codex runs this model at a {}-token window, less than the {} the model row asks for. A thread resumed from before the row changed keeps the window it was created with (a new session gets the row's); otherwise Codex capped it at the model's maximum — set the row to {} in that case. Codex places its own compaction point for a resumed thread, so it compacts in time either way.",
+            "{}: Codex runs this model at a {}-token window, less than the {} the model row asks for. A thread resumed from before the row changed keeps the window it was created with (a new session gets the row's); otherwise Codex capped it at the model's maximum — set the row to {} in that case. Until then the compaction point placed from the row may not be reached; a model call refused for a full context is compacted and dealt again once.",
             self.model,
             crate::core::pump::group_thousands(reported),
             crate::core::pump::group_thousands(configured),
@@ -74,9 +88,12 @@ impl Translator {
         ))
     }
 
-    /// The context report for a turn completing now.
+    /// The context report for a turn completing now. Its window is the room
+    /// the backend serves (`spawn::room_of_reported`), not the window Codex
+    /// reports: the pump places its context rows and its compaction point
+    /// from it, and Codex compacts that reserve below the room.
     fn context_report(&self) -> ContextReport {
-        match self.usage {
+        match self.usage.map(|(used, window)| (used, window.map(super::spawn::room_of_reported))) {
             Some((used, Some(window))) if window > 0 => {
                 // The same plausibility band the claude path applies: a
                 // numerator far over the denominator means the window is
@@ -116,6 +133,7 @@ impl Translator {
         let p = &n.params;
         match n.method.as_str() {
             "item/started" => item_started(&p["item"]),
+            "item/completed" if p["item"]["type"] == "contextCompaction" => self.compaction(true, p),
             "item/completed" => item_completed(&p["item"]),
             "thread/tokenUsage/updated" => {
                 let usage = &p["tokenUsage"];
@@ -131,7 +149,7 @@ impl Translator {
                     None => Vec::new(),
                 }
             }
-            "thread/compacted" => vec![AgentEvent::Compacted { trigger: Some("auto".into()), pre_tokens: None, post_tokens: None }],
+            "thread/compacted" => self.compaction(false, p),
             "turn/completed" => self.turn_completed(&p["turn"]),
             "error" => {
                 // Codex also announces a failing turn's error here, before
@@ -161,6 +179,21 @@ impl Translator {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// One compaction signal: a `Compacted` event, unless it is the other
+    /// half of the pair the previous signal began (the other kind, the same
+    /// turn, not yet paired). Two signals of one kind are two compactions.
+    fn compaction(&mut self, item: bool, p: &Value) -> Vec<AgentEvent> {
+        let turn = p["turnId"].as_str().map(str::to_string);
+        if let Some(last) = &mut self.last_compaction {
+            if last.item != item && last.turn == turn && !last.paired {
+                last.paired = true;
+                return Vec::new();
+            }
+        }
+        self.last_compaction = Some(CompactionSignal { item, turn, paired: false });
+        vec![AgentEvent::Compacted { trigger: Some("auto".into()), pre_tokens: None, post_tokens: None }]
     }
 
     fn turn_completed(&mut self, turn: &Value) -> Vec<AgentEvent> {
@@ -449,7 +482,9 @@ mod tests {
         };
         assert_eq!(stop_reason.as_deref(), Some("completed"));
         let usage = context.usable().expect("a usable reading");
-        assert_eq!((usage.used_tokens, usage.context_window, usage.model.as_str()), (14_911, 475_000, "gpt-6.1-sol"));
+        // The window is the room the backend serves: 85 % of the 500,000 that
+        // reports 475,000.
+        assert_eq!((usage.used_tokens, usage.context_window, usage.model.as_str()), (14_911, 425_000, "gpt-6.1-sol"));
         assert_ne!(usage.used_tokens, 59_082, "the running total is not the numerator");
         // No usage yet → no reading, and the pump records why.
         let mut fresh = Translator::new("gpt-6-astra", "");
@@ -497,5 +532,25 @@ mod tests {
         for quiet in ["turn/started", "thread/started", "thread/status/changed", "account/rateLimits/updated", "mcpServer/startupStatus/updated", "item/reasoning/textDelta", "hook/started", "remoteControl/status/changed"] {
             assert!(t.translate(&note(quiet, json!({}))).is_empty(), "{quiet}");
         }
+    }
+
+    /// Codex 0.177 marks `thread/compacted` deprecated in favour of a
+    /// completed `contextCompaction` item: either signal is a compaction, the
+    /// two of one compaction count once in either order, and two of one kind
+    /// are two compactions.
+    #[test]
+    fn either_compaction_signal_counts_and_a_pair_counts_once() {
+        let mut t = Translator::default();
+        let item = |turn: &str| note("item/completed", json!({"threadId": "x", "turnId": turn, "item": {"type": "contextCompaction", "id": "c"}}));
+        let compacted = |turn: &str| note("thread/compacted", json!({"threadId": "x", "turnId": turn}));
+        let count = |t: &mut Translator, n: &Incoming| t.translate(n).iter().filter(|e| matches!(e, AgentEvent::Compacted { .. })).count();
+        assert_eq!(count(&mut t, &item("a")), 1, "the item alone");
+        assert_eq!(count(&mut t, &compacted("a")), 0, "its deprecated twin");
+        assert_eq!(count(&mut t, &compacted("a")), 1, "a second compaction in the same turn");
+        assert_eq!(count(&mut t, &item("a")), 0, "and its twin, the other way round");
+        assert_eq!(count(&mut t, &item("b")), 1);
+        assert_eq!(count(&mut t, &item("b")), 1, "two items are two compactions");
+        assert_eq!(count(&mut t, &compacted("c")), 1, "another turn's signal is its own");
+        assert!(t.translate(&note("item/completed", json!({"item": {"type": "agentMessage", "id": "m", "text": "hi"}}))).iter().all(|e| !matches!(e, AgentEvent::Compacted { .. })));
     }
 }
