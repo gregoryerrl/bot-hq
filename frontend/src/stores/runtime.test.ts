@@ -117,6 +117,7 @@ describe("seedRuntimeStores", () => {
         slot0_busy: true,
         slot1_busy: false,
         busy_slots: [0],
+        pause_detail: null,
         slot0_health: "running",
         slot1_health: "retrying",
         attention: "idle_unflagged",
@@ -127,6 +128,7 @@ describe("seedRuntimeStores", () => {
         slot0_busy: false,
         slot1_busy: false,
         busy_slots: [],
+        pause_detail: null,
         slot0_health: "dead",
         slot1_health: null,
         attention: null,
@@ -142,14 +144,18 @@ describe("seedRuntimeStores", () => {
     // `"brian"` / `"rain"` is what blanked every health dot after a restart: no
     // rc3 roster has those slugs, so the session header's per-participant
     // lookup missed every entry this seeds.
-    expect(setActivity).toHaveBeenCalledWith("s1", "busy", {
-      [slotKey(0)]: true,
-      [slotKey(1)]: false,
-    });
-    expect(setActivity).toHaveBeenCalledWith("s2", "awaiting_user", {
-      [slotKey(0)]: false,
-      [slotKey(1)]: false,
-    });
+    expect(setActivity).toHaveBeenCalledWith(
+      "s1",
+      "busy",
+      { [slotKey(0)]: true, [slotKey(1)]: false },
+      null,
+    );
+    expect(setActivity).toHaveBeenCalledWith(
+      "s2",
+      "awaiting_user",
+      { [slotKey(0)]: false, [slotKey(1)]: false },
+      null,
+    );
     expect(setHealth).toHaveBeenCalledWith("s1", slotKey(0), "running");
     expect(setHealth).toHaveBeenCalledWith("s1", slotKey(1), "retrying");
     expect(setHealth).toHaveBeenCalledWith("s2", slotKey(0), "dead");
@@ -180,6 +186,7 @@ describe("seedRuntimeStores", () => {
           slot0_busy: true,
           slot1_busy: false,
           busy_slots: [0],
+          pause_detail: null,
           slot0_health: "stalled",
           slot1_health: "dead",
           attention: null,

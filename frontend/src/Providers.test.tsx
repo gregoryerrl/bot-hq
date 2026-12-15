@@ -62,6 +62,7 @@ function runtimeRow(over: Record<string, unknown> = {}) {
     slot1_health: "dead",
     attention: null,
     working: null,
+    pause_detail: null,
     ...over,
   };
 }
@@ -309,6 +310,25 @@ describe("Providers — the slot-shaped runtime wire", () => {
       [slotKey(1)]: false,
     });
     expect(mockInvoke).toHaveBeenCalledWith("get_session_runtime");
+  });
+
+  it("seeds a Pause's detail from get_session_runtime, as the live event does (#216 A4)", async () => {
+    // EYES 9fb38dcc: the backfill used to drop it, so a mount or a refetch
+    // read an unconfirmed exit as "agents halted".
+    mockInvoke.mockResolvedValue([
+      runtimeRow({
+        activity: "paused",
+        slot0_busy: false,
+        pause_detail: "exit_unconfirmed",
+      }),
+    ]);
+    renderProviders();
+    await waitFor(() =>
+      expect(useActivityStore.getState().pauseDetailBySession.s1).toBe(
+        "exit_unconfirmed",
+      ),
+    );
+    expect(useActivityStore.getState().bySession.s1).toBe("paused");
   });
 
   it("keys live agent_health by the slug the backend emits", async () => {

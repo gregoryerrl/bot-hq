@@ -1569,23 +1569,32 @@ pub async fn pump_agent(
                         }
                     }
                 }
-                // The rule's own evidence: a model call while the Pause is in
-                // effect. Recorded for the readers; told once per turn.
+                // The rule's own evidence: usage REPORTED while the Pause is
+                // in effect. A usage report is not a request's start — the
+                // call may have begun before the Pause and its report come
+                // late — so it is said as received, at its arrival time
+                // (EYES 72a85d76). A stop is claimed only where one was
+                // asked: this turn's stray stop. Told once per turn.
                 let at = crate::storage::now_utc();
                 if activity.note_usage(&cfg.slug, at.clone(), "arrival") && !std::mem::replace(&mut paused_usage_told, true) {
-                    warn!(agent = %cfg.slug, %at, "a model call while the session was paused");
+                    warn!(agent = %cfg.slug, %at, "model usage reported while the session was paused");
                     if let Some(bridge) = &cfg.bridge {
                         bridge.notify_paused_usage(&cfg.session_id, &cfg.slug, &at, "arrival");
                     }
+                    let stop = if stray_open.is_some() && stray_paused_stop {
+                        "bot-hq has asked this turn, which it started by itself, to stop"
+                    } else {
+                        "no stop was asked on this report: bot-hq did not take its turn as self-started"
+                    };
                     if crate::core::post_system_notice(
                         &storage,
                         cfg.bridge.as_deref(),
                         &cfg.session_id,
                         MessageKind::SystemNotice,
                         format!(
-                            "[System: {} made a model call at {at} (its arrival time) while the session was \
-                             paused — a Pause should allow none. bot-hq asked its turn stopped; the readings \
-                             show it as usage_after_pause.]",
+                            "[System: model usage of {} was received at {at} while the session was paused \
+                             (the time it reached bot-hq, not when the call began) — a Pause should allow no \
+                             model call. {stop}; the readings show it as usage_after_pause.]",
                             cfg.slug
                         ),
                         None,
@@ -4369,8 +4378,10 @@ mod tests {
             assert_eq!(asked, vec![Some(1)], "{ending}: asked stopped once, numbered");
             assert_eq!(usage, 1, "{ending}: told once per turn");
             let rows = storage.messages_for_session("s1", None).await.unwrap();
-            let told = rows.iter().filter(|m| m.content.contains("made a model call at")).count();
-            assert_eq!(told, 1, "{ending}");
+            let told: Vec<_> = rows.iter().filter(|m| m.content.contains("model usage of hands was received at")).collect();
+            assert_eq!(told.len(), 1, "{ending}");
+            assert!(told[0].content.contains("not when the call began"), "{}", told[0].content);
+            assert!(told[0].content.contains("bot-hq has asked this turn, which it started by itself, to stop"), "{}", told[0].content);
             let ends: Vec<_> = rows.iter()
                 .filter(|m| m.content.contains("started a turn on its own while the session was paused"))
                 .map(|m| m.content.clone())
@@ -4378,6 +4389,54 @@ mod tests {
             assert_eq!(ends.len(), 1, "{ending}: {ends:?}");
             assert!(ends[0].contains(said), "{ending}: {}", ends[0]);
         }
+    }
+
+    /// #216 A4 (EYES 72a85d76): usage reported while paused by a turn that
+    /// is NOT a self-started one — a dealt turn's late report — is recorded
+    /// and told as received, and the notice claims no stop: none was asked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_usage_report_of_a_dealt_turn_is_told_without_a_stop_claim() {
+        let (storage, state) = setup().await;
+        let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+        let cell = Arc::new(std::sync::atomic::AtomicU64::new(15));
+        cfg.turn_epoch = Some(Arc::clone(&cell));
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let mut events = bridge.subscribe();
+        cfg.bridge = Some(Arc::clone(&bridge));
+        let activity = crate::core::ActivityTracker::new(
+            "s1",
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::clone(&bridge),
+            vec!["hands".to_string()],
+        );
+        cfg.activity = Some(Arc::clone(&activity));
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+        // The dealt turn is bound by its first text, then the Pause lands and
+        // the turn's usage report arrives after it.
+        ev_tx.send(AgentEvent::Text("dealt".into())).await.unwrap();
+        activity.set_paused(true);
+        ev_tx.send(AgentEvent::AssistantUsage { used_tokens: 700 }).await.unwrap();
+        ev_tx.send(turn_end()).await.unwrap();
+        assert_eq!(next_epoch(&mut ring_rx).await, 15, "the report belonged to the dealt turn");
+        drop(ev_tx);
+        let _ = task.await;
+        let mut usage = 0;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                crate::signaling::SignalingEvent::StrayTurn { .. } => panic!("no stray: {ev:?}"),
+                crate::signaling::SignalingEvent::PausedUsage { .. } => usage += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(usage, 1);
+        let rows = storage.messages_for_session("s1", None).await.unwrap();
+        let told: Vec<_> = rows.iter().filter(|m| m.content.contains("model usage of hands was received at")).collect();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].content.contains("no stop was asked on this report"), "{}", told[0].content);
+        assert!(!told[0].content.contains("has asked this turn"), "{}", told[0].content);
+        assert_eq!(activity.pause_reading()["usage_after_pause"]["slug"], "hands");
     }
 
     /// #216 A4: a model call of a turn that was dealt and not yet bound to it

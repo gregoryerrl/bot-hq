@@ -3991,7 +3991,14 @@ slot0_busy: boolean; slot1_busy: boolean;
  * slot 2 or 3 read idle until its next transition. Same shape as the
  * live `session:activity` payload.
  */
-busy_slots: number[]; slot0_health: string | null; slot1_health: string | null; 
+busy_slots: number[]; 
+/**
+ * How a paused session stands (#216 A4): `at_rest`, `turn_in_flight`,
+ * `stopping` or `exit_unconfirmed`; `None` in any other state. The same
+ * value the live `session:activity` event carries, so a mount or a
+ * refetch cannot read a Pause as more at rest than it is.
+ */
+pause_detail: string | null; slot0_health: string | null; slot1_health: string | null; 
 /**
  * Idle-unflagged attention state ("idle_unflagged" or None = clear).
  * Seeds the "needs direction" chip on mount; live updates arrive via

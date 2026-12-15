@@ -470,7 +470,9 @@ export function ChatInput({
   const pausedLine =
     pauseDetail === "turn_in_flight"
       ? " — a turn is still stopping. Type below to steer, or"
-      : pauseDetail === "exit_unconfirmed"
+      : pauseDetail === "stopping"
+        ? " — its stop is still settling. Type below to steer, or"
+        : pauseDetail === "exit_unconfirmed"
         ? " — a stopped runtime was not seen to exit. Type below to steer, or"
         : " — agents halted. Type below to steer, or";
   // Drop the local "Resuming…" latch once the backend leaves paused.

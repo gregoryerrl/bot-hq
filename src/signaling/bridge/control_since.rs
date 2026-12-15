@@ -531,6 +531,14 @@ mod tests {
         assert_eq!(read["usage_after_pause"], json!({"slug": "hands", "at": "2026-12-15T12:00:00Z", "source": "arrival"}));
         tracker.stray_ended("hands", 1);
         assert_eq!(since(&r, "t", SinceFrom::Id(0)).await["pause"], json!("at_rest"));
+        // A Pause whose process stop is still owed, no turn tracked: not at
+        // rest (EYES 9fb38dcc).
+        tracker.begin_pause_stop();
+        tracker.set_busy_slug("hands", true);
+        tracker.set_cancelling(true);
+        tracker.latch_pause();
+        tracker.set_busy_slug("hands", false);
+        assert_eq!(since(&r, "t", SinceFrom::Id(0)).await["pause"], json!("stopping"));
     }
 
     /// The native task id is read from the journal's own native rows, as its

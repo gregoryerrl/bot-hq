@@ -1,4 +1,4 @@
-import type { AgentBusy, SessionActivity } from "./activity";
+import type { AgentBusy, PauseDetail, SessionActivity } from "./activity";
 import type { AgentHealth } from "./health";
 import { slotKey } from "../lib/participants";
 
@@ -16,6 +16,8 @@ export interface SessionRuntime {
   slot1_busy: boolean;
   /** Every busy turn slot (round 12) — the pair above stops at slot 1. */
   busy_slots: number[];
+  /** How a paused session stands (#216 A4); null in any other state. */
+  pause_detail: string | null;
   slot0_health: string | null;
   slot1_health: string | null;
   attention: string | null;
@@ -64,7 +66,12 @@ export function busyBySlot(p: {
  *  → skip (a missing entry reads as healthy, same as a missing event). */
 export function seedRuntimeStores(
   rows: SessionRuntime[],
-  setActivity: (id: string, a: SessionActivity, busy?: AgentBusy) => void,
+  setActivity: (
+    id: string,
+    a: SessionActivity,
+    busy?: AgentBusy,
+    pauseDetail?: PauseDetail | null,
+  ) => void,
   setHealth: (id: string, agent: string, h: AgentHealth) => void,
   setAttention?: (id: string, state: string | null) => void,
 ): void {
@@ -73,7 +80,14 @@ export function seedRuntimeStores(
     // uses. Keying these by the literal slugs `"brian"` / `"rain"` is what
     // blanked every health dot after a restart: no rc3 roster has those slugs,
     // so `SessionView`'s per-participant lookup missed every entry this seeded.
-    setActivity(r.session_id, r.activity as SessionActivity, busyBySlot(r));
+    // The Pause's detail with it (#216 A4, EYES 9fb38dcc): a mount or a
+    // refetch must not read a Pause as more at rest than the live event did.
+    setActivity(
+      r.session_id,
+      r.activity as SessionActivity,
+      busyBySlot(r),
+      (r.pause_detail ?? null) as PauseDetail | null,
+    );
     if (r.slot0_health)
       setHealth(r.session_id, slotKey(0), r.slot0_health as AgentHealth);
     if (r.slot1_health)

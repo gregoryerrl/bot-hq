@@ -180,6 +180,9 @@ pub struct PausedUsage {
 pub const PAUSE_AT_REST: &str = "at_rest";
 pub const PAUSE_TURN_IN_FLIGHT: &str = "turn_in_flight";
 pub const PAUSE_EXIT_UNCONFIRMED: &str = "exit_unconfirmed";
+/// The Pause's own stop is still owed (its cancel or process stop has not
+/// settled) with no turn tracked: not at rest yet (EYES 9fb38dcc).
+pub const PAUSE_STOPPING: &str = "stopping";
 
 /// Per-session activity tracker. Hold via `Arc`; all mutators take `&self`.
 pub struct ActivityTracker {
@@ -562,6 +565,8 @@ impl ActivityTracker {
             None
         } else if g.any_turn() {
             Some(PAUSE_TURN_IN_FLIGHT)
+        } else if g.cancelling || g.pause_stop_pending {
+            Some(PAUSE_STOPPING)
         } else if g.exit_unconfirmed {
             Some(PAUSE_EXIT_UNCONFIRMED)
         } else {
@@ -571,6 +576,28 @@ impl ActivityTracker {
 
     /// The Pause as the state readers show it (#216 A4): `machine_state`,
     /// `app_control session` and `since` carry these fields beside their own.
+    /// The detail the `session:activity` wire carries — and the mount
+    /// snapshot (`get_session_runtime`) with it: it qualifies the `paused`
+    /// state only, `None` in any other.
+    pub fn current_with_detail(&self) -> (SessionActivity, Option<&'static str>) {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self.derive_locked(&g);
+        (state, self.wire_detail_locked(&g, state))
+    }
+
+    fn derive_locked(&self, g: &Inner) -> SessionActivity {
+        SessionActivity::derive(
+            g.any_busy(),
+            self.awaiting.load(Ordering::Acquire),
+            g.cancelling,
+            self.paused.load(Ordering::Acquire),
+        )
+    }
+
+    fn wire_detail_locked(&self, g: &Inner, state: SessionActivity) -> Option<&'static str> {
+        if state == SessionActivity::Paused { self.pause_detail_locked(g) } else { None }
+    }
+
     pub fn pause_reading(&self) -> serde_json::Value {
         let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         serde_json::json!({
@@ -798,7 +825,7 @@ impl ActivityTracker {
         // cancel still holds the state the latch stays silent (see
         // `set_paused`'s ORDERING note); the readers' `pause_reading` says
         // more.
-        let detail = if next == SessionActivity::Paused { self.pause_detail_locked(g) } else { None };
+        let detail = self.wire_detail_locked(g, next);
         if force || next != g.last || g.per_agent_changed() || detail != g.last_detail {
             g.last = next;
             g.last_detail = detail;
@@ -1170,6 +1197,18 @@ mod tests {
         t.set_busy_slug("eyes", false);
         assert_eq!(t.pause_detail(), Some(PAUSE_EXIT_UNCONFIRMED));
 
+        // A Pause whose own stop is still owed, no turn tracked: stopping —
+        // in the readers; the wire's state is `cancelling` and carries none.
+        t.begin_pause_stop();
+        t.set_busy_slug("hands", true);
+        t.set_cancelling(true);
+        let owed = t.latch_pause();
+        t.set_busy_slug("hands", false);
+        assert_eq!(t.pause_detail(), Some(PAUSE_STOPPING));
+        assert_eq!(t.pause_reading()["pause"], PAUSE_STOPPING);
+        assert_eq!(t.current_with_detail(), (SessionActivity::Cancelling, None));
+        t.end_pause_stop(owed);
+        assert_eq!(t.current_with_detail(), (SessionActivity::Paused, Some(PAUSE_AT_REST)));
         // A new Pause starts clean.
         t.latch_pause();
         assert_eq!(t.pause_detail(), Some(PAUSE_AT_REST));

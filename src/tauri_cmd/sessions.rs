@@ -1066,6 +1066,11 @@ pub struct SessionRuntime {
     /// slot 2 or 3 read idle until its next transition. Same shape as the
     /// live `session:activity` payload.
     pub busy_slots: Vec<u32>,
+    /// How a paused session stands (#216 A4): `at_rest`, `turn_in_flight`,
+    /// `stopping` or `exit_unconfirmed`; `None` in any other state. The same
+    /// value the live `session:activity` event carries, so a mount or a
+    /// refetch cannot read a Pause as more at rest than it is.
+    pub pause_detail: Option<String>,
     pub slot0_health: Option<String>,
     pub slot1_health: Option<String>,
     /// Idle-unflagged attention state ("idle_unflagged" or None = clear).
@@ -1094,9 +1099,13 @@ pub async fn get_session_runtime(
             .filter(|(_, a)| handle.activity.is_busy_slug(&a.slug))
             .map(|(i, _)| i as u32)
             .collect();
+        // One read for the state and its Pause detail, as the live event
+        // carries them (#216 A4, EYES 9fb38dcc).
+        let (activity, pause_detail) = handle.activity.current_with_detail();
         out.push(SessionRuntime {
             session_id: id.clone(),
-            activity: handle.activity.current().as_str().to_string(),
+            activity: activity.as_str().to_string(),
+            pause_detail: pause_detail.map(str::to_string),
             slot0_busy: slot(0).is_some_and(|s| handle.activity.is_busy_slug(s)),
             slot1_busy: slot(1).is_some_and(|s| handle.activity.is_busy_slug(s)),
             busy_slots,
