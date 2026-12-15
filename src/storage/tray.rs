@@ -156,6 +156,12 @@ pub fn review_state(row: &SessionTrayEntry) -> ReviewState {
     ReviewState::Unrecorded
 }
 
+
+/// A replacement refused because the card it replaces was answered or
+/// withdrawn while it waited (EYES b38970af). Nothing was parked.
+pub const REPLACED_CARD_SETTLED: &str = "not superseded: the card this would replace was answered or \
+     withdrawn first — read its answer instead of replacing it; nothing was parked";
+
 impl Storage {
     /// Insert a fresh tray-entry row in `pending` status. Returns the row id.
     /// `options` is required when kind=Choice (encoded to JSON); ignored
@@ -246,11 +252,16 @@ impl Storage {
         // #216 A3: a card parked for a paused session never appears.
         let mut tx = self.fenced_writer().await?;
         if let (true, Some(stale)) = (retire, supersedes_id) {
-            sqlx::query("UPDATE session_tray SET status = 'superseded' WHERE id = ? AND status = 'pending'")
+            let retired = sqlx::query("UPDATE session_tray SET status = 'superseded' WHERE id = ? AND status = 'pending'")
                 .bind(stale)
                 .execute(&mut *tx)
                 .await
-                .with_context(|| format!("superseding tray row {stale}"))?;
+                .with_context(|| format!("superseding tray row {stale}"))?
+                .rows_affected();
+            // The card was answered (or withdrawn) while this replacement
+            // waited for the writer (EYES b38970af): replace nothing, park
+            // nothing — the answer stands and is the caller's to read.
+            anyhow::ensure!(retired == 1, REPLACED_CARD_SETTLED);
         }
         let res = res
             .execute(&mut *tx)
@@ -287,13 +298,14 @@ impl Storage {
 
     /// Mark a tray entry as withdrawn (agent abandons it; never to be answered).
     pub async fn withdraw_tray_entry(&self, choice_id: &str) -> Result<u64> {
-        let res = sqlx::query(
+        // #216 A3: fenced — an agent's withdrawal admitted before a Pause
+        // takes no effect after it (the user's Discard is not fenced).
+        let res = self.fenced_execute(sqlx::query(
             "UPDATE session_tray \
              SET status = 'withdrawn' \
              WHERE choice_id = ? AND status = 'pending'",
         )
-        .bind(choice_id)
-        .execute(&self.pool)
+        .bind(choice_id))
         .await
         .with_context(|| format!("withdrawing tray entry {choice_id}"))?;
         Ok(res.rows_affected())
@@ -638,13 +650,12 @@ impl Storage {
     /// Withdraw a queued gate (the reviewer filed a blocking finding, or the
     /// session closed). `picked_option` carries the reason for `gate_status`.
     pub async fn withdraw_queued_gate(&self, choice_id: &str, reason: &str) -> Result<u64> {
-        let res = sqlx::query(
+        let res = self.fenced_execute(sqlx::query(
             "UPDATE session_tray SET status = 'withdrawn', picked_option = ? \
              WHERE choice_id = ? AND status = 'queued'",
         )
         .bind(reason)
-        .bind(choice_id)
-        .execute(&self.pool)
+        .bind(choice_id))
         .await
         .with_context(|| format!("withdrawing queued gate {choice_id}"))?;
         Ok(res.rows_affected())

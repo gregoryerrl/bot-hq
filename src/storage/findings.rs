@@ -204,13 +204,13 @@ impl Storage {
     /// uid through the session-scoped `latest_open_finding_by_summary` first
     /// (EYES 6f774d93; same caveat as `get_finding`).
     pub async fn increment_raise_count(&self, finding_uid: &str) -> Result<u64> {
-        let res = sqlx::query(
+        // #216 A3: fenced like the finding it re-raises.
+        let res = self.fenced_execute(sqlx::query(
             "UPDATE findings SET raise_count = raise_count + 1, updated_at = ? \
              WHERE finding_uid = ?",
         )
         .bind(now_utc())
-        .bind(finding_uid)
-        .execute(&self.pool)
+        .bind(finding_uid))
         .await
         .with_context(|| format!("incrementing raise_count for {finding_uid}"))?;
         Ok(res.rows_affected())

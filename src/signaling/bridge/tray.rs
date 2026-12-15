@@ -57,6 +57,9 @@ pub enum Withdrawal {
     /// this scoping IS the gate), so a read failure refuses rather than
     /// letting the withdrawal through against a row that may be a peer's.
     Unverifiable,
+    /// The session was paused while the withdrawal waited (#216 A3): its
+    /// commit fence refused the write — untouched.
+    Paused,
 }
 
 /// The command the app RUNS for an approved gate whose asker can no longer run
@@ -551,6 +554,12 @@ impl SignalingBridge {
         });
     }
 
+    /// Is `choice_id` parked in memory? (Tests outside the bridge.)
+    #[cfg(test)]
+    pub(crate) async fn has_pending_choice(&self, choice_id: &str) -> bool {
+        self.pending.lock().await.contains_key(choice_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn ask_user_choice_inner(
         &self,
@@ -804,9 +813,12 @@ impl SignalingBridge {
             )
             .await
         {
-            // Best-effort, but for the commit fence (#216 A3): a park refused
-            // because its session was paused meanwhile is no park at all.
-            if crate::storage::is_fenced_out(&e) {
+            // Best-effort, but for two refusals that mean no park at all: the
+            // session was paused meanwhile (#216 A3), or the card this would
+            // replace was answered or withdrawn first (EYES b38970af).
+            if crate::storage::is_fenced_out(&e)
+                || e.chain().any(|cause| cause.to_string().contains(crate::storage::REPLACED_CARD_SETTLED))
+            {
                 return Err(e);
             }
             tracing::warn!(?e, choice_id, "persist_question failed");
@@ -891,11 +903,6 @@ impl SignalingBridge {
                 return Withdrawal::NotYours;
             }
         }
-        let parked = self.pending.lock().await.remove(choice_id);
-        let was_parked = parked.is_some();
-        // Drop the oneshot — the agent's blocking caller (if any) gets the
-        // standard "canceled" error.
-        drop(parked);
         // rc3 D35: a withdrawn approval (agent abandons its gate, or an
         // external caller discards one) must lift the ring's gate latch too, or
         // the session stays halted on a gate nobody can answer any more. Read
@@ -914,10 +921,16 @@ impl SignalingBridge {
         // exists for — reported "no-op: choice_id was not pending" to the agent
         // while actually withdrawing it. The tool's own answer said the opposite
         // of what happened.
+        //
+        // The durable row is withdrawn FIRST, and the in-memory park after:
+        // an agent's withdrawal admitted before a Pause and refused by its
+        // commit fence (#216 A3) touches nothing — not the row, not the park,
+        // not the ring latch.
         let mut withdrew_row = false;
         if let Some(storage) = storage {
             match storage.withdraw_tray_entry(choice_id).await {
                 Ok(rows) => withdrew_row = rows > 0,
+                Err(e) if crate::storage::is_fenced_out(&e) => return Withdrawal::Paused,
                 Err(e) => {
                     tracing::warn!(?e, choice_id, "withdraw_question storage update failed")
                 }
@@ -932,12 +945,18 @@ impl SignalingBridge {
             if !withdrew_row && row.as_ref().is_some_and(|r| r.status == crate::storage::TRAY_STATUS_QUEUED) {
                 match storage.withdraw_queued_gate(choice_id, ISSUER_WITHDRAWAL_REASON).await {
                     Ok(rows) => withdrew_row = rows > 0,
+                    Err(e) if crate::storage::is_fenced_out(&e) => return Withdrawal::Paused,
                     Err(e) => {
                         tracing::warn!(?e, choice_id, "withdrawing a queued gate failed")
                     }
                 }
             }
         }
+        let parked = self.pending.lock().await.remove(choice_id);
+        let was_parked = parked.is_some();
+        // Drop the oneshot — the agent's blocking caller (if any) gets the
+        // standard "canceled" error.
+        drop(parked);
         if let Some(session_id) = gate_session {
             self.notify_ring_gate(&session_id, choice_id, false).await;
         }
@@ -3941,6 +3960,60 @@ mod tests {
         assert_eq!((rows[0].choice_id.as_str(), rows[0].status.as_str()), (first_id.as_str(), "pending"));
         assert!(bridge.pending.lock().await.contains_key(&first_id), "the first gate is still parked");
         assert!(rx.try_recv().is_err(), "the ring heard nothing: the first gate's latch holds");
+    }
+
+    /// EYES b38970af: a re-park that would supersede a pending gate waits
+    /// for the database writer while the user's answer to that gate lands
+    /// first (simulated by the writer itself settling the row). The
+    /// replacement is refused — no new row, the old card's in-memory park
+    /// and ring latch untouched by it — and says the answer came first.
+    #[tokio::test]
+    async fn a_replacement_whose_card_was_answered_first_parks_nothing() {
+        use crate::core::sequencer::SequencerCommand;
+        use std::sync::atomic::AtomicBool;
+        let db = tempfile::tempdir().unwrap();
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::file_for_test(db.path()).await;
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", None).await.unwrap();
+        bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        let ctx = || super::super::ApprovalContext {
+            kind: crate::policy::ViolationKind::PushGate,
+            action: "git push origin main".into(),
+            detail: None,
+            command: None,
+        };
+        let prompt = "Allow `git push` to `main` in this session's repo?";
+        let park = |bridge: Arc<SignalingBridge>| async move {
+            bridge
+                .request_approval_inner("s1".into(), "hands".into(), prompt.into(),
+                    vec!["Approve".into(), "Reject".into()], ctx(), false, true)
+                .await
+        };
+        let first: serde_json::Value = serde_json::from_str(&park(bridge.clone()).await.unwrap()).unwrap();
+        let first_id = first["choice_id"].as_str().unwrap().to_string();
+        assert!(matches!(rx.try_recv(), Ok(SequencerCommand::GateOpened { .. })));
+
+        let mut writer = storage.hold_writer().await;
+        let again = tokio::spawn(park(bridge.clone()));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!again.is_finished(), "it waits for the writer");
+        sqlx::query("UPDATE session_tray SET status = 'answered', picked_option = 'Approve' WHERE choice_id = ?")
+            .bind(&first_id)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        writer.commit().await.unwrap();
+        let refused = again.await.unwrap().unwrap_err();
+        assert!(format!("{refused:#}").contains(crate::storage::REPLACED_CARD_SETTLED), "{refused:#}");
+
+        let rows = storage.tray_entries_for_session("s1").await.unwrap();
+        assert_eq!(rows.len(), 1, "no replacement row: {rows:?}");
+        assert_eq!(rows[0].status, "answered", "the answer stands");
+        assert!(bridge.pending.lock().await.contains_key(&first_id), "the replacement did not consume the answered card's park");
+        assert!(rx.try_recv().is_err(), "the replacement sent the ring nothing");
     }
 
     #[tokio::test]

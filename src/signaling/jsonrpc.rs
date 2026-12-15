@@ -1580,6 +1580,7 @@ async fn call_tool(
                      was NOT withdrawn — it may still be pending; retry, or leave it for \
                      the user"
                 }
+                Withdrawal::Paused => crate::storage::COMMIT_FENCE_REFUSAL,
             };
             Ok(ToolCallResult::text(text))
         }
@@ -5800,6 +5801,33 @@ mod tests {
         assert_eq!(call.await.unwrap().unwrap(), crate::storage::COMMIT_FENCE_REFUSAL);
         assert!(storage.session_halt("s1").await.unwrap().is_none(), "no halt declared");
         assert!(!awaiting.load(std::sync::atomic::Ordering::SeqCst), "the session was not flagged awaiting");
+    }
+
+    /// #216 A3 (EYES, A3b review): a `withdraw_question` admitted while the
+    /// session ran, then kept waiting for the writer while the user paused,
+    /// withdraws nothing — the row stays pending and its park stays in memory.
+    #[tokio::test]
+    async fn a_withdrawal_that_waited_for_the_writer_is_refused_by_a_pause_meanwhile() {
+        let db = tempfile::tempdir().unwrap();
+        let (bridge, storage) = two_role_session_on(crate::storage::Storage::file_for_test(db.path()).await).await;
+        let tracker = crate::core::activity::ActivityTracker::new("s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let parked: Value = serde_json::from_str(
+            &tool(&bridge, caller(), "ask_user_choice", json!({"question": "Which?", "options": ["a", "b"]})).await.unwrap(),
+        ).unwrap();
+        let id = parked["choice_id"].as_str().unwrap().to_string();
+        let writer = storage.hold_writer().await;
+        let call = tokio::spawn({
+            let (bridge, id) = (bridge.clone(), id.clone());
+            async move { tool(&bridge, caller(), "withdraw_question", json!({"choice_id": id})).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!call.is_finished(), "admitted, it waits for the writer");
+        tracker.set_paused(true);
+        writer.commit().await.unwrap();
+        assert_eq!(call.await.unwrap().unwrap(), crate::storage::COMMIT_FENCE_REFUSAL);
+        assert_eq!(storage.get_tray_entry(&id).await.unwrap().unwrap().status, "pending", "not withdrawn");
+        assert!(bridge.has_pending_choice(&id).await, "still parked");
     }
 
     async fn two_role_session() -> (Arc<SignalingBridge>, crate::storage::Storage) {
