@@ -6713,6 +6713,8 @@ mod tests {
         list_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
         /// When set, a stop waits here.
         stop_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
+        /// How many stops came to wait at `stop_gate`.
+        at_stop_gate: AtomicUsize,
         /// When set, a removal waits here.
         remove_gate: Kept<Option<Arc<tokio::sync::Semaphore>>>,
         /// A row the list will show after so many more looks.
@@ -6807,6 +6809,7 @@ mod tests {
                 gate: Default::default(),
                 list_gate: Default::default(),
                 stop_gate: Default::default(),
+                at_stop_gate: AtomicUsize::new(0),
                 remove_gate: Default::default(),
                 late: Default::default(),
                 moves: Default::default(),
@@ -7003,7 +7006,7 @@ mod tests {
                     }
                     Wake::IsStillOnItsWayWhenItsCallerGoesAway => {
                         self.on_its_way.lock().unwrap().push((session_id.to_string(), prompt.to_string()));
-                        std::future::pending::<CliReply>().await
+                        still_on_its_way("a wake").await
                     }
                     Wake::IsAcceptedBeforeItAnswersWithAnError => {
                         self.taken.lock().unwrap().push(prompt.to_string());
@@ -7113,6 +7116,7 @@ mod tests {
                 self.held_at_stop.lock().unwrap().push(held);
                 let gate = self.stop_gate.lock().unwrap().clone();
                 if let Some(gate) = gate {
+                    self.at_stop_gate.fetch_add(1, Ordering::SeqCst);
                     gate.acquire().await.unwrap().forget();
                 }
                 let how = self.stops.lock().unwrap().pop_front().unwrap_or(Stop::Stops);
@@ -7187,7 +7191,7 @@ mod tests {
                     Remove::Refuses(why) => failed(why),
                     Remove::IsStillOnItsWayWhenItsCallerGoesAway => {
                         self.removals_on_their_way.lock().unwrap().push(short_id.to_string());
-                        std::future::pending::<CliReply>().await
+                        still_on_its_way("a removal").await
                     }
                     Remove::IsLost => CliReply { ran: Ran::Finished { code: None }, stdout: String::new(), stderr: String::new() },
                     Remove::NeverRuns => CliReply { ran: Ran::NotStarted, stdout: String::new(), stderr: "\"x y\" is not a discard token as `claude rm` prints it\n".to_string() },
@@ -7406,6 +7410,35 @@ mod tests {
         fn asked_under(&self, folder: &str) -> Vec<String> {
             let mark = format!("@{folder}");
             self.fake.calls().into_iter().filter(|call| call.ends_with(&mark)).collect()
+        }
+    }
+
+    /// A command the stand-in holds back "on its way" answers nobody:
+    /// whoever asked is meant to have gone away ([`cut_short`]). A call that
+    /// waits for it instead fails, naming it, and does not hang the run.
+    async fn still_on_its_way(what: &str) -> CliReply {
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        panic!("{what} that was still on its way was waited for 120 s: whoever asked it should have gone away");
+    }
+
+    /// Whoever asked goes away once its command is under way (`begun`),
+    /// and never before. A fixed time limit could run out before a loaded
+    /// machine had brought the call to its command, and the command the
+    /// stand-in was told to hold back would then be met by the next call,
+    /// and wait for good (feedback #206, #208).
+    async fn cut_short<T>(call: impl std::future::Future<Output = T>, begun: impl Fn() -> bool, what: &str) {
+        let limit = Instant::now() + Duration::from_secs(60);
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut call => panic!("{what} answered before whoever asked went away"),
+                _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+            }
+            if begun() {
+                return;
+            }
+            assert!(Instant::now() < limit, "{what} was not under way within 60 s");
         }
     }
 
@@ -11160,8 +11193,8 @@ mod tests {
         w.fake.wakes.lock().unwrap().push_back(Wake::StartsACopy);
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         *w.fake.stop_gate.lock().unwrap() = Some(gate.clone());
-        let cut = tokio::time::timeout(Duration::from_millis(400), w.runner.follow_up(w.task, "Also update the README.", Actor::User)).await;
-        assert!(cut.is_err(), "the stop did not wait at its gate");
+        let stops = w.fake.at_stop_gate.load(Ordering::SeqCst);
+        cut_short(w.runner.follow_up(w.task, "Also update the README.", Actor::User), || w.fake.at_stop_gate.load(Ordering::SeqCst) > stops, "the stop of the copy").await;
         assert_eq!(w.fake.commands()[1..], [format!("stop {}", short(COPY))]);
         let copy = sqlx::query("SELECT claude_session_id, stopped_at FROM copies").fetch_one(w.db.pool()).await.unwrap();
         assert_eq!((copy.get::<String, _>("claude_session_id").as_str(), copy.get::<Option<String>, _>("stopped_at")), (COPY, None));
@@ -14039,8 +14072,7 @@ mod tests {
         w.fake.calls.lock().unwrap().clear();
         // The wake is made, and whoever asked for it goes away before it answers. The command goes on by itself.
         w.fake.wakes.lock().unwrap().push_back(Wake::IsStillOnItsWayWhenItsCallerGoesAway);
-        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.follow_up(w.task, "Also update the README.", Actor::User)).await;
-        assert!(cut.is_err(), "the wake answered");
+        cut_short(w.runner.follow_up(w.task, "Also update the README.", Actor::User), || !w.fake.on_its_way.lock().unwrap().is_empty(), "the wake").await;
         assert_eq!(w.states().await, ["claimed 1"]);
         // The app comes back: a new runner over the same database looks again. The list shows what it showed before.
         let again = w.restarted(Duration::ZERO);
@@ -14187,8 +14219,7 @@ mod tests {
         w.runner.start(w.task, "brief", Actor::User).await.unwrap();
         w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
         w.fake.wakes.lock().unwrap().push_back(Wake::IsStillOnItsWayWhenItsCallerGoesAway);
-        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.follow_up(w.task, "Also update the README.", Actor::User)).await;
-        assert!(cut.is_err(), "the wake answered");
+        cut_short(w.runner.follow_up(w.task, "Also update the README.", Actor::User), || !w.fake.on_its_way.lock().unwrap().is_empty(), "the wake").await;
         assert_eq!(w.ops().await[1], "resume user running ");
         w.queue.enqueue(1, "And the changelog.", Sender::User).await.unwrap();
         let report = w.runner.pump(w.task).await.unwrap();
@@ -14246,8 +14277,8 @@ mod tests {
         let w = started().await;
         w.runner.follow_up(w.task, "Stop what you are doing and read this.", Actor::User).await.unwrap();
         *w.fake.stop_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
-        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.deliver_now(w.task, Actor::User)).await;
-        assert!(cut.is_err(), "the stop answered");
+        let stops = w.fake.at_stop_gate.load(Ordering::SeqCst);
+        cut_short(w.runner.deliver_now(w.task, Actor::User), || w.fake.at_stop_gate.load(Ordering::SeqCst) > stops, "the stop of \"deliver now\"").await;
         *w.fake.stop_gate.lock().unwrap() = None;
         w.show(SESSIONS[0], Shown::NoProcess);
         let report = w.runner.pump(w.task).await.unwrap();
@@ -14261,8 +14292,8 @@ mod tests {
         let w = started().await;
         w.queue.enqueue(1, "Read this when you are back.", Sender::User).await.unwrap();
         *w.fake.stop_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
-        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.stop(w.task, Actor::User)).await;
-        assert!(cut.is_err(), "the stop answered");
+        let stops = w.fake.at_stop_gate.load(Ordering::SeqCst);
+        cut_short(w.runner.stop(w.task, Actor::User), || w.fake.at_stop_gate.load(Ordering::SeqCst) > stops, "the stop").await;
         *w.fake.stop_gate.lock().unwrap() = None;
         assert_eq!(w.one::<i64>("SELECT hold FROM tasks").await, 1);
         w.runner.hold(w.task, false, Actor::User).await.unwrap();
@@ -14396,8 +14427,7 @@ mod tests {
         let w = started().await;
         w.show(SESSIONS[0], Shown::NoProcess);
         w.fake.removes.lock().unwrap().push_back(Remove::IsStillOnItsWayWhenItsCallerGoesAway);
-        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.remove(w.task, Actor::User, None)).await;
-        assert!(cut.is_err(), "the removal answered");
+        cut_short(w.runner.remove(w.task, Actor::User, None), || !w.fake.removals_on_their_way.lock().unwrap().is_empty(), "the removal").await;
         let again = w.restarted(Duration::ZERO);
         let settled = again.reconcile().await.unwrap();
         assert_eq!(settled.iter().map(word).collect::<Vec<_>>(), [(State::Unknown, "outcome_unknown")]);
@@ -14413,8 +14443,7 @@ mod tests {
         w.fake.show(SESSIONS[0], None, Shown::NoProcess, &w.checkout());
         w.fake.calls.lock().unwrap().clear();
         w.fake.wakes.lock().unwrap().push_back(Wake::IsStillOnItsWayWhenItsCallerGoesAway);
-        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.follow_up(w.task, "Also update the README.", Actor::User)).await;
-        assert!(cut.is_err(), "the wake answered");
+        cut_short(w.runner.follow_up(w.task, "Also update the README.", Actor::User), || !w.fake.on_its_way.lock().unwrap().is_empty(), "the wake").await;
         let again = w.restarted(Duration::ZERO);
         again.reconcile().await.unwrap();
         let (_, report) = again.follow_up(w.task, "And the changelog.", Actor::User).await.unwrap();
@@ -16175,8 +16204,7 @@ mod tests {
         assert_eq!(word(&w.runner.start(w.task, "brief", Actor::User).await.unwrap()), (State::Succeeded, "started"));
         w.fake.show(SESSIONS[1], None, Shown::NoProcess, &w.checkout());
         w.fake.wakes.lock().unwrap().push_back(Wake::IsStillOnItsWayWhenItsCallerGoesAway);
-        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.follow_up(w.task, "For the new session.", Actor::User)).await;
-        assert!(cut.is_err(), "the wake answered");
+        cut_short(w.runner.follow_up(w.task, "For the new session.", Actor::User), || !w.fake.on_its_way.lock().unwrap().is_empty(), "the wake").await;
         let all = || async { (w.ops().await, w.one::<String>("SELECT group_concat(run_id || ' ' || state || ' ' || text, '; ') FROM follow_ups").await) };
         let before = all().await;
         assert!(before.0.last().is_some_and(|op| op.starts_with("resume user running")) && before.1.ends_with("2 claimed For the new session."), "{before:?}");
@@ -16451,8 +16479,9 @@ mod tests {
         assert!(w.open(w.task).await.0.is_ok());
         w.queue.enqueue(1, "Also update the README.", Sender::User).await.unwrap();
         *views.gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
-        let cut = tokio::time::timeout(Duration::from_millis(300), w.runner.stop(w.task, Actor::User)).await;
-        assert!(cut.is_err(), "the stop answered");
+        let seen_out = || views.asked().iter().filter(|asked| asked.starts_with("see out")).count();
+        let before = seen_out();
+        cut_short(w.runner.stop(w.task, Actor::User), || seen_out() > before, "the stop's end of the view").await;
         assert_eq!((w.hold().await, w.attached().await, w.ops().await.last().unwrap().as_str()), (1, 1, "stop user running "));
         assert!(!w.a_turn_end_is_given().await);
         // The app is started again: no view is open any more. The stop is not known, and the hold is still on.
