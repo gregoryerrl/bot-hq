@@ -1805,6 +1805,10 @@ fn run_codex_gate_phased(
     phases.enter("fetch-posture");
     let posture = match rt.block_on(fetch_posture(data_dir, session_id, agent)) {
         Ok(p) => p,
+        Err(reason) if reason.starts_with(POSTURE_PAUSED) => {
+            eprintln!("bot-hq codex-gate: BLOCKED — {}", &reason[POSTURE_PAUSED.len()..]);
+            return 2;
+        }
         Err(reason) => {
             eprintln!(
                 "bot-hq codex-gate: BLOCKED — {reason}. Nothing runs until bot-hq is running and \
@@ -1937,6 +1941,9 @@ pub(crate) fn codex_gate_decision(
     }
 }
 
+/// The mark on a posture refusal that means the session is paused (#216 A3).
+const POSTURE_PAUSED: &str = "paused: ";
+
 /// `POST /hooks/posture` on the running app: which posture the caller holds.
 /// `Err(reason)` on every failure — the caller refuses with it.
 async fn fetch_posture(data_dir: &Path, session_id: &str, agent: &str) -> Result<CodexPosture, String> {
@@ -1963,6 +1970,9 @@ async fn fetch_posture(data_dir: &Path, session_id: &str, agent: &str) -> Result
 /// mapping is testable without HTTP. Only a 2xx carrying `edit_files` as a
 /// bool answers; anything else is a reason to refuse.
 fn classify_posture_response(status: reqwest::StatusCode, body: &str) -> Result<CodexPosture, String> {
+    if status == reqwest::StatusCode::LOCKED {
+        return Err(format!("{POSTURE_PAUSED}{}", body.trim()));
+    }
     if !status.is_success() {
         return Err(format!(
             "bot-hq would not say which posture this participant holds ({}: {})",
@@ -2101,6 +2111,9 @@ fn listed_read_refusal(
     read: &crate::policy::data_reads::DataRead,
     parked: Option<&ParkedGate>,
 ) -> String {
+    if let Some(paused) = parked.and_then(|g| g.paused.as_deref()) {
+        return format!("NOT RUN and nothing parked: `{command}`. {paused}");
+    }
     let (kind, entry) = (read.kind.label(), read.entry.as_str());
     let head = format!(
         "A LISTED {kind} read (a stop, NOT an error): `{command}` runs the project's {kind} list \
@@ -2149,6 +2162,9 @@ fn gate_refusal_text(
     // F6 (feedback #29): say WHAT matched and WHERE, so a data-string hit —
     // a destructive literal inside a grep pattern — is recognisable at a
     // glance by the agent and by the user reading the card.
+    if let Some(paused) = parked.and_then(|g| g.paused.as_deref()) {
+        return format!("NOT RUN and nothing parked: `{command}`. {paused}");
+    }
     let why_line = why
         .map(|w| format!(" ({}).", w.describe()))
         .unwrap_or_else(|| ".".to_string());
@@ -2241,6 +2257,9 @@ pub(crate) struct ParkedGate {
     /// 0080: the row is QUEUED for the reviewer, not parked for the user — an
     /// outward publish whose body the reviewer has not read yet.
     queued: bool,
+    /// #216 A3: nothing was parked because the session is paused; the
+    /// app's text says so, and the refusal is that text alone.
+    paused: Option<String>,
 }
 
 /// POST `/hooks/tool-gate` on the running app to park the blocked command.
@@ -2357,6 +2376,9 @@ fn with_hook_token(req: reqwest::RequestBuilder, data_dir: &Path) -> reqwest::Re
 /// we cannot promise the agent a gate exists, and promising one that doesn't
 /// would strand the command with nobody asked.
 fn classify_park_response(status: reqwest::StatusCode, body: &str) -> Option<ParkedGate> {
+    if status == reqwest::StatusCode::LOCKED {
+        return Some(ParkedGate { gate_id: String::new(), existing: false, queued: false, paused: Some(body.trim().to_string()) });
+    }
     if !status.is_success() {
         return None;
     }
@@ -2369,6 +2391,7 @@ fn classify_park_response(status: reqwest::StatusCode, body: &str) -> Option<Par
         gate_id,
         existing: v.get("existing").and_then(|e| e.as_bool()).unwrap_or(false),
         queued: v.get("queued").and_then(|q| q.as_bool()).unwrap_or(false),
+        paused: None,
     })
 }
 
@@ -4550,7 +4573,8 @@ mod tests {
         let gate = ParkedGate {
             gate_id: "cid-7".into(),
             existing: false,
-            queued: false
+            queued: false,
+            paused: None,
         };
         let msg = gate_refusal_text("gh pr create --title x", Some(&gate), None);
         assert!(msg.contains("gate_id: cid-7"), "got: {msg}");
@@ -4574,7 +4598,8 @@ mod tests {
         let existing = ParkedGate {
             gate_id: "cid-7".into(),
             existing: true,
-            queued: false
+            queued: false,
+            paused: None,
         };
         assert!(
             gate_refusal_text("gh pr create --title x", Some(&existing), None)
@@ -4602,6 +4627,7 @@ mod tests {
             gate_id: "cid-9".into(),
             existing: false,
             queued: true,
+            paused: None,
         };
         let q = gate_refusal_text("gh issue close 599 --comment x", Some(&queued), None);
         for needle in [
@@ -4625,7 +4651,8 @@ mod tests {
             Some(ParkedGate {
                 gate_id: "abc".into(),
                 existing: true,
-                queued: false
+                queued: false,
+                paused: None,
             })
         );
         // `existing` defaults to false when absent.
@@ -4634,7 +4661,8 @@ mod tests {
             Some(ParkedGate {
                 gate_id: "abc".into(),
                 existing: false,
-                queued: false
+                queued: false,
+                paused: None,
             })
         );
         // 0080: the route says `queued` for an outward publish the reviewer has
@@ -4644,7 +4672,8 @@ mod tests {
             Some(ParkedGate {
                 gate_id: "q1".into(),
                 existing: false,
-                queued: true
+                queued: true,
+                paused: None,
             })
         );
         // Anything that doesn't prove a gate exists → None, so the refusal
@@ -4686,5 +4715,25 @@ mod tests {
             park_gate(data.path(), "s1", "hands", "rm -rf /tmp/x").await,
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod paused_hook_tests {
+    use super::*;
+
+    /// #216 A3: the app's pause refusal (423) is what the agent reads — not a
+    /// call-`action_gate` instruction, not a promised gate — for a gated
+    /// command and the Codex posture alike.
+    #[test]
+    fn a_paused_session_s_refusal_is_said_as_the_app_said_it() {
+        let text = "This session is paused by the user. Nothing was done.";
+        let parked = classify_park_response(reqwest::StatusCode::LOCKED, text).expect("a refusal to say");
+        assert_eq!(parked.paused.as_deref(), Some(text));
+        let said = gate_refusal_text("deploy-fixture x", Some(&parked), None);
+        assert!(said.contains(text) && !said.contains("action_gate") && !said.contains("gate_id"), "{said}");
+        let posture = classify_posture_response(reqwest::StatusCode::LOCKED, text).unwrap_err();
+        assert_eq!(posture, format!("{POSTURE_PAUSED}{text}"));
+        assert!(classify_park_response(reqwest::StatusCode::INTERNAL_SERVER_ERROR, "x").is_none());
     }
 }

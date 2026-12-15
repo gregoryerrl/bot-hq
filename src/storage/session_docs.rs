@@ -64,7 +64,7 @@ impl Storage {
         // bumped AUTOINCREMENT value of the attempted-but-unused insert rowid
         // instead of the real row id (observed in prod: a rewrite returned a
         // five-digit id while actually updating the existing low-id row).
-        let row: (i64,) = sqlx::query_as(
+        let row = sqlx::query_as::<_, (i64,)>(
             "INSERT INTO session_documents (session_id, slug, body, created_at, updated_at, phase) \
              VALUES (?, ?, ?, ?, ?, ?) \
              ON CONFLICT(session_id, slug) DO UPDATE SET \
@@ -78,10 +78,14 @@ impl Storage {
         .bind(body)
         .bind(&now)
         .bind(&now)
-        .bind(phase)
-        .fetch_one(&self.pool)
-        .await
-        .with_context(|| format!("upsert session_documents session={session_id} slug={slug}"))?;
+        .bind(phase);
+        // #216 A3: a document written for a paused session never lands.
+        let mut tx = self.fenced_writer().await?;
+        let row: (i64,) = row
+            .fetch_one(&mut *tx)
+            .await
+            .with_context(|| format!("upsert session_documents session={session_id} slug={slug}"))?;
+        tx.commit().await?;
         self.sync_handoff_file(session_id, slug).await;
         Ok(row.0)
     }
@@ -102,22 +106,24 @@ impl Storage {
         writer: &str,
     ) -> Result<bool> {
         let now = now_utc();
+        let mut tx = self.fenced_writer().await?;
         let written = match expected {
             None => sqlx::query(
                 "INSERT INTO session_documents (session_id, slug, body, created_at, updated_at, phase, last_writer) \
                  VALUES (?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(session_id, slug) DO NOTHING",
             )
             .bind(session_id).bind(slug).bind(body).bind(&now).bind(&now).bind(writer)
-            .execute(&self.pool).await,
+            .execute(&mut *tx).await,
             Some((updated_at, previous)) => sqlx::query(
                 "UPDATE session_documents SET body = ?, updated_at = ?, last_writer = ? \
                  WHERE session_id = ? AND slug = ? AND updated_at = ? AND body = ? AND phase IS NULL",
             )
             .bind(body).bind(&now).bind(writer).bind(session_id).bind(slug).bind(updated_at).bind(previous)
-            .execute(&self.pool).await,
+            .execute(&mut *tx).await,
         }
         .with_context(|| format!("conditional write of session_documents session={session_id} slug={slug}"))?
         .rows_affected() == 1;
+        tx.commit().await?;
         if written {
             self.sync_handoff_file(session_id, slug).await;
         }

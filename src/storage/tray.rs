@@ -220,10 +220,14 @@ impl Storage {
         .bind(supersedes_id)
         .bind(command_text)
         .bind(now_utc())
-        .bind(exec_kind)
-        .execute(&self.pool)
-        .await
-        .with_context(|| format!("inserting tray entry {choice_id} for session {session_id}"))?;
+        .bind(exec_kind);
+        // #216 A3: a card parked for a paused session never appears.
+        let mut tx = self.fenced_writer().await?;
+        let res = res
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("inserting tray entry {choice_id} for session {session_id}"))?;
+        tx.commit().await?;
         Ok(res.last_insert_rowid())
     }
 
@@ -332,10 +336,13 @@ impl Storage {
         .bind(now_utc())
         .bind(if queued { TRAY_STATUS_QUEUED } else { "pending" })
         .bind(archive)
-        .bind(session_id)
-        .execute(&self.pool)
-        .await
-        .with_context(|| format!("recording close card {choice_id} for session {session_id}"))?;
+        .bind(session_id);
+        let mut tx = self.fenced_writer().await?;
+        let res = res
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("recording close card {choice_id} for session {session_id}"))?;
+        tx.commit().await?;
         anyhow::ensure!(res.rows_affected() == 1, "the session already closed; no close card was created");
         Ok(res.last_insert_rowid())
     }
@@ -419,10 +426,13 @@ impl Storage {
         .bind(now_utc())
         .bind(TRAY_STATUS_QUEUED)
         .bind(approval_required)
-        .bind(exec_kind)
-        .execute(&self.pool)
-        .await
-        .with_context(|| format!("queueing outward gate {choice_id} for session {session_id}"))?;
+        .bind(exec_kind);
+        let mut tx = self.fenced_writer().await?;
+        let res = res
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("queueing outward gate {choice_id} for session {session_id}"))?;
+        tx.commit().await?;
         Ok(res.last_insert_rowid())
     }
 
@@ -717,8 +727,12 @@ impl Storage {
                      (f.severity = 'blocking' AND (f.gate_id = session_tray.choice_id \
                        OR (f.gate_id IS NULL AND f.created_at > session_tray.asked_at))) \
                      OR (f.severity = 'advisory' AND f.gate_id = session_tray.choice_id)))",
-        ).bind(now_utc()).bind(choice_id).bind(body_row_id).execute(&self.pool).await
-            .context("claiming reviewed automatic gate")?;
+        ).bind(now_utc()).bind(choice_id).bind(body_row_id);
+        // #216 A3: the claim is the run's commit point; a Pause since its
+        // admission holds it (the caller's fence).
+        let mut tx = self.fenced_writer().await?;
+        let res = res.execute(&mut *tx).await.context("claiming reviewed automatic gate")?;
+        tx.commit().await?;
         Ok(res.rows_affected() == 1)
     }
 

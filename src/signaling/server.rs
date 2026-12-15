@@ -388,6 +388,12 @@ async fn handle_pre_push(body: Incoming, bridge: Arc<SignalingBridge>) -> Respon
         return text_response(StatusCode::OK, &json!({ "approved": approved }).to_string());
     }
 
+    // #216 A3: no push is asked for while the session is paused — the user
+    // stopped it. (A re-run the user already approved, above, still runs.)
+    let Some(fence) = bridge.pause_admission(session_id, false).await else {
+        info!(%session_id, "pre-push: refused, the session is paused");
+        return text_response(StatusCode::LOCKED, crate::signaling::bridge::PAUSED_ACTION_REFUSAL);
+    };
     let action = crate::policy::push_gate_action(branch.as_deref());
     let question = match &branch {
         Some(b) => format!("Allow `git push` to `{b}` in this session's repo?"),
@@ -409,15 +415,19 @@ async fn handle_pre_push(body: Incoming, bridge: Arc<SignalingBridge>) -> Respon
     // #140/#142): the hook prints both for the executor, whose `git push`
     // output used to say "rejected by the user" and nothing more — whatever
     // reason the user typed, and even when a delegated controller decided.
-    match bridge
-        .request_gate_decision(
+    // The card is written under the commit fence (EYES 31ada6d1); a refused
+    // write is not approved, and git aborts.
+    match crate::storage::with_commit_fence(
+        fence,
+        bridge.request_gate_decision(
             session_id.to_string(),
             agent.to_string(),
             question,
             vec!["Approve".to_string(), "Reject".to_string()],
             ctx,
-        )
-        .await
+        ),
+    )
+    .await
     {
         Ok(decision) => text_response(
             StatusCode::OK,
@@ -462,6 +472,10 @@ async fn handle_posture(body: Incoming, bridge: Arc<SignalingBridge>) -> Respons
     let (Some(session_id), Some(agent)) = (field("session_id"), field("agent")) else {
         return text_response(StatusCode::BAD_REQUEST, "missing session_id or agent");
     };
+    // #216 A3: while the session is paused the Codex hook refuses every tool.
+    if bridge.session_paused(&session_id).await {
+        return text_response(StatusCode::LOCKED, crate::signaling::bridge::PAUSED_ACTION_REFUSAL);
+    }
     match crate::signaling::jsonrpc::resolve_caller_capabilities(&bridge, &session_id, &agent).await {
         crate::agents::ResolvedCapabilities::Known(set) => text_response(
             StatusCode::OK,
@@ -528,9 +542,19 @@ async fn handle_tool_gate(body: Incoming, bridge: Arc<SignalingBridge>) -> Respo
         .filter(|s| !s.is_empty())
         .unwrap_or("an agent");
 
+    // #216 A3: nothing is parked or queued while the session is paused; the
+    // command stays blocked and the hook says why. Admitted, the card's row
+    // is written under the commit fence: a Pause while it waits for the
+    // database writer stops it there (EYES 31ada6d1).
+    let Some(fence) = bridge.pause_admission(session_id, false).await else {
+        info!(%session_id, agent, "tool-gate: refused, the session is paused");
+        return text_response(StatusCode::LOCKED, crate::signaling::bridge::PAUSED_ACTION_REFUSAL);
+    };
+    let fenced_out = |error: &anyhow::Error| error.to_string().contains(crate::storage::COMMIT_FENCE_REFUSAL);
+
     if v.get("review_auto_allow").and_then(|v| v.as_bool()) == Some(true) {
         use crate::signaling::bridge::{AutoPublishPreparation, ParkOutcome};
-        return match bridge.prepare_auto_publication(session_id, agent, command, None, None).await {
+        return match crate::storage::with_commit_fence(fence, bridge.prepare_auto_publication(session_id, agent, command, None, None)).await {
             Ok(AutoPublishPreparation::Direct { .. }) => text_response(StatusCode::OK, &json!({"allow": true}).to_string()),
             Ok(AutoPublishPreparation::AlreadyClaimed { gate_id }) => text_response(StatusCode::OK,
                 &json!({"gate_id": gate_id, "existing": true, "claimed": true, "approval_required": false}).to_string()),
@@ -542,11 +566,12 @@ async fn handle_tool_gate(body: Incoming, bridge: Arc<SignalingBridge>) -> Respo
                 text_response(StatusCode::OK, &json!({"gate_id": gate_id, "existing": existing,
                     "queued": queued, "approval_required": approval_required}).to_string())
             }
+            Err(error) if fenced_out(&error) => text_response(StatusCode::LOCKED, crate::storage::COMMIT_FENCE_REFUSAL),
             Err(error) => text_response(StatusCode::BAD_REQUEST, &format!("automatic publication held: {error}")),
         };
     }
 
-    match bridge.park_gated_command(session_id, agent, command).await {
+    match crate::storage::with_commit_fence(fence, bridge.park_gated_command(session_id, agent, command)).await {
         Ok(crate::signaling::bridge::ParkOutcome::Parked { gate_id, existing, note }) => {
             text_response(
                 StatusCode::OK,
@@ -560,6 +585,10 @@ async fn handle_tool_gate(body: Incoming, bridge: Arc<SignalingBridge>) -> Respo
                 StatusCode::OK,
                 &json!({ "gate_id": gate_id, "existing": existing, "queued": true }).to_string(),
             )
+        }
+        Err(e) if fenced_out(&e) => {
+            info!(%session_id, "tool-gate: the session was paused before the card was written");
+            text_response(StatusCode::LOCKED, crate::storage::COMMIT_FENCE_REFUSAL)
         }
         Err(e) => {
             warn!(%session_id, error = %e, "tool-gate auto-park failed");
@@ -1009,6 +1038,96 @@ mod tests {
         // Nothing was parked by the refused calls: exactly one tray row exists.
         let rows = storage.tray_entries_for_session("s1").await.unwrap();
         assert_eq!(rows.len(), 1, "refused calls must not park: {rows:?}");
+    }
+
+    /// #216 A3: while the session is paused the hook routes act on nothing —
+    /// the Tool Gate parks no card (plain or automatic review), a push is not
+    /// asked for (git aborts), and the Codex posture is refused — each with
+    /// the pause refusal; unpaused, the Tool Gate parks again.
+    #[tokio::test]
+    async fn hook_routes_refuse_while_the_session_is_paused() {
+        use crate::policy::ViolationsLog;
+        let data = tempfile::tempdir().unwrap();
+        let bridge =
+            SignalingBridge::with_policy(ViolationsLog::new(data.path()), data.path().to_path_buf());
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        storage.create_session("s1", "gate", Some(&data.path().display().to_string())).await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        bridge.set_hook_token(HOOK_SECRET);
+        let tracker = crate::core::activity::ActivityTracker::new(
+            "s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()],
+        );
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let server = start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+        let client = reqwest::Client::new();
+        let post = |route: &'static str, body: serde_json::Value| {
+            let client = client.clone();
+            let url = format!("http://{}{}", server.local_addr, route);
+            async move {
+                let resp = client.post(&url).header("content-type", "application/json")
+                    .header(HOOK_TOKEN_HEADER, HOOK_SECRET).body(body.to_string()).send().await.unwrap();
+                (resp.status(), resp.text().await.unwrap())
+            }
+        };
+        let gate = json!({ "session_id": "s1", "agent": "hands", "command": "gh pr create -t x" });
+        let auto = json!({ "session_id": "s1", "agent": "hands", "command": "gh pr create -t x", "review_auto_allow": true });
+        let push = json!({ "session_id": "s1", "agent": "hands", "branch": "x" });
+        let posture = json!({ "session_id": "s1", "agent": "hands" });
+        tracker.set_paused(true);
+        for (route, body) in [("/hooks/tool-gate", gate.clone()), ("/hooks/tool-gate", auto), ("/hooks/pre-push", push), ("/hooks/posture", posture)] {
+            let (status, txt) = post(route, body).await;
+            assert_eq!(status, StatusCode::LOCKED, "{route}: {txt}");
+            assert_eq!(txt, crate::signaling::bridge::PAUSED_ACTION_REFUSAL, "{route}");
+        }
+        assert!(storage.tray_entries_for_session("s1").await.unwrap().is_empty(), "nothing parked or queued");
+        tracker.set_paused(false);
+        let (status, txt) = post("/hooks/tool-gate", gate).await;
+        assert_eq!(status, StatusCode::OK, "{txt}");
+        assert!(txt.contains("gate_id"));
+    }
+
+    /// EYES 31ada6d1: a Tool Gate park admitted while the session ran, then
+    /// kept waiting for the database writer while the user paused, parks no
+    /// card and answers 423 with the fence's refusal; after Resume it parks.
+    #[tokio::test]
+    async fn a_gate_park_that_waited_for_the_writer_is_refused_by_a_pause_meanwhile() {
+        use crate::policy::ViolationsLog;
+        let (data, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let bridge =
+            SignalingBridge::with_policy(ViolationsLog::new(data.path()), data.path().to_path_buf());
+        let storage = crate::storage::Storage::file_for_test(db.path()).await;
+        storage.create_session("s1", "gate", Some(&data.path().display().to_string())).await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        bridge.set_hook_token(HOOK_SECRET);
+        let tracker = crate::core::activity::ActivityTracker::new(
+            "s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()],
+        );
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let server = start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+        let url = format!("http://{}/hooks/tool-gate", server.local_addr);
+        let gate = json!({ "session_id": "s1", "agent": "hands", "command": "gh pr create -t x" }).to_string();
+        let post = move || {
+            let (url, gate) = (url.clone(), gate.clone());
+            async move {
+                let resp = reqwest::Client::new().post(&url).header("content-type", "application/json")
+                    .header(HOOK_TOKEN_HEADER, HOOK_SECRET).body(gate).send().await.unwrap();
+                (resp.status(), resp.text().await.unwrap())
+            }
+        };
+        let writer = storage.hold_writer().await;
+        let park = tokio::spawn(post());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!park.is_finished(), "admitted, it waits for the writer");
+        tracker.set_paused(true);
+        writer.commit().await.unwrap();
+        let (status, txt) = park.await.unwrap();
+        assert_eq!(status, StatusCode::LOCKED, "{txt}");
+        assert_eq!(txt, crate::storage::COMMIT_FENCE_REFUSAL);
+        assert!(storage.tray_entries_for_session("s1").await.unwrap().is_empty(), "nothing parked");
+        tracker.set_paused(false);
+        let (status, txt) = post().await;
+        assert_eq!(status, StatusCode::OK, "{txt}");
+        assert!(txt.contains("gate_id"));
     }
 
     /// The per-agent MCP secret can ride a header instead of the URL path —

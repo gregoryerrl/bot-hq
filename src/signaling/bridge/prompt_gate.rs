@@ -17,7 +17,36 @@ pub(crate) const BLOCK_REASON: &str = "this session is paused by the user, so th
 pub(crate) const NO_RUNTIME_REASON: &str = "bot-hq has no live runtime for this session, so it cannot \
      confirm the session is not paused; this turn did not start.";
 
+/// What a participant's host action is told while its session is paused
+/// (#216 A3): a tool call, a Tool Gate park, a push's approval. Nothing was
+/// done; a participant cannot release a Pause.
+pub(crate) const PAUSED_ACTION_REFUSAL: &str = "This session is paused by the user. Nothing was done. \
+     End your turn; anything you were told stays in your context for your first turn after Resume.";
+
 impl SignalingBridge {
+    /// Is `session_id` paused (its latch set, the cancel settled or not)?
+    /// `false` when the session has no live runtime: nothing of it runs.
+    pub(crate) async fn session_paused(&self, session_id: &str) -> bool {
+        matches!(self.pause_admission(session_id, false).await, None)
+    }
+
+    /// Admit a host action of `session_id` (#216 A3): `None` while paused —
+    /// refuse it; otherwise the commit fence its writes take effect under
+    /// (EYES 31ada6d1): it holds only while that same Pause generation stands
+    /// unpaused — a Pause, even one already resumed, ends it. `strict` also
+    /// refuses while a cancel settles or a work hold stands (the automatic
+    /// run's own admission). No live runtime: admitted, with no fence.
+    pub(crate) async fn pause_admission(&self, session_id: &str, strict: bool) -> Option<Option<crate::storage::CommitFence>> {
+        let tracker = self.session_activity.lock().await.get(session_id).and_then(|w| w.upgrade());
+        let Some(tracker) = tracker else { return Some(None) };
+        let open = move |t: &crate::core::activity::ActivityTracker| if strict { !t.holds_wakes() } else { !t.is_paused() };
+        if !open(&tracker) {
+            return None;
+        }
+        let generation = tracker.pause_generation();
+        Some(Some(crate::storage::CommitFence::new(move || open(&tracker) && tracker.pause_generation() == generation)))
+    }
+
     /// Decide one prompt for `agent` of `session_id`. `Ok` carries the hook's
     /// JSON answer; there is no `Err`: a session without a live runtime is a
     /// refusal, so the hook fails closed with a reason.

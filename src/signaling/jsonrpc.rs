@@ -164,7 +164,26 @@ pub async fn dispatch(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let mut result = call_tool(&name, args, caller, bridge).await?;
+            // #216 A3: while the caller's session is paused no tool runs —
+            // reads, `halt`, `pass_turn` and `app_control` included, so a
+            // participant cannot release a Pause or act in its stead.
+            // An admitted call's writes take effect under the commit fence:
+            // a Pause while one waits for the database writer stops it there
+            // (EYES 31ada6d1).
+            let Some(fence) = bridge.pause_admission(&caller.session_id, false).await else {
+                tracing::info!(session_id = %caller.session_id, agent = %caller.agent, tool = %name, "tool call refused: the session is paused");
+                let refused = crate::signaling::protocol::ToolCallResult::error(
+                    crate::signaling::bridge::PAUSED_ACTION_REFUSAL,
+                );
+                return Ok(Some(JsonRpcResponse::ok(id, serde_json::to_value(refused).unwrap_or(json!(null)))));
+            };
+            let mut result = match crate::storage::with_commit_fence(fence, Box::pin(call_tool(&name, args, caller, bridge))).await {
+                // Fenced out: the tool's answer, not a protocol error.
+                Err(error) if error.message.contains(crate::storage::COMMIT_FENCE_REFUSAL) => {
+                    crate::signaling::protocol::ToolCallResult::error(crate::storage::COMMIT_FENCE_REFUSAL)
+                }
+                other => other?,
+            };
             if let Some(storage) = bridge.storage_handle().await {
                 match storage.take_gate_result_notices(&caller.session_id, &caller.agent).await {
                     Ok(rows) if !rows.is_empty() => {
@@ -5691,9 +5710,73 @@ mod tests {
         Ok(v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string())
     }
 
+    /// #216 A3: while the caller's session is paused no tool runs — a
+    /// write, `halt` and a read alike answer the pause refusal and leave
+    /// nothing behind; unpaused, the same calls run. Another session's
+    /// caller is not affected.
+    #[tokio::test]
+    async fn every_tool_is_refused_while_the_callers_session_is_paused() {
+        let (bridge, storage) = two_role_session().await;
+        let tracker = crate::core::activity::ActivityTracker::new("s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let count = |table: &'static str| {
+            let storage = storage.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}")).fetch_one(storage.pool()).await.unwrap()
+            }
+        };
+        tracker.set_paused(true);
+        let (docs, messages) = (count("session_documents").await, count("messages").await);
+        for (name, args) in [
+            ("session_doc_write", json!({"slug": "paused-note", "body": "x"})),
+            ("halt", json!({"reason": "r"})),
+            ("session_doc_search", json!({})),
+            ("pass_turn", json!({})),
+        ] {
+            let r = req("tools/call", json!({ "name": name, "arguments": args }), 1);
+            let out = serde_json::to_value(dispatch(r, &caller(), &bridge).await.unwrap().unwrap()).unwrap();
+            assert_eq!(out["result"]["isError"], true, "{name}: {out}");
+            assert_eq!(out["result"]["content"][0]["text"], crate::signaling::bridge::PAUSED_ACTION_REFUSAL, "{name}");
+        }
+        assert_eq!((count("session_documents").await, count("messages").await), (docs, messages), "nothing written");
+        assert!(storage.session_halt("s1").await.unwrap().is_none(), "no halt declared");
+        tracker.set_paused(false);
+        assert!(!tool(&bridge, caller(), "session_doc_write", json!({"slug": "note", "body": "x"})).await.unwrap().contains("paused by the user"));
+        assert_eq!(doc_body(&storage, "note").await.as_deref(), Some("x"), "unpaused, it runs");
+    }
+
+    /// EYES 31ada6d1: a `session_doc_write` admitted while the session ran,
+    /// then kept waiting for the database writer while the user paused, writes
+    /// nothing and says why; after Resume the same call writes.
+    #[tokio::test]
+    async fn a_doc_write_that_waited_for_the_writer_is_refused_by_a_pause_meanwhile() {
+        let db = tempfile::tempdir().unwrap();
+        let (bridge, storage) = two_role_session_on(crate::storage::Storage::file_for_test(db.path()).await).await;
+        let tracker = crate::core::activity::ActivityTracker::new("s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let writer = storage.hold_writer().await;
+        let call = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { tool(&bridge, caller(), "session_doc_write", json!({"slug": "waited", "body": "x"})).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!call.is_finished(), "admitted, it waits for the writer");
+        tracker.set_paused(true);
+        writer.commit().await.unwrap();
+        let said = call.await.unwrap().unwrap();
+        assert!(said.contains(crate::storage::COMMIT_FENCE_REFUSAL), "{said}");
+        assert_eq!(doc_body(&storage, "waited").await, None, "nothing written");
+        tracker.set_paused(false);
+        tool(&bridge, caller(), "session_doc_write", json!({"slug": "waited", "body": "x"})).await.unwrap();
+        assert_eq!(doc_body(&storage, "waited").await.as_deref(), Some("x"), "after Resume it writes");
+    }
+
     async fn two_role_session() -> (Arc<SignalingBridge>, crate::storage::Storage) {
+        two_role_session_on(crate::storage::Storage::memory().await.unwrap()).await
+    }
+
+    async fn two_role_session_on(storage: crate::storage::Storage) -> (Arc<SignalingBridge>, crate::storage::Storage) {
         let bridge = SignalingBridge::new();
-        let storage = crate::storage::Storage::memory().await.unwrap();
         bridge.set_storage(storage.clone()).await;
         storage.create_session("s1", "test", None).await.unwrap();
         storage

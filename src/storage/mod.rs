@@ -30,6 +30,8 @@ pub use application_control::{ControlActor, ControlAudit, CONTROL_GRANT, RELAY_G
 pub use control_events::{AttentionRow, ControlEvent, ControlEventPage, NewControlEvent, ReceiptDecision, Receipted, CONTROL_EVENT_MAX_ROWS, CONTROL_EVENT_PAGE_MAX, CONTROL_EVENT_RETENTION_DAYS, JOURNAL_SESSION};
 pub use control_watches::{condition_event_owner, condition_event_ref, condition_event_session, default_kind_matches, native_event_session, ControlWatch, NewConditionWatch, CONDITION_EVENT_PREFIX, CONDITION_KINDS, ATTENTION_KINDS, DEFAULT_HEALTH_WAKE_DETAIL, MAX_WATCHES_PER_CONTROLLER, NATIVE_EVENT_PREFIX, WAKE_ATTEMPT_LEASE_SECS, WATCHABLE_KINDS};
 mod codex_hook_trust;
+mod commit_fence;
+pub use commit_fence::{commit_fence_holds, with_commit_fence, CommitFence, COMMIT_FENCE_REFUSAL};
 mod control_events;
 mod control_watches;
 mod activity_events;

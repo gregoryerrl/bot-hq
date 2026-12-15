@@ -677,7 +677,7 @@ impl SignalingBridge {
         } else {
             crate::storage::QuestionKind::Choice
         };
-        self.persist_question(
+        if let Err(refused) = self.persist_question(
             &session_id,
             &choice_id,
             &agent,
@@ -687,7 +687,14 @@ impl SignalingBridge {
             supersedes_id,
             command_text.as_deref(),
         )
-        .await;
+        .await
+        {
+            // #216 A3 (EYES 31ada6d1): the session was paused while this park
+            // waited for the database writer. Nothing was written; the
+            // in-memory park goes too, and the caller is told why.
+            self.pending.lock().await.remove(&choice_id);
+            return Err(refused);
+        }
 
         // rc3 **D35** — the user's rule, replacing two earlier regimes:
         //
@@ -760,9 +767,9 @@ impl SignalingBridge {
         options: Option<&[String]>,
         supersedes_id: Option<i64>,
         command_text: Option<&str>,
-    ) {
+    ) -> Result<()> {
         let Some(storage) = self.storage.lock().await.clone() else {
-            return;
+            return Ok(());
         };
         // A typed gate (`prod_read`, `prod_read_configure`) carries its kind
         // from this INSERT — never marked after the card is visible.
@@ -781,8 +788,13 @@ impl SignalingBridge {
             )
             .await
         {
+            // Best-effort, but for the commit fence (#216 A3): a park refused
+            // because its session was paused meanwhile is no park at all.
+            if e.to_string().contains(crate::storage::COMMIT_FENCE_REFUSAL) {
+                return Err(e);
+            }
             tracing::warn!(?e, choice_id, "persist_question failed");
-            return;
+            return Ok(());
         }
         // A gated command's body hash (0084) is recorded HERE — before the
         // card's event goes out — so an approval can never land on a row
@@ -796,6 +808,7 @@ impl SignalingBridge {
             // …and the scripts it runs that are readable now (0096, feedback #55).
             self.record_script_pins(session_id, choice_id, command).await;
         }
+        Ok(())
     }
 
     /// Withdraw a pending question (agent abandons it; no answer will arrive).
@@ -1806,10 +1819,35 @@ impl SignalingBridge {
         // in progress or done — nothing runs twice, and this is not a refusal
         // of the gate, so no refusal is recorded.
         let Ok(_admission) = self.restart_barrier.admit() else { return GateRunOutcome::Unchanged; };
+        // #216 A3: an automatic run is checked against the session's Pause
+        // again AT its claim — the tick's own check came before the policy
+        // reads and the awaits since. Held, it stays queued and runs at the
+        // first tick after Resume. (A run the USER approved runs as approved.)
+        // The check is the claim's own commit fence (EYES 31ada6d1): taken
+        // here, and checked again once the claim holds the database writer.
+        let auto_fence = if matches!(authority, GateRunAuthority::ReviewedAuto { .. }) {
+            match self.pause_admission(session_id, true).await {
+                Some(fence) => fence,
+                None => {
+                    tracing::info!(session_id, choice_id, "automatic publication held at its claim: the session is paused");
+                    return GateRunOutcome::Unchanged;
+                }
+            }
+        } else {
+            None
+        };
         if let Some(storage) = self.storage.lock().await.clone() {
             let claim = match authority {
                 GateRunAuthority::UserApproval => storage.claim_gate_run(choice_id).await,
-                GateRunAuthority::ReviewedAuto { body_row_id } => storage.claim_auto_gate_run(choice_id, body_row_id).await,
+                GateRunAuthority::ReviewedAuto { body_row_id } => {
+                    match crate::storage::with_commit_fence(auto_fence, storage.claim_auto_gate_run(choice_id, body_row_id)).await {
+                        Err(error) if error.to_string().contains(crate::storage::COMMIT_FENCE_REFUSAL) => {
+                            tracing::info!(session_id, choice_id, "automatic publication held at its claim: paused while it waited for the database");
+                            return GateRunOutcome::Unchanged;
+                        }
+                        other => other,
+                    }
+                }
             };
             match claim {
                 Ok(true) => {

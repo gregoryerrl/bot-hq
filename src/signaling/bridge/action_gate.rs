@@ -3418,10 +3418,21 @@ mod tests {
         session: &str,
         repo: &Path,
     ) -> Arc<SignalingBridge> {
+        bridge_on(data_dir, keywords, session, repo, Storage::memory().await.unwrap()).await
+    }
+
+    /// [`bridge_with`] on a given storage (a file database, where a held
+    /// writer blocks writes but not reads).
+    async fn bridge_on(
+        data_dir: &Path,
+        keywords: &[GatedKeyword],
+        session: &str,
+        repo: &Path,
+        storage: Storage,
+    ) -> Arc<SignalingBridge> {
         tool_gate::save(data_dir, keywords).unwrap();
         let log = ViolationsLog::new(data_dir);
         let bridge = SignalingBridge::with_policy(log, data_dir.to_path_buf());
-        let storage = Storage::memory().await.unwrap();
         bridge.set_storage(storage.clone()).await;
         storage
             .create_session(session, "t", Some(&repo.display().to_string()))
@@ -4955,7 +4966,21 @@ mod tests {
         String,
         String,
     ) {
-        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        outward_fixture_on(data, repo, Storage::memory().await.unwrap()).await
+    }
+
+    async fn outward_fixture_on(
+        data: &tempfile::TempDir,
+        repo: &tempfile::TempDir,
+        storage: Storage,
+    ) -> (
+        std::sync::Arc<SignalingBridge>,
+        crate::storage::Storage,
+        i64,
+        String,
+        String,
+    ) {
+        let bridge = bridge_on(data.path(), &[], "s1", repo.path(), storage).await;
         let storage = bridge.storage.lock().await.clone().unwrap();
         storage
             .ensure_session_roster("s1", crate::storage::MAX_SESSION_PARTICIPANTS)
@@ -4975,7 +5000,15 @@ mod tests {
         data: &tempfile::TempDir,
         repo: &tempfile::TempDir,
     ) -> (Arc<SignalingBridge>, crate::storage::Storage, i64, i64, std::path::PathBuf, String) {
-        let (bridge, storage, reviewer, path, body) = outward_fixture(data, repo).await;
+        automatic_publish_fixture_on(data, repo, Storage::memory().await.unwrap()).await
+    }
+
+    async fn automatic_publish_fixture_on(
+        data: &tempfile::TempDir,
+        repo: &tempfile::TempDir,
+        storage: Storage,
+    ) -> (Arc<SignalingBridge>, crate::storage::Storage, i64, i64, std::path::PathBuf, String) {
+        let (bridge, storage, reviewer, path, body) = outward_fixture_on(data, repo, storage).await;
         tool_gate::save(data.path(), &[gk("gh", GateMode::AutoAllow)]).unwrap();
         let marker = repo.path().join("published.txt");
         // A shell-local gh stub: no PATH changes and no network publication.
@@ -5256,6 +5289,68 @@ mod tests {
         assert_eq!(std::fs::read_to_string(marker).unwrap(), body, "duplicate settlement did not execute twice");
         let status = bridge.gate_status("auto-publish").await.unwrap();
         assert!(status.contains("auto_allow") && status.contains("exit 0"), "{status}");
+    }
+
+    /// #216 A3: a reviewed automatic publication is checked against the
+    /// session's Pause again AT its run claim — past the tick's own check —
+    /// and held: nothing runs, the row stays queued, and it runs once the
+    /// session is resumed.
+    #[tokio::test]
+    async fn a_reviewed_auto_publish_is_held_at_its_claim_while_paused() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, reviewer, body_row, marker, body) = automatic_publish_fixture(&data, &repo).await;
+        storage.commit_delivery(reviewer, &[(body_row, None)]).await.unwrap();
+        bridge.settle_queued_outward("s1", reviewer).await;
+        let tracker = crate::core::activity::ActivityTracker::new(
+            "s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()],
+        );
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let row = storage.get_tray_entry("auto-publish").await.unwrap().unwrap();
+        tracker.set_paused(true);
+        assert!(!bridge.execute_reviewed_auto_gate(&row).await, "held at the claim");
+        assert!(!marker.exists(), "nothing ran while paused");
+        let held = storage.get_tray_entry("auto-publish").await.unwrap().unwrap();
+        assert_eq!(held.status, "queued");
+        assert!(held.run_started_at.is_none(), "not claimed");
+        tracker.set_paused(false);
+        assert_eq!(bridge.run_reviewed_auto_publications().await, 1, "it runs after Resume");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), body);
+    }
+
+    /// EYES 31ada6d1: a reviewed automatic publication admitted while the
+    /// session ran, then kept waiting for the database writer while the user
+    /// paused, is refused at its claim — it never runs, stays queued and
+    /// unclaimed, and runs at the first tick after Resume.
+    #[tokio::test]
+    async fn a_reviewed_auto_publish_that_waited_for_the_writer_is_refused_by_a_pause_meanwhile() {
+        let (data, repo, db) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        let file = Storage::file_for_test(db.path()).await;
+        let (bridge, storage, reviewer, body_row, marker, body) = automatic_publish_fixture_on(&data, &repo, file).await;
+        storage.commit_delivery(reviewer, &[(body_row, None)]).await.unwrap();
+        bridge.settle_queued_outward("s1", reviewer).await;
+        let tracker = crate::core::activity::ActivityTracker::new(
+            "s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()],
+        );
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let row = storage.get_tray_entry("auto-publish").await.unwrap().unwrap();
+        let writer = storage.hold_writer().await;
+        let run = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { bridge.execute_reviewed_auto_gate(&row).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!run.is_finished(), "admitted, it waits for the writer");
+        tracker.set_paused(true);
+        writer.commit().await.unwrap();
+        assert!(!run.await.unwrap(), "refused at the claim");
+        assert!(!marker.exists(), "nothing ran");
+        let held = storage.get_tray_entry("auto-publish").await.unwrap().unwrap();
+        assert_eq!(held.status, "queued");
+        assert!(held.run_started_at.is_none(), "not claimed");
+        tracker.set_paused(false);
+        assert_eq!(bridge.run_reviewed_auto_publications().await, 1, "it runs after Resume");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), body);
     }
 
     #[tokio::test]
