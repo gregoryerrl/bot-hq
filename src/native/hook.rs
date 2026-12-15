@@ -202,7 +202,7 @@ pub fn block_reason(follow_up: &FollowUp) -> String {
     // go as written.
     let text = match follow_up.from {
         Sender::User => std::borrow::Cow::Borrowed(follow_up.text.as_str()),
-        _ => crate::policy::secret_scan::redact(&follow_up.text),
+        _ => std::borrow::Cow::Owned(clip_chars(&follow_up.text, usize::MAX)),
     };
     format!("{MARK_OPENS}{} from {from}] {text}", follow_up.tag)
 }
@@ -789,11 +789,11 @@ mod tests {
         assert_eq!(asked.last_message, LastMessage::Given { text: "The key is [redacted: a GitHub access token]. Done.".into(), cut: false });
         assert!(!written.contains("a1B2c3D4"));
         // B4: an assignment canary in the last words, found by its key alone.
-        let canary = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+        let canary = crate::native::canary::CANARY_ASSIGNMENT;
         let (asked, written) = asked_of(&input_with(&format!("Set {canary}\nDone.")));
-        let red = format!("Set {}\nDone.", crate::policy::secret_scan::CANARY_REDACTED);
+        let red = format!("Set {}\nDone.", crate::native::canary::CANARY_REDACTED);
         assert_eq!(asked.last_message, LastMessage::Given { text: red, cut: false });
-        assert!(!written.contains(crate::policy::secret_scan::CANARY_VALUE), "{written}");
+        assert!(!written.contains(crate::native::canary::CANARY_VALUE), "{written}");
     }
 
     /// A message that would make the question too long for the app to read

@@ -2019,9 +2019,9 @@ mod tests {
         let token = token();
         let long = format!("{} {token} and what comes after it", "x".repeat(MESSAGE_BYTES - 12));
         // B4: an assignment canary in a message, found by its key alone.
-        let canary = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+        let canary = crate::native::canary::CANARY_ASSIGNMENT;
         let shown = messages_shown(&[message(1, "user", "queued", &long), message(2, "driver", "queued", &format!("Use {token} here. {canary}"))], false);
-        assert!(!Value::Object(shown.clone()).to_string().contains(crate::policy::secret_scan::CANARY_VALUE), "{shown:?}");
+        assert!(!Value::Object(shown.clone()).to_string().contains(crate::native::canary::CANARY_VALUE), "{shown:?}");
         let list = shown["messages"].as_array().unwrap();
         assert!(free_of(&token, &Value::Object(shown.clone()).to_string()), "{shown:?}");
         assert_eq!((list[0]["text_is_the_start_only"].as_bool(), list[1].get("text_is_the_start_only")), (Some(true), None));
@@ -2173,8 +2173,8 @@ mod tests {
         let held = field(&format!("the key is {token}"), 1_000);
         assert!(!held.cut && held.altered && !held.itself() && held.text.starts_with("the key is [redacted: "), "{held:?}");
         // B4: an assignment canary is taken out too, by its key alone.
-        let held = field(&format!("set {}", crate::policy::secret_scan::CANARY_ASSIGNMENT), 1_000);
-        assert!(held.altered && held.text == format!("set {}", crate::policy::secret_scan::CANARY_REDACTED), "{held:?}");
+        let held = field(&format!("set {}", crate::native::canary::CANARY_ASSIGNMENT), 1_000);
+        assert!(held.altered && held.text == format!("set {}", crate::native::canary::CANARY_REDACTED), "{held:?}");
         // Fifteen bytes of the token lie before the cut.
         let clipped = short(&format!("{}{token} and the rest", "b".repeat(85)), 100);
         assert!(free_of(&token, &clipped) && clipped.ends_with('…') && clipped.starts_with(&"b".repeat(85)), "{clipped}");

@@ -249,7 +249,7 @@ impl Runner {
         let pinned: review::Pinned = serde_json::from_str(&target)?;
         // The reviewer's words, whoever delivers them: never the user's own
         // typing, so redacted even when the user sends them (#217 Part B).
-        let text = crate::policy::secret_scan::redact_string(delivery_text(review, &pinned, &findings));
+        let text = crate::meeting::external::clip_chars(&delivery_text(review, &pinned, &findings), usize::MAX);
         let _one = self.one_at_a_time(task).await;
         // Whoever asked may have lost the word to while this waited.
         crate::native::asked::still().await?;

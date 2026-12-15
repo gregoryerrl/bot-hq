@@ -881,12 +881,12 @@ mod tests {
         let w = World::new();
         let token = token();
         // B4: an assignment canary, found by its key alone.
-        let canary = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+        let canary = crate::native::canary::CANARY_ASSIGNMENT;
         w.write(format!("before\nkey: {token}\n{canary}\nafter\n"));
         let text = text_of(w.read());
         assert!(text.altered && !text.text.contains(&token) && !text.text.contains(&token[..12]), "{}", text.text);
-        assert!(text.text.contains(&format!("\n{}\n", crate::policy::secret_scan::CANARY_REDACTED)), "{}", text.text);
-        assert!(!text.text.contains(crate::policy::secret_scan::CANARY_VALUE), "{}", text.text);
+        assert!(text.text.contains(&format!("\n{}\n", crate::native::canary::CANARY_REDACTED)), "{}", text.text);
+        assert!(!text.text.contains(crate::native::canary::CANARY_VALUE), "{}", text.text);
         assert!(text.text.starts_with("before\n") && text.text.ends_with("\nafter\n"), "{}", text.text);
         assert_eq!(text.revision, revision_of(&text.text));
         assert_eq!(text.bytes, format!("before\nkey: {token}\n{canary}\nafter\n").len() as u64, "the size said is the file's own");

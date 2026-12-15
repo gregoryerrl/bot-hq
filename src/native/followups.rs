@@ -475,7 +475,7 @@ impl FollowUps {
     pub async fn enqueue_within(within: &mut sqlx::SqliteConnection, run_id: i64, text: &str, from: Sender) -> Result<String> {
         let text: std::borrow::Cow<'_, str> = match from {
             Sender::User => text.into(),
-            _ => crate::policy::secret_scan::redact(text),
+            _ => crate::meeting::external::clip_chars(text, usize::MAX).into(),
         };
         let text = text.as_ref();
         ensure!(!text.trim().is_empty(), "a follow-up needs some text");
@@ -633,7 +633,7 @@ impl FollowUps {
         // its text is handed over redacted; the row stays as it is, and the
         // user's own follow-ups go as written.
         if from == Sender::User && row.try_get::<bool, _>("from_review")? {
-            text = crate::policy::secret_scan::redact_string(text);
+            text = crate::meeting::external::clip_chars(&text, usize::MAX);
         }
         let follow_up = FollowUp { tag, from, text };
         Ok(Some(Claimed { follow_up, offer: row.try_get("offers")?, by }))
@@ -1709,7 +1709,7 @@ mod tests {
     /// handed over as written. Stored row and hand-over are read apart.
     #[tokio::test]
     async fn a_controllers_follow_up_is_stored_and_handed_over_redacted_and_the_users_is_not() {
-        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+        use crate::native::canary::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
         for (from, kept) in [(Sender::Driver, false), (Sender::User, true)] {
             let db = NativeDb::memory().await.unwrap();
             let (f, run) = world(&db).await;
@@ -1740,7 +1740,7 @@ mod tests {
     /// handed over as the user wrote it.
     #[tokio::test]
     async fn a_controllers_follow_up_queued_raw_before_the_install_is_handed_over_redacted() {
-        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+        use crate::native::canary::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
         for (from, word) in [(Sender::Driver, "driver"), (Sender::User, "user")] {
             let db = NativeDb::memory().await.unwrap();
             let (f, run) = world(&db).await;
@@ -1775,7 +1775,7 @@ mod tests {
     /// the user wrote, beside it, goes as written.
     #[tokio::test]
     async fn an_older_review_delivery_the_user_sent_is_handed_over_redacted() {
-        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+        use crate::native::canary::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
         let db = NativeDb::memory().await.unwrap();
         let (f, run) = world(&db).await;
         let review_text = format!("Review R7 of abc: 1 finding.\nR7-F1 [P2] the env — .env lines 1–1\n{CANARY_ASSIGNMENT}");

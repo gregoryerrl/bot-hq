@@ -38,3 +38,13 @@ pub mod tools;
 pub mod transcript;
 pub mod view;
 pub mod watch;
+
+/// The synthetic assignment the redaction tests plant (#217 Part B): the
+/// native area's copy of `policy::secret_scan`'s canary, which the border
+/// keeps out of reach. A test beside the original holds the two equal.
+#[cfg(test)]
+pub(crate) mod canary {
+    pub(crate) const CANARY_ASSIGNMENT: &str = "CANARY_DB_PASSWORD=canary-value-0001";
+    pub(crate) const CANARY_VALUE: &str = "canary-value-0001";
+    pub(crate) const CANARY_REDACTED: &str = "CANARY_DB_PASSWORD=[redacted: assigned secret]";
+}

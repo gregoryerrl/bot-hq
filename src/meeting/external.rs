@@ -221,6 +221,14 @@ pub fn clip_chars(text: &str, max: usize) -> String {
     format!("{}… [cut at {max} characters]", redacted.chars().take(max).collect::<String>())
 }
 
+/// A JSON value redacted by key at any depth and as text (#217 Part B):
+/// `policy::secret_scan::redact_json`, here so that the native area, whose
+/// border keeps the policy module out of reach, redacts a decoded value the
+/// way `clip_chars` lets it redact a text. Borrowed when nothing was taken out.
+pub fn redact_json(value: &Value) -> std::borrow::Cow<'_, Value> {
+    crate::policy::secret_scan::redact_json(value)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

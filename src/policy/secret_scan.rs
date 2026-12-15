@@ -515,6 +515,18 @@ pub(crate) const CANARY_REDACTED: &str = "CANARY_DB_PASSWORD=[redacted: assigned
 
 #[cfg(test)]
 mod tests {
+    /// The native area keeps its own copy of the canary (its border keeps
+    /// this module out of reach); the copy is this one.
+    #[test]
+    fn the_native_areas_canary_is_this_one() {
+        use crate::native::canary;
+        assert_eq!(
+            (canary::CANARY_ASSIGNMENT, canary::CANARY_VALUE, canary::CANARY_REDACTED),
+            (super::CANARY_ASSIGNMENT, super::CANARY_VALUE, super::CANARY_REDACTED)
+        );
+        assert_eq!(super::redact_string(super::CANARY_ASSIGNMENT.to_string()), super::CANARY_REDACTED);
+    }
+
     /// B4 (#217): **the redaction doors, pinned.** Every production call of a
     /// redacting function — `redact`, `redact_string`, `redact_json`,
     /// `redact_counting`, `find_redactable`, and `meeting::external::
@@ -579,7 +591,7 @@ mod tests {
             ("core/participant_runtime.rs", 1),
             ("core/pump.rs", 3),
             ("meeting/caption.rs", 1),
-            ("meeting/external.rs", 2),
+            ("meeting/external.rs", 3),
             ("meeting/github.rs", 19),
             ("meeting/history.rs", 5),
             ("meeting/notes.rs", 2),

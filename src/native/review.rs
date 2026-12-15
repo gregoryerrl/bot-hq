@@ -838,7 +838,7 @@ pub fn validate(review: i64, raw: &str, manifest: &Manifest, prior: &[Prior]) ->
     // never the text, and a shape error can quote only the redacted value.
     let value: serde_json::Value =
         serde_json::from_str(raw.trim()).map_err(|e| format!("the answer is not the object asked for: {e}"))?;
-    let value = crate::policy::secret_scan::redact_json(&value).into_owned();
+    let value = crate::meeting::external::redact_json(&value).into_owned();
     let answer: Answer = serde_json::from_value(value).map_err(|e| format!("the answer is not the object asked for: {e}"))?;
     for (what, text) in [("summary", &answer.summary), ("coverage", &answer.coverage)] {
         if text.len() > TEXT_MOST {
@@ -924,7 +924,7 @@ pub fn request_sha256(project: &str, target: &Target, model_id: &str, effort: Op
 /// reply when nothing was taken out; anything else is redacted as text.
 fn safe_reply(raw: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(raw.trim()) {
-        Ok(value) => match crate::policy::secret_scan::redact_json(&value) {
+        Ok(value) => match crate::meeting::external::redact_json(&value) {
             std::borrow::Cow::Borrowed(_) => raw.to_string(),
             std::borrow::Cow::Owned(redacted) => redacted.to_string(),
         },
