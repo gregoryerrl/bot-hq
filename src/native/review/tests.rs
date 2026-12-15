@@ -678,32 +678,76 @@ async fn a_review_accepted_by_a_call_cancelled_at_any_point_is_never_left_queued
     let db = NativeDb::open(&dir.path().join("native/native.db")).await.unwrap();
     let reviews = Arc::new(Reviews { db: db.clone(), daemons: b.fake.clone(), root: b.reviews.root.clone(), every: Duration::from_millis(20), tell: None });
     let pinned = pin(&b.db, &b.repo, "pilot", &b.request("x").target).await.unwrap();
-    for n in 0..24 {
-        let (reviews, request, pinned) = (reviews.clone(), b.request(&format!("c{n}")), pinned.clone());
-        let call = tokio::spawn(async move {
-            let taken = reviews.accept(&request, &pinned, "h").await;
-            // Cancelled before the answer is used: the guard it carries goes with it.
-            std::future::pending::<()>().await;
-            drop(taken);
-        });
-        // Cancelled at a moment of its own each time: before the lookup, during it, during the
-        // write, after the write and before its answer is read, after that.
-        tokio::time::sleep(Duration::from_micros(500 * n)).await;
-        call.abort();
-        let _ = call.await;
-    }
-    let left = || async { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM reviews WHERE ended_at IS NULL").fetch_one(db.pool()).await.unwrap() };
-    for _ in 0..100 {
-        if left().await == 0 {
-            break;
+    // The second round's writes are held back until every call is cancelled, as a starved
+    // machine holds them back: each lands after its caller is gone.
+    for (round, writes_held) in [("c", false), ("late", true)] {
+        let requests: Vec<Request> = (0..24).map(|n| b.request(&format!("{round}{n}"))).collect();
+        let (reviews, pinned, their_db) = (reviews.clone(), pinned.clone(), db.clone());
+        let calls = std::thread::spawn(move || cancelled_calls(reviews, pinned, requests, their_db, writes_held));
+        if let Err(failed) = tokio::task::spawn_blocking(move || calls.join()).await.unwrap() {
+            std::panic::resume_unwind(failed);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let count = |sql: &str| {
+            let sql = sql.replace("{round}", round);
+            let db = db.clone();
+            async move { sqlx::query_scalar::<_, i64>(&sql).fetch_one(db.pool()).await.unwrap() }
+        };
+        // Nothing the calls set going is left, so nothing can settle a review from now on.
+        assert_eq!(count("SELECT COUNT(*) FROM reviews WHERE ended_at IS NULL").await, 0, "an accepted review was left open with nothing to settle it ({round})");
+        let written = count("SELECT COUNT(*) FROM reviews WHERE request_id LIKE '{round}%'").await;
+        let settled = count("SELECT COUNT(*) FROM reviews WHERE request_id LIKE '{round}%' AND because = 'dispatch_lost'").await;
+        assert_eq!(written, settled, "every review written was settled ({round})");
+        assert!(written > 0, "no cancellation came after the write: the case was not reached ({round})");
     }
-    assert_eq!(left().await, 0, "an accepted review was left open with nothing to settle it");
-    let written: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reviews").fetch_one(db.pool()).await.unwrap();
-    let settled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reviews WHERE because = 'dispatch_lost'").fetch_one(db.pool()).await.unwrap();
-    assert_eq!(written, settled, "every review written was settled");
-    assert!(written > 0, "no cancellation came after the write: the case was not reached");
+}
+
+/// Make each request with a call to [`Reviews::accept`] that is cancelled
+/// at a moment of its own, on a runtime of their own, and return once
+/// nothing they set going is left on it: no write, no guard's settling, no
+/// connection on its way back to the pool. A count of open reviews taken
+/// any sooner can read zero before a write that is still to come (feedback
+/// #209).
+fn cancelled_calls(reviews: Arc<Reviews>, pinned: Pinned, requests: Vec<Request>, db: NativeDb, writes_held: bool) {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async move {
+        let held = match writes_held {
+            true => {
+                let mut held = db.begin_writing().await.unwrap();
+                sqlx::query("UPDATE reviews SET state = state WHERE 0").execute(&mut *held).await.unwrap();
+                Some(held)
+            }
+            false => None,
+        };
+        for (n, request) in (0u64..).zip(requests) {
+            let (reviews, pinned) = (reviews.clone(), pinned.clone());
+            let call = tokio::spawn(async move {
+                let taken = reviews.accept(&request, &pinned, "h").await;
+                // Cancelled before the answer is used: the guard it carries goes with it.
+                std::future::pending::<()>().await;
+                drop(taken);
+            });
+            // Cancelled at a moment of its own each time: before the lookup, during it, during the
+            // write, after the write and before its answer is read, after that.
+            tokio::time::sleep(Duration::from_micros(500 * n)).await;
+            call.abort();
+            let _ = call.await;
+        }
+        if let Some(held) = held {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                held.commit().await.unwrap();
+            });
+        }
+        let limit = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let alive = tokio::runtime::Handle::current().metrics().num_alive_tasks();
+            if alive == 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < limit, "{alive} task(s) the cancelled calls set going still ran after 60 s");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
 }
 
 #[tokio::test]
