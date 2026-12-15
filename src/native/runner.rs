@@ -8502,6 +8502,13 @@ mod tests {
         assert_eq!(runner.review_start(&project, ask("q2", "builder"), Actor::Controller).await.unwrap().unwrap_err().0, "review_unknown_rev");
         git(&clone, &["update-ref", &format!("refs/heads/{branch}"), committed.hash.as_deref().unwrap()]);
 
+        // #217 Part B (EYES `5e029b19`): findings stored before their text
+        // was redacted (a row of an earlier build) are redacted at the
+        // delivery, in the stored follow-up and in what the worker is sent.
+        let mut stored: Vec<serde_json::Value> = serde_json::from_str(&w.one::<String>(&format!("SELECT findings FROM reviews WHERE id = {review}")).await).unwrap();
+        stored[0]["evidence"] = json!(format!("the env file holds\n{}", crate::policy::secret_scan::CANARY_ASSIGNMENT));
+        sqlx::query("UPDATE reviews SET findings = ? WHERE id = ?").bind(serde_json::to_string(&stored).unwrap()).bind(review).execute(w.db.pool()).await.unwrap();
+
         // Delivered once, whichever of two calls at once gets there; a retry names where it went.
         assert_eq!(runner.review_deliver(&project, review, w.task, run + 1, Actor::Controller).await.unwrap().unwrap_err().0, "review_no_run");
         let (one, two) = tokio::join!(runner.review_deliver(&project, review, w.task, run, Actor::Controller), runner.review_deliver(&project, review, w.task, run, Actor::Controller));
@@ -8514,6 +8521,11 @@ mod tests {
         };
         let text = w.one::<String>(&format!("SELECT text FROM follow_ups WHERE tag = '{tag}'")).await;
         assert!(text.contains(&format!("R{review}-F1 [P2] two — work.txt (head side) lines 2–2")) && text.contains("no merge or publication authority"), "{text}");
+        assert!(!text.contains(crate::policy::secret_scan::CANARY_VALUE) && text.contains(crate::policy::secret_scan::CANARY_REDACTED), "{text}");
+        let sent: Vec<String> = daemons.daemon.with(|s| s.calls.iter().filter(|(m, _)| m == "turn/start").map(|(_, p)| p.to_string()).collect());
+        let delivered: Vec<&String> = sent.iter().filter(|p| p.contains(&format!("R{review}-F1"))).collect();
+        assert_eq!(delivered.len(), 1, "the review went to the worker once: {sent:?}");
+        assert!(!delivered[0].contains(crate::policy::secret_scan::CANARY_VALUE) && delivered[0].contains("CANARY_DB_PASSWORD=[redacted: assigned secret]"), "{}", delivered[0]);
         assert_eq!(w.one::<i64>(&format!("SELECT COUNT(*) FROM follow_ups WHERE text LIKE 'Review R{review} %'")).await, 1);
         let again = runner.review_deliver(&project, review, w.task, run, Actor::Controller).await.unwrap().unwrap_err();
         assert!(again.0 == "review_delivered" && again.1.contains(&tag), "{again:?}");

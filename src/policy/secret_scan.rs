@@ -528,9 +528,9 @@ mod tests {
     /// plugin's text, a library push's words, a relayed peer message, a
     /// task's report, last words, messages and fields, review on call).
     /// Kept verbatim on purpose: what the user types (`post_to_channel_
-    /// verbatim`), a gated command's text, and a follow-up's text in the
-    /// planner — a direction must reach the task as written; it is redacted
-    /// where it is shown back (`native::tools`).
+    /// verbatim`) and a follow-up the user typed for a task (a controller's
+    /// or a review's is stored and handed over redacted: `native::
+    /// followups`), and a gated command's text.
     #[test]
     fn every_redaction_door_is_named_here() {
         fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut std::collections::BTreeMap<String, usize>) {
@@ -589,9 +589,11 @@ mod tests {
             ("meeting/web.rs", 5),
             ("native/checkout.rs", 1),
             ("native/checkout/commit.rs", 1),
+            ("native/followups.rs", 1),
             ("native/hook.rs", 1),
             ("native/report.rs", 2),
             ("native/review.rs", 3),
+            ("native/runner/review.rs", 1),
             ("native/tasks.rs", 1),
             ("native/tools.rs", 3),
             ("native/transcript.rs", 1),

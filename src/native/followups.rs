@@ -467,7 +467,17 @@ impl FollowUps {
     /// [`Self::enqueue`], as a part of the caller's change: what else the
     /// caller writes there (a review's delivery) is kept with the message or
     /// lost with it.
+    ///
+    /// #217 Part B: a message the user did not type — a controller's, a
+    /// Driver's — is stored redacted, and so is what the session is handed,
+    /// which is read from the stored row. What the user typed is kept as
+    /// written, as in the channel (`post_to_channel_verbatim`).
     pub async fn enqueue_within(within: &mut sqlx::SqliteConnection, run_id: i64, text: &str, from: Sender) -> Result<String> {
+        let text: std::borrow::Cow<'_, str> = match from {
+            Sender::User => text.into(),
+            _ => crate::policy::secret_scan::redact(text),
+        };
+        let text = text.as_ref();
         ensure!(!text.trim().is_empty(), "a follow-up needs some text");
         ensure!(!text.contains('\0'), "a follow-up cannot hold a NUL character");
         ensure!(text.len() <= MAX_TEXT_BYTES, "a follow-up is at most {MAX_TEXT_BYTES} bytes; this one is {}", text.len());
@@ -1674,6 +1684,36 @@ mod tests {
             assert_eq!(f.at_turn_end(&not_the_runs).await.unwrap(), AtTurnEnd::NotTheRuns);
         }
         assert_eq!(counted().await.0, 3);
+    }
+
+    /// #217 Part B (EYES `5e029b19`): a follow-up the user did not type — a
+    /// controller's — is stored redacted, and the session is handed the
+    /// redacted text at its turn's end; what the user typed is stored and
+    /// handed over as written. Stored row and hand-over are read apart.
+    #[tokio::test]
+    async fn a_controllers_follow_up_is_stored_and_handed_over_redacted_and_the_users_is_not() {
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+        for (from, kept) in [(Sender::Driver, false), (Sender::User, true)] {
+            let db = NativeDb::memory().await.unwrap();
+            let (f, run) = world(&db).await;
+            let text = format!("Deploy with\n{CANARY_ASSIGNMENT}\nthen report.");
+            let tag = f.enqueue(run, &text, from).await.unwrap();
+            let stored: String = sqlx::query_scalar("SELECT text FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(db.pool()).await.unwrap();
+            let AtTurnEnd::Claimed(claimed) = f.at_turn_end(&question(run, SESSION)).await.unwrap() else {
+                panic!("{from:?}: the message was not handed over");
+            };
+            let handed = crate::native::hook::block_reason(&claimed.follow_up);
+            if kept {
+                assert_eq!(stored, text, "the user's own words are kept");
+                assert_eq!(claimed.follow_up.text, text);
+                assert!(handed.ends_with(&text), "{handed}");
+            } else {
+                let red = format!("Deploy with\n{CANARY_REDACTED}\nthen report.");
+                assert_eq!(stored, red, "{from:?}: stored redacted");
+                assert_eq!(claimed.follow_up.text, red, "{from:?}: handed over redacted");
+                assert!(!handed.contains(CANARY_VALUE) && handed.ends_with(&red), "{handed}");
+            }
+        }
     }
 
     /// A turn end that is counted leaves a receipt: its run, the prompt the
