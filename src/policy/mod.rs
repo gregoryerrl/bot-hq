@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub mod assigned_secrets;
 pub mod audit;
 #[cfg(unix)]
 pub(crate) mod command_run;
