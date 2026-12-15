@@ -604,7 +604,10 @@ impl FollowUps {
                              AND {CONTINUE_STILL_MEANT}
                            ORDER BY COALESCE(f.in_place_of, f.id), f.id LIMIT 1)
                 AND state = 'queued'
-          RETURNING tag, text, from_actor, by_bot_hq, offers, in_place_of"
+          RETURNING tag, text, from_actor, by_bot_hq, offers,
+                    EXISTS (SELECT 1 FROM reviews v
+                             WHERE v.delivery_follow_up = follow_ups.tag
+                                OR v.delivery_follow_up = (SELECT p.tag FROM follow_ups p WHERE p.id = follow_ups.in_place_of)) AS from_review"
         );
         let row = sqlx::query(&taking)
         .bind(route.as_str())
@@ -625,22 +628,12 @@ impl FollowUps {
         // it under the deliverer's sender — the user's, when the user sent
         // it — and stored it raw. Recognised by the review's own receipt (on
         // this message, or on the first one it was sent again in place of),
+        // read by the claiming statement itself (EYES `97165930`: a lookup after
+        // the claim could fail and leave the message claimed and unsent),
         // its text is handed over redacted; the row stays as it is, and the
         // user's own follow-ups go as written.
-        if from == Sender::User {
-            let first: Option<i64> = row.try_get("in_place_of")?;
-            let review: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM reviews WHERE delivery_follow_up = ?1
-                                   OR delivery_follow_up = (SELECT tag FROM follow_ups WHERE id = ?2))",
-            )
-            .bind(&tag)
-            .bind(first)
-            .fetch_one(self.db.pool())
-            .await
-            .context("asking whether a follow-up is a review's delivery")?;
-            if review {
-                text = crate::policy::secret_scan::redact_string(text);
-            }
+        if from == Sender::User && row.try_get::<bool, _>("from_review")? {
+            text = crate::policy::secret_scan::redact_string(text);
         }
         let follow_up = FollowUp { tag, from, text };
         Ok(Some(Claimed { follow_up, offer: row.try_get("offers")?, by }))
@@ -1822,6 +1815,22 @@ mod tests {
         // No row was rewritten.
         let texts: Vec<String> = sqlx::query_scalar("SELECT text FROM follow_ups ORDER BY id").fetch_all(db.pool()).await.unwrap();
         assert_eq!(texts, [review_text.clone(), review_text, mine]);
+    }
+
+    /// EYES `97165930`: the review's receipt is read by the claiming
+    /// statement itself, so a claim either says where its message came from
+    /// or did not take it: when that reading fails, the message stays queued,
+    /// never claimed with nothing sent.
+    #[tokio::test]
+    async fn a_claim_that_cannot_read_the_reviews_receipt_takes_nothing() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let tag = f.enqueue(run, "Read this.", Sender::User).await.unwrap();
+        sqlx::query("DROP TABLE review_outbox").execute(db.pool()).await.unwrap();
+        sqlx::query("DROP TABLE reviews").execute(db.pool()).await.unwrap();
+        assert!(f.claim(run, Route::Resume).await.is_err(), "the claim could not read the receipt");
+        let state: String = sqlx::query_scalar("SELECT state FROM follow_ups WHERE tag = ?").bind(&tag).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(state, "queued", "nothing was claimed");
     }
 
     /// A turn end that is counted leaves a receipt: its run, the prompt the
