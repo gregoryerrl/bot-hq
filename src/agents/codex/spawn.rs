@@ -726,6 +726,10 @@ impl Driver {
         // stray stop names it — and its completion ends it in the pump.
         let mut foreign_turn: Option<String> = None;
         let mut queued: Vec<String> = Vec::new();
+        // The handoff a refused `thread/inject_items` could not put back: it
+        // goes in front of the next page a turn starts with, and never starts
+        // a turn by itself (it is not a page the ring dealt).
+        let mut handoff: Option<String> = None;
         // The newest ring turn among the pages the running provider turn
         // carries, and among the queued pages (`None`: no numbered page).
         let mut active_epoch: Option<u64> = None;
@@ -803,7 +807,7 @@ impl Driver {
                         None => {
                             queued.push(text);
                             queued_epoch = queued_epoch.max(page_epoch);
-                            match self.start_queued(&mut queued).await {
+                            match self.start_queued(&mut queued, &mut handoff).await {
                                 Ok(turn_id) => {
                                     turns.accepted();
                                     started = false;
@@ -969,7 +973,7 @@ impl Driver {
                                 }
                                 Err(e) => {
                                     warn!(agent = %self.agent_name, %e, "thread/inject_items failed; the handoff rides the next page");
-                                    queued.insert(0, text);
+                                    handoff = Some(text);
                                 }
                             }
                         }
@@ -1039,7 +1043,7 @@ impl Driver {
                                     if event_tx.send(AgentEvent::EndedTurnEpoch(ended)).await.is_err() { return; }
                                     if event_tx.send(ev.clone()).await.is_err() { return; }
                                 }
-                                match self.start_queued(&mut queued).await {
+                                match self.start_queued(&mut queued, &mut handoff).await {
                                     Ok(turn_id) => {
                                         turns.accepted();
                                         started = false;
@@ -1083,10 +1087,13 @@ impl Driver {
 
     /// Start a turn with everything queued, oldest first. On success the
     /// queue is empty; on failure it is untouched (nothing is lost).
-    async fn start_queued(&self, queued: &mut Vec<String>) -> Result<String> {
-        let text = queued.join(crate::storage::WIRE_JOIN);
+    /// A handoff the injection could not put back goes in front of them,
+    /// and is spent with them.
+    async fn start_queued(&self, queued: &mut Vec<String>, handoff: &mut Option<String>) -> Result<String> {
+        let text = handoff.iter().chain(queued.iter()).map(String::as_str).collect::<Vec<_>>().join(crate::storage::WIRE_JOIN);
         let turn_id = self.start_turn(&text).await?;
         queued.clear();
+        *handoff = None;
         Ok(turn_id)
     }
 
@@ -1744,6 +1751,40 @@ mod tests {
         assert!(matches!(next_event(&mut h).await, AgentEvent::HandoffInjected { has_doc: true }));
         h.fake.write(json!({"method": "thread/compacted", "params": {"threadId": "thr", "turnId": "t0"}})).await;
         h.fake.silent_for(std::time::Duration::from_millis(300)).await;
+    }
+
+    /// A handoff whose injection was refused never starts a turn by itself:
+    /// the turn in flight ends and is reported with nothing started after it;
+    /// the next page the ring deals carries the handoff in front.
+    #[tokio::test]
+    async fn a_handoff_that_could_not_be_put_back_waits_for_a_dealt_page() {
+        let data = tempfile::tempdir().unwrap();
+        let local = crate::paths::Paths::for_data_dir(data.path().to_path_buf()).local_dir;
+        let dir = crate::agents::handoff::dir_under(&local);
+        let path = crate::agents::handoff::file_path(&dir, "s-test", "eyes").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, crate::agents::handoff::render("s-test", "eyes", Some(("WAITING HANDOFF", "2020-01-01T00:00:00.000Z")))).unwrap();
+        DATA_DIR.with(|d| *d.borrow_mut() = Some(data.path().to_path_buf()));
+        let mut h = harness();
+        DATA_DIR.with(|d| *d.borrow_mut() = None);
+        h.input.send(OutgoingUserMessage::text("page one")).await.unwrap();
+        h.fake.hooks_armed().await;
+        let start = h.fake.read().await;
+        h.fake.answer(&start, json!({"turn": {"id": "t1", "status": "inProgress"}})).await;
+        h.fake.write(json!({"method": "item/completed", "params": {"threadId": "thr", "turnId": "t1", "item": {"type": "contextCompaction", "id": "k"}}})).await;
+        let inject = h.fake.read().await;
+        assert_eq!(inject["method"], "thread/inject_items");
+        h.fake.write(json!({"id": inject["id"], "error": {"code": -32600, "message": "no"}})).await;
+        assert!(matches!(next_event(&mut h).await, AgentEvent::Compacted { .. }));
+        h.fake.turn_interrupted("t1").await;
+        assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { .. }), "the turn's end is reported");
+        h.fake.silent_for(std::time::Duration::from_millis(300)).await;
+        h.input.send(OutgoingUserMessage::text("page two")).await.unwrap();
+        h.fake.hooks_armed().await;
+        let next = h.fake.read().await;
+        assert_eq!(next["method"], "turn/start");
+        let text = next["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(text.contains("WAITING HANDOFF") && text.ends_with("page two"), "{text}");
     }
 
     async fn next_event(h: &mut Harness) -> AgentEvent {
