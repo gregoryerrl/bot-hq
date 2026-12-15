@@ -59,7 +59,9 @@ jobs:
     # A hung test must fail the job, not hold a runner for the six-hour
     # default. From the jobs' durations in 29 runs (December 3-14, 2026):
     # ubuntu at most 18.4 min green (36.9 on one red run), macOS at most 43.2.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 50 || 40 }}
+    # macOS then took 47.9 min of its 50 on December 15 (main at a614502), so
+    # it has 75: room for a loaded runner without holding one for hours.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 75 || 40 }}
     strategy:
       fail-fast: false
       matrix:
