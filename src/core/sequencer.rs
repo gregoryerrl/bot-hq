@@ -5358,13 +5358,21 @@ async fn deliver_backlog(
             (0, Some(bridge)) => bridge.turn_digest(&deps.session_id, &to.slug, to.id).await,
             _ => None,
         };
-        // The prompt gate (#216) recognises this page by its text when the
-        // participant's hook asks — recorded BEFORE the write, so the hook it
-        // triggers cannot race ahead of the record.
-        if let Some(activity) = deps.activity.as_ref() {
-            let text = crate::agents::spawn::turn_page_text(digest.as_ref().map(|d| d.text.as_str()), &receipts);
-            activity.prompt_gate.record_dealt(&to.slug, epoch, &text);
-        }
+        // The prompt gate (#216) recognises this page by the id its first
+        // line carries when the participant's hook asks, and accepts it when
+        // the runtime echoes that id — recorded BEFORE the write, so the hook
+        // it triggers cannot race ahead of the record. Only a runtime whose
+        // hook asks gets the line.
+        let page_id = deps
+            .activity
+            .as_ref()
+            .filter(|activity| activity.prompt_gate.gated(&to.slug))
+            .map(|activity| {
+                let id = uuid::Uuid::new_v4();
+                let text = crate::agents::spawn::turn_page_text(Some(&id), digest.as_ref().map(|d| d.text.as_str()), &receipts);
+                activity.prompt_gate.record_dealt(&to.slug, epoch, &id.to_string(), &text);
+                id
+            });
         let mut landed: Vec<(i64, Option<&str>)> = Vec::with_capacity(total);
         let mut stop: Option<Stop> = None;
         // ONE write for the whole page, retried until it lands or a command
@@ -5458,7 +5466,7 @@ async fn deliver_backlog(
                 },
                 landed_ok = input.deliver_turn_page(
                     digest.as_ref().map(|d| d.text.as_str()), &receipts,
-                    Some(crate::agents::spawn::PageEpoch { number: epoch, cell: deps.epochs.get(&to.id).map(Arc::as_ref) }),
+                    Some(crate::agents::spawn::PageEpoch { number: epoch, cell: deps.epochs.get(&to.id).map(Arc::as_ref), id: page_id }),
                 ) => {
                     if !landed_ok {
                         stop = Some(Stop::Unreachable);
@@ -7697,7 +7705,7 @@ mod tests {
             match case {
                 "paused-since" => { activity.set_paused(true); activity.set_paused(false); }
                 "paused-now" => activity.set_paused(true),
-                "newer-deal" => activity.prompt_gate.record_dealt("worker", 4, "page"),
+                "newer-deal" => activity.prompt_gate.record_dealt("worker", 4, "p4", "page"),
                 _ => {}
             }
             let (tx, rx) = mpsc::channel(8);

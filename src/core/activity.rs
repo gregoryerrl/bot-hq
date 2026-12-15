@@ -202,6 +202,10 @@ impl ActivityTracker {
         bridge: Arc<SignalingBridge>,
         slugs: Vec<String>,
     ) -> Arc<Self> {
+        let session_id = session_id.into();
+        // A new tracker is a new set of runtimes: a stop mark a previous one of
+        // this session left (#216) does not carry over to them.
+        crate::agents::spawn::continue_groups(&session_id);
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 busy: HashMap::new(),
@@ -216,7 +220,7 @@ impl ActivityTracker {
             work_hold: AtomicBool::new(false),
             idled_since_cancel: AtomicBool::new(false),
             bridge,
-            session_id: session_id.into(),
+            session_id,
             slugs: Mutex::new(slugs),
             prompt_gate: Default::default(),
         })
@@ -298,7 +302,42 @@ impl ActivityTracker {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if paused { self.pause_generation.fetch_add(1, Ordering::AcqRel); }
         self.paused.store(paused, Ordering::Release);
+        if !paused {
+            // Under the same lock as the latch, so a stop decided against a
+            // Pause can never land after the Resume that ended it.
+            let continued = crate::agents::spawn::continue_groups(&self.session_id);
+            if continued > 0 {
+                tracing::info!(session_id = %self.session_id, continued, "resume: continued the processes a Pause stopped");
+            }
+        }
         self.recompute_locked(&mut g, false);
+    }
+
+    /// **The process-level Pause** (#216, EYES 84548bd0). Stops — `SIGSTOP`
+    /// on the process group — every Claude Code participant the prompt gate
+    /// is not known to guard ([`PromptGate::armed`]: its hook never asked, or
+    /// a dealt page reached the conversation without it asking), so a turn
+    /// its runtime starts by itself cannot reach a model while paused. Only
+    /// while the latch is set, checked under its lock; [`set_paused`]`(false)`
+    /// continues them. Returns each participant it acted on, and whether a
+    /// process was stopped (`None`: none running; marked, so one that starts
+    /// is stopped as it does).
+    ///
+    /// [`PromptGate::armed`]: crate::core::prompt_gate::PromptGate::armed
+    /// [`set_paused`]: Self::set_paused
+    pub fn stop_unguarded(&self) -> Vec<(String, Option<bool>)> {
+        let _g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.paused.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.prompt_gate
+            .unguarded()
+            .into_iter()
+            .map(|slug| {
+                let stopped = crate::agents::spawn::stop_group(&self.session_id, &slug);
+                (slug, stopped)
+            })
+            .collect()
     }
 
     pub(crate) fn pause_generation(&self) -> u64 {
@@ -577,6 +616,84 @@ mod tests {
     }
     use super::*;
     use crate::signaling::SignalingEvent;
+
+    /// #216, EYES 84548bd0: the process-level Pause. A Claude Code runtime
+    /// the prompt gate does not guard is stopped (`SIGSTOP` on its group)
+    /// only while paused, nothing it runs advances while stopped — measured
+    /// on a stand-in process that writes a tick every 20 ms, as a model call
+    /// would be a write — a runtime that registers while its participant is
+    /// stopped is stopped at once, an armed runtime is left alone, and Resume
+    /// continues every one.
+    #[cfg(unix)]
+    #[test]
+    fn a_pause_stops_an_unguarded_runtime_at_the_process_until_resume() {
+        use crate::agents::spawn::{group_of, group_stopped, register_group, unregister_group};
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ticker = |name: &str| {
+            let out = dir.path().join(name);
+            let child = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("while :; do echo t >> '{}'; sleep 0.02; done", out.display()))
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            (child, out)
+        };
+        let ticks = |path: &std::path::Path| std::fs::read_to_string(path).map(|s| s.lines().count()).unwrap_or(0);
+        let settle = || std::thread::sleep(std::time::Duration::from_millis(150));
+        let state = |pid: u32| {
+            let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let session = format!("s-freeze-{}", std::process::id());
+        let t = ActivityTracker::new(session.clone(), Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into(), "eyes".into()]);
+        t.prompt_gate.set_gated("hands", true);
+        t.prompt_gate.set_gated("eyes", true);
+        t.prompt_gate.decide("eyes", "boot", false); // eyes' hook asked: armed
+        let (mut hands, hands_out) = ticker("hands");
+        let (mut eyes, eyes_out) = ticker("eyes");
+        register_group(&session, "hands", hands.id());
+        register_group(&session, "eyes", eyes.id());
+        settle();
+        // Not paused: nothing is stopped.
+        assert!(t.stop_unguarded().is_empty());
+        t.set_paused(true);
+        assert_eq!(t.stop_unguarded(), vec![("hands".to_string(), Some(true))]);
+        assert!(group_stopped(&session, "hands") && !group_stopped(&session, "eyes"));
+        settle();
+        assert!(state(hands.id()).starts_with('T'), "{}", state(hands.id()));
+        let frozen_at = ticks(&hands_out);
+        let eyes_at = ticks(&eyes_out);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(ticks(&hands_out), frozen_at, "nothing runs while stopped");
+        assert!(ticks(&eyes_out) > eyes_at, "the armed runtime is not stopped");
+        // A runtime that starts for the stopped participant meanwhile (the
+        // supervisor's retry) is stopped as it registers.
+        let (mut retry, retry_out) = ticker("retry");
+        register_group(&session, "hands", retry.id());
+        settle();
+        let retry_at = ticks(&retry_out);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(ticks(&retry_out), retry_at, "the retry is stopped too");
+        assert_eq!(group_of(&session, "hands"), Some(retry.id()));
+        // Resume continues the stopped one and clears the marks.
+        t.set_paused(false);
+        settle();
+        let resumed_at = ticks(&retry_out);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(ticks(&retry_out) > resumed_at, "continued at Resume");
+        assert!(!group_stopped(&session, "hands"));
+        // The first process was replaced in the registry; continue it by hand
+        // before cleaning up, as its group is no longer the participant's.
+        unsafe { libc::kill(-(hands.id() as i32), libc::SIGCONT); }
+        for child in [&mut hands, &mut eyes, &mut retry] {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+            let _ = child.wait();
+        }
+        unregister_group(&session, "hands", retry.id());
+        unregister_group(&session, "eyes", eyes.id());
+    }
 
     #[test]
     fn a_stale_completion_cannot_clear_a_newer_generations_busy_mark() {

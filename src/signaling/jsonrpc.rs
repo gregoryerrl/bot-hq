@@ -5623,8 +5623,9 @@ mod tests {
         let other = ask(hands.clone(), "<task-notification>y</task-notification>").await.unwrap();
         assert!(other["context"].is_null(), "{other}");
         // The dealt page carries both held prompts.
-        tracker.prompt_gate.record_dealt("hands", 4, "[user · 10:00] resume");
-        let dealt = ask(hands.clone(), "[user · 10:00] resume").await.unwrap();
+        let page = format!("{}[user · 10:00] resume", crate::core::prompt_gate::page_line("p4"));
+        tracker.prompt_gate.record_dealt("hands", 4, "p4", &page);
+        let dealt = ask(hands.clone(), &page).await.unwrap();
         let ctx = dealt["context"].as_str().expect("held prompts come back");
         assert!(ctx.contains("canary-0001") && ctx.contains("canary-0002"), "{ctx}");
         // A replaced registration: the old proof no longer answers.
@@ -5635,7 +5636,7 @@ mod tests {
         let mut eyes = caller();
         eyes.agent = "eyes".into();
         eyes.token_proof = bridge.mcp_token_proof("s1", "eyes", Some("eyes-token"));
-        assert!(ask(eyes, "[user · 10:00] resume").await.unwrap()["context"].is_null());
+        assert!(ask(eyes, &page).await.unwrap()["context"].is_null());
     }
 
     #[tokio::test]

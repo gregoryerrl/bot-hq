@@ -18,19 +18,30 @@
 //!   me").
 //! - **not paused, and the prompt is a page bot-hq dealt** → allow, and hand
 //!   back what is held as the hook's `additionalContext`. The release is an
-//!   OFFER: it is dropped only when the pump sees the model run that turn, and
-//!   restored when the hook's turn ends blocked anyway (its answer was lost).
+//!   OFFER, kept until Claude Code echoes that page's own id on stdout
+//!   (`--replay-user-messages`: an allowed prompt is echoed with the `uuid` it
+//!   was written with, a blocked one is not — probed), and put back in the
+//!   hold when the hook's turn ends blocked anyway (its answer was lost) or
+//!   the runtime is replaced. No other page, completion or error drops it.
 //! - **not paused, anything else** → allow; nothing is released (a turn a
 //!   participant starts by itself while the session runs is D3's sanctioned
 //!   path).
 //!
-//! A dealt page is recognised by its exact text, recorded by the sequencer
-//! BEFORE it is written to stdin (the hook's `prompt` equals the stdin text
-//! byte for byte — probed with multi-line, Unicode and block content). Claude
-//! Code gives the hook no identity of ours (`prompt_id` is its own random id,
-//! not the stdin `uuid` — probed), so text is the only link; a page is consumed
-//! by its first match. When the hook gets no answer it prints the prompt's
-//! digest instead of a block id, and the pump matches that.
+//! A dealt page is recognised by its id, not its text: the sequencer mints a
+//! fresh id per page, records the page under it BEFORE the write, and the
+//! page's first line carries it (`[bot-hq page <id>]`); the same id is the
+//! stdin message's `uuid`, which the echo returns. Claude Code gives the hook
+//! no identity of ours (`prompt_id` is its own random id — probed), so the
+//! line is the link: a prompt the runtime raises by itself cannot carry the id
+//! of a page it has not been given, and a page's id is consumed by its first
+//! decision. When the hook gets no answer it prints the prompt's digest
+//! instead of a block id, and the pump matches that (the id makes it unique).
+//!
+//! **Armed.** A runtime whose hook never asked, or whose dealt page was echoed
+//! without its hook having asked, is not guarded by this gate (a setting above
+//! bot-hq's, a failed setup, a hook that could not run): [`PromptGate::armed`]
+//! says so, and a Pause stops such a runtime's process instead
+//! (`ActivityTracker::freeze_unarmed`).
 //!
 //! Lifecycle: held prompts belong to the participant's SLOT, not its process —
 //! a replacement of the same slug keeps them (they are channel rows past its
@@ -104,14 +115,16 @@ struct Held {
 
 #[derive(Debug)]
 struct Page {
+    id: String,
     epoch: u64,
     text: String,
     digest: String,
 }
 
-/// A release handed to a dealt page's hook and not yet seen to reach a model.
+/// A release handed to a dealt page's hook and not yet echoed.
 #[derive(Debug)]
 struct Offer {
+    id: String,
     epoch: u64,
     page: String,
     digest: String,
@@ -126,15 +139,32 @@ struct BlockRecord {
     digest: String,
 }
 
+/// What an echoed page id meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Echo {
+    /// The page the hook allowed reached the conversation, with what was
+    /// offered with it.
+    Accepted,
+    /// A page bot-hq dealt reached the conversation and its hook never asked
+    /// about it: the gate is not armed for this runtime.
+    Unasked,
+    /// Not a page this gate is waiting on.
+    Unknown,
+}
+
 #[derive(Debug, Default)]
 struct Slot {
+    /// Is this participant's runtime one whose hook asks (Claude Code)?
+    gated: bool,
     /// Dealt pages not yet seen by the hook, oldest first. A turn can be dealt
     /// in several pages (the drain), so more than one can be in flight; at
     /// most [`DEALT_MAX`] are kept.
     dealt: VecDeque<Page>,
     /// Blocks the app decided, until the pump reads their turn's result.
     blocks: VecDeque<BlockRecord>,
-    offer: Option<Offer>,
+    /// Releases allowed and not yet echoed, oldest first; at most
+    /// [`DEALT_MAX`].
+    offers: VecDeque<Offer>,
     held: VecDeque<Held>,
     held_bytes: usize,
     /// Held prompts dropped to keep within the caps, since the last release.
@@ -146,6 +176,8 @@ struct Slot {
     last_dealt: u64,
     /// Has this participant's hook asked at all since its runtime started?
     asked: bool,
+    /// Was a page of this runtime echoed that its hook never asked about?
+    unarmed: bool,
 }
 
 impl Slot {
@@ -168,19 +200,19 @@ impl Slot {
         }
     }
 
-    /// Put an offer that never reached a model back in front of what is held.
-    fn restore_offer(&mut self, with_page: bool) {
-        let Some(offer) = self.offer.take() else { return };
+    /// Put the offer at `at`, which never reached a model, back in front of
+    /// what is held, with its page.
+    fn restore_offer(&mut self, at: usize) -> Option<u64> {
+        let offer = self.offers.remove(at)?;
         let mut back: VecDeque<Held> = offer.items.into();
-        if with_page {
-            back.push_back(Held { dealt: true, text: offer.page });
-        }
+        back.push_back(Held { dealt: true, text: offer.page });
         let later: Vec<Held> = self.held.drain(..).collect();
         self.held_bytes = 0;
         self.dropped += offer.dropped;
         for item in back.into_iter().chain(later) {
             self.hold(item);
         }
+        Some(offer.epoch)
     }
 
     fn render(items: &[Held], dropped: usize) -> Option<String> {
@@ -216,6 +248,21 @@ pub fn prompt_digest(prompt: &str) -> String {
     Sha256::digest(prompt.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
+/// The first line of a dealt page, naming its id.
+pub const PAGE_TAG: &str = "[bot-hq page ";
+
+/// The line a dealt page opens with: `[bot-hq page <id>]` and a newline.
+pub fn page_line(id: &str) -> String {
+    format!("{PAGE_TAG}{id}]\n")
+}
+
+/// The page id a prompt opens with, if it opens with one.
+pub fn page_id_of(prompt: &str) -> Option<&str> {
+    let rest = prompt.strip_prefix(PAGE_TAG)?;
+    let (id, _) = rest.split_once("]\n")?;
+    (!id.is_empty() && !id.contains(char::is_whitespace)).then_some(id)
+}
+
 /// Per-session prompt gate, one slot per participant slug.
 #[derive(Debug, Default)]
 pub struct PromptGate {
@@ -229,14 +276,26 @@ impl PromptGate {
         f(slots.entry(slug.to_string()).or_default())
     }
 
-    /// The sequencer is about to write `text` to `slug`'s stdin for `epoch`.
-    /// Recorded before the write, so the hook it triggers can recognise it.
-    pub fn record_dealt(&self, slug: &str, epoch: u64, text: &str) {
+    /// Does `slug`'s runtime run the hook (Claude Code)? Only its pages carry
+    /// a page line.
+    pub fn set_gated(&self, slug: &str, gated: bool) {
+        self.with(slug, |s| s.gated = gated);
+    }
+
+    /// See [`set_gated`](Self::set_gated).
+    pub fn gated(&self, slug: &str) -> bool {
+        self.with(slug, |s| s.gated)
+    }
+
+    /// The sequencer is about to write `text` (opening with [`page_line`] of
+    /// `id`) to `slug`'s stdin for `epoch`. Recorded before the write, so the
+    /// hook it triggers can recognise it.
+    pub fn record_dealt(&self, slug: &str, epoch: u64, id: &str, text: &str) {
         self.with(slug, |s| {
             // Older epochs' pages the hook never asked about cannot start a
-            // turn any more: a newer deal replaced that turn.
+            // turn of the ring any more: a newer deal replaced that turn.
             s.dealt.retain(|p| p.epoch >= epoch);
-            s.dealt.push_back(Page { epoch, text: text.to_string(), digest: prompt_digest(text) });
+            s.dealt.push_back(Page { id: id.to_string(), epoch, text: text.to_string(), digest: prompt_digest(text) });
             s.last_dealt = s.last_dealt.max(epoch);
             while s.dealt.len() > DEALT_MAX {
                 s.dealt.pop_front();
@@ -249,7 +308,9 @@ impl PromptGate {
         let id = self.next_block.fetch_add(1, Ordering::Relaxed) + 1;
         self.with(slug, |s| {
             s.asked = true;
-            let dealt = s.dealt.iter().position(|p| p.text == prompt).and_then(|at| s.dealt.remove(at));
+            let dealt = page_id_of(prompt)
+                .and_then(|page| s.dealt.iter().position(|p| p.id == page && p.text == prompt))
+                .and_then(|at| s.dealt.remove(at));
             if paused {
                 s.blocks.push_back(BlockRecord {
                     id,
@@ -265,35 +326,40 @@ impl PromptGate {
             }
             s.blocked = 0;
             let Some(page) = dealt else { return Decision::Allow { context: None } };
-            // An offer of an earlier page of THIS turn was taken by this turn;
-            // one of an older turn never reached a model: back in the hold.
-            match &s.offer {
-                Some(offer) if offer.epoch >= page.epoch => s.offer = None,
-                Some(_) => s.restore_offer(true),
-                None => {}
-            }
             let items: Vec<Held> = s.held.drain(..).collect();
             s.held_bytes = 0;
             let dropped = std::mem::take(&mut s.dropped);
             let context = Slot::render(&items, dropped);
-            s.offer = Some(Offer { epoch: page.epoch, page: page.text, digest: page.digest, items, dropped });
+            s.offers.push_back(Offer { id: page.id, epoch: page.epoch, page: page.text, digest: page.digest, items, dropped });
+            // Never reached in practice (an armed runtime echoes each page);
+            // a release is put back rather than lost.
+            while s.offers.len() > DEALT_MAX {
+                s.restore_offer(0);
+            }
             Decision::Allow { context }
         })
     }
 
-    /// The pump saw the model run `slug`'s turn of `epoch`: what was offered
-    /// with that turn's page reached it.
-    pub fn accept(&self, slug: &str, epoch: u64) {
+    /// Claude Code echoed the stdin message `id` of `slug`: it reached the
+    /// conversation.
+    pub fn echoed(&self, slug: &str, id: &str) -> Echo {
         self.with(slug, |s| {
-            if s.offer.as_ref().is_some_and(|o| o.epoch <= epoch) {
-                s.offer = None;
+            if let Some(at) = s.offers.iter().position(|o| o.id == id) {
+                s.offers.remove(at);
+                return Echo::Accepted;
             }
-        });
+            if let Some(at) = s.dealt.iter().position(|p| p.id == id) {
+                s.dealt.remove(at);
+                s.unarmed = true;
+                return Echo::Unasked;
+            }
+            Echo::Unknown
+        })
     }
 
-    /// Which prompt did a gate-blocked turn of `slug` carry? `bound` is the
-    /// epoch the pump bound that turn to, if any. Consumes what it matches.
-    pub fn resolve(&self, slug: &str, bound: Option<u64>, mark: &GateMark) -> Blocked {
+    /// Which prompt did a gate-blocked turn of `slug` carry? Consumes what it
+    /// matches.
+    pub fn resolve(&self, slug: &str, mark: &GateMark) -> Blocked {
         self.with(slug, |s| {
             let decided = |s: &mut Slot, at: Option<usize>| {
                 at.and_then(|at| s.blocks.remove(at)).map(|r| match r.dealt {
@@ -312,16 +378,16 @@ impl PromptGate {
                     if let Some(found) = decided(s, at) {
                         return found;
                     }
-                    let Some(epoch) = bound else { return Blocked::Unknown };
-                    if s.offer.as_ref().is_some_and(|o| o.epoch == epoch && &o.digest == digest) {
-                        s.restore_offer(true);
-                        return Blocked::DealtUnconfirmed(epoch);
+                    // Allowed, and the answer lost: what was offered with it
+                    // goes back, page and all.
+                    if let Some(at) = s.offers.iter().position(|o| &o.digest == digest) {
+                        return s.restore_offer(at).map(Blocked::DealtUnconfirmed).unwrap_or(Blocked::Unknown);
                     }
-                    let at = s.dealt.iter().position(|p| p.epoch == epoch && &p.digest == digest);
+                    let at = s.dealt.iter().position(|p| &p.digest == digest);
                     match at.and_then(|at| s.dealt.remove(at)) {
                         Some(page) => {
                             s.hold(Held { dealt: true, text: page.text });
-                            Blocked::DealtUnconfirmed(epoch)
+                            Blocked::DealtUnconfirmed(page.epoch)
                         }
                         None => Blocked::Unknown,
                     }
@@ -336,29 +402,53 @@ impl PromptGate {
         self.with(slug, |s| s.last_dealt)
     }
 
-    /// Has `slug`'s hook asked since its runtime started? `false` after a
-    /// turn ran means the gate is not armed for it.
+    /// Has `slug`'s hook asked since its runtime started?
     pub fn asked(&self, slug: &str) -> bool {
         self.with(slug, |s| s.asked)
     }
 
+    /// Is the gate known to guard `slug`'s runtime: its hook has asked, and
+    /// no page of it reached the conversation unasked? `false` for a runtime
+    /// that has not asked YET (a Pause then treats it as unguarded).
+    pub fn armed(&self, slug: &str) -> bool {
+        self.with(slug, |s| s.asked && !s.unarmed)
+    }
+
+    /// The participants whose runtime runs the hook and is not known to be
+    /// guarded by it ([`armed`](Self::armed) is false).
+    pub fn unguarded(&self) -> Vec<String> {
+        let slots = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out: Vec<String> =
+            slots.iter().filter(|(_, s)| s.gated && !(s.asked && !s.unarmed)).map(|(slug, _)| slug.clone()).collect();
+        out.sort();
+        out
+    }
+
+    /// `slug`'s runtime ran a turn its hook never asked about.
+    pub fn mark_unarmed(&self, slug: &str) {
+        self.with(slug, |s| s.unarmed = true);
+    }
+
     /// A new runtime took `slug`'s place. Its pending pages, block records
-    /// and offer were the old process's: an offer it never confirmed, and a
+    /// and offers were the old process's: an offer it never echoed, and a
     /// page it never asked about, go back to the hold (they did not reach a
     /// model) — unless that process never asked at all, which means it ran
-    /// unguarded and may have used them. What is held stays: it is the
+    /// unguarded and may have used its pages. What is held stays: it is the
     /// slot's.
     pub fn retire_runtime(&self, slug: &str) {
         self.with(slug, |s| {
-            s.restore_offer(true);
+            while !s.offers.is_empty() {
+                s.restore_offer(0);
+            }
             let pages: Vec<Page> = s.dealt.drain(..).collect();
-            if s.asked {
+            if s.asked && !s.unarmed {
                 for page in pages {
                     s.hold(Held { dealt: true, text: page.text });
                 }
             }
             s.blocks.clear();
             s.asked = false;
+            s.unarmed = false;
             s.blocked = 0;
         });
     }
@@ -454,19 +544,34 @@ mod tests {
         }
     }
 
+    /// Record a page as the sequencer does: id `<name>`, its line, the body.
+    fn deal(gate: &PromptGate, slug: &str, epoch: u64, name: &str, body: &str) -> String {
+        let text = format!("{}{body}", page_line(name));
+        gate.record_dealt(slug, epoch, name, &text);
+        text
+    }
+
+    #[test]
+    fn a_page_line_is_read_back_and_only_at_the_start() {
+        assert_eq!(page_id_of(&format!("{}body", page_line("p-1"))), Some("p-1"));
+        assert_eq!(page_id_of("body\n[bot-hq page p-1]\n"), None);
+        assert_eq!(page_id_of("[bot-hq page ]\nbody"), None);
+        assert_eq!(page_id_of("[bot-hq page a b]\nbody"), None);
+    }
+
     #[test]
     fn a_paused_session_blocks_and_holds_and_only_a_dealt_page_releases() {
         let gate = PromptGate::default();
         // A background task's notification while paused: blocked, held.
         let id = block_id(gate.decide("hands", "<task-notification>a</task-notification>", true));
         assert_eq!(gate.held("hands"), 1);
-        assert_eq!(gate.resolve("hands", None, &GateMark::Block(id)), Blocked::Stray);
+        assert_eq!(gate.resolve("hands", &GateMark::Block(id)), Blocked::Stray);
         // Resume; a self-started prompt races the deal: allowed, nothing released.
         assert_eq!(gate.decide("hands", "<task-notification>b</task-notification>", false), Decision::Allow { context: None });
         assert_eq!(gate.held("hands"), 1);
         // The dealt page: allowed, and what was held comes with it, once.
-        gate.record_dealt("hands", 7, "[user · 10:00] go on");
-        match gate.decide("hands", "[user · 10:00] go on", false) {
+        let page = deal(&gate, "hands", 7, "p7", "[user · 10:00] go on");
+        match gate.decide("hands", &page, false) {
             Decision::Allow { context: Some(ctx) } => {
                 assert!(ctx.contains("<task-notification>a</task-notification>"), "{ctx}");
                 assert!(ctx.contains("raised by your runtime itself"), "{ctx}");
@@ -474,123 +579,178 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(gate.held("hands"), 0);
-        gate.accept("hands", 7);
-        // The same text again is not the dealt page any more: consumed by its match.
-        assert_eq!(gate.decide("hands", "[user · 10:00] go on", false), Decision::Allow { context: None });
+        assert_eq!(gate.echoed("hands", "p7"), Echo::Accepted);
+        assert!(gate.armed("hands"));
+        // The same text again is not the dealt page any more: consumed by its id.
+        assert_eq!(gate.decide("hands", &page, false), Decision::Allow { context: None });
     }
 
     #[test]
     fn a_pause_at_the_handover_blocks_the_dealt_page_and_names_its_epoch() {
         let gate = PromptGate::default();
-        gate.record_dealt("eyes", 3, "page three");
-        let Decision::Block { id, dealt: Some(3), first: true } = gate.decide("eyes", "page three", true) else { panic!() };
-        assert_eq!(gate.resolve("eyes", Some(3), &GateMark::Block(id)), Blocked::Dealt(3));
-        assert_eq!(gate.resolve("eyes", Some(3), &GateMark::Block(id)), Blocked::Unknown, "consumed");
+        let three = deal(&gate, "eyes", 3, "p3", "page three");
+        let Decision::Block { id, dealt: Some(3), first: true } = gate.decide("eyes", &three, true) else { panic!() };
+        assert_eq!(gate.resolve("eyes", &GateMark::Block(id)), Blocked::Dealt(3));
+        assert_eq!(gate.resolve("eyes", &GateMark::Block(id)), Blocked::Unknown, "consumed");
         // Held as a page that did not reach the model, released with the next deal.
-        gate.record_dealt("eyes", 4, "page four");
-        let Decision::Allow { context: Some(ctx) } = gate.decide("eyes", "page four", false) else { panic!() };
+        let four = deal(&gate, "eyes", 4, "p4", "page four");
+        let Decision::Allow { context: Some(ctx) } = gate.decide("eyes", &four, false) else { panic!() };
         assert!(ctx.contains("page three") && ctx.contains("did not reach you"), "{ctx}");
     }
 
-    /// EYES 6da3576e: a stray blocked while paused whose result arrives after
-    /// Resume and a new deal is the stray's — it neither completes nor holds
-    /// the new deal's page, and the real deal still releases what was held.
+    /// EYES 6da3576e / 618ada4e: a prompt the runtime raised itself with the
+    /// SAME text as a pending page — before or after a Resume — is never that
+    /// page: it carries no page line of an id it was given. The real page is
+    /// still recognised, and replays what was held once.
     #[test]
-    fn a_blocked_stray_resolved_after_a_new_deal_leaves_that_deal_alone() {
+    fn a_self_started_prompt_with_a_page_s_text_never_claims_the_page() {
         let gate = PromptGate::default();
-        let id = block_id(gate.decide("hands", "page six", true));
-        // Resume; the ring deals epoch 6 with the SAME text before the stray's
-        // result is read.
-        gate.record_dealt("hands", 6, "page six");
-        assert_eq!(gate.resolve("hands", Some(6), &GateMark::Block(id)), Blocked::Stray);
-        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", "page six", false) else { panic!("the deal still pending") };
-        assert_eq!(ctx.matches("held item").count(), 1, "replayed once: {ctx}");
+        // Paused: the page is dealt (a Pause at the handover) and the runtime
+        // raises the page's body by itself first.
+        deal(&gate, "hands", 6, "p6", "page six");
+        let stray = block_id(gate.decide("hands", "page six", true));
+        assert_eq!(gate.resolve("hands", &GateMark::Block(stray)), Blocked::Stray, "not the dealt page");
+        // Even a copy of the whole page text with a forged line of another id.
+        let forged = format!("{}page six", page_line("p-forged"));
+        let forged_block = block_id(gate.decide("hands", &forged, true));
+        assert_eq!(gate.resolve("hands", &GateMark::Block(forged_block)), Blocked::Stray);
+        // Resumed: the same text raised again is allowed, releases nothing.
+        assert_eq!(gate.decide("hands", "page six", false), Decision::Allow { context: None });
+        // The real page still releases the hold, once.
+        let real = format!("{}page six", page_line("p6"));
+        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", &real, false) else { panic!("the deal still pending") };
+        assert_eq!(ctx.matches("held item").count(), 2, "both strays, once: {ctx}");
+        assert_eq!(gate.echoed("hands", "p6"), Echo::Accepted);
+        assert_eq!(gate.decide("hands", &real, false), Decision::Allow { context: None }, "consumed");
     }
 
     #[test]
     fn a_dealt_page_the_app_never_decided_is_held_for_the_next_deal() {
         let gate = PromptGate::default();
-        gate.record_dealt("hands", 9, "page nine");
-        let mark = GateMark::Unconfirmed(prompt_digest("page nine"));
-        assert_eq!(gate.resolve("hands", Some(9), &GateMark::Unconfirmed(prompt_digest("other"))), Blocked::Unknown, "another prompt");
-        assert_eq!(gate.resolve("hands", Some(9), &mark), Blocked::DealtUnconfirmed(9));
-        assert_eq!(gate.resolve("hands", Some(9), &mark), Blocked::Unknown, "only once");
-        gate.record_dealt("hands", 10, "page ten");
-        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", "page ten", false) else { panic!() };
+        let nine = deal(&gate, "hands", 9, "p9", "page nine");
+        let mark = GateMark::Unconfirmed(prompt_digest(&nine));
+        assert_eq!(gate.resolve("hands", &GateMark::Unconfirmed(prompt_digest("other"))), Blocked::Unknown, "another prompt");
+        assert_eq!(gate.resolve("hands", &mark), Blocked::DealtUnconfirmed(9));
+        assert_eq!(gate.resolve("hands", &mark), Blocked::Unknown, "only once");
+        let ten = deal(&gate, "hands", 10, "p10", "page ten");
+        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", &ten, false) else { panic!() };
         assert!(ctx.contains("page nine"), "{ctx}");
     }
 
-    /// EYES 47ebc755: an allow whose answer never reached the hook blocks the
-    /// turn; what it offered and its page come back at the next deal, and an
-    /// accepted offer is never replayed.
+    /// EYES 47ebc755 / 8fca5613: an allow whose answer never reached the hook
+    /// blocks the turn; what it offered and its page come back at the next
+    /// deal, and an echoed offer is never replayed.
     #[test]
     fn a_lost_allow_keeps_what_it_offered_for_the_next_deal() {
         let gate = PromptGate::default();
         gate.decide("hands", "<task-notification>held</task-notification>", true);
-        gate.record_dealt("hands", 4, "page four");
-        let Decision::Allow { context: Some(first) } = gate.decide("hands", "page four", false) else { panic!() };
+        let four = deal(&gate, "hands", 4, "p4", "page four");
+        let Decision::Allow { context: Some(first) } = gate.decide("hands", &four, false) else { panic!() };
         assert!(first.contains("held"));
         // The hook timed out: the turn ended blocked, unconfirmed.
-        assert_eq!(gate.resolve("hands", Some(4), &GateMark::Unconfirmed(prompt_digest("page four"))), Blocked::DealtUnconfirmed(4));
+        assert_eq!(gate.resolve("hands", &GateMark::Unconfirmed(prompt_digest(&four))), Blocked::DealtUnconfirmed(4));
         assert_eq!(gate.held("hands"), 2, "the held notification and the page");
-        // The retry's deal carries both; once accepted, nothing comes again.
-        gate.record_dealt("hands", 5, "page five");
-        let Decision::Allow { context: Some(second) } = gate.decide("hands", "page five", false) else { panic!() };
+        assert_eq!(gate.echoed("hands", "p4"), Echo::Unknown, "a restored offer is not accepted later");
+        // The retry's deal carries both; once echoed, nothing comes again.
+        let five = deal(&gate, "hands", 5, "p5", "page five");
+        let Decision::Allow { context: Some(second) } = gate.decide("hands", &five, false) else { panic!() };
         assert!(second.contains("held") && second.contains("page four"), "{second}");
-        gate.accept("hands", 5);
-        gate.record_dealt("hands", 6, "page six");
-        assert_eq!(gate.decide("hands", "page six", false), Decision::Allow { context: None });
+        assert_eq!(gate.echoed("hands", "p5"), Echo::Accepted);
+        let six = deal(&gate, "hands", 6, "p6", "page six");
+        assert_eq!(gate.decide("hands", &six, false), Decision::Allow { context: None });
+    }
+
+    /// EYES 8fca5613: a lost reply followed by another page of the SAME deal
+    /// keeps the first offer, and so does any completion or error: only the
+    /// echo of that page accepts it, and only its unconfirmed block or the
+    /// runtime's replacement puts it back.
+    #[test]
+    fn an_offer_waits_for_its_own_echo_whatever_else_happens() {
+        let gate = PromptGate::default();
+        gate.decide("hands", "x", true);
+        let a = deal(&gate, "hands", 5, "p5a", "five a");
+        let b = deal(&gate, "hands", 5, "p5b", "five b");
+        assert!(matches!(gate.decide("hands", &a, false), Decision::Allow { context: Some(_) }));
+        // The second page of the same turn: nothing to release, and the first
+        // offer stands.
+        assert_eq!(gate.decide("hands", &b, false), Decision::Allow { context: None });
+        assert_eq!(gate.echoed("hands", "p5b"), Echo::Accepted);
+        // The first page's hook answer was lost after all: its block comes.
+        assert_eq!(gate.resolve("hands", &GateMark::Unconfirmed(prompt_digest(&a))), Blocked::DealtUnconfirmed(5));
+        let six = deal(&gate, "hands", 6, "p6", "six");
+        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", &six, false) else { panic!() };
+        assert!(ctx.contains("\nx") && ctx.contains("five a"), "{ctx}");
+        assert_eq!(gate.echoed("hands", "p6"), Echo::Accepted);
+        // Two pages of one turn, both allowed, echoed in order: each releases
+        // only what it was offered, nothing twice.
+        gate.decide("hands", "y", true);
+        let c = deal(&gate, "hands", 7, "p7c", "seven c");
+        let d = deal(&gate, "hands", 7, "p7d", "seven d");
+        assert!(matches!(gate.decide("hands", &c, false), Decision::Allow { context: Some(_) }));
+        assert_eq!(gate.decide("hands", &d, false), Decision::Allow { context: None });
+        assert_eq!(gate.echoed("hands", "p7c"), Echo::Accepted);
+        assert_eq!(gate.echoed("hands", "p7d"), Echo::Accepted);
+        assert_eq!(gate.echoed("hands", "p7c"), Echo::Unknown, "once");
+        // An offer never echoed when its runtime is replaced goes back.
+        gate.decide("hands", "z", true);
+        let e = deal(&gate, "hands", 8, "p8", "eight");
+        assert!(matches!(gate.decide("hands", &e, false), Decision::Allow { context: Some(_) }));
+        gate.retire_runtime("hands");
+        assert_eq!(gate.held("hands"), 2, "z and its page");
     }
 
     #[test]
-    fn an_older_offer_never_accepted_returns_but_a_same_turn_page_does_not_repeat_it() {
+    fn a_page_echoed_without_its_hook_asking_means_the_gate_is_not_armed() {
         let gate = PromptGate::default();
-        gate.decide("hands", "x", true);
-        gate.record_dealt("hands", 5, "five a");
-        gate.record_dealt("hands", 5, "five b");
-        assert!(matches!(gate.decide("hands", "five a", false), Decision::Allow { context: Some(_) }));
-        assert_eq!(gate.decide("hands", "five b", false), Decision::Allow { context: None }, "same turn: not twice");
-        gate.accept("hands", 5);
-        gate.decide("hands", "y", true);
-        gate.record_dealt("hands", 6, "six");
-        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", "six", false) else { panic!() };
-        assert!(ctx.contains("\ny") && !ctx.contains("\nx"), "{ctx}");
-        gate.record_dealt("hands", 8, "eight");
-        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", "eight", false) else { panic!() };
-        assert!(ctx.contains("\ny") && ctx.contains("six"), "an offer of epoch 6 never accepted: {ctx}");
+        assert!(!gate.armed("hands"), "not armed until its hook asked");
+        deal(&gate, "hands", 1, "p1", "one");
+        assert_eq!(gate.echoed("hands", "p1"), Echo::Unasked);
+        assert!(!gate.armed("hands"));
+        // Asking later does not re-arm a runtime seen unguarded.
+        gate.decide("hands", "other", false);
+        assert!(!gate.armed("hands"));
+        // Its pages are not replayed at its replacement (it may have used them).
+        deal(&gate, "hands", 2, "p2", "two");
+        gate.retire_runtime("hands");
+        assert_eq!(gate.held("hands"), 0);
+        // The replacement asks: armed.
+        gate.decide("hands", "boot", false);
+        assert!(gate.armed("hands"));
+        gate.mark_unarmed("hands");
+        assert!(!gate.armed("hands"));
     }
 
     #[test]
     fn a_lost_block_answer_still_resolves_to_what_the_app_decided() {
         let gate = PromptGate::default();
-        gate.record_dealt("hands", 3, "page three");
-        gate.decide("hands", "page three", true);
-        assert_eq!(gate.resolve("hands", Some(3), &GateMark::Unconfirmed(prompt_digest("page three"))), Blocked::Dealt(3));
+        let three = deal(&gate, "hands", 3, "p3", "page three");
+        gate.decide("hands", &three, true);
+        assert_eq!(gate.resolve("hands", &GateMark::Unconfirmed(prompt_digest(&three))), Blocked::Dealt(3));
     }
 
     #[test]
     fn a_turn_dealt_in_two_pages_recognises_both() {
         let gate = PromptGate::default();
-        gate.record_dealt("hands", 5, "page one");
-        gate.record_dealt("hands", 5, "page two");
-        assert!(matches!(gate.decide("hands", "page one", true), Decision::Block { dealt: Some(5), first: true, .. }));
-        assert!(matches!(gate.decide("hands", "page two", true), Decision::Block { dealt: Some(5), first: false, .. }));
+        let one = deal(&gate, "hands", 5, "p5a", "page one");
+        let two = deal(&gate, "hands", 5, "p5b", "page two");
+        assert!(matches!(gate.decide("hands", &one, true), Decision::Block { dealt: Some(5), first: true, .. }));
+        assert!(matches!(gate.decide("hands", &two, true), Decision::Block { dealt: Some(5), first: false, .. }));
         // A newer deal forgets the older epoch's unseen pages.
-        gate.record_dealt("hands", 6, "old");
-        gate.record_dealt("hands", 7, "new");
-        assert!(matches!(gate.decide("hands", "old", true), Decision::Block { dealt: None, .. }));
+        let old = deal(&gate, "hands", 6, "p6", "old");
+        deal(&gate, "hands", 7, "p7", "new");
+        assert!(matches!(gate.decide("hands", &old, true), Decision::Block { dealt: None, .. }));
     }
 
     #[test]
     fn a_replacement_keeps_the_hold_and_retires_the_rest() {
         let gate = PromptGate::default();
         gate.decide("hands", "held", true);
-        gate.record_dealt("hands", 2, "never asked");
+        deal(&gate, "hands", 2, "p2", "never asked");
         gate.retire_runtime("hands");
         assert_eq!(gate.held("hands"), 2, "the hold and the unasked page of a runtime that asked");
         assert!(!gate.asked("hands"));
         // A runtime that never asked ran unguarded: its pages are not replayed.
-        gate.record_dealt("hands", 3, "maybe used");
+        deal(&gate, "hands", 3, "p3", "maybe used");
         gate.retire_runtime("hands");
         assert_eq!(gate.held("hands"), 2);
         gate.retain(&["eyes".to_string()]);
@@ -601,8 +761,9 @@ mod tests {
     fn participants_do_not_share_what_is_held() {
         let gate = PromptGate::default();
         gate.decide("hands", "hands' own", true);
-        gate.record_dealt("eyes", 1, "eyes page");
-        assert_eq!(gate.decide("eyes", "eyes page", false), Decision::Allow { context: None });
+        let page = deal(&gate, "eyes", 1, "e1", "eyes page");
+        assert_eq!(gate.decide("eyes", &page, false), Decision::Allow { context: None });
+        assert_eq!(gate.decide("hands", &page, false), Decision::Allow { context: None }, "not hands' page");
         assert_eq!(gate.held("hands"), 1);
         assert_eq!(gate.held_total(), 1);
     }
@@ -614,17 +775,17 @@ mod tests {
             gate.decide("hands", &format!("item-{n}"), true);
         }
         assert_eq!(gate.held("hands"), HELD_MAX_ITEMS);
-        gate.record_dealt("hands", 1, "p");
-        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", "p", false) else { panic!() };
+        let p = deal(&gate, "hands", 1, "p1", "p");
+        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", &p, false) else { panic!() };
         assert!(ctx.contains("3 older held item(s) were dropped"), "{ctx}");
         assert!(!ctx.contains("item-0\n") && !ctx.contains("item-2\n") && ctx.contains(&format!("item-{}", HELD_MAX_ITEMS + 2)));
-        gate.accept("hands", 1);
+        gate.echoed("hands", "p1");
         // One prompt over the byte cap is cut to it, never kept whole.
         let big = format!("{}tail", "ü".repeat(HELD_MAX_BYTES));
         gate.decide("hands", "small", true);
         gate.decide("hands", &big, true);
-        gate.record_dealt("hands", 2, "q");
-        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", "q", false) else { panic!() };
+        let q = deal(&gate, "hands", 2, "p2", "q");
+        let Decision::Allow { context: Some(ctx) } = gate.decide("hands", &q, false) else { panic!() };
         assert!(ctx.len() < HELD_MAX_BYTES + 1024, "{}", ctx.len());
         assert!(ctx.contains("cut by bot-hq") && !ctx.contains("tail"));
     }

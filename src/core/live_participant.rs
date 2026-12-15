@@ -182,9 +182,16 @@ impl CandidateDraft {
         // A new runtime takes this slot: the old process's pending pages and
         // offers are retired; what the slot holds stays (#216).
         context.activity.prompt_gate.retire_runtime(&self.p.slug);
+        let prompt_gated = config.runtime() == crate::agents::runtime::Runtime::ClaudeCode;
+        context.activity.prompt_gate.set_gated(&self.p.slug, prompt_gated);
+        // A runtime that starts during a Pause is not yet known to be guarded:
+        // it is stopped now and continued at Resume (#216, EYES 84548bd0).
+        for (slug, stopped) in context.activity.stop_unguarded() {
+            tracing::info!(slug, ?stopped, "a runtime started during a Pause was stopped");
+        }
         let pump = PumpConfig {
             participant_id: Some(self.p.id),
-            prompt_gated: config.runtime() == crate::agents::runtime::Runtime::ClaudeCode,
+            prompt_gated,
             bridge: Some(bridge.clone()),
             activity: Some(context.activity.clone()),
             in_atomic_tool: Some(context.atomic.clone()),

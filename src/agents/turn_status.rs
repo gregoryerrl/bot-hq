@@ -33,6 +33,11 @@ impl TurnPage {
         }
     }
 
+    /// A page whose id the caller minted (the prompt gate knows it by it).
+    pub(crate) fn with_id(epoch: u64, id: Uuid) -> Self {
+        Self { id, ..Self::new(epoch) }
+    }
+
     /// The ring turn this page was dealt in.
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch
@@ -261,6 +266,11 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // The echo names the page it accepted (#216), in order.
+        assert!(matches!(
+            rx.recv().await,
+            Some(AgentEvent::PromptEchoed(id)) if id == page.id.to_string()
+        ));
         assert!(matches!(
             rx.recv().await,
             Some(AgentEvent::TurnComplete { .. })

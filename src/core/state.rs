@@ -1179,6 +1179,7 @@ impl AppState {
         // Read at the press, before this interrupt (feedback #44(2)).
         snapshot: Option<crate::storage::PressSnapshot>,
     ) {
+        let entered = std::time::Instant::now();
         let (activity, cancel_superseded, hands_queued, eyes_queued) = {
             let sessions = self.sessions.lock().await;
             let Some(handle) = sessions.get(session_id) else {
@@ -1262,6 +1263,30 @@ impl AppState {
                     .lock()
                     .await
                     .insert(session_id.to_string());
+                // #216 (EYES 84548bd0): a runtime the prompt gate does not
+                // guard is stopped at the process, now that its turn is
+                // interrupted — after the atomic grace, so no commit is cut.
+                let stopped = activity.stop_unguarded();
+                if !stopped.is_empty() {
+                    let window_ms = deferred_ms + entered.elapsed().as_millis() as u64;
+                    tracing::info!(session_id, ?stopped, window_ms, "pause: unguarded runtimes stopped at the process");
+                    let names: Vec<&str> = stopped.iter().map(|(slug, _)| slug.as_str()).collect();
+                    let failed: Vec<&str> =
+                        stopped.iter().filter(|(_, s)| *s == Some(false)).map(|(slug, _)| slug.as_str()).collect();
+                    let mut text = format!(
+                        "[System: Paused. bot-hq's Pause guard is not running for {}, so its process is stopped \
+                         until Resume ({window_ms} ms after the Pause).",
+                        names.join(", ")
+                    );
+                    if !failed.is_empty() {
+                        text.push_str(&format!(
+                            " It could not be stopped for {}: a turn its runtime starts by itself can still reach a model.",
+                            failed.join(", ")
+                        ));
+                    }
+                    text.push(']');
+                    crate::core::post_system_notice(&self.storage, Some(&self.bridge), session_id, MessageKind::SystemNotice, text, None).await;
+                }
                 tracing::info!(
                     session_id,
                     "cancel: interrupt honored — process kept alive (warm cache)"
@@ -3204,6 +3229,60 @@ mod tests {
         assert_eq!(rows[0].holder.as_deref(), Some("hands"));
         assert_eq!(rows[0].last_tool.as_deref(), Some("Bash"));
         assert_eq!(rows[0].tools_in_flight, Some(1));
+    }
+
+    /// #216, EYES 84548bd0, end to end through the Pause's escalation: a
+    /// Claude Code participant whose prompt gate never asked (its hook was
+    /// not set up, could not run, or a setting above bot-hq turned hooks off —
+    /// no managed policy is touched: the stand-in runtime simply never asks)
+    /// is stopped at the process once the interrupt is honoured, the channel
+    /// says so with the window, and Resume continues it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pause_stops_a_runtime_whose_gate_never_asked() {
+        use std::os::unix::process::CommandExt;
+        let sid = format!("s-pause-stop-{}", std::process::id());
+        let storage = Storage::memory().await.unwrap();
+        storage.create_session(&sid, "t", None).await.unwrap();
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let server = crate::signaling::start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(crate::paths::Paths::for_data_dir(tmp.path().to_path_buf()), storage.clone(), server).await;
+        let (handle, _stdin) = crate::core::session::stub_session_for_tests(&sid, &bridge).await;
+        let activity = Arc::clone(&handle.activity);
+        state.sessions.lock().await.insert(sid.clone(), handle);
+        activity.prompt_gate.set_gated("hands", true);
+        let out = tmp.path().join("ticks");
+        let mut runtime = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("while :; do echo t >> '{}'; sleep 0.02; done", out.display()))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        crate::agents::spawn::register_group(&sid, "hands", runtime.id());
+        let ticks = || std::fs::read_to_string(&out).map(|s| s.lines().count()).unwrap_or(0);
+        activity.set_cancelling(true);
+        activity.set_paused(true);
+        state.interrupt_then_escalate(&sid, "2026-12-15T10:00:00Z", 0, false, None).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let at = ticks();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(ticks(), at, "the unguarded runtime runs nothing while paused");
+        let rows = storage.messages_for_session(&sid, None).await.unwrap();
+        assert!(
+            rows.iter().any(|m| m.content.contains("Pause guard is not running for hands") && m.content.contains("ms after the Pause")),
+            "{:?}",
+            rows.iter().map(|m| &m.content).collect::<Vec<_>>()
+        );
+        activity.set_paused(false);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let resumed = ticks();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(ticks() > resumed, "Resume continues it");
+        unsafe { libc::kill(-(runtime.id() as i32), libc::SIGKILL); }
+        let _ = runtime.wait();
+        crate::agents::spawn::unregister_group(&sid, "hands", runtime.id());
     }
 
     /// EYES G1: the snapshot is read BEFORE the cancel starts — the interrupt

@@ -39,7 +39,12 @@ pub(crate) async fn pump_events_with_controls<R: AsyncRead + Unpin>(reader: R, t
                         if let Some(report) = idle {
                             if tx.send(AgentEvent::RuntimeIdle(report)).await.is_err() { return; }
                         }
-                        if value["type"] == "user" && value["isReplay"] == true { continue; }
+                        if value["type"] == "user" && value["isReplay"] == true {
+                            if let Some(id) = value["uuid"].as_str() {
+                                if tx.send(AgentEvent::PromptEchoed(id.to_string())).await.is_err() { return; }
+                            }
+                            continue;
+                        }
                     }
                 }
                 match serde_json::from_str::<StreamEvent>(trimmed) {

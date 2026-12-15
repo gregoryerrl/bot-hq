@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -32,6 +32,109 @@ use crate::storage::{AgentConfig, PersistedMessage};
 /// so the children get SIGKILL even when the tokio runtime can't be
 /// trusted (panic-abort / SIGTERM paths skip Drop chains entirely).
 pub static CHILD_PIDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// A participant's process group, by `(session, slug)`, and whether a Pause
+/// stopped it (#216, EYES 84548bd0): the process-level Pause for a Claude Code
+/// runtime the prompt gate does not guard. The mark is the participant's, not
+/// one process's — a runtime that starts while it is set (the supervisor's
+/// retry, a replacement) is stopped as it registers, so nothing it starts by
+/// itself reaches a model before Resume.
+#[derive(Debug, Default)]
+struct Group {
+    pid: Option<u32>,
+    frozen: bool,
+}
+
+static GROUPS: LazyLock<Mutex<HashMap<(String, String), Group>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn groups() -> std::sync::MutexGuard<'static, HashMap<(String, String), Group>> {
+    GROUPS.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Stop (`SIGSTOP`) or continue (`SIGCONT`) a whole process group. `false`
+/// where the platform has neither (Windows) or the signal failed.
+fn signal_group(pid: u32, stop: bool) -> bool {
+    #[cfg(unix)]
+    {
+        let sig = if stop { libc::SIGSTOP } else { libc::SIGCONT };
+        // SAFETY: kill(2) is thread-safe; -pid targets the group the child
+        // leads (process_group(0) at spawn).
+        unsafe { libc::kill(-(pid as i32), sig) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, stop);
+        false
+    }
+}
+
+pub(crate) fn register_group(session: &str, agent: &str, pid: u32) {
+    let mut g = groups();
+    let group = g.entry((session.to_string(), agent.to_string())).or_default();
+    group.pid = Some(pid);
+    if group.frozen && !signal_group(pid, true) {
+        warn!(session, agent, pid, "a runtime that started while its participant is stopped could not be stopped");
+    }
+}
+
+pub(crate) fn unregister_group(session: &str, agent: &str, pid: u32) {
+    let mut g = groups();
+    let key = (session.to_string(), agent.to_string());
+    if let Some(group) = g.get_mut(&key) {
+        if group.pid == Some(pid) {
+            group.pid = None;
+        }
+        if group.pid.is_none() && !group.frozen {
+            g.remove(&key);
+        }
+    }
+}
+
+/// Stop `agent`'s process group in `session` until [`continue_groups`], and
+/// mark the participant so a runtime it starts meanwhile is stopped too.
+/// `Some(true)`: a process was stopped; `Some(false)`: there is one and it
+/// could not be (or the platform cannot); `None`: no process now (marked).
+pub(crate) fn stop_group(session: &str, agent: &str) -> Option<bool> {
+    if cfg!(not(unix)) {
+        return groups().get(&(session.to_string(), agent.to_string())).and_then(|g| g.pid).map(|_| false);
+    }
+    let mut g = groups();
+    let group = g.entry((session.to_string(), agent.to_string())).or_default();
+    group.frozen = true;
+    group.pid.map(|pid| signal_group(pid, true))
+}
+
+/// Continue every stopped participant of `session` and clear the marks.
+/// Returns how many processes were continued.
+pub(crate) fn continue_groups(session: &str) -> usize {
+    let mut g = groups();
+    let mut continued = 0;
+    g.retain(|(s, _), group| {
+        if s != session {
+            return true;
+        }
+        if group.frozen {
+            group.frozen = false;
+            if let Some(pid) = group.pid {
+                continued += usize::from(signal_group(pid, false));
+            }
+        }
+        group.pid.is_some()
+    });
+    continued
+}
+
+/// Is `agent` of `session` marked stopped?
+#[cfg(test)]
+pub(crate) fn group_stopped(session: &str, agent: &str) -> bool {
+    groups().get(&(session.to_string(), agent.to_string())).is_some_and(|g| g.frozen)
+}
+
+/// The process group of `agent` in `session`, if a runtime is running.
+#[cfg(test)]
+pub(crate) fn group_of(session: &str, agent: &str) -> Option<u32> {
+    groups().get(&(session.to_string(), agent.to_string())).and_then(|g| g.pid)
+}
 
 /// Sync, signal-safe child reaper. Walks the registered PIDs and
 /// force-kills each via the per-platform `kill_child` (unix SIGKILL /
@@ -129,6 +232,11 @@ impl AgentHealth {
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     RuntimeIdle(super::turn_status::RuntimeIdle),
+    /// Claude Code echoed a stdin message (`--replay-user-messages`): it
+    /// accepted that prompt into the conversation. Carries the message's
+    /// `uuid` — a dealt page's id (#216). A prompt a hook blocked is not
+    /// echoed.
+    PromptEchoed(String),
     /// Retry startup observation. The pump publishes it before acknowledging;
     /// no model work resumes against an old effort record.
     EffortObserved {
@@ -653,16 +761,25 @@ pub struct ParticipantInput {
 pub(crate) struct PageEpoch<'a> {
     pub number: u64,
     pub cell: Option<&'a std::sync::atomic::AtomicU64>,
+    /// The page's id, minted by the caller when the page carries a page line
+    /// (#216): the stdin message's `uuid`, which Claude Code echoes when it
+    /// accepts the prompt. `None`: a fresh one, and no page line.
+    pub id: Option<uuid::Uuid>,
 }
 
-/// The exact text one turn page puts on a participant's stdin: the preface
+/// The exact text one turn page puts on a participant's stdin: the page line
+/// when the page has an id the prompt gate knows it by (#216), the preface
 /// (the reviewer's digest), then the batch. One definition, because the prompt
-/// gate recognises a dealt page by this text byte for byte.
-pub(crate) fn turn_page_text(preface: Option<&str>, msgs: &[PersistedMessage]) -> String {
+/// gate compares a dealt page with this text byte for byte.
+pub(crate) fn turn_page_text(page_id: Option<&uuid::Uuid>, preface: Option<&str>, msgs: &[PersistedMessage]) -> String {
     let page = PersistedMessage::wire_batch(msgs);
-    match preface {
+    let body = match preface {
         Some(p) if !p.is_empty() => format!("{p}{}{page}", crate::storage::WIRE_JOIN),
         _ => page,
+    };
+    match page_id {
+        Some(id) => format!("{}{body}", crate::core::prompt_gate::page_line(&id.to_string())),
+        None => body,
     }
 }
 
@@ -836,7 +953,8 @@ impl ParticipantInput {
         if msgs.is_empty() {
             return true;
         }
-        self.send_page(turn_page_text(preface, msgs), epoch).await
+        let page_id = epoch.as_ref().and_then(|e| e.id);
+        self.send_page(turn_page_text(page_id.as_ref(), preface, msgs), epoch).await
     }
 
     pub(crate) fn request_idle(&self, epoch: u64) {
@@ -885,7 +1003,10 @@ impl ParticipantInput {
         // Cancellation while waiting for capacity leaves the previous deal in
         // force. Once reserved, publishing and sending have no suspension point.
         if let Some(epoch) = epoch {
-            msg.page = Some(super::turn_status::TurnPage::new(epoch.number));
+            msg.page = Some(match epoch.id {
+                Some(id) => super::turn_status::TurnPage::with_id(epoch.number, id),
+                None => super::turn_status::TurnPage::new(epoch.number),
+            });
             if let Some(cell) = epoch.cell {
                 cell.store(epoch.number, std::sync::atomic::Ordering::Release);
             }
@@ -1181,6 +1302,7 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pid);
+        register_group(&cfg.session_id, &cfg.agent_name, pid);
     }
 
     let stdin = child.stdin.take().context("subprocess missing stdin")?;
@@ -1202,6 +1324,7 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
 
     let event_tx_for_lifecycle = event_tx.clone();
     let agent_name = cfg.agent_name.clone();
+    let group_session = cfg.session_id.clone();
     tokio::spawn(async move {
         let (result, message) = tokio::select! {
             _ = kill_rx => {
@@ -1231,6 +1354,7 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
         };
         if let Some(pid) = child_pid {
             CHILD_PIDS.lock().unwrap_or_else(|p| p.into_inner()).remove(&pid);
+            unregister_group(&group_session, &agent_name, pid);
         }
         // The stdout and stdin tasks can outlive child.wait(). Invalidate
         // their idle evidence before the supervisor can install a retry.
@@ -2452,12 +2576,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(2);
         let input = ParticipantInput::new("test", tx);
         let epoch = AtomicU64::new(0);
-        assert!(input.send_page("one".into(), Some(PageEpoch { number: 1, cell: None })).await);
+        assert!(input.send_page("one".into(), Some(PageEpoch { number: 1, cell: None, id: None })).await);
         let mut runtime = RuntimeTurns::default();
         runtime.input(rx.recv().await.unwrap().page, true);
         runtime.idle().unwrap().confirm();
         assert!(input.confirmed_idle(1));
-        assert!(input.send_page("two".into(), Some(PageEpoch { number: 2, cell: Some(&epoch) })).await);
+        assert!(input.send_page("two".into(), Some(PageEpoch { number: 2, cell: Some(&epoch), id: None })).await);
         // Still waiting in the *outer* input queue; the child still reports
         // the previous turn idle. Neither epoch can retire this delivery.
         assert!(!input.confirmed_idle(2));
