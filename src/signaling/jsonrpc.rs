@@ -13,6 +13,9 @@ use crate::signaling::tool_args::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// The JSON-RPC method the prompt gate hook calls (`policy-check prompt-gate`).
+pub const PROMPT_GATE_METHOD: &str = "bothq/prompt_gate";
+
 /// Identity of the (session, agent) pair making the call. Comes from the
 /// URL path the agent's mcp-config points at.
 ///
@@ -119,6 +122,23 @@ pub async fn dispatch(
             }),
         ))),
         "ping" => Ok(Some(JsonRpcResponse::ok(id, json!({})))),
+        // The prompt gate (#216): the participant's own `UserPromptSubmit`
+        // hook asks, as that participant (its per-(session, agent) token is
+        // what reached here), whether this prompt may start a turn. Not a tool:
+        // no model calls it, and it is absent from `tools/list`.
+        PROMPT_GATE_METHOD => {
+            let prompt = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("prompt"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "missing prompt"))?;
+            if caller.token_proof.is_none() {
+                return Err(JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "the prompt gate answers a participant only"));
+            }
+            let answer = bridge.prompt_gate_decide(&caller.session_id, &caller.agent, prompt).await;
+            Ok(Some(JsonRpcResponse::ok(id, answer)))
+        }
         "tools/list" => {
             // Per caller: the core tools it can use carry the always-load
             // mark, so they need no `ToolSearch` round trip (feedback #88).
@@ -5554,6 +5574,62 @@ mod tests {
         let text = v["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("\"status\":\"parked\""), "text: {text}");
         assert!(text.contains("choice_id"), "text: {text}");
+    }
+
+    /// #216: the prompt gate answers only a participant its own MCP token
+    /// proves; with no live runtime it blocks; paused it blocks, holds and
+    /// says so ONCE in the channel; unpaused it allows, and hands what was held
+    /// back with the page the ring dealt — not with any other prompt.
+    #[tokio::test]
+    async fn the_prompt_gate_answers_a_proven_participant_by_its_sessions_pause() {
+        let (bridge, storage) = two_role_session().await;
+        let ask = |who: CallerIdentity, prompt: &str| {
+            let bridge = bridge.clone();
+            let r = req(PROMPT_GATE_METHOD, json!({"prompt": prompt}), 1);
+            async move {
+                dispatch(r, &who, &bridge).await.map(|out| serde_json::to_value(out.expect("a response")).unwrap()["result"].clone())
+            }
+        };
+        // No token proof: refused outright.
+        assert!(ask(caller(), "hello").await.is_err());
+        let mut hands = caller();
+        bridge.register_mcp_token("s1", "hands", "hands-token");
+        hands.token_proof = bridge.mcp_token_proof("s1", "hands", Some("hands-token"));
+        // No live runtime: fail closed.
+        assert_eq!(ask(hands.clone(), "hello").await.unwrap()["decision"], "block");
+        let tracker = crate::core::activity::ActivityTracker::new("s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        // Running: allowed, nothing held.
+        let allowed = ask(hands.clone(), "<task-notification>x</task-notification>").await.unwrap();
+        assert_eq!((allowed["decision"].as_str(), allowed["context"].is_null()), (Some("allow"), true));
+        // Paused: two self-started prompts blocked and held; one channel notice.
+        tracker.set_paused(true);
+        for n in ["<task-notification>canary-0001</task-notification>", "<task-notification>canary-0002</task-notification>"] {
+            let blocked = ask(hands.clone(), n).await.unwrap();
+            assert_eq!(blocked["decision"], "block", "{blocked}");
+            assert!(blocked["reason"].as_str().unwrap().contains("paused"), "{blocked}");
+        }
+        let notices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id = 's1' AND content LIKE '%runtime tried to start%'")
+            .fetch_one(storage.pool()).await.unwrap();
+        assert_eq!(notices, 1, "told once per paused stretch");
+        let leaked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE content LIKE '%canary-000%'")
+            .fetch_one(storage.pool()).await.unwrap();
+        assert_eq!(leaked, 0, "the held prompt's text is not written to the channel");
+        // Resume: a prompt the ring did not deal releases nothing.
+        tracker.set_paused(false);
+        let other = ask(hands.clone(), "<task-notification>y</task-notification>").await.unwrap();
+        assert!(other["context"].is_null(), "{other}");
+        // The dealt page carries both held prompts.
+        tracker.prompt_gate.record_dealt("hands", 4, "[user · 10:00] resume");
+        let dealt = ask(hands.clone(), "[user · 10:00] resume").await.unwrap();
+        let ctx = dealt["context"].as_str().expect("held prompts come back");
+        assert!(ctx.contains("canary-0001") && ctx.contains("canary-0002"), "{ctx}");
+        // Another participant's token is its own: eyes holds nothing of hands'.
+        bridge.register_mcp_token("s1", "eyes", "eyes-token");
+        let mut eyes = caller();
+        eyes.agent = "eyes".into();
+        eyes.token_proof = bridge.mcp_token_proof("s1", "eyes", Some("eyes-token"));
+        assert!(ask(eyes, "[user · 10:00] resume").await.unwrap()["context"].is_null());
     }
 
     #[tokio::test]

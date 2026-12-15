@@ -655,6 +655,17 @@ pub(crate) struct PageEpoch<'a> {
     pub cell: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
+/// The exact text one turn page puts on a participant's stdin: the preface
+/// (the reviewer's digest), then the batch. One definition, because the prompt
+/// gate recognises a dealt page by this text byte for byte.
+pub(crate) fn turn_page_text(preface: Option<&str>, msgs: &[PersistedMessage]) -> String {
+    let page = PersistedMessage::wire_batch(msgs);
+    match preface {
+        Some(p) if !p.is_empty() => format!("{p}{}{page}", crate::storage::WIRE_JOIN),
+        _ => page,
+    }
+}
+
 impl ParticipantInput {
     pub(crate) fn new(
         session_id: impl Into<Arc<str>>,
@@ -825,12 +836,7 @@ impl ParticipantInput {
         if msgs.is_empty() {
             return true;
         }
-        let page = PersistedMessage::wire_batch(msgs);
-        let text = match preface {
-            Some(p) if !p.is_empty() => format!("{p}{}{page}", crate::storage::WIRE_JOIN),
-            _ => page,
-        };
-        self.send_page(text, epoch).await
+        self.send_page(turn_page_text(preface, msgs), epoch).await
     }
 
     pub(crate) fn request_idle(&self, epoch: u64) {
@@ -1926,6 +1932,31 @@ fn handoff_due_hook(exe: &std::path::Path, cfg: &SpawnConfig) -> serde_json::Val
 /// reads one small file.
 pub const HANDOFF_DUE_HOOK_TIMEOUT_SECS: u64 = 5;
 
+/// The prompt gate's `UserPromptSubmit` entry (#216), for BOTH postures:
+/// before every turn's first model call — dealt or started by the CLI itself
+/// (a background command's end, a Monitor, a cron) — `policy-check
+/// prompt-gate` asks the running app, as this participant (its own
+/// mcp-config, token included), whether the session is paused, and exits 2
+/// (no model call) unless the answer is an explicit allow. `None` without an
+/// mcp-config: no participant identity to ask with (tests, never a spawn).
+fn prompt_gate_hook(exe: &std::path::Path, cfg: &SpawnConfig) -> Option<serde_json::Value> {
+    let mcp = cfg.mcp_config_path.as_ref()?;
+    let command = format!(
+        "\"{}\" policy-check prompt-gate --data-dir \"{}\" --session \"{}\" --mcp-config \"{}\"",
+        exe.display(),
+        cfg.data_dir.display(),
+        cfg.session_id,
+        mcp.display(),
+    );
+    Some(serde_json::json!([{
+        "hooks": [{ "type": "command", "command": command, "timeout": PROMPT_GATE_HOOK_TIMEOUT_SECS }],
+    }]))
+}
+
+/// How long claude-code waits for the prompt gate, in seconds. The hook's own
+/// request gives up after `policy::hooks::PROMPT_GATE_TIMEOUT` and blocks.
+pub const PROMPT_GATE_HOOK_TIMEOUT_SECS: u64 = 10;
+
 fn build_command(cfg: &SpawnConfig) -> Command {
     let bin = cfg.claude_bin.as_deref().unwrap_or("claude");
     let mut cmd = crate::process::tokio_command(bin);
@@ -2080,14 +2111,15 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                 if let Some(groups) = pre_tool_use.as_array_mut() {
                     groups.push(handoff_due_hook(&exe, cfg));
                 }
-                settings.insert(
-                    "hooks".into(),
-                    serde_json::json!({
-                        "SessionStart": compact_handoff_hook(&exe, cfg),
-                        "PreCompact": pre_compact_hook(&exe, cfg),
-                        "PreToolUse": pre_tool_use,
-                    }),
-                );
+                let mut hooks = serde_json::json!({
+                    "SessionStart": compact_handoff_hook(&exe, cfg),
+                    "PreCompact": pre_compact_hook(&exe, cfg),
+                    "PreToolUse": pre_tool_use,
+                });
+                if let Some(gate) = prompt_gate_hook(&exe, cfg) {
+                    hooks["UserPromptSubmit"] = gate;
+                }
+                settings.insert("hooks".into(), hooks);
             }
             Err(e) => warn!(
                 agent = %cfg.agent_name,
@@ -2146,6 +2178,9 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                         "PreCompact": pre_compact_hook(&exe, cfg),
                     }
                 });
+                if let Some(gate) = prompt_gate_hook(&exe, cfg) {
+                    settings["hooks"]["UserPromptSubmit"] = gate;
+                }
                 // Fold in the agent's override fragment (skillOverrides /
                 // enabledPlugins / ultracode). Built with serde_json so the
                 // payload is always valid — avoids claude-code's silent-ignore
@@ -4086,6 +4121,31 @@ mod tests {
 
         let hands = settings_arg_of(&cfg()).expect("--settings");
         assert!(!hands.to_string().contains("policy-check shell-lint"), "the Tool Gate hook lints instead: {hands}");
+    }
+
+    /// #216: BOTH postures carry the prompt gate as their only
+    /// `UserPromptSubmit` entry, bound to the session and to the participant's
+    /// own mcp-config (its identity), with claude-code's wait longer than the
+    /// hook's own request. Deleting it on either branch turns its half red.
+    #[test]
+    fn both_postures_get_the_prompt_gate_before_every_turn() {
+        for (who, c) in [("the edit-capable role", cfg()), ("the read-only role", eyes_cfg())] {
+            let s = settings_arg_of(&c).unwrap_or_else(|| panic!("{who} passes --settings"));
+            let entries = s["hooks"]["UserPromptSubmit"].as_array().unwrap_or_else(|| panic!("{who}: {s}"));
+            assert_eq!(entries.len(), 1, "{who}: {s}");
+            assert!(entries[0].get("matcher").is_none(), "{who}: every prompt: {s}");
+            let hook = &entries[0]["hooks"][0];
+            let command = hook["command"].as_str().unwrap();
+            assert!(command.contains(crate::core::prompt_gate::GATE_SUBCOMMAND), "{who}: {command}");
+            assert!(command.contains(&format!("--session \"{}\"", c.session_id)), "{who}: {command}");
+            let mcp = c.mcp_config_path.as_ref().unwrap();
+            assert!(command.contains(&format!("--mcp-config \"{}\"", mcp.display())), "{who}: {command}");
+            assert_eq!(hook["timeout"], serde_json::json!(PROMPT_GATE_HOOK_TIMEOUT_SECS), "{who}: {s}");
+            assert!(
+                crate::policy::hooks::PROMPT_GATE_TIMEOUT.as_secs() < PROMPT_GATE_HOOK_TIMEOUT_SECS,
+                "the hook answers before claude-code gives up on it"
+            );
+        }
     }
 
     /// B1e: BOTH postures carry the mid-turn handoff reminder as its OWN

@@ -68,6 +68,7 @@ mod findings;
 mod outward_body;
 pub(crate) use outward_body::{commands_run, gate_surface, is_gh_api_read, is_outward, GateSurface, RunCommand};
 mod prod_read;
+mod prompt_gate;
 pub(crate) mod prod_read_configure;
 mod readback;
 mod session_docs;

@@ -5320,6 +5320,13 @@ async fn deliver_backlog(
             (0, Some(bridge)) => bridge.turn_digest(&deps.session_id, &to.slug, to.id).await,
             _ => None,
         };
+        // The prompt gate (#216) recognises this page by its text when the
+        // participant's hook asks — recorded BEFORE the write, so the hook it
+        // triggers cannot race ahead of the record.
+        if let Some(activity) = deps.activity.as_ref() {
+            let text = crate::agents::spawn::turn_page_text(digest.as_ref().map(|d| d.text.as_str()), &receipts);
+            activity.prompt_gate.record_dealt(&to.slug, epoch, &text);
+        }
         let mut landed: Vec<(i64, Option<&str>)> = Vec::with_capacity(total);
         let mut stop: Option<Stop> = None;
         // ONE write for the whole page, retried until it lands or a command

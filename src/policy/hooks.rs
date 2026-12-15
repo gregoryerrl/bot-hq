@@ -67,7 +67,7 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
     let Some(sub) = args.first() else {
         return Err(anyhow!(
             "usage: bot-hq policy-check \
-             {{commit-msg|pre-commit|post-commit|pre-push|tool-gate|shell-lint|codex-gate|handoff-due|compact-handoff|compact-user-words|compact-gate-results|pre-compact}} \
+             {{commit-msg|pre-commit|post-commit|pre-push|tool-gate|shell-lint|codex-gate|prompt-gate|handoff-due|compact-handoff|compact-user-words|compact-gate-results|pre-compact}} \
              --data-dir <P> [--project <Q>] [--session <S>] [--msg-file <F>]"
         ));
     };
@@ -75,6 +75,7 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
     let mut project: Option<String> = None;
     let mut session: Option<String> = None;
     let mut msg_file: Option<PathBuf> = None;
+    let mut mcp_config: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -100,6 +101,13 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
                         .ok_or_else(|| anyhow!("--session needs value"))?
                         .clone(),
                 );
+                i += 2;
+            }
+            "--mcp-config" => {
+                mcp_config = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| anyhow!("--mcp-config needs value"))?,
+                ));
                 i += 2;
             }
             "--msg-file" => {
@@ -156,6 +164,16 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
         }
         "tool-gate" => run_tool_gate(&data_dir, project.as_deref(), sid),
         "shell-lint" => run_shell_lint(&data_dir, sid),
+        // The prompt gate (#216): before EVERY turn of a Claude Code
+        // participant, dealt or self-started, ask the running app — as this
+        // participant, through its own MCP address — whether the session is
+        // paused. FAIL CLOSED: only an explicit "allow" lets the model be
+        // called (`run_prompt_gate`).
+        "prompt-gate" => {
+            let _ = &data_dir;
+            let mcp = mcp_config.ok_or_else(|| anyhow!("prompt-gate needs --mcp-config"))?;
+            Ok(run_prompt_gate(&mcp))
+        }
         // The Codex connector's ONE PreToolUse hook, for both postures: the
         // read-only deny list or the Tool Gate, decided by the roster the app
         // answers for — and FAIL CLOSED, because on Codex nothing stands
@@ -330,7 +348,7 @@ pub const NATIVE_PASSED: &str = "bot-hq native-check: passed";
 
 /// Whether a `policy-check` subcommand fails closed on its own error.
 pub fn fails_closed(sub: &str) -> bool {
-    matches!(sub, "codex-gate" | "native-commit-msg" | "native-pre-commit")
+    matches!(sub, "codex-gate" | "native-commit-msg" | "native-pre-commit" | "prompt-gate")
 }
 
 /// Say a native check's pass on stdout; a refusal's words went to stderr.
@@ -853,6 +871,91 @@ fn hook_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+}
+
+/// How long the prompt gate waits for the app. Short: it stands in front of
+/// every turn, and an app that cannot answer in this time blocks the turn
+/// (the dealt case is retried by the pump's transient ladder).
+pub const PROMPT_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What the prompt gate hook prints on stderr when it blocks without the
+/// app's decision. `core::pump` recognises it in the turn's result.
+pub const PROMPT_GATE_UNCONFIRMED: &str = "bot-hq prompt-gate: could not confirm the session is not paused";
+
+/// `policy-check prompt-gate --mcp-config <path>`: a `UserPromptSubmit`
+/// hook. Reads the hook JSON on stdin, asks the app at the participant's own
+/// MCP URL (read from its mcp-config, token included), and answers:
+/// exit 0 (allowed; held prompts, if any, printed as `additionalContext`) or
+/// exit 2 with the reason on stderr (blocked: no model call).
+fn run_prompt_gate(mcp_config: &Path) -> i32 {
+    use std::io::Read;
+    let mut buf = String::new();
+    let outcome: std::result::Result<Option<String>, String> = (|| {
+        std::io::stdin().read_to_string(&mut buf).map_err(|e| format!("reading the hook input: {e}"))?;
+        let input: serde_json::Value = serde_json::from_str(&buf).map_err(|e| format!("the hook input is not JSON: {e}"))?;
+        let prompt = input.get("prompt").and_then(|p| p.as_str()).ok_or("the hook input has no prompt")?.to_string();
+        let url = prompt_gate_url(mcp_config)?;
+        ask_prompt_gate(&url, &prompt)
+    })();
+    match outcome {
+        Ok(None) => 0,
+        Ok(Some(context)) => {
+            print!(
+                "{}",
+                serde_json::json!({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}})
+            );
+            0
+        }
+        Err(why) => {
+            eprintln!("{why}");
+            2
+        }
+    }
+}
+
+/// Ask the app at `url` about `prompt`. Any failure to get an answer is
+/// [`PROMPT_GATE_UNCONFIRMED`]: the hook blocks without the app's decision.
+pub(crate) fn ask_prompt_gate(url: &str, prompt: &str) -> std::result::Result<Option<String>, String> {
+    let unconfirmed = |e: String| format!("{PROMPT_GATE_UNCONFIRMED} ({e})");
+    let rt = hook_runtime().map_err(|e| unconfirmed(format!("no runtime: {e}")))?;
+    let (status, body) = rt.block_on(async {
+        let client = reqwest::Client::builder().timeout(PROMPT_GATE_TIMEOUT).build().map_err(|e| e.to_string())?;
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": crate::signaling::PROMPT_GATE_METHOD, "params": {"prompt": prompt}});
+        let resp = client.post(url).header("content-type", "application/json").body(request.to_string()).send().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| e.to_string())?;
+        Ok::<_, String>((status, body))
+    }).map_err(unconfirmed)?;
+    classify_prompt_gate(status, &body)
+}
+
+/// The participant's own bot-hq MCP URL, from its mcp-config.
+pub(crate) fn prompt_gate_url(mcp_config: &Path) -> std::result::Result<String, String> {
+    let text = std::fs::read_to_string(mcp_config).map_err(|e| format!("{PROMPT_GATE_UNCONFIRMED} (its mcp-config: {e})"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{PROMPT_GATE_UNCONFIRMED} (its mcp-config: {e})"))?;
+    v.pointer("/mcpServers/bot-hq-signaling/url")
+        .and_then(|u| u.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{PROMPT_GATE_UNCONFIRMED} (its mcp-config names no bot-hq server)"))
+}
+
+/// Map the app's answer onto the hook's: `Ok(None)` allow, `Ok(Some(ctx))`
+/// allow with held prompts, `Err(reason)` block. Only an explicit `allow` in
+/// a successful JSON-RPC result lets the turn start.
+pub(crate) fn classify_prompt_gate(status: reqwest::StatusCode, body: &str) -> std::result::Result<Option<String>, String> {
+    if !status.is_success() {
+        return Err(format!("{PROMPT_GATE_UNCONFIRMED} (HTTP {})", status.as_u16()));
+    }
+    let v: serde_json::Value = serde_json::from_str(body).map_err(|_| format!("{PROMPT_GATE_UNCONFIRMED} (an unreadable answer)"))?;
+    let result = v.get("result").ok_or_else(|| format!("{PROMPT_GATE_UNCONFIRMED} (an error answer)"))?;
+    match result.get("decision").and_then(|d| d.as_str()) {
+        Some("allow") => Ok(result.get("context").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(str::to_string)),
+        Some("block") => Err(format!(
+            "bot-hq prompt-gate: {}",
+            result.get("reason").and_then(|r| r.as_str()).unwrap_or("this session is paused")
+        )),
+        _ => Err(format!("{PROMPT_GATE_UNCONFIRMED} (no decision)")),
+    }
 }
 
 /// True for git's all-zero object id (the remote side of a ref create / the
@@ -2723,6 +2826,54 @@ mod tests {
     use std::process::Command;
     use tempfile::tempdir;
 
+
+    /// #216: the prompt gate's hook lets a turn start ONLY on the app's
+    /// explicit allow; everything else blocks with a reason, fail-closed.
+    #[test]
+    fn the_prompt_gate_hook_allows_only_an_explicit_allow() {
+        use reqwest::StatusCode;
+        let ok = |body: serde_json::Value| classify_prompt_gate(StatusCode::OK, &body.to_string());
+        assert_eq!(ok(serde_json::json!({"result": {"decision": "allow", "context": null}})), Ok(None));
+        assert_eq!(ok(serde_json::json!({"result": {"decision": "allow", "context": ""}})), Ok(None));
+        assert_eq!(
+            ok(serde_json::json!({"result": {"decision": "allow", "context": "held"}})),
+            Ok(Some("held".to_string()))
+        );
+        let blocked = ok(serde_json::json!({"result": {"decision": "block", "reason": "paused"}})).unwrap_err();
+        assert!(blocked.contains("prompt-gate") && blocked.contains("paused"), "{blocked}");
+        for unconfirmed in [
+            ok(serde_json::json!({"result": {}})),
+            ok(serde_json::json!({"result": {"decision": "maybe"}})),
+            ok(serde_json::json!({"error": {"code": -32602, "message": "x"}})),
+            classify_prompt_gate(StatusCode::OK, "not json"),
+            classify_prompt_gate(StatusCode::UNAUTHORIZED, r#"{"result":{"decision":"allow"}}"#),
+        ] {
+            let why = unconfirmed.unwrap_err();
+            assert!(why.starts_with(PROMPT_GATE_UNCONFIRMED), "{why}");
+            assert!(crate::core::pump::transient_error(&why), "retried as transient: {why}");
+        }
+        // The block text claude-code reports carries the subcommand, which is
+        // how the pump tells its own gate from another UserPromptSubmit hook.
+        let result = format!("{}:\n[\"/bin/bot-hq\" {} --data-dir x]: {blocked}", crate::core::prompt_gate::BLOCKED_RESULT_PREFIX, crate::core::prompt_gate::GATE_SUBCOMMAND);
+        assert!(crate::core::prompt_gate::is_gate_block(&result));
+        assert!(!crate::core::prompt_gate::is_gate_block("UserPromptSubmit operation blocked by hook:\n[/usr/local/bin/other]: no"));
+    }
+
+    /// The hook reads its address from the participant's own mcp-config and
+    /// blocks when the app cannot be reached.
+    #[test]
+    fn the_prompt_gate_hook_fails_closed_when_the_app_is_unreachable() {
+        // Port 1 on loopback: nothing listens.
+        let why = ask_prompt_gate("http://127.0.0.1:1/mcp", "hello").unwrap_err();
+        assert!(why.starts_with(PROMPT_GATE_UNCONFIRMED), "{why}");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("mcp.json");
+        assert!(prompt_gate_url(&cfg).unwrap_err().starts_with(PROMPT_GATE_UNCONFIRMED));
+        std::fs::write(&cfg, r#"{"mcpServers":{"other":{"url":"http://127.0.0.1:1/x"}}}"#).unwrap();
+        assert!(prompt_gate_url(&cfg).unwrap_err().contains("names no bot-hq server"));
+        std::fs::write(&cfg, r#"{"mcpServers":{"bot-hq-signaling":{"url":"http://127.0.0.1:9/mcp/s/hands?token=t"}}}"#).unwrap();
+        assert_eq!(prompt_gate_url(&cfg).unwrap(), "http://127.0.0.1:9/mcp/s/hands?token=t");
+    }
     /// The native area keeps the pass line as well (it does not read this layer).
     #[test]
     fn the_native_migration_check_matches_each_path_whole() {

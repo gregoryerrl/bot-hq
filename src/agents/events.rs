@@ -244,10 +244,21 @@ pub fn translate(
                 Some(mu) => parse_context_usage(last_assistant_usage.take().as_ref(), mu),
                 None => ContextReport::none(ContextVerdict::NoWindow),
             };
+            // A turn bot-hq's prompt gate stopped before any model call
+            // (#216): marked by its own stop reason, which the pump reads.
+            let gate_blocked = r
+                .result
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(crate::core::prompt_gate::is_gate_block);
             vec![AgentEvent::TurnComplete {
-                stop_reason: r.terminal_reason
-                    .filter(|reason| matches!(reason.as_str(), "aborted_streaming" | "aborted_tools"))
-                    .or(r.stop_reason),
+                stop_reason: if gate_blocked {
+                    Some(crate::core::prompt_gate::PROMPT_BLOCKED.to_string())
+                } else {
+                    r.terminal_reason
+                        .filter(|reason| matches!(reason.as_str(), "aborted_streaming" | "aborted_tools"))
+                        .or(r.stop_reason)
+                },
                 subtype: r.subtype,
                 is_error,
                 api_error_status,
@@ -501,6 +512,30 @@ mod tests {
                 assert!(*is_error, "error result must mark TurnComplete.is_error")
             }
             other => panic!("expected one errored TurnComplete, got {other:?}"),
+        }
+    }
+
+    /// #216: a turn bot-hq's own prompt gate blocked (CLI 2.1.347's result:
+    /// success, zero tokens, the hook's command quoted) is marked by its stop
+    /// reason; another UserPromptSubmit hook's block is not.
+    #[test]
+    fn a_turn_the_prompt_gate_blocked_is_marked_and_another_hooks_is_not() {
+        let blocked = |command: &str| {
+            let result = format!("UserPromptSubmit operation blocked by hook:\n[{command}]: bot-hq prompt-gate: paused\n");
+            serde_json::json!({"type":"result","subtype":"success","is_error":false,"stop_reason":null,"result":result}).to_string()
+        };
+        let ours = blocked("\"/x/bot-hq\" policy-check prompt-gate --data-dir \"/d\" --session \"s\" --mcp-config \"/m\"");
+        match translate(serde_json::from_str(&ours).unwrap(), &mut None).as_slice() {
+            [AgentEvent::TurnComplete { stop_reason, is_error, .. }] => {
+                assert_eq!(stop_reason.as_deref(), Some(crate::core::prompt_gate::PROMPT_BLOCKED));
+                assert!(!*is_error);
+            }
+            other => panic!("{other:?}"),
+        }
+        let theirs = blocked("/usr/local/bin/someone-elses-hook");
+        match translate(serde_json::from_str(&theirs).unwrap(), &mut None).as_slice() {
+            [AgentEvent::TurnComplete { stop_reason, .. }] => assert_eq!(stop_reason.as_deref(), None),
+            other => panic!("{other:?}"),
         }
     }
 

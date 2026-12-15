@@ -1162,6 +1162,34 @@ mod tests {
     /// any invented pair; no legitimate caller can be in that state because a
     /// subprocess from an earlier launch cannot reach this launch's ephemeral
     /// port (`mcp_token_matches`).
+    /// #216 end to end: the prompt-gate hook's own request, at the address
+    /// the participant's mcp-config names, reaches the app and is answered by
+    /// the session's Pause; a wrong secret is refused, and so blocks.
+    #[tokio::test]
+    async fn the_prompt_gate_hook_is_answered_through_the_participants_own_address() {
+        use crate::policy::hooks::{ask_prompt_gate, prompt_gate_url, PROMPT_GATE_UNCONFIRMED};
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "test", None).await.unwrap();
+        bridge.register_mcp_token("s1", "hands", "hands-secret");
+        let tracker = crate::core::activity::ActivityTracker::new("s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let server = start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("mcp.json");
+        std::fs::write(&cfg, mcp_config_json(server.local_addr, "s1", "hands", Some("hands-secret"), &Default::default())).unwrap();
+        let url = prompt_gate_url(&cfg).unwrap();
+        let ask = |url: String| tokio::task::spawn_blocking(move || ask_prompt_gate(&url, "<task-notification>t</task-notification>"));
+        assert_eq!(ask(url.clone()).await.unwrap(), Ok(None), "running: allowed");
+        tracker.set_paused(true);
+        let blocked = ask(url.clone()).await.unwrap().unwrap_err();
+        assert!(blocked.contains("paused") && !blocked.starts_with(PROMPT_GATE_UNCONFIRMED), "{blocked}");
+        let stranger = url.replace("hands-secret", "guess");
+        let refused = ask(stranger).await.unwrap().unwrap_err();
+        assert!(refused.starts_with(PROMPT_GATE_UNCONFIRMED), "{refused}");
+    }
+
     #[tokio::test]
     async fn an_mcp_call_needs_the_secret_that_belongs_to_the_agent() {
         let bridge = SignalingBridge::new();

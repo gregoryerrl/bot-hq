@@ -760,6 +760,9 @@ pub fn transient_error(last_line: &str) -> bool {
         "eai_again",
         "fetch failed",
         "overloaded",
+        // The prompt gate's hook could not reach the app (#216): the turn did
+        // not start, fail-closed, and is retried like a network failure.
+        crate::policy::hooks::PROMPT_GATE_UNCONFIRMED,
     ];
     if TOKENS.iter().any(|t| lower.contains(t)) {
         return true;
@@ -2039,8 +2042,37 @@ pub async fn pump_agent(
                 context,
                 subtype,
                 api_error_status,
-                ..
+                stop_reason,
             } => {
+                // **A turn bot-hq's prompt gate stopped** (#216): no model call
+                // was made. Blocked by the app's own "paused" answer, it is
+                // bot-hq's interrupt, not an error — a self-started turn's
+                // prompt and a dealt page are both held for the release. Blocked
+                // because the hook could not get an answer (fail-closed), a
+                // DEALT page is held and the turn retries like a network
+                // failure; a self-started prompt the app never saw is lost.
+                let gate_blocked = stop_reason.as_deref() == Some(crate::core::prompt_gate::PROMPT_BLOCKED);
+                let gate_unconfirmed = gate_blocked
+                    && match (turn_epoch, cfg.activity.as_ref()) {
+                        (Some(epoch), Some(activity)) => {
+                            if activity.prompt_gate.take_blocked_dealt(&cfg.slug, epoch) {
+                                false
+                            } else {
+                                activity.prompt_gate.hold_undecided_dealt(&cfg.slug, epoch);
+                                true
+                            }
+                        }
+                        _ => false,
+                    };
+                if gate_blocked {
+                    tracing::info!(
+                        agent = %cfg.slug,
+                        epoch = ?turn_epoch,
+                        unconfirmed = gate_unconfirmed,
+                        "turn stopped by the prompt gate before any model call"
+                    );
+                }
+                let is_error = is_error || gate_blocked;
                 let completed_epoch = turn_epoch;
                 let current_completion = cfg.turn_epoch.as_ref().is_none_or(|cell| {
                     completed_epoch.is_some_and(|epoch| epoch != 0 && epoch == cell.load(Ordering::Acquire))
@@ -2341,6 +2373,7 @@ pub async fn pump_agent(
                         .interrupted_epoch
                         .load(std::sync::atomic::Ordering::Acquire);
                     let host_interrupted = interrupted_completion
+                        || (gate_blocked && !gate_unconfirmed)
                         || (stamp != crate::agents::NO_INTERRUPT_EPOCH && Some(stamp) == this_turn);
                     // The errored turn's last line — what the halt banner
                     // quotes, and (round 12) what the retry ladder classifies.
@@ -2348,6 +2381,7 @@ pub async fn pump_agent(
                     // "unknown error" — the result's own subtype and HTTP status
                     // were dropped on the floor. They are the fallback now.
                     let last_line: String = match buffer.lines().rev().find(|l| !l.trim().is_empty()) {
+                        _ if gate_unconfirmed => crate::policy::hooks::PROMPT_GATE_UNCONFIRMED.to_string(),
                         Some(line) => line.to_string(),
                         None => errored_result_line(subtype.as_deref(), api_error_status),
                     }
@@ -2418,9 +2452,25 @@ pub async fn pump_agent(
                             let slug = cfg.slug.clone();
                             let line = last_line.clone();
                             let incarnation = cfg.incarnation.clone();
+                            // A gate retry expires on a Pause, or once a newer
+                            // turn was dealt to this participant (EYES, #216
+                            // plan): the held page goes with that turn instead.
+                            let gate_retry = gate_unconfirmed
+                                .then(|| cfg.activity.clone())
+                                .flatten()
+                                .map(|activity| (activity.pause_generation(), turn_epoch.unwrap_or(0), activity));
                             tokio::spawn(async move {
                                 tokio::time::sleep(delay).await;
                                 let Some(_incarnation_lease) = incarnation.enter().await else { return };
+                                if let Some((generation, failed, activity)) = &gate_retry {
+                                    if activity.is_paused()
+                                        || activity.pause_generation() != *generation
+                                        || activity.prompt_gate.last_dealt(&slug) > *failed
+                                    {
+                                        debug!(agent = %slug, "prompt-gate retry expired: paused, or a newer turn was dealt");
+                                        return;
+                                    }
+                                }
                                 let nudge = format!(
                                     "[System: {slug}'s previous turn failed with a transient \
                                      error — attempt {attempt}/{total}. The backlog \
@@ -5018,6 +5068,103 @@ mod tests {
             "",
         ] {
             assert!(!transient_error(no), "must not retry: {no:?}");
+        }
+    }
+
+    /// The completion claude-code reports for a turn bot-hq's prompt gate
+    /// blocked, run through the real translation (CLI 2.1.347's shape).
+    fn gate_blocked_end(reason: &str) -> AgentEvent {
+        let line = serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": false, "stop_reason": null,
+            "result": format!(
+                "UserPromptSubmit operation blocked by hook:\n[\"/x/bot-hq\" {} --session \"s1\"]: {reason}\n",
+                crate::core::prompt_gate::GATE_SUBCOMMAND
+            ),
+        });
+        let mut events = crate::agents::events::translate(serde_json::from_value(line).unwrap(), &mut None);
+        assert_eq!(events.len(), 1);
+        events.remove(0)
+    }
+
+    /// #216, the pump's half of the prompt gate. A dealt turn the app blocked
+    /// because the session is paused ends as bot-hq's own interrupt: the ring
+    /// hears it, nothing says "error", nothing retries. A self-started turn
+    /// blocked the same way is absorbed. A dealt turn the hook could not get
+    /// an answer for is held and retried like a network failure — and that
+    /// retry expires on a Pause.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_turn_the_prompt_gate_blocked_is_an_interrupt_or_a_retry_never_an_error() {
+        use crate::core::sequencer::SequencerCommand;
+        for case in ["paused", "stray", "unconfirmed", "unconfirmed-then-paused"] {
+            let (storage, state) = setup().await;
+            let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            cfg.bridge = Some(Arc::clone(&bridge));
+            let cell = Arc::new(std::sync::atomic::AtomicU64::new(5));
+            cfg.turn_epoch = Some(cell.clone());
+            let activity = crate::core::ActivityTracker::new(
+                "s1", Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into()],
+            );
+            cfg.activity = Some(Arc::clone(&activity));
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+            let init = || AgentEvent::Init { session_id: Some("thr".into()), api_key_source: None };
+            // A clean turn at epoch 5 first, so a later event with the cell
+            // unmoved is a turn nobody dealt.
+            ev_tx.send(init()).await.unwrap();
+            ev_tx.send(turn_end()).await.unwrap();
+            assert_eq!(next_epoch(&mut ring_rx).await, 5);
+            match case {
+                "paused" => {
+                    cell.store(6, Ordering::Release);
+                    activity.prompt_gate.record_dealt("hands", 6, "page six");
+                    activity.set_paused(true);
+                    assert!(matches!(activity.prompt_gate.decide("hands", "page six", true), crate::core::prompt_gate::Decision::Block { dealt: Some(6), .. }));
+                    ev_tx.send(init()).await.unwrap();
+                    ev_tx.send(gate_blocked_end("bot-hq prompt-gate: paused")).await.unwrap();
+                    assert_eq!(next_epoch(&mut ring_rx).await, 6, "the ring hears the dealt turn end");
+                }
+                "stray" => {
+                    activity.set_paused(true);
+                    assert!(matches!(activity.prompt_gate.decide("hands", "<task-notification>n</task-notification>", true), crate::core::prompt_gate::Decision::Block { dealt: None, .. }));
+                    ev_tx.send(init()).await.unwrap();
+                    ev_tx.send(gate_blocked_end("bot-hq prompt-gate: paused")).await.unwrap();
+                    assert_eq!(next_epoch(&mut ring_rx).await, 0, "no turn of the ring's ends");
+                    assert_eq!(activity.prompt_gate.held("hands"), 1);
+                }
+                _ => {
+                    cell.store(6, Ordering::Release);
+                    activity.prompt_gate.record_dealt("hands", 6, "page six");
+                    ev_tx.send(init()).await.unwrap();
+                    ev_tx.send(gate_blocked_end(crate::policy::hooks::PROMPT_GATE_UNCONFIRMED)).await.unwrap();
+                    assert_eq!(next_epoch(&mut ring_rx).await, 6);
+                    assert_eq!(activity.prompt_gate.held("hands"), 1, "the undecided dealt page is held");
+                    if case == "unconfirmed" {
+                        match next_wire(&mut ring_rx).await {
+                            SequencerCommand::Summon { participant_id } => assert_eq!(participant_id, 1),
+                            other => panic!("expected the retry's Summon, got {other:?}"),
+                        }
+                    } else {
+                        activity.set_paused(true);
+                    }
+                }
+            }
+            if case != "unconfirmed" {
+                // Twice the test ladder's wait: no retry comes.
+                let quiet = tokio::time::timeout(std::time::Duration::from_millis(150), ring_rx.recv()).await;
+                assert!(quiet.is_err(), "{case}: nothing more for the ring: {quiet:?}");
+            }
+            let rows = storage.messages_for_session("s1", None).await.unwrap();
+            let notices: Vec<&str> = rows.iter().filter(|m| m.kind == "system_notice").map(|m| m.content.as_str()).collect();
+            let erred = notices.iter().any(|n| n.contains("ended in") || n.contains("error"));
+            assert_eq!(erred, case.starts_with("unconfirmed"), "{case}: {notices:?}");
+            if case.starts_with("unconfirmed") {
+                assert!(notices.iter().any(|n| n.contains("retrying") && n.contains("could not confirm")), "{case}: {notices:?}");
+            }
+            assert!(storage.session_halt("s1").await.unwrap().is_none(), "{case}: no halt");
+            drop(ev_tx);
+            task.await.unwrap();
         }
     }
 

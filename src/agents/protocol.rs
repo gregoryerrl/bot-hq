@@ -222,6 +222,12 @@ pub struct ResultEvent {
     pub api_error_status: Option<Value>,
     #[serde(default)]
     pub cost_usd: Option<f64>,
+    /// The turn's final text. Read for one thing only: a turn a
+    /// `UserPromptSubmit` hook blocked carries `UserPromptSubmit operation
+    /// blocked by hook:` and the hook's command here, which is how the prompt
+    /// gate's own blocks are told apart (`core::prompt_gate::is_gate_block`).
+    #[serde(default)]
+    pub result: Option<Value>,
     #[serde(default)]
     pub usage: Option<Value>,
     /// Per-model usage map, keyed by model id — the ONLY place claude-code

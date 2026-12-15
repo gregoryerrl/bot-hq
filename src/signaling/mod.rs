@@ -31,6 +31,7 @@ pub(crate) use bridge::control_claim::ControlClaim;
 pub(crate) use bridge::ApprovalContext;
 pub(crate) use bridge::{commands_run, gate_surface, is_gh_api_read, is_outward, GateSurface, RunCommand};
 mod jsonrpc;
+pub use jsonrpc::PROMPT_GATE_METHOD;
 pub(crate) use jsonrpc::requests_temporary_halt;
 /// Parity oracle for the session-focused redesign — pins today's tool
 /// authorization so the capability rewrite can be proven not to change it.

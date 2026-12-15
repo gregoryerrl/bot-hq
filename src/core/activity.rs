@@ -180,6 +180,11 @@ pub struct ActivityTracker {
     /// three; the frozen pair carries the first two, `busy_slots` (round 12)
     /// carries every busy one.
     slugs: Mutex<Vec<String>>,
+    /// The prompt gate (#216): what each participant's `UserPromptSubmit` hook
+    /// is told while this session is paused or not. Here because the hook's
+    /// route, the sequencer's deal and the pump's completion all already hold
+    /// this tracker.
+    pub prompt_gate: crate::core::prompt_gate::PromptGate,
 }
 
 impl ActivityTracker {
@@ -212,6 +217,7 @@ impl ActivityTracker {
             bridge,
             session_id: session_id.into(),
             slugs: Mutex::new(slugs),
+            prompt_gate: Default::default(),
         })
     }
 
