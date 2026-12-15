@@ -44,7 +44,9 @@
 //! strings; quoted keys (`"key": "value"`, `'key': 'value'`) anywhere, which
 //! is the JSON fragment inside free text; long flags (`--password=v`,
 //! `--password v`); headers (`Authorization: …`, `X-Api-Key: …`, also inside a
-//! `-H '…'`). An error message quoting any of these is just text.
+//! `-H '…'`); several of these in one quoted string, separated by a written
+//! `\n`, `\r` or `\t` (`printf 'A_TOKEN=…\nB_TOKEN=…'`). An error message
+//! quoting any of these is just text.
 //!
 //! # Stated limits
 //!
@@ -69,6 +71,9 @@
 //!   ([`super::secret_scan::redact_json`]) where a caller holds the value.
 //! * Short flags (`-p…`), a userinfo with no password (`https://tok@host`)
 //!   and cookies are not covered.
+//! * Inside a quoted string, a value ends at a written `\n`, `\r` or `\t`:
+//!   a credential that holds those two characters there loses only its
+//!   first part to the marker. Outside a quote they stay part of the value.
 
 use super::secret_scan::SecretSpan;
 
@@ -317,6 +322,34 @@ fn is_boundary(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b';' | b',' | b'&' | b'|' | b'(' | b'{' | b'[' | b'?' | b'"' | b'\'' | b'`' | b'-')
 }
 
+/// Whether `pos` follows a written escape — `\n`, `\r` or `\t` as two
+/// characters, as `printf` and `echo -e` take them: a key can start there.
+fn after_written_escape(b: &[u8], pos: usize) -> bool {
+    pos >= 2 && b[pos - 2] == b'\\' && matches!(b[pos - 1], b'n' | b'r' | b't')
+}
+
+/// Whether a written escape (`\n`, `\r`, `\t`) starts at `pos`.
+fn written_escape_at(b: &[u8], pos: usize) -> bool {
+    b[pos] == b'\\' && matches!(b.get(pos + 1), Some(b'n' | b'r' | b't'))
+}
+
+/// The quote `pos` stands inside on its line, if any: single quotes take no
+/// escapes, double quotes and the bare text take a backslash's.
+fn open_quote_at(b: &[u8], pos: usize) -> Option<u8> {
+    let mut open = None;
+    let mut i = line_start(b, pos);
+    while i < pos {
+        match (open, b[i]) {
+            (Some(b'\''), b'\'') | (Some(b'"'), b'"') => open = None,
+            (None, q @ (b'\'' | b'"')) => open = Some(q),
+            (None | Some(b'"'), b'\\') => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    open
+}
+
 /// How the value after a separator is read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Style {
@@ -351,7 +384,7 @@ fn key_spans(text: &str, out: &mut Vec<SecretSpan>) {
             i += 1;
             continue;
         }
-        if !(c.is_ascii_alphabetic() || c == b'_') || (i > 0 && !is_boundary(b[i - 1])) {
+        if !(c.is_ascii_alphabetic() || c == b'_') || (i > 0 && !is_boundary(b[i - 1]) && !after_written_escape(b, i)) {
             i += 1;
             continue;
         }
@@ -395,7 +428,13 @@ fn bare_key(text: &str, key_start: usize, key_end: usize, kind: KeyKind, out: &m
     }
     let spaced_before = p > key_end;
     let flag = key_start >= 2 && &b[key_start - 2..key_start] == b"--";
-    let opener = key_start.checked_sub(1).map(|q| b[q]).filter(|c| matches!(c, b'"' | b'\'' | b'`'));
+    // The quote the key stands just inside — or, for a key after a written
+    // escape (`printf 'A=1\nB_TOKEN=2'`), the string it continues.
+    let opener = key_start
+        .checked_sub(1)
+        .map(|q| b[q])
+        .filter(|c| matches!(c, b'"' | b'\'' | b'`'))
+        .or_else(|| after_written_escape(b, key_start).then(|| open_quote_at(b, key_start)).flatten());
     if p < b.len() && b[p] == b'=' {
         // Not a comparison (`==`, `!=`, `<=`, `>=`).
         if b.get(p + 1) == Some(&b'=') || (p > 0 && matches!(b[p - 1], b'!' | b'<' | b'>')) {
@@ -765,6 +804,9 @@ fn value_span(text: &str, v: usize, style: Style, kind: KeyKind, opener: Option<
                 match b[e] {
                     b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'`' | b'<' | b'>' => break,
                     q @ (b'"' | b'\'') if opener == Some(q) => break,
+                    // Inside a quoted string, a written escape ends the value:
+                    // the next assignment follows it.
+                    b'\\' if opener.is_some() && written_escape_at(b, e) => break,
                     b'"' | b'\'' => e = closing_quote(b, e).map_or(line_end_at(b, e), |c| c + 1),
                     b'$' if b.get(e + 1) == Some(&b'{') => e = brace_end(b, e + 1),
                     b'\\' if e + 1 < b.len() && !matches!(b[e + 1], b'\n' | b'\r') => e += 2,
@@ -779,6 +821,9 @@ fn value_span(text: &str, v: usize, style: Style, kind: KeyKind, opener: Option<
             if let Some(q) = opener {
                 if let Some(n) = text[v..e].find(q as char) {
                     e = v + n;
+                }
+                if let Some(n) = (v..e).find(|&n| written_escape_at(b, n)) {
+                    e = n;
                 }
             }
             let raw = &text[v..e];
@@ -864,6 +909,32 @@ mod tests {
     /// quoted markers for bare JSON values).
     fn full(text: &str) -> String {
         super::super::secret_scan::redact(text).into_owned()
+    }
+
+    /// Several assignments in ONE quoted string, separated by a written
+    /// escape (`\n`, `\r`, `\t`) as `printf` and `echo -e` take them: each
+    /// value ends at the escape and each later key is found, so the record of
+    /// the command keeps every key and what follows the string (reported from
+    /// the live check of install U, 2026-12-15).
+    #[test]
+    fn assignments_joined_by_a_written_newline_in_one_quoted_string_are_read_one_by_one() {
+        let single = r"printf 'CANARY_DB_PASSWORD=canary-1\nCANARY_API_TOKEN=canary-2\nMAX_TOKENS=4096\nNOTE=plain' > f && cat f";
+        assert_eq!(
+            red(single),
+            format!(r"printf 'CANARY_DB_PASSWORD={A}\nCANARY_API_TOKEN={A}\nMAX_TOKENS=4096\nNOTE=plain' > f && cat f")
+        );
+        let double = r#"echo -e "A_SECRET=canary-3\r\nB_TOKEN=canary-4\tC=keep" | tee f"#;
+        assert_eq!(red(double), format!(r#"echo -e "A_SECRET={A}\r\nB_TOKEN={A}\tC=keep" | tee f"#));
+        // A header after a written newline, inside the same string.
+        let header = r"printf 'X-Api-Key: canary-5\nAccept: */*' | curl -H @- x";
+        assert_eq!(red(header), format!(r"printf 'X-Api-Key: {A}\nAccept: */*' | curl -H @- x"));
+        // A quote inside an earlier value does not close the string.
+        let quoted = r#"printf 'A_TOKEN="canary-6"\nB_TOKEN=canary-7' > f"#;
+        assert_eq!(red(quoted), format!(r#"printf 'A_TOKEN="{A}"\nB_TOKEN={A}' > f"#));
+        // Unchanged: an unquoted value keeps a written escape as part of it
+        // (the shell reads `\n` there as `n`), and an escaped quote stays in.
+        assert_eq!(red(r"A_TOKEN=canary\nrest next"), format!("A_TOKEN={A} next"));
+        assert_eq!(red(r#""A_TOKEN=can\"ary" x"#), format!(r#""A_TOKEN={A}" x"#));
     }
 
     #[test]
