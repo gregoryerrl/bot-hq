@@ -1736,7 +1736,9 @@ inside a string is read one escape level down.
   at its tool), a relayed peer message (`send_session_message`), and app_control
   error details.
 - **What a host-run command printed** (#217 B5): `format_command_output`
-  redacts stdout and stderr, each whole, before anything cuts them. That is the
+  redacts stdout and stderr, each whole, before anything cuts them — first the
+  private values the run is known to have been given (§The boundary (C2a)),
+  then both finders. That is the
   text a command run under `auto_allow` (or matching no keyword) returns to the
   agent, the approved run's out-of-band row and `gate_status`'s tail. The raw
   stdout is kept only for the publish read-back's byte match.
@@ -1769,8 +1771,8 @@ inside a string is read one escape level down.
 - An agent sees its own tool results raw — claude-code (or Codex) hands them
   over before bot-hq stores anything. Only the stored and relayed copies are
   redacted. What reaches a model before bot-hq sees it is the access boundary's
-  question (#217 Part C), not redaction's. A command run through `action_gate`
-  returns its output redacted.
+  question (#217 Part C, §The boundary (C2a)), not redaction's. A command run
+  through `action_gate` returns its output redacted.
 - The Terminal tab shows raw live output; it is an in-memory ring, never stored.
 - App log files are not redacted (the only agent free text found logged is a
   reviewer-override reason). Telemetry sends only hashes.
@@ -1792,6 +1794,102 @@ inside a string is read one escape level down.
   redacted. An unquoted shell value runs to the end of its shell word, so
   punctuation written right after it (`…=value?`) goes with it. The finder's
   module doc lists its forms and limits.
+
+---
+
+## The boundary (C2a)
+
+What reaches a model in the first place (#217 Part C, the user's pick B,
+2026-12-15: Option A for every participant now, the OS boundary of C2b
+later). Redaction cleans
+what bot-hq stores; the boundary keeps a participant from reading a credential
+at all — within Claude Code's own permission checks, which a script can step
+around (limits below). It applies from each participant's next spawn.
+`src/policy/boundary.rs` holds the lists and the finders.
+
+**What is withheld.**
+- **Files**, as Claude Code `Read(…)` deny rules (`read_deny_rules`), written
+  in the absolute `//**/…` form because a bare `**/` covers only the working
+  folder (measured): environment files anywhere (`.env`, `.env.local`,
+  `.env.*.local`, `.env.production` and the other named stages — listed one
+  by one, since a deny rule has no exception, so `.env.example`, `.sample`,
+  `.template` and `.dist` stay readable); key files (`*.pem`, `*.key`,
+  `*.p12`, `*.pfx`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`); in the home
+  folder `~/.ssh/**` (its `.pub` files too), `~/.aws/**`, `~/.azure/**`,
+  `~/.config/gcloud/**`, `~/.kube/**`, `~/.docker/config.json`, `~/.npmrc`,
+  `~/.netrc`, `~/.git-credentials`, `~/.config/gh/**`, `~/.pgpass`,
+  `~/.my.cnf`, the Claude and Codex sign-in files; and bot-hq's databases,
+  their copies, the hook token, the restart records and the session policy
+  snapshots under `<data>/.local`. The Context Library and the worktrees stay
+  readable.
+- **Variables** (`is_private_env`): a name Part B's key test reads as a
+  credential (`assigned_secrets::key_kind`: a word such as PASSWORD, PASS,
+  SECRET, TOKEN, CREDENTIAL or PAT, or a qualified KEY such as API_KEY or
+  PRIVATE_KEY, with metadata names such as `TOKEN_TTL` kept), one ending in
+  `_KEY` or `_DSN`, `DATABASE_URL`, or a value that is a URL with a password.
+
+**Where it is put.**
+- **Classic Claude participants, both postures** (`agents/spawn.rs`):
+  `remove_private_env` takes every private variable of the app's environment
+  out of the spawn, after the account's variables and before bot-hq's own, so
+  a gateway token a model row sets stands. `--settings` carries the deny rules
+  (`apply_boundary`, a union with a role or model row's own
+  `permissions.deny`; a `permissions` of another shape is replaced, with a
+  warning) and a `SessionStart` step: `bot-hq policy-check private-env-file`
+  appends to `$CLAUDE_ENV_FILE`, which Claude Code sources before each Bash
+  command, one line that asks `policy-check private-env-names` for the private
+  names of the command's environment and unsets each. That reaches what the
+  spawn cannot: a `.zshenv` export (measured) and the runtime's own gateway
+  token, which stays with Claude Code but no longer with its commands. When
+  the app cannot name its own executable, the settings carry the rules only.
+  The one-shot model pre-flight probe (`tauri_cmd::docs::headless_claude_cmd`)
+  runs with no tools (`--tools ""`) and the same variable removal.
+- **Classic Codex participants** (`agents/codex/spawn.rs`): the same variable
+  removal before `app-server`, and
+  `shell_environment_policy.ignore_default_excludes=false`, Codex's own filter
+  of names containing KEY, SECRET or TOKEN from the commands it runs (a
+  canary on `command/exec` showed them absent). No file rule: that is C2b's
+  profile.
+- **Native Claude tasks** (`native::launch::guarded_settings`, through
+  `meeting::external::add_boundary` — the native area does not name
+  `policy`): the deny rules joined with the user's own, and the
+  `SessionStart` step after the user's own groups, at a start and at the wake
+  that rewrites the settings; a local `permissions` or `SessionStart` of
+  another shape refuses the start. Their environment is already a short list.
+- **Host-run output** (`action_gate`, `signaling/bridge/action_gate.rs`,
+  `direct_commands.rs`): `known_values_of_run` collects the values of the
+  private variables the run was given and of the private keys in the private
+  environment files at the root of the session's repository — regular files
+  only, opened with no link followed, at most 64 KiB, whole lines only —
+  before the run and again after it, and `redact_known` replaces each (8 bytes
+  or more) with `[redacted: a private value]` before the finders run.
+- **Unchanged:** the Codex worker and review on call.
+
+**What a refused worker sees.** The file tool: "File is in a directory that is
+denied by your permission settings."; a checked shell command: "Permission to
+use Bash with command … has been denied."; a withheld variable is empty, with
+no message. The general rules ("Private files and variables") say so once and
+tell the worker to ask the user for what it needs.
+
+**Limits** (Option A's, stated to the user):
+- The rules stop Claude Code's file tools and the commands it checks. A script
+  or interpreter that opens the file itself, `grep -r` over a folder (measured:
+  it read the private files) and hooks and MCP servers are not stopped; C2b's
+  OS boundary is for those.
+- The `SessionStart` step is measured for Bash commands; background tasks and
+  `Monitor` are not measured. `BASH_ENV` was not exercised (the shell was zsh).
+  A variable a command or a child shell creates is not touched. Windows hook
+  execution is unverified.
+- Codex applies explicit `shell_environment_policy` `set` values after its
+  exclusions: the claim is for inherited variables only.
+- Programs that read their own login files (`gh`, `git`, `ssh`) work as
+  before; the Keychain and the SSH agent are untouched.
+- The known-value finder knows only what the run was given and the root
+  environment files of the repository: not a `.zshenv` export, nor a file the
+  command reads from elsewhere. A value shorter than 8 bytes, transformed
+  (base64, hex) or split across writes passes. It is a backstop on
+  `action_gate`'s existing output, not a protected route for commands that
+  need credentials (a typed-result contract is a separate decision).
 
 ---
 

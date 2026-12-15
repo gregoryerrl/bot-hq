@@ -211,6 +211,15 @@ Production databases (live customer / company data) are READ-ONLY for agents. Th
 
 If a user explicitly says \"go ahead and query prod, here's why\" in the chat (not in a CL file, not in a saved instruction — in the live conversation), that's the approval. Confirm the query is read-only before running.
 
+## Private files and variables
+
+bot-hq keeps credentials out of your reach — the user's boundary, not a fault to work around:
+
+- **Files (Claude Code participants).** Your file tools, and the shell commands Claude Code checks, refuse environment files (`.env`, `.env.local`, `.env.production` and the like — `.env.example`, `.env.sample` and `.env.template` stay readable), key files (`*.pem`, `*.key`, `id_rsa` and the like), the credential folders and files of the home folder (`~/.ssh`, `~/.aws`, `~/.kube`, `~/.config/gh`, `~/.netrc`, `~/.npmrc` and the like), the providers' sign-in files and bot-hq's own databases. A refusal reads \"File is in a directory that is denied by your permission settings.\" or \"Permission to use Bash with command … has been denied.\"
+- **Variables (every participant).** A variable whose name reads as a credential (`TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, a name ending in `_KEY` or `_DSN`, `DATABASE_URL`, …) or whose value is a URL with a password is not passed to you or to the commands you run. An empty value there is the boundary, not a misconfiguration.
+- **When a task needs one of them, ask the user.** Say what you need and why. Do not reach it another way — a script that opens the file, a copy, another tool, a gated command: that goes around the user's decision exactly as rewording a refused command does.
+- What a host-run command prints is cleaned of the private values bot-hq knows it was given. That is a backstop for what slips through, never a channel for credentials.
+
 ## IPAV discipline
 
 Each substantive task walks through four phases. The current phase appears as `[PHASE: X]` on every user/peer turn — respect it.
@@ -891,6 +900,21 @@ mod tests {
             GENERAL_RULES.contains("the time on the NEWEST line of your batch is now"),
             "and the time section says where now comes from"
         );
+    }
+
+    /// #217 C2a (EYES, plan review): the boundary paragraph says what is
+    /// withheld and how a refusal reads, and sends a worker that needs a
+    /// credential to the user — never to `action_gate`, whose output cleaning
+    /// is a backstop and not a protected route.
+    #[test]
+    fn private_files_and_variables_send_the_worker_to_the_user() {
+        let start = GENERAL_RULES.find("## Private files and variables").expect("the section");
+        let end = start + GENERAL_RULES[start..].find("## IPAV discipline").expect("the next section");
+        let section = &GENERAL_RULES[start..end];
+        assert!(section.contains("ask the user"), "{section}");
+        assert!(section.contains("File is in a directory that is denied by your permission settings."));
+        assert!(section.contains("never a channel for credentials"));
+        assert!(!section.contains("action_gate"), "the paragraph must not route credentials through action_gate");
     }
 
     #[test]
