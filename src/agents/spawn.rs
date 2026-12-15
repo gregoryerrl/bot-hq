@@ -33,15 +33,17 @@ use crate::storage::{AgentConfig, PersistedMessage};
 /// trusted (panic-abort / SIGTERM paths skip Drop chains entirely).
 pub static CHILD_PIDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// A participant's process group, by `(session, slug)`, and whether a Pause
+/// A participant's process groups, by `(session, slug)`, and whether a Pause
 /// stopped it (#216, EYES 84548bd0): the process-level Pause for a Claude Code
 /// runtime the prompt gate does not guard. The mark is the participant's, not
 /// one process's — a runtime that starts while it is set (the supervisor's
 /// retry, a replacement) is stopped as it registers, so nothing it starts by
-/// itself reaches a model before Resume.
+/// itself reaches a model before Resume. Every process the participant owns
+/// is listed (a replacement starts before its predecessor exits), and each is
+/// signalled by its own group, so continuing one never releases another.
 #[derive(Debug, Default)]
 struct Group {
-    pid: Option<u32>,
+    pids: Vec<u32>,
     frozen: bool,
 }
 
@@ -51,19 +53,42 @@ fn groups() -> std::sync::MutexGuard<'static, HashMap<(String, String), Group>> 
     GROUPS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Stop (`SIGSTOP`) or continue (`SIGCONT`) a whole process group. `false`
-/// where the platform has neither (Windows) or the signal failed.
-fn signal_group(pid: u32, stop: bool) -> bool {
+/// What stopping a participant's processes did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupStop {
+    /// Every process it owns is stopped.
+    Stopped,
+    /// A process it owns could not be stopped: the platform has no stop
+    /// (Windows) or the signal failed. The caller ends it instead.
+    Failed,
+    /// It owns no process now. Marked: one that starts is stopped as it does.
+    Absent,
+}
+
+#[derive(Clone, Copy)]
+enum GroupSignal {
+    Stop,
+    Continue,
+    Kill,
+}
+
+/// Signal a whole process group. `false` where the platform cannot (Windows
+/// has no stop or continue) or the signal failed.
+fn signal_group(pid: u32, signal: GroupSignal) -> bool {
     #[cfg(unix)]
     {
-        let sig = if stop { libc::SIGSTOP } else { libc::SIGCONT };
+        let sig = match signal {
+            GroupSignal::Stop => libc::SIGSTOP,
+            GroupSignal::Continue => libc::SIGCONT,
+            GroupSignal::Kill => libc::SIGKILL,
+        };
         // SAFETY: kill(2) is thread-safe; -pid targets the group the child
         // leads (process_group(0) at spawn).
         unsafe { libc::kill(-(pid as i32), sig) == 0 }
     }
     #[cfg(not(unix))]
     {
-        let _ = (pid, stop);
+        let _ = (pid, signal);
         false
     }
 }
@@ -71,9 +96,11 @@ fn signal_group(pid: u32, stop: bool) -> bool {
 pub(crate) fn register_group(session: &str, agent: &str, pid: u32) {
     let mut g = groups();
     let group = g.entry((session.to_string(), agent.to_string())).or_default();
-    group.pid = Some(pid);
-    if group.frozen && !signal_group(pid, true) {
+    group.pids.push(pid);
+    if group.frozen && !signal_group(pid, GroupSignal::Stop) {
         warn!(session, agent, pid, "a runtime that started while its participant is stopped could not be stopped");
+        // Not left running unseen while paused: ended, as a failed stop is.
+        signal_group(pid, GroupSignal::Kill);
     }
 }
 
@@ -81,47 +108,60 @@ pub(crate) fn unregister_group(session: &str, agent: &str, pid: u32) {
     let mut g = groups();
     let key = (session.to_string(), agent.to_string());
     if let Some(group) = g.get_mut(&key) {
-        if group.pid == Some(pid) {
-            group.pid = None;
-        }
-        if group.pid.is_none() && !group.frozen {
+        group.pids.retain(|p| *p != pid);
+        if group.pids.is_empty() && !group.frozen {
             g.remove(&key);
         }
     }
 }
 
-/// Stop `agent`'s process group in `session` until [`continue_groups`], and
-/// mark the participant so a runtime it starts meanwhile is stopped too.
-/// `Some(true)`: a process was stopped; `Some(false)`: there is one and it
-/// could not be (or the platform cannot); `None`: no process now (marked).
-pub(crate) fn stop_group(session: &str, agent: &str) -> Option<bool> {
-    if cfg!(not(unix)) {
-        return groups().get(&(session.to_string(), agent.to_string())).and_then(|g| g.pid).map(|_| false);
-    }
+/// Stop every process `agent` owns in `session` until [`continue_groups`],
+/// and mark the participant so a runtime it starts meanwhile is stopped too.
+pub(crate) fn stop_group(session: &str, agent: &str) -> GroupStop {
     let mut g = groups();
     let group = g.entry((session.to_string(), agent.to_string())).or_default();
-    group.frozen = true;
-    group.pid.map(|pid| signal_group(pid, true))
+    if cfg!(unix) {
+        group.frozen = true;
+    }
+    if group.pids.is_empty() {
+        return GroupStop::Absent;
+    }
+    let mut all = true;
+    for &pid in &group.pids {
+        if !signal_group(pid, GroupSignal::Stop) {
+            warn!(session, agent, pid, "a Pause could not stop this runtime's process");
+            all = false;
+        }
+    }
+    if all { GroupStop::Stopped } else { GroupStop::Failed }
 }
 
 /// Continue every stopped participant of `session` and clear the marks.
-/// Returns how many processes were continued.
-pub(crate) fn continue_groups(session: &str) -> usize {
+/// Returns `(continued, failed)` processes; one that cannot be continued is
+/// ended (it would otherwise stay stopped with its mark gone), and its
+/// participant starts again through the stale-session path.
+pub(crate) fn continue_groups(session: &str) -> (usize, usize) {
     let mut g = groups();
-    let mut continued = 0;
-    g.retain(|(s, _), group| {
+    let (mut continued, mut failed) = (0, 0);
+    g.retain(|(s, agent), group| {
         if s != session {
             return true;
         }
         if group.frozen {
             group.frozen = false;
-            if let Some(pid) = group.pid {
-                continued += usize::from(signal_group(pid, false));
+            for &pid in &group.pids {
+                if signal_group(pid, GroupSignal::Continue) {
+                    continued += 1;
+                } else {
+                    failed += 1;
+                    warn!(session = %s, agent = %agent, pid, "a stopped runtime could not be continued; ending it");
+                    signal_group(pid, GroupSignal::Kill);
+                }
             }
         }
-        group.pid.is_some()
+        !group.pids.is_empty()
     });
-    continued
+    (continued, failed)
 }
 
 /// Is `agent` of `session` marked stopped?
@@ -130,10 +170,22 @@ pub(crate) fn group_stopped(session: &str, agent: &str) -> bool {
     groups().get(&(session.to_string(), agent.to_string())).is_some_and(|g| g.frozen)
 }
 
-/// The process group of `agent` in `session`, if a runtime is running.
+/// A test's stand-in runtime: its group is killed when this drops, so a
+/// failing assertion never leaves a stopped or ticking process behind.
+#[cfg(all(test, unix))]
+pub(crate) struct ReapGroup(pub u32);
+
+#[cfg(all(test, unix))]
+impl Drop for ReapGroup {
+    fn drop(&mut self) {
+        signal_group(self.0, GroupSignal::Kill);
+    }
+}
+
+/// The processes `agent` of `session` owns.
 #[cfg(test)]
-pub(crate) fn group_of(session: &str, agent: &str) -> Option<u32> {
-    groups().get(&(session.to_string(), agent.to_string())).and_then(|g| g.pid)
+pub(crate) fn groups_of(session: &str, agent: &str) -> Vec<u32> {
+    groups().get(&(session.to_string(), agent.to_string())).map(|g| g.pids.clone()).unwrap_or_default()
 }
 
 /// Sync, signal-safe child reaper. Walks the registered PIDs and

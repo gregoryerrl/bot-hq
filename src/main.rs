@@ -808,7 +808,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                             // stream there is nothing left to race.
                             core_for_worker.halt_declared(&session_id, &agent, incarnation, temporary).await;
                         }
-                        SignalingEvent::StrayTurn { session_id, agent, epoch, incarnation } => {
+                        SignalingEvent::StrayTurn { session_id, agent, epoch, incarnation, paused_stray } => {
                             // D3: a turn nobody dealt, while another
                             // participant holds the ring — stop it; the agent
                             // picks it up at its next dealt turn. Spawned:
@@ -817,7 +817,12 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                             // behind it.
                             let core = Arc::clone(&core_for_worker);
                             tokio::spawn(async move {
-                                core.stray_turn(&session_id, &agent, epoch, Some(incarnation)).await;
+                                match paused_stray {
+                                    // #216 A2: the session is paused — stopped
+                                    // whatever D3 says, ended if it ignores it.
+                                    Some(stray) => core.paused_stray_turn(&session_id, &agent, epoch, stray, incarnation).await,
+                                    None => core.stray_turn(&session_id, &agent, epoch, Some(incarnation)).await,
+                                }
                             });
                         }
                         SignalingEvent::StagedDeliveryDue { session_id, finished } => {

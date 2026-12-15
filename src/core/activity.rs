@@ -97,6 +97,16 @@ struct Inner {
     /// use unscoped marks; a turn completion may clear only its own generation.
     busy_epochs: HashMap<String, u64>,
     cancelling: bool,
+    /// Self-started turns in flight (#216 A2): slug → the pump's number for
+    /// that stray turn. Not "busy" (no ring turn is held, and D3 reads busy),
+    /// but a Pause waits for them like a busy turn: its idle wait and the
+    /// cancel's settle count them, so a stray that ignores the interrupt
+    /// reaches the kill.
+    strays: HashMap<String, u64>,
+    /// A Pause's process stop is still owed (#216, EYES 6ec6fcd7): the cancel
+    /// does not settle — the session does not read Paused — until the
+    /// unguarded runtimes are stopped or ended.
+    pause_stop_pending: bool,
     /// Last derived state we emitted — so we only fire on an actual change.
     last: SessionActivity,
     /// Last per-participant flags we emitted. Tracked separately from `last`
@@ -115,6 +125,12 @@ impl Inner {
 
     fn any_busy(&self) -> bool {
         self.busy.values().any(|b| *b)
+    }
+
+    /// A turn of any kind still in flight: a dealt one, or one a runtime
+    /// started by itself.
+    fn any_turn(&self) -> bool {
+        self.any_busy() || !self.strays.is_empty()
     }
 
     /// Did any participant's busy flag change since the last emit?
@@ -148,6 +164,8 @@ pub struct ActivityTracker {
     /// read it (with `cancelling`, via `holds_wakes`): a tray answer's release
     /// and the idle watchdog; the sequencer reads `is_paused` at its D35 gate.
     paused: AtomicBool,
+    /// See [`fence_respawn`](Self::fence_respawn).
+    respawn_fenced: AtomicBool,
     /// Changes even if a Pause is later released before a queued control acts.
     pause_generation: AtomicU64,
     /// The meeting work hold (B(a), plan of s-fcf14763). Seeded from the
@@ -192,6 +210,7 @@ impl ActivityTracker {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.busy.retain(|slug, _| slugs.contains(slug));
         g.busy_epochs.retain(|slug, _| slugs.contains(slug));
+        g.strays.retain(|slug, _| slugs.contains(slug));
         self.prompt_gate.retain(&slugs);
         *self.slugs.lock().unwrap_or_else(|p| p.into_inner()) = slugs;
         self.recompute_locked(&mut g, true);
@@ -211,11 +230,14 @@ impl ActivityTracker {
                 busy: HashMap::new(),
                 busy_epochs: HashMap::new(),
                 cancelling: false,
+                strays: HashMap::new(),
+                pause_stop_pending: false,
                 last: SessionActivity::Idle,
                 last_busy: HashMap::new(),
             }),
             awaiting,
             paused: AtomicBool::new(false),
+            respawn_fenced: AtomicBool::new(false),
             pause_generation: AtomicU64::new(0),
             work_hold: AtomicBool::new(false),
             idled_since_cancel: AtomicBool::new(false),
@@ -305,10 +327,12 @@ impl ActivityTracker {
         if !paused {
             // Under the same lock as the latch, so a stop decided against a
             // Pause can never land after the Resume that ended it.
-            let continued = crate::agents::spawn::continue_groups(&self.session_id);
-            if continued > 0 {
-                tracing::info!(session_id = %self.session_id, continued, "resume: continued the processes a Pause stopped");
+            let (continued, failed) = crate::agents::spawn::continue_groups(&self.session_id);
+            if continued + failed > 0 {
+                tracing::info!(session_id = %self.session_id, continued, failed, "resume: continued the processes a Pause stopped");
             }
+            g.pause_stop_pending = false;
+            self.respawn_fenced.store(false, Ordering::Release);
         }
         self.recompute_locked(&mut g, false);
     }
@@ -319,13 +343,13 @@ impl ActivityTracker {
     /// a dealt page reached the conversation without it asking), so a turn
     /// its runtime starts by itself cannot reach a model while paused. Only
     /// while the latch is set, checked under its lock; [`set_paused`]`(false)`
-    /// continues them. Returns each participant it acted on, and whether a
-    /// process was stopped (`None`: none running; marked, so one that starts
-    /// is stopped as it does).
+    /// continues them. Returns each participant it acted on and what the stop
+    /// did ([`GroupStop`](crate::agents::spawn::GroupStop): a `Failed` one —
+    /// Windows, or a failed signal — is the caller's to end).
     ///
     /// [`PromptGate::armed`]: crate::core::prompt_gate::PromptGate::armed
     /// [`set_paused`]: Self::set_paused
-    pub fn stop_unguarded(&self) -> Vec<(String, Option<bool>)> {
+    pub fn stop_unguarded(&self) -> Vec<(String, crate::agents::spawn::GroupStop)> {
         let _g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !self.paused.load(Ordering::Acquire) {
             return Vec::new();
@@ -340,8 +364,61 @@ impl ActivityTracker {
             .collect()
     }
 
+    /// A Pause began whose process stop is still owed: the cancel does not
+    /// settle until [`end_pause_stop`](Self::end_pause_stop).
+    pub fn begin_pause_stop(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.pause_stop_pending = true;
+    }
+
+    /// The Pause's process stop is done (or ended the runtimes it could not
+    /// stop): the cancel may settle.
+    pub fn end_pause_stop(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.pause_stop_pending = false;
+        self.recompute_locked(&mut g, false);
+    }
+
+    /// A Pause ended a runtime it could not stop (#216, EYES 39573ed7): the
+    /// session's stale handle is not respawned by anything but Resume (or the
+    /// user's Send, which resumes). Cleared by `set_paused(false)`.
+    pub fn fence_respawn(&self) {
+        self.respawn_fenced.store(true, Ordering::Release);
+    }
+
+    /// See [`fence_respawn`](Self::fence_respawn).
+    pub fn respawn_fenced(&self) -> bool {
+        self.respawn_fenced.load(Ordering::Acquire)
+    }
+
+    /// `slug`'s runtime started a turn by itself; the pump numbers it.
+    pub fn stray_started(&self, slug: &str, stray: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.strays.insert(slug.to_string(), stray);
+    }
+
+    /// That stray turn ended (completed, or its process went). Only that one:
+    /// a successor's mark stays.
+    pub fn stray_ended(&self, slug: &str, stray: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if g.strays.get(slug) == Some(&stray) {
+            g.strays.remove(slug);
+            self.recompute_locked(&mut g, false);
+        }
+    }
+
+    /// The stray turn of `slug` in flight, if any.
+    pub fn stray_in_flight(&self, slug: &str) -> Option<u64> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).strays.get(slug).copied()
+    }
+
     pub(crate) fn pause_generation(&self) -> u64 {
         self.pause_generation.load(Ordering::Acquire)
+    }
+
+    /// Is a cancel still settling (the session reads as stopping)?
+    pub fn is_cancelling(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).cancelling
     }
 
     /// Whether the pause latch is set. The sequencer reads it at its D35 gate;
@@ -511,7 +588,7 @@ impl ActivityTracker {
         loop {
             {
                 let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-                if !g.any_busy() {
+                if !g.any_turn() {
                     return true;
                 }
             }
@@ -529,13 +606,13 @@ impl ActivityTracker {
         // of sticking. Done BEFORE derive so the emitted state reflects it.
         // (Set true by `set_cancelling` on Stop; the agents' pumps then clear
         // their `busy` as they die.)
-        if !g.any_busy() {
+        if !g.any_turn() {
             // Record that the agents reached idle. Read after the escalation
             // window by `escalation_outcome`, which must not skip the SIGKILL
             // for an agent that never got here.
             self.idled_since_cancel.store(true, Ordering::Release);
         }
-        if g.cancelling && !g.any_busy() {
+        if g.cancelling && !g.any_turn() && !g.pause_stop_pending {
             g.cancelling = false;
         }
         let next = SessionActivity::derive(
@@ -627,7 +704,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pause_stops_an_unguarded_runtime_at_the_process_until_resume() {
-        use crate::agents::spawn::{group_of, group_stopped, register_group, unregister_group};
+        use crate::agents::spawn::{group_stopped, groups_of, register_group, unregister_group, GroupStop};
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let ticker = |name: &str| {
@@ -655,11 +732,12 @@ mod tests {
         let (mut eyes, eyes_out) = ticker("eyes");
         register_group(&session, "hands", hands.id());
         register_group(&session, "eyes", eyes.id());
+        let _reap = [crate::agents::spawn::ReapGroup(hands.id()), crate::agents::spawn::ReapGroup(eyes.id())];
         settle();
         // Not paused: nothing is stopped.
         assert!(t.stop_unguarded().is_empty());
         t.set_paused(true);
-        assert_eq!(t.stop_unguarded(), vec![("hands".to_string(), Some(true))]);
+        assert_eq!(t.stop_unguarded(), vec![("hands".to_string(), GroupStop::Stopped)]);
         assert!(group_stopped(&session, "hands") && !group_stopped(&session, "eyes"));
         settle();
         assert!(state(hands.id()).starts_with('T'), "{}", state(hands.id()));
@@ -671,12 +749,13 @@ mod tests {
         // A runtime that starts for the stopped participant meanwhile (the
         // supervisor's retry) is stopped as it registers.
         let (mut retry, retry_out) = ticker("retry");
+        let _reap_retry = crate::agents::spawn::ReapGroup(retry.id());
         register_group(&session, "hands", retry.id());
         settle();
         let retry_at = ticks(&retry_out);
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(ticks(&retry_out), retry_at, "the retry is stopped too");
-        assert_eq!(group_of(&session, "hands"), Some(retry.id()));
+        assert_eq!(groups_of(&session, "hands"), vec![hands.id(), retry.id()], "both owned, each signalled by its own group");
         // Resume continues the stopped one and clears the marks.
         t.set_paused(false);
         settle();
@@ -684,13 +763,14 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(ticks(&retry_out) > resumed_at, "continued at Resume");
         assert!(!group_stopped(&session, "hands"));
-        // The first process was replaced in the registry; continue it by hand
-        // before cleaning up, as its group is no longer the participant's.
-        unsafe { libc::kill(-(hands.id() as i32), libc::SIGCONT); }
+        let hands_resumed = ticks(&hands_out);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(ticks(&hands_out) > hands_resumed, "the earlier process is continued too, by its own group");
         for child in [&mut hands, &mut eyes, &mut retry] {
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
             let _ = child.wait();
         }
+        unregister_group(&session, "hands", hands.id());
         unregister_group(&session, "hands", retry.id());
         unregister_group(&session, "eyes", eyes.id());
     }

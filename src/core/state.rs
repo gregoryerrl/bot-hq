@@ -650,6 +650,13 @@ impl AppState {
             if !handle.is_stale() {
                 return Ok(());
             }
+            // #216 (EYES 39573ed7): a Pause ended a runtime it could not stop.
+            // Nothing but Resume — or the user's Send, which resumes — starts
+            // it again: a view, a tray answer or a host start leaves it down.
+            if handle.activity.is_paused() && handle.activity.respawn_fenced() && !allow_paused_restart {
+                tracing::info!(session_id, "a runtime the Pause ended stays down until Resume");
+                return Ok(());
+            }
         }
         // Slow path: take the spawn gate so concurrent callers serialize, then
         // re-check under the gate — a racing call may have spawned while we
@@ -676,6 +683,9 @@ impl AppState {
             }
             if let Some(handle) = sessions.get(session_id) {
                 if !handle.is_stale() {
+                    return Ok(());
+                }
+                if handle.activity.is_paused() && handle.activity.respawn_fenced() && !allow_paused_restart {
                     return Ok(());
                 }
                 // A start on someone's behalf — a controller's, or one the host decided
@@ -963,6 +973,11 @@ impl AppState {
             // note): once every pump goes idle the tracker auto-clears
             // cancelling and the session lands in Paused, not Idle — input
             // enabled, session held until the user steers, resumes, or closes.
+            // The cancel settles (the session reads Paused) only once the
+            // runtimes the prompt gate does not guard are stopped (#216) —
+            // owed BEFORE the cancel is marked, or a session with nobody busy
+            // would settle at the mark.
+            handle.activity.begin_pause_stop();
             handle.activity.set_cancelling(true);
             handle.activity.set_paused(true);
             // Only timestamp the request here. Cancellation still flows
@@ -1229,6 +1244,35 @@ impl AppState {
         let idled = activity.idled_since_cancel();
         let outcome = Self::escalation_outcome(both_idle, superseded, idled);
 
+        // #216 (EYES 84548bd0, 6ec6fcd7): FIRST, before any bookkeeping that
+        // awaits a database or a lock, a runtime the prompt gate does not
+        // guard is stopped at the process — its turn is interrupted (or about
+        // to be killed), and the atomic grace was already given. A runtime
+        // that cannot be stopped (Windows, a failed signal) is ended instead,
+        // and the stale session it leaves is fenced against any respawn but
+        // Resume's (EYES 39573ed7). Only then may the cancel settle: until
+        // `end_pause_stop` the session still reads as stopping, not Paused.
+        let stopped = activity.stop_unguarded();
+        let stop_window_ms = deferred_ms + entered.elapsed().as_millis() as u64;
+        let unstoppable: Vec<String> = stopped
+            .iter()
+            .filter(|(_, how)| *how == crate::agents::spawn::GroupStop::Failed)
+            .map(|(slug, _)| slug.clone())
+            .collect();
+        if !unstoppable.is_empty() && !matches!(outcome, EscalationOutcome::Sigkill) {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(handle) = sessions.get_mut(session_id) {
+                handle.activity.fence_respawn();
+                for agent in handle.agents_mut().filter(|a| unstoppable.contains(&a.slug)) {
+                    agent.handle.kill();
+                }
+            }
+        }
+        activity.end_pause_stop();
+        if !stopped.is_empty() {
+            tracing::info!(session_id, ?stopped, window_ms = stop_window_ms, "pause: unguarded runtimes stopped at the process");
+        }
+
         // Record BEFORE acting: a SIGKILL tears the session down, and telemetry
         // written after that is telemetry you don't get for the case you most
         // need it. Best-effort — losing a row must never block a cancel.
@@ -1255,6 +1299,35 @@ impl AppState {
             tracing::warn!(?e, session_id, "cancel: could not record cancel event");
         }
 
+        if !unstoppable.is_empty() {
+            self.pending_reconcile.lock().await.insert(session_id.to_string());
+        }
+        if !stopped.is_empty() {
+            use crate::agents::spawn::GroupStop;
+            let names = |want: GroupStop| -> Vec<&str> {
+                stopped.iter().filter(|(_, how)| *how == want).map(|(slug, _)| slug.as_str()).collect()
+            };
+            let mut text = format!(
+                "[System: Paused. bot-hq's Pause guard is not running for {}, so ",
+                stopped.iter().map(|(slug, _)| slug.as_str()).collect::<Vec<_>>().join(", ")
+            );
+            let mut parts = Vec::new();
+            let held = [names(GroupStop::Stopped), names(GroupStop::Absent)].concat();
+            if !held.is_empty() {
+                parts.push(format!("{} is held stopped until Resume", held.join(", ")));
+            }
+            let ended = names(GroupStop::Failed);
+            if !ended.is_empty() {
+                parts.push(format!(
+                    "{} could not be stopped and was ended; Resume starts it again",
+                    ended.join(", ")
+                ));
+            }
+            text.push_str(&parts.join(", and "));
+            text.push_str(&format!(" ({stop_window_ms} ms after the Pause).]"));
+            crate::core::post_system_notice(&self.storage, Some(&self.bridge), session_id, MessageKind::SystemNotice, text, None).await;
+        }
+
         match outcome {
             EscalationOutcome::InterruptHonored => {
                 // Process alive at a turn boundary (Cancelling auto-cleared to Idle).
@@ -1263,30 +1336,6 @@ impl AppState {
                     .lock()
                     .await
                     .insert(session_id.to_string());
-                // #216 (EYES 84548bd0): a runtime the prompt gate does not
-                // guard is stopped at the process, now that its turn is
-                // interrupted — after the atomic grace, so no commit is cut.
-                let stopped = activity.stop_unguarded();
-                if !stopped.is_empty() {
-                    let window_ms = deferred_ms + entered.elapsed().as_millis() as u64;
-                    tracing::info!(session_id, ?stopped, window_ms, "pause: unguarded runtimes stopped at the process");
-                    let names: Vec<&str> = stopped.iter().map(|(slug, _)| slug.as_str()).collect();
-                    let failed: Vec<&str> =
-                        stopped.iter().filter(|(_, s)| *s == Some(false)).map(|(slug, _)| slug.as_str()).collect();
-                    let mut text = format!(
-                        "[System: Paused. bot-hq's Pause guard is not running for {}, so its process is stopped \
-                         until Resume ({window_ms} ms after the Pause).",
-                        names.join(", ")
-                    );
-                    if !failed.is_empty() {
-                        text.push_str(&format!(
-                            " It could not be stopped for {}: a turn its runtime starts by itself can still reach a model.",
-                            failed.join(", ")
-                        ));
-                    }
-                    text.push(']');
-                    crate::core::post_system_notice(&self.storage, Some(&self.bridge), session_id, MessageKind::SystemNotice, text, None).await;
-                }
                 tracing::info!(
                     session_id,
                     "cancel: interrupt honored — process kept alive (warm cache)"
@@ -3058,6 +3107,84 @@ impl AppState {
         .await;
     }
 
+    /// **A turn a participant's runtime started by itself while the session
+    /// is PAUSED** (#216 A2). Unlike D3's [`stray_turn`](Self::stray_turn) it
+    /// is stopped whoever holds the ring and whatever background work runs —
+    /// the user stopped the session — and it is CONFIRMED stopped:
+    ///
+    /// - an atomic operation is waited out up to `ATOMIC_OP_DEFERRAL_CAP`,
+    ///   then the turn is interrupted anyway, as the Pause itself does;
+    /// - just before the interrupt, under the sessions lock, the session must
+    ///   still be paused, the incarnation the same, and THAT stray (the
+    ///   pump's number) still in flight — a Resume, a respawn or a successor
+    ///   stray between leaves it alone;
+    /// - an interrupt that cannot be queued, or that the same stray has not
+    ///   honoured within `INTERRUPT_ESCALATION`, ends the participant's
+    ///   runtime, and the stale session is fenced against any respawn but
+    ///   Resume's.
+    ///
+    /// The "stopped" notice is the pump's, at that stray's own completion.
+    pub async fn paused_stray_turn(&self, session_id: &str, agent_slug: &str, epoch: u64, stray: u64,
+        incarnation: Arc<crate::agents::incarnation::Incarnation>) {
+        let Some(_lease) = incarnation.enter().await else { return };
+        let (atomic, activity) = {
+            let sessions = self.sessions.lock().await;
+            let Some(handle) = sessions.get(session_id) else { return };
+            if !handle.agents().any(|a| a.slug == agent_slug && a.handle.incarnation().id() == incarnation.id()) {
+                return;
+            }
+            (Arc::clone(&handle.in_atomic_tool), Arc::clone(&handle.activity))
+        };
+        if atomic.load(Ordering::Acquire) {
+            let (waited_ms, capped) = await_atomic_op_or_cap(&atomic, ATOMIC_OP_DEFERRAL_CAP).await;
+            tracing::info!(session_id, agent = agent_slug, waited_ms, capped, "paused stray turn: waited out an atomic operation");
+        }
+        // Stop it, or end it: `None` = nothing to do any more.
+        let stop = |sessions: &mut HashMap<String, SessionHandle>, interrupt: bool| -> Option<bool> {
+            let handle = sessions.get_mut(session_id)?;
+            if !handle.activity.is_paused() || handle.activity.stray_in_flight(agent_slug) != Some(stray) {
+                return None;
+            }
+            let agent = handle.agents_mut().find(|a| a.slug == agent_slug && a.handle.incarnation().id() == incarnation.id())?;
+            if interrupt && agent.handle.interrupt_at("paused-stray-turn", epoch) {
+                return Some(true);
+            }
+            agent.handle.kill();
+            handle.activity.fence_respawn();
+            Some(false)
+        };
+        let interrupted = stop(&mut *self.sessions.lock().await, true);
+        let ended = match interrupted {
+            None => return,
+            Some(true) => {
+                tracing::info!(session_id, agent = agent_slug, stray, "paused stray turn: interrupted");
+                let deadline = tokio::time::Instant::now() + INTERRUPT_ESCALATION;
+                while tokio::time::Instant::now() < deadline && activity.stray_in_flight(agent_slug) == Some(stray) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                stop(&mut *self.sessions.lock().await, false) == Some(false)
+            }
+            Some(false) => true,
+        };
+        if ended {
+            tracing::warn!(session_id, agent = agent_slug, stray, "paused stray turn: not stopped in time; its runtime was ended");
+            activity.stray_ended(agent_slug, stray);
+            self.pending_reconcile.lock().await.insert(session_id.to_string());
+            crate::core::post_system_notice(
+                &self.storage,
+                Some(&*self.bridge),
+                session_id,
+                MessageKind::SystemNotice,
+                format!(
+                    "[System: {agent_slug} started a turn on its own while the session was paused and did not \
+                     stop when asked — its runtime was ended. Resume starts it again.]"
+                ),
+                None,
+            )
+            .await;
+        }
+    }
+
     pub fn subscribe_signaling(&self) -> broadcast::Receiver<SignalingEvent> {
         self.bridge.subscribe()
     }
@@ -3261,6 +3388,7 @@ mod tests {
             .spawn()
             .unwrap();
         crate::agents::spawn::register_group(&sid, "hands", runtime.id());
+        let _reap = crate::agents::spawn::ReapGroup(runtime.id());
         let ticks = || std::fs::read_to_string(&out).map(|s| s.lines().count()).unwrap_or(0);
         activity.set_cancelling(true);
         activity.set_paused(true);
@@ -3825,6 +3953,200 @@ mod tests {
             main[fwd..fwd + 400].contains("SignalingEvent::StrayTurn { .. }"),
             "StrayTurn is forwarded to the control worker"
         );
+    }
+
+    /// #216 A2: the stub's `hands` with a LIVE control channel (so an
+    /// interrupt can be queued — the stub's is closed) and a kill receiver,
+    /// the session paused and stray `7` of hands in flight.
+    async fn paused_stray_setup() -> (
+        Arc<AppState>,
+        Storage,
+        tokio::sync::mpsc::Receiver<crate::agents::protocol::ControlRequest>,
+        tokio::sync::oneshot::Receiver<()>,
+        Arc<crate::agents::incarnation::Incarnation>,
+        Arc<crate::core::activity::ActivityTracker>,
+        tempfile::TempDir,
+    ) {
+        let (state, storage, tmp) = state_with_stub().await;
+        let (ctx, crx) = tokio::sync::mpsc::channel(4);
+        let (ktx, krx) = tokio::sync::oneshot::channel();
+        let (itx, _irx) = tokio::sync::mpsc::channel(4);
+        let (_etx, erx) = tokio::sync::mpsc::channel(1);
+        let (incarnation, activity) = {
+            let mut sessions = state.sessions.lock().await;
+            let h = sessions.get_mut("s1").unwrap();
+            h.participants[0].handle = crate::agents::AgentHandle::from_parts("hands".into(), "s1", erx, itx, ctx, ktx);
+            h.participants[0].turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(15)));
+            h.activity.set_paused(true);
+            h.activity.stray_started("hands", 7);
+            (h.participants[0].handle.incarnation(), Arc::clone(&h.activity))
+        };
+        (Arc::new(state), storage, crx, krx, incarnation, activity, tmp)
+    }
+
+    async fn said(storage: &Storage, what: &str) -> bool {
+        storage.messages_for_session("s1", None).await.unwrap().iter().any(|m| m.content.contains(what))
+    }
+
+    /// #216 A2: a turn a runtime started by itself while the session is
+    /// paused is interrupted whoever holds the ring (nobody here), confirmed
+    /// by that same stray's end; one that ignores the interrupt, or cannot be
+    /// sent it, ends the runtime and fences the stale session; a Resume or a
+    /// successor stray before the interrupt leaves it alone.
+    #[tokio::test]
+    async fn a_paused_stray_is_interrupted_and_ended_if_it_does_not_stop() {
+        for case in ["honoured", "ignored", "unqueueable", "resumed", "successor"] {
+            let (state, storage, mut crx, mut krx, incarnation, activity, _tmp) = paused_stray_setup().await;
+            match case {
+                "resumed" => activity.set_paused(false),
+                "successor" => { activity.stray_ended("hands", 7); activity.stray_started("hands", 8); }
+                _ => {}
+            }
+            if case == "unqueueable" {
+                // A full control channel: the interrupt cannot be queued.
+                let h = state.sessions.lock().await;
+                for _ in 0..4 { let _ = h["s1"].participants[0].handle.control_tx.try_send(crate::agents::protocol::ControlRequest::interrupt("fill")); }
+            }
+            let task = tokio::spawn({
+                let state = Arc::clone(&state);
+                let incarnation = Arc::clone(&incarnation);
+                async move { state.paused_stray_turn("s1", "hands", 15, 7, incarnation).await }
+            });
+            if case == "honoured" {
+                assert!(crx.recv().await.is_some(), "the interrupt is queued");
+                activity.stray_ended("hands", 7);
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), task).await.expect("bounded").unwrap();
+            let killed = krx.try_recv().is_ok();
+            let fenced = activity.respawn_fenced();
+            let told = said(&storage, "did not stop when asked").await;
+            match case {
+                "honoured" => assert!(!killed && !fenced && !told, "{case}"),
+                "ignored" | "unqueueable" => {
+                    assert!(killed && fenced && told, "{case}: killed={killed} fenced={fenced} told={told}");
+                    assert_eq!(activity.stray_in_flight("hands"), None, "{case}");
+                }
+                _ => {
+                    assert!(!killed && !fenced && !told, "{case}");
+                    assert!(crx.try_recv().is_err(), "{case}: no interrupt");
+                }
+            }
+        }
+    }
+
+    /// #216 A2 (the second occurrence): a Pause landing while a stray turn is
+    /// already running waits for that stray like a dealt turn — honoured when
+    /// it ends, the kill when it does not — where before it read "honoured"
+    /// at once.
+    #[tokio::test]
+    async fn a_pause_during_a_running_stray_waits_for_it_and_kills_it_if_it_runs_on() {
+        for ends in [true, false] {
+            let (state, storage, _tmp) = state_with_stub().await;
+            let activity = Arc::clone(&state.sessions.lock().await["s1"].activity);
+            activity.stray_started("hands", 3);
+            activity.begin_pause_stop();
+            activity.set_cancelling(true);
+            activity.set_paused(true);
+            if ends {
+                let a = Arc::clone(&activity);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    a.stray_ended("hands", 3);
+                });
+            }
+            state.interrupt_then_escalate("s1", "2026-12-15T10:00:00Z", 0, false, None).await;
+            let rows = storage.list_cancel_events(Some("s1")).await.unwrap();
+            assert_eq!(rows[0].outcome, if ends { "honored" } else { "sigkill" }, "ends={ends}");
+            assert!(!activity.is_cancelling() || !ends, "settled once the stray ended");
+        }
+    }
+
+    /// #216 (EYES 6ec6fcd7): the process stop happens BEFORE the cancel's
+    /// bookkeeping — with the database's writer held by someone else, an
+    /// unguarded runtime is already stopped while the escalation still waits
+    /// to write its cancel row; and the session reads as stopping, not
+    /// Paused, until the stop is done.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pause_stops_an_unguarded_runtime_before_its_bookkeeping() {
+        use std::os::unix::process::CommandExt;
+        let sid = format!("s-pause-writer-{}", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("t.db")).await.unwrap();
+        storage.create_session(&sid, "t", None).await.unwrap();
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let server = crate::signaling::start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+        let state = Arc::new(AppState::new(crate::paths::Paths::for_data_dir(dir.path().to_path_buf()), storage.clone(), server).await);
+        let (handle, _stdin) = crate::core::session::stub_session_for_tests(&sid, &bridge).await;
+        let activity = Arc::clone(&handle.activity);
+        state.sessions.lock().await.insert(sid.clone(), handle);
+        activity.prompt_gate.set_gated("hands", true);
+        let out = dir.path().join("ticks");
+        let mut runtime = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("while :; do echo t >> '{}'; sleep 0.02; done", out.display()))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        crate::agents::spawn::register_group(&sid, "hands", runtime.id());
+        let _reap = crate::agents::spawn::ReapGroup(runtime.id());
+        let ticks = || std::fs::read_to_string(&out).map(|s| s.lines().count()).unwrap_or(0);
+        activity.begin_pause_stop();
+        activity.set_cancelling(true);
+        activity.set_paused(true);
+        assert!(activity.is_cancelling(), "nobody busy, yet the stop is owed: still stopping");
+        // Someone else holds the database's writer.
+        let mut writer = storage.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+        let task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let sid = sid.clone();
+            async move { state.interrupt_then_escalate(&sid, "2026-12-15T10:00:00Z", 0, false, None).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let at = ticks();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(ticks(), at, "stopped while the writer is still held");
+        assert!(!task.is_finished(), "the bookkeeping is what waits");
+        assert!(!activity.is_cancelling(), "settled to Paused once stopped");
+        sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+        drop(writer);
+        task.await.unwrap();
+        activity.set_paused(false);
+        unsafe { libc::kill(-(runtime.id() as i32), libc::SIGKILL); }
+        let _ = runtime.wait();
+        crate::agents::spawn::unregister_group(&sid, "hands", runtime.id());
+    }
+
+    /// #216 (EYES 39573ed7): a stale session whose runtime a Pause ended is
+    /// not respawned by a plain start (a view, a tray answer) while paused;
+    /// Resume clears the fence.
+    #[tokio::test]
+    async fn a_runtime_the_pause_ended_is_not_respawned_before_resume() {
+        let (state, _storage, _tmp) = state_with_stub().await;
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        state.set_session_starter(Arc::new({
+            let starts = Arc::clone(&starts);
+            move |_| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { anyhow::bail!("not in this test") })
+            }
+        }));
+        // The stub's stdin is closed: its handle reads stale, as a runtime the
+        // Pause ended does.
+        let activity = Arc::clone(&state.sessions.lock().await["s1"].activity);
+        assert!(state.sessions.lock().await["s1"].is_stale());
+        activity.set_paused(true);
+        activity.fence_respawn();
+        state.ensure_session_started("s1").await.unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "fenced: nothing spawned");
+        activity.fence_respawn();
+        activity.set_paused(true);
+        activity.set_paused(false);
+        assert!(!activity.respawn_fenced(), "Resume clears the fence");
+        state.ensure_session_started("s1").await.unwrap_err();
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "unfenced: the stale session respawns as before");
     }
 
     /// D3: the stub's one agent, `hands`, with its epoch cell at `cell` and —

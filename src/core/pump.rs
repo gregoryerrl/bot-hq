@@ -1398,6 +1398,12 @@ pub async fn pump_agent(
     // #216: told the channel this runtime's prompt gate is not armed. Once
     // per pump (a runtime).
     let mut gate_unarmed_told = false;
+    // #216 A2: the self-started turn in flight, by this pump's own number
+    // (`stray_seq`), so a stop asked for one can never land on its successor;
+    // and whether a stop was asked for it because the session is paused.
+    let mut stray_seq: u64 = 0;
+    let mut stray_open: Option<u64> = None;
+    let mut stray_paused_stop = false;
     // How many background tasks (agents, shells) this participant's process has
     // RUNNING, by claude-code's own count (`AgentEvent::BackgroundTasks`). While
     // it is non-zero, D3 does not stop a stray turn: claude-code's interrupt
@@ -1731,7 +1737,8 @@ pub async fn pump_agent(
                             | AgentEvent::ToolResult { .. }
                             | AgentEvent::Init { .. }
                     );
-                    if still_running && !stray_stop_asked && atomic_tool_id.is_none() {
+                    let paused = cfg.activity.as_ref().is_some_and(|a| a.is_paused());
+                    if still_running && !stray_stop_asked && atomic_tool_id.is_none() && !paused {
                         if let (Some(activity), Some(bridge)) = (&cfg.activity, &cfg.bridge) {
                             if let Some(holder) = activity.busy_other_than(&cfg.slug) {
                                 stray_stop_asked = true;
@@ -1800,6 +1807,63 @@ pub async fn pump_agent(
                         since_last_completion_ms = turn_opened_at.elapsed().as_millis() as u64,
                         "turn opened: first event since this pump's last completion"
                     );
+                }
+            }
+        }
+        // #216 A2: a turn this runtime started by itself. Its first content
+        // event opens it (numbered); its completion or the process's exit
+        // closes it. A Pause waits for it like a dealt turn; while paused it
+        // is stopped whoever holds the ring and whatever runs in the
+        // background (the user stopped the session), and confirmed stopped
+        // (`AppState::paused_stray_turn`). An `Init` or a notice alone opens
+        // nothing: a respawn speaks before any deal.
+        if turn_epoch.is_none() && !cfg.is_booting() {
+            if stray_open.is_none()
+                && matches!(event, AgentEvent::Text(_) | AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. })
+            {
+                stray_seq += 1;
+                stray_open = Some(stray_seq);
+                stray_paused_stop = false;
+                if let Some(activity) = &cfg.activity {
+                    activity.stray_started(&cfg.slug, stray_seq);
+                }
+            }
+            if let (Some(stray), Some(activity), Some(bridge)) = (stray_open, &cfg.activity, &cfg.bridge) {
+                let running = matches!(
+                    event,
+                    AgentEvent::Text(_) | AgentEvent::Notice(_) | AgentEvent::ToolUse { .. } | AgentEvent::ToolResult { .. }
+                );
+                if running && !stray_paused_stop && activity.is_paused() {
+                    stray_paused_stop = true;
+                    let live = cfg.turn_epoch.as_ref().map(|c| c.load(Ordering::Acquire)).unwrap_or(0);
+                    tracing::info!(agent = %cfg.slug, stray, "a self-started turn while paused: asking its stop");
+                    bridge.notify_paused_stray_turn(&cfg.session_id, &cfg.slug, live, stray, &cfg.incarnation);
+                }
+            }
+        }
+        if matches!(event, AgentEvent::TurnComplete { .. } | AgentEvent::Exited(_)) {
+            if let Some(stray) = stray_open.take() {
+                if let Some(activity) = &cfg.activity {
+                    activity.stray_ended(&cfg.slug, stray);
+                }
+                if std::mem::take(&mut stray_paused_stop) && matches!(event, AgentEvent::TurnComplete { .. }) {
+                    if crate::core::post_system_notice(
+                        &storage,
+                        cfg.bridge.as_deref(),
+                        &cfg.session_id,
+                        MessageKind::SystemNotice,
+                        format!(
+                            "[System: {} started a turn on its own while the session was paused — it was \
+                             stopped; it acts on what it was told at its first turn after Resume.]",
+                            cfg.slug
+                        ),
+                        None,
+                    )
+                    .await
+                    .is_none()
+                    {
+                        warn!(agent = %cfg.slug, "the paused-stray notice was not posted");
+                    }
                 }
             }
         }
@@ -4062,6 +4126,80 @@ mod tests {
             }
         }
         seen
+    }
+
+    /// #216 A2: while the session is paused, a turn the runtime started by
+    /// itself is asked to stop — once, numbered — whoever holds the ring (or
+    /// nobody), whatever background work runs, and before any turn was dealt
+    /// (`cell == 0`); D3's own ask stays out of it. The stray is in flight
+    /// for the Pause until its completion, which posts the "stopped" notice.
+    /// Unpaused, nothing of this happens (D3's own tests cover that path).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stray_turn_while_paused_is_asked_to_stop_whatever_d3_would_say() {
+        for case in ["nobody-busy", "other-busy", "background", "never-dealt", "unpaused"] {
+            let (storage, state) = setup().await;
+            let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+            let cell = Arc::new(std::sync::atomic::AtomicU64::new(if case == "never-dealt" { 0 } else { 15 }));
+            cfg.turn_epoch = Some(Arc::clone(&cell));
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            let mut events = bridge.subscribe();
+            cfg.bridge = Some(Arc::clone(&bridge));
+            let activity = crate::core::ActivityTracker::new(
+                "s1",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                Arc::clone(&bridge),
+                vec!["hands".to_string(), "eyes".to_string()],
+            );
+            cfg.activity = Some(Arc::clone(&activity));
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+            if case != "never-dealt" {
+                ev_tx.send(AgentEvent::Text("dealt".into())).await.unwrap();
+                ev_tx.send(turn_end()).await.unwrap();
+                assert_eq!(next_epoch(&mut ring_rx).await, 15);
+            }
+            if case == "other-busy" || case == "background" {
+                activity.set_busy_slug("eyes", true);
+            }
+            if case == "background" {
+                ev_tx.send(AgentEvent::BackgroundTasks { running: 2 }).await.unwrap();
+            }
+            if case != "unpaused" {
+                activity.set_paused(true);
+            }
+            // An `Init` alone opens nothing (a respawn speaks before a deal).
+            ev_tx.send(AgentEvent::Init { session_id: Some("thr".into()), api_key_source: None }).await.unwrap();
+            for word in ["notified", "reading the result", "reporting"] {
+                ev_tx.send(AgentEvent::Text(word.into())).await.unwrap();
+            }
+            // In flight for the Pause until it completes.
+            for _ in 0..200 {
+                if activity.stray_in_flight("hands").is_some() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(activity.stray_in_flight("hands"), Some(1), "{case}");
+            ev_tx.send(turn_end()).await.unwrap();
+            assert_eq!(next_epoch(&mut ring_rx).await, 0, "{case}: the stray completes unbound");
+            assert_eq!(activity.stray_in_flight("hands"), None, "{case}: closed at its completion");
+            drop(ev_tx);
+            let _ = task.await;
+            let mut asked = Vec::new();
+            while let Ok(ev) = events.try_recv() {
+                if let crate::signaling::SignalingEvent::StrayTurn { paused_stray, .. } = ev {
+                    asked.push(paused_stray);
+                }
+            }
+            let told = storage.messages_for_session("s1", None).await.unwrap().iter()
+                .filter(|m| m.content.contains("while the session was paused — it was stopped")).count();
+            if case == "unpaused" {
+                assert!(asked.iter().all(Option::is_none), "{case}: {asked:?}");
+                assert_eq!(told, 0, "{case}");
+            } else {
+                assert_eq!(asked, vec![Some(1)], "{case}: once, numbered, and not D3's");
+                assert_eq!(told, 1, "{case}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

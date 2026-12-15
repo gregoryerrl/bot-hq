@@ -326,6 +326,10 @@ pub enum SignalingEvent {
         agent: String,
         epoch: u64,
         incarnation: Arc<crate::agents::incarnation::Incarnation>,
+        /// The pump's number for the stray turn when it was asked because the
+        /// session is PAUSED (#216 A2): stopped whatever D3 would say, and
+        /// ended if that same stray has not completed in time.
+        paused_stray: Option<u64>,
     },
     /// A session document was written/updated (`session_doc_write`). The UI
     /// invalidates its doc queries so a freshly-written phase doc appears
@@ -1457,6 +1461,20 @@ impl SignalingBridge {
             agent: agent.to_string(),
             epoch,
             incarnation: Arc::clone(incarnation),
+            paused_stray: None,
+        });
+    }
+
+    /// A turn `agent`'s runtime started by itself while the session is
+    /// PAUSED (#216 A2): `AppState::paused_stray_turn` stops it.
+    pub fn notify_paused_stray_turn(&self, session_id: &str, agent: &str, epoch: u64, stray: u64,
+        incarnation: &Arc<crate::agents::incarnation::Incarnation>) {
+        let _ = self.event_tx.send(SignalingEvent::StrayTurn {
+            session_id: session_id.to_string(),
+            agent: agent.to_string(),
+            epoch,
+            incarnation: Arc::clone(incarnation),
+            paused_stray: Some(stray),
         });
     }
 
