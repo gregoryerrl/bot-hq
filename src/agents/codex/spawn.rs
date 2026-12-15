@@ -697,6 +697,12 @@ impl Driver {
         let mut reads = tokio::task::JoinSet::new();
         let mut started = false;
         let mut active_turn: Option<String> = None;
+        // A turn of this thread that bot-hq did not start, seen by its
+        // `turn/started` while no turn of bot-hq's runs (#216 A5). Codex's
+        // documented turns all begin at a client request, but if one ever
+        // does begin otherwise, it can be interrupted by its id — a Pause's
+        // stray stop names it — and its completion ends it in the pump.
+        let mut foreign_turn: Option<String> = None;
         let mut queued: Vec<String> = Vec::new();
         // The newest ring turn among the pages the running provider turn
         // carries, and among the queued pages (`None`: no numbered page).
@@ -826,7 +832,7 @@ impl Driver {
                 ctl = control_rx.recv(), if controls_open => {
                     let Some(ctl) = ctl else { controls_open = false; continue };
                     let reason = ctl.request_id.as_str();
-                    self.interrupt(active_turn.as_deref());
+                    self.interrupt(active_turn.as_deref().or(foreign_turn.as_deref()));
                     if active_turn.is_some() {
                         let atomic = atomic_in_flight(&running);
                         arm_deadline(&mut deadline, atomic, &self.deadlines);
@@ -882,11 +888,26 @@ impl Driver {
                                 turns.active();
                                 started = active_turn.is_some() && n.params["turn"]["id"].as_str() == active_turn.as_deref();
                                 if !started { turns.input(None, false); }
+                                if active_turn.is_none() {
+                                    foreign_turn = n.params["turn"]["id"].as_str().map(str::to_string);
+                                    if let Some(turn) = &foreign_turn {
+                                        warn!(agent = %self.agent_name, turn, "a Codex turn bot-hq did not start");
+                                    }
+                                }
                             } else if n.method == "thread/status/changed" && n.params["status"]["type"] != "idle" {
                                 turns.active();
                             }
                         }
-                        if n.method == "turn/completed" && (n.params["threadId"] != self.thread_id
+                        // The completion of a turn bot-hq did not start ends
+                        // it in the pump like any other (#216 A5).
+                        let foreign_ended = n.method == "turn/completed"
+                            && n.params["threadId"] == self.thread_id
+                            && active_turn.is_none()
+                            && foreign_turn.is_some()
+                            && n.params["turn"]["id"].as_str() == foreign_turn.as_deref();
+                        if foreign_ended {
+                            foreign_turn = None;
+                        } else if n.method == "turn/completed" && (n.params["threadId"] != self.thread_id
                             || active_turn.is_none() || n.params["turn"]["id"].as_str() != active_turn.as_deref()) {
                             warn!(agent = %self.agent_name, "ignoring completion outside the active Codex turn");
                             continue;
@@ -2581,6 +2602,29 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         // Still alive: a new page starts a turn.
         h.input.send(OutgoingUserMessage::text("again")).await.unwrap();
+        h.fake.hooks_armed().await;
+        assert_eq!(h.fake.read().await["method"], "turn/start");
+    }
+
+    /// #216 A5: a turn of the thread that bot-hq did not start (Codex
+    /// documents none, so this is defence) is reported, interrupted BY ITS
+    /// ID when a stop is asked — the Pause's stray stop — and its completion
+    /// reaches the pump, which ends the stray; the next page still starts a
+    /// turn of bot-hq's own.
+    #[tokio::test]
+    async fn a_turn_codex_started_by_itself_is_interrupted_by_its_id_and_ends() {
+        let mut h = harness();
+        h.fake.write(json!({"method":"turn/started","params":{"threadId":"thr","turn":{"id":"f1"}}})).await;
+        h.fake.write(json!({"method":"item/completed","params":{"item":{"type":"agentMessage","text":"on my own"}}})).await;
+        assert!(matches!(next_event(&mut h).await, AgentEvent::Text(text) if text == "on my own"));
+        h.control.send(ControlRequest::interrupt("paused-stray-turn")).await.unwrap();
+        let req = tokio::time::timeout(std::time::Duration::from_secs(5), h.fake.read())
+            .await
+            .expect("an interrupt is sent for the turn bot-hq did not start");
+        h.fake.answer_interrupt(&req, "f1").await;
+        h.fake.turn_interrupted("f1").await;
+        assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { stop_reason: Some(s), .. } if s == "interrupted"));
+        h.input.send(OutgoingUserMessage::text("dealt")).await.unwrap();
         h.fake.hooks_armed().await;
         assert_eq!(h.fake.read().await["method"], "turn/start");
     }
