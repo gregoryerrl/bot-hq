@@ -68,7 +68,7 @@ impl Storage {
         let summary = crate::policy::secret_scan::redact(summary);
         let code_ref = code_ref.map(crate::policy::secret_scan::redact);
         let now = now_utc();
-        let res = sqlx::query(
+        let res = self.fenced_execute(sqlx::query(
             "INSERT INTO findings \
                 (session_id, finding_uid, agent, severity, summary, code_ref, status, created_at, updated_at, gate_id) \
              VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)",
@@ -82,7 +82,7 @@ impl Storage {
         .bind(&now)
         .bind(&now)
         .bind(gate_id)
-        .execute(&self.pool)
+        )
         .await
         .with_context(|| format!("inserting finding {finding_uid} for session {session_id}"))?;
         Ok(res.last_insert_rowid())
@@ -104,7 +104,7 @@ impl Storage {
         // scoping is defense in depth under the scoped resolver above.
         // F10: the reason is the executor's text — redacted before it is stored.
         let reason = reason.map(crate::policy::secret_scan::redact);
-        let res = sqlx::query(
+        let res = self.fenced_execute(sqlx::query(
             "UPDATE findings \
              SET status = ?, disposition_reason = ?, disposed_by = ?, updated_at = ? \
              WHERE finding_uid = ? AND session_id = ? AND status = 'open'",
@@ -115,7 +115,7 @@ impl Storage {
         .bind(now_utc())
         .bind(finding_uid)
         .bind(session_id)
-        .execute(&self.pool)
+        )
         .await
         .with_context(|| format!("dispositioning finding {finding_uid}"))?;
         Ok(res.rows_affected())
@@ -283,14 +283,14 @@ impl Storage {
     pub async fn approve_finding(&self, session_id: &str, finding_uid: &str) -> Result<u64> {
         // Same session scope as disposition (EYES 6f774d93) — non-gating, but
         // the cross-session reach was identical.
-        let res = sqlx::query(
+        let res = self.fenced_execute(sqlx::query(
             "UPDATE findings SET reviewer_approved = 1, updated_at = ? \
              WHERE finding_uid = ? AND session_id = ?",
         )
         .bind(now_utc())
         .bind(finding_uid)
         .bind(session_id)
-        .execute(&self.pool)
+        )
         .await
         .with_context(|| format!("approving finding {finding_uid}"))?;
         Ok(res.rows_affected())

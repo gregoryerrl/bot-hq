@@ -550,7 +550,7 @@ async fn handle_tool_gate(body: Incoming, bridge: Arc<SignalingBridge>) -> Respo
         info!(%session_id, agent, "tool-gate: refused, the session is paused");
         return text_response(StatusCode::LOCKED, crate::signaling::bridge::PAUSED_ACTION_REFUSAL);
     };
-    let fenced_out = |error: &anyhow::Error| error.to_string().contains(crate::storage::COMMIT_FENCE_REFUSAL);
+    let fenced_out = crate::storage::is_fenced_out;
 
     if v.get("review_auto_allow").and_then(|v| v.as_bool()) == Some(true) {
         use crate::signaling::bridge::{AutoPublishPreparation, ParkOutcome};

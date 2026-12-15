@@ -177,12 +177,18 @@ pub async fn dispatch(
                 );
                 return Ok(Some(JsonRpcResponse::ok(id, serde_json::to_value(refused).unwrap_or(json!(null)))));
             };
-            let mut result = match crate::storage::with_commit_fence(fence, Box::pin(call_tool(&name, args, caller, bridge))).await {
-                // Fenced out: the tool's answer, not a protocol error.
-                Err(error) if error.message.contains(crate::storage::COMMIT_FENCE_REFUSAL) => {
-                    crate::signaling::protocol::ToolCallResult::error(crate::storage::COMMIT_FENCE_REFUSAL)
-                }
-                other => other?,
+            let watch = fence.clone();
+            let ran = crate::storage::with_commit_fence(fence, Box::pin(call_tool(&name, args, caller, bridge))).await;
+            // Fenced out (EYES 6baf14e7): any write of this call met the fence
+            // fallen — whatever the tool made of the refusal (an error, a
+            // best-effort fallback, an ordinary-looking answer), the caller is
+            // told the session was paused, as a tool answer, not a protocol
+            // error.
+            let mut result = if watch.as_ref().is_some_and(crate::storage::CommitFence::was_refused) {
+                tracing::info!(session_id = %caller.session_id, agent = %caller.agent, tool = %name, "tool call fenced out: the session was paused while it ran");
+                crate::signaling::protocol::ToolCallResult::error(crate::storage::COMMIT_FENCE_REFUSAL)
+            } else {
+                ran?
             };
             if let Some(storage) = bridge.storage_handle().await {
                 match storage.take_gate_result_notices(&caller.session_id, &caller.agent).await {
@@ -5769,6 +5775,31 @@ mod tests {
         tracker.set_paused(false);
         tool(&bridge, caller(), "session_doc_write", json!({"slug": "waited", "body": "x"})).await.unwrap();
         assert_eq!(doc_body(&storage, "waited").await.as_deref(), Some("x"), "after Resume it writes");
+    }
+
+    /// EYES 6baf14e7: a `halt` admitted while the session ran, then kept
+    /// waiting for the database writer while the user paused, declares
+    /// nothing — no slot, no awaiting flag — and says why.
+    #[tokio::test]
+    async fn a_halt_that_waited_for_the_writer_is_refused_by_a_pause_meanwhile() {
+        let db = tempfile::tempdir().unwrap();
+        let (bridge, storage) = two_role_session_on(crate::storage::Storage::file_for_test(db.path()).await).await;
+        let awaiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        bridge.register_session_awaiting("s1".into(), awaiting.clone()).await;
+        let tracker = crate::core::activity::ActivityTracker::new("s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let writer = storage.hold_writer().await;
+        let call = tokio::spawn({
+            let bridge = bridge.clone();
+            async move { tool(&bridge, caller(), "halt", json!({"reason": "delayed"})).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!call.is_finished(), "admitted, it waits for the writer");
+        tracker.set_paused(true);
+        writer.commit().await.unwrap();
+        assert_eq!(call.await.unwrap().unwrap(), crate::storage::COMMIT_FENCE_REFUSAL);
+        assert!(storage.session_halt("s1").await.unwrap().is_none(), "no halt declared");
+        assert!(!awaiting.load(std::sync::atomic::Ordering::SeqCst), "the session was not flagged awaiting");
     }
 
     async fn two_role_session() -> (Arc<SignalingBridge>, crate::storage::Storage) {

@@ -192,6 +192,28 @@ impl Storage {
         command_text: Option<&str>,
         exec_kind: Option<&str>,
     ) -> Result<i64> {
+        self.insert_tray_entry_replacing(session_id, choice_id, agent, kind, prompt, options, supersedes_id, command_text, exec_kind, false)
+            .await
+    }
+
+    /// [`Self::insert_tray_entry_typed`] that, with `retire`, also marks the
+    /// row `supersedes_id` names `superseded` (if still pending) in the SAME
+    /// fenced transaction (#216 A3, EYES 7473a8b4): a replacement refused by
+    /// a Pause leaves the card it would have replaced standing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_tray_entry_replacing(
+        &self,
+        session_id: &str,
+        choice_id: &str,
+        agent: &str,
+        kind: QuestionKind,
+        prompt: &str,
+        options: Option<&[String]>,
+        supersedes_id: Option<i64>,
+        command_text: Option<&str>,
+        exec_kind: Option<&str>,
+        retire: bool,
+    ) -> Result<i64> {
         // F10: the prompt and every option are redacted before they are stored
         // — each option BEFORE the JSON is built, never the JSON text (EYES
         // 8eea5190). The bridge's park already redacted them so its in-memory
@@ -223,6 +245,13 @@ impl Storage {
         .bind(exec_kind);
         // #216 A3: a card parked for a paused session never appears.
         let mut tx = self.fenced_writer().await?;
+        if let (true, Some(stale)) = (retire, supersedes_id) {
+            sqlx::query("UPDATE session_tray SET status = 'superseded' WHERE id = ? AND status = 'pending'")
+                .bind(stale)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("superseding tray row {stale}"))?;
+        }
         let res = res
             .execute(&mut *tx)
             .await

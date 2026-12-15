@@ -27,7 +27,7 @@ impl Storage {
         let title = crate::policy::secret_scan::redact(title);
         let body = crate::policy::secret_scan::redact(body);
         let now = now_utc();
-        let res = sqlx::query(
+        let res = self.fenced_execute(sqlx::query(
             "INSERT INTO agent_feedback \
              (session_id, project, agent, kind, title, body, status, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)",
@@ -40,7 +40,7 @@ impl Storage {
         .bind(body.as_ref())
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        )
         .await
         .with_context(|| format!("filing {kind} feedback from {agent}"))?;
         Ok(res.last_insert_rowid())

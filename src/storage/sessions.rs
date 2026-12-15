@@ -171,7 +171,7 @@ impl Storage {
         // session). Teardown now closes the row before it kills; this
         // predicate is the half that holds even if a straggler declare lands
         // after that.
-        sqlx::query(
+        self.fenced_execute(sqlx::query(
             "UPDATE sessions SET halt_declared_by = ?, halt_reason = ?,              halt_declared_at = ?, halt_wake_at = NULL, halt_id = ?              WHERE id = ? AND closed_at IS NULL",
         )
         .bind(agent)
@@ -179,7 +179,7 @@ impl Storage {
         .bind(&at)
         .bind(&halt_id)
         .bind(session_id)
-        .execute(&self.pool)
+        )
         .await
         .with_context(|| format!("declaring halt for session {session_id}"))
         .map(|r| (r.rows_affected() > 0).then_some(halt_id))
@@ -225,7 +225,7 @@ impl Storage {
         let at = now_utc();
         let halt_id = halt_id.to_string();
         // Same closed-row refusal as `declare_session_halt` (round 13).
-        sqlx::query(
+        self.fenced_execute(sqlx::query(
             "UPDATE sessions SET halt_declared_by = ?, halt_reason = ?,              halt_declared_at = ?, halt_wake_at = ?, halt_id = ?              WHERE id = ? AND closed_at IS NULL",
         )
         .bind(agent)
@@ -234,7 +234,7 @@ impl Storage {
         .bind(wake_at)
         .bind(&halt_id)
         .bind(session_id)
-        .execute(&self.pool)
+        )
         .await
         .with_context(|| format!("declaring temporary halt for session {session_id}"))
         .map(|r| (r.rows_affected() > 0).then_some(halt_id))
@@ -260,7 +260,7 @@ impl Storage {
         participant_id: i64,
     ) -> Result<Option<String>> {
         let at = now_utc();
-        let held = sqlx::query(
+        let held = self.fenced_execute(sqlx::query(
             "UPDATE sessions SET halt_declared_by = ?, halt_reason = ?, halt_declared_at = ?, halt_wake_at = ?, halt_id = ?, \
              halt_held_for = ? WHERE id = ? AND closed_at IS NULL \
              AND EXISTS (SELECT 1 FROM control_watches w WHERE w.id = ? AND w.participant_id = ? AND w.session_id = ? AND w.wake <> 0 \
@@ -276,7 +276,7 @@ impl Storage {
         .bind(watch_id)
         .bind(participant_id)
         .bind(session_id)
-        .execute(&self.pool)
+        )
         .await
         .with_context(|| format!("declaring a held halt for session {session_id}"))?
         .rows_affected();

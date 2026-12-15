@@ -346,7 +346,7 @@ impl Storage {
         tags: Option<&str>,
     ) -> Result<i64> {
         let now = now_utc();
-        let row: (i64,) = sqlx::query_as(
+        let row = sqlx::query_as::<_, (i64,)>(
             "INSERT INTO cl_folders (project_id, folder_path, description, tags, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?) \
              ON CONFLICT(project_id, folder_path) DO UPDATE SET \
@@ -360,10 +360,14 @@ impl Storage {
         .bind(description)
         .bind(tags)
         .bind(&now)
-        .bind(&now)
-        .fetch_one(&self.pool)
-        .await
-        .with_context(|| format!("upserting cl_folders {project}/{folder_path}"))?;
+        .bind(&now);
+        // #216 A3: an agent's folder description is fenced like its CL writes.
+        let mut tx = self.fenced_writer().await?;
+        let row: (i64,) = row
+            .fetch_one(&mut *tx)
+            .await
+            .with_context(|| format!("upserting cl_folders {project}/{folder_path}"))?;
+        tx.commit().await?;
         Ok(row.0)
     }
 

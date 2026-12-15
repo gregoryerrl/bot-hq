@@ -364,6 +364,10 @@ impl SignalingBridge {
         let fp = file_path.clone();
         let proj = project.clone();
         let writer = (agent.clone(), session_id.clone());
+        // #216 A3 (EYES 6baf14e7): the caller's commit fence rides into the
+        // blocking write and is checked once the library lock is held — a
+        // write queued behind another while the user paused writes nothing.
+        let fence = crate::storage::current_commit_fence();
         let outcome = tokio::task::spawn_blocking(move || -> Result<Written> {
             // One write at a time, process-wide, from the first read to the
             // last commit (feedback #27/#28 put the git half under this lock;
@@ -373,6 +377,7 @@ impl SignalingBridge {
             // write landed in between, and the replace guard must see the file
             // as it is when the write happens, not as it was a moment before.
             let _library_git = LIBRARY_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            anyhow::ensure!(fence.as_ref().is_none_or(crate::storage::CommitFence::check), crate::storage::COMMIT_FENCE_REFUSAL);
             let root_real = project_root.canonicalize().map_err(|error| {
                 let message = if error.kind() == std::io::ErrorKind::NotFound {
                     format!("project '{proj}' has no CL folder yet at {}. Create or register its folder in Context Library, then retry; nothing was written", project_root.display())
@@ -2080,6 +2085,40 @@ mod tests {
         let refused = bridge.library_push_seen().expect("the refusal is not on record");
         assert_eq!(refused.kind, LibraryPushKind::RefusedSecrets, "{refused:?}");
         assert!(refused.summary.contains("prod.env") && !refused.summary.contains("hunter2") && refused.at >= pushed.at, "{refused:?} after {pushed:?}");
+    }
+
+    /// EYES 6baf14e7: a CL write admitted while the session ran, then kept
+    /// waiting behind the library lock while the user paused, writes nothing
+    /// and says why; after Resume it writes.
+    #[tokio::test]
+    async fn a_cl_write_that_waited_for_the_library_lock_is_refused_by_a_pause_meanwhile() {
+        let (bridge, _storage, tmp) = bridge_with_data_dir().await;
+        let tracker = crate::core::activity::ActivityTracker::new(
+            "s1", Arc::new(std::sync::atomic::AtomicBool::new(false)), bridge.clone(), vec!["hands".into()],
+        );
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let fence = bridge.pause_admission("s1", false).await.expect("admitted");
+        let target = tmp.path().join("library/projects/bot-hq/waited.md");
+        let lock = LIBRARY_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let write = tokio::spawn({
+            let bridge = bridge.clone();
+            crate::storage::with_commit_fence(fence, async move {
+                bridge.cl_write_file("s1".into(), "hands".into(), "bot-hq".into(), "waited.md".into(), "x".into(), false, false).await
+            })
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!write.is_finished(), "admitted, it waits for the library lock");
+        tracker.set_paused(true);
+        drop(lock);
+        let refused = write.await.unwrap().unwrap_err();
+        assert!(crate::storage::is_fenced_out(&refused), "{refused:#}");
+        assert!(!target.exists(), "nothing written");
+        tracker.set_paused(false);
+        let fence = bridge.pause_admission("s1", false).await.expect("admitted");
+        crate::storage::with_commit_fence(fence, bridge.cl_write_file("s1".into(), "hands".into(), "bot-hq".into(), "waited.md".into(), "x".into(), false, false))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x", "after Resume it writes");
     }
 
     #[tokio::test]

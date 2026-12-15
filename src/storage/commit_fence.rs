@@ -10,23 +10,55 @@
 //! The fence rides the task (`with_commit_fence`): the tool call, the hook
 //! route or the claim that admitted the action installs it, and every fenced
 //! write that task makes is checked. A write outside any fence (the app's own
-//! bookkeeping, the Pause's own notices) is not.
+//! bookkeeping, the Pause's own notices) is not. The fence is monotonic — a
+//! Pause changes its generation for good — so once one write of an action is
+//! refused, every later one is too: what the action did before the Pause
+//! stands, nothing after it does, and the fence remembers that it refused
+//! (`refused`), so the caller says so even where a refusal was swallowed.
 use super::*;
 
-/// What a fenced write is told when its session was paused (or paused and
-/// resumed) after the action was admitted.
-pub const COMMIT_FENCE_REFUSAL: &str = "This session was paused before this could take effect. \
-     Nothing was done. End your turn; anything you were told stays in your context for your first \
-     turn after Resume.";
+/// What an action is told when its session was paused (or paused and
+/// resumed) after the action was admitted, and a write of it was refused.
+pub const COMMIT_FENCE_REFUSAL: &str = "This session was paused while this was being done. \
+     Nothing of it took effect after the Pause. End your turn; anything you were told stays in \
+     your context for your first turn after Resume.";
 
 /// The admission's own test: true while the action may still take effect.
 #[derive(Clone)]
-pub struct CommitFence(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+pub struct CommitFence {
+    holds: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    refused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl CommitFence {
     pub fn new(holds: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self(std::sync::Arc::new(holds))
+        Self { holds: std::sync::Arc::new(holds), refused: Default::default() }
     }
+
+    /// Does the fence hold? A `false` is remembered as a refusal.
+    pub fn check(&self) -> bool {
+        let holds = (self.holds)();
+        if !holds {
+            self.refused.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        holds
+    }
+
+    /// Did a write under this fence meet it fallen?
+    pub fn was_refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The fence this task runs under, if any — to carry it into work the task
+/// hands to another thread (`spawn_blocking`), where the task-local is gone.
+pub fn current_commit_fence() -> Option<CommitFence> {
+    COMMIT_FENCE.try_with(|fence| fence.clone()).ok().flatten()
+}
+
+/// Is `error` (anywhere in its chain) a fence refusal?
+pub fn is_fenced_out(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.to_string().contains(COMMIT_FENCE_REFUSAL))
 }
 
 tokio::task_local! {
@@ -47,7 +79,7 @@ pub fn with_commit_fence<F: std::future::Future>(
 
 /// Does this task's fence (if any) still hold?
 pub fn commit_fence_holds() -> bool {
-    COMMIT_FENCE.try_with(|fence| fence.as_ref().is_none_or(|fence| (fence.0)())).unwrap_or(true)
+    COMMIT_FENCE.try_with(|fence| fence.as_ref().is_none_or(CommitFence::check)).unwrap_or(true)
 }
 
 impl Storage {
@@ -58,6 +90,17 @@ impl Storage {
         let tx = self.pool.begin_with("BEGIN IMMEDIATE").await.context("taking the writer")?;
         anyhow::ensure!(commit_fence_holds(), COMMIT_FENCE_REFUSAL);
         Ok(tx)
+    }
+
+    /// Execute one write statement on [`Self::fenced_writer`] and commit it.
+    pub(crate) async fn fenced_execute<'q>(
+        &self,
+        query: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    ) -> Result<sqlx::sqlite::SqliteQueryResult> {
+        let mut tx = self.fenced_writer().await?;
+        let done = query.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(done)
     }
 }
 

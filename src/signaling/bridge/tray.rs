@@ -157,6 +157,16 @@ pub fn halt_wait_chunk(
 /// (`withdraw_question`) — `gate_status` shows it as the reason.
 const ISSUER_WITHDRAWAL_REASON: &str = "withdrawn by the participant that issued it";
 
+/// A pending card a new park replaces (#216 A3, EYES 7473a8b4): its stored
+/// row is retired in the same fenced write that inserts the replacement, and
+/// its in-memory state only after that write landed. `id` 0: no stored row.
+#[derive(Clone)]
+pub(crate) struct Superseded {
+    pub(crate) id: i64,
+    pub(crate) choice_id: String,
+    pub(crate) was_gate: bool,
+}
+
 /// An approved gated command that was actually run: its exit code (`None` when
 /// bot-hq could not start it) and how long it took. It carries the running
 /// mark, so the gate reads "running" until the caller has linked the delivery
@@ -291,11 +301,11 @@ impl SignalingBridge {
         question: String,
         options: Vec<String>,
     ) -> Result<String> {
-        let supersedes_id = self
+        let superseded = self
             .auto_supersede_prior_pending(&session_id, &agent, &question)
             .await;
         self.ask_user_choice_inner(
-            session_id, agent, question, options, None, supersedes_id, false, false,
+            session_id, agent, question, options, None, superseded, false, false,
         )
         .await
     }
@@ -359,7 +369,7 @@ impl SignalingBridge {
         blocking: bool,
         gate: bool,
     ) -> Result<String> {
-        let supersedes_id = self
+        let superseded = self
             .auto_supersede_prior_pending(&session_id, &agent, &question)
             .await;
         self.ask_user_choice_inner(
@@ -368,7 +378,7 @@ impl SignalingBridge {
             question,
             options,
             Some(ctx),
-            supersedes_id,
+            superseded,
             blocking,
             gate,
         )
@@ -399,7 +409,7 @@ impl SignalingBridge {
         // falls through — nothing to protect, and the new question is still
         // the caller's to park.
         let storage = self.storage.lock().await.clone();
-        let stale_internal_id = match &storage {
+        let stale = match &storage {
             Some(storage) => match storage.get_tray_entry(&stale_choice_id).await {
                 Ok(Some(row)) => {
                     // The answer-vs-supersede race (Batch 9 T3, dissect #17):
@@ -443,7 +453,7 @@ impl SignalingBridge {
                              withdraw_question); park your new question with ask_user_choice"
                         );
                     }
-                    Some(row.id)
+                    Some(Superseded { id: row.id, choice_id: stale_choice_id.clone(), was_gate: false })
                 }
                 Ok(None) => None,
                 Err(e) => {
@@ -453,16 +463,12 @@ impl SignalingBridge {
             },
             None => None,
         };
-        // Flip status + drop parked oneshot + fire ChoiceResolved for the UI.
-        if let Some(storage) = storage {
-            if let Err(e) = storage.supersede_tray_entry(&stale_choice_id).await {
-                tracing::warn!(?e, %stale_choice_id, "supersede (explicit) storage update failed");
-            }
-        }
-        self.pending.lock().await.remove(&stale_choice_id);
-        let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
-            choice_id: stale_choice_id,
-            picked: "(superseded)".to_string(),
+        // The stale row is retired in the new row's own fenced write, and in
+        // memory (its oneshot, the UI's ChoiceResolved) only once that write
+        // landed (#216 A3, EYES 7473a8b4). A stale row that was never stored
+        // is still dropped from memory.
+        let stale = stale.or_else(|| {
+            storage.is_none().then(|| Superseded { id: 0, choice_id: stale_choice_id.clone(), was_gate: false })
         });
         // Post the new question with the supersedes_id link in place. Like a
         // normal ask_user_choice this is non-blocking — it parks and returns;
@@ -473,7 +479,7 @@ impl SignalingBridge {
             question,
             options,
             None,
-            stale_internal_id,
+            stale,
             false,
             false,
         )
@@ -496,7 +502,7 @@ impl SignalingBridge {
         session_id: &str,
         agent: &str,
         prompt: &str,
-    ) -> Option<i64> {
+    ) -> Option<Superseded> {
         let storage = self.storage.lock().await.clone()?;
         let rows = storage.tray_entries_for_session(session_id).await.ok()?;
         // F10: compared REDACTED on both sides. The stored prompt is redacted at
@@ -509,35 +515,40 @@ impl SignalingBridge {
                 && q.status == "pending"
                 && crate::policy::secret_scan::redact(&q.prompt) == prompt
         })?;
-        let stale_choice_id = latest.choice_id.clone();
-        let stale_internal_id = latest.id;
-        let stale_was_gate =
-            crate::storage::is_gate_row(&latest.kind, latest.options_json.as_deref());
-        // Mark in storage first so the UI tray drops it on its next poll.
-        if let Err(e) = storage.supersede_tray_entry(&stale_choice_id).await {
-            tracing::warn!(?e, %stale_choice_id, "supersede (auto) storage update failed");
+        // Retired in the new row's own fenced write, and in memory — its
+        // oneshot, its ring latch, the UI's state — only once that write
+        // landed (#216 A3, EYES 7473a8b4): a replacement a Pause refuses
+        // leaves this card and its latch standing. See `retire_superseded`.
+        Some(Superseded {
+            id: latest.id,
+            choice_id: latest.choice_id.clone(),
+            was_gate: crate::storage::is_gate_row(&latest.kind, latest.options_json.as_deref()),
+        })
+    }
+
+    /// The in-memory half of retiring a card a new park replaced — run only
+    /// once the replacement's write (which retired the stored row) landed.
+    /// Drops the parked oneshot (a still-listening client gets the standard
+    /// cancellation) and tells the UI to clear its inline state.
+    ///
+    /// **A retired GATE releases the latch it opened** (round 12). The ring
+    /// drops an id from `open_gates` only on `GateResolved`, and this path
+    /// used to retire the row, the oneshot and the UI state without sending
+    /// one — so a byte-identical re-park from the same agent (the pre-push
+    /// prompt, re-pushed after a client-timeout kill) left the stale id
+    /// latched: answering the NEW gate lifted nothing and the session read
+    /// "dealing is parked" until restart. Sent BEFORE the new row's
+    /// `GateOpened`, so the ring's set never holds a dead id beside a live
+    /// one. `superseding_a_pending_approval_releases_its_gate_latch` pins it.
+    async fn retire_superseded(&self, session_id: &str, stale: &Superseded) {
+        self.pending.lock().await.remove(&stale.choice_id);
+        if stale.was_gate {
+            self.notify_ring_gate(session_id, &stale.choice_id, false).await;
         }
-        // Drop the parked oneshot so any (rare) still-listening client gets
-        // the standard cancellation.
-        self.pending.lock().await.remove(&stale_choice_id);
-        // **A retired GATE releases the latch it opened** (round 12). The ring
-        // drops an id from `open_gates` only on `GateResolved`, and this path
-        // used to retire the row, the oneshot and the UI state without sending
-        // one — so a byte-identical re-park from the same agent (the pre-push
-        // prompt, re-pushed after a client-timeout kill) left the stale id
-        // latched: answering the NEW gate lifted nothing and the session read
-        // "dealing is parked" until restart. Sent BEFORE the new row's
-        // `GateOpened`, so the ring's set never holds a dead id beside a live
-        // one. `superseding_a_pending_approval_releases_its_gate_latch` pins it.
-        if stale_was_gate {
-            self.notify_ring_gate(session_id, &stale_choice_id, false).await;
-        }
-        // Tell the UI to clear its inline state for this choice.
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
-            choice_id: stale_choice_id,
+            choice_id: stale.choice_id.clone(),
             picked: "(superseded)".to_string(),
         });
-        Some(stale_internal_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -548,12 +559,12 @@ impl SignalingBridge {
         question: String,
         options: Vec<String>,
         approval: Option<ApprovalContext>,
-        supersedes_id: Option<i64>,
+        superseded: Option<Superseded>,
         blocking: bool,
         gate: bool,
     ) -> Result<String> {
         match self
-            .ask_user_choice_decided(session_id, agent, question, options, approval, supersedes_id, blocking, gate)
+            .ask_user_choice_decided(session_id, agent, question, options, approval, superseded, blocking, gate)
             .await?
         {
             Asked::Parked(ack) => Ok(ack),
@@ -573,11 +584,11 @@ impl SignalingBridge {
         options: Vec<String>,
         ctx: ApprovalContext,
     ) -> Result<GateDecision> {
-        let supersedes_id = self
+        let superseded = self
             .auto_supersede_prior_pending(&session_id, &agent, &question)
             .await;
         match self
-            .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), supersedes_id, true, true)
+            .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true)
             .await?
         {
             Asked::Decided(decision) => Ok(decision),
@@ -593,7 +604,7 @@ impl SignalingBridge {
         question: String,
         options: Vec<String>,
         approval: Option<ApprovalContext>,
-        supersedes_id: Option<i64>,
+        superseded: Option<Superseded>,
         // `true` = hold the request open until the UI resolves (request_approval
         // / pre-push gate — a git hook awaits a synchronous bool). `false` =
         // park and return immediately (ask_user_choice / supersede); the answer
@@ -684,16 +695,20 @@ impl SignalingBridge {
             kind,
             &question,
             Some(&options),
-            supersedes_id,
+            superseded.as_ref().filter(|s| s.id != 0).map(|s| s.id),
             command_text.as_deref(),
         )
         .await
         {
             // #216 A3 (EYES 31ada6d1): the session was paused while this park
-            // waited for the database writer. Nothing was written; the
-            // in-memory park goes too, and the caller is told why.
+            // waited for the database writer. Nothing was written — the card
+            // it would have replaced still stands; the in-memory park goes
+            // too, and the caller is told why.
             self.pending.lock().await.remove(&choice_id);
             return Err(refused);
+        }
+        if let Some(stale) = &superseded {
+            self.retire_superseded(&session_id, stale).await;
         }
 
         // rc3 **D35** — the user's rule, replacing two earlier regimes:
@@ -775,7 +790,7 @@ impl SignalingBridge {
         // from this INSERT — never marked after the card is visible.
         let exec_kind = command_text.and(super::action_gate::park_kind());
         if let Err(e) = storage
-            .insert_tray_entry_typed(
+            .insert_tray_entry_replacing(
                 session_id,
                 choice_id,
                 agent,
@@ -785,12 +800,13 @@ impl SignalingBridge {
                 supersedes_id,
                 command_text,
                 exec_kind,
+                true,
             )
             .await
         {
             // Best-effort, but for the commit fence (#216 A3): a park refused
             // because its session was paused meanwhile is no park at all.
-            if e.to_string().contains(crate::storage::COMMIT_FENCE_REFUSAL) {
+            if crate::storage::is_fenced_out(&e) {
                 return Err(e);
             }
             tracing::warn!(?e, choice_id, "persist_question failed");
@@ -1841,7 +1857,7 @@ impl SignalingBridge {
                 GateRunAuthority::UserApproval => storage.claim_gate_run(choice_id).await,
                 GateRunAuthority::ReviewedAuto { body_row_id } => {
                     match crate::storage::with_commit_fence(auto_fence, storage.claim_auto_gate_run(choice_id, body_row_id)).await {
-                        Err(error) if error.to_string().contains(crate::storage::COMMIT_FENCE_REFUSAL) => {
+                        Err(error) if crate::storage::is_fenced_out(&error) => {
                             tracing::info!(session_id, choice_id, "automatic publication held at its claim: paused while it waited for the database");
                             return GateRunOutcome::Unchanged;
                         }
@@ -2662,6 +2678,13 @@ impl SignalingBridge {
         // participant id, B3.2) is written with its hold in ONE statement**,
         // which also checks that the watch can still wake the caller; a hold
         // refused declares nothing and the refusal is the caller's error.
+        //
+        // **A halt admitted before a Pause takes no effect after it** (#216
+        // A3, EYES 6baf14e7): checked before the link (its first effect) and
+        // again by the slot's write under the database writer; a refusal is
+        // terminal — no awaiting flip, no ring stop, no banner, no fallback
+        // row — so a delayed halt cannot stop a session the user resumed.
+        anyhow::ensure!(crate::storage::commit_fence_holds(), crate::storage::COMMIT_FENCE_REFUSAL);
         let minted = uuid::Uuid::new_v4().to_string();
         let linked = link.is_some() || hold.is_some();
         if let Some(link) = link {
@@ -2709,6 +2732,8 @@ impl SignalingBridge {
                         if linked { anyhow::bail!("restart recipient session is closed"); }
                         return Ok(None);
                     }
+                    // Fenced out (above): nothing follows.
+                    Err(e) if crate::storage::is_fenced_out(&e) => return Err(e),
                     // A linked halt that could not be written is an ERROR to
                     // its caller, which restores the link it replaced: the
                     // restart halt it would have replaced still stands.
@@ -2893,6 +2918,10 @@ impl SignalingBridge {
         let halt_id = self
             .emit_halt_row(session_id.clone(), agent.clone(), reason, true, Some(wake_at.clone()))
             .await;
+        // A halt fenced out by a Pause (#216 A3) was not declared: no timer.
+        if !crate::storage::commit_fence_holds() {
+            return None;
+        }
         self.arm_temporary_halt(session_id, agent, wake_at, halt_id.clone());
         halt_id
     }
@@ -3860,6 +3889,60 @@ mod tests {
     /// re-park from the same agent (the pre-push prompt after a client-timeout
     /// kill, re-pushed) left the stale id latched: answering the NEW gate lifted
     /// nothing and the session stayed "dealing is parked" until restart.
+    /// EYES 7473a8b4: a re-park that would supersede a pending gate, admitted
+    /// while the session ran and kept waiting for the database writer while
+    /// the user paused, is refused — and the gate it would have replaced
+    /// still stands: its row pending, its park in memory, its ring latch held.
+    #[tokio::test]
+    async fn a_refused_replacement_leaves_the_pending_gate_and_its_latch_standing() {
+        use crate::core::sequencer::SequencerCommand;
+        use std::sync::atomic::AtomicBool;
+        let db = tempfile::tempdir().unwrap();
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::file_for_test(db.path()).await;
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", None).await.unwrap();
+        bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        let tracker = crate::core::activity::ActivityTracker::new(
+            "s1", Arc::new(AtomicBool::new(false)), bridge.clone(), vec!["hands".into()],
+        );
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let ctx = || super::super::ApprovalContext {
+            kind: crate::policy::ViolationKind::PushGate,
+            action: "git push origin main".into(),
+            detail: None,
+            command: None,
+        };
+        let prompt = "Allow `git push` to `main` in this session's repo?";
+        let park = |bridge: Arc<SignalingBridge>| async move {
+            bridge
+                .request_approval_inner("s1".into(), "hands".into(), prompt.into(),
+                    vec!["Approve".into(), "Reject".into()], ctx(), false, true)
+                .await
+        };
+        let first: serde_json::Value = serde_json::from_str(&park(bridge.clone()).await.unwrap()).unwrap();
+        let first_id = first["choice_id"].as_str().unwrap().to_string();
+        assert!(matches!(rx.try_recv(), Ok(SequencerCommand::GateOpened { .. })));
+
+        let fence = bridge.pause_admission("s1", false).await.expect("admitted");
+        let writer = storage.hold_writer().await;
+        let again = tokio::spawn(crate::storage::with_commit_fence(fence, park(bridge.clone())));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!again.is_finished(), "admitted, it waits for the writer");
+        tracker.set_paused(true);
+        writer.commit().await.unwrap();
+        let refused = again.await.unwrap().unwrap_err();
+        assert!(crate::storage::is_fenced_out(&refused), "{refused:#}");
+
+        let rows = storage.tray_entries_for_session("s1").await.unwrap();
+        assert_eq!(rows.len(), 1, "no replacement row: {rows:?}");
+        assert_eq!((rows[0].choice_id.as_str(), rows[0].status.as_str()), (first_id.as_str(), "pending"));
+        assert!(bridge.pending.lock().await.contains_key(&first_id), "the first gate is still parked");
+        assert!(rx.try_recv().is_err(), "the ring heard nothing: the first gate's latch holds");
+    }
+
     #[tokio::test]
     async fn superseding_a_pending_approval_releases_its_gate_latch() {
         use crate::core::sequencer::SequencerCommand;
