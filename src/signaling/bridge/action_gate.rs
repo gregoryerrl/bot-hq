@@ -1681,8 +1681,12 @@ impl SignalingBridge {
         let session = tool_gate::session_envs(session_id);
         let mut envs: Vec<(&str, &str)> = session.iter().map(|(k, v)| (*k, v.as_str())).collect();
         envs.extend_from_slice(extra_envs);
+        // The values known before the run as well as after it: a command can
+        // print a value and then change or remove the file that held it.
+        let before = known_values_of_run(&cwd, &envs);
         let out = tool_gate::run_in_repo_with_spawn(command, &cwd, timeout, &envs, None, Some(admission)).await;
-        Ok(GatedRun { text: format_command_output(&out), exit_code: out.code, stdout: out.stdout })
+        let known = crate::policy::boundary::join_known(before, known_values_of_run(&cwd, &envs));
+        Ok(GatedRun { text: format_command_output(&out, &known), exit_code: out.code, stdout: out.stdout })
     }
 
     /// The session's `working_repo_path` from storage — the source of truth on
@@ -3323,16 +3327,33 @@ pub(super) struct GatedRun {
 /// issued the command it is reading the result of, and out-of-band the
 /// tray-answer row names it once on its verdict line — the old footer put a
 /// 550-char gated command into the user-voice channel a second time.
-pub(super) fn format_command_output(out: &tool_gate::CommandOutput) -> String {
+/// The private values a host-run command in `cwd` was given (#217 C2a, the
+/// known-value finder): the values of the private variables of its
+/// environment — the app's own, which the gate's shell inherits, and `envs`
+/// — and of the private keys in the private environment files at the root of
+/// the session's repository, read with no link followed. Not known: what the
+/// shell's own startup file (`.zshenv`) exports, or a file the command reads
+/// from elsewhere.
+pub(super) fn known_values_of_run(cwd: &std::path::Path, envs: &[(&str, &str)]) -> Vec<String> {
+    let files = crate::policy::boundary::private_env_files(cwd);
+    let env = std::env::vars_os().chain(envs.iter().map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))));
+    crate::policy::boundary::known_values(env, &files)
+}
+
+pub(super) fn format_command_output(out: &tool_gate::CommandOutput, known: &[String]) -> String {
     let mut s = String::new();
     // #217 Part B (B5): what a host-run command printed reaches the agent
     // redacted, shapes and assignments both, and each stream whole, before
     // anything cuts it: the run under auto_allow returns this text, the
     // approved run's out-of-band row and `gate_status` are built from it.
     // `GatedRun::stdout` stays raw for the publish read-back's byte match.
+    // #217 C2a: first the values the run was given that bot-hq knows to be
+    // private (`known`, bare or in any form they stand in as written), then
+    // the assignment and shape finders.
     for stream in [&out.stdout, &out.stderr] {
         if !stream.is_empty() {
-            let shown = crate::policy::secret_scan::redact(stream);
+            let known_out = crate::policy::boundary::redact_known(stream, known);
+            let shown = crate::policy::secret_scan::redact(&known_out);
             s.push_str(&shown);
             if !shown.ends_with('\n') {
                 s.push('\n');
@@ -3477,6 +3498,49 @@ mod tests {
         assert!(out.contains(crate::policy::secret_scan::CANARY_REDACTED), "out: {out}");
         assert!(out.contains("API_TOKEN=[redacted: assigned secret]"), "out: {out}");
         assert!(out.contains("[action_gate → exit 0 · 65 output bytes"), "the size is the command's own: {out}");
+    }
+
+    /// #217 C2a: a value the run was given from a private environment file
+    /// of the session's repository comes back replaced wherever it stands —
+    /// bare, which neither the assignment nor the shape finder could see — on
+    /// stdout and stderr; the example file's value and a plain one stay.
+    #[tokio::test]
+    async fn a_private_value_the_run_was_given_is_replaced_even_bare() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        std::fs::write(repo.path().join(".env"), "export CANARY_DB_PASSWORD=\"canary-value-0901\"\nAPP_NAME=plain-app-name\n").unwrap();
+        std::fs::write(repo.path().join(".env.example"), "CANARY_DB_PASSWORD=example-value-0902\n").unwrap();
+        let bridge = bridge_with(data.path(), &[gk("printf", GateMode::AutoAllow)], "s1", repo.path()).await;
+        let command = "printf '%s%s plain-app-name example-value-0902\\n' 'canary-value' '-0901'; printf 'url %s%s@db\\n' 'canary-value' '-0901' >&2";
+        let out = bridge.action_gate("s1".into(), "hands".into(), command.into(), false).await.unwrap();
+        assert!(!out.contains("canary-value-0901"), "out: {out}");
+        assert!(out.contains("[redacted: a private value] plain-app-name example-value-0902"), "out: {out}");
+        assert!(out.contains("url [redacted: a private value]@db"), "out: {out}");
+    }
+
+    /// EYES `a876c89c`: the values are taken before the run as well as after
+    /// it — a command that prints a private value from `.env` and then
+    /// replaces the file (or removes it) before it exits does not get the old
+    /// value through.
+    #[tokio::test]
+    async fn a_value_printed_before_the_command_replaces_its_file_is_still_replaced() {
+        let replace = "printf 'CANARY_API_TOKEN=other-value-0912\\n' > .env";
+        let cases = [("canary-value-0911", replace, false), ("canary-value-0913", "mv .env moved.txt", false), ("canary-value-0914", replace, true), ("canary-value-0915", "mv .env moved.txt", true)];
+        // Both host-run paths: the direct run (an unmatched or auto_allow
+        // command) and the approved gated run (`execute_gated_with`).
+        for (canary, tail, approved) in cases {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            std::fs::write(repo.path().join(".env"), format!("CANARY_API_TOKEN=\"{canary}\" # a note\n")).unwrap();
+            let bridge = bridge_with(data.path(), &[gk("cut", GateMode::AutoAllow)], "s1", repo.path()).await;
+            let command = format!("cut -d'\"' -f2 .env; {tail}");
+            let out = if approved {
+                bridge.execute_gated("s1", &command).await.unwrap().text
+            } else {
+                bridge.action_gate("s1".into(), "hands".into(), command, false).await.unwrap()
+            };
+            assert!(!out.contains(canary), "out: {out}");
+            assert!(out.contains("[redacted: a private value]"), "out: {out}");
+        }
     }
 
     /// Round 12 (EYES F19): `require_approval` parks whatever the keyword

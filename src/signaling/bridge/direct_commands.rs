@@ -227,11 +227,15 @@ impl SignalingBridge {
                     .context("session has no working repository; NOT RUN")?;
                 let envs = tool_gate::session_envs(&context.session);
                 let envs: Vec<_> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                // Known before the run as well as after it (see `execute_gated_with`).
+                let before = super::action_gate::known_values_of_run(&cwd, &envs);
                 let out =
                     tool_gate::run_in_repo_with_spawn(&command, &cwd, timeout, &envs, Some(&spawn), Some(admission.clone()))
                         .await;
+                let known =
+                    crate::policy::boundary::join_known(before, super::action_gate::known_values_of_run(&cwd, &envs));
                 Ok::<_, anyhow::Error>(GatedRun {
-                    text: format_command_output(&out),
+                    text: format_command_output(&out, &known),
                     exit_code: out.code,
                     stdout: out.stdout,
                 })

@@ -79,6 +79,21 @@ async fn disconnected_caller_cannot_start_an_atomic_command_during_grace() {
     );
 }
 
+/// #217 C2a (EYES `a876c89c`), the direct path a real MCP call takes: a
+/// private value the command prints from `.env` before it moves the file away
+/// is replaced, since the values are taken before the run as well as after.
+#[tokio::test]
+async fn a_direct_run_replaces_a_value_printed_before_its_file_moved() {
+    let f = gate_fixture().await;
+    std::fs::write(f._temp.path().join(".env"), "CANARY_API_TOKEN=\"canary-value-0921\" # a note\n").unwrap();
+    let result = rpc(&f.state, "token-hands", "cut -d'\"' -f2 .env; mv .env moved.txt", false).await;
+    let moved = f._temp.path().join("moved.txt").exists();
+    f.end().await;
+    assert!(moved, "the command ran: {result}");
+    assert!(!result.to_string().contains("canary-value-0921"), "{result}");
+    assert!(result.to_string().contains("[redacted: a private value]"), "{result}");
+}
+
 #[tokio::test]
 async fn routine_direct_output_is_not_rebroadcast_to_the_channel() {
     let f = gate_fixture().await;

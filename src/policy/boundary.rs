@@ -226,6 +226,197 @@ pub fn merge_into(settings: &mut Map<String, Value>, rules: &[String], session_s
     Ok(())
 }
 
+/// The shortest value the known-value finder replaces: a shorter one is too
+/// likely to stand in ordinary output, and outside its guarantee.
+pub const KNOWN_VALUE_MIN: usize = 8;
+/// The most of an environment file read for known values. Past it, only the
+/// complete lines before the cap are used: a cut line never yields a value.
+pub const ENV_FILE_MOST_BYTES: usize = 64 * 1024;
+/// What a known private value is replaced with in a host-run command's output.
+pub const KNOWN_VALUE_MARKER: &str = "[redacted: a private value]";
+
+/// Whether a file name at a repository's root is a private environment file
+/// ([`PRIVATE_ANYWHERE`]'s environment entries; `.env.*.local` by its shape).
+pub fn is_private_env_file_name(name: &str) -> bool {
+    PRIVATE_ANYWHERE.iter().filter(|p| p.starts_with(".env") && !p.contains('*')).any(|p| *p == name)
+        || (name.starts_with(".env.") && name.ends_with(".local") && name.len() > ".env..local".len())
+}
+
+/// A file read whole, if it is a regular file reached with no link followed,
+/// at most [`ENV_FILE_MOST_BYTES`]; past that, its complete lines before the
+/// cap. On Unix the regular-file check is made on the opened descriptor
+/// (opened with no link followed and without blocking, so a pipe or a device
+/// put at the name is never waited on); elsewhere on the path's own metadata.
+fn read_private_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        file
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return None;
+        }
+        std::fs::File::open(path).ok()?
+    };
+    let mut bytes = Vec::new();
+    file.take(ENV_FILE_MOST_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > ENV_FILE_MOST_BYTES {
+        bytes.truncate(ENV_FILE_MOST_BYTES);
+        let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+        bytes.truncate(whole);
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The private environment files at the root of `repo` (the session's own
+/// repository, the command's working folder), read as [`read_private_file`]
+/// reads them, in name order. Nothing below the root: those are the files a
+/// command run there is given by its tools' own conventions.
+pub fn private_env_files(repo: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(repo) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|name| is_private_env_file_name(name))
+        .collect();
+    names.sort();
+    names.into_iter().filter_map(|name| read_private_file(&repo.join(name))).collect()
+}
+
+/// A value as an environment file writes it: `export ` before the key,
+/// matching quotes around the value, and an unquoted value's ` #` comment.
+fn env_file_pair(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
+    if line.starts_with('#') {
+        return None;
+    }
+    let (key, value) = line.split_once('=')?;
+    let value = value.trim();
+    // A quoted value runs to its closing quote — a double quote escaped by a
+    // backslash does not close it — whatever follows (` # a comment`,
+    // EYES `ead1bf6e`); an unquoted one ends at ` #`. An unclosed quote is
+    // the whole rest, as written.
+    let unquoted = match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let body = &value[1..];
+            let mut escaped = false;
+            let close = body.char_indices().find_map(|(at, c)| {
+                if quote == '"' && escaped {
+                    escaped = false;
+                    return None;
+                }
+                if quote == '"' && c == '\\' {
+                    escaped = true;
+                    return None;
+                }
+                (c == quote).then_some(at)
+            });
+            close.map_or(value, |at| &body[..at])
+        }
+        _ => value.split(" #").next().unwrap_or(value).trim_end(),
+    };
+    Some((key.trim(), unquoted))
+}
+
+/// Push `value`, and any URL password in it, when long enough.
+fn push_known(value: &str, private: bool, out: &mut Vec<String>) {
+    if private && value.len() >= KNOWN_VALUE_MIN {
+        out.push(value.to_string());
+    }
+    for span in find_assigned(value).into_iter().filter(|s| s.reason == URL_PASSWORD) {
+        let password = &value[span.start..span.end];
+        if password.len() >= KNOWN_VALUE_MIN {
+            out.push(password.to_string());
+        }
+    }
+}
+
+/// The values a host-run command was given that bot-hq knows to be private
+/// (#217 C2a, the first of its three finders): the values of the private
+/// variables of `env` (the command's environment) and of the private keys in
+/// `files` (the private environment files of its repository), and any URL
+/// password in either — each of [`KNOWN_VALUE_MIN`] bytes or more, longest
+/// first, without repeats.
+pub fn known_values<I, K, V>(env: I, files: &[String]) -> Vec<String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let mut out = Vec::new();
+    for (name, value) in env {
+        let (name, value) = (name.as_ref().to_string_lossy(), value.as_ref().to_string_lossy());
+        push_known(&value, is_private_env(&name, &value), &mut out);
+    }
+    for text in files {
+        for (key, value) in text.lines().filter_map(env_file_pair) {
+            push_known(value, is_private_env(key, value), &mut out);
+            // A double-quoted value with an escaped quote also as a shell
+            // that loads the file would print it.
+            if value.contains("\\\"") {
+                let loaded = value.replace("\\\"", "\"");
+                push_known(&loaded, is_private_env(key, &loaded), &mut out);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    out.dedup();
+    out
+}
+
+/// Two lists of [`known_values`] as one, longest first, without repeats — the
+/// values a host-run command's repository held before it ran and after
+/// (EYES `a876c89c`: a command can print a value and then change or remove
+/// the file that held it).
+pub fn join_known(mut first: Vec<String>, second: Vec<String>) -> Vec<String> {
+    first.extend(second);
+    first.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    first.dedup();
+    first
+}
+
+/// `text` with every occurrence of each of `values` replaced by
+/// [`KNOWN_VALUE_MARKER`]: all spans found in the text as given, overlapping
+/// ones joined, then replaced once — so a value never matches inside another
+/// value's marker. Borrowed when nothing was found. It sees a value only in
+/// its original form: transformed (base64, hex) or divided across writes, it
+/// passes.
+pub fn redact_known<'a>(text: &'a str, values: &[String]) -> std::borrow::Cow<'a, str> {
+    let mut spans: Vec<(usize, usize)> = values
+        .iter()
+        .filter(|v| !v.is_empty())
+        .flat_map(|v| text.match_indices(v.as_str()).map(move |(at, _)| (at, at + v.len())))
+        .collect();
+    if spans.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    spans.sort();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    for (start, end) in merged {
+        out.push_str(&text[done..start]);
+        out.push_str(KNOWN_VALUE_MARKER);
+        done = end;
+    }
+    out.push_str(&text[done..]);
+    std::borrow::Cow::Owned(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +605,86 @@ mod tests {
             assert_eq!(calls, format!("policy-check\nprivate-env-names\n--data-dir\n{data_text}\n--\n"), "{shell}: the program was asked, with the path as it is");
             std::fs::remove_file(&record).unwrap();
         }
+    }
+
+    #[test]
+    fn known_values_come_from_private_names_private_keys_and_url_passwords() {
+        let env = [
+            ("CANARY_API_TOKEN", "canary-value-0501"),
+            ("CANARY_PLAIN", "plain-value-not-secret"),
+            ("SHORT_TOKEN", "abc"),
+            ("LINK", "postgres://u:canary-value-0502@db.invalid/app"),
+        ];
+        let file = "# comment\nexport CANARY_DB_PASSWORD='canary-value-0503'\nDB_HOST=localhost.invalid\nAPI_SECRET=\"canary-value-0504\"\nSESSION_KEY=canary-value-0505 # a comment\nCANARY_API_TOKEN=canary-value-0501\nQUOTED_TOKEN=\"canary-value-0506\" # a note\nSINGLE_TOKEN='canary-value-0507'   # a note\nESCAPED_TOKEN=\"canary-\\\"value-0508\" #x\n".to_string();
+        let known = known_values(env, &[file]);
+        for v in ["canary-value-0501", "canary-value-0502", "canary-value-0503", "canary-value-0504", "canary-value-0505", "canary-value-0506", "canary-value-0507", "canary-\\\"value-0508", "canary-\"value-0508", "postgres://u:canary-value-0502@db.invalid/app"] {
+            assert!(known.contains(&v.to_string()), "{v}: {known:?}");
+        }
+        assert!(!known.iter().any(|v| v == "abc" || v.contains("plain-value") || v.contains("localhost")), "{known:?}");
+        assert!(!known.iter().any(|v| v.contains('#') || v.starts_with('"') || v.starts_with('\'')), "no comment or quote kept: {known:?}");
+        assert_eq!(known.iter().filter(|v| *v == "canary-value-0501").count(), 1, "no repeats: {known:?}");
+        assert!(known.windows(2).all(|w| w[0].len() >= w[1].len()), "longest first: {known:?}");
+    }
+
+    #[test]
+    fn known_values_are_replaced_bare_quoted_and_assigned_but_not_when_transformed() {
+        let known = vec!["canary-value-0601".to_string(), "redacted".to_string()];
+        let text = "bare canary-value-0601 and \"canary-value-0601\" and X=canary-value-0601;\nsplit canary-val\nue-0601 and Y2FuYXJ5LXZhbHVlLTA2MDE= stays";
+        let shown = redact_known(text, &known);
+        assert_eq!(
+            shown,
+            "bare [redacted: a private value] and \"[redacted: a private value]\" and X=[redacted: a private value];\nsplit canary-val\nue-0601 and Y2FuYXJ5LXZhbHVlLTA2MDE= stays"
+        );
+        // A value that is part of the marker's own words is replaced only where it stood in the text.
+        assert_eq!(redact_known("was redacted here", &known), "was [redacted: a private value] here");
+        assert!(matches!(redact_known("nothing here", &known), std::borrow::Cow::Borrowed(_)));
+        // Overlapping values are one span.
+        let overlapping = vec!["abcdefghij".to_string(), "efghijklmn".to_string()];
+        assert_eq!(redact_known("xxabcdefghijklmnxx", &overlapping), "xx[redacted: a private value]xx");
+    }
+
+    #[test]
+    fn only_regular_private_env_files_at_the_root_are_read_and_a_cut_line_is_dropped() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        std::fs::write(root.join(".env"), "CANARY_DB_PASSWORD=canary-value-0701\n").unwrap();
+        std::fs::write(root.join(".env.example"), "CANARY_DB_PASSWORD=example-only-0702\n").unwrap();
+        std::fs::write(root.join(".env.staging.local"), "STAGING_TOKEN=canary-value-0703\n").unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/.env"), "DEEP_TOKEN=canary-value-0704\n").unwrap();
+        // Long: the last line is cut by the cap and must not yield a value.
+        let mut long = "FILLER=x\n".repeat(ENV_FILE_MOST_BYTES / 9);
+        long.truncate(ENV_FILE_MOST_BYTES - 30);
+        long.push_str("\nCUT_TOKEN=canary-value-0705-and-it-goes-on-past-the-cap\n");
+        std::fs::write(root.join(".env.production"), &long).unwrap();
+        let texts = private_env_files(root);
+        let known = known_values(Vec::<(String, String)>::new(), &texts);
+        assert!(known.contains(&"canary-value-0701".to_string()) && known.contains(&"canary-value-0703".to_string()), "{known:?}");
+        assert!(!known.iter().any(|v| v.contains("0702") || v.contains("0704") || v.contains("0705")), "{known:?}");
+        assert!(texts.iter().all(|t| t.len() <= ENV_FILE_MOST_BYTES && (t.is_empty() || t.ends_with('\n'))));
+        for name in [".env", ".env.local", ".env.production", ".env.dev.local"] {
+            assert!(is_private_env_file_name(name), "{name}");
+        }
+        for name in [".env.example", ".env.sample", ".env..local", ".envrc", "env"] {
+            assert!(!is_private_env_file_name(name), "{name}");
+        }
+    }
+
+    /// A link or a pipe at an environment file's name is never read or
+    /// waited on (EYES: the check is made on the opened descriptor).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_a_pipe_at_an_env_files_name_is_not_read() {
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("real"), "LINKED_TOKEN=canary-value-0801\n").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("real"), repo.path().join(".env")).unwrap();
+        let fifo = repo.path().join(".env.local");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let started = std::time::Instant::now();
+        assert!(private_env_files(repo.path()).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "the pipe was waited on");
     }
 
     #[test]
