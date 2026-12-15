@@ -2251,6 +2251,41 @@ fn keep_hooks_on(settings: &mut serde_json::Map<String, serde_json::Value>) {
 /// request gives up after `policy::hooks::PROMPT_GATE_TIMEOUT` and blocks.
 pub const PROMPT_GATE_HOOK_TIMEOUT_SECS: u64 = 10;
 
+/// Remove each private variable of `vars` (the app's environment, read at
+/// build time) from a child's environment (#217 C2a, `policy::boundary`).
+/// Called before any variable of bot-hq's own is set, so what bot-hq sets for
+/// the runtime itself (a gateway row's token) is set after and kept.
+pub(crate) fn remove_private_env<I, K, V>(cmd: &mut Command, vars: I)
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    for name in crate::policy::boundary::private_env_names(vars) {
+        cmd.env_remove(name);
+    }
+}
+
+/// The boundary in a Claude Code participant's `--settings` (#217 C2a), both
+/// postures: the private files as `Read(…)` deny rules, joined to any deny
+/// list a role override or the model row brought, and — when the program's
+/// own path is known — the `SessionStart` step that unsets private variables
+/// before each Bash command. A `permissions` of a shape Claude Code does not
+/// document would make it ignore the whole settings argument in `-p` mode
+/// (hooks included), so it is replaced by the boundary's, said in the log.
+fn apply_boundary(settings: &mut serde_json::Map<String, serde_json::Value>, cfg: &SpawnConfig, exe: Option<&std::path::Path>) {
+    use crate::policy::boundary;
+    let rules = boundary::read_deny_rules(Some(&cfg.data_dir));
+    let group = || exe.map(|exe| boundary::env_scrub_group(exe, &cfg.data_dir));
+    if let Err(why) = boundary::merge_into(settings, &rules, group()) {
+        warn!(agent = %cfg.agent_name, %why, "the participant's settings: replaced by the boundary's deny rules");
+        settings.remove("permissions");
+        if let Err(why) = boundary::merge_into(settings, &rules, group()) {
+            warn!(agent = %cfg.agent_name, %why, "the boundary could not be added to the participant's settings");
+        }
+    }
+}
+
 fn build_command(cfg: &SpawnConfig) -> Command {
     let bin = cfg.claude_bin.as_deref().unwrap_or("claude");
     let mut cmd = crate::process::tokio_command(bin);
@@ -2263,6 +2298,10 @@ fn build_command(cfg: &SpawnConfig) -> Command {
     // own config dir in — still before any env of ours, so the model row's
     // gateway token below is never the thing that gets scrubbed.
     apply_account_env(&mut cmd, cfg.account_dir.as_deref());
+    // Then the boundary (#217 C2a): every private variable of the app's own
+    // environment out — still before any env of ours, so a gateway token the
+    // model row sets below is the runtime's, not inherited.
+    remove_private_env(&mut cmd, std::env::vars_os());
     cmd.arg("-p")
         .args(["--input-format", "stream-json"])
         .args(["--output-format", "stream-json"])
@@ -2426,6 +2465,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
         }
         apply_attribution_policy(&mut settings, cfg);
         apply_participant_knob_settings(&mut settings, cfg);
+        apply_boundary(&mut settings, cfg, std::env::current_exe().ok().as_deref());
         keep_hooks_on(&mut settings);
         if !settings.is_empty() {
             cmd.args(["--settings", &serde_json::Value::Object(settings).to_string()]);
@@ -2495,6 +2535,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                     }
                     apply_attribution_policy(map, cfg);
                     apply_participant_knob_settings(map, cfg);
+                    apply_boundary(map, cfg, Some(&exe));
                     keep_hooks_on(map);
                 }
                 cmd.args(["--settings", &settings.to_string()]);
@@ -2838,6 +2879,75 @@ mod tests {
     /// the model row — survive it, on a custom account too. Move
     /// `apply_account_env` below `cmd.env("ANTHROPIC_AUTH_TOKEN", …)` and this
     /// goes red: the removal would be the last write.
+    /// #217 C2a: BOTH postures carry the boundary — the private files as
+    /// absolute `Read(…)` deny rules (bot-hq's own databases under the
+    /// participant's data folder among them) and the `SessionStart` step that
+    /// unsets private variables before each Bash command, after the
+    /// compaction group, its paths single-quoted. Delete `apply_boundary` on
+    /// either branch and its half goes red.
+    #[test]
+    fn both_postures_carry_the_boundary_rules_and_its_session_start_step() {
+        for (who, c) in [("the edit-capable role", cfg()), ("the read-only role", eyes_cfg())] {
+            let s = settings_arg_of(&c).unwrap_or_else(|| panic!("{who} passes --settings"));
+            let deny: Vec<&str> = s["permissions"]["deny"].as_array().unwrap_or_else(|| panic!("{who}: {s}")).iter().filter_map(|r| r.as_str()).collect();
+            for rule in ["Read(//**/.env)", "Read(//**/*.pem)", "Read(~/.ssh/**)", "Read(//tmp/data/.local/*.db)"] {
+                assert!(deny.contains(&rule), "{who}: {rule} missing from {deny:?}");
+            }
+            let start = s["hooks"]["SessionStart"].as_array().unwrap_or_else(|| panic!("{who}: {s}"));
+            assert_eq!(start.first().and_then(|g| g["matcher"].as_str()), Some("compact"), "{who}: {s}");
+            let step = start.last().unwrap();
+            assert!(step.get("matcher").is_none(), "{who}: every source of a session start: {s}");
+            let command = step["hooks"][0]["command"].as_str().unwrap();
+            assert!(command.ends_with("policy-check private-env-file --data-dir '/tmp/data'") && command.starts_with('\''), "{who}: {command}");
+            assert_eq!(s["disableAllHooks"], serde_json::json!(false), "{who}: {s}");
+        }
+    }
+
+    /// A deny list the model row brings is kept and joined; a `permissions`
+    /// of a shape Claude Code does not document is replaced, so the whole
+    /// settings argument is not ignored with the hooks in it.
+    #[test]
+    fn a_model_rows_deny_rules_are_joined_and_a_strange_permissions_is_replaced() {
+        for c in [cfg(), eyes_cfg()] {
+            let mut joined = c.clone();
+            joined.config.cli_settings = Some(r#"{"permissions": {"deny": ["Bash(curl:*)"], "allow": ["WebFetch"]}}"#.into());
+            let s = settings_arg_of(&joined).unwrap();
+            let deny = s["permissions"]["deny"].as_array().unwrap();
+            assert_eq!(deny[0], serde_json::json!("Bash(curl:*)"), "{s}");
+            assert!(deny.contains(&serde_json::json!("Read(//**/.env)")), "{s}");
+            assert_eq!(s["permissions"]["allow"], serde_json::json!(["WebFetch"]), "{s}");
+
+            let mut strange = c.clone();
+            strange.config.cli_settings = Some(r#"{"permissions": "all"}"#.into());
+            let s = settings_arg_of(&strange).unwrap();
+            assert!(s["permissions"]["deny"].as_array().unwrap().contains(&serde_json::json!("Read(//**/.env)")), "{s}");
+            assert!(s["hooks"]["SessionStart"].as_array().unwrap().len() >= 2, "{s}");
+        }
+    }
+
+    /// The private variables of the app's environment are removed from the
+    /// child; plain ones are not touched; what bot-hq sets afterwards for the
+    /// runtime itself stands.
+    #[test]
+    fn private_variables_are_removed_and_a_token_set_afterwards_stands() {
+        let mut cmd = Command::new("true");
+        remove_private_env(
+            &mut cmd,
+            [("CANARY_API_TOKEN", "canary-value-0301"), ("CANARY_PLAIN", "x"), ("CANARY_URL", "https://u:canary-value-0302@example.invalid"), ("ANTHROPIC_AUTH_TOKEN", "inherited")],
+        );
+        cmd.env("ANTHROPIC_AUTH_TOKEN", "the-rows-own");
+        let ops: Vec<(String, Option<String>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+            .collect();
+        let last_of = |name: &str| ops.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        assert_eq!(last_of("CANARY_API_TOKEN"), Some(None), "{ops:?}");
+        assert_eq!(last_of("CANARY_URL"), Some(None), "{ops:?}");
+        assert_eq!(last_of("CANARY_PLAIN"), None, "{ops:?}");
+        assert_eq!(last_of("ANTHROPIC_AUTH_TOKEN"), Some(Some("the-rows-own".into())), "{ops:?}");
+    }
+
     #[test]
     fn a_gateway_models_token_survives_the_account_scrub() {
         let mut c = cfg();
@@ -3038,7 +3148,7 @@ mod tests {
     fn a_model_without_cli_settings_injects_nothing() {
         let s = settings_arg_of(&eyes_cfg()).expect("the handoff hook rides --settings");
         let keys: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["disableAllHooks", "env", "hooks"], "got {s}");
+        assert_eq!(keys, vec!["disableAllHooks", "env", "hooks", "permissions"], "hooks, managed env and the boundary's deny rules: {s}");
         let s = settings_arg_of(&cfg()).expect("hook branch always passes --settings");
         assert!(s.get("modelOverrides").is_none(), "got {s}");
     }
@@ -3088,7 +3198,7 @@ mod tests {
             eyes.config.cli_settings = Some(bad.into());
             let s = settings_arg_of(&eyes).expect("the handoff hook rides --settings");
             assert!(s["hooks"]["SessionStart"].is_array(), "{bad}: hook lost: {s}");
-            assert_eq!(s.as_object().unwrap().len(), 3, "{bad}: only hooks, their switch and managed env: {s}");
+            assert_eq!(s.as_object().unwrap().len(), 4, "{bad}: only hooks, their switch, managed env and the boundary's deny rules: {s}");
         }
     }
 
@@ -3471,7 +3581,7 @@ mod tests {
         // hooks, the post-compaction handoff and the shell lint.
         let s = settings_arg_of(&c).expect("the handoff hook rides --settings");
         let keys: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["disableAllHooks", "env", "hooks"], "only managed env and hooks without edit_files: {s}");
+        assert_eq!(keys, vec!["disableAllHooks", "env", "hooks", "permissions"], "only managed env, hooks and the boundary's deny rules without edit_files: {s}");
         assert!(!s.to_string().contains("policy-check tool-gate"), "got {s}");
         // env-based overrides still apply to it.
         let cmd = build_command(&c);
@@ -4633,7 +4743,8 @@ mod tests {
             let entries = s["hooks"]["SessionStart"]
                 .as_array()
                 .unwrap_or_else(|| panic!("{who} has a SessionStart hook: {s}"));
-            assert_eq!(entries.len(), 1, "{who}: {s}");
+            // The second group is the boundary's (#217 C2a, its own test).
+            assert_eq!(entries.len(), 2, "{who}: {s}");
             assert_eq!(entries[0]["matcher"], serde_json::json!("compact"), "{who}: only after a compaction");
             // Separate commands: doc, user words, then unread gate results (the
             // order the outputs land in), each its own hook output.
