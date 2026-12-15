@@ -1793,12 +1793,18 @@ mod tests {
         assert!(said[2].contains("run 8") && said[2].contains("never asked to leave"), "{said:?}");
     }
 
+    /// How long [`eventually`] waits for what it waits for, and the area is
+    /// given to end ([`soon`]). Each returns as soon as what it waits for is
+    /// done, so only a failure waits it out; a loaded machine took more than
+    /// the 2 s these were (notes.md).
+    const EVENTUALLY: Duration = Duration::from_secs(30);
+
     fn soon() -> Instant {
-        Instant::now() + Duration::from_secs(2)
+        Instant::now() + EVENTUALLY
     }
 
     async fn eventually(what: &str, holds: impl Fn() -> bool) {
-        let limit = Instant::now() + Duration::from_secs(2);
+        let limit = Instant::now() + EVENTUALLY;
         while !holds() {
             assert!(Instant::now() < limit, "never came about: {what}");
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -1807,7 +1813,7 @@ mod tests {
 
     /// [`eventually`], for what has to be read to be asked.
     async fn eventually_async<F: std::future::Future<Output = bool>>(what: &str, holds: impl Fn() -> F) {
-        let limit = Instant::now() + Duration::from_secs(2);
+        let limit = Instant::now() + EVENTUALLY;
         while !holds().await {
             assert!(Instant::now() < limit, "never came about: {what}");
             tokio::time::sleep(Duration::from_millis(2)).await;
