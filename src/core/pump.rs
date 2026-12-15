@@ -30,36 +30,12 @@ struct ToolUseRow<'a> {
     tool_use_id: &'a str,
 }
 
-/// `value` with every string leaf passed through
-/// [`redact`](crate::policy::secret_scan::redact) — borrowed, uncopied, when
-/// nothing needed it (the common case; a `Write` input can be a whole file).
+/// `value` redacted as a decoded value — by key at any depth, every other
+/// string leaf as text ([`redact_json`](crate::policy::secret_scan::redact_json))
+/// — borrowed, uncopied, when nothing needed it (the common case; a `Write`
+/// input can be a whole file).
 fn redacted_json(value: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
-    fn has_secret(v: &serde_json::Value) -> bool {
-        match v {
-            serde_json::Value::String(s) => !crate::policy::secret_scan::find_secrets(s).is_empty(),
-            serde_json::Value::Array(items) => items.iter().any(has_secret),
-            serde_json::Value::Object(map) => map.values().any(has_secret),
-            _ => false,
-        }
-    }
-    fn scrub(v: &mut serde_json::Value) {
-        match v {
-            serde_json::Value::String(s) => {
-                if let std::borrow::Cow::Owned(r) = crate::policy::secret_scan::redact(s) {
-                    *s = r;
-                }
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(scrub),
-            serde_json::Value::Object(map) => map.values_mut().for_each(scrub),
-            _ => {}
-        }
-    }
-    if !has_secret(value) {
-        return std::borrow::Cow::Borrowed(value);
-    }
-    let mut owned = value.clone();
-    scrub(&mut owned);
-    std::borrow::Cow::Owned(owned)
+    crate::policy::secret_scan::redact_json(value)
 }
 
 #[derive(serde::Serialize)]

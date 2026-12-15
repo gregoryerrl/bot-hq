@@ -142,17 +142,81 @@ pub fn find_secrets(text: &str) -> Vec<SecretSpan> {
     merge(spans)
 }
 
-/// `text` with every [`find_secrets`] span replaced by `[redacted: <what>]`.
+/// What redaction replaces: [`find_secrets`]'s shapes and
+/// [`find_assigned`](super::assigned_secrets::find_assigned)'s values assigned
+/// to credential-named keys, merged (#217 Part B).
 ///
-/// Borrows when there is nothing to redact, so a clean string — the
-/// overwhelming case, and the one exact-match callers depend on — comes back
-/// byte-identical and unallocated. Idempotent: the marker holds no secret
-/// shape.
-pub fn redact(text: &str) -> std::borrow::Cow<'_, str> {
-    let spans = find_secrets(text);
-    if spans.is_empty() {
-        return std::borrow::Cow::Borrowed(text);
+/// **Redaction only.** The refusals — the Context Library push
+/// ([`scan_file`]), the outward publish, the restart repository check — keep
+/// [`find_secrets`]: a generic matcher would refuse on prose about
+/// credentials (the module doc).
+pub fn find_redactable(text: &str) -> Vec<SecretSpan> {
+    let mut spans = find_secrets(text);
+    spans.extend(super::assigned_secrets::find_assigned(text));
+    merge(spans)
+}
+
+/// `value` redacted as a DECODED JSON value (#217 Part B; F10 `8eea5190`):
+/// a member whose key holds a credential has its value replaced by the marker
+/// whatever its type — every string and number leaf under it, an array's or
+/// an object's included — except a typed boolean or null, an empty string, a
+/// reference or a mask ([`keeps_value`](super::assigned_secrets::keeps_value));
+/// an `Authorization` member keeps its scheme word; every other string leaf
+/// is redacted as text by [`redact`]. Borrowed, uncopied, when nothing
+/// needed it.
+pub fn redact_json(value: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
+    use super::assigned_secrets::KeyKind;
+    use serde_json::Value;
+    fn member(kind: KeyKind, s: &str) -> Option<String> {
+        let spans = super::assigned_secrets::member_spans(kind, s);
+        if spans.is_empty() {
+            return None;
+        }
+        Some(replace_spans(s, &spans))
     }
+    fn needs(v: &Value, under: KeyKind) -> bool {
+        match (v, under) {
+            (Value::String(s), KeyKind::Plain) => !find_redactable(s).is_empty(),
+            (Value::String(s), kind) => member(kind, s).is_some() || !find_redactable(s).is_empty(),
+            (Value::Number(_), KeyKind::Credential) => true,
+            (Value::Array(items), _) => items.iter().any(|i| needs(i, under)),
+            (Value::Object(map), KeyKind::Plain) => {
+                map.iter().any(|(k, v)| needs(v, super::assigned_secrets::key_kind(k)))
+            }
+            (Value::Object(map), kind) => map.values().any(|v| needs(v, kind)),
+            _ => false,
+        }
+    }
+    fn scrub(v: &mut Value, under: KeyKind) {
+        match v {
+            Value::String(s) => {
+                if let Some(r) = (under != KeyKind::Plain).then(|| member(under, s)).flatten() {
+                    *s = r;
+                } else if let std::borrow::Cow::Owned(r) = redact(s) {
+                    *s = r;
+                }
+            }
+            Value::Number(_) if under == KeyKind::Credential => {
+                *v = Value::String(format!("[redacted: {}]", super::assigned_secrets::ASSIGNED));
+            }
+            Value::Array(items) => items.iter_mut().for_each(|i| scrub(i, under)),
+            Value::Object(map) => map.iter_mut().for_each(|(k, v)| {
+                let kind = if under == KeyKind::Plain { super::assigned_secrets::key_kind(k) } else { under };
+                scrub(v, kind)
+            }),
+            _ => {}
+        }
+    }
+    if !needs(value, KeyKind::Plain) {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    let mut owned = value.clone();
+    scrub(&mut owned, KeyKind::Plain);
+    std::borrow::Cow::Owned(owned)
+}
+
+/// `text` with `spans` (sorted, disjoint) replaced by their markers.
+fn replace_spans(text: &str, spans: &[SecretSpan]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     for span in spans {
@@ -163,7 +227,21 @@ pub fn redact(text: &str) -> std::borrow::Cow<'_, str> {
         at = span.end;
     }
     out.push_str(&text[at..]);
-    std::borrow::Cow::Owned(out)
+    out
+}
+
+/// `text` with every [`find_redactable`] span replaced by `[redacted: <what>]`.
+///
+/// Borrows when there is nothing to redact, so a clean string — the
+/// overwhelming case, and the one exact-match callers depend on — comes back
+/// byte-identical and unallocated. Idempotent: the marker holds no secret
+/// shape.
+pub fn redact(text: &str) -> std::borrow::Cow<'_, str> {
+    let spans = find_redactable(text);
+    if spans.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(replace_spans(text, &spans))
 }
 
 /// [`redact`] for a string the caller owns: the same string, moved rather
@@ -179,7 +257,7 @@ pub fn redact_string(text: String) -> String {
 /// [`redact_string`], plus how many secrets it replaced — for a writer that
 /// tells the agent its text was stored with markers in it.
 pub fn redact_counting(text: String) -> (String, usize) {
-    match find_secrets(&text).len() {
+    match find_redactable(&text).len() {
         0 => (text, 0),
         n => (redact_string(text), n),
     }
@@ -701,5 +779,66 @@ mod tests {
         let (out, n) = redact_counting(format!("{gh} and {gh}"));
         assert_eq!(n, 2);
         assert_eq!(out, "[redacted: a GitHub access token] and [redacted: a GitHub access token]");
+    }
+
+    // ---- #217 Part B: the assignment finder in redaction, never in refusals ----
+
+    const ASSIGNED_MARK: &str = "[redacted: assigned secret]";
+
+    #[test]
+    fn redaction_takes_assigned_values_and_refusals_do_not() {
+        let text = "CANARY_DB_PASSWORD=canary-value-0001\nhost=db";
+        assert_eq!(redact(text), format!("CANARY_DB_PASSWORD={ASSIGNED_MARK}\nhost=db"));
+        assert_eq!(redact_counting(text.to_string()).1, 1);
+        // The refusal finder and the push refusal stay shape-only.
+        assert!(find_secrets(text).is_empty());
+        assert_eq!(scan_file("notes.md", text), None);
+    }
+
+    #[test]
+    fn an_assignment_and_a_shape_on_one_value_merge_into_one_marker_and_stay_put() {
+        let gh = fake("ghp_", "1234567890abcdefghijABCDEF");
+        let text = format!("GITHUB_TOKEN={gh} next");
+        let once = redact(&text).into_owned();
+        // One marker for the one value: the earlier-starting span names it.
+        assert_eq!(once.matches("[redacted: ").count(), 1, "{once}");
+        assert!(!once.contains(&gh), "{once}");
+        assert!(once.ends_with(" next"), "{once}");
+        // Idempotent, for both kinds of marker.
+        assert_eq!(redact(&once), once);
+        let assigned = redact("DB_PASSWORD='canary-value-0001' x").into_owned();
+        assert_eq!(redact(&assigned), assigned);
+    }
+
+    #[test]
+    fn json_is_redacted_by_key_at_any_depth_after_it_is_decoded() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"db":{"user":"app","password":"canary-value-0001","pin":{"token":1234}},
+                "list":[{"api_key":"canary-value-0002"},"DB_PASSWORD=canary-value-0003"],
+                "password":"canary-value-0004",
+                "secret":{"value":"canary-value-0005","n":7,"on":true},
+                "headers":{"Authorization":"Bearer canary-value-0006"},
+                "require_password":false,"token":null,"max_tokens":1000,"note":"the password is in the vault"}"#,
+        )
+        .unwrap();
+        let out = redact_json(&v).into_owned();
+        assert_eq!(out["db"]["user"], "app");
+        assert_eq!(out["db"]["password"], ASSIGNED_MARK);
+        assert_eq!(out["db"]["pin"]["token"], ASSIGNED_MARK, "a typed number under a credential key goes");
+        assert_eq!(out["list"][0]["api_key"], ASSIGNED_MARK);
+        assert_eq!(out["list"][1], format!("DB_PASSWORD={ASSIGNED_MARK}"), "a string leaf is redacted as text");
+        assert_eq!(out["password"], ASSIGNED_MARK, "an escaped key is matched once decoded");
+        assert_eq!(out["secret"]["value"], ASSIGNED_MARK, "everything under a credential-named object");
+        assert_eq!(out["secret"]["n"], ASSIGNED_MARK);
+        assert_eq!(out["secret"]["on"], true, "a typed boolean stays");
+        assert_eq!(out["headers"]["Authorization"], "Bearer [redacted: authorization header]");
+        assert_eq!(out["require_password"], false);
+        assert_eq!(out["token"], serde_json::Value::Null);
+        assert_eq!(out["max_tokens"], 1000);
+        assert_eq!(out["note"], "the password is in the vault");
+        // Clean JSON is borrowed, and a redacted value is redacted no further.
+        let clean = serde_json::json!({"max_tokens": 1000, "note": "fine"});
+        assert!(matches!(redact_json(&clean), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(redact_json(&out), std::borrow::Cow::Borrowed(_)), "idempotent: {out}");
     }
 }

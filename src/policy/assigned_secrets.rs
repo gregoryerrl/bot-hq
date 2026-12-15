@@ -189,6 +189,18 @@ pub fn find_assigned(text: &str) -> Vec<SecretSpan> {
     out
 }
 
+/// The spans of a DECODED member's string value under a key of `kind` (the
+/// JSON path, [`super::secret_scan::redact_json`]): the whole value under a
+/// credential key unless [`keeps_value`] keeps it; the credentials after a
+/// recognized scheme under `Authorization`; nothing under a plain key.
+pub fn member_spans(kind: KeyKind, value: &str) -> Vec<SecretSpan> {
+    let mut out = Vec::new();
+    if kind != KeyKind::Plain && !value.starts_with("[redacted: ") {
+        push(&mut out, value, 0, value.len(), true, kind);
+    }
+    out
+}
+
 /// `scheme://user:PASSWORD@host` — the password only.
 fn url_spans(text: &str, out: &mut Vec<SecretSpan>) {
     let b = text.as_bytes();

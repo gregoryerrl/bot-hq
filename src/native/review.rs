@@ -833,9 +833,13 @@ const TEXT_MOST: usize = 8 * 1024;
 /// Check an answer against the snapshot it was about. Anything wrong in it
 /// makes the whole answer invalid, said with why: nothing is cleaned quietly.
 pub fn validate(review: i64, raw: &str, manifest: &Manifest, prior: &[Prior]) -> std::result::Result<Validated, String> {
-    // Secret-shaped text is taken out before anything of it is kept (as a run's report is).
-    let raw = crate::meeting::external::clip_chars(raw, usize::MAX);
-    let answer: Answer = serde_json::from_str(raw.trim()).map_err(|e| format!("the answer is not the object asked for: {e}"))?;
+    // Decoded first, then redacted by key and as text (#217 Part B), before
+    // anything of it is kept or read: a syntax error names a line and column,
+    // never the text, and a shape error can quote only the redacted value.
+    let value: serde_json::Value =
+        serde_json::from_str(raw.trim()).map_err(|e| format!("the answer is not the object asked for: {e}"))?;
+    let value = crate::policy::secret_scan::redact_json(&value).into_owned();
+    let answer: Answer = serde_json::from_value(value).map_err(|e| format!("the answer is not the object asked for: {e}"))?;
     for (what, text) in [("summary", &answer.summary), ("coverage", &answer.coverage)] {
         if text.len() > TEXT_MOST {
             return Err(format!("`{what}` is longer than {TEXT_MOST} bytes"));
@@ -915,9 +919,22 @@ pub fn request_sha256(project: &str, target: &Target, model_id: &str, effort: Op
     format!("{:x}", Sha256::digest(asked.to_string().as_bytes()))
 }
 
+/// A reply made safe to keep (#217 Part B): valid JSON is decoded, redacted by
+/// key at any depth and as text, and serialized again — byte for byte the
+/// reply when nothing was taken out; anything else is redacted as text.
+fn safe_reply(raw: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw.trim()) {
+        Ok(value) => match crate::policy::secret_scan::redact_json(&value) {
+            std::borrow::Cow::Borrowed(_) => raw.to_string(),
+            std::borrow::Cow::Owned(redacted) => redacted.to_string(),
+        },
+        Err(_) => crate::meeting::external::clip_chars(raw, usize::MAX),
+    }
+}
+
 /// The raw answer as it is kept: made safe as a run's report is, bounded, on a character boundary.
 pub fn bounded(raw: &str) -> String {
-    let raw = &crate::meeting::external::clip_chars(raw, usize::MAX);
+    let raw = &safe_reply(raw);
     if raw.len() <= MAX_RAW_BYTES {
         return raw.to_string();
     }

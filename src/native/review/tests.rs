@@ -156,6 +156,41 @@ fn an_answer_is_valid_only_where_every_finding_is_inside_the_snapshot() {
     assert_eq!((cut.findings.len(), cut.cut), (MAX_FINDINGS, true));
 }
 
+/// #217 Part B: a reply is decoded, then redacted by key and as text, before
+/// anything of it is validated, kept or quoted in an error.
+#[test]
+fn a_reply_is_decoded_and_redacted_before_it_is_kept_or_quoted() {
+    let (dir, base, head) = repo();
+    let manifest = manifest_of(dir.path(), &base, &head);
+    let mut f = finding("a.txt", "head", 5, 5);
+    f["evidence"] = json!("the log shows DB_PASSWORD=canary-value-0001 and {\"api_key\": \"canary-value-0002\"}");
+    let raw = answer(vec![f], vec![]);
+    let valid = validate(7, &raw, &manifest, &[]).unwrap();
+    let kept = serde_json::to_string(&valid.findings).unwrap();
+    assert!(!kept.contains("canary-value-000"), "{kept}");
+    assert!(kept.contains("DB_PASSWORD=[redacted: assigned secret]"), "{kept}");
+    // The raw reply kept beside it, decoded and redacted; an escaped key too.
+    let escaped = r#"{"summary":"s","password":"canary-value-0003"}"#;
+    for raw in [raw.as_str(), escaped] {
+        let stored = bounded(raw);
+        assert!(!stored.contains("canary-value-000"), "{stored}");
+        assert!(stored.contains("[redacted: assigned secret]"), "{stored}");
+    }
+    // A clean reply is kept byte for byte.
+    let clean = answer(vec![], vec![]);
+    assert_eq!(bounded(&clean), clean);
+    // Errors never quote what was taken out: a malformed reply takes the text
+    // path, and a shape error sees only the redacted value.
+    let malformed = "{\"summary\": \"s\", DB_PASSWORD=canary-value-0004";
+    let refused = validate(7, malformed, &manifest, &[]).unwrap_err();
+    assert!(!refused.contains("canary-value"), "{refused}");
+    assert!(!bounded(malformed).contains("canary-value"));
+    let mut wrong = finding("a.txt", "head", 5, 5);
+    wrong["line_start"] = json!({"token": "canary-value-0005"});
+    let refused = validate(7, &answer(vec![wrong], vec![]), &manifest, &[]).unwrap_err();
+    assert!(!refused.contains("canary-value"), "{refused}");
+}
+
 #[test]
 fn a_prior_finding_the_reviewer_did_not_answer_is_marked_and_one_answered_twice_is_refused() {
     let (dir, base, head) = repo();

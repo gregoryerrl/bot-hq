@@ -121,11 +121,9 @@ fn clip(text: &str) -> String {
 
 /// Redact every string inside a JSON value (the RepoReads rows carry text).
 fn redact_value(v: Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(redact(&s).into_owned()),
-        Value::Array(a) => Value::Array(a.into_iter().map(redact_value).collect()),
-        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, redact_value(v))).collect()),
-        other => other,
+    match crate::policy::secret_scan::redact_json(&v) {
+        std::borrow::Cow::Borrowed(_) => v,
+        std::borrow::Cow::Owned(r) => r,
     }
 }
 

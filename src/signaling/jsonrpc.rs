@@ -1686,7 +1686,7 @@ async fn call_tool(
             // F10: the bridge redacts the body before it is stored; the reply
             // says so, so an agent reading its doc back is not surprised by a
             // marker where it wrote a secret.
-            let redacted = crate::policy::secret_scan::find_secrets(&body).len();
+            let redacted = crate::policy::secret_scan::find_redactable(&body).len();
             refuse_a_peers_handoff_doc(bridge, caller, &slug, phase.as_deref()).await?;
             match session_doc_target(caller, &slug, phase.as_deref())? {
                 DocTarget::Codoc(p) => {
@@ -1742,7 +1742,7 @@ async fn call_tool(
                 DocTarget::Codoc(phase) => (format!("{phase}-eyes"), true),
                 DocTarget::Own => (slug.clone(), false),
             };
-            let redacted = crate::policy::secret_scan::find_secrets(&new_string).len();
+            let redacted = crate::policy::secret_scan::find_redactable(&new_string).len();
             let done = bridge
                 .session_doc_edit(&caller.session_id, &caller.agent, &target, &old_string, &new_string, expect)
                 .await
