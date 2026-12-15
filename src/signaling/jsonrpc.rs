@@ -7269,16 +7269,18 @@ mod tests {
             }
         };
 
-        call("cl_write_file", json!({"project": "bot-hq", "file_path": "new.md", "content": format!("key {token}\n")})).await;
-        assert_eq!(std::fs::read_to_string(cl.join("new.md")).unwrap(), format!("key {marker}\n"));
+        // B4: an assignment canary, found by its key alone.
+        let (canary, red) = (crate::policy::secret_scan::CANARY_ASSIGNMENT, crate::policy::secret_scan::CANARY_REDACTED);
+        call("cl_write_file", json!({"project": "bot-hq", "file_path": "new.md", "content": format!("key {token}\n{canary}\n")})).await;
+        assert_eq!(std::fs::read_to_string(cl.join("new.md")).unwrap(), format!("key {marker}\n{red}\n"));
 
         call("cl_write_file", json!({"project": "bot-hq", "file_path": "path.md", "content_path": body_file.to_str().unwrap()})).await;
         assert_eq!(std::fs::read_to_string(cl.join("path.md")).unwrap(), format!("from a path: {marker}\n"));
 
-        call("cl_write_file", json!({"project": "bot-hq", "file_path": "notes.md", "mode": "append", "content": format!("agent adds {token}\n")})).await;
+        call("cl_write_file", json!({"project": "bot-hq", "file_path": "notes.md", "mode": "append", "content": format!("agent adds {token} {canary}\n")})).await;
         let notes = std::fs::read_to_string(cl.join("notes.md")).unwrap();
         assert!(notes.starts_with(&typed), "the user's text stays as written: {notes}");
-        assert!(notes.contains(&format!("agent adds {marker}")), "{notes}");
+        assert!(notes.contains(&format!("agent adds {marker} {red}")), "{notes}");
 
         // An edit matches the file RAW and redacts only its replacement — so
         // carrying the user's secret through an edit rewrites it (EYES P6).

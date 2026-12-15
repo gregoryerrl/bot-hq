@@ -4132,7 +4132,11 @@ mod tests {
         let task = tokio::spawn(pump_agent(fast_cfg("hands"), ev_rx, storage.clone(), state.clone()));
         let head = format!("{}{}", "-----BEGIN RSA ", "PRIVATE KEY-----");
         let token = format!("{}{}", "4412|AbCdEfGhIjKlMnOpQrSt", "UvWxYz01234567890abc0a1b2c3d");
-        let output = format!("{head}\nMIIEfake+/==\nMIIEfake2\n3 lines shown\nok\n{token}\ndone");
+        // B4: an assignment canary on its own line, and one printed as JSON.
+        let canary = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+        let output = format!(
+            "{head}\nMIIEfake+/==\nMIIEfake2\n3 lines shown\nok\n{token}\ndone\n{canary}\n{{\"password\": \"canary-value-0001\"}}"
+        );
         ev_tx
             .send(AgentEvent::ToolResult { tool_use_id: "tu_1".into(), content: output, is_error: false })
             .await
@@ -4151,8 +4155,12 @@ mod tests {
         assert_eq!(json["is_error"], false);
         assert_eq!(
             json["content"],
-            "[redacted: a PEM private key block]\n3 lines shown\nok\n[redacted: a Laravel Sanctum API token]\ndone"
+            format!(
+                "[redacted: a PEM private key block]\n3 lines shown\nok\n[redacted: a Laravel Sanctum API token]\ndone\n{}\n{{\"password\": \"[redacted: assigned secret]\"}}",
+                crate::policy::secret_scan::CANARY_REDACTED
+            )
         );
+        assert!(!row.content.contains(crate::policy::secret_scan::CANARY_VALUE), "{}", row.content);
     }
 
     /// F10: a tool call's input is redacted leaf by leaf — however deep the
@@ -4166,6 +4174,9 @@ mod tests {
         let input = serde_json::json!({
             "command": format!("curl -H 'Authorization: Bearer {token}' https://api.example.com"),
             "nested": {"list": ["keep me", format!("x {token} y")], "n": 3},
+            // B4: an assignment in a string, and a credential-named key.
+            "env": crate::policy::secret_scan::CANARY_ASSIGNMENT,
+            "db": {"password": "canary-value-0001"},
         });
         ev_tx
             .send(AgentEvent::ToolUse { id: "tu_2".into(), name: "Bash".into(), input })
@@ -4190,6 +4201,9 @@ mod tests {
         assert_eq!(json["input"]["nested"]["list"][0], "keep me");
         assert_eq!(json["input"]["nested"]["list"][1], "x [redacted: a GitHub access token] y");
         assert_eq!(json["input"]["nested"]["n"], 3);
+        assert!(!row.content.contains(crate::policy::secret_scan::CANARY_VALUE), "{}", row.content);
+        assert_eq!(json["input"]["env"], crate::policy::secret_scan::CANARY_REDACTED);
+        assert_eq!(json["input"]["db"]["password"], "[redacted: assigned secret]");
     }
 
     /// D3 (the user's pick `0e95f4be`): a turn nobody dealt, arriving while

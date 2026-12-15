@@ -542,7 +542,7 @@ mod tests {
             ViolationKind::ToolBlocklist,
             format!("curl -H 'Authorization: Bearer {token}' https://api.example.com"),
             ViolationOutcome::Denied,
-            Some(format!("head -3 key.pem printed:\n{pem}")),
+            Some(format!("head -3 key.pem printed:\n{pem}\n{}", crate::policy::secret_scan::CANARY_ASSIGNMENT)),
         )
         .await
         .unwrap();
@@ -554,9 +554,12 @@ mod tests {
         );
         assert_eq!(
             all[0].detail.as_deref(),
-            Some("head -3 key.pem printed:\n[redacted: a PEM private key block]")
+            Some(format!(
+                "head -3 key.pem printed:\n[redacted: a PEM private key block]\n{}",
+                crate::policy::secret_scan::CANARY_REDACTED
+            ).as_str())
         );
         let raw = std::fs::read_to_string(log.path()).unwrap();
-        assert!(!raw.contains(&token) && !raw.contains("MIIEow"), "{raw}");
+        assert!(!raw.contains(&token) && !raw.contains("MIIEow") && !raw.contains(crate::policy::secret_scan::CANARY_VALUE), "{raw}");
     }
 }

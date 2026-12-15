@@ -779,6 +779,12 @@ mod tests {
         let (asked, written) = asked_of(&input_with(&format!("The key is {token}. Done.")));
         assert_eq!(asked.last_message, LastMessage::Given { text: "The key is [redacted: a GitHub access token]. Done.".into(), cut: false });
         assert!(!written.contains("a1B2c3D4"));
+        // B4: an assignment canary in the last words, found by its key alone.
+        let canary = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+        let (asked, written) = asked_of(&input_with(&format!("Set {canary}\nDone.")));
+        let red = format!("Set {}\nDone.", crate::policy::secret_scan::CANARY_REDACTED);
+        assert_eq!(asked.last_message, LastMessage::Given { text: red, cut: false });
+        assert!(!written.contains(crate::policy::secret_scan::CANARY_VALUE), "{written}");
     }
 
     /// A message that would make the question too long for the app to read

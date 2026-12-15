@@ -501,8 +501,170 @@ pub fn refusal_message(hits: &[SecretHit]) -> String {
     )
 }
 
+/// B4: the assignment canary every door's test stores and reads back. It has
+/// no vendor shape: only its key's name says it is a secret, so a door that
+/// redacts with the shape finder alone lets it through.
+#[cfg(test)]
+pub(crate) const CANARY_ASSIGNMENT: &str = "CANARY_DB_PASSWORD=canary-value-0001";
+/// The value of [`CANARY_ASSIGNMENT`]: never in what a door stores or relays.
+#[cfg(test)]
+pub(crate) const CANARY_VALUE: &str = "canary-value-0001";
+/// What [`CANARY_ASSIGNMENT`] reads after redaction.
+#[cfg(test)]
+pub(crate) const CANARY_REDACTED: &str = "CANARY_DB_PASSWORD=[redacted: assigned secret]";
+
 #[cfg(test)]
 mod tests {
+    /// B4 (#217): **the redaction doors, pinned.** Every production call of a
+    /// redacting function — `redact`, `redact_string`, `redact_json`,
+    /// `redact_counting`, `find_redactable`, and `meeting::external::
+    /// clip_chars`, which redacts before it cuts — counted per file. Each of
+    /// them reaches [`find_redactable`], so each door takes assignments as
+    /// well as shapes. A new door, or one that stops redacting, is then a
+    /// deliberate edit of this list. The doors' own tests store
+    /// [`CANARY_ASSIGNMENT`] and read it back redacted (messages, tool rows,
+    /// session docs, findings, feedback, tray rows and questions, the halt
+    /// reason, the close card, CL writes, violations, retrieval queries, a
+    /// plugin's text, a library push's words, a relayed peer message, a
+    /// task's report, last words, messages and fields, review on call).
+    /// Kept verbatim on purpose: what the user types (`post_to_channel_
+    /// verbatim`), a gated command's text, and a follow-up's text in the
+    /// planner — a direction must reach the task as written; it is redacted
+    /// where it is shown back (`native::tools`).
+    #[test]
+    fn every_redaction_door_is_named_here() {
+        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut std::collections::BTreeMap<String, usize>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                if rel == "policy/secret_scan.rs" {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).unwrap();
+                let prod = src.find("\n#[cfg(test)]\nmod tests").map_or(&src[..], |at| &src[..at]);
+                for line in prod.lines() {
+                    let code = line.trim_start();
+                    if code.starts_with("//") {
+                        continue;
+                    }
+                    for name in ["redact", "redact_string", "redact_json", "redact_counting", "clip_chars", "find_redactable"] {
+                        let call = format!("{name}(");
+                        let mut from = 0;
+                        while let Some(at) = code[from..].find(&call) {
+                            let start = from + at;
+                            let before = code[..start].chars().next_back();
+                            let word = before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                            if word && !code[..start].trim_end().ends_with("fn") {
+                                *out.entry(rel.clone()).or_default() += 1;
+                            }
+                            from = start + call.len();
+                        }
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut doors = std::collections::BTreeMap::new();
+        walk(&root, &root, &mut doors);
+        let named: std::collections::BTreeMap<String, usize> = [
+            ("core/broadcast.rs", 1),
+            ("core/participant_effort.rs", 1),
+            ("core/participant_runtime.rs", 1),
+            ("core/pump.rs", 3),
+            ("meeting/caption.rs", 1),
+            ("meeting/external.rs", 2),
+            ("meeting/github.rs", 19),
+            ("meeting/history.rs", 5),
+            ("meeting/notes.rs", 2),
+            ("meeting/patch.rs", 1),
+            ("meeting/runtime.rs", 2),
+            ("meeting/tools.rs", 2),
+            ("meeting/web.rs", 5),
+            ("native/checkout.rs", 1),
+            ("native/checkout/commit.rs", 1),
+            ("native/hook.rs", 1),
+            ("native/report.rs", 2),
+            ("native/review.rs", 3),
+            ("native/tasks.rs", 1),
+            ("native/tools.rs", 3),
+            ("native/transcript.rs", 1),
+            ("policy/hooks.rs", 1),
+            ("policy/violations.rs", 1),
+            ("restart/preflight.rs", 1),
+            ("restart/record.rs", 1),
+            ("signaling/bridge/action_gate.rs", 4),
+            ("signaling/bridge/application_control.rs", 1),
+            ("signaling/bridge/cl_push.rs", 1),
+            ("signaling/bridge/cl_write.rs", 5),
+            ("signaling/bridge/control_claim.rs", 1),
+            ("signaling/bridge/control_conditions.rs", 1),
+            ("signaling/bridge/control_events.rs", 1),
+            ("signaling/bridge/direct_commands.rs", 1),
+            ("signaling/bridge/machine_state/mod.rs", 1),
+            ("signaling/bridge/mod.rs", 3),
+            ("signaling/bridge/peer_relay.rs", 1),
+            ("signaling/bridge/prod_read_configure.rs", 6),
+            ("signaling/bridge/session_docs.rs", 3),
+            ("signaling/bridge/tray.rs", 17),
+            ("signaling/bridge/turn_digest.rs", 2),
+            ("signaling/bridge/util.rs", 1),
+            ("signaling/jsonrpc.rs", 3),
+            ("storage/application_control.rs", 1),
+            ("storage/control_watches.rs", 1),
+            ("storage/feedback.rs", 3),
+            ("storage/findings.rs", 2),
+            ("storage/participants.rs", 1),
+            ("storage/retrieval_events.rs", 1),
+            ("storage/tray.rs", 5),
+        ]
+        .into_iter()
+        .map(|(f, n)| (f.to_string(), n))
+        .collect();
+        assert_eq!(doors, named, "a redaction door was added or removed: name it here, with its canary test");
+    }
+
+    /// B2 (#217, EYES): the REFUSALS stay shape-only — `scan_file` (the
+    /// library push), the publish refusal and the restart repository check
+    /// read [`find_secrets`] and never the assignment finder, so prose that
+    /// names a password never blocks a push. Pinned by their callers.
+    #[test]
+    fn the_refusals_read_the_shape_finder_alone() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut callers = Vec::new();
+        for rel in ["restart/repository.rs", "signaling/bridge/action_gate.rs", "policy/secret_scan.rs", "signaling/bridge/cl_push.rs"] {
+            let src = std::fs::read_to_string(root.join(rel)).unwrap();
+            let prod = src.find("\n#[cfg(test)]\nmod tests").map_or(&src[..], |at| &src[..at]);
+            for line in prod.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                if line.contains("find_assigned(") && rel != "policy/secret_scan.rs" {
+                    callers.push(format!("{rel}: assigned"));
+                }
+                if line.contains("find_secrets(") && !line.contains("fn find_secrets(") {
+                    callers.push(rel.to_string());
+                }
+            }
+        }
+        assert_eq!(callers, ["restart/repository.rs", "signaling/bridge/action_gate.rs", "policy/secret_scan.rs", "policy/secret_scan.rs"]);
+        // `scan_file` itself reads shapes only.
+        let src = std::fs::read_to_string(root.join("policy/secret_scan.rs")).unwrap();
+        let body = &src[src.find("pub fn scan_file(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(!body.contains("find_redactable") && !body.contains("find_assigned") && !body.contains("redact("), "{body}");
+    }
+
+    #[test]
+    fn the_door_canary_has_no_shape_and_is_redacted_by_its_key_alone() {
+        use super::{CANARY_ASSIGNMENT, CANARY_REDACTED};
+        assert!(super::find_secrets(CANARY_ASSIGNMENT).is_empty(), "no vendor shape");
+        assert_eq!(super::redact(CANARY_ASSIGNMENT), CANARY_REDACTED);
+    }
+
     use super::*;
 
     /// A fixture body assembled at runtime from a vendor prefix and a tail,

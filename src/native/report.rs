@@ -880,12 +880,16 @@ mod tests {
     fn a_report_is_made_safe_whole_and_its_revision_is_of_what_is_shown() {
         let w = World::new();
         let token = token();
-        w.write(format!("before\nkey: {token}\nafter\n"));
+        // B4: an assignment canary, found by its key alone.
+        let canary = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+        w.write(format!("before\nkey: {token}\n{canary}\nafter\n"));
         let text = text_of(w.read());
         assert!(text.altered && !text.text.contains(&token) && !text.text.contains(&token[..12]), "{}", text.text);
+        assert!(text.text.contains(&format!("\n{}\n", crate::policy::secret_scan::CANARY_REDACTED)), "{}", text.text);
+        assert!(!text.text.contains(crate::policy::secret_scan::CANARY_VALUE), "{}", text.text);
         assert!(text.text.starts_with("before\n") && text.text.ends_with("\nafter\n"), "{}", text.text);
         assert_eq!(text.revision, revision_of(&text.text));
-        assert_eq!(text.bytes, format!("before\nkey: {token}\nafter\n").len() as u64, "the size said is the file's own");
+        assert_eq!(text.bytes, format!("before\nkey: {token}\n{canary}\nafter\n").len() as u64, "the size said is the file's own");
     }
 
     /// A keep writes the made-safe text of one reading into the run's own

@@ -1229,10 +1229,12 @@ mod tests {
     #[test]
     fn plugin_text_is_redacted_at_the_boundary() {
         let token = format!("{}{}", "ghp_", "1234567890abcdefghijABCDEF");
-        let args = serde_json::json!({ "text": format!("deploy with {token}"), "title": format!("{token} run") });
+        // B4: an assignment canary too, found by its key alone.
+        let canary = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+        let args = serde_json::json!({ "text": format!("deploy with {token} {canary}"), "title": format!("{token} run") });
         assert_eq!(
             plugin_text(&args, "text").unwrap(),
-            "deploy with [redacted: a GitHub access token]"
+            format!("deploy with [redacted: a GitHub access token] {}", crate::policy::secret_scan::CANARY_REDACTED)
         );
         assert_eq!(
             opt_plugin_text(&args, "title").as_deref(),

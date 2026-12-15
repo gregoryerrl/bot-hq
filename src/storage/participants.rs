@@ -7872,7 +7872,9 @@ mod tests {
             .await
             .unwrap();
         let token = f10_token();
-        let body = format!("export GH_TOKEN={token} && gh auth status");
+        // B4: an assignment canary beside the token, found by its key alone.
+        let canary = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+        let body = format!("export GH_TOKEN={token} && {canary} gh auth status");
         for (origin, slug, kind) in [
             ("participant", Some("hands"), MessageKind::Text),
             ("system", None, MessageKind::SystemNotice),
@@ -7891,7 +7893,10 @@ mod tests {
         for m in &stored {
             assert_eq!(
                 m.content,
-                format!("export GH_TOKEN={F10_MARKER} && gh auth status"),
+                format!(
+                    "export GH_TOKEN={F10_MARKER} && {} gh auth status",
+                    crate::policy::secret_scan::CANARY_REDACTED
+                ),
                 "{}: stored redacted, the rest of the text kept",
                 m.kind
             );
@@ -7899,6 +7904,7 @@ mod tests {
         let delivered = s.unread_for_participant(eyes).await.unwrap().rows;
         assert!(!delivered.is_empty(), "the peer receives the plain rows");
         assert!(delivered.iter().all(|m| !m.content.contains(&token)));
+        assert!(delivered.iter().all(|m| !m.content.contains(crate::policy::secret_scan::CANARY_VALUE)));
     }
 
     /// `tool_use` / `tool_result` rows are JSON the pump already redacted, string

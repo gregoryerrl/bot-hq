@@ -1714,17 +1714,18 @@ mod tests {
         };
 
         bridge
-            .session_doc_write("s1", "plan", &format!("run with {token}"), Some("plan"), false)
+            .session_doc_write("s1", "plan", &format!("run with {token} {}", crate::policy::secret_scan::CANARY_ASSIGNMENT), Some("plan"), false)
             .await
             .unwrap();
-        assert_eq!(body("plan").await, format!("run with {marker}"));
+        // B4: the assignment canary too, by its key alone.
+        assert_eq!(body("plan").await, format!("run with {marker} {}", crate::policy::secret_scan::CANARY_REDACTED));
 
         bridge
-            .session_doc_write_eyes("s1", "plan", &format!("the plan prints {token}"), "eyes", false)
+            .session_doc_write_eyes("s1", "plan", &format!("the plan prints {token} {}", crate::policy::secret_scan::CANARY_ASSIGNMENT), "eyes", false)
             .await
             .unwrap();
         let review = body("plan-eyes").await;
-        assert!(review.ends_with(&format!("the plan prints {marker}")), "{review}");
+        assert!(review.ends_with(&format!("the plan prints {marker} {}", crate::policy::secret_scan::CANARY_REDACTED)), "{review}");
         assert!(!review.contains(&token));
 
         let typed = format!("my deploy token: {token}");

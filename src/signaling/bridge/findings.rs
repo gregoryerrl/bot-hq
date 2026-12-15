@@ -932,13 +932,15 @@ mod tests {
         storage.create_session("s1", "t", None).await.unwrap();
         let token = format!("{}{}", "ghp_", "1234567890abcdefghijABCDEF");
         let marker = "[redacted: a GitHub access token]";
+        // B4: an assignment canary in each field, found by its key alone.
+        let (canary, red) = (crate::policy::secret_scan::CANARY_ASSIGNMENT, crate::policy::secret_scan::CANARY_REDACTED);
         let flag = || {
             bridge.eyes_flag(
                 "s1".into(),
                 "eyes".into(),
                 FindingSeverity::Blocking,
-                format!("the log prints {token}"),
-                Some(format!("deploy.sh:3 {token}")),
+                format!("the log prints {token} {canary}"),
+                Some(format!("deploy.sh:3 {token} {canary}")),
             )
         };
         let first = flag().await.unwrap();
@@ -946,20 +948,20 @@ mod tests {
         assert_eq!(first, again, "a re-raise dedupes onto the first finding");
         let rows = storage.findings_for_session("s1").await.unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].summary, format!("the log prints {marker}"));
-        assert_eq!(rows[0].code_ref.as_deref(), Some(format!("deploy.sh:3 {marker}").as_str()));
+        assert_eq!(rows[0].summary, format!("the log prints {marker} {red}"));
+        assert_eq!(rows[0].code_ref.as_deref(), Some(format!("deploy.sh:3 {marker} {red}").as_str()));
 
         bridge
             .disposition_finding(
                 "s1".into(),
                 first.clone(),
                 FindingStatus::Fixed,
-                format!("rotated {token} and removed the echo"),
+                format!("rotated {token} and removed the echo; {canary}"),
                 "hands".into(),
             )
             .await
             .unwrap();
         let row = storage.get_finding(&first).await.unwrap().unwrap();
-        assert_eq!(row.disposition_reason, Some(format!("rotated {marker} and removed the echo")));
+        assert_eq!(row.disposition_reason, Some(format!("rotated {marker} and removed the echo; {red}")));
     }
 }

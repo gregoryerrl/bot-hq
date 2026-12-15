@@ -1771,10 +1771,12 @@ mod tests {
         let marker = "[redacted: a GitHub access token]";
         let cmd = format!("curl -H 'Authorization: Bearer {token}' https://api.example.com");
         let gate = ["Approve".to_string(), "Reject".to_string()];
-        s.insert_tray_entry("s-1", "c-1", "hands", QuestionKind::Approval, &format!("Run with {token}?"), Some(&gate), None, Some(&cmd))
+        // B4: an assignment canary in a prompt and an option, by its key alone.
+        let (canary, red) = (crate::policy::secret_scan::CANARY_ASSIGNMENT, crate::policy::secret_scan::CANARY_REDACTED);
+        s.insert_tray_entry("s-1", "c-1", "hands", QuestionKind::Approval, &format!("Run with {canary} and {token}?"), Some(&gate), None, Some(&cmd))
             .await
             .unwrap();
-        let menu = [format!("use {token}"), "skip".to_string()];
+        let menu = [format!("use {token}"), format!("set {canary}")];
         s.insert_tray_entry("s-1", "c-2", "hands", QuestionKind::Close, "Close?", Some(&menu), None, None)
             .await
             .unwrap();
@@ -1782,11 +1784,11 @@ mod tests {
             .await
             .unwrap();
         let row = s.get_tray_entry("c-1").await.unwrap().unwrap();
-        assert_eq!(row.prompt, format!("Run with {marker}?"));
+        assert_eq!(row.prompt, format!("Run with {red} and {marker}?"));
         assert_eq!(row.options_json.as_deref(), Some(GATE_OPTIONS_JSON), "the gate menu is untouched");
         assert_eq!(row.command_text.as_deref(), Some(cmd.as_str()), "the command runs as written");
         let row = s.get_tray_entry("c-2").await.unwrap().unwrap();
-        assert_eq!(row.options_json, Some(format!(r#"["use {marker}","skip"]"#)));
+        assert_eq!(row.options_json, Some(format!(r#"["use {marker}","set {red}"]"#)));
         let row = s.get_tray_entry("q-1").await.unwrap().unwrap();
         assert_eq!(row.prompt, format!("Publish with {marker}?"));
         assert_eq!(row.command_text.as_deref(), Some(cmd.as_str()));

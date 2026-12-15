@@ -182,13 +182,13 @@ mod tests {
     async fn a_retrieval_query_is_stored_redacted() {
         let s = mem().await;
         let token = format!("{}{}", "ghp_", "1234567890abcdefghijABCDEF");
-        s.log_retrieval_event(Some("s1"), Some("hands"), "p", &format!("where is {token} used"), 0, 0, 3000, 0, "[]")
+        s.log_retrieval_event(Some("s1"), Some("hands"), "p", &format!("where is {token} used {}", crate::policy::secret_scan::CANARY_ASSIGNMENT), 0, 0, 3000, 0, "[]")
             .await
             .unwrap();
         let stored: String = sqlx::query_scalar("SELECT query FROM retrieval_events")
             .fetch_one(s.pool())
             .await
             .unwrap();
-        assert_eq!(stored, "where is [redacted: a GitHub access token] used");
+        assert_eq!(stored, format!("where is [redacted: a GitHub access token] used {}", crate::policy::secret_scan::CANARY_REDACTED));
     }
 }

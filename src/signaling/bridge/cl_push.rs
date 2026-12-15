@@ -281,11 +281,13 @@ mod tests {
         // git's own words: the first line, without what stands before the `@` of an address,
         // without a token wherever it stands, and no longer than the bound.
         let token = format!("{}{}", "ghp_", "0123456789abcdefghijklmnopqrstuvwxyzAB");
-        let stderr = format!("fatal: unable to access 'https://someone:{token}@example.invalid/library.git/': The requested URL returned error: 403 for {token}\nhint: {}", "x".repeat(900));
+        let stderr = format!("fatal: unable to access 'https://someone:{token}@example.invalid/library.git/': The requested URL returned error: 403 for {token} {}\nhint: {}", crate::policy::secret_scan::CANARY_ASSIGNMENT, "x".repeat(900));
         let failed = LibraryPushSeen::of(&PushOutcome::Failed(stderr));
         assert_eq!(failed.kind, LibraryPushKind::Failed);
         assert!(failed.summary.starts_with("library push failed: fatal: unable to access 'https://…@example.invalid/library.git/'"), "{}", failed.summary);
         assert!(!failed.summary.contains(&token) && !failed.summary.contains("someone") && !failed.summary.contains("hint"), "{}", failed.summary);
+        // B4: an assignment in git's words is redacted by its key alone.
+        assert!(!failed.summary.contains(crate::policy::secret_scan::CANARY_VALUE), "{}", failed.summary);
         let long = LibraryPushSeen::of(&PushOutcome::Failed("y".repeat(2000)));
         assert_eq!((long.summary.chars().count(), long.summary.ends_with('…')), (LIBRARY_PUSH_SUMMARY_MAX, true));
 

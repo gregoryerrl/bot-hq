@@ -207,11 +207,13 @@ mod tests {
         s.create_session("s1", "t", None).await.unwrap();
         let token = format!("{}{}", "ghp_", "1234567890abcdefghijABCDEF");
         let marker = "[redacted: a GitHub access token]";
-        s.insert_feedback("s1", None, "hands", "issue", &format!("gate printed {token}"), &format!("output: {token}"))
+        // B4: an assignment canary in both, found by its key alone.
+        let (canary, red) = (crate::policy::secret_scan::CANARY_ASSIGNMENT, crate::policy::secret_scan::CANARY_REDACTED);
+        s.insert_feedback("s1", None, "hands", "issue", &format!("gate printed {token} {canary}"), &format!("output: {token}\n{canary}"))
             .await
             .unwrap();
         let rows = s.list_feedback(None).await.unwrap();
-        assert_eq!(rows[0].title, format!("gate printed {marker}"));
-        assert_eq!(rows[0].body, format!("output: {marker}"));
+        assert_eq!(rows[0].title, format!("gate printed {marker} {red}"));
+        assert_eq!(rows[0].body, format!("output: {marker}\n{red}"));
     }
 }

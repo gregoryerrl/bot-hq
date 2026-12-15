@@ -6752,6 +6752,9 @@ mod tests {
     }
 
     const F10_GH: &str = "[redacted: a GitHub access token]";
+    /// B4: the assignment canary, found by its key alone, and its marker.
+    const CANARY: &str = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+    const CANARY_RED: &str = crate::policy::secret_scan::CANARY_REDACTED;
 
     /// F10 (plan C4a): a question and its options are redacted ONCE, at the
     /// park, so the in-memory park, the pending event and the stored row agree
@@ -6769,8 +6772,8 @@ mod tests {
             .ask_user_choice(
                 "s1".into(),
                 "hands".into(),
-                format!("Push with {token}?"),
-                vec![format!("Yes, {token}"), "No".into()],
+                format!("Push with {CANARY} and {token}?"),
+                vec![format!("Yes, {token}"), format!("No, {CANARY}")],
             )
             .await
             .unwrap();
@@ -6780,8 +6783,8 @@ mod tests {
                 _ => continue,
             }
         };
-        assert_eq!(event.question, format!("Push with {F10_GH}?"));
-        assert_eq!(event.options, vec![format!("Yes, {F10_GH}"), "No".to_string()]);
+        assert_eq!(event.question, format!("Push with {CANARY_RED} and {F10_GH}?"));
+        assert_eq!(event.options, vec![format!("Yes, {F10_GH}"), format!("No, {CANARY_RED}")]);
         let parked = bridge
             .pending
             .lock()
@@ -6804,7 +6807,7 @@ mod tests {
             .request_approval_parked(
                 "s1".into(),
                 "hands".into(),
-                format!("Deploy with {token}?"),
+                format!("Deploy with {CANARY} {token}?"),
                 vec!["Approve".into(), "Reject".into()],
                 ctx,
             )
@@ -6812,7 +6815,7 @@ mod tests {
             .unwrap();
         let rows = storage.tray_entries_for_session("s1").await.unwrap();
         let request = rows.iter().find(|r| r.prompt.starts_with("Deploy")).unwrap();
-        assert_eq!(request.prompt, format!("Deploy with {F10_GH}?"));
+        assert_eq!(request.prompt, format!("Deploy with {CANARY_RED} {F10_GH}?"));
         // The Approve/Reject menu passes the park's redaction byte-identical
         // (a request row stores no options; the storage test pins the stored
         // gate menu against `GATE_OPTIONS_JSON`).
@@ -6829,7 +6832,7 @@ mod tests {
         storage.create_session("s1", "t", None).await.unwrap();
         bridge.set_storage(storage.clone()).await;
         let mut sub = bridge.subscribe();
-        let recap = format!("2 commits; the token {} was rotated", f10_token());
+        let recap = format!("2 commits; the token {} was rotated; {CANARY}", f10_token());
         let card = bridge.park_close_card("s1", "hands", &recap, false).await.unwrap();
         let event = loop {
             match sub.recv().await.unwrap() {
@@ -6838,7 +6841,7 @@ mod tests {
             }
         };
         assert_eq!(event.choice_id, card);
-        assert!(event.question.contains(&format!("2 commits; the token {F10_GH} was rotated")), "{}", event.question);
+        assert!(event.question.contains(&format!("2 commits; the token {F10_GH} was rotated; {CANARY_RED}")), "{}", event.question);
         assert_eq!(storage.get_tray_entry(&card).await.unwrap().unwrap().prompt, event.question);
     }
 
@@ -6855,7 +6858,7 @@ mod tests {
             .mark_awaiting_user(
                 "s1".into(),
                 "hands".into(),
-                format!("run `gh auth login --with-token <<< {}` then say go", f10_token()),
+                format!("run `gh auth login --with-token <<< {}` then say go; {CANARY}", f10_token()),
             )
             .await;
         let shown = loop {
@@ -6864,7 +6867,7 @@ mod tests {
                 _ => continue,
             }
         };
-        assert_eq!(shown, format!("run `gh auth login --with-token <<< {F10_GH}` then say go"));
+        assert_eq!(shown, format!("run `gh auth login --with-token <<< {F10_GH}` then say go; {CANARY_RED}"));
         let stored = storage.session_halt("s1").await.unwrap().map(|(_, reason, _)| reason);
         assert_eq!(stored, Some(shown));
     }
