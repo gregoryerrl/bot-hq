@@ -1872,10 +1872,17 @@ no message. The general rules ("Private files and variables") say so once and
 tell the worker to ask the user for what it needs.
 
 **Limits** (Option A's, stated to the user):
-- The rules stop Claude Code's file tools and the commands it checks. A script
-  or interpreter that opens the file itself, `grep -r` over a folder (measured:
-  it read the private files) and hooks and MCP servers are not stopped; C2b's
-  OS boundary is for those.
+- The rules stop Claude Code's file tools (refused in every measured run) and
+  the shell commands Claude Code can analyse: plain words, pipes, `;` and `&&`
+  lists, plain `$NAME` variables, redirects, quotes, `~`, globs and a
+  `( … )` subshell (measured with Claude Code 2.1.347 in bypass mode). A
+  command that holds anywhere a special parameter (`$?`, `$$`, `$!`, `$#`,
+  `$1`), a `${…}` expansion, a `$(…)` or backtick substitution, a nested
+  shell (`bash -c`, `eval`), a brace group or a loop read the file in the same
+  measurement — `cat .env; echo rc=$?` among them; why is not established.
+  A script or interpreter that opens the file itself, `grep -r` over a folder
+  (measured: it read the private files) and hooks and MCP servers are not
+  stopped either; C2b's OS boundary is for those.
 - The `SessionStart` step is measured for Bash commands; background tasks and
   `Monitor` are not measured. `BASH_ENV` was not exercised (the shell was zsh).
   A variable a command or a child shell creates is not touched. Windows hook
