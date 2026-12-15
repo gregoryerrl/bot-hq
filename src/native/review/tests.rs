@@ -185,6 +185,18 @@ fn a_reply_is_decoded_and_redacted_before_it_is_kept_or_quoted() {
     let refused = validate(7, malformed, &manifest, &[]).unwrap_err();
     assert!(!refused.contains("canary-value"), "{refused}");
     assert!(!bounded(malformed).contains("canary-value"));
+    // A malformed or clipped reply whose credential member holds a container
+    // or a bare number: the text path takes the container to the end and
+    // quotes the number's marker (EYES 59d12b88).
+    for clipped in [
+        "{\"summary\": \"s\", \"client_secret\": {\"current\": \"canary-value-0006\", \"old\": [\"canary-value-0007\"",
+        "{\"summary\": \"s\", \"pin_token\": 987654, \"findings\": [",
+        "{\"summary\": \"s\", \"api_keys\": [\"x\"], \"secret_key\": [\"canary-value-0008\"], ",
+    ] {
+        assert!(validate(7, clipped, &manifest, &[]).is_err());
+        let kept = bounded(clipped);
+        assert!(!kept.contains("canary-value") && !kept.contains("987654"), "{kept}");
+    }
     let mut wrong = finding("a.txt", "head", 5, 5);
     wrong["line_start"] = json!({"token": "canary-value-0005"});
     let refused = validate(7, &answer(vec![wrong], vec![]), &manifest, &[]).unwrap_err();

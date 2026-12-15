@@ -48,22 +48,38 @@
 //!
 //! # Stated limits
 //!
-//! * An UNQUOTED line value (YAML, spaced INI) that holds a space or reads as
-//!   code (`String,`, `parse(x);`) is kept as prose or code; quoted, it goes.
-//! * A credential that is literally an unquoted `true` or `$…`-shaped is kept;
-//!   a non-secret value under a plain credential key (`API_TOKEN=disabled`)
-//!   is redacted.
-//! * Short flags (`-p…`), a userinfo with no password (`https://tok@host`),
-//!   cookies, and a JSON object or array under a credential key in TEXT are
-//!   not covered here — the last is [`super::secret_scan::redact_json`]'s,
-//!   on the decoded value.
-//! * Text is not JSON: valid JSON is decoded and redacted by key before it is
-//!   serialized; the quoted-key form here is the fallback for fragments.
+//! * An UNQUOTED line value (YAML, spaced INI) is the value whatever it holds
+//!   — words, spaces, a `(` — unless it reads as code: a call, an index or a
+//!   generic (`getpass()`, `env["X"]`, `Option<String>,`), an attribute chain
+//!   (`settings.API_KEY`), a lone name ending a field or statement
+//!   (`String,`, `hunter;`), or a structure (`{ min: 12 };`). So a
+//!   credential that is literally such a name is kept, and a prose line that
+//!   starts `Password: …` is redacted.
+//! * A reference is kept only whole: `${…}`, `$(…)`, `%NAME%`, `{{…}}`, a
+//!   `<placeholder>`, and `$NAME` — unquoted, or quoted when NAME is an
+//!   upper-case environment name. A credential that is literally an unquoted
+//!   `true` or `$name` is kept; a quoted `"$ecret"` goes. A non-secret value
+//!   under a plain credential key (`API_TOKEN=disabled`) is redacted.
+//! * JSON in text stays JSON: under a credential key a bare number, array or
+//!   object becomes one QUOTED marker (an array or object that never closes —
+//!   a clipped answer — goes to the end of the text, unquoted). JSON quoted
+//!   inside a string (`{\"key\": …}`) is read one escape level down, with an
+//!   escaped marker. Valid whole JSON is still decoded and redacted by key
+//!   ([`super::secret_scan::redact_json`]) where a caller holds the value.
+//! * Short flags (`-p…`), a userinfo with no password (`https://tok@host`)
+//!   and cookies are not covered.
 
 use super::secret_scan::SecretSpan;
 
 /// The marker reason for a value assigned to a credential-named key.
 pub const ASSIGNED: &str = "assigned secret";
+/// A bare JSON scalar, array or object under a credential key: its marker is
+/// written QUOTED (`"[redacted: assigned value]"`), so the JSON around it
+/// stays valid ([`super::secret_scan`]'s span replacement).
+pub const ASSIGNED_JSON: &str = "assigned value";
+/// The same inside JSON quoted in a string: the marker's quotes escaped
+/// (`\"[redacted: assigned value]\"`).
+pub const ASSIGNED_JSON_ESCAPED: &str = "assigned value (escaped)";
 /// The marker reason for the password of a URL's userinfo.
 pub const URL_PASSWORD: &str = "password in a URL";
 /// The marker reason for an `Authorization` header's credentials.
@@ -169,16 +185,74 @@ pub fn keeps_value(value: &str, quoted: bool) -> bool {
     if !quoted && TYPED_LITERALS.iter().any(|l| v.eq_ignore_ascii_case(l)) {
         return true;
     }
-    // A reference to where the value lives, not the value.
-    if v.starts_with('$')
-        || (v.len() > 2 && v.starts_with('%') && v.ends_with('%'))
-        || (v.starts_with("{{") && v.ends_with("}}"))
-        || (v.len() > 2 && v.starts_with('<') && v.ends_with('>') && !v[1..v.len() - 1].contains(['<', '>']))
-    {
+    // A reference to where the value lives, not the value — in its complete
+    // syntax only, so a literal that merely starts with `$` goes.
+    if is_reference(v, quoted) {
         return true;
     }
     // A mask.
     v.len() >= 3 && v.chars().all(|c| matches!(c, '*' | 'x' | 'X' | '•'))
+}
+
+/// Whether `v` is a whole reference: `${…}`, `$(…)`, `%NAME%`, `{{…}}`, a
+/// `<placeholder>`, or `$NAME` — the last unquoted, or quoted when NAME is an
+/// environment variable's upper-case name (`"$DB_PASSWORD"`); a quoted
+/// `"$ecret"` is a literal.
+fn is_reference(v: &str, quoted: bool) -> bool {
+    let ident = |s: &str, upper: bool| {
+        let mut chars = s.chars();
+        chars.next().is_some_and(|c| c == '_' || if upper { c.is_ascii_uppercase() } else { c.is_ascii_alphabetic() })
+            && chars.all(|c| c == '_' || c.is_ascii_digit() || if upper { c.is_ascii_uppercase() } else { c.is_ascii_alphabetic() })
+    };
+    if let Some(inner) = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+        return !inner.is_empty() && !inner.contains(['{', '}', ' ', '\t']);
+    }
+    if let Some(inner) = v.strip_prefix("$(").and_then(|r| r.strip_suffix(')')) {
+        return !inner.trim().is_empty();
+    }
+    if let Some(name) = v.strip_prefix('$') {
+        return ident(name, quoted);
+    }
+    if let Some(name) = v.strip_prefix('%').and_then(|r| r.strip_suffix('%')) {
+        return ident(name, false);
+    }
+    if let Some(inner) = v.strip_prefix("{{").and_then(|r| r.strip_suffix("}}")) {
+        return !inner.trim().is_empty() && !inner.contains(['{', '}']);
+    }
+    if let Some(inner) = v.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
+        return inner.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && inner.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'));
+    }
+    false
+}
+
+/// Whether an UNQUOTED line value reads as code rather than a value: a call,
+/// an index or a generic (`getpass()`, `env["X"]`, `Option<String>,`), an
+/// attribute chain (`settings.API_KEY`), a lone type or name ending a field
+/// or statement (`String,`), or a structure that opens or holds a block
+/// (`{ min: 12 };`, `{`). Anything else — words with spaces, a value with a
+/// `(` in it — is the value, and goes.
+fn reads_as_code(value: &str) -> bool {
+    let v = value.trim();
+    let body = v.trim_end_matches([',', ';']);
+    let is_ident_start = |c: char| c == '_' || c.is_ascii_alphabetic();
+    let is_path = |s: &str| s.chars().next().is_some_and(is_ident_start) && s.chars().all(|c| c == '_' || c == '.' || c == ':' || c.is_ascii_alphanumeric());
+    if v.starts_with(['{', '[']) || v.ends_with(['{', '[']) {
+        return true;
+    }
+    for (open, close) in [('(', ')'), ('[', ']'), ('<', '>')] {
+        if let Some(at) = body.find(open) {
+            if is_path(body[..at].trim_end()) && body.ends_with(close) {
+                return true;
+            }
+        }
+    }
+    // `settings.API_KEY`, `self.password`
+    if is_path(body) && body.contains('.') && body.split('.').all(|part| part.chars().next().is_some_and(is_ident_start)) {
+        return true;
+    }
+    // `String,` / `x;` — a name ending a field or a statement.
+    body.len() < v.len() && is_path(body)
 }
 
 /// Every span of `text` this finder redacts, unsorted (the caller merges).
@@ -256,6 +330,15 @@ fn key_spans(text: &str, out: &mut Vec<SecretSpan>) {
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
+        // A key inside JSON quoted in a string: `\"key\": …`.
+        if c == b'\\' && b.get(i + 1) == Some(&b'"') {
+            if let Some(next) = escaped_key(text, i, out) {
+                i = next;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
         // A quoted key: `"key":` / `'key':` / `"key" =`.
         if c == b'"' || c == b'\'' {
             if let Some(next) = quoted_key(text, i, out) {
@@ -377,6 +460,33 @@ fn quoted_key(text: &str, q: usize, out: &mut Vec<SecretSpan>) -> Option<usize> 
     Some(e + 1)
 }
 
+/// A key of JSON quoted inside a string, at `q` (its `\"`): on `:` and a
+/// credential key, read the value one escape level down. Returns where to
+/// resume, or `None` when this is no key.
+fn escaped_key(text: &str, q: usize, out: &mut Vec<SecretSpan>) -> Option<usize> {
+    let b = text.as_bytes();
+    let start = q + 2;
+    let len = text[start..].find("\\\"")?;
+    if len == 0 || len > 96 || text[start..start + len].contains(['\\', '\n', '"']) {
+        return None;
+    }
+    let close = start + len;
+    let mut p = close + 2;
+    while p < b.len() && matches!(b[p], b' ' | b'\t') {
+        p += 1;
+    }
+    if p >= b.len() || b[p] != b':' {
+        return None;
+    }
+    let kind = key_kind(&text[start..close]);
+    let mut v = p + 1;
+    while v < b.len() && matches!(b[v], b' ' | b'\t') {
+        v += 1;
+    }
+    typed_value(text, v, kind, true, out);
+    Some(close + 2)
+}
+
 /// The end of a quoted string starting at `v` (the opening quote), honouring
 /// backslash escapes in `"…"`: the index of the closing quote, if any.
 fn closing_quote(b: &[u8], v: usize) -> Option<usize> {
@@ -388,6 +498,111 @@ fn closing_quote(b: &[u8], v: usize) -> Option<usize> {
             c if c == quote => return Some(e),
             _ => e += 1,
         }
+    }
+    None
+}
+
+/// The value after a quoted key, at `v` — in JSON (or a quoted-key YAML or
+/// TOML member), or, `escaped`, in JSON quoted inside a string
+/// (`{\"token\": 1234}`). A string's inside goes; a bare scalar becomes a
+/// QUOTED marker ([`ASSIGNED_JSON`]), so JSON stays JSON; an array or object
+/// under the key goes whole, as one quoted marker when it closes and to the
+/// end of the text when it does not (a clipped answer).
+fn typed_value(text: &str, v: usize, kind: KeyKind, escaped: bool, out: &mut Vec<SecretSpan>) {
+    let b = text.as_bytes();
+    if v >= b.len() || text[v..].starts_with("[redacted: ") || kind == KeyKind::Plain {
+        return;
+    }
+    if escaped && text[v..].starts_with("\\\"") {
+        let body = v + 2;
+        let end = escaped_string_end(b, body).unwrap_or_else(|| line_end_at(b, body));
+        push(out, text, body, end, true, kind);
+        return;
+    }
+    if matches!(b[v], b'{' | b'[') {
+        match container_end(text, v, escaped) {
+            Some(e) => out.push(SecretSpan { start: v, end: e, reason: if escaped { ASSIGNED_JSON_ESCAPED } else { ASSIGNED_JSON } }),
+            None => out.push(SecretSpan { start: v, end: b.len(), reason: ASSIGNED }),
+        }
+        return;
+    }
+    let mut e = v;
+    while e < b.len() && !matches!(b[e], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n' | b'\\') {
+        e += 1;
+    }
+    if e == v || keeps_value(&text[v..e], false) {
+        return;
+    }
+    if kind == KeyKind::Authorization {
+        push(out, text, v, e, false, kind);
+        return;
+    }
+    out.push(SecretSpan { start: v, end: e, reason: if escaped { ASSIGNED_JSON_ESCAPED } else { ASSIGNED_JSON } });
+}
+
+/// Where a string of JSON quoted inside a string ends: the index of its
+/// closing `\"`, read one escape level down (`\\\"` is a quote inside it).
+fn escaped_string_end(b: &[u8], body: usize) -> Option<usize> {
+    let mut i = body;
+    while i < b.len() {
+        let (c, width) = if b[i] == b'\\' && i + 1 < b.len() { (b[i + 1], 2) } else { (b[i], 1) };
+        if c == b'"' && width == 2 {
+            return Some(i);
+        }
+        if c == b'\\' && width == 2 {
+            // An escape inside the inner string: skip what it escapes.
+            let next = i + 2;
+            i = next + if b.get(next) == Some(&b'\\') { 2 } else { 1 };
+            continue;
+        }
+        if c == b'\n' {
+            return None;
+        }
+        i += width;
+    }
+    None
+}
+
+/// Where the JSON array or object opening at `v` closes (one past its last
+/// byte), strings honoured; `escaped`, the text is JSON quoted inside a
+/// string and is read one escape level down. `None` when it never closes.
+fn container_end(text: &str, v: usize, escaped: bool) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut i = v;
+    while i < b.len() {
+        // One decoded character and the bytes it takes.
+        let (c, width) = if escaped && b[i] == b'\\' && i + 1 < b.len() {
+            (b[i + 1], 2)
+        } else {
+            (b[i], 1)
+        };
+        if in_string {
+            if c == b'\\' {
+                // An escape inside the string: skip the character it escapes.
+                let next = i + width;
+                let skip = if escaped && b.get(next) == Some(&b'\\') { 2 } else { 1 };
+                i = next + skip;
+                continue;
+            }
+            if c == b'"' {
+                in_string = false;
+            }
+        } else {
+            match c {
+                b'"' => in_string = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(i + width);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += width;
     }
     None
 }
@@ -463,6 +678,26 @@ fn value_span(text: &str, v: usize, style: Style, kind: KeyKind, opener: Option<
     }
     match style {
         Style::Shell => {
+            // A command substitution is a reference whole, spaces and all.
+            if text[v..].starts_with("$(") {
+                let mut depth = 0usize;
+                for (n, ch) in text[v + 1..].char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                if is_reference(&text[v..v + 2 + n], false) {
+                                    return;
+                                }
+                                break;
+                            }
+                        }
+                        '\n' => break,
+                        _ => {}
+                    }
+                }
+            }
             let mut e = v;
             while e < b.len() {
                 match b[e] {
@@ -473,16 +708,7 @@ fn value_span(text: &str, v: usize, style: Style, kind: KeyKind, opener: Option<
             }
             push(out, text, v, e.min(b.len()), false, kind);
         }
-        Style::Typed => {
-            if matches!(c, b'{' | b'[') {
-                return; // structure: the decoded path's (`redact_json`)
-            }
-            let mut e = v;
-            while e < b.len() && !matches!(b[e], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
-                e += 1;
-            }
-            push(out, text, v, e, false, kind);
-        }
+        Style::Typed => typed_value(text, v, kind, false, out),
         Style::Line => {
             let mut e = line_end_at(b, v);
             if let Some(q) = opener {
@@ -533,11 +759,9 @@ fn value_span(text: &str, v: usize, style: Style, kind: KeyKind, opener: Option<
             };
             let value_end = v + value.trim_end().len();
             let value = &text[v..value_end];
-            // Unquoted prose or code stays (module doc, stated limits) —
-            // except an authorization header, whose value has a space.
-            if kind != KeyKind::Authorization
-                && (value.contains([' ', '\t', '(']) || value.ends_with([',', ';', '{']))
-            {
+            // Unquoted code stays (`reads_as_code`); words with spaces are
+            // the value — the line's grammar says it is assigned.
+            if kind != KeyKind::Authorization && reads_as_code(value) {
                 return;
             }
             push(out, text, v, value_end, false, kind);
@@ -568,6 +792,14 @@ mod tests {
     }
 
     const A: &str = "[redacted: assigned secret]";
+    /// A bare JSON value's marker, written quoted by the replacement.
+    const J: &str = "[redacted: assigned value]";
+
+    /// `text` redacted as the redaction path does it (both finders, merged,
+    /// quoted markers for bare JSON values).
+    fn full(text: &str) -> String {
+        super::super::secret_scan::redact(text).into_owned()
+    }
 
     #[test]
     fn a_keys_words_decide_whether_it_holds_a_credential() {
@@ -643,7 +875,7 @@ mod tests {
     #[test]
     fn short_numeric_and_quoted_values_under_a_credential_key_are_redacted() {
         assert_eq!(red("PIN_PASSWORD=1234"), format!("PIN_PASSWORD={A}"));
-        assert_eq!(red(r#"{"token": 1234}"#), format!(r#"{{"token": {A}}}"#));
+        assert_eq!(full(r#"{"token": 1234}"#), format!(r#"{{"token": "{J}"}}"#));
         assert_eq!(red(r#"{"password": "yes"}"#), format!(r#"{{"password": "{A}"}}"#));
         assert_eq!(red(r#"{"password": "30s"}"#), format!(r#"{{"password": "{A}"}}"#));
         assert_eq!(red("DB_PASS=x"), format!("DB_PASS={A}"));
@@ -678,7 +910,6 @@ mod tests {
     fn prose_code_and_identifiers_stay() {
         for text in [
             "The password is kept in the team vault; ask for access.",
-            "Password: rotate it monthly and never commit it.",
             "commit 3158c57205219999b81638ecfb39252687bc3512 fixed the token refresh",
             "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
             "session 6f1c2a9e-1d2b-4c3d-9e8f-0a1b2c3d4e5f",
@@ -686,6 +917,10 @@ mod tests {
             "    token: String,",
             "    password: Option<String>,",
             "let token = parse(input);",
+            "token = os.environ.get(\"API_TOKEN\")",
+            "password = getpass()",
+            "api_key = settings.API_KEY",
+            "secret = config[\"secret\"];",
             "export const PASSWORD_RULES = { min: 12 };",
             "https://user@example.invalid/x",
         ] {
@@ -705,5 +940,81 @@ mod tests {
     fn spans_are_on_char_boundaries_with_non_ascii_text() {
         let text = "café DB_PASSWORD=canary-välue-0001 ünd mehr";
         assert_eq!(red(text), format!("café DB_PASSWORD={A} ünd mehr"));
+    }
+
+    /// A line value is the value whatever it holds (EYES `21518b7e`): words
+    /// with spaces and a `(` inside it go, in YAML and in INI alike; only a
+    /// value that reads as code stays. A line-initial `Password: <sentence>`
+    /// in prose is redacted too — the cost of reading the grammar.
+    #[test]
+    fn a_multiword_line_value_is_the_value() {
+        assert_eq!(red("db:\n  password: correct horse canary staple\n"), format!("db:\n  password: {A}\n"));
+        assert_eq!(red("[db]\npassword = canary value with spaces (old)\n"), format!("[db]\npassword = {A}\n"));
+        assert_eq!(red("token: p(ss)canary-0001"), format!("token: {A}"));
+        assert_eq!(red("api_key = canary words # rotate"), format!("api_key = {A} # rotate"));
+        assert_eq!(red("Password: rotate it monthly and never commit it."), format!("Password: {A}"));
+    }
+
+    /// A reference is kept only in its complete syntax (EYES `21518b7e`): a
+    /// quoted literal that starts with `$` is a value.
+    #[test]
+    fn a_quoted_literal_starting_with_a_dollar_is_a_value() {
+        assert_eq!(red(r#"{"password": "$ecretCanary1"}"#), format!(r#"{{"password": "{A}"}}"#));
+        assert_eq!(red("DB_PASSWORD=\"$ecretCanary1\""), format!("DB_PASSWORD=\"{A}\""));
+        assert_eq!(red("password: \"$(canary\""), format!("password: \"{A}\""));
+        assert_eq!(red("password: \"${unclosed\""), format!("password: \"{A}\""));
+        assert_eq!(red("password: <canary<x>>"), format!("password: {A}"));
+        for kept in [
+            "DB_PASSWORD=\"$DB_PASSWORD\"",
+            "DB_PASSWORD=$db_password",
+            "password: \"${VAULT_DB_PASSWORD}\"",
+            "DB_PASSWORD=$(vault read -field=pw db)",
+            "password: %DB_PASSWORD%",
+        ] {
+            assert_eq!(red(kept), kept, "{kept}");
+        }
+    }
+
+    /// JSON in text stays JSON (EYES `59d12b88`): a bare number under a
+    /// credential key becomes a quoted marker, an array or object under one
+    /// goes whole as one, and the result still parses.
+    #[test]
+    fn json_in_text_stays_valid_and_loses_bare_values_and_containers() {
+        let text = r#"{"user": "a", "token": 1234, "client_secret": {"current": "canary-0001", "n": [1, {"x": "]"}]}, "n": 2}"#;
+        let out = full(text);
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        assert_eq!(v["token"], J);
+        assert_eq!(v["client_secret"], J);
+        assert_eq!((v["user"].as_str(), v["n"].as_i64()), (Some("a"), Some(2)));
+        assert!(!out.contains("canary-0001") && !out.contains("1234"), "{out}");
+        // A typed bool or null stays; so does a plain key's number.
+        assert_eq!(full(r#"{"password": null, "token_count": 3}"#), r#"{"password": null, "token_count": 3}"#);
+        // Idempotent.
+        assert_eq!(full(&out), out);
+        // A container that never closes (a clipped answer) goes to the end.
+        assert_eq!(full(r#"{"summary": "s", "client_secret": {"current": "canary-0002", "#), format!(r#"{{"summary": "s", "client_secret": {A}"#));
+    }
+
+    /// JSON quoted inside a string (`{\"key\": …}`, a log line or a payload
+    /// printed by a program) is read one escape level down: its keys count,
+    /// its string values go, a bare value's marker has escaped quotes, and
+    /// the outer string still parses.
+    #[test]
+    fn escaped_json_keys_are_read_and_the_outer_string_stays_valid() {
+        let inner = r#"{"user":"a","password":"canary-value-0001","pin_token":1234,"api_key":"canary\"0002","n":1}"#;
+        let printed = serde_json::to_string(inner).unwrap();
+        let line = format!("payload={printed}");
+        let out = full(&line);
+        assert!(!out.contains("canary") && !out.contains("1234"), "{out}");
+        let outer: String = serde_json::from_str(out.strip_prefix("payload=").unwrap()).unwrap_or_else(|e| panic!("{e}: {out}"));
+        let v: serde_json::Value = serde_json::from_str(&outer).unwrap_or_else(|e| panic!("{e}: {outer}"));
+        assert_eq!((v["password"].as_str(), v["pin_token"].as_str(), v["api_key"].as_str()), (Some(A), Some(J), Some(A)));
+        assert_eq!((v["user"].as_str(), v["n"].as_i64()), (Some("a"), Some(1)));
+        // An escaped container under a credential key goes whole, quoted.
+        let nested = serde_json::to_string(r#"{"client_secret":{"a":"canary-0003"},"b":2}"#).unwrap();
+        let out = full(&nested);
+        let outer: String = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        let v: serde_json::Value = serde_json::from_str(&outer).unwrap();
+        assert_eq!((v["client_secret"].as_str(), v["b"].as_i64()), (Some(J), Some(2)));
     }
 }

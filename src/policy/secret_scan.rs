@@ -221,9 +221,17 @@ fn replace_spans(text: &str, spans: &[SecretSpan]) -> String {
     let mut at = 0;
     for span in spans {
         out.push_str(&text[at..span.start]);
+        // A bare JSON value's marker is a JSON string, so the JSON stays JSON.
+        let quote = match span.reason {
+            r if r == super::assigned_secrets::ASSIGNED_JSON => "\"",
+            r if r == super::assigned_secrets::ASSIGNED_JSON_ESCAPED => "\\\"",
+            _ => "",
+        };
+        out.push_str(quote);
         out.push_str("[redacted: ");
-        out.push_str(span.reason);
+        out.push_str(if quote.is_empty() { span.reason } else { super::assigned_secrets::ASSIGNED_JSON });
         out.push(']');
+        out.push_str(quote);
         at = span.end;
     }
     out.push_str(&text[at..]);
