@@ -1297,7 +1297,8 @@ impl AppState {
         // are dealt with — the atomic grace was already given:
         // - a runtime the prompt gate does not guard is stopped at the
         //   process, or ENDED by its owner's kill where it cannot be stopped
-        //   (Windows, a failed signal), its stale session fenced;
+        //   (Windows, a failed signal), its stale session fenced — only while
+        //   THIS Pause stands (EYES 1818f988);
         // - on a timeout, the turns that did not stop are ended — only while
         //   THIS Pause stands, and only the runtimes it interrupted, checked
         //   under the reacquired lock;
@@ -1305,7 +1306,7 @@ impl AppState {
         //   the session may read Paused: until `end_pause_stop` it still
         //   reads as stopping. A confirmation is waited for up to
         //   `PAUSE_EXIT_CONFIRMATION`; one that does not come is said.
-        let stopped = activity.stop_unguarded();
+        let stopped = activity.stop_unguarded_of(generation);
         let killed = if matches!(outcome, EscalationOutcome::Sigkill) {
             self.end_paused_runtimes(session_id, &ticket).await
         } else {
@@ -4246,6 +4247,22 @@ mod tests {
                 crate::agents::AgentHandle::from_parts("hands".into(), sid.as_str(), erx, itx, ctx, ktx).with_stop_observer(observer);
             let activity = Arc::clone(&handle.activity);
             state.sessions.lock().await.insert(sid.clone(), handle);
+            // Under the newer Pause, an unguarded runtime whose process cannot
+            // be stopped (simulated): only its own Pause may end it
+            // (EYES 1818f988).
+            let (_owner, mut owner_end) = {
+                let (ktx, krx) = tokio::sync::oneshot::channel::<()>();
+                let owner = crate::agents::AgentHandle::from_parts(
+                    "eyes".into(), sid.as_str(), tokio::sync::mpsc::channel(1).1, tokio::sync::mpsc::channel(1).0,
+                    tokio::sync::mpsc::channel(1).0, ktx,
+                );
+                if case == "newer" {
+                    activity.prompt_gate.set_gated("eyes", true);
+                    crate::agents::spawn::simulate_no_stop(&sid, "eyes");
+                    crate::agents::spawn::register_owned_group(&sid, "eyes", 4_000_201, Some(owner.stop_control()));
+                }
+                (owner, krx)
+            };
             // Its turn never honours the interrupt.
             activity.set_busy_slug("hands", true);
             activity.begin_pause_stop();
@@ -4299,10 +4316,15 @@ mod tests {
             if case == "newer" {
                 activity.set_busy_slug("hands", false);
                 assert!(activity.is_cancelling(), "the newer Pause's stop is still owed");
+                assert!(owner_end.try_recv().is_err(), "the older Pause stops or ends nothing under the newer one");
+                assert!(!activity.respawn_fenced());
             }
             let rows = storage.messages_for_session(&sid, None).await.unwrap();
             assert!(!rows.iter().any(|m| m.content.contains("could not confirm")), "{case}");
             activity.set_paused(false);
+            if case == "newer" {
+                crate::agents::spawn::unregister_group(&sid, "eyes", 4_000_201);
+            }
         }
     }
 

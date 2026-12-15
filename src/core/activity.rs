@@ -385,9 +385,24 @@ impl ActivityTracker {
     /// [`PromptGate::armed`]: crate::core::prompt_gate::PromptGate::armed
     /// [`set_paused`]: Self::set_paused
     pub fn stop_unguarded(&self) -> Vec<(String, crate::agents::spawn::GroupStop)> {
+        self.stop_unguarded_inner(None)
+    }
+
+    /// [`stop_unguarded`](Self::stop_unguarded) for the Pause of
+    /// `generation` only: nothing while a newer Pause (or none) stands —
+    /// that Pause's own escalation owns its stop and its atomic grace
+    /// (EYES 1818f988).
+    pub fn stop_unguarded_of(&self, generation: u64) -> Vec<(String, crate::agents::spawn::GroupStop)> {
+        self.stop_unguarded_inner(Some(generation))
+    }
+
+    fn stop_unguarded_inner(&self, generation: Option<u64>) -> Vec<(String, crate::agents::spawn::GroupStop)> {
         use crate::agents::spawn::GroupStop;
         let _g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !self.paused.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        if generation.is_some_and(|g| g != self.pause_generation.load(Ordering::Acquire)) {
             return Vec::new();
         }
         let stopped: Vec<(String, GroupStop)> = self
