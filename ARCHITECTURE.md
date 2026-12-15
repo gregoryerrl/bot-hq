@@ -1680,12 +1680,33 @@ self-identifying shapes only: PEM private-key blocks (a cut-short block ends at
 its last key line), vendor-prefixed tokens, signed JWTs, an AWS secret beside its
 key name, Laravel Sanctum tokens. `redact` replaces each span with
 `[redacted: <what>]` and returns a clean string untouched (exact-match callers
-depend on that). The same finder backs the Context Library push refusal and the
-outward-publish refusal, so they agree on what a secret is.
+depend on that). The same finder backs the Context Library push refusal, the
+outward-publish refusal and the restart repository check, so they agree on
+what a secret is.
+
+**A second finder, for redaction only** (#217 Part B, 2026-12-15):
+`src/policy/assigned_secrets.rs::find_assigned` reads a value ASSIGNED to a
+credential-named key — `NAME_PASSWORD=…`, `password: …`, `token = …`,
+`"api_key": …`, `--password …`, `Authorization: Bearer …`, a URL's
+`user:PASSWORD@` — and replaces only the value
+(`NAME_PASSWORD=[redacted: assigned secret]`), so a credential with no shape
+of its own is found by its key. Metadata keys (`password_min_length`,
+`max_tokens`), references (`${NAME}`, `$(…)`, `{{…}}`), masks and unquoted
+literals keep their value. `find_redactable` is the union of both finders, and
+every redacting function (`redact`, `redact_string`, `redact_counting`,
+`redact_json`, `meeting::external::clip_chars`) reads it. The refusals read
+`find_secrets` alone: prose about passwords is everywhere in a library, and a
+refusal that fired on it would be bypassed. Both choices are pinned by tests
+(`every_redaction_door_is_named_here`, `the_refusals_read_the_shape_finder_alone`).
 
 **Decoded strings, never serialized text** (EYES `8eea5190`): scanning a JSON row
 lets a cut-short key swallow the rest of the line and lets an escape hide a
-token's boundary. So JSON is redacted leaf by leaf before it is serialized.
+token's boundary. So JSON is redacted leaf by leaf before it is serialized
+(`secret_scan::redact_json`: a member under a credential-named key loses its
+value whatever its type, every other string leaf is redacted as text). JSON
+that is only text — a tool's printed output, a clipped answer — stays valid:
+a bare value under a credential key becomes one quoted marker, and JSON quoted
+inside a string is read one escape level down.
 
 **Where it happens:**
 - **Messages.** `Storage::post_to_channel` redacts the plain kinds (text, system
@@ -1712,7 +1733,20 @@ token's boundary. So JSON is redacted leaf by leaf before it is serialized.
   record), the halt slot and its banner (`emit_halt_row`), plugin text
   (`tauri_cmd::plugin_api::plugin_text`), and Context Library writes
   (`cl_write_file`, `cl_edit_file`'s replacement, an agent's folder description
-  at its tool).
+  at its tool), a relayed peer message (`send_session_message`), and app_control
+  error details.
+- **What a host-run command printed** (#217 B5): `format_command_output`
+  redacts stdout and stderr, each whole, before anything cuts them. That is the
+  text a command run under `auto_allow` (or matching no keyword) returns to the
+  agent, the approved run's out-of-band row and `gate_status`'s tail. The raw
+  stdout is kept only for the publish read-back's byte match.
+- **The planner** (#217): a follow-up the user did not type — a controller's, a
+  review's delivery — is stored redacted (`FollowUps::enqueue_within`) and
+  handed to the session redacted on every way there (`hook::block_reason`: the
+  Stop hook, Deliver now, a Codex turn), which also covers one queued raw by an
+  earlier build. Reports, last words, messages and fields are made safe whole
+  before they are cut; review on call redacts the reviewer's answer before it
+  is checked and stored.
 - **Outward publishes.** A `gh` / `curl` command whose PUBLISHED body carries a
   secret is refused before any reviewer lookup (`action_gate.rs`); headers and
   URLs are not published content.
@@ -1723,7 +1757,7 @@ token's boundary. So JSON is redacted leaf by leaf before it is serialized.
 **Not redacted, on purpose:**
 - What the user types: the composer and staged sends, a tray free-text answer,
   a custom session doc saved in the UI, Context Library tab edits and folder
-  descriptions.
+  descriptions, and a follow-up the user writes to a planner task.
 - A gated command's text (`session_tray.command_text`): it runs exactly as
   written, the approval card and the stale-gate confirm show exactly what runs,
   and five queries match it exactly. The user's recorded exception (tray
@@ -1732,11 +1766,11 @@ token's boundary. So JSON is redacted leaf by leaf before it is serialized.
 - Rows stored before F10.
 
 **Limits:**
-- An agent sees its own tool results raw — claude-code hands them over before
-  bot-hq stores anything — and a command the Tool Gate auto-allows through
-  `action_gate` returns its raw output to the agent. Only the stored copies are
-  redacted. A command that waits for the user's approval reaches the agent only
-  through the redacted answer row.
+- An agent sees its own tool results raw — claude-code (or Codex) hands them
+  over before bot-hq stores anything. Only the stored and relayed copies are
+  redacted. What reaches a model before bot-hq sees it is the access boundary's
+  question (#217 Part C), not redaction's. A command run through `action_gate`
+  returns its output redacted.
 - The Terminal tab shows raw live output; it is an in-memory ring, never stored.
 - App log files are not redacted (the only agent free text found logged is a
   reviewer-override reason). Telemetry sends only hashes.
@@ -1750,8 +1784,14 @@ token's boundary. So JSON is redacted leaf by leaf before it is serialized.
   one label. The close card's decline notice quotes the user's typed words
   redacted, while their answer row keeps them verbatim. An agent edit that
   carries a user-typed secret through a CL file rewrites it to its marker.
-- Detection is by shape: a secret with no self-identifying shape (a bare
-  password) is not found.
+- A secret with no self-identifying shape is found only when it is assigned to
+  a credential-named key. A bare password in prose, a short flag (`-p…`), a
+  URL userinfo with no password (`https://tok@host`) and cookies are not
+  found. An unquoted line value that reads as code (`getpass()`,
+  `settings.API_KEY`) is kept, and a prose line that starts `Password: …` is
+  redacted. An unquoted shell value runs to the end of its shell word, so
+  punctuation written right after it (`…=value?`) goes with it. The finder's
+  module doc lists its forms and limits.
 
 ---
 

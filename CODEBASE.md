@@ -450,7 +450,8 @@ substring matcher over Bash calls.
 | `src/policy/shell_lint.rs` | the zsh `"$var:x"` trap (feedback #96): `check` (a scanner over quoting, `$(…)`, backticks, `${…}`, heredocs; fail-open on what it cannot follow) → hits + the braced command; `refusal`; `agent_shell_is_zsh` (the CLI's own order), `zsh_trap(shell, command)`. Called by the Tool Gate hook (first), `policy-check shell-lint` (the read-only posture's hook) and `action_gate`; its table is re-measured against the installed zsh by a test | M |
 | `src/policy/violations.rs` | append-only `violations.jsonl` (unbounded) | M |
 | `src/policy/audit.rs` | policy-file tamper detection (sha256 cache) | M |
-| `src/policy/secret_scan.rs` | the one secret scanner (F10): `find_secrets` spans, `redact` / `redact_string` / `redact_counting` (`[redacted: <what>]`), plus the credential-shaped content/filename scan for the CL push. Where each store redacts: ARCHITECTURE.md §Secret redaction | M |
+| `src/policy/secret_scan.rs` | the secret scanner (F10): `find_secrets` shape spans (the refusals' finder: CL push, publish, restart check), `find_redactable` (shapes ∪ assignments), `redact` / `redact_string` / `redact_counting` / `redact_json` (`[redacted: <what>]`), plus the credential-shaped content/filename scan for the CL push. Its tests pin every redaction door and the shape-only refusals. Where each store redacts: ARCHITECTURE.md §Secret redaction | M |
+| `src/policy/assigned_secrets.rs` | the second finder (#217 Part B): `find_assigned`, a value assigned to a credential-named key in shell, YAML, INI/TOML, JSON-in-text, flags, headers and URL userinfo; redaction only, never a refusal. Its module doc lists forms and limits | M |
 
 **Entry points.** `hooks::run_cli` (from `src/main.rs`; the CLI catch-all turns
 every internal `Err` into exit 0 — audit E1) · `install_hooks` (at session spawn
