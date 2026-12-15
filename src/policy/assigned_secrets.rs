@@ -518,6 +518,33 @@ fn decode_json_key(inner: &str) -> Option<String> {
     serde_json::from_str::<String>(&format!("\"{inner}\"")).ok().filter(|k| k.len() <= 96)
 }
 
+/// Past the `}` that closes the brace at `open` (`${…}`), nested braces and
+/// quoted parts inside it honoured; an unclosed one runs to the line's end.
+fn brace_end(b: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut e = open;
+    while e < b.len() {
+        match b[e] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return e + 1;
+                }
+            }
+            b'"' | b'\'' => match closing_quote(b, e) {
+                Some(c) => e = c,
+                None => return line_end_at(b, e),
+            },
+            b'\\' => e += 1,
+            b'\n' | b'\r' => return e,
+            _ => {}
+        }
+        e += 1;
+    }
+    b.len()
+}
+
 /// The end of a quoted string starting at `v` (the opening quote), honouring
 /// backslash escapes in `"…"`: the index of the closing quote, if any.
 fn closing_quote(b: &[u8], v: usize) -> Option<usize> {
@@ -729,10 +756,17 @@ fn value_span(text: &str, v: usize, style: Style, kind: KeyKind, opener: Option<
                     }
                 }
             }
+            // One shell word: a braced expansion to its matching brace and a
+            // quoted part to its closing quote are inside it, spaces and all
+            // (`${X:-"two words"}`, `ab"c d"`; EYES `7fe69091`). The quote
+            // that opened before the key (`"TOKEN=abc"`) closes it.
             let mut e = v;
             while e < b.len() {
                 match b[e] {
-                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'"' | b'\'' | b'`' | b'<' | b'>' => break,
+                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'`' | b'<' | b'>' => break,
+                    q @ (b'"' | b'\'') if opener == Some(q) => break,
+                    b'"' | b'\'' => e = closing_quote(b, e).map_or(line_end_at(b, e), |c| c + 1),
+                    b'$' if b.get(e + 1) == Some(&b'{') => e = brace_end(b, e + 1),
                     b'\\' if e + 1 < b.len() && !matches!(b[e + 1], b'\n' | b'\r') => e += 2,
                     _ => e += 1,
                 }
@@ -1054,19 +1088,33 @@ mod tests {
     /// a clipped reply.
     #[test]
     fn a_key_written_with_json_escapes_is_read_decoded() {
-        let text = r#"{"user": "a", "password": "canary-u-0001", "client_secret": 42, "n": 1}"#;
+        // Built with an explicit backslash, so the committed bytes hold the
+        // escapes themselves (`pass\u0077ord`, `client\u005fsecret`,
+        // `api\u005Fkey`), never the decoded key. (A tool that writes this
+        // file may decode a lone escape on the way; the backslash is built.)
+        let bs = '\\';
+        let text = format!(r#"{{"user": "a", "pass{bs}u0077ord": "canary-u-0001", "client{bs}u005fsecret": 42, "n": 1}}"#);
+        assert!(text.contains(&format!("pass{bs}u0077ord")) && text.contains(&format!("client{bs}u005fsecret")) && !text.contains("password"), "{text}");
+        let text = text.as_str();
         let out = full(text);
         assert!(!out.contains("canary-u-0001") && !out.contains("42,"), "{out}");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
         assert_eq!((v["password"].as_str(), v["client_secret"].as_str(), v["n"].as_i64()), (Some(A), Some(J), Some(1)));
+        // One level down: JSON quoted in a string escapes the backslash too.
         let printed = serde_json::to_string(text).unwrap();
+        assert!(printed.contains(r"pass\\u0077ord"), "{printed}");
         let out = full(&printed);
         assert!(!out.contains("canary-u-0001"), "{out}");
         let inner: String = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
         let v: serde_json::Value = serde_json::from_str(&inner).unwrap_or_else(|e| panic!("{e}: {inner}"));
         assert_eq!((v["password"].as_str(), v["client_secret"].as_str()), (Some(A), Some(J)));
-        let clipped = r#"{"summary": "s", "api_key": {"current": "canary-u-0002", "#;
-        assert!(!full(clipped).contains("canary-u-0002"), "{}", full(clipped));
+        let clipped = format!(r#"{{"summary": "s", "api{bs}u005Fkey": {{"current": "canary-u-0002", "#);
+        assert!(clipped.contains(&format!("api{bs}u005Fkey")) && !clipped.contains("api_key"), "{clipped}");
+        assert!(!full(&clipped).contains("canary-u-0002"), "{}", full(&clipped));
+        // The clipped key one level down, as a reply quoted in a string.
+        let clipped_printed = format!(r#"{{\"summary\": \"s\", \"api{bs}{bs}u005Fkey\": {{\"current\": \"canary-u-0004\", "#);
+        assert!(clipped_printed.contains(r"api\\u005Fkey"), "{clipped_printed}");
+        assert!(!full(&clipped_printed).contains("canary-u-0004"), "{}", full(&clipped_printed));
         // An escaped quote in a key is still that key.
         assert_eq!(red(r#"{"a\"b": "x", "token": "canary-u-0003"}"#), format!(r#"{{"a\"b": "x", "token": "{A}"}}"#));
     }
@@ -1078,6 +1126,13 @@ mod tests {
         assert_eq!(red("DB_PASSWORD=${DB_PASSWORD:-canary-default-0001}"), format!("DB_PASSWORD={A}"));
         assert_eq!(red("password: \"${VAULT_PW:=canary-default-0002}\""), format!("password: \"{A}\""));
         assert_eq!(red(r#"{"token": "${T:+canary-default-0003}"}"#), format!(r#"{{"token": "{A}"}}"#));
+        // A quoted fallback is inside the expansion, spaces and all (EYES
+        // `7fe69091`), and so is a quoted part of a word.
+        assert_eq!(red(r#"DB_PASSWORD=${DB_PASSWORD:-"canary fallback 0004"} ls"#), format!("DB_PASSWORD={A} ls"));
+        assert_eq!(red("export API_TOKEN=${T:-'canary fallback 0005'}; echo"), format!("export API_TOKEN={A}; echo"));
+        assert_eq!(red(r#"SECRET=ab"canary part 0006" next"#), format!("SECRET={A} next"));
+        // The quote that opened before the key still closes the value.
+        assert_eq!(red(r#"sh -c "TOKEN=canary-0007" x"#), format!(r#"sh -c "TOKEN={A}" x"#));
         for kept in ["DB_PASSWORD=${DB_PASSWORD}", "password: \"${vault_db_password}\""] {
             assert_eq!(red(kept), kept, "{kept}");
         }
