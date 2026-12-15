@@ -80,7 +80,7 @@ impl Translator {
         self.clamp_said = true;
         let maximum = reported * 100 / super::spawn::USABLE_WINDOW_PERCENT;
         Some(format!(
-            "{}: Codex runs this model at a {}-token window, less than the {} the model row asks for. A thread resumed from before the row changed keeps the window it was created with (a new session gets the row's); otherwise Codex capped it at the model's maximum — set the row to {} in that case. Until then the compaction point placed from the row may not be reached; a model call refused for a full context is compacted and dealt again once.",
+            "{}: Codex runs this model at a {}-token window, less than the {} the model row asks for. A thread resumed from before the row changed keeps the window it was created with (a new session gets the row's); otherwise Codex capped it at the model's maximum — set the row to {} in that case. Until then the compaction point placed from the row may not be reached before the backend refuses a model call.",
             self.model,
             crate::core::pump::group_thousands(reported),
             crate::core::pump::group_thousands(configured),

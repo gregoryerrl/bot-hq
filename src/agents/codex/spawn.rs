@@ -587,75 +587,12 @@ pub fn rate_limit_notice(result: &Value, agent: &str, model: &str) -> Option<Str
 pub struct InterruptDeadlines {
     pub plain: std::time::Duration,
     pub atomic: std::time::Duration,
-    /// How long a compaction bot-hq asked for after a refused model call may
-    /// take before the refused turn's failure is reported instead.
-    pub compaction: std::time::Duration,
 }
 
 impl Default for InterruptDeadlines {
     fn default() -> Self {
-        Self {
-            plain: std::time::Duration::from_secs(2),
-            atomic: std::time::Duration::from_secs(8),
-            compaction: std::time::Duration::from_secs(600),
-        }
+        Self { plain: std::time::Duration::from_secs(2), atomic: std::time::Duration::from_secs(8) }
     }
-}
-
-/// A turn the backend refused because the thread's context was full, being
-/// compacted (`thread/compact/start`) so that its pages are dealt again once.
-struct Recovery {
-    /// The refused turn's pages and any that arrived since, oldest first.
-    texts: Vec<String>,
-    /// The newest ring turn among them.
-    epoch: Option<u64>,
-    /// The refused turn's own events — Codex's notice and the failed
-    /// completion — reported when the pages are not dealt again.
-    failure: Vec<AgentEvent>,
-    /// The turn Codex runs the compaction in, once it starts one.
-    turn: Option<String>,
-    /// Given up by a Pause or an interrupt: the failure is reported, the
-    /// compaction's turn is interrupted, and its end is not reported.
-    abandoned: bool,
-    /// When the failure is reported if the compaction has not completed.
-    until: tokio::time::Instant,
-}
-
-/// What opens a page dealt again after a compaction bot-hq asked for.
-pub const REDEALT_MARKER: &str = "[bot-hq] Your context filled during this turn and the next model call was refused";
-
-/// Whether a completion is the active turn's refusal for a full context.
-fn context_refusal(inc: &Incoming, thread: &str, active_turn: Option<&str>) -> bool {
-    let Incoming::Notification(n) = inc else { return false };
-    n.method == "turn/completed"
-        && n.params["threadId"] == thread
-        && active_turn.is_some()
-        && n.params["turn"]["id"].as_str() == active_turn
-        && n.params["turn"]["status"] == "failed"
-        && n.params["turn"]["error"]["codexErrorInfo"] == "contextWindowExceeded"
-}
-
-/// Report a refused turn's failure: its events, and the runtime idle when
-/// nothing is queued behind it.
-async fn report_failure(
-    failure: Vec<AgentEvent>,
-    queued_empty: bool,
-    turns: &mut crate::agents::turn_status::RuntimeTurns,
-    event_tx: &mpsc::Sender<AgentEvent>,
-) -> bool {
-    for ev in failure {
-        if event_tx.send(ev).await.is_err() {
-            return false;
-        }
-    }
-    if queued_empty {
-        if let Some(report) = turns.idle() {
-            if event_tx.send(AgentEvent::RuntimeIdle(report)).await.is_err() {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 /// The app-server's own processes at the driver's start, and where Codex's
@@ -805,28 +742,8 @@ impl Driver {
         // command — measured 2026-10-21), waiting out the deadline first when
         // an atomic step was in flight at the interrupt.
         let mut stop_commands: Option<bool> = None;
-        // A refused turn being compacted, and whether the turn in flight is
-        // already the one dealt again (it is dealt again once).
-        let mut recovery: Option<Recovery> = None;
-        let mut redealt = false;
-        // The pages the turn in flight carries (its start and its steers),
-        // for a recovery to deal again.
-        let mut active_texts: Vec<String> = Vec::new();
         loop {
             tokio::select! {
-                _ = async { tokio::time::sleep_until(recovery.as_ref().unwrap().until).await }, if recovery.is_some() => {
-                    // The compaction did not complete in time: the refused
-                    // turn's failure is reported and the compaction stopped.
-                    let rec = recovery.take().unwrap();
-                    self.interrupt(rec.turn.as_deref());
-                    if !rec.abandoned {
-                        let _ = event_tx.send(AgentEvent::Notice(format!(
-                            "{}: the compaction bot-hq asked for after a full context did not complete in time; the turn is not dealt again.",
-                            self.agent_name
-                        ))).await;
-                        if !report_failure(rec.failure, queued.is_empty(), &mut turns, &event_tx).await { return; }
-                    }
-                }
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                     // The turn did not end in time: the app-server's own tree is
                     // killed — the commands under it with it — and the driver
@@ -845,7 +762,7 @@ impl Driver {
                 }
                 Some(id) = probes.recv() => {
                     if turns.accepts(id) && reads.is_empty() && queued.is_empty() && deadline.is_none()
-                        && running.is_empty() && recovery.is_none() && (active_turn.is_none() || started) {
+                        && running.is_empty() && (active_turn.is_none() || started) {
                         // The read runs beside the driver: an unresponsive
                         // status request cannot hold an interrupt or a send.
                         let client = self.client.clone();
@@ -864,7 +781,7 @@ impl Driver {
                 Some(read) = reads.join_next(), if !reads.is_empty() => {
                     if let Ok((id, revision, true)) = read {
                         if turns.accepts(id) && turns.revision() == revision && incoming.is_empty()
-                            && queued.is_empty() && running.is_empty() && deadline.is_none() && recovery.is_none() {
+                            && queued.is_empty() && running.is_empty() && deadline.is_none() {
                             // Retire the provider id here. A delayed terminal
                             // for it cannot be relabelled by a subsequent deal.
                             active_turn = None;
@@ -882,25 +799,16 @@ impl Driver {
                     let page_epoch = msg.page.as_ref().map(|page| page.epoch());
                     turns.input(msg.page, false);
                     let text = msg.message.content;
-                    if let Some(rec) = recovery.as_mut().filter(|r| !r.abandoned) {
-                        // The refused turn is still the ring's: its page waits
-                        // for the compaction and is dealt with it.
-                        rec.texts.push(text);
-                        rec.epoch = rec.epoch.max(page_epoch);
-                        continue;
-                    }
                     match &active_turn {
                         None => {
                             queued.push(text);
                             queued_epoch = queued_epoch.max(page_epoch);
-                            let pages = queued.clone();
                             match self.start_queued(&mut queued).await {
                                 Ok(turn_id) => {
                                     turns.accepted();
                                     started = false;
                                     active_turn = Some(turn_id);
                                     active_epoch = queued_epoch.take();
-                                    active_texts = pages;
                                 }
                                 Err(e) => {
                                     // The pages stay queued; the ring hears a failed
@@ -918,7 +826,6 @@ impl Driver {
                             Ok(()) => {
                                 turns.accepted();
                                 active_epoch = active_epoch.max(page_epoch);
-                                active_texts.push(text);
                             }
                             // The server REFUSED the steer (the turn was ending):
                             // the page is this participant's to read next.
@@ -947,16 +854,6 @@ impl Driver {
                 ctl = control_rx.recv(), if controls_open => {
                     let Some(ctl) = ctl else { controls_open = false; continue };
                     let reason = ctl.request_id.as_str();
-                    if let Some(rec) = recovery.as_mut().filter(|r| !r.abandoned) {
-                        // A Pause or an interrupt while the thread is compacted
-                        // for a refused turn: nothing is dealt again, the
-                        // compaction's turn is stopped, and the ring hears the
-                        // refused turn's failure now.
-                        rec.abandoned = true;
-                        self.interrupt(rec.turn.as_deref());
-                        let failure = std::mem::take(&mut rec.failure);
-                        if !report_failure(failure, queued.is_empty(), &mut turns, &event_tx).await { return; }
-                    }
                     self.interrupt(active_turn.as_deref().or(foreign_turn.as_deref()));
                     if active_turn.is_some() {
                         let atomic = atomic_in_flight(&running);
@@ -1013,13 +910,7 @@ impl Driver {
                                 turns.active();
                                 started = active_turn.is_some() && n.params["turn"]["id"].as_str() == active_turn.as_deref();
                                 if !started { turns.input(None, false); }
-                                if let (None, Some(rec)) = (&active_turn, recovery.as_mut()) {
-                                    // The turn Codex runs the compaction in.
-                                    rec.turn = n.params["turn"]["id"].as_str().map(str::to_string);
-                                    if rec.abandoned {
-                                        self.interrupt(rec.turn.as_deref());
-                                    }
-                                } else if active_turn.is_none() {
+                                if active_turn.is_none() {
                                     foreign_turn = n.params["turn"]["id"].as_str().map(str::to_string);
                                     if let Some(turn) = &foreign_turn {
                                         warn!(agent = %self.agent_name, turn, "a Codex turn bot-hq did not start");
@@ -1028,30 +919,6 @@ impl Driver {
                             } else if n.method == "thread/status/changed" && n.params["status"]["type"] != "idle" {
                                 turns.active();
                             }
-                        }
-                        // The end of the compaction's own turn: the refused
-                        // pages are dealt again when it completed, and the
-                        // failure is reported otherwise; the turn itself is
-                        // never the ring's.
-                        let compaction_ended = n.method == "turn/completed"
-                            && n.params["threadId"] == self.thread_id
-                            && active_turn.is_none()
-                            && recovery.as_ref().is_some_and(|r| r.turn.is_some() && r.turn.as_deref() == n.params["turn"]["id"].as_str());
-                        if compaction_ended {
-                            let rec = recovery.take().unwrap();
-                            if rec.abandoned {
-                                continue;
-                            }
-                            if n.params["turn"]["status"] == "completed" {
-                                if !self.redeal(rec, &mut queued, &mut queued_epoch, &mut turns, &mut active_turn, &mut active_epoch, &mut active_texts, &mut started, &mut redealt, &event_tx).await { return; }
-                            } else {
-                                let _ = event_tx.send(AgentEvent::Notice(format!(
-                                    "{}: the compaction bot-hq asked for after a full context ended {}; the turn is not dealt again.",
-                                    self.agent_name, n.params["turn"]["status"].as_str().unwrap_or("unfinished")
-                                ))).await;
-                                if !report_failure(rec.failure, queued.is_empty(), &mut turns, &event_tx).await { return; }
-                            }
-                            continue;
                         }
                         // The completion of a turn bot-hq did not start ends
                         // it in the pump like any other (#216 A5).
@@ -1083,35 +950,6 @@ impl Driver {
                         let _ = event_tx.send(AgentEvent::Health(AgentHealth::Stalled)).await;
                     }
                     track_running_command(&inc, &mut running);
-                    // The backend refused the turn's next model call for a full
-                    // context: the thread is compacted and its pages are dealt
-                    // again, once per ring turn, when nothing else is pending.
-                    if context_refusal(&inc, &self.thread_id, active_turn.as_deref())
-                        && recovery.is_none() && !redealt && queued.is_empty()
-                        && stop_commands.is_none() && deadline.is_none()
-                    {
-                        match self.client.request("thread/compact/start", json!({ "threadId": self.thread_id })).await {
-                            Ok(_) => {
-                                let failure = self.translator.translate(&inc);
-                                active_turn = None;
-                                running.clear();
-                                let _ = event_tx.send(AgentEvent::Notice(format!(
-                                    "{}'s context window filled during its turn and the backend refused the next model call; bot-hq is compacting the thread and deals the turn again once.",
-                                    self.agent_name
-                                ))).await;
-                                recovery = Some(Recovery {
-                                    texts: std::mem::take(&mut active_texts),
-                                    epoch: active_epoch.take(),
-                                    failure,
-                                    turn: None,
-                                    abandoned: false,
-                                    until: tokio::time::Instant::now() + self.deadlines.compaction,
-                                });
-                                continue;
-                            }
-                            Err(e) => warn!(agent = %self.agent_name, %e, "thread/compact/start failed; the refused turn is reported"),
-                        }
-                    }
                     // Codex compacted the thread: put the handoff document and
                     // the user's words since back into the model-visible history
                     // (`thread/inject_items`); when that fails, they go in front
@@ -1140,9 +978,6 @@ impl Driver {
                     // from the breadcrumb record the hook left (feedback #121) —
                     // or that no record matches, which is its own finding.
                     let diagnosis = gate_hook_failed(&inc).then(|| self.hook_failure_diagnosis(&inc));
-                    // A compaction that ran without a turn of its own completes
-                    // the recovery at its signal.
-                    let compaction_done = compacted && recovery.as_ref().is_some_and(|r| r.turn.is_none());
                     for ev in translated.into_iter().chain(reinjected) {
                         let ev = match (ev, &diagnosis) {
                             (AgentEvent::Notice(text), Some(why)) => AgentEvent::Notice(format!("{text} {why}")),
@@ -1204,13 +1039,11 @@ impl Driver {
                                     if event_tx.send(AgentEvent::EndedTurnEpoch(ended)).await.is_err() { return; }
                                     if event_tx.send(ev.clone()).await.is_err() { return; }
                                 }
-                                let pages = queued.clone();
                                 match self.start_queued(&mut queued).await {
                                     Ok(turn_id) => {
                                         turns.accepted();
                                         started = false;
                                         active_turn = Some(turn_id);
-                                        active_texts = pages;
                                         // A swallowed ending's turn goes on in
                                         // this one: it keeps that turn's number.
                                         active_epoch = if newer { queued_epoch.take() } else { ended_epoch.max(queued_epoch.take()) };
@@ -1235,14 +1068,7 @@ impl Driver {
                                 }
                             }
                         }
-                        let completion = matches!(ev, AgentEvent::TurnComplete { .. });
-                        if completion {
-                            // The ring hears this turn end: a later refusal
-                            // may be dealt again once more.
-                            redealt = false;
-                            active_texts.clear();
-                        }
-                        let ended = completion && queued.is_empty();
+                        let ended = matches!(ev, AgentEvent::TurnComplete { .. }) && queued.is_empty();
                         if event_tx.send(ev).await.is_err() { return; }
                         if ended {
                             if let Some(report) = turns.idle() {
@@ -1250,62 +1076,7 @@ impl Driver {
                             }
                         }
                     }
-                    if compaction_done {
-                        let rec = recovery.take().unwrap();
-                        if !rec.abandoned
-                            && !self.redeal(rec, &mut queued, &mut queued_epoch, &mut turns, &mut active_turn, &mut active_epoch, &mut active_texts, &mut started, &mut redealt, &event_tx).await
-                        {
-                            return;
-                        }
-                    }
                 }
-            }
-        }
-    }
-
-    /// Deal a refused turn's pages again after its compaction completed, once,
-    /// behind what the compaction queued (a handoff the injection could not
-    /// put back) and under a line that says why. When the turn cannot start,
-    /// the refused turn's failure is reported and the pages stay queued, as
-    /// for any page whose start fails. `false` when the event stream closed.
-    #[allow(clippy::too_many_arguments)]
-    async fn redeal(
-        &self,
-        rec: Recovery,
-        queued: &mut Vec<String>,
-        queued_epoch: &mut Option<u64>,
-        turns: &mut crate::agents::turn_status::RuntimeTurns,
-        active_turn: &mut Option<String>,
-        active_epoch: &mut Option<u64>,
-        active_texts: &mut Vec<String>,
-        started: &mut bool,
-        redealt: &mut bool,
-        event_tx: &mpsc::Sender<AgentEvent>,
-    ) -> bool {
-        queued.push(format!(
-            "{REDEALT_MARKER}; the thread was compacted and the page{} below {} dealt again once. Work already done in this turn stands: continue from where it stopped.",
-            if rec.texts.len() == 1 { "" } else { "s" },
-            if rec.texts.len() == 1 { "is" } else { "are" },
-        ));
-        queued.extend(rec.texts);
-        *queued_epoch = (*queued_epoch).max(rec.epoch);
-        let pages = queued.clone();
-        match self.start_queued(queued).await {
-            Ok(turn_id) => {
-                turns.accepted();
-                *started = false;
-                *active_turn = Some(turn_id);
-                *active_epoch = queued_epoch.take();
-                *redealt = true;
-                *active_texts = pages;
-                true
-            }
-            Err(e) => {
-                let _ = event_tx.send(AgentEvent::Notice(format!("{}: {e:#}", self.agent_name))).await;
-                let mut failure = rec.failure;
-                // The pages stay queued; the ring hears the failed turn.
-                failure.retain(|ev| matches!(ev, AgentEvent::TurnComplete { .. }));
-                report_failure(failure, false, turns, event_tx).await
             }
         }
     }
@@ -1818,7 +1589,7 @@ mod tests {
             agent_name: "eyes".into(),
             rendered: RenderedHook::new(Path::new("/h"), &std::env::current_exe().unwrap(), Path::new("/data")),
             cwd: Some("/tmp/repo".into()),
-            deadlines: InterruptDeadlines { plain: std::time::Duration::from_millis(400), atomic: std::time::Duration::from_millis(800), compaction: COMPACTION_DEADLINE.with(|d| d.get()) },
+            deadlines: InterruptDeadlines { plain: std::time::Duration::from_millis(400), atomic: std::time::Duration::from_millis(800) },
             server_pid: SERVER_PID.with(|p| p.get()),
             server_baseline: if BASELINE_UNKNOWN.with(|b| b.get()) { None } else { SERVER_PID.with(|p| p.get()).and_then(server_tree) },
             data_dir: DATA_DIR.with(|d| d.borrow().clone()).unwrap_or_else(|| std::path::PathBuf::from("/nonexistent-data-dir")),
@@ -1902,8 +1673,6 @@ mod tests {
         static DATA_DIR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
         /// Build the next harness as if `ps` had failed at the driver's start.
         static BASELINE_UNKNOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        /// How long the next harness waits for a compaction it asked for.
-        static COMPACTION_DEADLINE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::from_secs(5)) };
     }
 
     /// A compaction puts the rendered handoff file (and the user's words)
@@ -1952,129 +1721,29 @@ mod tests {
         assert!(text.contains("UNREAD_GATE_RESULT_SURVIVES_COMPACTION"));
     }
 
-    /// Start a page's turn as `id` and hear it start.
-    async fn started_turn(h: &mut Harness, page: &str, id: &str) {
-        h.input.send(OutgoingUserMessage::text(page)).await.unwrap();
-        h.fake.hooks_armed().await;
-        let start = h.fake.read().await;
-        assert_eq!(start["method"], "turn/start");
-        h.fake.answer(&start, json!({"turn": {"id": id, "status": "inProgress"}})).await;
-        h.fake.write(json!({"method": "turn/started", "params": {"threadId": "thr", "turn": {"id": id}}})).await;
-    }
-
-    async fn refused(h: &mut Harness, id: &str) {
-        h.fake.write(json!({"method": "turn/completed", "params": {"threadId": "thr", "turn": {"id": id, "status": "failed", "items": [],
-            "error": {"message": "Codex ran out of room in the model's context window.", "codexErrorInfo": "contextWindowExceeded"}}}})).await;
-    }
-
-    /// bot-hq asks for the compaction and says so; nothing reaches the ring.
-    async fn compaction_asked(h: &mut Harness) {
+    /// Codex 0.177's replacement signal — a completed `contextCompaction`
+    /// item — puts the handoff back like `thread/compacted`, and its
+    /// deprecated twin for the same compaction does not put it back twice.
+    #[tokio::test]
+    async fn the_compaction_item_puts_the_handoff_back_once_with_its_twin() {
+        let data = tempfile::tempdir().unwrap();
+        let local = crate::paths::Paths::for_data_dir(data.path().to_path_buf()).local_dir;
+        let dir = crate::agents::handoff::dir_under(&local);
+        let path = crate::agents::handoff::file_path(&dir, "s-test", "eyes").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, crate::agents::handoff::render("s-test", "eyes", Some(("ITEM HANDOFF", "2020-01-01T00:00:00.000Z")))).unwrap();
+        DATA_DIR.with(|d| *d.borrow_mut() = Some(data.path().to_path_buf()));
+        let mut h = harness();
+        DATA_DIR.with(|d| *d.borrow_mut() = None);
+        h.fake.write(json!({"method": "item/completed", "params": {"threadId": "thr", "turnId": "t0", "item": {"type": "contextCompaction", "id": "k"}}})).await;
         let req = h.fake.read().await;
-        assert_eq!(req["method"], "thread/compact/start");
-        assert_eq!(req["params"]["threadId"], "thr");
+        assert_eq!(req["method"], "thread/inject_items");
+        assert!(req["params"]["items"][0]["content"][0]["text"].as_str().unwrap().contains("ITEM HANDOFF"));
         h.fake.answer(&req, json!({})).await;
-        assert!(matches!(next_event(h).await, AgentEvent::Notice(n) if n.contains("compacting the thread")));
-    }
-
-    /// The backend refuses a turn for a full context: bot-hq compacts the
-    /// thread and deals the same page again once, under a line that says why;
-    /// the compaction's own turn never reaches the ring, and a second refusal
-    /// of the dealt-again turn is reported as the failure it is.
-    #[tokio::test]
-    async fn a_turn_refused_for_a_full_context_is_compacted_and_dealt_again_once() {
-        let mut h = harness();
-        started_turn(&mut h, "[user · 02:00Z] the long page", "t1").await;
-        refused(&mut h, "t1").await;
-        compaction_asked(&mut h).await;
-        h.fake.write(json!({"method": "turn/started", "params": {"threadId": "thr", "turn": {"id": "c1"}}})).await;
-        h.fake.write(json!({"method": "item/completed", "params": {"threadId": "thr", "turnId": "c1", "item": {"type": "contextCompaction", "id": "k"}}})).await;
-        h.fake.write(json!({"method": "thread/compacted", "params": {"threadId": "thr", "turnId": "c1"}})).await;
-        h.fake.turn_completed("c1").await;
         assert!(matches!(next_event(&mut h).await, AgentEvent::Compacted { .. }));
-        h.fake.hooks_armed().await;
-        let again = h.fake.read().await;
-        assert_eq!(again["method"], "turn/start");
-        let text = again["params"]["input"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with(REDEALT_MARKER) && text.ends_with("[user · 02:00Z] the long page"), "{text}");
-        h.fake.answer(&again, json!({"turn": {"id": "t2", "status": "inProgress"}})).await;
-        refused(&mut h, "t2").await;
-        assert!(matches!(next_event(&mut h).await, AgentEvent::Notice(n) if n.contains("context window is full")));
-        assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { is_error: true, .. }));
+        assert!(matches!(next_event(&mut h).await, AgentEvent::HandoffInjected { has_doc: true }));
+        h.fake.write(json!({"method": "thread/compacted", "params": {"threadId": "thr", "turnId": "t0"}})).await;
         h.fake.silent_for(std::time::Duration::from_millis(300)).await;
-    }
-
-    /// A compaction Codex runs without a turn of its own completes the
-    /// recovery at its signal; a page that arrived meanwhile goes with it.
-    #[tokio::test]
-    async fn a_compaction_without_a_turn_deals_the_refused_page_and_a_later_one() {
-        let mut h = harness();
-        started_turn(&mut h, "first page", "t1").await;
-        refused(&mut h, "t1").await;
-        compaction_asked(&mut h).await;
-        h.input.send(OutgoingUserMessage::text("second page")).await.unwrap();
-        h.fake.write(json!({"method": "thread/compacted", "params": {"threadId": "thr", "turnId": "t1"}})).await;
-        assert!(matches!(next_event(&mut h).await, AgentEvent::Compacted { .. }));
-        h.fake.hooks_armed().await;
-        let again = h.fake.read().await;
-        let text = again["params"]["input"][0]["text"].as_str().unwrap();
-        assert!(text.starts_with(REDEALT_MARKER) && text.contains("first page") && text.ends_with("second page"), "{text}");
-        assert!(text.find("first page") < text.find("second page"));
-        h.fake.answer(&again, json!({"turn": {"id": "t2", "status": "inProgress"}})).await;
-        h.fake.turn_completed("t2").await;
-        assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { is_error: false, .. }));
-    }
-
-    /// A Pause (or any interrupt) while the thread is compacted for a refused
-    /// turn: the compaction's turn is interrupted, the ring hears the refused
-    /// turn's failure, its end is not reported, and nothing is dealt again.
-    #[tokio::test]
-    async fn an_interrupt_while_compacting_reports_the_refusal_and_deals_nothing() {
-        let mut h = harness();
-        started_turn(&mut h, "page", "t1").await;
-        refused(&mut h, "t1").await;
-        compaction_asked(&mut h).await;
-        h.fake.write(json!({"method": "turn/started", "params": {"threadId": "thr", "turn": {"id": "c1"}}})).await;
-        // Let the driver hear the compaction's turn before the Pause.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        h.control.send(ControlRequest::interrupt(crate::agents::protocol::PAUSE_INTERRUPT)).await.unwrap();
-        let interrupt = h.fake.read().await;
-        h.fake.answer_interrupt(&interrupt, "c1").await;
-        assert!(matches!(next_event(&mut h).await, AgentEvent::Notice(n) if n.contains("context window is full")));
-        assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { is_error: true, .. }));
-        h.fake.turn_interrupted("c1").await;
-        h.fake.silent_for(std::time::Duration::from_millis(300)).await;
-        while let Ok(Some(ev)) = tokio::time::timeout(std::time::Duration::from_millis(100), h.events.recv()).await {
-            assert!(!matches!(ev, AgentEvent::TurnComplete { .. }), "the compaction's end is not the ring's: {ev:?}");
-        }
-    }
-
-    /// A compaction that does not complete in time: the refused turn's
-    /// failure is reported and its turn is interrupted.
-    #[tokio::test]
-    async fn a_compaction_that_does_not_complete_in_time_reports_the_refusal() {
-        COMPACTION_DEADLINE.with(|d| d.set(std::time::Duration::from_millis(300)));
-        let mut h = harness();
-        COMPACTION_DEADLINE.with(|d| d.set(std::time::Duration::from_secs(5)));
-        started_turn(&mut h, "page", "t1").await;
-        refused(&mut h, "t1").await;
-        compaction_asked(&mut h).await;
-        assert!(matches!(next_event(&mut h).await, AgentEvent::Notice(n) if n.contains("did not complete in time")));
-        assert!(matches!(next_event(&mut h).await, AgentEvent::Notice(n) if n.contains("context window is full")));
-        assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { is_error: true, .. }));
-    }
-
-    /// When the server refuses the compaction request, the refused turn is
-    /// reported as before.
-    #[tokio::test]
-    async fn a_refused_compaction_request_reports_the_refusal() {
-        let mut h = harness();
-        started_turn(&mut h, "page", "t1").await;
-        refused(&mut h, "t1").await;
-        let req = h.fake.read().await;
-        assert_eq!(req["method"], "thread/compact/start");
-        h.fake.write(json!({"id": req["id"], "error": {"code": -32600, "message": "no"}})).await;
-        assert!(matches!(next_event(&mut h).await, AgentEvent::Notice(n) if n.contains("context window is full")));
-        assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { is_error: true, .. }));
     }
 
     async fn next_event(h: &mut Harness) -> AgentEvent {
