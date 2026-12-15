@@ -82,7 +82,7 @@ pub(super) fn exclusive(file: &File, wait: bool) -> io::Result<bool> {
     }
 }
 
-fn unlock(file: &File) -> io::Result<()> {
+pub(super) fn unlock(file: &File) -> io::Result<()> {
     loop {
         // SAFETY: the caller still owns the same open file description.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } == 0 {

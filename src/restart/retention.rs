@@ -706,6 +706,10 @@ mod tests {
         assert!(exclusive(&locked, false).unwrap());
         sweep(local).unwrap();
         assert!(normal[1].dir.exists());
+        // Unlock before closing. A child forked by a concurrent test holds a
+        // copy of the descriptor until it execs, and a close leaves the lock
+        // held for that long, so this sweep would retain the record.
+        crate::restart::record::unlock(&locked).unwrap();
         drop(locked);
         sweep(local).unwrap();
         for record in &normal[..3] {
