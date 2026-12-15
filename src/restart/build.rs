@@ -373,13 +373,12 @@ pub(super) async fn probe(
         .env("BOT_HQ_DATA_DIR", scratch.join("data"))
         .env("BOT_HQ_NO_STARTUP_DIALOG", "1")
         .args(args);
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0)
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    let mut child = spawn_unless_busy(|| cmd.spawn(), cancel).await?;
     let stdout = child
         .stdout
         .take()
@@ -399,6 +398,35 @@ pub(super) async fn probe(
     );
     ensure!(status?.success(), "candidate {} failed", args[0]);
     bytes
+}
+
+/// How many times a program refused as busy is started again, and the
+/// pause before each: 2 s in all, beside the probe's own 30 s.
+const BUSY_TRIES: u32 = 100;
+const BUSY_PAUSE: Duration = Duration::from_millis(20);
+
+/// Start a program the restart tool has just written. On Linux a child that
+/// another thread of this process forked while the file was open for writing
+/// holds a copy of that descriptor until it execs, and the file cannot be run
+/// meanwhile (`ExecutableFileBusy`; feedback #207). Only that refusal is tried
+/// again, at most [`BUSY_TRIES`] times, [`BUSY_PAUSE`] apart, and not once
+/// the build is cancelled; every other answer is returned as it is. macOS
+/// never gives that refusal.
+async fn spawn_unless_busy<C>(
+    mut spawn: impl FnMut() -> io::Result<C>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<C> {
+    let mut tries = 0;
+    loop {
+        match spawn() {
+            Err(busy) if busy.kind() == io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES => {
+                tries += 1;
+                tokio::time::sleep(BUSY_PAUSE).await;
+                ensure!(!*cancel.borrow(), "build cancelled");
+            }
+            spawned => return Ok(spawned?),
+        }
+    }
 }
 
 /// Copy to a private file before executing or installing it. Shells and other
@@ -1808,5 +1836,79 @@ echo 'npm fixture'
         owner.release().unwrap();
         reclaim_abandoned(&record).unwrap();
         assert!(cache.is_dir());
+    }
+
+    /// Feedback #207: a start refused as busy is tried again, and nothing else is.
+    #[tokio::test]
+    async fn a_probe_refused_as_busy_is_started_again_within_its_bound() {
+        use std::cell::Cell;
+        let busy = || io::Error::from(io::ErrorKind::ExecutableFileBusy);
+        let (cancelling, cancel) = watch::channel(false);
+
+        let tries = Cell::new(0);
+        let started = spawn_unless_busy(
+            || {
+                tries.set(tries.get() + 1);
+                if tries.get() <= 3 {
+                    Err(busy())
+                } else {
+                    Ok("started")
+                }
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!((started, tries.get()), ("started", 4));
+
+        let tries = Cell::new(0);
+        let refused = spawn_unless_busy(
+            || -> io::Result<()> {
+                tries.set(tries.get() + 1);
+                Err(busy())
+            },
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(tries.get(), BUSY_TRIES + 1);
+        assert_eq!(
+            refused.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::ExecutableFileBusy),
+            "{refused:#}"
+        );
+
+        let tries = Cell::new(0);
+        let refused = spawn_unless_busy(
+            || -> io::Result<()> {
+                tries.set(tries.get() + 1);
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(tries.get(), 1, "another refusal was tried again");
+        assert_eq!(
+            refused.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+
+        let tries = Cell::new(0);
+        let refused = spawn_unless_busy(
+            || -> io::Result<()> {
+                tries.set(tries.get() + 1);
+                cancelling.send(true).unwrap();
+                Err(busy())
+            },
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(tries.get(), 1, "a cancelled build was started again");
+        assert!(
+            format!("{refused:#}").contains("build cancelled"),
+            "{refused:#}"
+        );
     }
 }
