@@ -164,6 +164,19 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
         }
         "tool-gate" => run_tool_gate(&data_dir, project.as_deref(), sid),
         "shell-lint" => run_shell_lint(&data_dir, sid),
+        // The boundary's environment step (#217 C2a): the private variables
+        // of THIS process's environment — the Bash command's shell, with what
+        // its startup files exported — one shell name per line. Never fails a
+        // command: the line that asks is silent on error.
+        "private-env-names" => {
+            let _ = &data_dir;
+            print!("{}", crate::policy::boundary::private_env_names_output(std::env::vars_os()));
+            Ok(0)
+        }
+        // The `SessionStart` hook that arms it: append the unset line to the
+        // file Claude Code sources before each Bash command. No such file (an
+        // older Claude Code), nothing to do.
+        "private-env-file" => run_private_env_file(&data_dir, std::env::var_os("CLAUDE_ENV_FILE")).map(|()| 0),
         // The prompt gate (#216): before EVERY turn of a Claude Code
         // participant, dealt or self-started, ask the running app — as this
         // participant, through its own MCP address — whether the session is
@@ -2868,11 +2881,46 @@ fn git_output(args: &[&str]) -> Option<String> {
     git_output_in(Path::new("."), args)
 }
 
+/// `policy-check private-env-file`: append [`crate::policy::boundary::env_file_line`]
+/// to `env_file`, the path Claude Code gives a `SessionStart` hook as
+/// `CLAUDE_ENV_FILE`. Nothing when it gives none.
+fn run_private_env_file(data_dir: &Path, env_file: Option<std::ffi::OsString>) -> Result<()> {
+    use std::io::Write;
+    let Some(file) = env_file.filter(|f| !f.is_empty()) else { return Ok(()) };
+    let exe = std::env::current_exe().context("the program's own path, for the private-variable step")?;
+    let line = crate::policy::boundary::env_file_line(&exe, data_dir);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut out| out.write_all(line.as_bytes()))
+        .with_context(|| format!("appending the private-variable step to {}", Path::new(&file).display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
     use tempfile::tempdir;
+
+    /// #217 C2a: the `SessionStart` step appends the unset line to the file
+    /// Claude Code names, after what is there, once per run (a resume or a
+    /// compaction appends it again, which is harmless); with no file named it
+    /// writes nothing.
+    #[test]
+    fn the_private_env_file_step_appends_the_unset_line_to_the_named_file() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("sessionstart-hook-0.sh");
+        std::fs::write(&file, "export KEPT=1\n").unwrap();
+        let data = dir.path().join("data");
+        run_private_env_file(&data, Some(file.clone().into_os_string())).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(text, format!("export KEPT=1\n{}", crate::policy::boundary::env_file_line(&exe, &data)));
+        run_private_env_file(&data, None).unwrap();
+        run_private_env_file(&data, Some(std::ffi::OsString::new())).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
 
 
     /// #216: the prompt gate's hook lets a turn start ONLY on the app's
