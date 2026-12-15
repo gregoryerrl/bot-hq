@@ -604,7 +604,7 @@ impl FollowUps {
                              AND {CONTINUE_STILL_MEANT}
                            ORDER BY COALESCE(f.in_place_of, f.id), f.id LIMIT 1)
                 AND state = 'queued'
-          RETURNING tag, text, from_actor, by_bot_hq, offers"
+          RETURNING tag, text, from_actor, by_bot_hq, offers, in_place_of"
         );
         let row = sqlx::query(&taking)
         .bind(route.as_str())
@@ -618,7 +618,31 @@ impl FollowUps {
         };
         let by: String = row.try_get("from_actor")?;
         let from = sender_of(&by, row.try_get::<Option<String>, _>("by_bot_hq")?.as_deref())?;
-        let follow_up = FollowUp { tag: row.try_get("tag")?, from, text: row.try_get("text")? };
+        let tag: String = row.try_get("tag")?;
+        let mut text: String = row.try_get("text")?;
+        // #217 Part B (EYES `c8c017f1`): a review's delivery carries the
+        // reviewer's words whoever delivered it, but an earlier build queued
+        // it under the deliverer's sender — the user's, when the user sent
+        // it — and stored it raw. Recognised by the review's own receipt (on
+        // this message, or on the first one it was sent again in place of),
+        // its text is handed over redacted; the row stays as it is, and the
+        // user's own follow-ups go as written.
+        if from == Sender::User {
+            let first: Option<i64> = row.try_get("in_place_of")?;
+            let review: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM reviews WHERE delivery_follow_up = ?1
+                                   OR delivery_follow_up = (SELECT tag FROM follow_ups WHERE id = ?2))",
+            )
+            .bind(&tag)
+            .bind(first)
+            .fetch_one(self.db.pool())
+            .await
+            .context("asking whether a follow-up is a review's delivery")?;
+            if review {
+                text = crate::policy::secret_scan::redact_string(text);
+            }
+        }
+        let follow_up = FollowUp { tag, from, text };
         Ok(Some(Claimed { follow_up, offer: row.try_get("offers")?, by }))
     }
 
@@ -1749,6 +1773,55 @@ mod tests {
                 assert!(handed.ends_with(&format!("Deploy with\n{CANARY_REDACTED}\nthen report.")), "{handed}");
             }
         }
+    }
+
+    /// #217 Part B (EYES `c8c017f1`): a review's delivery that an earlier
+    /// build queued raw under the user's sender — the user delivered it — is
+    /// recognised by the review's receipt and handed over redacted, also when
+    /// it was sent again in its place; its rows stay as they are. A follow-up
+    /// the user wrote, beside it, goes as written.
+    #[tokio::test]
+    async fn an_older_review_delivery_the_user_sent_is_handed_over_redacted() {
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let review_text = format!("Review R7 of abc: 1 finding.\nR7-F1 [P2] the env — .env lines 1–1\n{CANARY_ASSIGNMENT}");
+        let raw = |tag: &str, text: &str, first: Option<i64>, state: &str| {
+            sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, in_place_of, created_at) VALUES (?, ?, ?, 'user', ?, ?, 'then')")
+                .bind(run)
+                .bind(tag.to_string())
+                .bind(text.to_string())
+                .bind(state.to_string())
+                .bind(first)
+                .execute(db.pool())
+        };
+        let first = raw("fu-00000000aaaa", &review_text, None, "queued").await.unwrap().last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO reviews (project, request_id, request_sha256, requested_by, target, model_row, model, home, state, deadline_secs, created_at, ended_at, findings, delivered_task, delivered_run, delivered_by, delivered_at, delivery_follow_up)
+             VALUES ('pilot', 'r', 'h', 'user', '{}', 'row', 'm', '/h', 'completed', 600, 'then', 'then', '[]', 1, ?, 'user', 'then', 'fu-00000000aaaa')",
+        )
+        .bind(run)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let handed = |claimed: Option<Claimed>| crate::native::hook::block_reason(&claimed.expect("a message").follow_up);
+        let red = format!("Review R7 of abc: 1 finding.\nR7-F1 [P2] the env — .env lines 1–1\n{CANARY_REDACTED}");
+        // The delivery itself.
+        let given = handed(f.claim(run, Route::Resume).await.unwrap());
+        assert!(!given.contains(CANARY_VALUE) && given.ends_with(&red), "{given}");
+        // Sent again in its place: the copy names the first, not the receipt.
+        sqlx::query("UPDATE follow_ups SET state = 'cancelled' WHERE id = ?").bind(first).execute(db.pool()).await.unwrap();
+        raw("fu-00000000bbbb", &review_text, Some(first), "queued").await.unwrap();
+        let again = handed(f.claim(run, Route::Resume).await.unwrap());
+        assert!(!again.contains(CANARY_VALUE) && again.ends_with(&red), "{again}");
+        // The user's own follow-up, beside it, goes as written.
+        let mine = format!("Use this one:\n{CANARY_ASSIGNMENT}");
+        raw("fu-00000000cccc", &mine, None, "queued").await.unwrap();
+        let typed = handed(f.claim(run, Route::Resume).await.unwrap());
+        assert!(typed.ends_with(&mine), "{typed}");
+        // No row was rewritten.
+        let texts: Vec<String> = sqlx::query_scalar("SELECT text FROM follow_ups ORDER BY id").fetch_all(db.pool()).await.unwrap();
+        assert_eq!(texts, [review_text.clone(), review_text, mine]);
     }
 
     /// A turn end that is counted leaves a receipt: its run, the prompt the
