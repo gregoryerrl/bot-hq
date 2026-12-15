@@ -1347,6 +1347,12 @@ pub enum SequencerCommand {
     /// The pump sends it after the backoff, having posted the nudge row the
     /// summoned participant will read.
     Summon { participant_id: i64 },
+    /// A [`Summon`](Self::Summon) for a turn the prompt gate blocked without
+    /// the app's answer (#216): it EXPIRES — dropped at its claim — once the
+    /// session was paused after `generation`, or a turn newer than
+    /// `failed_epoch` was dealt to the participant (EYES 47ebc755: bound at
+    /// the claim, not only when it is sent).
+    GateRetry { participant_id: i64, generation: u64, failed_epoch: u64 },
     /// **A watch's wake (Plan 5c-2): a host release that is never human
     /// input.** The control-event journal decided that `participant_id` — a
     /// controller — should take a turn for the pending event `pending` of
@@ -2398,7 +2404,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                 _=>continue,
             }
             if !state.summons.queue.iter().any(|s|s.participant_id==participant_id) {
-                state.summons.queue.push_back(QueuedSummon{participant_id,incarnation:None});
+                state.summons.queue.push_back(QueuedSummon{participant_id,incarnation:None,guard:None});
             }
             advance_turn(&deps,&mut rx,&mut state,false,false).await;
             continue;
@@ -2942,7 +2948,14 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                     resume_after_work_hold(&deps, &mut rx, &mut state).await;
                 }
             }
-            SequencerCommand::Summon { participant_id } => {
+            command @ (SequencerCommand::Summon { .. } | SequencerCommand::GateRetry { .. }) => {
+                let (participant_id, guard) = match command {
+                    SequencerCommand::GateRetry { participant_id, generation, failed_epoch } => {
+                        (participant_id, Some(RetryGuard { generation, failed_epoch }))
+                    }
+                    SequencerCommand::Summon { participant_id } => (participant_id, None),
+                    _ => unreachable!("matched above"),
+                };
                 // Queued like a mention; dealt now only if the ring is idle.
                 // `advance_turn(user_spoke = false)` is the summons path —
                 // `hand_to_summoned` pre-empts the ring step — and its D35
@@ -2950,7 +2963,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                 // the entry queued for the release, so this is safe to call
                 // whenever no turn is in flight. A winding-down holder still
                 // owes a completion: queue only, the replay advances later.
-                state.summons.queue.push_back(QueuedSummon { participant_id, incarnation: incarnation.clone() });
+                state.summons.queue.push_back(QueuedSummon { participant_id, incarnation: incarnation.clone(), guard });
                 // **Not while booting** (feedback #138). The target may have
                 // oriented already while the rest of the roster still reads,
                 // and a turn dealt now reports to the readiness channel and
@@ -2966,7 +2979,10 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                     queued = state.summons.queue.len(),
                     "sequencer: participant summoned (retry wake)"
                 );
-                if idle {
+                // Nothing honourable queued (an expired gate retry): no step —
+                // `advance_turn` would otherwise deal the ring an unsolicited
+                // turn in the summons' place (rc3 D29).
+                if idle && has_honourable_summons(&deps, &state.summons.queue).await {
                     state.reseed_gates_if_needed(&deps).await;
                     advance_turn(&deps, &mut rx, &mut state, false, false).await;
                 }
@@ -4821,10 +4837,29 @@ struct Summons {
 struct QueuedSummon {
     participant_id: i64,
     incarnation: Option<Arc<crate::agents::incarnation::Incarnation>>,
+    guard: Option<RetryGuard>,
+}
+
+/// What makes a [`SequencerCommand::GateRetry`] expire.
+#[derive(Debug, Clone, Copy)]
+struct RetryGuard {
+    generation: u64,
+    failed_epoch: u64,
+}
+
+impl RetryGuard {
+    /// Paused since, or a newer turn dealt to `slug`: the retry is not due.
+    fn expired(&self, deps: &SequencerDeps, slug: &str) -> bool {
+        deps.activity.as_ref().is_some_and(|a| {
+            a.is_paused()
+                || a.pause_generation() != self.generation
+                || a.prompt_gate.last_dealt(slug) > self.failed_epoch
+        })
+    }
 }
 
 impl QueuedSummon {
-    fn user(participant_id: i64) -> Self { Self { participant_id, incarnation: None } }
+    fn user(participant_id: i64) -> Self { Self { participant_id, incarnation: None, guard: None } }
     fn is_live(&self) -> bool { self.incarnation.as_ref().is_none_or(|i| i.is_active()) }
 }
 
@@ -4853,7 +4888,7 @@ impl QueuedSummon {
 async fn has_honourable_summons(deps: &SequencerDeps, queue: &VecDeque<QueuedSummon>) -> bool {
     for summon in queue.iter().filter(|s| s.is_live()) {
         if let Ok(Some(p)) = deps.storage.participant_by_id(summon.participant_id).await {
-            if *p.session_id == *deps.session_id && p.enabled {
+            if *p.session_id == *deps.session_id && p.enabled && !summon.guard.is_some_and(|g| g.expired(deps, &p.slug)) {
                 return true;
             }
         }
@@ -4882,6 +4917,9 @@ async fn hand_to_summoned(deps: &SequencerDeps, queue: &mut VecDeque<QueuedSummo
             continue;
         }
         match deps.storage.participant_by_id(id).await {
+            Ok(Some(p)) if summon.guard.is_some_and(|g| g.expired(deps, &p.slug)) => {
+                debug!(session = %deps.session_id, slug = %p.slug, "sequencer: a prompt-gate retry expired at its claim (paused, or a newer turn dealt)");
+            }
             Ok(Some(p)) if *p.session_id == *deps.session_id && p.enabled => {
                 debug!(
                     session = %deps.session_id,
@@ -7644,6 +7682,35 @@ mod tests {
         assert_eq!(seats[1].expect(3).await, vec!["go", "a spoke", "c spoke"], "then the rotation resumes at B");
         drop(tx);
         assert!(exited(task).await);
+    }
+
+    /// #216 (EYES 47ebc755): a prompt-gate retry is dealt like a summons
+    /// while it is due, and expires at its claim once the session was paused
+    /// since it was scheduled or a newer turn was dealt to its participant.
+    #[tokio::test]
+    async fn a_gate_retry_is_dealt_only_while_it_is_due() {
+        for case in ["due", "paused-since", "paused-now", "newer-deal"] {
+            let (deps, storage, mut seats, activity) = ring_with_activity(&[("worker", "active")]).await;
+            let id = seats[0].id;
+            post(&storage, "user", None, "hello").await;
+            let generation = activity.pause_generation();
+            match case {
+                "paused-since" => { activity.set_paused(true); activity.set_paused(false); }
+                "paused-now" => activity.set_paused(true),
+                "newer-deal" => activity.prompt_gate.record_dealt("worker", 4, "page"),
+                _ => {}
+            }
+            let (tx, rx) = mpsc::channel(8);
+            let task = tokio::spawn(run_sequencer(deps, rx));
+            send(&tx, SequencerCommand::GateRetry { participant_id: id, generation, failed_epoch: 3 }).await;
+            if case == "due" {
+                assert_eq!(seats[0].expect(1).await, vec!["hello"], "{case}");
+            } else {
+                seats[0].quiet().await;
+            }
+            drop(tx);
+            assert!(exited(task).await, "{case}");
+        }
     }
 
     #[tokio::test]

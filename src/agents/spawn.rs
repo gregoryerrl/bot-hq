@@ -1953,6 +1953,18 @@ fn prompt_gate_hook(exe: &std::path::Path, cfg: &SpawnConfig) -> Option<serde_js
     }]))
 }
 
+/// bot-hq's hooks — the Pause guard above all (#216) — must run whatever a
+/// model row or a project's `.claude/settings.json` says: `disableAllHooks`
+/// in a lower layer turns OFF every hook, ours included, and the `--settings`
+/// layer outranks it (probed on CLI 2.1.347: a project `true` silenced the
+/// hook; `false` here restored it). A managed policy outranks this layer; the
+/// pump reports a runtime whose gate never ran.
+fn keep_hooks_on(settings: &mut serde_json::Map<String, serde_json::Value>) {
+    if settings.contains_key("hooks") {
+        settings.insert("disableAllHooks".into(), serde_json::Value::Bool(false));
+    }
+}
+
 /// How long claude-code waits for the prompt gate, in seconds. The hook's own
 /// request gives up after `policy::hooks::PROMPT_GATE_TIMEOUT` and blocks.
 pub const PROMPT_GATE_HOOK_TIMEOUT_SECS: u64 = 10;
@@ -2132,6 +2144,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
         }
         apply_attribution_policy(&mut settings, cfg);
         apply_participant_knob_settings(&mut settings, cfg);
+        keep_hooks_on(&mut settings);
         if !settings.is_empty() {
             cmd.args(["--settings", &serde_json::Value::Object(settings).to_string()]);
         }
@@ -2200,6 +2213,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                     }
                     apply_attribution_policy(map, cfg);
                     apply_participant_knob_settings(map, cfg);
+                    keep_hooks_on(map);
                 }
                 cmd.args(["--settings", &settings.to_string()]);
             }
@@ -2742,7 +2756,7 @@ mod tests {
     fn a_model_without_cli_settings_injects_nothing() {
         let s = settings_arg_of(&eyes_cfg()).expect("the handoff hook rides --settings");
         let keys: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["env", "hooks"], "got {s}");
+        assert_eq!(keys, vec!["disableAllHooks", "env", "hooks"], "got {s}");
         let s = settings_arg_of(&cfg()).expect("hook branch always passes --settings");
         assert!(s.get("modelOverrides").is_none(), "got {s}");
     }
@@ -2792,7 +2806,7 @@ mod tests {
             eyes.config.cli_settings = Some(bad.into());
             let s = settings_arg_of(&eyes).expect("the handoff hook rides --settings");
             assert!(s["hooks"]["SessionStart"].is_array(), "{bad}: hook lost: {s}");
-            assert_eq!(s.as_object().unwrap().len(), 2, "{bad}: only hooks and managed env: {s}");
+            assert_eq!(s.as_object().unwrap().len(), 3, "{bad}: only hooks, their switch and managed env: {s}");
         }
     }
 
@@ -3175,7 +3189,7 @@ mod tests {
         // hooks, the post-compaction handoff and the shell lint.
         let s = settings_arg_of(&c).expect("the handoff hook rides --settings");
         let keys: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["env", "hooks"], "only managed env and hooks without edit_files: {s}");
+        assert_eq!(keys, vec!["disableAllHooks", "env", "hooks"], "only managed env and hooks without edit_files: {s}");
         assert!(!s.to_string().contains("policy-check tool-gate"), "got {s}");
         // env-based overrides still apply to it.
         let cmd = build_command(&c);
@@ -4145,6 +4159,19 @@ mod tests {
                 crate::policy::hooks::PROMPT_GATE_TIMEOUT.as_secs() < PROMPT_GATE_HOOK_TIMEOUT_SECS,
                 "the hook answers before claude-code gives up on it"
             );
+        }
+    }
+
+    /// EYES 1e2e29d5: a model row (or a project file, a lower layer) that
+    /// sets `disableAllHooks` cannot switch the Pause guard off — bot-hq's
+    /// settings layer turns it back on, in both postures.
+    #[test]
+    fn a_model_row_cannot_disable_the_prompt_gate() {
+        for (who, mut c) in [("the edit-capable role", cfg()), ("the read-only role", eyes_cfg())] {
+            c.config.cli_settings = Some(r#"{"disableAllHooks": true, "hooks": {"UserPromptSubmit": []}}"#.into());
+            let s = settings_arg_of(&c).unwrap_or_else(|| panic!("{who} passes --settings"));
+            assert_eq!(s["disableAllHooks"], serde_json::json!(false), "{who}: {s}");
+            assert!(s["hooks"]["UserPromptSubmit"].to_string().contains(crate::core::prompt_gate::GATE_SUBCOMMAND), "{who}: {s}");
         }
     }
 

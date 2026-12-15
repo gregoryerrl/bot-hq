@@ -133,7 +133,10 @@ pub async fn dispatch(
                 .and_then(|p| p.get("prompt"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "missing prompt"))?;
-            if caller.token_proof.is_none() {
+            // The proof is re-checked against the CURRENT registration here,
+            // after the server's admission: a replaced participant's old
+            // process cannot ask for the new one (EYES, A1 review).
+            if !caller.token_proof.as_ref().is_some_and(|proof| bridge.token_proof_is_current(&caller.session_id, &caller.agent, proof)) {
                 return Err(JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "the prompt gate answers a participant only"));
             }
             let answer = bridge.prompt_gate_decide(&caller.session_id, &caller.agent, prompt).await;
@@ -5624,6 +5627,9 @@ mod tests {
         let dealt = ask(hands.clone(), "[user · 10:00] resume").await.unwrap();
         let ctx = dealt["context"].as_str().expect("held prompts come back");
         assert!(ctx.contains("canary-0001") && ctx.contains("canary-0002"), "{ctx}");
+        // A replaced registration: the old proof no longer answers.
+        bridge.register_mcp_token("s1", "hands", "hands-token-2");
+        assert!(ask(hands.clone(), "hello").await.is_err(), "a stale proof is refused at the decision");
         // Another participant's token is its own: eyes holds nothing of hands'.
         bridge.register_mcp_token("s1", "eyes", "eyes-token");
         let mut eyes = caller();

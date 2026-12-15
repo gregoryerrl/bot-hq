@@ -192,6 +192,7 @@ impl ActivityTracker {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.busy.retain(|slug, _| slugs.contains(slug));
         g.busy_epochs.retain(|slug, _| slugs.contains(slug));
+        self.prompt_gate.retain(&slugs);
         *self.slugs.lock().unwrap_or_else(|p| p.into_inner()) = slugs;
         self.recompute_locked(&mut g, true);
     }

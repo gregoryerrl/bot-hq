@@ -891,11 +891,14 @@ fn run_prompt_gate(mcp_config: &Path) -> i32 {
     use std::io::Read;
     let mut buf = String::new();
     let outcome: std::result::Result<Option<String>, String> = (|| {
-        std::io::stdin().read_to_string(&mut buf).map_err(|e| format!("reading the hook input: {e}"))?;
-        let input: serde_json::Value = serde_json::from_str(&buf).map_err(|e| format!("the hook input is not JSON: {e}"))?;
-        let prompt = input.get("prompt").and_then(|p| p.as_str()).ok_or("the hook input has no prompt")?.to_string();
-        let url = prompt_gate_url(mcp_config)?;
-        ask_prompt_gate(&url, &prompt)
+        std::io::stdin().read_to_string(&mut buf).map_err(|_| format!("{PROMPT_GATE_UNCONFIRMED} (its input could not be read)"))?;
+        let input: serde_json::Value = serde_json::from_str(&buf).map_err(|_| format!("{PROMPT_GATE_UNCONFIRMED} (its input is not JSON)"))?;
+        let prompt = input.get("prompt").and_then(|p| p.as_str()).ok_or_else(|| format!("{PROMPT_GATE_UNCONFIRMED} (its input has no prompt)"))?.to_string();
+        // The digest names the prompt in the turn's result when the app gave
+        // no answer, so the pump can tell a dealt page from anything else.
+        let tag = format!("{}{}]", crate::core::prompt_gate::PROMPT_TAG, crate::core::prompt_gate::prompt_digest(&prompt));
+        let url = prompt_gate_url(mcp_config).map_err(|why| format!("{why} {tag}"))?;
+        ask_prompt_gate(&url, &prompt).map_err(|why| if why.starts_with(PROMPT_GATE_UNCONFIRMED) { format!("{why} {tag}") } else { why })
     })();
     match outcome {
         Ok(None) => 0,
@@ -915,24 +918,44 @@ fn run_prompt_gate(mcp_config: &Path) -> i32 {
 
 /// Ask the app at `url` about `prompt`. Any failure to get an answer is
 /// [`PROMPT_GATE_UNCONFIRMED`]: the hook blocks without the app's decision.
+///
+/// **No error text from the request is ever printed** (EYES 1a36d15c): the URL
+/// carries the participant's MCP secret, an HTTP client's error formats its
+/// URL, and Claude Code copies the hook's stderr into the turn's result.
+/// Failures are reported as fixed categories only.
 pub(crate) fn ask_prompt_gate(url: &str, prompt: &str) -> std::result::Result<Option<String>, String> {
-    let unconfirmed = |e: String| format!("{PROMPT_GATE_UNCONFIRMED} ({e})");
-    let rt = hook_runtime().map_err(|e| unconfirmed(format!("no runtime: {e}")))?;
+    let unconfirmed = |category: &str| format!("{PROMPT_GATE_UNCONFIRMED} ({category})");
+    let category = |e: &reqwest::Error| {
+        if e.is_timeout() {
+            "timed out"
+        } else if e.is_connect() {
+            "could not connect"
+        } else {
+            "the request failed"
+        }
+    };
+    let rt = hook_runtime().map_err(|_| unconfirmed("no runtime"))?;
     let (status, body) = rt.block_on(async {
-        let client = reqwest::Client::builder().timeout(PROMPT_GATE_TIMEOUT).build().map_err(|e| e.to_string())?;
+        let client = reqwest::Client::builder().timeout(PROMPT_GATE_TIMEOUT).build().map_err(|_| "no HTTP client")?;
         let request = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": crate::signaling::PROMPT_GATE_METHOD, "params": {"prompt": prompt}});
-        let resp = client.post(url).header("content-type", "application/json").body(request.to_string()).send().await.map_err(|e| e.to_string())?;
+        let resp = client
+            .post(url)
+            .header("content-type", "application/json")
+            .body(request.to_string())
+            .send()
+            .await
+            .map_err(|e| category(&e))?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| e.to_string())?;
-        Ok::<_, String>((status, body))
+        let body = resp.text().await.map_err(|e| if e.is_timeout() { "timed out" } else { "an unreadable answer" })?;
+        Ok::<_, &str>((status, body))
     }).map_err(unconfirmed)?;
     classify_prompt_gate(status, &body)
 }
 
 /// The participant's own bot-hq MCP URL, from its mcp-config.
 pub(crate) fn prompt_gate_url(mcp_config: &Path) -> std::result::Result<String, String> {
-    let text = std::fs::read_to_string(mcp_config).map_err(|e| format!("{PROMPT_GATE_UNCONFIRMED} (its mcp-config: {e})"))?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{PROMPT_GATE_UNCONFIRMED} (its mcp-config: {e})"))?;
+    let text = std::fs::read_to_string(mcp_config).map_err(|_| format!("{PROMPT_GATE_UNCONFIRMED} (its mcp-config could not be read)"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| format!("{PROMPT_GATE_UNCONFIRMED} (its mcp-config is not JSON)"))?;
     v.pointer("/mcpServers/bot-hq-signaling/url")
         .and_then(|u| u.as_str())
         .map(str::to_string)
@@ -951,7 +974,9 @@ pub(crate) fn classify_prompt_gate(status: reqwest::StatusCode, body: &str) -> s
     match result.get("decision").and_then(|d| d.as_str()) {
         Some("allow") => Ok(result.get("context").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).map(str::to_string)),
         Some("block") => Err(format!(
-            "bot-hq prompt-gate: {}",
+            "bot-hq prompt-gate {}{}]: {}",
+            crate::core::prompt_gate::BLOCK_TAG,
+            result.get("block_id").and_then(|r| r.as_u64()).unwrap_or(0),
             result.get("reason").and_then(|r| r.as_str()).unwrap_or("this session is paused")
         )),
         _ => Err(format!("{PROMPT_GATE_UNCONFIRMED} (no decision)")),
@@ -2839,8 +2864,8 @@ mod tests {
             ok(serde_json::json!({"result": {"decision": "allow", "context": "held"}})),
             Ok(Some("held".to_string()))
         );
-        let blocked = ok(serde_json::json!({"result": {"decision": "block", "reason": "paused"}})).unwrap_err();
-        assert!(blocked.contains("prompt-gate") && blocked.contains("paused"), "{blocked}");
+        let blocked = ok(serde_json::json!({"result": {"decision": "block", "reason": "paused", "block_id": 12}})).unwrap_err();
+        assert!(blocked.contains("prompt-gate [block 12]: paused"), "{blocked}");
         for unconfirmed in [
             ok(serde_json::json!({"result": {}})),
             ok(serde_json::json!({"result": {"decision": "maybe"}})),
@@ -2856,7 +2881,34 @@ mod tests {
         // how the pump tells its own gate from another UserPromptSubmit hook.
         let result = format!("{}:\n[\"/bin/bot-hq\" {} --data-dir x]: {blocked}", crate::core::prompt_gate::BLOCKED_RESULT_PREFIX, crate::core::prompt_gate::GATE_SUBCOMMAND);
         assert!(crate::core::prompt_gate::is_gate_block(&result));
+        assert_eq!(crate::core::prompt_gate::mark_of_result(&result), crate::core::prompt_gate::GateMark::Block(12));
         assert!(!crate::core::prompt_gate::is_gate_block("UserPromptSubmit operation blocked by hook:\n[/usr/local/bin/other]: no"));
+    }
+
+    /// EYES 1a36d15c: the URL carries the participant's MCP secret, and the
+    /// hook's stderr lands in Claude Code's result record. No failure path
+    /// prints it: refused connection, a server that never answers, a URL
+    /// the client rejects.
+    #[test]
+    fn the_prompt_gate_hook_never_prints_its_secret() {
+        const CANARY: &str = "canary-secret-7f3a";
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let hold = std::thread::spawn(move || {
+            let held: Vec<_> = silent.incoming().take(1).collect();
+            std::thread::sleep(PROMPT_GATE_TIMEOUT + std::time::Duration::from_millis(500));
+            drop(held);
+        });
+        for url in [
+            format!("http://127.0.0.1:1/sessions/s/hands/{CANARY}/mcp"),
+            format!("http://127.0.0.1:{port}/sessions/s/hands/{CANARY}/mcp"),
+            format!("http://127.0.0.1:99999/{CANARY}"),
+        ] {
+            let why = ask_prompt_gate(&url, "hello").unwrap_err();
+            assert!(why.starts_with(PROMPT_GATE_UNCONFIRMED), "{why}");
+            assert!(!why.contains(CANARY) && !why.contains("127.0.0.1"), "{why}");
+        }
+        hold.join().unwrap();
     }
 
     /// The hook reads its address from the participant's own mcp-config and

@@ -35,7 +35,7 @@ impl SignalingBridge {
                 }
                 json!({"decision": "allow", "context": context})
             }
-            Decision::Block { dealt, first } => {
+            Decision::Block { id, dealt, first } => {
                 tracing::info!(session_id, agent, ?dealt, first, "prompt gate: a turn was blocked because the session is paused");
                 // Once per participant per paused stretch: a cron or a watcher
                 // firing every minute must not fill the channel.
@@ -57,7 +57,7 @@ impl SignalingBridge {
                     )
                     .await;
                 }
-                json!({"decision": "block", "reason": BLOCK_REASON})
+                json!({"decision": "block", "reason": BLOCK_REASON, "block_id": id})
             }
         }
     }

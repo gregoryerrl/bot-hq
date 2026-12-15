@@ -179,8 +179,12 @@ impl CandidateDraft {
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let liveness = crate::core::watchdog::AgentLiveness::new();
         let capabilities = participant_capabilities(&self.p);
+        // A new runtime takes this slot: the old process's pending pages and
+        // offers are retired; what the slot holds stays (#216).
+        context.activity.prompt_gate.retire_runtime(&self.p.slug);
         let pump = PumpConfig {
             participant_id: Some(self.p.id),
+            prompt_gated: config.runtime() == crate::agents::runtime::Runtime::ClaudeCode,
             bridge: Some(bridge.clone()),
             activity: Some(context.activity.clone()),
             in_atomic_tool: Some(context.atomic.clone()),

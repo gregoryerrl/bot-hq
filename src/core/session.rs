@@ -1128,6 +1128,9 @@ async fn spawn_session_handle(
             in_atomic_tool: Some(Arc::clone(&in_atomic_tool)),
             liveness: Some(Arc::clone(&livenesses[slot])),
             participant_id: Some(p.id),
+            prompt_gated: config_snapshots
+                .get(slot)
+                .is_some_and(|c| c.runtime() == crate::agents::runtime::Runtime::ClaudeCode),
             // A3a: the pump self-nudges a participant that mutates before the
             // Apply phase — only one that can actually mutate (the capability
             // predicate that replaced "only Brian's pump gets one"). The nudge

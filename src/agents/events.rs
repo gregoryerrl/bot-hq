@@ -246,14 +246,17 @@ pub fn translate(
             };
             // A turn bot-hq's prompt gate stopped before any model call
             // (#216): marked by its own stop reason, which the pump reads.
-            let gate_blocked = r
+            // The mark (a block id, or the prompt's digest) says WHICH prompt
+            // it was, so the pump cannot take a blocked stray for a deal.
+            let gate_mark = r
                 .result
                 .as_ref()
                 .and_then(|v| v.as_str())
-                .is_some_and(crate::core::prompt_gate::is_gate_block);
+                .filter(|text| crate::core::prompt_gate::is_gate_block(text))
+                .map(crate::core::prompt_gate::mark_of_result);
             vec![AgentEvent::TurnComplete {
-                stop_reason: if gate_blocked {
-                    Some(crate::core::prompt_gate::PROMPT_BLOCKED.to_string())
+                stop_reason: if let Some(mark) = &gate_mark {
+                    Some(crate::core::prompt_gate::stop_reason_of(mark))
                 } else {
                     r.terminal_reason
                         .filter(|reason| matches!(reason.as_str(), "aborted_streaming" | "aborted_tools"))
@@ -527,9 +530,14 @@ mod tests {
         let ours = blocked("\"/x/bot-hq\" policy-check prompt-gate --data-dir \"/d\" --session \"s\" --mcp-config \"/m\"");
         match translate(serde_json::from_str(&ours).unwrap(), &mut None).as_slice() {
             [AgentEvent::TurnComplete { stop_reason, is_error, .. }] => {
-                assert_eq!(stop_reason.as_deref(), Some(crate::core::prompt_gate::PROMPT_BLOCKED));
+                assert_eq!(stop_reason.as_deref(), Some(crate::core::prompt_gate::PROMPT_BLOCKED), "no mark in this stderr");
                 assert!(!*is_error);
             }
+            other => panic!("{other:?}"),
+        }
+        let marked = ours.replace("bot-hq prompt-gate: paused", "bot-hq prompt-gate [block 3]: paused");
+        match translate(serde_json::from_str(&marked).unwrap(), &mut None).as_slice() {
+            [AgentEvent::TurnComplete { stop_reason, .. }] => assert_eq!(stop_reason.as_deref(), Some("prompt_blocked block=3")),
             other => panic!("{other:?}"),
         }
         let theirs = blocked("/usr/local/bin/someone-elses-hook");

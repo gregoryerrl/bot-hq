@@ -112,6 +112,11 @@ pub struct PumpConfig {
     /// the ring is the one busy-TRUE writer (rc3 D19b), so nothing here marks a
     /// peer. `None` in tests / solo configs that don't drive the input lock.
     pub activity: Option<Arc<ActivityTracker>>,
+    /// This participant's runtime was spawned with the prompt gate's
+    /// `UserPromptSubmit` hook (a Claude Code participant, #216). A turn that
+    /// ends with the hook never having asked means the gate is NOT armed —
+    /// a setting the user or a managed policy holds — and the channel is told.
+    pub prompt_gated: bool,
     /// Shared "this agent is mid-atomic-tool" flag (interrupt redesign, Batch
     /// 3.1 Part 1). The pump sets it on an atomic `ToolUse` (git commit/push/
     /// migration) and clears it on the matching `ToolResult`/`TurnComplete`, so
@@ -277,6 +282,7 @@ impl PumpConfig {
             bridge: None,
             self_nudges: false,
             activity: None,
+            prompt_gated: false,
             in_atomic_tool: None,
             liveness: None,
             sequencer_tx: None,
@@ -1389,6 +1395,9 @@ pub async fn pump_agent(
     // D3: has THIS stray turn already asked to be stopped? Once per turn; reset
     // at completion with the other per-turn flags.
     let mut stray_stop_asked = false;
+    // #216: told the channel this runtime's prompt gate is not armed. Once
+    // per pump (a runtime).
+    let mut gate_unarmed_told = false;
     // How many background tasks (agents, shells) this participant's process has
     // RUNNING, by claude-code's own count (`AgentEvent::BackgroundTasks`). While
     // it is non-zero, D3 does not stop a stray turn: claude-code's interrupt
@@ -1780,6 +1789,16 @@ pub async fn pump_agent(
                 }
             }
         }
+        // The model is producing this turn: whatever its page's hook was
+        // offered reached it (#216, EYES 47ebc755). Cheap and idempotent.
+        if let (Some(epoch), Some(activity)) = (turn_epoch, cfg.activity.as_ref()) {
+            if matches!(
+                event,
+                AgentEvent::Text(_) | AgentEvent::ToolUse { .. }
+            ) {
+                activity.prompt_gate.accept(&cfg.slug, epoch);
+            }
+        }
 
         match event {
             // Handled before the turn logic, which they must never reach.
@@ -2045,32 +2064,90 @@ pub async fn pump_agent(
                 stop_reason,
             } => {
                 // **A turn bot-hq's prompt gate stopped** (#216): no model call
-                // was made. Blocked by the app's own "paused" answer, it is
-                // bot-hq's interrupt, not an error — a self-started turn's
-                // prompt and a dealt page are both held for the release. Blocked
-                // because the hook could not get an answer (fail-closed), a
-                // DEALT page is held and the turn retries like a network
-                // failure; a self-started prompt the app never saw is lost.
-                let gate_blocked = stop_reason.as_deref() == Some(crate::core::prompt_gate::PROMPT_BLOCKED);
-                let gate_unconfirmed = gate_blocked
-                    && match (turn_epoch, cfg.activity.as_ref()) {
-                        (Some(epoch), Some(activity)) => {
-                            if activity.prompt_gate.take_blocked_dealt(&cfg.slug, epoch) {
-                                false
-                            } else {
-                                activity.prompt_gate.hold_undecided_dealt(&cfg.slug, epoch);
-                                true
-                            }
-                        }
-                        _ => false,
+                // was made. Its result names WHICH prompt it was (a block id the
+                // app handed out, or the prompt's digest when the hook got no
+                // answer), so a blocked self-started turn cannot finish or retry
+                // a turn the ring dealt meanwhile (EYES 6da3576e):
+                // - the app blocked THIS turn's page (paused) → bot-hq's
+                //   interrupt of it, never an error;
+                // - the hook got no answer for THIS turn's page → the page is
+                //   held and the turn retries like a network failure;
+                // - anything else (a prompt the runtime raised itself, held or
+                //   lost; a page of another turn) → not a turn of the ring: the
+                //   events it opened are let go, and nothing is reported.
+                let gate_mark = stop_reason.as_deref().and_then(crate::core::prompt_gate::mark_of_stop_reason);
+                let gate_blocked = gate_mark.is_some();
+                let mut gate_unconfirmed = false;
+                if let Some(mark) = &gate_mark {
+                    use crate::core::prompt_gate::Blocked;
+                    let resolved = match cfg.activity.as_ref() {
+                        Some(activity) => activity.prompt_gate.resolve(&cfg.slug, turn_epoch, mark),
+                        None => Blocked::Unknown,
                     };
-                if gate_blocked {
                     tracing::info!(
                         agent = %cfg.slug,
                         epoch = ?turn_epoch,
-                        unconfirmed = gate_unconfirmed,
+                        ?resolved,
                         "turn stopped by the prompt gate before any model call"
                     );
+                    match resolved {
+                        Blocked::Dealt(epoch) if turn_epoch == Some(epoch) => {}
+                        Blocked::DealtUnconfirmed(epoch) if turn_epoch == Some(epoch) => gate_unconfirmed = true,
+                        other => {
+                            if let Blocked::Dealt(epoch) = other {
+                                // A page of an older deal: the ring may still owe
+                                // that turn its end; a stale one is dropped there.
+                                if let (Some(seq), Some(participant_id)) = (&cfg.sequencer_tx, cfg.participant_id) {
+                                    let _ = seq.send(crate::core::sequencer::SequencerCommand::TurnComplete {
+                                        participant_id,
+                                        epoch,
+                                        ending: crate::core::sequencer::TurnEnding::Spoke,
+                                    }.from_incarnation(&cfg.incarnation)).await;
+                                }
+                            }
+                            if matches!(other, Blocked::Unknown) {
+                                warn!(agent = %cfg.slug, "a prompt the gate blocked without the app's answer was not a page bot-hq dealt; it is lost");
+                            }
+                            // Let go of what the blocked prompt's events opened:
+                            // prompts run one at a time, so nothing else is in it.
+                            turn_epoch = None;
+                            turn_started_at = None;
+                            stray_stop_asked = false;
+                            buffer.clear();
+                            continue;
+                        }
+                    }
+                } else if let (Some(epoch), Some(activity)) = (turn_epoch, cfg.activity.as_ref()) {
+                    // The turn reached a model: what its page's hook was offered
+                    // was received (EYES 47ebc755).
+                    activity.prompt_gate.accept(&cfg.slug, epoch);
+                    // A dealt turn ran and the hook never asked, since this
+                    // runtime started: the gate is not armed (EYES 1e2e29d5).
+                    // bot-hq turns `disableAllHooks` off in its own settings
+                    // layer, so this is a setting above it (a managed policy).
+                    if cfg.prompt_gated && !gate_unarmed_told && !cfg.is_booting() && !activity.prompt_gate.asked(&cfg.slug) {
+                        gate_unarmed_told = true;
+                        warn!(agent = %cfg.slug, epoch, "the prompt gate did not run for a dealt turn: not armed");
+                        if crate::core::post_system_notice(
+                            &storage,
+                            cfg.bridge.as_deref(),
+                            &cfg.session_id,
+                            MessageKind::SystemNotice,
+                            format!(
+                                "[System: bot-hq's Pause guard did not run before {slug}'s turn — a Claude Code \
+                                 setting outside bot-hq disables its hooks (a managed policy). Until {slug} is \
+                                 restarted without it, a Pause interrupts {slug}'s turns but cannot stop a turn \
+                                 {slug}'s runtime starts by itself before its first model call.]",
+                                slug = cfg.slug
+                            ),
+                            None,
+                        )
+                        .await
+                        .is_none()
+                        {
+                            warn!(agent = %cfg.slug, "the unarmed-gate notice was not posted");
+                        }
+                    }
                 }
                 let is_error = is_error || gate_blocked;
                 let completed_epoch = turn_epoch;
@@ -2462,14 +2539,16 @@ pub async fn pump_agent(
                             tokio::spawn(async move {
                                 tokio::time::sleep(delay).await;
                                 let Some(_incarnation_lease) = incarnation.enter().await else { return };
-                                if let Some((generation, failed, activity)) = &gate_retry {
-                                    if activity.is_paused()
-                                        || activity.pause_generation() != *generation
-                                        || activity.prompt_gate.last_dealt(&slug) > *failed
-                                    {
-                                        debug!(agent = %slug, "prompt-gate retry expired: paused, or a newer turn was dealt");
-                                        return;
-                                    }
+                                let expired = || {
+                                    gate_retry.as_ref().is_some_and(|(generation, failed, activity)| {
+                                        activity.is_paused()
+                                            || activity.pause_generation() != *generation
+                                            || activity.prompt_gate.last_dealt(&slug) > *failed
+                                    })
+                                };
+                                if expired() {
+                                    debug!(agent = %slug, "prompt-gate retry expired: paused, or a newer turn was dealt");
+                                    return;
                                 }
                                 let nudge = format!(
                                     "[System: {slug}'s previous turn failed with a transient \
@@ -2485,10 +2564,22 @@ pub async fn pump_agent(
                                     None,
                                 )
                                 .await;
-                                if seq
-                                    .send(crate::core::sequencer::SequencerCommand::Summon {
+                                // Again after the write, and once more at the
+                                // ring's claim (`GateRetry`).
+                                if expired() {
+                                    debug!(agent = %slug, "prompt-gate retry expired while its notice was written");
+                                    return;
+                                }
+                                let command = match &gate_retry {
+                                    Some((generation, failed, _)) => crate::core::sequencer::SequencerCommand::GateRetry {
                                         participant_id: pid,
-                                    }.from_incarnation(&incarnation))
+                                        generation: *generation,
+                                        failed_epoch: *failed,
+                                    },
+                                    None => crate::core::sequencer::SequencerCommand::Summon { participant_id: pid },
+                                };
+                                if seq
+                                    .send(command.from_incarnation(&incarnation))
                                     .await
                                     .is_err()
                                 {
@@ -2929,7 +3020,7 @@ mod tests {
                 assert!(!incarnation.id().is_empty(), "the pump supplies its incarnation identity");
                 *command
             }
-            C::TurnComplete { .. } | C::Oriented { .. } | C::Summon { .. } =>
+            C::TurnComplete { .. } | C::Oriented { .. } | C::Summon { .. } | C::GateRetry { .. } =>
                 panic!("pump emitted an unscoped runtime control: {command:?}"),
             other => other, // independent host/user controls can share the wire
         }
@@ -3032,6 +3123,7 @@ mod tests {
             bridge: None,
             self_nudges: false,
             activity: None,
+            prompt_gated: false,
             in_atomic_tool: None,
             liveness: None,
             sequencer_tx: None,
@@ -5089,13 +5181,19 @@ mod tests {
     /// #216, the pump's half of the prompt gate. A dealt turn the app blocked
     /// because the session is paused ends as bot-hq's own interrupt: the ring
     /// hears it, nothing says "error", nothing retries. A self-started turn
-    /// blocked the same way is absorbed. A dealt turn the hook could not get
-    /// an answer for is held and retried like a network failure — and that
-    /// retry expires on a Pause.
+    /// blocked the same way is absorbed — even when its result arrives after
+    /// Resume and a new deal, it neither finishes nor retries that deal (EYES
+    /// 6da3576e). A dealt turn the hook could not get an answer for is held
+    /// and retried like a network failure — and that retry expires on a
+    /// Pause; one whose ALLOW was lost keeps what it offered (EYES 47ebc755).
     #[tokio::test(flavor = "current_thread")]
     async fn a_turn_the_prompt_gate_blocked_is_an_interrupt_or_a_retry_never_an_error() {
+        use crate::core::prompt_gate::{prompt_digest, Decision};
         use crate::core::sequencer::SequencerCommand;
-        for case in ["paused", "stray", "unconfirmed", "unconfirmed-then-paused"] {
+        let unconfirmed = |prompt: &str| {
+            format!("{} (timed out) [prompt {}]", crate::policy::hooks::PROMPT_GATE_UNCONFIRMED, prompt_digest(prompt))
+        };
+        for case in ["paused", "stray", "stray-after-resume", "unconfirmed", "lost-allow", "unconfirmed-then-paused"] {
             let (storage, state) = setup().await;
             let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
             let bridge = SignalingBridge::new();
@@ -5107,6 +5205,7 @@ mod tests {
                 "s1", Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into()],
             );
             cfg.activity = Some(Arc::clone(&activity));
+            let gate = &activity.prompt_gate;
             let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
             let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
             let init = || AgentEvent::Init { session_id: Some("thr".into()), api_key_source: None };
@@ -5115,54 +5214,122 @@ mod tests {
             ev_tx.send(init()).await.unwrap();
             ev_tx.send(turn_end()).await.unwrap();
             assert_eq!(next_epoch(&mut ring_rx).await, 5);
+            let block_of = |d: Decision| match d {
+                Decision::Block { id, .. } => format!("bot-hq prompt-gate [block {id}]: paused"),
+                other => panic!("{other:?}"),
+            };
             match case {
                 "paused" => {
                     cell.store(6, Ordering::Release);
-                    activity.prompt_gate.record_dealt("hands", 6, "page six");
+                    gate.record_dealt("hands", 6, "page six");
                     activity.set_paused(true);
-                    assert!(matches!(activity.prompt_gate.decide("hands", "page six", true), crate::core::prompt_gate::Decision::Block { dealt: Some(6), .. }));
+                    let stderr = block_of(gate.decide("hands", "page six", true));
                     ev_tx.send(init()).await.unwrap();
-                    ev_tx.send(gate_blocked_end("bot-hq prompt-gate: paused")).await.unwrap();
+                    ev_tx.send(gate_blocked_end(&stderr)).await.unwrap();
                     assert_eq!(next_epoch(&mut ring_rx).await, 6, "the ring hears the dealt turn end");
                 }
                 "stray" => {
                     activity.set_paused(true);
-                    assert!(matches!(activity.prompt_gate.decide("hands", "<task-notification>n</task-notification>", true), crate::core::prompt_gate::Decision::Block { dealt: None, .. }));
+                    let stderr = block_of(gate.decide("hands", "<task-notification>n</task-notification>", true));
                     ev_tx.send(init()).await.unwrap();
-                    ev_tx.send(gate_blocked_end("bot-hq prompt-gate: paused")).await.unwrap();
-                    assert_eq!(next_epoch(&mut ring_rx).await, 0, "no turn of the ring's ends");
-                    assert_eq!(activity.prompt_gate.held("hands"), 1);
+                    ev_tx.send(gate_blocked_end(&stderr)).await.unwrap();
+                    assert_eq!(gate.held("hands"), 1);
+                }
+                "stray-after-resume" => {
+                    activity.set_paused(true);
+                    let stderr = block_of(gate.decide("hands", "<task-notification>n</task-notification>", true));
+                    // Resume and a deal land before the stray's events are read.
+                    activity.set_paused(false);
+                    cell.store(6, Ordering::Release);
+                    gate.record_dealt("hands", 6, "page six");
+                    ev_tx.send(init()).await.unwrap();
+                    ev_tx.send(gate_blocked_end(&stderr)).await.unwrap();
+                    let quiet = tokio::time::timeout(std::time::Duration::from_millis(150), ring_rx.recv()).await;
+                    assert!(quiet.is_err(), "the stray finishes no turn: {quiet:?}");
+                    // The real deal runs, carrying the held notification, and ends as 6.
+                    let Decision::Allow { context: Some(ctx) } = gate.decide("hands", "page six", false) else { panic!("the deal's page was left pending") };
+                    assert!(ctx.contains("<task-notification>n</task-notification>"));
+                    ev_tx.send(init()).await.unwrap();
+                    ev_tx.send(AgentEvent::Text("on it".into())).await.unwrap();
+                    ev_tx.send(turn_end()).await.unwrap();
+                    assert_eq!(next_epoch(&mut ring_rx).await, 6);
+                    assert_eq!(gate.held("hands"), 0);
                 }
                 _ => {
                     cell.store(6, Ordering::Release);
-                    activity.prompt_gate.record_dealt("hands", 6, "page six");
+                    gate.record_dealt("hands", 6, "page six");
+                    if case == "lost-allow" {
+                        gate.decide("hands", "<task-notification>held</task-notification>", true);
+                        assert!(matches!(gate.decide("hands", "page six", false), Decision::Allow { context: Some(_) }));
+                        assert_eq!(gate.held("hands"), 0, "offered");
+                    }
                     ev_tx.send(init()).await.unwrap();
-                    ev_tx.send(gate_blocked_end(crate::policy::hooks::PROMPT_GATE_UNCONFIRMED)).await.unwrap();
+                    ev_tx.send(gate_blocked_end(&unconfirmed("page six"))).await.unwrap();
                     assert_eq!(next_epoch(&mut ring_rx).await, 6);
-                    assert_eq!(activity.prompt_gate.held("hands"), 1, "the undecided dealt page is held");
-                    if case == "unconfirmed" {
-                        match next_wire(&mut ring_rx).await {
-                            SequencerCommand::Summon { participant_id } => assert_eq!(participant_id, 1),
-                            other => panic!("expected the retry's Summon, got {other:?}"),
-                        }
-                    } else {
+                    let expect_held = if case == "lost-allow" { 2 } else { 1 };
+                    assert_eq!(gate.held("hands"), expect_held, "{case}: the page (and what was offered) held again");
+                    if case == "unconfirmed-then-paused" {
                         activity.set_paused(true);
+                    } else {
+                        match next_wire(&mut ring_rx).await {
+                            SequencerCommand::GateRetry { participant_id, failed_epoch, .. } => {
+                                assert_eq!((participant_id, failed_epoch), (1, 6))
+                            }
+                            other => panic!("expected the retry, got {other:?}"),
+                        }
                     }
                 }
             }
-            if case != "unconfirmed" {
+            if !matches!(case, "unconfirmed" | "lost-allow") {
                 // Twice the test ladder's wait: no retry comes.
                 let quiet = tokio::time::timeout(std::time::Duration::from_millis(150), ring_rx.recv()).await;
                 assert!(quiet.is_err(), "{case}: nothing more for the ring: {quiet:?}");
             }
             let rows = storage.messages_for_session("s1", None).await.unwrap();
             let notices: Vec<&str> = rows.iter().filter(|m| m.kind == "system_notice").map(|m| m.content.as_str()).collect();
+            let unconfirmed_case = matches!(case, "unconfirmed" | "lost-allow" | "unconfirmed-then-paused");
             let erred = notices.iter().any(|n| n.contains("ended in") || n.contains("error"));
-            assert_eq!(erred, case.starts_with("unconfirmed"), "{case}: {notices:?}");
-            if case.starts_with("unconfirmed") {
+            assert_eq!(erred, unconfirmed_case, "{case}: {notices:?}");
+            if unconfirmed_case {
                 assert!(notices.iter().any(|n| n.contains("retrying") && n.contains("could not confirm")), "{case}: {notices:?}");
             }
             assert!(storage.session_halt("s1").await.unwrap().is_none(), "{case}: no halt");
+            drop(ev_tx);
+            task.await.unwrap();
+        }
+    }
+
+    /// EYES 1e2e29d5: a Claude Code runtime whose dealt turn ran without its
+    /// prompt gate ever asking is reported once — its gate is not armed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_runtime_whose_gate_never_asked_is_reported_once() {
+        for armed in [false, true] {
+            let (storage, state) = setup().await;
+            let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            cfg.bridge = Some(Arc::clone(&bridge));
+            cfg.prompt_gated = true;
+            let cell = Arc::new(std::sync::atomic::AtomicU64::new(1));
+            cfg.turn_epoch = Some(cell.clone());
+            let activity = crate::core::ActivityTracker::new(
+                "s1", Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into()],
+            );
+            cfg.activity = Some(Arc::clone(&activity));
+            if armed {
+                activity.prompt_gate.decide("hands", "boot", false);
+            }
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+            for epoch in [1u64, 2] {
+                cell.store(epoch, Ordering::Release);
+                ev_tx.send(AgentEvent::Text("work".into())).await.unwrap();
+                ev_tx.send(turn_end()).await.unwrap();
+                assert_eq!(next_epoch(&mut ring_rx).await, epoch);
+            }
+            let rows = storage.messages_for_session("s1", None).await.unwrap();
+            let told = rows.iter().filter(|m| m.content.contains("Pause guard did not run")).count();
+            assert_eq!(told, if armed { 0 } else { 1 }, "armed={armed}");
             drop(ev_tx);
             task.await.unwrap();
         }
