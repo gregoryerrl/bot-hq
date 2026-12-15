@@ -5315,7 +5315,7 @@ impl Runner {
         };
         // Something begun for the session that is not settled may still set it going, or stop it:
         // nothing is added to that, and nothing is confirmed of it.
-        let not_settled = |what: &str| format!("{what} of this session was begun and is not settled, so whether it runs is not confirmed; pause again once that is settled, or given up");
+        let not_settled = |what: &str| format!("{what} of this session was begun and is not settled, so whether it runs is not confirmed; bot-hq stops it once that is settled, while this pause stands (or give it up)");
         let unsettled = match self.lifecycle_unsettled(run.id, None).await? {
             Some(what) => Some(what),
             None if self.wake_unsettled(run.id).await? => Some("a wake"),
@@ -5357,11 +5357,11 @@ impl Runner {
         let (sight, unclear) = registry::sight_and_why_in(listed.as_ref(), run.folder(), &session);
         // A session that was started or woken a moment ago may not show its process yet.
         if !sight.is_alive() && self.going(&run).await? != Going::No {
-            let text = "it was started or woken a moment ago, and Claude Code's list may not show its process yet: nothing is confirmed of it. Pause again in a moment";
+            let text = "it was started or woken a moment ago, and Claude Code's list may not show its process yet: nothing is confirmed of it";
             if client_left {
-                return Ok(came_to(Some(run.id), "not_confirmed", false, text.into()));
+                return Ok(came_to(Some(run.id), "not_confirmed", false, format!("{text}. Pause again in a moment")));
             }
-            return Ok(owed(run.id, text.into()));
+            return Ok(owed(run.id, format!("{text}. bot-hq stops it once it shows, while this pause stands")));
         }
         // What a retirement leaves says neither that a worker runs nor that none does. It is
         // settled as a message would have it settled: Claude Code's own stop, and its row seen
@@ -12701,6 +12701,7 @@ mod tests {
             let paused = w.runner.pause("pilot", Actor::User, false).await.unwrap();
             assert_eq!((paused.sessions[0].outcome, paused.sessions[0].owed_on_settling, w.fake.commands().len()), ("not_confirmed", true, 0), "{paused:?}");
             assert_eq!(w.runner.owed_pause_runs(), vec![(1, w.task, "pilot".to_string())]);
+            assert!(paused.sessions[0].text.contains("bot-hq stops it once that is settled, while this pause stands"), "{}", paused.sessions[0].text);
             // Still not settled: still owed, nothing told.
             assert_eq!(w.runner.finish_owed_pause(1).await.unwrap(), None);
             assert_eq!((w.runner.owed_pause_runs().len(), w.fake.commands().len()), (1, 0));
