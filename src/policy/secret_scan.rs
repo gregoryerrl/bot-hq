@@ -590,7 +590,7 @@ mod tests {
             ("native/checkout.rs", 1),
             ("native/checkout/commit.rs", 1),
             ("native/followups.rs", 1),
-            ("native/hook.rs", 1),
+            ("native/hook.rs", 2),
             ("native/report.rs", 2),
             ("native/review.rs", 3),
             ("native/runner/review.rs", 1),

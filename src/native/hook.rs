@@ -195,7 +195,16 @@ pub fn block_reason(follow_up: &FollowUp) -> String {
         Sender::User => "the user, through bot-hq",
         Sender::BotHq => "bot-hq itself, not the user",
     };
-    format!("{MARK_OPENS}{} from {from}] {}", follow_up.tag, follow_up.text)
+    // #217 Part B: a message the user did not type is handed over redacted
+    // on every way to the session (the Stop hook, Deliver now, a Codex
+    // turn). New ones are stored redacted already; this covers one queued
+    // before that, whose stored row is left as it is. The user's own words
+    // go as written.
+    let text = match follow_up.from {
+        Sender::User => std::borrow::Cow::Borrowed(follow_up.text.as_str()),
+        _ => crate::policy::secret_scan::redact(&follow_up.text),
+    };
+    format!("{MARK_OPENS}{} from {from}] {text}", follow_up.tag)
 }
 
 /// What `run` was asked to do.

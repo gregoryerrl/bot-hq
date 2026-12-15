@@ -1716,6 +1716,41 @@ mod tests {
         }
     }
 
+    /// #217 Part B (EYES `73db8400`): a controller's follow-up queued by an
+    /// earlier build, its text stored raw, is handed over redacted all the
+    /// same (`hook::block_reason`, the one rendering every way to the session
+    /// uses), and its stored row is left as it is; a raw row of the user's is
+    /// handed over as the user wrote it.
+    #[tokio::test]
+    async fn a_controllers_follow_up_queued_raw_before_the_install_is_handed_over_redacted() {
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+        for (from, word) in [(Sender::Driver, "driver"), (Sender::User, "user")] {
+            let db = NativeDb::memory().await.unwrap();
+            let (f, run) = world(&db).await;
+            let text = format!("Deploy with\n{CANARY_ASSIGNMENT}\nthen report.");
+            sqlx::query("INSERT INTO follow_ups (run_id, tag, text, from_actor, state, created_at) VALUES (?, 'fu-0123456789ab', ?, ?, 'queued', 'then')")
+                .bind(run)
+                .bind(&text)
+                .bind(word)
+                .execute(db.pool())
+                .await
+                .unwrap();
+            let AtTurnEnd::Claimed(claimed) = f.at_turn_end(&question(run, SESSION)).await.unwrap() else {
+                panic!("{word}: the message was not handed over");
+            };
+            assert_eq!(claimed.follow_up.from, from);
+            let handed = crate::native::hook::block_reason(&claimed.follow_up);
+            let stored: String = sqlx::query_scalar("SELECT text FROM follow_ups WHERE tag = 'fu-0123456789ab'").fetch_one(db.pool()).await.unwrap();
+            assert_eq!(stored, text, "{word}: the stored row is not rewritten");
+            if from == Sender::User {
+                assert!(handed.ends_with(&text), "the user's own words go as written: {handed}");
+            } else {
+                assert!(!handed.contains(CANARY_VALUE), "{handed}");
+                assert!(handed.ends_with(&format!("Deploy with\n{CANARY_REDACTED}\nthen report.")), "{handed}");
+            }
+        }
+    }
+
     /// A turn end that is counted leaves a receipt: its run, the prompt the
     /// hook named, and the time it was counted, written with the count in one
     /// change. One per counted hook: two under one prompt leave two. A turn
