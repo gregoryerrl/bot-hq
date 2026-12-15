@@ -2794,7 +2794,7 @@ impl Runner {
             self.end_run(run).await?;
             return self.finish(op, Some(run), State::Failed, "worktree_in_the_way", what).await;
         }
-        let settings = match launch::write_settings_for_start(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket, local_main, chosen.effort.as_deref()) {
+        let settings = match launch::write_settings_for_start(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket, self.places.data_dir.as_deref(), local_main, chosen.effort.as_deref()) {
             Ok(settings) => settings,
             Err(failed) => {
                 self.end_run(run).await?;
@@ -4696,7 +4696,7 @@ impl Runner {
         }
         let effort: Option<String> = sqlx::query_scalar("SELECT CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload,'$.chosen.effort'), json_extract(payload,'$.selection.effort')) END FROM ops WHERE run_id=? AND kind='start' ORDER BY id DESC LIMIT 1")
             .bind(run.id).fetch_optional(self.db.pool()).await?.flatten();
-        if let Err(failed) = launch::write_settings_for_start(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket, false, effort.as_deref()) {
+        if let Err(failed) = launch::write_settings_for_start(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket, self.places.data_dir.as_deref(), false, effort.as_deref()) {
             return Ok(Some(NotNow { code: "settings_failed", text: format!("the run's settings file could not be written: {failed:#}.") }));
         }
         Ok(None)

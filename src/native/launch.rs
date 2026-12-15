@@ -77,13 +77,29 @@ pub fn settings(local: Option<&Value>, exe: &Path, socket: &Path, run: i64) -> R
 /// Write the run's settings file under `runs_dir` and return its path:
 /// `<runs_dir>/<run>/settings.json`, in a folder of the user's alone. Written
 /// whole, then moved into place, so Claude Code never reads half of it.
-pub fn write_settings(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path) -> Result<PathBuf> {
-    write_settings_for_start(runs_dir, run, local, exe, socket, false, None)
+pub fn write_settings(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path, data_dir: Option<&Path>) -> Result<PathBuf> {
+    write_settings_for_start(runs_dir, run, local, exe, socket, data_dir, false, None)
 }
 
-pub fn write_settings_for_start(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path, local_main: bool, selected_effort: Option<&str>) -> Result<PathBuf> {
-    use std::io::Write;
+/// [`settings`] behind the boundary (#217 C2a): the private files refused to
+/// the task's file tools and the commands Claude Code reads, joined to the
+/// user's own deny rules, and — with bot-hq's data folder known — the step
+/// that unsets private variables before each Bash command, after the user's
+/// own `SessionStart` groups. Written at a start and again before a wake, so
+/// a task started before the boundary gets it at its next wake.
+pub fn guarded_settings(local: Option<&Value>, exe: &Path, socket: &Path, run: i64, data_dir: Option<&Path>) -> Result<Value> {
     let mut made = settings(local, exe, socket, run)?;
+    let all = made.as_object_mut().context("launch settings must be an object")?;
+    if let Err(why) = crate::meeting::external::add_boundary(all, exe, data_dir) {
+        bail!("the local settings' {why}");
+    }
+    Ok(made)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_settings_for_start(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path, data_dir: Option<&Path>, local_main: bool, selected_effort: Option<&str>) -> Result<PathBuf> {
+    use std::io::Write;
+    let mut made = guarded_settings(local, exe, socket, run, data_dir)?;
     if let Some(effort) = selected_effort {
         let env = made.as_object_mut().context("launch settings must be an object")?
             .entry("env").or_insert_with(|| serde_json::json!({}));
@@ -131,6 +147,46 @@ mod tests {
 
     fn socket() -> &'static Path {
         Path::new(if cfg!(windows) { "C:/Users/someone/.bot-hq/.local/native/hook.sock" } else { "/Users/someone/.bot-hq/.local/native/hook.sock" })
+    }
+
+    fn data() -> &'static Path {
+        Path::new(if cfg!(windows) { "C:/Users/someone/.bot-hq" } else { "/Users/someone/.bot-hq" })
+    }
+
+    /// #217 C2a: a task starts behind the boundary — the private files joined
+    /// to the user's own deny rules, the variable step after the user's own
+    /// `SessionStart` groups, everything else of theirs kept — and a
+    /// `permissions` it cannot join is refused, so no task starts on a guess.
+    #[test]
+    fn a_task_starts_behind_the_boundary_beside_the_users_own_rules() {
+        let local = json!({
+            "permissions": {"deny": ["Bash(curl:*)"], "allow": ["Bash(npm test:*)"]},
+            "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "their-step"}]}]},
+        });
+        let made = guarded_settings(Some(&local), exe(), socket(), 4, Some(data())).unwrap();
+        let deny = made["permissions"]["deny"].as_array().unwrap();
+        assert_eq!(deny[0], json!("Bash(curl:*)"), "{made}");
+        for rule in ["Read(//**/.env)", "Read(~/.ssh/**)"] {
+            assert!(deny.contains(&json!(rule)), "{rule}: {made}");
+        }
+        let local_dir = if cfg!(windows) { "//c/Users/someone/.bot-hq/.local" } else { "//Users/someone/.bot-hq/.local" };
+        assert!(deny.contains(&json!(format!("Read({local_dir}/native/*.db)"))), "{made}");
+        assert_eq!(made["permissions"]["allow"], local["permissions"]["allow"]);
+        let start = made["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(start.len(), 2, "{made}");
+        assert_eq!(start[0], local["hooks"]["SessionStart"][0]);
+        assert!(start[1]["hooks"][0]["command"].as_str().unwrap().contains("policy-check private-env-file --data-dir "), "{made}");
+        assert_eq!(made["hooks"]["Stop"], json!([ours(4)]));
+        // Made again from the same file (as before a wake): the same, nothing doubled.
+        assert_eq!(guarded_settings(Some(&local), exe(), socket(), 4, Some(data())).unwrap(), made);
+        // No data folder known: the rules, and no step (it needs the folder).
+        let bare = guarded_settings(None, exe(), socket(), 4, None).unwrap();
+        assert!(bare["permissions"]["deny"].as_array().unwrap().contains(&json!("Read(//**/.env)")));
+        assert!(bare["hooks"].get("SessionStart").is_none(), "{bare}");
+        for strange in [json!({"permissions": []}), json!({"permissions": {"deny": "x"}}), json!({"hooks": {"SessionStart": {}}})] {
+            let refused = guarded_settings(Some(&strange), exe(), socket(), 4, Some(data())).unwrap_err();
+            assert!(format!("{refused:#}").contains("the local settings'"), "{strange}: {refused:#}");
+        }
     }
 
     fn ours(run: i64) -> Value {
@@ -224,10 +280,10 @@ mod tests {
         let runs = dir.path().join("native/runs");
         let local = json!({"enabledPlugins": {"a@b": true}});
 
-        let file = write_settings(&runs, 7, Some(&local), exe(), socket()).unwrap();
+        let file = write_settings(&runs, 7, Some(&local), exe(), socket(), Some(data())).unwrap();
         assert_eq!(file, runs.join("7").join("settings.json"));
         let read: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(read, settings(Some(&local), exe(), socket(), 7).unwrap());
+        assert_eq!(read, guarded_settings(Some(&local), exe(), socket(), 7, Some(data())).unwrap());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -237,16 +293,16 @@ mod tests {
         }
 
         // Before a wake, with what the user's file says now.
-        let file_again = write_settings(&runs, 7, None, exe(), socket()).unwrap();
+        let file_again = write_settings(&runs, 7, None, exe(), socket(), Some(data())).unwrap();
         assert_eq!(file_again, file);
         let read: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(read, settings(None, exe(), socket(), 7).unwrap());
+        assert_eq!(read, guarded_settings(None, exe(), socket(), 7, Some(data())).unwrap());
         // Nothing but the file is left in the run's folder.
         let names: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, ["settings.json"]);
 
         // A file that cannot be made says so and leaves the earlier one.
-        assert!(write_settings(&runs, 7, Some(&json!({"hooks": 5})), exe(), socket()).is_err());
+        assert!(write_settings(&runs, 7, Some(&json!({"hooks": 5})), exe(), socket(), Some(data())).is_err());
         let still: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(still, read);
     }

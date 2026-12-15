@@ -229,6 +229,20 @@ pub fn redact_json(value: &Value) -> std::borrow::Cow<'_, Value> {
     crate::policy::secret_scan::redact_json(value)
 }
 
+/// The boundary (#217 C2a, `policy::boundary`) added to a Claude Code
+/// settings object, here so that the native area, whose border keeps the
+/// policy module out of reach, starts a task behind it: the private files as
+/// `Read(…)` deny rules joined to the user's own, and — when bot-hq's data
+/// folder is known, for the step's `--data-dir` — the `SessionStart` step
+/// that unsets private variables before each Bash command, after the user's
+/// own groups. A shape Claude Code does not document is refused, never
+/// replaced: the caller does not start on a guess.
+pub fn add_boundary(settings: &mut serde_json::Map<String, Value>, exe: &std::path::Path, data_dir: Option<&std::path::Path>) -> std::result::Result<(), String> {
+    use crate::policy::boundary;
+    let rules = boundary::read_deny_rules(data_dir);
+    boundary::merge_into(settings, &rules, data_dir.map(|data| boundary::env_scrub_group(exe, data)))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
