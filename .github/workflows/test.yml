@@ -56,6 +56,10 @@ concurrency:
 
 jobs:
   unix:
+    # A hung test must fail the job, not hold a runner for the six-hour
+    # default. From the jobs' durations in 29 runs (December 3-14, 2026):
+    # ubuntu at most 18.4 min green (36.9 on one red run), macOS at most 43.2.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 50 || 40 }}
     strategy:
       fail-fast: false
       matrix:
@@ -109,6 +113,8 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    # At most 24.5 min in the same 29 runs; see the unix job.
+    timeout-minutes: 40
     # REQUIRED since 1.0.5. It was advisory (continue-on-error) from 1.0.1
     # because every main run named the same failures: five ConPTY-bound
     # terminal tests (ConPTY never delivers EOF, so the PTY death path cannot
