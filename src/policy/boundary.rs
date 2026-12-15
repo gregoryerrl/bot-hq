@@ -182,12 +182,16 @@ pub fn env_file_line(exe: &Path, data_dir: &Path) -> String {
 }
 
 /// The `SessionStart` hook group (no matcher: startup, resume, clear and
-/// compact) that appends [`env_file_line`] to `$CLAUDE_ENV_FILE`.
+/// compact) that appends [`env_file_line`] to `$CLAUDE_ENV_FILE`. Both paths
+/// are single-quoted words (EYES `ba566b12`): inside double quotes a `$`, a
+/// backquote or a `"` in a path would be expanded or end the word, and the
+/// step would run another program, or none, with nothing said. The native
+/// task's turn-end hook is quoted the same way (`native::launch`).
 pub fn env_scrub_group(exe: &Path, data_dir: &Path) -> Value {
     let command = format!(
-        "\"{}\" policy-check private-env-file --data-dir \"{}\"",
-        exe.display(),
-        data_dir.display()
+        "{} policy-check private-env-file --data-dir {}",
+        sh_quote(&exe.to_string_lossy()),
+        sh_quote(&data_dir.to_string_lossy())
     );
     json!({ "hooks": [{ "type": "command", "command": command }] })
 }
@@ -319,7 +323,7 @@ mod tests {
         );
         let group = env_scrub_group(Path::new("/Apps/bot-hq"), Path::new("/Users/u/.bot-hq"));
         assert!(group.get("matcher").is_none(), "every source: startup, resume, clear, compact");
-        assert_eq!(group["hooks"][0]["command"], "\"/Apps/bot-hq\" policy-check private-env-file --data-dir \"/Users/u/.bot-hq\"");
+        assert_eq!(group["hooks"][0]["command"], "'/Apps/bot-hq' policy-check private-env-file --data-dir '/Users/u/.bot-hq'");
     }
 
     /// The line, sourced by a real shell, unsets what the program prints and
@@ -356,6 +360,60 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!((String::from_utf8_lossy(&out.stdout).as_ref(), out.stderr.is_empty()), ("still", true));
+    }
+
+    /// EYES `ba566b12`, end to end: paths holding every character a shell
+    /// would act on reach the program as they are, both from the hook's
+    /// command and from the line it arms, and the canary is gone only because
+    /// the program was asked (its argument record proves the call).
+    #[cfg(unix)]
+    #[test]
+    fn paths_with_shell_characters_reach_the_program_unchanged_and_the_scrub_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let odd = "a $HOME `echo x` \"q\" 'it' ; | & * ? ~ (b)";
+        let place = root.path().join(odd);
+        std::fs::create_dir_all(&place).unwrap();
+        let exe = place.join("bot-hq");
+        let data = place.join("data $USER");
+        let record = root.path().join("calls");
+        // The stand-in records each call's arguments, one per line; asked for
+        // the names it prints one; asked to arm, it appends the real line.
+        let armed = env_file_line(&exe, &data);
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {rec}; done; printf -- '--\\n' >> {rec}\ncase \"$2\" in\n  private-env-names) printf 'CANARY_C_TOKEN\\n' ;;\n  private-env-file) printf '%s' {line} >> \"$CLAUDE_ENV_FILE\" ;;\nesac\n",
+                rec = sh_quote(&record.to_string_lossy()),
+                line = sh_quote(&armed),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env_file = root.path().join("env file.sh");
+        let group = env_scrub_group(&exe, &data);
+        let hook = group["hooks"][0]["command"].as_str().unwrap();
+        let ran = std::process::Command::new("/bin/sh").arg("-c").arg(hook).env("CLAUDE_ENV_FILE", &env_file).output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        assert_eq!(std::fs::read_to_string(&env_file).unwrap(), armed, "the hook armed the file with the exact line");
+        let data_text = data.to_string_lossy().into_owned();
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), format!("policy-check\nprivate-env-file\n--data-dir\n{data_text}\n--\n"));
+        std::fs::remove_file(&record).unwrap();
+        for shell in ["/bin/sh", "/bin/zsh", "/bin/bash"] {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            let out = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(format!(". {}; printf '%s' \"${{CANARY_C_TOKEN-gone}}\"", sh_quote(&env_file.to_string_lossy())))
+                .env("CANARY_C_TOKEN", "canary-value-0203")
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "gone", "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+            let calls = std::fs::read_to_string(&record).unwrap();
+            assert_eq!(calls, format!("policy-check\nprivate-env-names\n--data-dir\n{data_text}\n--\n"), "{shell}: the program was asked, with the path as it is");
+            std::fs::remove_file(&record).unwrap();
+        }
     }
 
     #[test]
