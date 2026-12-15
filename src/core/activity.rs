@@ -321,20 +321,50 @@ impl ActivityTracker {
     /// makes the latch silent until the interrupt settles. Locked by
     /// `stop_settles_to_paused_not_idle`.
     pub fn set_paused(&self, paused: bool) {
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if paused { self.pause_generation.fetch_add(1, Ordering::AcqRel); }
-        self.paused.store(paused, Ordering::Release);
-        if !paused {
-            // Under the same lock as the latch, so a stop decided against a
-            // Pause can never land after the Resume that ended it.
-            let (continued, failed) = crate::agents::spawn::continue_groups(&self.session_id);
-            if continued + failed > 0 {
-                tracing::info!(session_id = %self.session_id, continued, failed, "resume: continued the processes a Pause stopped");
-            }
-            g.pause_stop_pending = false;
-            self.respawn_fenced.store(false, Ordering::Release);
+        if paused {
+            self.latch_pause();
+        } else {
+            let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            self.release_locked(&mut g);
+            self.recompute_locked(&mut g, false);
         }
+    }
+
+    /// [`set_paused`](Self::set_paused)`(true)`, returning the new Pause's
+    /// generation — read under the same lock, so it is THIS Pause's (#216,
+    /// EYES 8ab2bcc6: the escalation's ticket).
+    pub fn latch_pause(&self) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let generation = self.pause_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.paused.store(true, Ordering::Release);
         self.recompute_locked(&mut g, false);
+        generation
+    }
+
+    /// A user message superseded the Pause of `generation`: clear the cancel
+    /// and the latch — unless a newer Pause replaced it meanwhile, which is
+    /// left as it stands (EYES 8ab2bcc6). Returns whether it released.
+    pub fn release_pause_of(&self, generation: u64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if self.pause_generation.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        g.cancelling = false;
+        self.release_locked(&mut g);
+        self.recompute_locked(&mut g, false);
+        true
+    }
+
+    fn release_locked(&self, g: &mut Inner) {
+        self.paused.store(false, Ordering::Release);
+        // Under the same lock as the latch, so a stop decided against a
+        // Pause can never land after the Resume that ended it.
+        let (continued, failed) = crate::agents::spawn::continue_groups(&self.session_id);
+        if continued + failed > 0 {
+            tracing::info!(session_id = %self.session_id, continued, failed, "resume: continued the processes a Pause stopped");
+        }
+        g.pause_stop_pending = false;
+        self.respawn_fenced.store(false, Ordering::Release);
     }
 
     /// **The process-level Pause** (#216, EYES 84548bd0). Stops — `SIGSTOP`
@@ -847,7 +877,8 @@ mod tests {
         drop((first, late));
     }
 
-    /// EYES 89e0f230: an older Pause's settling cannot settle a newer one.
+    /// EYES 89e0f230, 8ab2bcc6: an older Pause can neither settle nor release
+    /// a newer one.
     #[test]
     fn an_older_pause_cannot_settle_a_newer_one() {
         let t = ActivityTracker::new("s-gen", Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into()]);
@@ -861,8 +892,12 @@ mod tests {
         t.set_paused(true);
         t.end_pause_stop(older);
         assert!(t.is_cancelling(), "the newer Pause's stop is still owed");
+        // Nor can an older Pause's supersede release the newer one (8ab2bcc6).
+        assert!(!t.release_pause_of(older));
+        assert!(t.is_paused() && t.is_cancelling());
         t.end_pause_stop(t.pause_generation());
         assert!(!t.is_cancelling(), "settled by its own");
+        assert!(t.release_pause_of(t.pause_generation()) && !t.is_paused());
     }
 
     #[test]

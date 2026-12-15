@@ -54,12 +54,39 @@ pub enum CancelOutcome {
     /// timeout), THEN runs `interrupt_then_escalate` so the working tree isn't left
     /// half-written. `Cancelling` is already set, so the UI shows "Cancelling…"
     /// for the whole window.
-    Deferred(Arc<std::sync::atomic::AtomicBool>),
+    Deferred(Arc<std::sync::atomic::AtomicBool>, PauseTicket),
     /// The common path: the caller spawns a detached task that runs
     /// `interrupt_then_escalate` — a `control_request` interrupt (abort the turn,
     /// keep the process: warm cache, no respawn) with a ~2s SIGKILL fallback.
     /// `Cancelling` is already set.
-    Interrupting,
+    Interrupting(PauseTicket),
+}
+
+/// The Pause a cancel latched, taken with the latch under the sessions lock
+/// (#216, EYES 8ab2bcc6): its generation and the runtimes it is about —
+/// `(slug, incarnation id)`. Its escalation acts only while that Pause
+/// stands, and only on those runtimes: a worker that starts after a Resume,
+/// a newer Pause or a replacement runtime does nothing to them.
+#[derive(Clone, Debug)]
+pub struct PauseTicket {
+    generation: u64,
+    runtimes: Vec<(String, String)>,
+}
+
+impl PauseTicket {
+    fn of(handle: &SessionHandle, generation: u64) -> Self {
+        let runtimes = handle.agents().map(|a| (a.slug.clone(), a.handle.incarnation().id().to_string())).collect();
+        Self { generation, runtimes }
+    }
+
+    fn owns(&self, agent: &SessionAgent) -> bool {
+        self.runtimes.iter().any(|(slug, id)| *slug == agent.slug && id == agent.handle.incarnation().id())
+    }
+
+    /// Does the Pause of this ticket still stand in `handle`?
+    fn stands(&self, handle: &SessionHandle) -> bool {
+        handle.activity.is_paused() && handle.activity.pause_generation() == self.generation
+    }
 }
 
 /// How long a cancel waits for an in-flight atomic op (git commit / push /
@@ -982,7 +1009,7 @@ impl AppState {
             // would settle at the mark.
             handle.activity.begin_pause_stop();
             handle.activity.set_cancelling(true);
-            handle.activity.set_paused(true);
+            let ticket = PauseTicket::of(handle, handle.activity.latch_pause());
             // Only timestamp the request here. Cancellation still flows
             // through interrupt_at after the existing atomic-tool deferral.
             for agent in handle.agents() { agent.handle.incarnation().note_command_pause(); }
@@ -1004,10 +1031,11 @@ impl AppState {
                 .store(false, Ordering::Release);
             // HANDS mid an atomic op (git commit/push/migration)? Defer: hand the
             // shared flag to the caller to poll, and do NOT kill yet.
-            handle
+            let atomic = handle
                 .in_atomic_tool
                 .load(Ordering::Acquire)
-                .then(|| Arc::clone(&handle.in_atomic_tool))
+                .then(|| Arc::clone(&handle.in_atomic_tool));
+            (atomic, ticket)
         };
         // Outside the `sessions` lock: `notify_ring_pause` takes the bridge's
         // own, and holding two is how a lock-order hazard starts. (The one
@@ -1016,11 +1044,11 @@ impl AppState {
         // split by a respawn — it says so at its `break sessions`.)
         self.bridge.notify_ring_pause(session_id).await;
         match deferred {
-            Some(flag) => {
+            (Some(flag), ticket) => {
                 tracing::info!(session_id, "cancel: deferring interrupt — mid atomic tool");
-                Ok(CancelOutcome::Deferred(flag))
+                Ok(CancelOutcome::Deferred(flag, ticket))
             }
-            None => Ok(CancelOutcome::Interrupting),
+            (None, ticket) => Ok(CancelOutcome::Interrupting(ticket)),
         }
     }
 
@@ -1114,38 +1142,33 @@ impl AppState {
             .is_some_and(|h| h.booting.load(Ordering::Acquire));
         let outcome = self.cancel_session_turn_inner(session_id, control).await?;
         let paused = !matches!(outcome, CancelOutcome::Done);
-        if let Some(snap) = snapshot.as_ref() {
-            tracing::info!(session_id, ?snap, booting, "cancel: what the turn was doing at the press");
-            crate::core::post_system_notice(
-                &self.storage,
-                Some(&self.bridge),
-                session_id,
-                MessageKind::SystemNotice,
-                pause_notice(snap, booting),
-                None,
-            )
-            .await;
-        }
+        // The escalation is scheduled FIRST, then the press is said: a busy
+        // database delays the notice, never the interrupt (#216, EYES
+        // 8ab2bcc6).
         match outcome {
             CancelOutcome::Done => {}
-            CancelOutcome::Interrupting => {
+            CancelOutcome::Interrupting(ticket) => {
                 // The common path: interrupt every agent and drive the ~2s
                 // SIGKILL escalation off-thread. Detached so this returns at
                 // once. An `Arc<Self>` (not `&self`) so the task can re-acquire
                 // `sessions` without holding it across the wait.
                 let this = Arc::clone(self);
                 let sid = session_id.to_string();
+                let pressed_at = pressed_at.clone();
+                let snapshot = snapshot.clone();
                 tokio::spawn(async move {
-                    this.interrupt_then_escalate(&sid, &pressed_at, 0, false, snapshot).await;
+                    this.interrupt_then_escalate(&sid, &pressed_at, 0, false, snapshot, ticket).await;
                 });
             }
-            CancelOutcome::Deferred(flag) => {
+            CancelOutcome::Deferred(flag, ticket) => {
                 // An edit-capable participant is mid an atomic op. Poll the flag
                 // lock-free until it clears, THEN interrupt+escalate — with a
                 // hard cap so a hung op still gets cancelled (the SIGKILL
                 // fallback reaps it). Detached, like the common path.
                 let this = Arc::clone(self);
                 let sid = session_id.to_string();
+                let pressed_at = pressed_at.clone();
+                let snapshot = snapshot.clone();
                 tokio::spawn(async move {
                     let (deferred_ms, capped) =
                         await_atomic_op_or_cap(&flag, ATOMIC_OP_DEFERRAL_CAP).await;
@@ -1158,10 +1181,22 @@ impl AppState {
                     // Recorded because this window is the leading candidate for
                     // "Stop kept working": it delays the interrupt by up to the
                     // cap before anything is even sent.
-                    this.interrupt_then_escalate(&sid, &pressed_at, deferred_ms, capped, snapshot)
+                    this.interrupt_then_escalate(&sid, &pressed_at, deferred_ms, capped, snapshot, ticket)
                         .await;
                 });
             }
+        }
+        if let Some(snap) = snapshot.as_ref() {
+            tracing::info!(session_id, ?snap, booting, "cancel: what the turn was doing at the press");
+            crate::core::post_system_notice(
+                &self.storage,
+                Some(&self.bridge),
+                session_id,
+                MessageKind::SystemNotice,
+                pause_notice(snap, booting),
+                None,
+            )
+            .await;
         }
         Ok(paused)
     }
@@ -1196,21 +1231,23 @@ impl AppState {
         deferral_capped: bool,
         // Read at the press, before this interrupt (feedback #44(2)).
         snapshot: Option<crate::storage::PressSnapshot>,
+        // THIS Pause and the runtimes it is about, taken with the latch: the
+        // only ones it may interrupt, stop, end or release (EYES 89e0f230,
+        // 8ab2bcc6) — not a resumed session's, not a newer Pause's, not a
+        // replacement runtime.
+        ticket: PauseTicket,
     ) {
         let entered = std::time::Instant::now();
-        let (activity, cancel_superseded, hands_queued, eyes_queued, generation, interrupted) = {
+        let generation = ticket.generation;
+        let (activity, cancel_superseded, hands_queued, eyes_queued) = {
             let sessions = self.sessions.lock().await;
             let Some(handle) = sessions.get(session_id) else {
                 return; // session gone → nothing to cancel
             };
-            // THIS Pause and the runtimes it interrupts: the only ones its
-            // kill may end (EYES 89e0f230) — not a resumed session's, not a
-            // newer Pause's, not a replacement runtime.
-            let generation = handle.activity.pause_generation();
-            let interrupted: Vec<(String, String)> = handle
-                .agents()
-                .map(|a| (a.slug.clone(), a.handle.incarnation().id().to_string()))
-                .collect();
+            if !ticket.stands(handle) {
+                tracing::info!(session_id, "cancel: the Pause was resumed or replaced before its escalation began — nothing done");
+                return;
+            }
             // Participants that CANNOT edit files go first (side-effect-safe), then
             // the ones that can —
             // mirrors end_paused_runtimes. `interrupt` is best-effort (&self try_send);
@@ -1228,7 +1265,7 @@ impl AppState {
             // executor would have been interrupted first, mid-tool. `None` =
             // this session has no non-mutating peer.
             let mut eyes_queued: Option<bool> = None;
-            for agent in handle.agents().filter(|a| !a.edits_files()) {
+            for agent in handle.agents().filter(|a| !a.edits_files() && ticket.owns(a)) {
                 let queued = agent.interrupt("cancel");
                 if !queued {
                     tracing::warn!(session_id, slug = %agent.slug, "cancel: peer interrupt was NOT queued");
@@ -1237,7 +1274,7 @@ impl AppState {
             }
             let hands_queued = handle
                 .hands()
-                .is_some_and(|h| h.interrupt("cancel"));
+                .is_some_and(|h| ticket.owns(h) && h.interrupt("cancel"));
             if !hands_queued {
                 tracing::warn!(session_id, "cancel: HANDS interrupt was NOT queued");
             }
@@ -1246,8 +1283,6 @@ impl AppState {
                 Arc::clone(&handle.cancel_superseded),
                 hands_queued,
                 eyes_queued,
-                generation,
-                interrupted,
             )
         };
 
@@ -1272,7 +1307,7 @@ impl AppState {
         //   `PAUSE_EXIT_CONFIRMATION`; one that does not come is said.
         let stopped = activity.stop_unguarded();
         let killed = if matches!(outcome, EscalationOutcome::Sigkill) {
-            self.end_paused_runtimes(session_id, generation, &interrupted).await
+            self.end_paused_runtimes(session_id, &ticket).await
         } else {
             Vec::new()
         };
@@ -1392,10 +1427,11 @@ impl AppState {
                 // landing in Paused after their message would re-halt the session
                 // they just woke). `broadcast` also clears it; this covers the
                 // escalation racing ahead of that clear.
-                activity.set_cancelling(false);
-                activity.set_paused(false);
+                // Only THIS Pause's: a newer one since stands (EYES 8ab2bcc6).
+                let released = activity.release_pause_of(generation);
                 tracing::info!(
                     session_id,
+                    released,
                     "cancel: superseded by a user message — skipping SIGKILL fallback"
                 );
             }
@@ -1415,7 +1451,7 @@ impl AppState {
     /// The kill half of a cancel (the SIGKILL fallback of
     /// [`interrupt_then_escalate`](Self::interrupt_then_escalate) when a turn
     /// does not honour the interrupt in time). Re-acquires `sessions` and
-    /// ends ONLY the runtimes the Pause of `generation` interrupted
+    /// ends ONLY the runtimes the Pause of `ticket` interrupted
     /// (`(slug, incarnation id)`), and only while that Pause stands (EYES
     /// 89e0f230): a Resume, a newer Pause or a replacement runtime between
     /// the interrupt and now is left alone. Agents that cannot edit files go
@@ -1426,21 +1462,17 @@ impl AppState {
     async fn end_paused_runtimes(
         &self,
         session_id: &str,
-        generation: u64,
-        interrupted: &[(String, String)],
+        ticket: &PauseTicket,
     ) -> Vec<(String, crate::agents::spawn::StopControl)> {
         let mut sessions = self.sessions.lock().await;
         let Some(handle) = sessions.get_mut(session_id) else { return Vec::new() };
-        if !handle.activity.is_paused() || handle.activity.pause_generation() != generation {
+        if !ticket.stands(handle) {
             tracing::info!(session_id, "cancel: the Pause was resumed or replaced before its kill — nothing ended");
             return Vec::new();
         }
-        let owned = |a: &SessionAgent| {
-            interrupted.iter().any(|(slug, id)| *slug == a.slug && id == a.handle.incarnation().id())
-        };
         let mut ended = Vec::new();
         for edits in [false, true] {
-            for agent in handle.agents_mut().filter(|a| a.edits_files() == edits && owned(a)) {
+            for agent in handle.agents_mut().filter(|a| a.edits_files() == edits && ticket.owns(a)) {
                 let end = agent.handle.stop_control();
                 end.kill();
                 ended.push((agent.slug.clone(), end));
@@ -3279,6 +3311,14 @@ mod tests {
     // Live session tests require RUN_LIVE_TESTS=1 (subprocesses spawn).
     // We unit-test the static pieces here.
 
+    /// The ticket of the Pause standing in `session_id` now (tests that drive
+    /// the escalation directly latch the Pause themselves).
+    async fn ticket(state: &AppState, session_id: &str) -> PauseTicket {
+        let sessions = state.sessions.lock().await;
+        let handle = &sessions[session_id];
+        PauseTicket::of(handle, handle.activity.pause_generation())
+    }
+
     /// An `AppState` with one stub session `s1` live in it, no subprocesses.
     async fn state_with_stub() -> (AppState, Storage, tempfile::TempDir) {
         let storage = Storage::memory().await.unwrap();
@@ -3400,8 +3440,10 @@ mod tests {
     #[tokio::test]
     async fn a_stop_records_the_press_snapshot() {
         let (state, storage, _tmp) = state_with_stub().await;
+        state.sessions.lock().await["s1"].activity.set_paused(true);
+        let t = ticket(&state, "s1").await;
         state
-            .interrupt_then_escalate("s1", "2026-09-25T03:00:00Z", 0, false, Some(snapshot(1, Some("Bash"))))
+            .interrupt_then_escalate("s1", "2026-09-25T03:00:00Z", 0, false, Some(snapshot(1, Some("Bash"))), t)
             .await;
         let rows = storage.list_cancel_events(Some("s1")).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -3444,7 +3486,8 @@ mod tests {
         let ticks = || std::fs::read_to_string(&out).map(|s| s.lines().count()).unwrap_or(0);
         activity.set_cancelling(true);
         activity.set_paused(true);
-        state.interrupt_then_escalate(&sid, "2026-12-15T10:00:00Z", 0, false, None).await;
+        let t = ticket(&state, &sid).await;
+        state.interrupt_then_escalate(&sid, "2026-12-15T10:00:00Z", 0, false, None, t).await;
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let at = ticks();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -3483,10 +3526,13 @@ mod tests {
         let cancel = body.find(".cancel_session_turn_inner(").expect("the cancel starts");
         assert!(read < cancel, "the snapshot must be read before the cancel begins");
         assert_eq!(
-            body.matches(", snapshot)").count(),
+            body.matches(", snapshot, ticket)").count(),
             2,
-            "both escalation paths carry the snapshot into the record"
+            "both escalation paths carry the snapshot into the record, and the Pause's ticket"
         );
+        let spawned = body.rfind("tokio::spawn(").expect("the escalation is detached");
+        let said = body.find("post_system_notice(").expect("the press is said");
+        assert!(spawned < said, "the escalation is scheduled before the press notice awaits the database (EYES 8ab2bcc6)");
         assert!(
             body.contains("h.booting.load(") && body.contains("pause_notice(snap, booting)"),
             "the Pause row is worded from the session's own boot flag"
@@ -4106,7 +4152,8 @@ mod tests {
                     a.stray_ended("hands", 3);
                 });
             }
-            state.interrupt_then_escalate("s1", "2026-12-15T10:00:00Z", 0, false, None).await;
+            let t = ticket(&state, "s1").await;
+            state.interrupt_then_escalate("s1", "2026-12-15T10:00:00Z", 0, false, None, t).await;
             let rows = storage.list_cancel_events(Some("s1")).await.unwrap();
             assert_eq!(rows[0].outcome, if ends { "honored" } else { "sigkill" }, "ends={ends}");
             assert!(!activity.is_cancelling() || !ends, "settled once the stray ended");
@@ -4151,10 +4198,11 @@ mod tests {
         // Someone else holds the database's writer.
         let mut writer = storage.pool().acquire().await.unwrap();
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+        let t = ticket(&state, &sid).await;
         let task = tokio::spawn({
             let state = Arc::clone(&state);
             let sid = sid.clone();
-            async move { state.interrupt_then_escalate(&sid, "2026-12-15T10:00:00Z", 0, false, None).await }
+            async move { state.interrupt_then_escalate(&sid, "2026-12-15T10:00:00Z", 0, false, None, t).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let at = ticks();
@@ -4205,10 +4253,11 @@ mod tests {
             activity.set_paused(true);
             let mut writer = storage.pool().acquire().await.unwrap();
             sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+            let t = ticket(&state, &sid).await;
             let task = tokio::spawn({
                 let state = Arc::clone(&state);
                 let sid = sid.clone();
-                async move { state.interrupt_then_escalate(&sid, "2026-12-15T10:00:00Z", 0, false, None).await }
+                async move { state.interrupt_then_escalate(&sid, "2026-12-15T10:00:00Z", 0, false, None, t).await }
             });
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             match case {
@@ -4253,6 +4302,76 @@ mod tests {
             }
             let rows = storage.messages_for_session(&sid, None).await.unwrap();
             assert!(!rows.iter().any(|m| m.content.contains("could not confirm")), "{case}");
+            activity.set_paused(false);
+        }
+    }
+
+    /// #216 (EYES 8ab2bcc6), through the PUBLIC Pause path: with the
+    /// database's writer held by someone else, the interrupt still goes out
+    /// at once — the press notice waits, not the stop; and a worker deferred
+    /// by an atomic operation, starting after a Resume or a newer Pause,
+    /// interrupts, ends, records and releases nothing of them.
+    #[tokio::test]
+    async fn the_public_pause_interrupts_before_its_notice_and_an_old_worker_touches_nothing_newer() {
+        for case in ["writer", "resumed", "newer"] {
+            let sid = format!("s-public-pause-{case}-{}", std::process::id());
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Storage::open(&dir.path().join("t.db")).await.unwrap();
+            storage.create_session(&sid, "t", None).await.unwrap();
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            let server = crate::signaling::start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+            let state = Arc::new(AppState::new(crate::paths::Paths::for_data_dir(dir.path().to_path_buf()), storage.clone(), server).await);
+            let (mut handle, _stdin) = crate::core::session::stub_session_for_tests(&sid, &bridge).await;
+            let (ctx, mut crx) = tokio::sync::mpsc::channel(4);
+            let (ktx, mut krx) = tokio::sync::oneshot::channel();
+            let (itx, _irx) = tokio::sync::mpsc::channel(4);
+            let (_etx, erx) = tokio::sync::mpsc::channel(1);
+            handle.participants[0].handle = crate::agents::AgentHandle::from_parts("hands".into(), sid.as_str(), erx, itx, ctx, ktx);
+            // hands is mid-turn: the press has a snapshot, so a notice to write.
+            let liveness = crate::core::watchdog::AgentLiveness::new();
+            liveness.turn_opened();
+            handle.liveness = vec![("hands".into(), Arc::downgrade(&liveness))];
+            let activity = Arc::clone(&handle.activity);
+            let atomic = Arc::clone(&handle.in_atomic_tool);
+            state.sessions.lock().await.insert(sid.clone(), handle);
+            activity.set_busy_slug("hands", true);
+            if case == "writer" {
+                let mut writer = storage.pool().acquire().await.unwrap();
+                sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+                let press = tokio::spawn({
+                    let state = Arc::clone(&state);
+                    let sid = sid.clone();
+                    async move { state.cancel_and_escalate(&sid, "2026-12-15T11:00:00Z".into()).await }
+                });
+                let interrupt = tokio::time::timeout(std::time::Duration::from_secs(1), crx.recv()).await;
+                assert!(matches!(interrupt, Ok(Some(_))), "interrupted while the writer is held");
+                assert!(!press.is_finished(), "the press notice is what waits");
+                activity.set_busy_slug("hands", false);
+                sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+                drop(writer);
+                tokio::time::timeout(std::time::Duration::from_secs(10), press).await.expect("bounded").unwrap().unwrap();
+                activity.set_paused(false);
+                continue;
+            }
+            atomic.store(true, Ordering::Release);
+            state.cancel_and_escalate(&sid, "2026-12-15T11:00:00Z".into()).await.unwrap();
+            activity.set_paused(false);
+            if case == "newer" {
+                activity.begin_pause_stop();
+                activity.set_cancelling(true);
+                activity.set_paused(true);
+            }
+            atomic.store(false, Ordering::Release);
+            tokio::time::sleep(INTERRUPT_ESCALATION + std::time::Duration::from_millis(600)).await;
+            assert!(crx.try_recv().is_err(), "{case}: the old worker interrupts nothing");
+            assert!(krx.try_recv().is_err(), "{case}: and ends nothing");
+            assert!(storage.list_cancel_events(Some(&sid)).await.unwrap().is_empty(), "{case}: nor records an escalation");
+            if case == "newer" {
+                assert!(activity.is_paused(), "the newer Pause stands");
+                activity.set_busy_slug("hands", false);
+                assert!(activity.is_cancelling(), "its own stop is still owed");
+            }
             activity.set_paused(false);
         }
     }
