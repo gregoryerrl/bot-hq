@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 
 // The composer registers a drag-drop listener through the Tauri webview API on
@@ -11,6 +11,7 @@ vi.mock("@tauri-apps/api/webview", () => ({
 }));
 import { useChatStore } from "../stores/chat";
 import { ChatInput } from "./ChatInput";
+import * as activityModule from "../stores/activity";
 
 const DRAFT_KEY = "bothq:draft:s-test1234";
 
@@ -756,6 +757,27 @@ describe("ChatInput paused bar", () => {
     ).toBeInTheDocument();
     // The Stop button belongs to the locked states, not paused.
     expect(screen.queryByRole("button", { name: "Pause" })).toBeNull();
+  });
+
+  it("says a turn is still stopping, or an exit unconfirmed, while paused (#216 A4)", () => {
+    const { useActivityStore } = activityModule;
+    const set = (detail: "at_rest" | "turn_in_flight" | "exit_unconfirmed") =>
+      act(() => useActivityStore.getState().setActivity("s-pause", "paused", {}, detail));
+    set("turn_in_flight");
+    const { rerender } = render(
+      <ChatInput sessionId="s-pause" activity="paused" onSend={() => {}} onResume={() => {}} />,
+    );
+    expect(screen.getByText(/a turn is still stopping/)).toBeInTheDocument();
+    set("exit_unconfirmed");
+    rerender(<ChatInput sessionId="s-pause" activity="paused" onSend={() => {}} onResume={() => {}} />);
+    expect(screen.getByText(/was not seen to exit/)).toBeInTheDocument();
+    set("at_rest");
+    rerender(<ChatInput sessionId="s-pause" activity="paused" onSend={() => {}} onResume={() => {}} />);
+    expect(screen.getByText(/agents halted/)).toBeInTheDocument();
+    expect(screen.queryByText(/still stopping/)).toBeNull();
+    // Leaving paused drops the detail.
+    act(() => useActivityStore.getState().setActivity("s-pause", "idle", {}, "turn_in_flight"));
+    expect(useActivityStore.getState().pauseDetailBySession["s-pause"]).toBeUndefined();
   });
 
   it("calls onResume and latches Resuming… until activity leaves paused", async () => {

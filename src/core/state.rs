@@ -1329,6 +1329,11 @@ impl AppState {
             }
         }
         let stop_window_ms = deferred_ms + entered.elapsed().as_millis() as u64;
+        // An end not confirmed in time leaves the session paused but not at
+        // rest (#216 A4): the readers and the window say so until Resume.
+        if !unconfirmed.is_empty() {
+            activity.mark_exit_unconfirmed(generation);
+        }
         activity.end_pause_stop(generation);
         if !stopped.is_empty() {
             tracing::info!(session_id, ?stopped, window_ms = stop_window_ms, "pause: unguarded runtimes stopped at the process");

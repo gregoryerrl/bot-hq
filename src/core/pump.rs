@@ -1404,6 +1404,9 @@ pub async fn pump_agent(
     let mut stray_seq: u64 = 0;
     let mut stray_open: Option<u64> = None;
     let mut stray_paused_stop = false;
+    // #216 A4: whether this turn's model call while paused was already told
+    // (one notice per turn); cleared at every turn end.
+    let mut paused_usage_told = false;
     // How many background tasks (agents, shells) this participant's process has
     // RUNNING, by claude-code's own count (`AgentEvent::BackgroundTasks`). While
     // it is non-zero, D3 does not stop a stray turn: claude-code's interrupt
@@ -1543,6 +1546,57 @@ pub async fn pump_agent(
         // crossing a context-row threshold inside the turn writes the due file
         // the `handoff-due` hook reads on every tool call. State, not speech.
         if let AgentEvent::AssistantUsage { used_tokens } = event {
+            // #216 A4 (EYES, A2 review): a model call is a turn in flight even
+            // when it says nothing — a thinking-only call opens a stray turn
+            // like its first text would, and while paused it is asked stopped.
+            // No deal is pending: one with a turn dealt and not yet bound is
+            // that turn's own call.
+            if let Some(activity) = &cfg.activity {
+                let live = cfg.turn_epoch.as_ref().map(|c| c.load(Ordering::Acquire)).unwrap_or(0);
+                let undealt = live == 0 || last_completed_epoch == Some(live);
+                if turn_epoch.is_none() && !cfg.is_booting() && undealt {
+                    if stray_open.is_none() {
+                        stray_seq += 1;
+                        stray_open = Some(stray_seq);
+                        stray_paused_stop = false;
+                        activity.stray_started(&cfg.slug, stray_seq);
+                    }
+                    if let (Some(stray), Some(bridge)) = (stray_open, &cfg.bridge) {
+                        if !stray_paused_stop && activity.is_paused() {
+                            stray_paused_stop = true;
+                            tracing::info!(agent = %cfg.slug, stray, "a self-started model call while paused: asking its stop");
+                            bridge.notify_paused_stray_turn(&cfg.session_id, &cfg.slug, live, stray, &cfg.incarnation);
+                        }
+                    }
+                }
+                // The rule's own evidence: a model call while the Pause is in
+                // effect. Recorded for the readers; told once per turn.
+                let at = crate::storage::now_utc();
+                if activity.note_usage(&cfg.slug, at.clone(), "arrival") && !std::mem::replace(&mut paused_usage_told, true) {
+                    warn!(agent = %cfg.slug, %at, "a model call while the session was paused");
+                    if let Some(bridge) = &cfg.bridge {
+                        bridge.notify_paused_usage(&cfg.session_id, &cfg.slug, &at, "arrival");
+                    }
+                    if crate::core::post_system_notice(
+                        &storage,
+                        cfg.bridge.as_deref(),
+                        &cfg.session_id,
+                        MessageKind::SystemNotice,
+                        format!(
+                            "[System: {} made a model call at {at} (its arrival time) while the session was \
+                             paused — a Pause should allow none. bot-hq asked its turn stopped; the readings \
+                             show it as usage_after_pause.]",
+                            cfg.slug
+                        ),
+                        None,
+                    )
+                    .await
+                    .is_none()
+                    {
+                        warn!(agent = %cfg.slug, "the paused-usage notice was not posted");
+                    }
+                }
+            }
             if let Some(window) = last_window {
                 let thresholds = context_row_thresholds(window);
                 if let Some(first) = thresholds.first() {
@@ -1842,19 +1896,33 @@ pub async fn pump_agent(
             }
         }
         if matches!(event, AgentEvent::TurnComplete { .. } | AgentEvent::Exited(_)) {
+            paused_usage_told = false;
             if let Some(stray) = stray_open.take() {
                 if let Some(activity) = &cfg.activity {
                     activity.stray_ended(&cfg.slug, stray);
                 }
-                if std::mem::take(&mut stray_paused_stop) && matches!(event, AgentEvent::TurnComplete { .. }) {
+                if std::mem::take(&mut stray_paused_stop) {
+                    // Said as it ended (EYES, A2 review): "stopped" only when
+                    // the turn's end says it was cut off — a turn that finished
+                    // by itself while its stop was on the way, or a process
+                    // that went, is said as such.
+                    let how = match &event {
+                        AgentEvent::TurnComplete { stop_reason: Some(reason), .. }
+                            if matches!(reason.as_str(), "interrupted" | "aborted_streaming" | "aborted_tools") =>
+                        {
+                            "it was stopped"
+                        }
+                        AgentEvent::TurnComplete { .. } => "it finished by itself before its stop took effect",
+                        _ => "its process ended",
+                    };
                     if crate::core::post_system_notice(
                         &storage,
                         cfg.bridge.as_deref(),
                         &cfg.session_id,
                         MessageKind::SystemNotice,
                         format!(
-                            "[System: {} started a turn on its own while the session was paused — it was \
-                             stopped; it acts on what it was told at its first turn after Resume.]",
+                            "[System: {} started a turn on its own while the session was paused — {how}; \
+                             it acts on what it was told at its first turn after Resume.]",
                             cfg.slug
                         ),
                         None,
@@ -3470,6 +3538,17 @@ mod tests {
         }
     }
 
+    /// A completion claude-code reports for a turn its interrupt cut off.
+    fn stopped_end() -> AgentEvent {
+        AgentEvent::TurnComplete {
+            stop_reason: Some("aborted_streaming".into()),
+            subtype: Some("error_during_execution".into()),
+            is_error: true,
+            api_error_status: None,
+            context: ContextReport::none(ContextVerdict::NoWindow),
+        }
+    }
+
     /// The epoch the next `TurnComplete` on the ring channel carries.
     async fn next_epoch(
         rx: &mut mpsc::Receiver<crate::core::sequencer::SequencerCommand>,
@@ -4191,7 +4270,8 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             assert_eq!(activity.stray_in_flight("hands"), Some(1), "{case}");
-            ev_tx.send(turn_end()).await.unwrap();
+            // Its end says it was cut off, as a stop's does.
+            ev_tx.send(stopped_end()).await.unwrap();
             assert_eq!(next_epoch(&mut ring_rx).await, 0, "{case}: the stray completes unbound");
             assert_eq!(activity.stray_in_flight("hands"), None, "{case}: closed at its completion");
             drop(ev_tx);
@@ -4211,6 +4291,135 @@ mod tests {
                 assert_eq!(asked, vec![Some(1)], "{case}: once, numbered, and not D3's");
                 assert_eq!(told, 1, "{case}");
             }
+        }
+    }
+
+    /// #216 A4: a self-started turn that only THINKS (a model call with no
+    /// text yet) is a turn in flight: while paused it opens a stray, is asked
+    /// stopped once, shows as `turn_in_flight`, and its model call is recorded
+    /// and told once per turn (`paused_usage`). Its end notice says how it
+    /// ended — stopped, finished by itself, or its process gone — and the
+    /// reading falls back to `at_rest`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_thinking_only_stray_while_paused_is_stopped_told_and_said_as_it_ended() {
+        for (ending, said) in [
+            ("stopped", "it was stopped;"),
+            ("finished", "it finished by itself before its stop took effect;"),
+            ("exited", "its process ended;"),
+        ] {
+            let (storage, state) = setup().await;
+            let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+            let cell = Arc::new(std::sync::atomic::AtomicU64::new(15));
+            cfg.turn_epoch = Some(Arc::clone(&cell));
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            let mut events = bridge.subscribe();
+            cfg.bridge = Some(Arc::clone(&bridge));
+            let activity = crate::core::ActivityTracker::new(
+                "s1",
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                Arc::clone(&bridge),
+                vec!["hands".to_string(), "eyes".to_string()],
+            );
+            cfg.activity = Some(Arc::clone(&activity));
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+            ev_tx.send(AgentEvent::Text("dealt".into())).await.unwrap();
+            ev_tx.send(turn_end()).await.unwrap();
+            assert_eq!(next_epoch(&mut ring_rx).await, 15);
+            activity.set_paused(true);
+            assert_eq!(activity.pause_detail(), Some(crate::core::activity::PAUSE_AT_REST), "{ending}");
+            // Two model calls, no text: one stray, one stop, one notice.
+            ev_tx.send(AgentEvent::AssistantUsage { used_tokens: 1_000 }).await.unwrap();
+            ev_tx.send(AgentEvent::AssistantUsage { used_tokens: 1_200 }).await.unwrap();
+            for _ in 0..200 {
+                if activity.stray_in_flight("hands").is_some() { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(activity.stray_in_flight("hands"), Some(1), "{ending}");
+            assert_eq!(activity.pause_detail(), Some(crate::core::activity::PAUSE_TURN_IN_FLIGHT), "{ending}");
+            let reading = activity.pause_reading();
+            assert_eq!(reading["turn_in_flight"], true, "{ending}");
+            assert_eq!(reading["usage_after_pause"]["slug"], "hands", "{ending}: {reading}");
+            assert_eq!(reading["usage_after_pause"]["source"], "arrival", "{ending}");
+            assert!(reading["paused_at"].is_string(), "{ending}: {reading}");
+            match ending {
+                "stopped" => ev_tx.send(stopped_end()).await.unwrap(),
+                "finished" => ev_tx.send(turn_end()).await.unwrap(),
+                _ => ev_tx.send(AgentEvent::Exited("gone".into())).await.unwrap(),
+            }
+            if ending != "exited" {
+                assert_eq!(next_epoch(&mut ring_rx).await, 0, "{ending}: the stray completes unbound");
+            }
+            drop(ev_tx);
+            let _ = task.await;
+            assert_eq!(activity.stray_in_flight("hands"), None, "{ending}");
+            assert_eq!(activity.pause_detail(), Some(crate::core::activity::PAUSE_AT_REST), "{ending}");
+            let (mut asked, mut usage) = (Vec::new(), 0);
+            while let Ok(ev) = events.try_recv() {
+                match ev {
+                    crate::signaling::SignalingEvent::StrayTurn { paused_stray, .. } => asked.push(paused_stray),
+                    crate::signaling::SignalingEvent::PausedUsage { agent, source, .. } => {
+                        assert_eq!((agent.as_str(), source.as_str()), ("hands", "arrival"));
+                        usage += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(asked, vec![Some(1)], "{ending}: asked stopped once, numbered");
+            assert_eq!(usage, 1, "{ending}: told once per turn");
+            let rows = storage.messages_for_session("s1", None).await.unwrap();
+            let told = rows.iter().filter(|m| m.content.contains("made a model call at")).count();
+            assert_eq!(told, 1, "{ending}");
+            let ends: Vec<_> = rows.iter()
+                .filter(|m| m.content.contains("started a turn on its own while the session was paused"))
+                .map(|m| m.content.clone())
+                .collect();
+            assert_eq!(ends.len(), 1, "{ending}: {ends:?}");
+            assert!(ends[0].contains(said), "{ending}: {}", ends[0]);
+        }
+    }
+
+    /// #216 A4: a model call of a turn that was dealt and not yet bound to it
+    /// (the deal's own first call) opens no stray, paused or not; nor does one
+    /// that arrives unpaused after a completed turn record any paused usage.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dealt_turns_own_first_model_call_is_not_a_stray() {
+        let (storage, state) = setup().await;
+        let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+        let cell = Arc::new(std::sync::atomic::AtomicU64::new(15));
+        cfg.turn_epoch = Some(Arc::clone(&cell));
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let mut events = bridge.subscribe();
+        cfg.bridge = Some(Arc::clone(&bridge));
+        let activity = crate::core::ActivityTracker::new(
+            "s1",
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::clone(&bridge),
+            vec!["hands".to_string()],
+        );
+        cfg.activity = Some(Arc::clone(&activity));
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
+        ev_tx.send(AgentEvent::Text("dealt".into())).await.unwrap();
+        ev_tx.send(turn_end()).await.unwrap();
+        assert_eq!(next_epoch(&mut ring_rx).await, 15);
+        // The next deal is published; its first call precedes its first text.
+        cell.store(16, Ordering::Release);
+        ev_tx.send(AgentEvent::AssistantUsage { used_tokens: 900 }).await.unwrap();
+        ev_tx.send(AgentEvent::Text("the dealt turn".into())).await.unwrap();
+        ev_tx.send(turn_end()).await.unwrap();
+        assert_eq!(next_epoch(&mut ring_rx).await, 16, "the call belonged to the deal");
+        drop(ev_tx);
+        let _ = task.await;
+        assert_eq!(activity.stray_in_flight("hands"), None);
+        assert!(activity.pause_reading()["usage_after_pause"].is_null());
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, crate::signaling::SignalingEvent::StrayTurn { .. } | crate::signaling::SignalingEvent::PausedUsage { .. }),
+                "{ev:?}"
+            );
         }
     }
 

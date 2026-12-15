@@ -172,6 +172,12 @@ impl SignalingBridge {
         let runtime = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade);
         reply["activity"] = json!(runtime.as_ref().map(|a| a.current().as_str()));
         reply["paused"] = json!(runtime.as_ref().is_some_and(|a| a.is_paused()));
+        // #216 A4: how the Pause stands, when there is one.
+        if let Some(reading) = runtime.as_ref().map(|a| a.pause_reading()).filter(|r| r["paused"] == json!(true)) {
+            for field in ["pause", "paused_at", "turn_in_flight", "usage_after_pause"] {
+                reply[field] = reading[field].clone();
+            }
+        }
         reply["halt"] = match storage.session_halt_snapshot(session_id).await? {
             None => Value::Null,
             Some(halt) => {
@@ -499,6 +505,32 @@ mod tests {
         assert_eq!(read["markers"]["journal_gap"]["count"], json!(400));
         assert_eq!(read["markers"]["journal_restart"]["count"], json!(1));
         assert_eq!(read["cut"], json!(false));
+    }
+
+    /// #216 A4: a paused session's digest says how the Pause stands — at
+    /// rest or not, since when, and the model call it saw — and an unpaused
+    /// one carries none of it.
+    #[tokio::test]
+    async fn a_paused_digest_says_how_the_pause_stands() {
+        let r = rig().await;
+        let tracker = crate::core::ActivityTracker::new(
+            "t", std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), r.bridge.clone(), vec!["hands".into()],
+        );
+        r.bridge.register_session_activity("t".into(), std::sync::Arc::downgrade(&tracker)).await;
+        let read = since(&r, "t", SinceFrom::Id(0)).await;
+        assert_eq!(read["paused"], json!(false));
+        for field in ["pause", "paused_at", "turn_in_flight", "usage_after_pause"] {
+            assert!(read.get(field).is_none(), "{field}: {read}");
+        }
+        tracker.set_paused(true);
+        tracker.stray_started("hands", 1);
+        assert!(tracker.note_usage("hands", "2026-12-15T12:00:00Z".into(), "arrival"));
+        let read = since(&r, "t", SinceFrom::Id(0)).await;
+        assert_eq!((read["paused"].clone(), read["pause"].clone(), read["turn_in_flight"].clone()), (json!(true), json!("turn_in_flight"), json!(true)));
+        assert!(read["paused_at"].is_string(), "{read}");
+        assert_eq!(read["usage_after_pause"], json!({"slug": "hands", "at": "2026-12-15T12:00:00Z", "source": "arrival"}));
+        tracker.stray_ended("hands", 1);
+        assert_eq!(since(&r, "t", SinceFrom::Id(0)).await["pause"], json!("at_rest"));
     }
 
     /// The native task id is read from the journal's own native rows, as its

@@ -57,7 +57,11 @@ pub(super) async fn sessions(
     let at = Utc::now();
     let live:HashMap<_,_>=bridge.session_activity.lock().await.iter().filter_map(|(id,weak)|{
         let tracker=weak.upgrade()?;
-        Some((id.clone(),json!({"state":tracker.current().as_str(),"paused":tracker.is_paused(),"work_held":tracker.is_work_held()})))
+        // #216 A4: how the Pause stands beside the state.
+        let mut reading = tracker.pause_reading();
+        reading["state"] = json!(tracker.current().as_str());
+        reading["work_held"] = json!(tracker.is_work_held());
+        Some((id.clone(),reading))
     }).collect();
     let live_ids = json!(live.keys().collect::<Vec<_>>()).to_string();
     let rows=sqlx::query_as::<_,SessionRow>(

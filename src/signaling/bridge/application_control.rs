@@ -552,7 +552,14 @@ impl SignalingBridge {
                 let participants =
                     crate::tauri_cmd::sessions::participant_views(storage, &session_id).await?;
                 let runtime = self.session_activity.lock().await.get(&session_id).and_then(Weak::upgrade)
-                    .map(|a|json!({"activity":a.current().as_str(),"paused":a.is_paused(),"work_held":a.is_work_held()}));
+                    .map(|a| {
+                        // #216 A4: how the Pause stands (pause, paused_at,
+                        // turn_in_flight, usage_after_pause) beside the rest.
+                        let mut runtime = a.pause_reading();
+                        runtime["activity"] = json!(a.current().as_str());
+                        runtime["work_held"] = json!(a.is_work_held());
+                        runtime
+                    });
                 let core = self.app_state.get().and_then(Weak::upgrade);
                 let controls = crate::tauri_cmd::participant_changes::controls_with_runtime(storage, &session_id, core.as_deref()).await?;
                 json!({"session": crate::tauri_cmd::sessions::SessionInfo::from(session), "participants": participants, "runtime":runtime,

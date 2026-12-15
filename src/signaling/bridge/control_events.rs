@@ -299,10 +299,17 @@ impl ControlEventJournal {
                 detail: Some(health.clone()),
                 ..Default::default()
             },
-            SignalingEvent::SessionActivity { session_id, state, .. } => {
+            SignalingEvent::SessionActivity { session_id, state, pause_detail, .. } => {
                 if !self.controller_present(&storage).await {
                     return;
                 }
+                // A paused session that is not at rest says how (#216 A4):
+                // `paused:turn_in_flight`, `paused:exit_unconfirmed`. At rest
+                // it reads `paused`, as before.
+                let state = &match pause_detail.as_deref() {
+                    Some(detail) if state == "paused" && detail != crate::core::activity::PAUSE_AT_REST => format!("paused:{detail}"),
+                    _ => state.clone(),
+                };
                 let mut last = self.last_activity.lock().await;
                 let previous = match last.get(session_id) {
                     Some(previous) => Some(previous.clone()),
@@ -319,6 +326,13 @@ impl ControlEventJournal {
                     ..Default::default()
                 }
             }
+            SignalingEvent::PausedUsage { session_id, agent, at, source } => NewControlEvent {
+                session_id: session_id.clone(),
+                kind: "paused_usage".into(),
+                agent: Some(agent.clone()),
+                detail: Some(format!("{at} ({source})")),
+                ..Default::default()
+            },
             SignalingEvent::GateUrgent { session_id, choice_id, agent, reason, .. } => NewControlEvent {
                 session_id: session_id.clone(),
                 kind: "gate_urgent".into(),
@@ -851,6 +865,41 @@ mod tests {
         assert_eq!(pending(&default.request_id).await, None);
     }
 
+    /// #216 A4: a model call while paused is journaled as `paused_usage` and
+    /// wakes a DEFAULT watch (it needs a controller); a paused session that
+    /// is not at rest journals its activity as `paused:<detail>`, at rest as
+    /// plain `paused`.
+    #[tokio::test]
+    async fn a_paused_usage_wakes_a_default_watch_and_a_busy_pause_says_how() {
+        let (bridge, storage, journal) = fixture().await;
+        sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'").execute(storage.pool()).await.unwrap();
+        let actor = storage.controller_actor("c", "hands").await.unwrap();
+        let default = bridge.control_watch_upsert(&storage, &actor, "default", None, None, false).await.unwrap();
+        let activity = |detail: Option<&str>| SignalingEvent::SessionActivity {
+            session_id: "t".into(), state: "paused".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![],
+            pause_detail: detail.map(str::to_string),
+        };
+        journal.record(&activity(Some("at_rest"))).await;
+        journal.record(&activity(Some("turn_in_flight"))).await;
+        journal.record(&SignalingEvent::PausedUsage {
+            session_id: "t".into(), agent: "hands".into(), at: "2026-12-15T12:00:00Z".into(), source: "arrival".into(),
+        }).await;
+        journal.record(&activity(Some("exit_unconfirmed"))).await;
+        journal.record(&activity(Some("at_rest"))).await;
+        let rows = rows(&storage).await;
+        let seen: Vec<(&str, Option<&str>)> = rows.iter().map(|r| (r.kind.as_str(), r.detail.as_deref())).collect();
+        assert_eq!(seen, [
+            ("activity", Some("paused")),
+            ("activity", Some("paused:turn_in_flight")),
+            ("paused_usage", Some("2026-12-15T12:00:00Z (arrival)")),
+            ("activity", Some("paused:exit_unconfirmed")),
+            ("activity", Some("paused")),
+        ]);
+        assert_eq!(rows[2].agent.as_deref(), Some("hands"));
+        let pending = storage.control_watch(actor.participant_id, &default.request_id).await.unwrap().unwrap().pending_since;
+        assert_eq!(pending, Some(rows[2].id), "the default watch takes the paused usage, not the activity");
+    }
+
     /// Every journaled variant lands as its kind with the fields a controller
     /// filters on; tool rows and the plumbing variants land nowhere; a
     /// delegated message names the controller that sent it; secrets in a
@@ -925,18 +974,18 @@ mod tests {
     async fn activity_is_journaled_on_change_only() {
         let (bridge, storage, journal) = fixture().await;
         for state in ["idle", "idle", "working", "working", "idle"] {
-            journal.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: state.into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![] }).await;
+            journal.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: state.into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], pause_detail: None }).await;
         }
         let journaled = rows(&storage).await;
         let states: Vec<Option<&str>> = journaled.iter().map(|r| r.detail.as_deref()).collect();
         assert_eq!(states, [Some("idle"), Some("working"), Some("idle")]);
         // A fresh journal (a restart) reads the last state from the table.
         let fresh = bridge.control_event_journal_for_tests();
-        fresh.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![] }).await;
-        fresh.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "working".into(), slot0_busy: true, slot1_busy: false, busy_slots: vec![0] }).await;
+        fresh.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], pause_detail: None }).await;
+        fresh.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "working".into(), slot0_busy: true, slot1_busy: false, busy_slots: vec![0], pause_detail: None }).await;
         assert_eq!(rows(&storage).await.len(), 4);
         // Another session's states are their own sequence.
-        fresh.record(&SignalingEvent::SessionActivity { session_id: "c".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![] }).await;
+        fresh.record(&SignalingEvent::SessionActivity { session_id: "c".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], pause_detail: None }).await;
         assert_eq!(rows(&storage).await.len(), 5);
     }
 
@@ -953,7 +1002,7 @@ mod tests {
         let journal = bridge.control_event_journal_for_tests();
         let text = storage.post_to_channel("t", "participant", Some("hands"), "text", "pushed", None).await.unwrap().message_id();
         journal.record(&SignalingEvent::MessagePersisted { session_id: Arc::from("t"), message_id: text }).await;
-        journal.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![] }).await;
+        journal.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], pause_detail: None }).await;
         journal.record(&SignalingEvent::AwaitingUser { session_id: "t".into(), agent: "hands".into(), reason: "CI".into(), halt_id: None }).await;
         assert_eq!(rows(&storage).await.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(), ["halt_declared"]);
         // A controller appears: the cached answer stands until the roster

@@ -21,6 +21,11 @@ export type SessionActivity =
  *  roster (rc3 D10), never from this map. */
 export type AgentBusy = Record<string, boolean>;
 
+/** How a paused session stands (#216 A4, `pause_detail` on
+ *  `session:activity`): the Pause took and nothing runs; a turn is still
+ *  stopping; or a runtime the Pause ended was not seen to exit. */
+export type PauseDetail = "at_rest" | "turn_in_flight" | "exit_unconfirmed";
+
 const NO_BUSY: AgentBusy = {};
 
 interface ActivityStore {
@@ -31,10 +36,13 @@ interface ActivityStore {
   /** session_id -> per-agent busy flags, carried alongside the collapsed
    *  `bySession` activity. A missing entry reads as neither-busy. */
   busyBySession: Record<string, AgentBusy>;
+  /** session_id -> how its Pause stands; absent when not paused. */
+  pauseDetailBySession: Record<string, PauseDetail>;
   setActivity: (
     sessionId: string,
     activity: SessionActivity,
     busy?: AgentBusy,
+    pauseDetail?: PauseDetail | null,
   ) => void;
   clearSession: (sessionId: string) => void;
 }
@@ -42,19 +50,28 @@ interface ActivityStore {
 export const useActivityStore = create<ActivityStore>((set) => ({
   bySession: {},
   busyBySession: {},
-  setActivity: (sessionId, activity, busy = NO_BUSY) =>
-    set((s) => ({
-      bySession: { ...s.bySession, [sessionId]: activity },
-      busyBySession: { ...s.busyBySession, [sessionId]: busy },
-    })),
+  pauseDetailBySession: {},
+  setActivity: (sessionId, activity, busy = NO_BUSY, pauseDetail = null) =>
+    set((s) => {
+      const pauseDetailBySession = { ...s.pauseDetailBySession };
+      if (activity === "paused" && pauseDetail) pauseDetailBySession[sessionId] = pauseDetail;
+      else delete pauseDetailBySession[sessionId];
+      return {
+        bySession: { ...s.bySession, [sessionId]: activity },
+        busyBySession: { ...s.busyBySession, [sessionId]: busy },
+        pauseDetailBySession,
+      };
+    }),
   clearSession: (sessionId) =>
     set((s) => {
-      if (!s.bySession[sessionId] && !s.busyBySession[sessionId]) return s;
+      if (!s.bySession[sessionId] && !s.busyBySession[sessionId] && !s.pauseDetailBySession[sessionId]) return s;
       const bySession = { ...s.bySession };
       const busyBySession = { ...s.busyBySession };
+      const pauseDetailBySession = { ...s.pauseDetailBySession };
       delete bySession[sessionId];
       delete busyBySession[sessionId];
-      return { bySession, busyBySession };
+      delete pauseDetailBySession[sessionId];
+      return { bySession, busyBySession, pauseDetailBySession };
     }),
 }));
 

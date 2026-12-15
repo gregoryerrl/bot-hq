@@ -1683,7 +1683,7 @@ mod tests {
                 r.journal.record(&SignalingEvent::MessagePersisted { session_id: Arc::from(session), message_id: m.id }).await;
             }
             r.journal.record(&SignalingEvent::HaltsCleared { session_id: session.into() }).await;
-            r.journal.record(&SignalingEvent::SessionActivity { session_id: session.into(), state: "busy".into(), slot0_busy: true, slot1_busy: false, busy_slots: vec![0] }).await;
+            r.journal.record(&SignalingEvent::SessionActivity { session_id: session.into(), state: "busy".into(), slot0_busy: true, slot1_busy: false, busy_slots: vec![0], pause_detail: None }).await;
             let reply = r.storage.post_to_channel(session, "participant", Some("hands"), "text", "reading the events", None).await.unwrap().message_id();
             r.journal.record(&SignalingEvent::MessagePersisted { session_id: Arc::from(session), message_id: reply }).await;
             r.journal.record(&SignalingEvent::AwaitingUser { session_id: session.into(), agent: "hands".into(), reason: "waiting again".into(), halt_id: None }).await;

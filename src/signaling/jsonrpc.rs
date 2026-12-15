@@ -2858,8 +2858,8 @@ mod tests {
         let tool_row = storage.post_to_channel("target", "participant", Some("hands"), "tool_use", "{\"name\":\"Bash\"}", None).await.unwrap().message_id();
         journal.record(&SignalingEvent::MessagePersisted { session_id: Arc::from("target"), message_id: tool_row }).await;
         journal.record(&SignalingEvent::AwaitingUser { session_id: "target".into(), agent: "hands".into(), reason: "CI is running".into(), halt_id: None }).await;
-        journal.record(&SignalingEvent::SessionActivity { session_id: "target".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![] }).await;
-        journal.record(&SignalingEvent::SessionActivity { session_id: "target".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![] }).await;
+        journal.record(&SignalingEvent::SessionActivity { session_id: "target".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], pause_detail: None }).await;
+        journal.record(&SignalingEvent::SessionActivity { session_id: "target".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], pause_detail: None }).await;
         journal.record(&SignalingEvent::AgentHealth { session_id: "s1".into(), agent: "eyes".into(), health: "stalled".into() }).await;
 
         let page = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"events","since_id":0,"limit":10})).await.unwrap());

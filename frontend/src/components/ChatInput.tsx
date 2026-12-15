@@ -6,7 +6,13 @@ import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
 import { authorColorClass } from "./authorColor";
 import { UNKNOWN_PARTICIPANT } from "../lib/participants";
-import { anyBusy, isLocked, type AgentBusy, type SessionActivity } from "../stores/activity";
+import {
+  anyBusy,
+  isLocked,
+  useActivityStore,
+  type AgentBusy,
+  type SessionActivity,
+} from "../stores/activity";
 import { useChatStore } from "../stores/chat";
 import { uriListToPaths } from "../lib/filePaste";
 import { runningTool } from "../lib/runningTool";
@@ -456,6 +462,17 @@ export function ChatInput({
   // The session is paused (Stop landed): textarea stays open for a steer, and
   // the paused bar offers Resume / Close.
   const paused = activity === "paused";
+  // #216 A4: how the Pause stands — the bar says when a turn is still
+  // stopping, or a runtime the Pause ended was not seen to exit.
+  const pauseDetail = useActivityStore((s) =>
+    sessionId ? s.pauseDetailBySession[sessionId] : undefined,
+  );
+  const pausedLine =
+    pauseDetail === "turn_in_flight"
+      ? " — a turn is still stopping. Type below to steer, or"
+      : pauseDetail === "exit_unconfirmed"
+        ? " — a stopped runtime was not seen to exit. Type below to steer, or"
+        : " — agents halted. Type below to steer, or";
   // Drop the local "Resuming…" latch once the backend leaves paused.
   useEffect(() => {
     if (!paused) setResuming(false);
@@ -700,7 +717,7 @@ export function ChatInput({
               <PauseIcon className="mr-1 inline-block size-3 align-middle" />
               Paused
             </span>
-            {" — agents halted. Type below to steer, or"}
+            {pausedLine}
           </span>
           {onResume && (
             <Button

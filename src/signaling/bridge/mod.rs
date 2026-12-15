@@ -399,6 +399,17 @@ pub enum SignalingEvent {
         /// later participants working. Additive: the pair stays for the
         /// telemetry table and the older readers; this is what the UI keys on.
         busy_slots: Vec<u32>,
+        /// How a paused session stands (#216 A4): `at_rest`,
+        /// `turn_in_flight` or `exit_unconfirmed`; `None` unpaused.
+        pause_detail: Option<String>,
+    },
+    /// A model call seen while the session's Pause was in effect (#216 A4):
+    /// the rule says none is made — this is the evidence one was.
+    PausedUsage {
+        session_id: String,
+        agent: String,
+        at: String,
+        source: String,
     },
     /// Session-level attention flag from the idle-unflagged watchdog.
     /// `state=Some("idle_unflagged")` when the session sat Idle past grace with
@@ -1468,6 +1479,18 @@ impl SignalingBridge {
 
     /// A turn `agent`'s runtime started by itself while the session is
     /// PAUSED (#216 A2): `AppState::paused_stray_turn` stops it.
+    /// A model call of `agent` was seen while its session's Pause was in
+    /// effect (#216 A4): journaled as `paused_usage` (a default watch wakes
+    /// on it).
+    pub fn notify_paused_usage(&self, session_id: &str, agent: &str, at: &str, source: &str) {
+        let _ = self.event_tx.send(SignalingEvent::PausedUsage {
+            session_id: session_id.to_string(),
+            agent: agent.to_string(),
+            at: at.to_string(),
+            source: source.to_string(),
+        });
+    }
+
     pub fn notify_paused_stray_turn(&self, session_id: &str, agent: &str, epoch: u64, stray: u64,
         incarnation: &Arc<crate::agents::incarnation::Incarnation>) {
         let _ = self.event_tx.send(SignalingEvent::StrayTurn {
@@ -3129,6 +3152,7 @@ impl SignalingBridge {
         slot0_busy: bool,
         slot1_busy: bool,
         busy_slots: Vec<u32>,
+        pause_detail: Option<&str>,
     ) {
         self.persist_activity_event(&session_id, state, slot0_busy, slot1_busy);
         let _ = self.event_tx.send(SignalingEvent::SessionActivity {
@@ -3137,6 +3161,7 @@ impl SignalingBridge {
             slot0_busy,
             slot1_busy,
             busy_slots,
+            pause_detail: pause_detail.map(str::to_string),
         });
     }
 

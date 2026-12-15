@@ -227,6 +227,10 @@ pub struct SessionActivityEvent {
     /// Every busy turn slot (round 12) — the pair above stops at slot 1, so a
     /// roster of three or more never showed its later participants working.
     pub busy_slots: Vec<u32>,
+    /// How a paused session stands (#216 A4): `at_rest`, `turn_in_flight`
+    /// (the window reads "a turn is still stopping") or `exit_unconfirmed`;
+    /// `None` unpaused.
+    pub pause_detail: Option<String>,
 }
 
 impl SessionActivityEvent {

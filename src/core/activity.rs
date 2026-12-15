@@ -107,6 +107,20 @@ struct Inner {
     /// does not settle — the session does not read Paused — until the
     /// unguarded runtimes are stopped or ended.
     pause_stop_pending: bool,
+    /// When the standing Pause was latched (UTC, RFC 3339); `None` unpaused
+    /// (#216 A4).
+    paused_at: Option<String>,
+    /// The standing Pause's escalation ended runtimes it could not stop and
+    /// their exits were not confirmed in time (#216 A4, EYES 5b805da8): the
+    /// session reads paused, but not "at rest".
+    exit_unconfirmed: bool,
+    /// The newest model call seen while the standing Pause was in effect (its
+    /// stop settled) — what "no model call is made while paused" must never
+    /// show (#216 A4).
+    paused_usage: Option<PausedUsage>,
+    /// Last pause detail emitted, so an in-flight transition while the state
+    /// stays `paused` still reaches the window and the journal.
+    last_detail: Option<&'static str>,
     /// Last derived state we emitted — so we only fire on an actual change.
     last: SessionActivity,
     /// Last per-participant flags we emitted. Tracked separately from `last`
@@ -150,6 +164,22 @@ impl Inner {
                 .any(|(slug, was)| self.busy.get(slug).copied().unwrap_or(false) != *was)
     }
 }
+
+/// A model call seen while the session's Pause was in effect (#216 A4).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct PausedUsage {
+    pub slug: String,
+    /// When: the event's own time where the wire carries one, else its
+    /// arrival — `source` says which.
+    pub at: String,
+    pub source: &'static str,
+}
+
+/// How a paused session stands (#216 A4): the Pause took and nothing runs;
+/// a turn is still stopping; or a runtime it ended has not been seen exit.
+pub const PAUSE_AT_REST: &str = "at_rest";
+pub const PAUSE_TURN_IN_FLIGHT: &str = "turn_in_flight";
+pub const PAUSE_EXIT_UNCONFIRMED: &str = "exit_unconfirmed";
 
 /// Per-session activity tracker. Hold via `Arc`; all mutators take `&self`.
 pub struct ActivityTracker {
@@ -232,6 +262,10 @@ impl ActivityTracker {
                 cancelling: false,
                 strays: HashMap::new(),
                 pause_stop_pending: false,
+                paused_at: None,
+                exit_unconfirmed: false,
+                paused_usage: None,
+                last_detail: None,
                 last: SessionActivity::Idle,
                 last_busy: HashMap::new(),
             }),
@@ -337,6 +371,10 @@ impl ActivityTracker {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let generation = self.pause_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.paused.store(true, Ordering::Release);
+        // A new Pause: its own time, and nothing of the last one's evidence.
+        g.paused_at = Some(crate::storage::now_utc());
+        g.exit_unconfirmed = false;
+        g.paused_usage = None;
         self.recompute_locked(&mut g, false);
         generation
     }
@@ -357,6 +395,9 @@ impl ActivityTracker {
 
     fn release_locked(&self, g: &mut Inner) {
         self.paused.store(false, Ordering::Release);
+        g.paused_at = None;
+        g.exit_unconfirmed = false;
+        g.paused_usage = None;
         // Under the same lock as the latch, so a stop decided against a
         // Pause can never land after the Resume that ended it.
         let (continued, failed) = crate::agents::spawn::continue_groups(&self.session_id);
@@ -460,6 +501,8 @@ impl ActivityTracker {
     pub fn stray_started(&self, slug: &str, stray: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.strays.insert(slug.to_string(), stray);
+        // While paused this moves the Pause off "at rest" (#216 A4).
+        self.recompute_locked(&mut g, false);
     }
 
     /// That stray turn ended (completed, or its process went). Only that one:
@@ -475,6 +518,68 @@ impl ActivityTracker {
     /// The stray turn of `slug` in flight, if any.
     pub fn stray_in_flight(&self, slug: &str) -> Option<u64> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).strays.get(slug).copied()
+    }
+
+    /// A turn of any kind still in flight: dealt, or started by a runtime
+    /// itself (#216 A4).
+    pub fn turn_in_flight(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).any_turn()
+    }
+
+    /// The Pause of `generation` ended runtimes whose exits were not seen in
+    /// time (#216 A4): the session stays paused but does not read at rest.
+    pub fn mark_exit_unconfirmed(&self, generation: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if self.paused.load(Ordering::Acquire) && self.pause_generation.load(Ordering::Acquire) == generation {
+            g.exit_unconfirmed = true;
+            self.recompute_locked(&mut g, false);
+        }
+    }
+
+    /// A model call of `slug` was seen (#216 A4). Recorded — and `true`
+    /// returned — only while the Pause is in effect (latched and its cancel
+    /// settled): during the cancel the turn the Pause interrupts may still
+    /// finish an atomic tool, which is the grace, not a breach.
+    pub fn note_usage(&self, slug: &str, at: String, source: &'static str) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.paused.load(Ordering::Acquire) || g.cancelling {
+            return false;
+        }
+        g.paused_usage = Some(PausedUsage { slug: slug.to_string(), at, source });
+        true
+    }
+
+    /// How the session's Pause stands: `None` unpaused, else
+    /// [`PAUSE_TURN_IN_FLIGHT`], [`PAUSE_EXIT_UNCONFIRMED`] or
+    /// [`PAUSE_AT_REST`].
+    pub fn pause_detail(&self) -> Option<&'static str> {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.pause_detail_locked(&g)
+    }
+
+    fn pause_detail_locked(&self, g: &Inner) -> Option<&'static str> {
+        if !self.paused.load(Ordering::Acquire) {
+            None
+        } else if g.any_turn() {
+            Some(PAUSE_TURN_IN_FLIGHT)
+        } else if g.exit_unconfirmed {
+            Some(PAUSE_EXIT_UNCONFIRMED)
+        } else {
+            Some(PAUSE_AT_REST)
+        }
+    }
+
+    /// The Pause as the state readers show it (#216 A4): `machine_state`,
+    /// `app_control session` and `since` carry these fields beside their own.
+    pub fn pause_reading(&self) -> serde_json::Value {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        serde_json::json!({
+            "paused": self.paused.load(Ordering::Acquire),
+            "pause": self.pause_detail_locked(&g),
+            "paused_at": g.paused_at,
+            "turn_in_flight": g.any_turn(),
+            "usage_after_pause": g.paused_usage,
+        })
     }
 
     pub(crate) fn pause_generation(&self) -> u64 {
@@ -689,8 +794,14 @@ impl ActivityTracker {
         // Fire on a change to the derived state OR to any per-participant flag —
         // the latter so a within-`Busy` transition (broadcast both-busy, peer
         // hand-off) still reaches the UI to relabel who's working.
-        if force || next != g.last || g.per_agent_changed() {
+        // The wire's detail qualifies the `paused` state only: while the
+        // cancel still holds the state the latch stays silent (see
+        // `set_paused`'s ORDERING note); the readers' `pause_reading` says
+        // more.
+        let detail = if next == SessionActivity::Paused { self.pause_detail_locked(g) } else { None };
+        if force || next != g.last || g.per_agent_changed() || detail != g.last_detail {
             g.last = next;
+            g.last_detail = detail;
             g.last_busy.clone_from(&g.busy);
             // The wire payload carries exactly two booleans, derived from the
             // map, and they name the first two TURN SLOTS — not two agents
@@ -726,6 +837,7 @@ impl ActivityTracker {
                 slot0_busy,
                 slot1_busy,
                 busy_slots,
+                detail,
             );
         }
     }
@@ -1004,6 +1116,97 @@ mod tests {
         assert!(t.is_work_held(), "a pause release leaves the hold");
         t.set_work_hold(false);
         assert!(!t.holds_wakes());
+    }
+
+    /// The last `pause_detail` the tracker put on the wire since the last
+    /// drain, if it emitted at all.
+    fn last_pause_detail(rx: &mut tokio::sync::broadcast::Receiver<SignalingEvent>) -> Option<Option<String>> {
+        let mut last = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let SignalingEvent::SessionActivity { pause_detail, .. } = ev {
+                last = Some(pause_detail);
+            }
+        }
+        last
+    }
+
+    /// #216 A4: a paused session reads at rest only when it is: a stray or a
+    /// dealt turn in flight reads `turn_in_flight` (and goes on the wire), a
+    /// Pause whose stopped runtimes were not seen to exit reads
+    /// `exit_unconfirmed` — for that Pause only — and a release or a new
+    /// Pause clears the last one's evidence.
+    #[test]
+    fn a_paused_session_reads_at_rest_only_when_nothing_runs() {
+        let bridge = SignalingBridge::new();
+        let mut rx = bridge.subscribe();
+        let t = tracker("s1", Arc::new(AtomicBool::new(false)), bridge);
+        assert_eq!(t.pause_detail(), None, "unpaused");
+        let generation = t.latch_pause();
+        assert_eq!(last_pause_detail(&mut rx), Some(Some(PAUSE_AT_REST.to_string())));
+        let reading = t.pause_reading();
+        assert_eq!(reading["paused"], true);
+        assert_eq!(reading["pause"], PAUSE_AT_REST);
+        assert!(reading["paused_at"].is_string(), "{reading}");
+        assert_eq!(reading["turn_in_flight"], false);
+        assert!(reading["usage_after_pause"].is_null());
+
+        // A stray: in flight, and said so on the wire.
+        t.stray_started("hands", 1);
+        assert_eq!(t.pause_detail(), Some(PAUSE_TURN_IN_FLIGHT));
+        assert_eq!(last_pause_detail(&mut rx), Some(Some(PAUSE_TURN_IN_FLIGHT.to_string())));
+        assert_eq!(t.pause_reading()["turn_in_flight"], true);
+        t.stray_ended("hands", 1);
+        assert_eq!(last_pause_detail(&mut rx), Some(Some(PAUSE_AT_REST.to_string())));
+
+        // An exit not confirmed — of an older Pause changes nothing.
+        t.mark_exit_unconfirmed(generation + 7);
+        assert_eq!(t.pause_detail(), Some(PAUSE_AT_REST));
+        t.mark_exit_unconfirmed(generation);
+        assert_eq!(t.pause_detail(), Some(PAUSE_EXIT_UNCONFIRMED));
+        assert_eq!(last_pause_detail(&mut rx), Some(Some(PAUSE_EXIT_UNCONFIRMED.to_string())));
+        // A turn in flight says more than an unconfirmed exit.
+        t.set_busy_slug("eyes", true);
+        assert_eq!(t.pause_detail(), Some(PAUSE_TURN_IN_FLIGHT));
+        t.set_busy_slug("eyes", false);
+        assert_eq!(t.pause_detail(), Some(PAUSE_EXIT_UNCONFIRMED));
+
+        // A new Pause starts clean.
+        t.latch_pause();
+        assert_eq!(t.pause_detail(), Some(PAUSE_AT_REST));
+        // Released: nothing of a Pause is read.
+        t.set_paused(false);
+        assert_eq!(last_pause_detail(&mut rx), Some(None));
+        let reading = t.pause_reading();
+        assert_eq!(reading["paused"], false);
+        assert!(reading["pause"].is_null() && reading["paused_at"].is_null(), "{reading}");
+    }
+
+    /// #216 A4: a model call is recorded as evidence against the Pause only
+    /// while the Pause is in effect — not unpaused, and not while the Pause's
+    /// own cancel is still stopping the turn it caught (that turn's calls
+    /// were already under way). Released or re-paused, the record goes.
+    #[test]
+    fn a_model_call_is_evidence_only_while_the_pause_is_in_effect() {
+        let t = tracker("s1", Arc::new(AtomicBool::new(false)), SignalingBridge::new());
+        assert!(!t.note_usage("hands", "2026-12-15T12:00:00Z".into(), "arrival"), "unpaused");
+        // The Stop path's order: a turn in flight, the cancel, then the latch.
+        t.set_busy_slug("hands", true);
+        t.set_cancelling(true);
+        t.set_paused(true);
+        assert!(!t.note_usage("hands", "2026-12-15T12:00:01Z".into(), "arrival"), "the cancel's own turn");
+        assert!(t.pause_reading()["usage_after_pause"].is_null());
+        // The turn ends: the cancel settles by itself.
+        t.set_busy_slug("hands", false);
+        assert!(t.note_usage("eyes", "2026-12-15T12:00:02Z".into(), "arrival"));
+        assert_eq!(
+            t.pause_reading()["usage_after_pause"],
+            serde_json::json!({"slug": "eyes", "at": "2026-12-15T12:00:02Z", "source": "arrival"})
+        );
+        t.latch_pause();
+        assert!(t.pause_reading()["usage_after_pause"].is_null(), "a new Pause, no old evidence");
+        assert!(t.note_usage("hands", "2026-12-15T12:00:03Z".into(), "arrival"));
+        t.set_paused(false);
+        assert!(t.pause_reading()["usage_after_pause"].is_null(), "released");
     }
 
     fn tracker(

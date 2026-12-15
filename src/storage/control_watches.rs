@@ -12,7 +12,7 @@ use serde::Serialize;
 /// The kinds a watch wakes on when it names none: the states that need a
 /// controller, not the running commentary. `health` is in the list for its
 /// terminal state only — see [`default_kind_matches`].
-pub const ATTENTION_KINDS: &[&str] = &["decision_pending", "halt_declared", "gate_urgent", "health", "session_closed"];
+pub const ATTENTION_KINDS: &[&str] = &["decision_pending", "halt_declared", "gate_urgent", "health", "session_closed", "paused_usage"];
 
 /// The health detail a DEFAULT watch wakes for: the runtime is gone and the
 /// supervisor is not bringing it back. `running`/`stalled` flip on the stall
@@ -36,6 +36,7 @@ pub const WATCHABLE_KINDS: &[&str] = &[
     "message", "decision_pending", "decision_resolved", "halt_declared", "halt_cleared", "session_closed", "health",
     "activity", "gate_urgent", "participant_changed", "doc_changed", "findings_changed", "phase_vote",
     "journal_restart", "journal_gap", "watch_dropped", "native_turn_end", "native_api_answers", "native_run_lost", "native_review_done", "ring_recovered", "user_action",
+    "paused_usage",
 ];
 
 /// The prefix of the pseudo-session a native project's events are journaled

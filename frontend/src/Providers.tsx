@@ -16,7 +16,7 @@ import { draftKeyFor, draftFilesKeyFor } from "./components/ChatInput";
 import { useHealthStore, type AgentHealth } from "./stores/health";
 import { useContextStore } from "./stores/context";
 import { useChatStore } from "./stores/chat";
-import { useActivityStore, type SessionActivity } from "./stores/activity";
+import { useActivityStore, type PauseDetail, type SessionActivity } from "./stores/activity";
 import { useTrayStaging } from "./stores/trayStaging";
 import {
   busyBySlot,
@@ -261,6 +261,7 @@ function GlobalEventSync() {
       slot0_busy: boolean;
       slot1_busy: boolean;
       busy_slots: number[];
+      pause_detail?: string | null;
     }) => {
       // `slot0_busy` / `slot1_busy` name TURN SLOTS 0 and 1, not agents —
       // `src/core/activity.rs` fills them from `slugs.get(0)` / `.get(1)`.
@@ -272,7 +273,12 @@ function GlobalEventSync() {
       //
       // Shared with the `get_session_runtime` backfill so the live event and
       // the mount snapshot cannot key the same session two ways.
-      setActivity(p.session_id, p.state as SessionActivity, busyBySlot(p));
+      setActivity(
+        p.session_id,
+        p.state as SessionActivity,
+        busyBySlot(p),
+        (p.pause_detail ?? null) as PauseDetail | null,
+      );
     },
     [setActivity],
   );

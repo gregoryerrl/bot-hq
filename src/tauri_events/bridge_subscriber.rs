@@ -75,6 +75,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
         SignalingEvent::NativeTurnEnd { .. }
         | SignalingEvent::NativeApiAnswers { .. }
         | SignalingEvent::RingRecovered { .. }
+        | SignalingEvent::PausedUsage { .. }
         | SignalingEvent::UserActionWritten { .. } => {}
         SignalingEvent::ConfigurationChanged => {
             emit_event(crate::tauri_events::types::MODEL_CHANGED, Value::Null);
@@ -213,6 +214,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
             slot0_busy,
             slot1_busy,
             busy_slots,
+            pause_detail,
         } => {
             let payload = SessionActivityEvent {
                 session_id,
@@ -220,6 +222,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
                 slot0_busy,
                 slot1_busy,
                 busy_slots,
+                pause_detail,
             };
             emit_event(
                 SessionActivityEvent::EVENT_NAME,
