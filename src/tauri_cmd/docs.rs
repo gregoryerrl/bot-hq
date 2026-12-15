@@ -295,11 +295,19 @@ fn headless_claude_cmd(cfg: &AgentConfig, prompt: &str) -> tokio::process::Comma
     // the model's own token below, which must survive (0090).
     crate::appimage_env::scrub_tokio(&mut cmd);
     crate::agents::spawn::apply_account_env(&mut cmd, cfg.claude_config_dir.as_deref());
+    // The boundary's environment step (#217 C2a), as a participant's spawn
+    // runs it: private variables of the app out, before the model's own
+    // token below.
+    crate::agents::spawn::remove_private_env(&mut cmd, std::env::vars_os());
     cmd.arg("-p")
         .arg(prompt)
         .args(["--output-format", "text"])
         .args(["--max-turns", "1"])
         .arg("--strict-mcp-config")
+        // No built-in tool at all (EYES, #217 C2a): `--strict-mcp-config`
+        // removes MCP servers only. Measured on 2.1.347: `--tools ""` gives an
+        // init with `tools: []` and the ping still answers.
+        .args(["--tools", ""])
         .env("ANTHROPIC_MODEL", &cfg.model_name)
         .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
@@ -651,6 +659,8 @@ rename to new";
             runtime: String::new(),
         };
         let cmd = headless_claude_cmd(&cfg, "ping");
+        let argv: Vec<String> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(argv.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()), "no built-in tool: {argv:?}");
         let ops: Vec<(String, Option<String>)> = cmd
             .as_std()
             .get_envs()

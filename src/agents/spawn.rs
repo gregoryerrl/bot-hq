@@ -2540,12 +2540,21 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                 }
                 cmd.args(["--settings", &settings.to_string()]);
             }
-            Err(e) => warn!(
-                agent = %cfg.agent_name,
-                error = %e,
-                "current_exe() failed — tool-gate PreToolUse hook NOT injected; \
-                 falling back to prompt-level gating only"
-            ),
+            Err(e) => {
+                warn!(
+                    agent = %cfg.agent_name,
+                    error = %e,
+                    "current_exe() failed — tool-gate PreToolUse hook NOT injected; \
+                     falling back to prompt-level gating only"
+                );
+                // The boundary's deny rules need no program path: they still
+                // ride (#217 C2a). Its SessionStart step does need one, so
+                // without it private variables reach Bash commands from the
+                // shell's startup files.
+                let mut settings = serde_json::Map::new();
+                apply_boundary(&mut settings, cfg, None);
+                cmd.args(["--settings", &serde_json::Value::Object(settings).to_string()]);
+            }
         }
     }
 
