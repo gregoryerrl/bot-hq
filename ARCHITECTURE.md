@@ -447,6 +447,61 @@ event → `AgentEvent::BackgroundTasks`): the stop is claude-code's interrupt, w
 cancels the process's background agents with the turn, so the turn runs beside
 the holder and a notice says why.
 
+**A Pause that holds (#216).** The rule: while a session is paused, no turn of
+a participant begins and no model call is made, whatever started the turn.
+
+- *The prompt gate* (`core/prompt_gate.rs`, `bridge/prompt_gate.rs`). Claude
+  Code runs its `UserPromptSubmit` hook before every turn's first model call: a
+  page bot-hq dealt, and a turn the CLI starts by itself — a background command
+  that ended (by exit or by kill), a `Monitor` source that ended, a `CronCreate`
+  job or a `ScheduleWakeup` that fired (probed on CLI 2.1.347). The hook
+  (`policy-check prompt-gate`) asks the app; while paused it is refused before
+  any request (the turn's result reads `UserPromptSubmit operation blocked by
+  hook`, zero tokens) and what it carried is HELD, then handed back as the hook's
+  `additionalContext` with the first dealt page after Resume, released only when
+  that page's own id is echoed. A runtime whose hook never armed (a missing hook
+  setup, `disableAllHooks`) is unguarded: the Pause stops its process instead.
+- *A Pause during a running turn.* The Pause interrupts every participant. A
+  turn the runtime started by itself (a stray, including one that only thinks:
+  a model call with no text yet) is asked to stop at once, whoever holds the
+  ring and whatever background work runs, and is ended with its runtime if it
+  does not stop within `INTERRUPT_ESCALATION`. The Pause's process-level stop
+  (`ActivityTracker::stop_unguarded_of`, generation-scoped) suspends or ends an
+  unguarded runtime before any bookkeeping, and an end is confirmed (5 s)
+  before the session reads paused.
+- *Agent actions during a Pause.* An MCP call, a Tool Gate hook, a pre-push hook
+  or a posture check of a paused session is refused at admission
+  (`pause_admission`), and every agent-written effect checks again at its commit
+  point: `storage/commit_fence.rs` (`with_commit_fence`, `Storage::fenced_writer`
+  / `fenced_execute` — BEGIN IMMEDIATE, then the Pause ticket) covers tray cards
+  and their replacement, queued and auto gates, close cards, session documents,
+  halts, findings, feedback, Context Library saves (checked after the library
+  lock) and question withdrawals. A refused call answers "This session was
+  paused while this was being done…". User actions (answers, Discard, approved
+  runs) and the host's own notices are not fenced.
+- *What a paused session says.* `ActivityTracker::pause_reading`: `pause` =
+  `at_rest` | `turn_in_flight` | `stopping` (the Pause's own stop not settled)
+  | `exit_unconfirmed` (an ended runtime not seen to exit within 5 s; held until
+  Resume), `paused_at`, `turn_in_flight`, `usage_after_pause` (model usage
+  reported while the Pause was in effect, with its arrival time — the time it
+  reached bot-hq, not when the call began). It is on the `session:activity`
+  event and the `get_session_runtime` snapshot (the paused state only), in
+  `app_control session`, `since` and `machine_state`; the journal writes
+  `paused:<detail>` and a `paused_usage` row, which wakes a default watch.
+- *Classic Codex.* Codex's app-server documents no turn that begins without a
+  client request, and bot-hq starts one only at a dealt page. A turn of the
+  thread bot-hq did not start is kept by its id: a stop interrupts it by that
+  id and its completion reaches the pump. A silent one (a `turn/started` and
+  nothing else) is not seen by the pump until it says or uses something.
+- *Native tasks* have no prompt gate: a project Pause stops each session's
+  process and its background commands. A session it cannot confirm only
+  because bot-hq's own start, wake, stop or opening of that run is not settled
+  is owed the stop, finished by the watcher once that settles while the same
+  Pause stands; one whose ownership is in doubt is reported, never signalled.
+- *Limits.* The latch is memory only: a relaunch comes back unpaused (#199).
+  Background processes a participant already started keep running (they are
+  user code; their ending is itself a gated trigger).
+
 **Legacy native-child messages are not the participant's.** Newly started
 participants have native delegation disabled, but an existing process may still
 stream a native child's output. claude-code streams a
