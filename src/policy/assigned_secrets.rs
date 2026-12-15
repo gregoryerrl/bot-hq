@@ -71,9 +71,11 @@
 //!   ([`super::secret_scan::redact_json`]) where a caller holds the value.
 //! * Short flags (`-p…`), a userinfo with no password (`https://tok@host`)
 //!   and cookies are not covered.
-//! * Inside a quoted string, a value ends at a written `\n`, `\r` or `\t`:
-//!   a credential that holds those two characters there loses only its
-//!   first part to the marker. Outside a quote they stay part of the value.
+//! * Inside a quoted string, a value ends at a written `\n`, `\r` or `\t`
+//!   only when a key and its `=` or `:` follow it (the next record); any
+//!   other written escape stays part of the value, as it does outside a
+//!   quote. A credential that holds a written escape followed by text shaped
+//!   like `NAME=` loses only its first part to the marker.
 
 use super::secret_scan::SecretSpan;
 
@@ -331,6 +333,27 @@ fn after_written_escape(b: &[u8], pos: usize) -> bool {
 /// Whether a written escape (`\n`, `\r`, `\t`) starts at `pos`.
 fn written_escape_at(b: &[u8], pos: usize) -> bool {
     b[pos] == b'\\' && matches!(b.get(pos + 1), Some(b'n' | b'r' | b't'))
+}
+
+/// Whether a written escape at `pos` is a record boundary: after it (and any
+/// written escapes that follow) comes a key and its `=` or `:` — the next
+/// assignment or header. A written escape followed by anything else is part
+/// of the value (EYES on `41735e5`: a credential may hold one).
+fn record_boundary_at(b: &[u8], pos: usize) -> bool {
+    let mut k = pos;
+    while k < b.len() && written_escape_at(b, k) {
+        k += 2;
+    }
+    if k == pos || !(k < b.len() && (b[k].is_ascii_alphabetic() || b[k] == b'_')) {
+        return false;
+    }
+    while k < b.len() && is_key_char(b[k]) {
+        k += 1;
+    }
+    while k < b.len() && matches!(b[k], b' ' | b'\t') {
+        k += 1;
+    }
+    matches!(b.get(k), Some(b'=' | b':'))
 }
 
 /// The quote `pos` stands inside on its line, if any: single quotes take no
@@ -804,9 +827,9 @@ fn value_span(text: &str, v: usize, style: Style, kind: KeyKind, opener: Option<
                 match b[e] {
                     b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')' | b'`' | b'<' | b'>' => break,
                     q @ (b'"' | b'\'') if opener == Some(q) => break,
-                    // Inside a quoted string, a written escape ends the value:
-                    // the next assignment follows it.
-                    b'\\' if opener.is_some() && written_escape_at(b, e) => break,
+                    // Inside a quoted string, a written escape that the next
+                    // assignment follows ends the value.
+                    b'\\' if opener.is_some() && record_boundary_at(b, e) => break,
                     b'"' | b'\'' => e = closing_quote(b, e).map_or(line_end_at(b, e), |c| c + 1),
                     b'$' if b.get(e + 1) == Some(&b'{') => e = brace_end(b, e + 1),
                     b'\\' if e + 1 < b.len() && !matches!(b[e + 1], b'\n' | b'\r') => e += 2,
@@ -822,7 +845,7 @@ fn value_span(text: &str, v: usize, style: Style, kind: KeyKind, opener: Option<
                 if let Some(n) = text[v..e].find(q as char) {
                     e = v + n;
                 }
-                if let Some(n) = (v..e).find(|&n| written_escape_at(b, n)) {
+                if let Some(n) = (v..e).find(|&n| record_boundary_at(b, n)) {
                     e = n;
                 }
             }
@@ -931,6 +954,11 @@ mod tests {
         // A quote inside an earlier value does not close the string.
         let quoted = r#"printf 'A_TOKEN="canary-6"\nB_TOKEN=canary-7' > f"#;
         assert_eq!(red(quoted), format!(r#"printf 'A_TOKEN="{A}"\nB_TOKEN={A}' > f"#));
+        // A written escape NOT followed by a key and `=`/`:` is part of the
+        // value: the whole credential goes (EYES on `41735e5`).
+        assert_eq!(red(r"printf 'A_TOKEN=abc\ndef-rest\n' > f"), format!(r"printf 'A_TOKEN={A}' > f"));
+        assert_eq!(red(r#"echo -e "A_SECRET=x\t\ty z""#), format!(r#"echo -e "A_SECRET={A} z""#));
+        assert_eq!(red(r"printf 'A_TOKEN=abc\n\nB_TOKEN=d'"), format!(r"printf 'A_TOKEN={A}\n\nB_TOKEN={A}'"));
         // Unchanged: an unquoted value keeps a written escape as part of it
         // (the shell reads `\n` there as `n`), and an escaped quote stays in.
         assert_eq!(red(r"A_TOKEN=canary\nrest next"), format!("A_TOKEN={A} next"));
