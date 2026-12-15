@@ -3325,16 +3325,18 @@ pub(super) struct GatedRun {
 /// 550-char gated command into the user-voice channel a second time.
 pub(super) fn format_command_output(out: &tool_gate::CommandOutput) -> String {
     let mut s = String::new();
-    if !out.stdout.is_empty() {
-        s.push_str(&out.stdout);
-        if !out.stdout.ends_with('\n') {
-            s.push('\n');
-        }
-    }
-    if !out.stderr.is_empty() {
-        s.push_str(&out.stderr);
-        if !out.stderr.ends_with('\n') {
-            s.push('\n');
+    // #217 Part B (B5): what a host-run command printed reaches the agent
+    // redacted, shapes and assignments both, and each stream whole, before
+    // anything cuts it: the run under auto_allow returns this text, the
+    // approved run's out-of-band row and `gate_status` are built from it.
+    // `GatedRun::stdout` stays raw for the publish read-back's byte match.
+    for stream in [&out.stdout, &out.stderr] {
+        if !stream.is_empty() {
+            let shown = crate::policy::secret_scan::redact(stream);
+            s.push_str(&shown);
+            if !shown.ends_with('\n') {
+                s.push('\n');
+            }
         }
     }
     // Exit code + payload size + the executing shell, always (1.0.0 Batch 8
@@ -3458,6 +3460,23 @@ mod tests {
             .unwrap();
         assert!(out.contains("hi-there"), "out: {out}");
         assert!(out.contains("exit 0"), "out: {out}");
+    }
+
+    /// #217 Part B (B5): what a command run under auto_allow printed comes
+    /// back to the agent redacted — an assignment by its key alone, on stdout
+    /// and on stderr — and the output's size is still the command's own.
+    #[tokio::test]
+    async fn an_auto_allowed_runs_output_reaches_the_agent_redacted() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[gk("printf", GateMode::AutoAllow)], "s1", repo.path()).await;
+        // The value is split in the command, so only the OUTPUT holds it.
+        let command = "printf '%s%s\\n' 'CANARY_DB_PASSWORD=canary-' 'value-0001'; printf '%s%s\\n' 'API_TOKEN=canary-' 'value-0001' >&2";
+        let out = bridge.action_gate("s1".into(), "hands".into(), command.into(), false).await.unwrap();
+        assert!(!out.contains(crate::policy::secret_scan::CANARY_VALUE), "out: {out}");
+        assert!(out.contains(crate::policy::secret_scan::CANARY_REDACTED), "out: {out}");
+        assert!(out.contains("API_TOKEN=[redacted: assigned secret]"), "out: {out}");
+        assert!(out.contains("[action_gate → exit 0 · 65 output bytes"), "the size is the command's own: {out}");
     }
 
     /// Round 12 (EYES F19): `require_approval` parks whatever the keyword
@@ -4279,12 +4298,15 @@ mod tests {
         // The command text holds the token in two pieces, so only the OUTPUT is secret-shaped.
         let tail = "ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUv-AA";
         let command = format!(
-            "i=0; while [ $i -lt 400 ]; do printf 'padding line %s .........................\\n' $i; i=$((i+1)); done; printf '%s%s\\n' 'sk-' '{tail}'; printf 'last line\\n'"
+            "i=0; while [ $i -lt 400 ]; do printf 'padding line %s .........................\\n' $i; i=$((i+1)); done; printf '%s%s\\n' 'sk-' '{tail}'; printf '%s%s\\n' 'CANARY_DB_PASSWORD=canary-' 'value-0001'; printf 'last line\\n'"
         );
         let (bridge, cid) = approved_gate(&data, &repo, "printf", &command).await;
         let status = bridge.gate_status(&cid).await.unwrap();
         assert!(!status.contains(&format!("sk-{tail}")), "the printed token must not come back");
         assert!(status.contains("[redacted"), "its marker does: {}", &status[status.len().saturating_sub(400)..]);
+        // B5: an assignment in the tail, by its key alone.
+        assert!(!status.contains(crate::policy::secret_scan::CANARY_VALUE), "{}", &status[status.len().saturating_sub(400)..]);
+        assert!(status.contains(&format!("{}\nlast line", crate::policy::secret_scan::CANARY_REDACTED)), "{}", &status[status.len().saturating_sub(400)..]);
         assert!(status.contains("; the last ") && status.contains(" bytes — the whole row is in the channel"), "cut to its tail");
         assert!(status.contains("last line\n[action_gate → exit 0"), "the end is what is kept");
         assert!(!status.contains("padding line 0 "), "the head is what is dropped");
@@ -4573,7 +4595,8 @@ mod tests {
             .await
             .unwrap();
         // The command line holds no token; only its OUTPUT does.
-        let cmd = "printf '%s%s\\n' ghp_ 1234567890abcdefghijABCDEF".to_string();
+        // B5: and an assignment canary, its value split in the command too.
+        let cmd = "printf '%s%s\\n' ghp_ 1234567890abcdefghijABCDEF; printf '%s%s\\n' 'CANARY_DB_PASSWORD=canary-' 'value-0001'".to_string();
         let token = format!("{}{}", "ghp_", "1234567890abcdefghijABCDEF");
         let opts = vec!["Approve".to_string(), "Reject".to_string()];
         storage
@@ -4587,8 +4610,10 @@ mod tests {
         assert!(body.contains("Output:"), "it ran: {body}");
         assert!(!body.contains(&token), "the returned body is redacted: {body}");
         assert!(body.contains("[redacted: a GitHub access token]"), "{body}");
+        assert!(!body.contains(crate::policy::secret_scan::CANARY_VALUE) && body.contains(crate::policy::secret_scan::CANARY_REDACTED), "{body}");
         let rows = storage.messages_for_session("s1", None).await.unwrap();
         assert!(rows.iter().all(|m| !m.content.contains(&token)), "no stored row holds the token");
+        assert!(rows.iter().all(|m| !m.content.contains(crate::policy::secret_scan::CANARY_VALUE)), "no stored row holds the canary");
         assert!(rows.iter().any(|m| m.content.contains("[redacted: a GitHub access token]")));
     }
 

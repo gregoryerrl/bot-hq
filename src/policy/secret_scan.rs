@@ -601,7 +601,7 @@ mod tests {
             ("policy/violations.rs", 1),
             ("restart/preflight.rs", 1),
             ("restart/record.rs", 1),
-            ("signaling/bridge/action_gate.rs", 4),
+            ("signaling/bridge/action_gate.rs", 5),
             ("signaling/bridge/application_control.rs", 1),
             ("signaling/bridge/cl_push.rs", 1),
             ("signaling/bridge/cl_write.rs", 5),
