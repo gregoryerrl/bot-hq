@@ -1345,26 +1345,51 @@ mod tests {
         let repo = fixture.path().canonicalize().unwrap();
         std::fs::create_dir(repo.join("scripts")).unwrap();
         let wrapper = repo.join("scripts/relaunch.sh");
-        std::fs::write(&wrapper, "read -r -t 15 line\n").unwrap();
-        let mut child = std::process::Command::new("/bin/bash")
+        // The script marks that it has begun with a builtin, which starts no
+        // process, and only then waits: nothing of bash's own start is
+        // observed (feedback #202).
+        std::fs::write(&wrapper, ": > \"$0.ready\"\nread -r -t 15 line\n").unwrap();
+        // Killed and reaped whatever ends this test.
+        let mut child = Started(vec![std::process::Command::new("/bin/bash")
             .arg(&wrapper)
             .arg("--detached")
             .stdin(std::process::Stdio::piped())
             .spawn()
-            .unwrap();
-        let process = observe(child.id()).unwrap().unwrap().0;
+            .unwrap()]);
+        let pid = child.0[0].id();
+        let ready = repo.join("scripts/relaunch.sh.ready");
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ready.exists() {
+            assert!(
+                child.0[0].try_wait().unwrap().is_none(),
+                "the fixture's bash ended before its script began"
+            );
+            assert!(
+                std::time::Instant::now() < limit,
+                "the fixture's bash had not begun its script after 20 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let process = observe(pid).unwrap().unwrap().0;
         let wrong = Process {
             program: repo.join("other"),
             ..process.clone()
         };
         assert!(retire_legacy(&repo, &wrong).is_err());
-        assert!(child.try_wait().unwrap().is_none());
-        let stopped = retire_legacy(&repo, &process);
-        if stopped.is_err() {
-            let _ = child.kill();
+        assert!(child.0[0].try_wait().unwrap().is_none());
+        if let Err(refused) = retire_legacy(&repo, &process) {
+            // Say what was seen while the child still runs, so a refusal can be read.
+            let now = observe(pid);
+            let ps = crate::process::command("/bin/ps")
+                .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+            panic!("{refused:#}\nobserved before: {process:?}\nobserved now: {now:?}\nps: {ps:?}");
         }
-        child.wait().unwrap();
-        stopped.unwrap();
+        // Retired, not run out: the fixture's own `read -t 15` would end it with a status.
+        use std::os::unix::process::ExitStatusExt;
+        let ended = child.0[0].wait().unwrap();
+        assert_eq!(ended.signal(), Some(libc::SIGKILL), "{ended:?}");
     }
 
     /// Ubuntu 22.04 starts `/bin/bash` as `/usr/bin/bash`: the command line
