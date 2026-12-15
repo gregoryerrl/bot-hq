@@ -55,7 +55,8 @@
 //!   (`String,`, `hunter;`), or a structure (`{ min: 12 };`). So a
 //!   credential that is literally such a name is kept, and a prose line that
 //!   starts `Password: …` is redacted.
-//! * A reference is kept only whole: `${…}`, `$(…)`, `%NAME%`, `{{…}}`, a
+//! * A reference is kept only whole: `${NAME}` (an expansion carrying a
+//!   default, `${NAME:-value}`, goes), `$(…)`, `%NAME%`, `{{…}}`, a
 //!   `<placeholder>`, and `$NAME` — unquoted, or quoted when NAME is an
 //!   upper-case environment name. A credential that is literally an unquoted
 //!   `true` or `$name` is kept; a quoted `"$ecret"` goes. A non-secret value
@@ -204,8 +205,10 @@ fn is_reference(v: &str, quoted: bool) -> bool {
         chars.next().is_some_and(|c| c == '_' || if upper { c.is_ascii_uppercase() } else { c.is_ascii_alphabetic() })
             && chars.all(|c| c == '_' || c.is_ascii_digit() || if upper { c.is_ascii_uppercase() } else { c.is_ascii_alphabetic() })
     };
+    // `${NAME}` only: an expansion with a default or an alternative
+    // (`${NAME:-value}`, `${NAME:=value}`, `${NAME:+value}`) carries a value.
     if let Some(inner) = v.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
-        return !inner.is_empty() && !inner.contains(['{', '}', ' ', '\t']);
+        return ident(inner, false);
     }
     if let Some(inner) = v.strip_prefix("$(").and_then(|r| r.strip_suffix(')')) {
         return !inner.trim().is_empty();
@@ -431,16 +434,27 @@ fn quoted_key(text: &str, q: usize, out: &mut Vec<SecretSpan>) -> Option<usize> 
     let b = text.as_bytes();
     let quote = b[q];
     let mut e = q + 1;
-    while e < b.len() && b[e] != quote && b[e] != b'\n' && e - q <= 96 {
+    while e < b.len() && b[e] != quote && b[e] != b'\n' && e - q <= 192 {
         if b[e] == b'\\' {
-            return None;
+            // A JSON escape in the key (`"pass\u0077ord"`): double quotes only.
+            if quote != b'"' {
+                return None;
+            }
+            e += 1;
         }
         e += 1;
     }
     if e >= b.len() || b[e] != quote {
         return None;
     }
-    let key = &text[q + 1..e];
+    let raw = &text[q + 1..e];
+    let decoded;
+    let key = if raw.contains('\\') {
+        decoded = decode_json_key(raw)?;
+        decoded.as_str()
+    } else {
+        raw
+    };
     let mut p = e + 1;
     while p < b.len() && matches!(b[p], b' ' | b'\t') {
         p += 1;
@@ -466,11 +480,22 @@ fn quoted_key(text: &str, q: usize, out: &mut Vec<SecretSpan>) -> Option<usize> 
 fn escaped_key(text: &str, q: usize, out: &mut Vec<SecretSpan>) -> Option<usize> {
     let b = text.as_bytes();
     let start = q + 2;
-    let len = text[start..].find("\\\"")?;
-    if len == 0 || len > 96 || text[start..start + len].contains(['\\', '\n', '"']) {
+    let close = escaped_string_end(b, start)?;
+    let raw = &text[start..close];
+    if raw.is_empty() || raw.len() > 192 || raw.contains(['\n', '"']) {
         return None;
     }
-    let close = start + len;
+    // One escape level down, then the key's own JSON escapes.
+    let mut once = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            once.extend(chars.next());
+        } else {
+            once.push(c);
+        }
+    }
+    let decoded = if once.contains('\\') { decode_json_key(&once)? } else { once };
     let mut p = close + 2;
     while p < b.len() && matches!(b[p], b' ' | b'\t') {
         p += 1;
@@ -478,13 +503,19 @@ fn escaped_key(text: &str, q: usize, out: &mut Vec<SecretSpan>) -> Option<usize>
     if p >= b.len() || b[p] != b':' {
         return None;
     }
-    let kind = key_kind(&text[start..close]);
+    let kind = key_kind(&decoded);
     let mut v = p + 1;
     while v < b.len() && matches!(b[v], b' ' | b'\t') {
         v += 1;
     }
     typed_value(text, v, kind, true, out);
     Some(close + 2)
+}
+
+/// A JSON string's inside with its escapes decoded (`pass\u0077ord` →
+/// `password`), or `None` when they are not valid JSON escapes.
+fn decode_json_key(inner: &str) -> Option<String> {
+    serde_json::from_str::<String>(&format!("\"{inner}\"")).ok().filter(|k| k.len() <= 96)
 }
 
 /// The end of a quoted string starting at `v` (the opening quote), honouring
@@ -1016,5 +1047,39 @@ mod tests {
         let outer: String = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
         let v: serde_json::Value = serde_json::from_str(&outer).unwrap();
         assert_eq!((v["client_secret"].as_str(), v["b"].as_i64()), (Some(J), Some(2)));
+    }
+
+    /// A credential key written with JSON escapes is the key it decodes to
+    /// (EYES `2685bcc1`), in JSON in text, in JSON quoted in a string, and in
+    /// a clipped reply.
+    #[test]
+    fn a_key_written_with_json_escapes_is_read_decoded() {
+        let text = r#"{"user": "a", "password": "canary-u-0001", "client_secret": 42, "n": 1}"#;
+        let out = full(text);
+        assert!(!out.contains("canary-u-0001") && !out.contains("42,"), "{out}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        assert_eq!((v["password"].as_str(), v["client_secret"].as_str(), v["n"].as_i64()), (Some(A), Some(J), Some(1)));
+        let printed = serde_json::to_string(text).unwrap();
+        let out = full(&printed);
+        assert!(!out.contains("canary-u-0001"), "{out}");
+        let inner: String = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+        let v: serde_json::Value = serde_json::from_str(&inner).unwrap_or_else(|e| panic!("{e}: {inner}"));
+        assert_eq!((v["password"].as_str(), v["client_secret"].as_str()), (Some(A), Some(J)));
+        let clipped = r#"{"summary": "s", "api_key": {"current": "canary-u-0002", "#;
+        assert!(!full(clipped).contains("canary-u-0002"), "{}", full(clipped));
+        // An escaped quote in a key is still that key.
+        assert_eq!(red(r#"{"a\"b": "x", "token": "canary-u-0003"}"#), format!(r#"{{"a\"b": "x", "token": "{A}"}}"#));
+    }
+
+    /// A shell expansion that carries a default or an alternative carries a
+    /// value (EYES `2eb206dc`); only a plain `${NAME}` is a reference.
+    #[test]
+    fn an_expansion_with_a_default_is_a_value() {
+        assert_eq!(red("DB_PASSWORD=${DB_PASSWORD:-canary-default-0001}"), format!("DB_PASSWORD={A}"));
+        assert_eq!(red("password: \"${VAULT_PW:=canary-default-0002}\""), format!("password: \"{A}\""));
+        assert_eq!(red(r#"{"token": "${T:+canary-default-0003}"}"#), format!(r#"{{"token": "{A}"}}"#));
+        for kept in ["DB_PASSWORD=${DB_PASSWORD}", "password: \"${vault_db_password}\""] {
+            assert_eq!(red(kept), kept, "{kept}");
+        }
     }
 }
