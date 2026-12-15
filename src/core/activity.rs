@@ -344,24 +344,39 @@ impl ActivityTracker {
     /// its runtime starts by itself cannot reach a model while paused. Only
     /// while the latch is set, checked under its lock; [`set_paused`]`(false)`
     /// continues them. Returns each participant it acted on and what the stop
-    /// did ([`GroupStop`](crate::agents::spawn::GroupStop): a `Failed` one —
-    /// Windows, or a failed signal — is the caller's to end).
+    /// did ([`GroupStop`](crate::agents::spawn::GroupStop)). One that could
+    /// not be stopped — Windows, or a failed signal — was ENDED by its
+    /// owner's kill (EYES 5b805da8), whoever calls this: the Pause's
+    /// escalation, the late discovery in a turn, a runtime starting under the
+    /// Pause. Its stale session is then fenced against any respawn but
+    /// Resume's — and so is any slot where a runtime that registers later
+    /// would be ended rather than stopped (Windows).
     ///
     /// [`PromptGate::armed`]: crate::core::prompt_gate::PromptGate::armed
     /// [`set_paused`]: Self::set_paused
     pub fn stop_unguarded(&self) -> Vec<(String, crate::agents::spawn::GroupStop)> {
+        use crate::agents::spawn::GroupStop;
         let _g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !self.paused.load(Ordering::Acquire) {
             return Vec::new();
         }
-        self.prompt_gate
+        let stopped: Vec<(String, GroupStop)> = self
+            .prompt_gate
             .unguarded()
             .into_iter()
             .map(|slug| {
                 let stopped = crate::agents::spawn::stop_group(&self.session_id, &slug);
                 (slug, stopped)
             })
-            .collect()
+            .collect();
+        let ends = |slug: &str, how: GroupStop| {
+            how == GroupStop::Ended
+                || (how == GroupStop::Absent && !crate::agents::spawn::stops_processes(&self.session_id, slug))
+        };
+        if stopped.iter().any(|(slug, how)| ends(slug, *how)) {
+            self.respawn_fenced.store(true, Ordering::Release);
+        }
+        stopped
     }
 
     /// A Pause began whose process stop is still owed: the cancel does not
@@ -371,10 +386,15 @@ impl ActivityTracker {
         g.pause_stop_pending = true;
     }
 
-    /// The Pause's process stop is done (or ended the runtimes it could not
-    /// stop): the cancel may settle.
-    pub fn end_pause_stop(&self) {
+    /// The process stop of the Pause of `generation` is done (or ended the
+    /// runtimes it could not stop, and their exits are confirmed or timed
+    /// out): the cancel may settle. A newer Pause's own stop stays owed
+    /// (EYES 89e0f230).
+    pub fn end_pause_stop(&self, generation: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if self.pause_generation.load(Ordering::Acquire) != generation {
+            return;
+        }
         g.pause_stop_pending = false;
         self.recompute_locked(&mut g, false);
     }
@@ -773,6 +793,76 @@ mod tests {
         unregister_group(&session, "hands", hands.id());
         unregister_group(&session, "hands", retry.id());
         unregister_group(&session, "eyes", eyes.id());
+    }
+
+    /// #216, EYES 5b805da8: where a Pause cannot stop a process (Windows; a
+    /// failed signal), the runtime is ENDED by its owner's own kill — not
+    /// left running, not signalled by a pid — and the stale session is
+    /// fenced, whoever asked for the stop; a runtime that registers later
+    /// under the held slot is ended as it registers; the end is confirmed
+    /// only when the owner unregisters the reaped process; Resume clears the
+    /// fence. Simulated on any platform: the stand-in owner is a handle's
+    /// kill channel, the pids are never signalled.
+    #[tokio::test]
+    async fn a_runtime_a_pause_cannot_stop_is_ended_by_its_owner_and_fenced() {
+        use crate::agents::spawn::{await_ended, register_owned_group, simulate_no_stop, unregister_group, GroupStop};
+        let owner = || {
+            let (ktx, krx) = tokio::sync::oneshot::channel::<()>();
+            let handle = crate::agents::AgentHandle::from_parts(
+                "hands".into(), "s", tokio::sync::mpsc::channel(1).1, tokio::sync::mpsc::channel(1).0,
+                tokio::sync::mpsc::channel(1).0, ktx,
+            );
+            (handle, krx)
+        };
+        let session = format!("s-nostop-{}", std::process::id());
+        let t = ActivityTracker::new(session.clone(), Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into()]);
+        t.prompt_gate.set_gated("hands", true);
+        simulate_no_stop(&session, "hands");
+        // Fake pids: with no stop they are never signalled; the owner's kill
+        // is the only way the end goes.
+        let (first, mut first_kill) = owner();
+        register_owned_group(&session, "hands", 4_000_001, Some(first.stop_control()));
+        t.set_paused(true);
+        assert_eq!(t.stop_unguarded(), vec![("hands".to_string(), GroupStop::Ended)]);
+        assert!(first_kill.try_recv().is_ok(), "ended through its owner");
+        assert!(t.respawn_fenced(), "the stale session is fenced");
+        // A runtime registering under the held slot is ended as it does.
+        let (late, mut late_kill) = owner();
+        register_owned_group(&session, "hands", 4_000_002, Some(late.stop_control()));
+        assert!(late_kill.try_recv().is_ok(), "a late registration is ended too");
+        let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        assert!(!await_ended(&session, "hands", soon).await, "not confirmed before the owner reaps it");
+        unregister_group(&session, "hands", 4_000_001);
+        unregister_group(&session, "hands", 4_000_002);
+        assert!(await_ended(&session, "hands", soon).await, "confirmed once both are reaped");
+        // A slot whose runtime is not there yet is fenced too where a later
+        // one would be ended, not stopped.
+        t.set_paused(false);
+        assert!(!t.respawn_fenced(), "Resume clears the fence");
+        t.set_paused(true);
+        simulate_no_stop(&session, "hands");
+        assert_eq!(t.stop_unguarded(), vec![("hands".to_string(), GroupStop::Absent)]);
+        assert!(t.respawn_fenced());
+        t.set_paused(false);
+        drop((first, late));
+    }
+
+    /// EYES 89e0f230: an older Pause's settling cannot settle a newer one.
+    #[test]
+    fn an_older_pause_cannot_settle_a_newer_one() {
+        let t = ActivityTracker::new("s-gen", Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into()]);
+        t.begin_pause_stop();
+        t.set_cancelling(true);
+        t.set_paused(true);
+        let older = t.pause_generation();
+        t.set_paused(false);
+        t.begin_pause_stop();
+        t.set_cancelling(true);
+        t.set_paused(true);
+        t.end_pause_stop(older);
+        assert!(t.is_cancelling(), "the newer Pause's stop is still owed");
+        t.end_pause_stop(t.pause_generation());
+        assert!(!t.is_cancelling(), "settled by its own");
     }
 
     #[test]

@@ -41,6 +41,9 @@ const RESUME_NOTICE: &str = "▶ Resumed. Continue exactly where you left off �
 /// (warm cache, no respawn); the SIGKILL fallback covers a dropped interrupt or a
 /// wedged agent.
 const INTERRUPT_ESCALATION: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a Pause waits for the owner of a runtime it ended to reap it
+/// before the session may read Paused (#216, EYES 89e0f230).
+const PAUSE_EXIT_CONFIRMATION: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Outcome of initiating a cancel (`AppState::cancel_session_turn`).
 pub enum CancelOutcome {
@@ -942,7 +945,7 @@ impl AppState {
     ///   when HANDS is not mid an atomic op, returning [`CancelOutcome::Done`];
     /// - **deferred** kill ([`CancelOutcome::Deferred`]) when HANDS is mid a
     ///   `git commit`/`git push`/migration — the caller polls the returned flag
-    ///   and calls [`cancel_kill_now`](Self::cancel_kill_now) once it clears, so
+    ///   and calls [`end_paused_runtimes`](Self::end_paused_runtimes) once it clears, so
     ///   the working tree is never left half-written.
     ///
     /// On a kill, each supervisor tears down, its pump's event channel closes,
@@ -1181,7 +1184,7 @@ impl AppState {
     /// The interrupt half of a cancel: send a `control_request` interrupt to both
     /// live agents (abort the in-flight turn, keep the process — warm cache, no
     /// `--resume` respawn), wait up to `INTERRUPT_ESCALATION` for them to go idle,
-    /// and SIGKILL-escalate via [`cancel_kill_now`](Self::cancel_kill_now) only if
+    /// and SIGKILL-escalate via [`end_paused_runtimes`](Self::end_paused_runtimes) only if
     /// they don't honor it in time. Queues the post-cancel reconciliation nudge in
     /// EITHER outcome. Driven by a detached task from the Tauri command — the
     /// non-atomic path immediately, the atomic-deferred path once the op completes.
@@ -1195,14 +1198,22 @@ impl AppState {
         snapshot: Option<crate::storage::PressSnapshot>,
     ) {
         let entered = std::time::Instant::now();
-        let (activity, cancel_superseded, hands_queued, eyes_queued) = {
+        let (activity, cancel_superseded, hands_queued, eyes_queued, generation, interrupted) = {
             let sessions = self.sessions.lock().await;
             let Some(handle) = sessions.get(session_id) else {
                 return; // session gone → nothing to cancel
             };
+            // THIS Pause and the runtimes it interrupts: the only ones its
+            // kill may end (EYES 89e0f230) — not a resumed session's, not a
+            // newer Pause's, not a replacement runtime.
+            let generation = handle.activity.pause_generation();
+            let interrupted: Vec<(String, String)> = handle
+                .agents()
+                .map(|a| (a.slug.clone(), a.handle.incarnation().id().to_string()))
+                .collect();
             // Participants that CANNOT edit files go first (side-effect-safe), then
             // the ones that can —
-            // mirrors cancel_kill_now. `interrupt` is best-effort (&self try_send);
+            // mirrors end_paused_runtimes. `interrupt` is best-effort (&self try_send);
             // a full/closed control channel returns false and the idle-watch below
             // times out into the SIGKILL fallback.
             //
@@ -1235,6 +1246,8 @@ impl AppState {
                 Arc::clone(&handle.cancel_superseded),
                 hands_queued,
                 eyes_queued,
+                generation,
+                interrupted,
             )
         };
 
@@ -1244,31 +1257,43 @@ impl AppState {
         let idled = activity.idled_since_cancel();
         let outcome = Self::escalation_outcome(both_idle, superseded, idled);
 
-        // #216 (EYES 84548bd0, 6ec6fcd7): FIRST, before any bookkeeping that
-        // awaits a database or a lock, a runtime the prompt gate does not
-        // guard is stopped at the process — its turn is interrupted (or about
-        // to be killed), and the atomic grace was already given. A runtime
-        // that cannot be stopped (Windows, a failed signal) is ended instead,
-        // and the stale session it leaves is fenced against any respawn but
-        // Resume's (EYES 39573ed7). Only then may the cancel settle: until
-        // `end_pause_stop` the session still reads as stopping, not Paused.
+        // #216 (EYES 84548bd0, 6ec6fcd7, 89e0f230): FIRST, before any
+        // bookkeeping that awaits a database or a lock, the Pause's processes
+        // are dealt with — the atomic grace was already given:
+        // - a runtime the prompt gate does not guard is stopped at the
+        //   process, or ENDED by its owner's kill where it cannot be stopped
+        //   (Windows, a failed signal), its stale session fenced;
+        // - on a timeout, the turns that did not stop are ended — only while
+        //   THIS Pause stands, and only the runtimes it interrupted, checked
+        //   under the reacquired lock;
+        // - and each end is CONFIRMED (the owner reaped the process) before
+        //   the session may read Paused: until `end_pause_stop` it still
+        //   reads as stopping. A confirmation is waited for up to
+        //   `PAUSE_EXIT_CONFIRMATION`; one that does not come is said.
         let stopped = activity.stop_unguarded();
-        let stop_window_ms = deferred_ms + entered.elapsed().as_millis() as u64;
-        let unstoppable: Vec<String> = stopped
-            .iter()
-            .filter(|(_, how)| *how == crate::agents::spawn::GroupStop::Failed)
-            .map(|(slug, _)| slug.clone())
-            .collect();
-        if !unstoppable.is_empty() && !matches!(outcome, EscalationOutcome::Sigkill) {
-            let mut sessions = self.sessions.lock().await;
-            if let Some(handle) = sessions.get_mut(session_id) {
-                handle.activity.fence_respawn();
-                for agent in handle.agents_mut().filter(|a| unstoppable.contains(&a.slug)) {
-                    agent.handle.kill();
-                }
+        let killed = if matches!(outcome, EscalationOutcome::Sigkill) {
+            self.end_paused_runtimes(session_id, generation, &interrupted).await
+        } else {
+            Vec::new()
+        };
+        let confirm_by = tokio::time::Instant::now() + PAUSE_EXIT_CONFIRMATION;
+        let mut unconfirmed: Vec<String> = Vec::new();
+        for (slug, how) in &stopped {
+            if *how == crate::agents::spawn::GroupStop::Ended
+                && !crate::agents::spawn::await_ended(session_id, slug, confirm_by).await
+            {
+                unconfirmed.push(slug.clone());
             }
         }
-        activity.end_pause_stop();
+        for (slug, end) in &killed {
+            let left = confirm_by.saturating_duration_since(tokio::time::Instant::now());
+            if let Err(e) = end.wait_stopped(left).await {
+                tracing::warn!(session_id, agent = %slug, error = %e, "pause: the end of a runtime was not confirmed");
+                unconfirmed.push(slug.clone());
+            }
+        }
+        let stop_window_ms = deferred_ms + entered.elapsed().as_millis() as u64;
+        activity.end_pause_stop(generation);
         if !stopped.is_empty() {
             tracing::info!(session_id, ?stopped, window_ms = stop_window_ms, "pause: unguarded runtimes stopped at the process");
         }
@@ -1299,7 +1324,8 @@ impl AppState {
             tracing::warn!(?e, session_id, "cancel: could not record cancel event");
         }
 
-        if !unstoppable.is_empty() {
+        let ended_any = stopped.iter().any(|(_, how)| *how == crate::agents::spawn::GroupStop::Ended);
+        if ended_any || !killed.is_empty() {
             self.pending_reconcile.lock().await.insert(session_id.to_string());
         }
         if !stopped.is_empty() {
@@ -1316,7 +1342,7 @@ impl AppState {
             if !held.is_empty() {
                 parts.push(format!("{} is held stopped until Resume", held.join(", ")));
             }
-            let ended = names(GroupStop::Failed);
+            let ended = names(GroupStop::Ended);
             if !ended.is_empty() {
                 parts.push(format!(
                     "{} could not be stopped and was ended; Resume starts it again",
@@ -1326,6 +1352,23 @@ impl AppState {
             text.push_str(&parts.join(", and "));
             text.push_str(&format!(" ({stop_window_ms} ms after the Pause).]"));
             crate::core::post_system_notice(&self.storage, Some(&self.bridge), session_id, MessageKind::SystemNotice, text, None).await;
+        }
+        if !unconfirmed.is_empty() {
+            unconfirmed.sort();
+            unconfirmed.dedup();
+            crate::core::post_system_notice(
+                &self.storage,
+                Some(&self.bridge),
+                session_id,
+                MessageKind::SystemNotice,
+                format!(
+                    "[System: Paused, but bot-hq could not confirm within {} s that the runtime of {} it ended has exited.]",
+                    PAUSE_EXIT_CONFIRMATION.as_secs(),
+                    unconfirmed.join(", ")
+                ),
+                None,
+            )
+            .await;
         }
 
         match outcome {
@@ -1357,56 +1400,57 @@ impl AppState {
                 );
             }
             EscalationOutcome::Sigkill => {
+                // Already ended above, before the bookkeeping — or left alone
+                // because the Pause was resumed or replaced meanwhile.
                 tracing::warn!(
                     session_id,
                     secs = INTERRUPT_ESCALATION.as_secs(),
+                    ended = killed.len(),
                     "cancel: interrupt not honored in time — SIGKILL fallback"
                 );
-                // cancel_kill_now kills the process group AND queues the nudge.
-                self.cancel_kill_now(session_id).await;
             }
         }
     }
 
-    /// The kill half of a cancel: tear down every agent NOW and queue the
-    /// post-cancel reconciliation nudge. The SIGKILL fallback for
-    /// [`interrupt_then_escalate`](Self::interrupt_then_escalate) when an agent
-    /// doesn't honor the interrupt in time. Re-acquires `sessions`; a no-op if the
-    /// session is already gone.
-    pub async fn cancel_kill_now(&self, session_id: &str) {
-        let killed = {
-            let mut sessions = self.sessions.lock().await;
-            if let Some(handle) = sessions.get_mut(session_id) {
-                // Agents that cannot edit files are side-effect-safe; kill them
-                // first. A mutation-capable agent may be mid-tool, so it goes
-                // last. Capability, not turn position — same rule as
-                // `interrupt_then_escalate`.
-                let mut hands: Option<&mut SessionAgent> = None;
-                for agent in handle.agents_mut() {
-                    if agent.edits_files() {
-                        hands = Some(agent);
-                    } else {
-                        agent.handle.kill();
-                    }
-                }
-                if let Some(h) = hands {
-                    h.handle.kill();
-                }
-                true
-            } else {
-                false
-            }
-        };
-        if killed {
-            // Queue a post-cancel reconciliation nudge for the next user message
-            // (consumed in `broadcast`) — separate lock, acquired after releasing
-            // `sessions`, so there's no nested lock ordering to deadlock on.
-            self.pending_reconcile
-                .lock()
-                .await
-                .insert(session_id.to_string());
-            tracing::info!(session_id, "cancel: killed in-flight turn(s)");
+    /// The kill half of a cancel (the SIGKILL fallback of
+    /// [`interrupt_then_escalate`](Self::interrupt_then_escalate) when a turn
+    /// does not honour the interrupt in time). Re-acquires `sessions` and
+    /// ends ONLY the runtimes the Pause of `generation` interrupted
+    /// (`(slug, incarnation id)`), and only while that Pause stands (EYES
+    /// 89e0f230): a Resume, a newer Pause or a replacement runtime between
+    /// the interrupt and now is left alone. Agents that cannot edit files go
+    /// first (side-effect-safe); a mutation-capable one may be mid-tool, so
+    /// it goes last. The stale session is fenced against any respawn but
+    /// Resume's. Returns each ended runtime's stop control, to confirm its
+    /// exit with.
+    async fn end_paused_runtimes(
+        &self,
+        session_id: &str,
+        generation: u64,
+        interrupted: &[(String, String)],
+    ) -> Vec<(String, crate::agents::spawn::StopControl)> {
+        let mut sessions = self.sessions.lock().await;
+        let Some(handle) = sessions.get_mut(session_id) else { return Vec::new() };
+        if !handle.activity.is_paused() || handle.activity.pause_generation() != generation {
+            tracing::info!(session_id, "cancel: the Pause was resumed or replaced before its kill — nothing ended");
+            return Vec::new();
         }
+        let owned = |a: &SessionAgent| {
+            interrupted.iter().any(|(slug, id)| *slug == a.slug && id == a.handle.incarnation().id())
+        };
+        let mut ended = Vec::new();
+        for edits in [false, true] {
+            for agent in handle.agents_mut().filter(|a| a.edits_files() == edits && owned(a)) {
+                let end = agent.handle.stop_control();
+                end.kill();
+                ended.push((agent.slug.clone(), end));
+            }
+        }
+        if !ended.is_empty() {
+            handle.activity.fence_respawn();
+            tracing::info!(session_id, ended = ended.len(), "cancel: killed in-flight turn(s)");
+        }
+        ended
     }
 
     /// Close a session — both the user's Close button (`tauri_cmd::sessions`)
@@ -2193,6 +2237,11 @@ impl AppState {
             .cancel_superseded
             .store(true, std::sync::atomic::Ordering::Release);
         handle.activity.set_cancelling(false);
+        // A runtime a Pause ended (#216) is respawned below: its workspace is
+        // reconciled like a killed turn's.
+        if handle.activity.respawn_fenced() {
+            self.pending_reconcile.lock().await.insert(session_id.to_string());
+        }
         // A user message is the steer: release the pause latch so the dispatch
         // below runs the session normally (a Send while Paused = clarify/steer; the
         // Resume button routes here too, as a resume-notice broadcast).
@@ -2360,6 +2409,9 @@ impl AppState {
                 handle
                     .user_broadcasts
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if handle.activity.respawn_fenced() {
+                    self.pending_reconcile.lock().await.insert(session_id.to_string());
+                }
                 handle.activity.set_paused(false);
             }
         }
@@ -4117,6 +4169,92 @@ mod tests {
         unsafe { libc::kill(-(runtime.id() as i32), libc::SIGKILL); }
         let _ = runtime.wait();
         crate::agents::spawn::unregister_group(&sid, "hands", runtime.id());
+    }
+
+    /// #216 (EYES 89e0f230): a Pause whose interrupt is IGNORED ends the
+    /// runtime it interrupted before its bookkeeping — with the database's
+    /// writer held by someone else — and the session reads as stopping until
+    /// the owner confirms the exit; a Resume, or a newer Pause, during the
+    /// wait leaves the runtime alone, and the older Pause cannot settle the
+    /// newer one.
+    #[tokio::test]
+    async fn a_pause_that_times_out_ends_only_its_own_runtime_before_its_bookkeeping() {
+        for case in ["ignored", "resumed", "newer"] {
+            let sid = format!("s-pause-timeout-{case}-{}", std::process::id());
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Storage::open(&dir.path().join("t.db")).await.unwrap();
+            storage.create_session(&sid, "t", None).await.unwrap();
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            let server = crate::signaling::start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+            let state = Arc::new(AppState::new(crate::paths::Paths::for_data_dir(dir.path().to_path_buf()), storage.clone(), server).await);
+            let (mut handle, _stdin) = crate::core::session::stub_session_for_tests(&sid, &bridge).await;
+            let (ctx, _crx) = tokio::sync::mpsc::channel(4);
+            let (ktx, mut krx) = tokio::sync::oneshot::channel();
+            let (itx, _irx) = tokio::sync::mpsc::channel(4);
+            let (_etx, erx) = tokio::sync::mpsc::channel(1);
+            let (receipt, observer) = tokio::sync::watch::channel(None);
+            handle.participants[0].handle =
+                crate::agents::AgentHandle::from_parts("hands".into(), sid.as_str(), erx, itx, ctx, ktx).with_stop_observer(observer);
+            let activity = Arc::clone(&handle.activity);
+            state.sessions.lock().await.insert(sid.clone(), handle);
+            // Its turn never honours the interrupt.
+            activity.set_busy_slug("hands", true);
+            activity.begin_pause_stop();
+            activity.set_cancelling(true);
+            activity.set_paused(true);
+            let mut writer = storage.pool().acquire().await.unwrap();
+            sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+            let task = tokio::spawn({
+                let state = Arc::clone(&state);
+                let sid = sid.clone();
+                async move { state.interrupt_then_escalate(&sid, "2026-12-15T10:00:00Z", 0, false, None).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            match case {
+                "resumed" => activity.set_paused(false),
+                "newer" => {
+                    activity.set_paused(false);
+                    activity.begin_pause_stop();
+                    activity.set_cancelling(true);
+                    activity.set_paused(true);
+                }
+                _ => {}
+            }
+            let waited = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+            let mut killed = false;
+            while tokio::time::Instant::now() < waited {
+                if krx.try_recv().is_ok() {
+                    killed = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(killed, case == "ignored", "{case}");
+            assert!(!task.is_finished(), "{case}: the bookkeeping still waits for the writer");
+            if case == "ignored" {
+                assert!(activity.respawn_fenced(), "the stale session is fenced");
+                // Its pump saw the exit; the owner has not confirmed it yet.
+                activity.set_busy_slug("hands", false);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                assert!(activity.is_cancelling(), "stopping until the exit is confirmed");
+                receipt.send_replace(Some(Ok(())));
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                assert!(!activity.is_cancelling(), "settled to Paused once confirmed, writer still held");
+            } else {
+                assert!(!activity.respawn_fenced(), "{case}");
+            }
+            sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+            drop(writer);
+            tokio::time::timeout(std::time::Duration::from_secs(10), task).await.expect("bounded").unwrap();
+            if case == "newer" {
+                activity.set_busy_slug("hands", false);
+                assert!(activity.is_cancelling(), "the newer Pause's stop is still owed");
+            }
+            let rows = storage.messages_for_session(&sid, None).await.unwrap();
+            assert!(!rows.iter().any(|m| m.content.contains("could not confirm")), "{case}");
+            activity.set_paused(false);
+        }
     }
 
     /// #216 (EYES 39573ed7): a stale session whose runtime a Pause ended is

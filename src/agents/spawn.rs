@@ -34,17 +34,36 @@ use crate::storage::{AgentConfig, PersistedMessage};
 pub static CHILD_PIDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// A participant's process groups, by `(session, slug)`, and whether a Pause
-/// stopped it (#216, EYES 84548bd0): the process-level Pause for a Claude Code
+/// holds it (#216, EYES 84548bd0): the process-level Pause for a Claude Code
 /// runtime the prompt gate does not guard. The mark is the participant's, not
 /// one process's — a runtime that starts while it is set (the supervisor's
 /// retry, a replacement) is stopped as it registers, so nothing it starts by
 /// itself reaches a model before Resume. Every process the participant owns
 /// is listed (a replacement starts before its predecessor exits), and each is
 /// signalled by its own group, so continuing one never releases another.
-#[derive(Debug, Default)]
+///
+/// A process that cannot be stopped — the platform has no stop (Windows), or
+/// the signal failed — is ENDED, through its owner's own kill (the
+/// [`StopControl`] it registered with: the supervisor kills the very child it
+/// waits on, so a recycled pid is never signalled), and the participant's
+/// slot keeps its mark on every platform, so a runtime registering under it
+/// later is stopped or ended in the same way (EYES 5b805da8).
+#[derive(Default)]
 struct Group {
-    pids: Vec<u32>,
+    members: Vec<Member>,
     frozen: bool,
+    /// A test's stand-in for a platform without a process stop.
+    #[cfg(test)]
+    no_stop: bool,
+}
+
+struct Member {
+    pid: u32,
+    /// The owner's kill. `None` only for a test's bare process, which is
+    /// ended by its group instead.
+    end: Option<StopControl>,
+    /// Its end was asked for; [`await_ended`] waits for it to unregister.
+    ending: bool,
 }
 
 static GROUPS: LazyLock<Mutex<HashMap<(String, String), Group>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -53,15 +72,17 @@ fn groups() -> std::sync::MutexGuard<'static, HashMap<(String, String), Group>> 
     GROUPS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// What stopping a participant's processes did.
+/// What a Pause did to a participant's processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupStop {
     /// Every process it owns is stopped.
     Stopped,
-    /// A process it owns could not be stopped: the platform has no stop
-    /// (Windows) or the signal failed. The caller ends it instead.
-    Failed,
-    /// It owns no process now. Marked: one that starts is stopped as it does.
+    /// A process it owns could not be stopped (Windows, or a failed signal)
+    /// and was ended by its owner's kill. The participant is stale until
+    /// Resume starts it again; [`await_ended`] confirms the exit.
+    Ended,
+    /// It owns no process now. Marked: one that starts is stopped (or ended)
+    /// as it registers.
     Absent,
 }
 
@@ -93,53 +114,104 @@ fn signal_group(pid: u32, signal: GroupSignal) -> bool {
     }
 }
 
-pub(crate) fn register_group(session: &str, agent: &str, pid: u32) {
+impl Group {
+    fn stop(&self, pid: u32) -> bool {
+        #[cfg(test)]
+        if self.no_stop {
+            return false;
+        }
+        signal_group(pid, GroupSignal::Stop)
+    }
+}
+
+impl Member {
+    /// End this process through its owner (or, for a test's bare process,
+    /// its group). Marks it `ending` for [`await_ended`].
+    fn end(&mut self) {
+        self.ending = true;
+        match &self.end {
+            Some(end) => end.kill(),
+            None => {
+                signal_group(self.pid, GroupSignal::Kill);
+            }
+        }
+    }
+}
+
+/// Register a runtime's process under its participant, with its owner's kill.
+pub(crate) fn register_owned_group(session: &str, agent: &str, pid: u32, end: Option<StopControl>) {
     let mut g = groups();
     let group = g.entry((session.to_string(), agent.to_string())).or_default();
-    group.pids.push(pid);
-    if group.frozen && !signal_group(pid, GroupSignal::Stop) {
-        warn!(session, agent, pid, "a runtime that started while its participant is stopped could not be stopped");
+    let mut member = Member { pid, end, ending: false };
+    if group.frozen && !group.stop(pid) {
+        warn!(session, agent, pid, "a runtime that started while its participant is held by a Pause could not be stopped; ending it");
         // Not left running unseen while paused: ended, as a failed stop is.
-        signal_group(pid, GroupSignal::Kill);
+        member.end();
     }
+    group.members.push(member);
+}
+
+/// A test's bare process, ended by its group when it must be.
+#[cfg(test)]
+pub(crate) fn register_group(session: &str, agent: &str, pid: u32) {
+    register_owned_group(session, agent, pid, None);
 }
 
 pub(crate) fn unregister_group(session: &str, agent: &str, pid: u32) {
     let mut g = groups();
     let key = (session.to_string(), agent.to_string());
     if let Some(group) = g.get_mut(&key) {
-        group.pids.retain(|p| *p != pid);
-        if group.pids.is_empty() && !group.frozen {
+        group.members.retain(|m| m.pid != pid);
+        if group.members.is_empty() && !group.frozen {
             g.remove(&key);
         }
     }
 }
 
-/// Stop every process `agent` owns in `session` until [`continue_groups`],
-/// and mark the participant so a runtime it starts meanwhile is stopped too.
+/// Stop every process `agent` owns in `session` until [`continue_groups`] —
+/// ending, through its owner, any that cannot be stopped — and mark the
+/// participant so a runtime it starts meanwhile is held too.
 pub(crate) fn stop_group(session: &str, agent: &str) -> GroupStop {
     let mut g = groups();
     let group = g.entry((session.to_string(), agent.to_string())).or_default();
-    if cfg!(unix) {
-        group.frozen = true;
-    }
-    if group.pids.is_empty() {
+    group.frozen = true;
+    if group.members.is_empty() {
         return GroupStop::Absent;
     }
-    let mut all = true;
-    for &pid in &group.pids {
-        if !signal_group(pid, GroupSignal::Stop) {
-            warn!(session, agent, pid, "a Pause could not stop this runtime's process");
-            all = false;
+    let mut ended = false;
+    let pids: Vec<u32> = group.members.iter().filter(|m| !m.ending).map(|m| m.pid).collect();
+    for pid in pids {
+        if !group.stop(pid) {
+            warn!(session, agent, pid, "a Pause could not stop this runtime's process; ending it");
+            if let Some(member) = group.members.iter_mut().find(|m| m.pid == pid) {
+                member.end();
+            }
+            ended = true;
         }
     }
-    if all { GroupStop::Stopped } else { GroupStop::Failed }
+    if ended || group.members.iter().any(|m| m.ending) { GroupStop::Ended } else { GroupStop::Stopped }
+}
+
+/// Wait until every process of `agent` whose end was asked for has exited —
+/// its owner unregisters it only after reaping it. `false` at the deadline.
+pub(crate) async fn await_ended(session: &str, agent: &str, deadline: tokio::time::Instant) -> bool {
+    let key = (session.to_string(), agent.to_string());
+    loop {
+        let pending = groups().get(&key).is_some_and(|g| g.members.iter().any(|m| m.ending));
+        if !pending {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Continue every stopped participant of `session` and clear the marks.
 /// Returns `(continued, failed)` processes; one that cannot be continued is
-/// ended (it would otherwise stay stopped with its mark gone), and its
-/// participant starts again through the stale-session path.
+/// ended through its owner (it would otherwise stay stopped with its mark
+/// gone), and its participant starts again through the stale-session path.
 pub(crate) fn continue_groups(session: &str) -> (usize, usize) {
     let mut g = groups();
     let (mut continued, mut failed) = (0, 0);
@@ -149,19 +221,36 @@ pub(crate) fn continue_groups(session: &str) -> (usize, usize) {
         }
         if group.frozen {
             group.frozen = false;
-            for &pid in &group.pids {
-                if signal_group(pid, GroupSignal::Continue) {
+            for member in group.members.iter_mut().filter(|m| !m.ending) {
+                if signal_group(member.pid, GroupSignal::Continue) {
                     continued += 1;
                 } else {
                     failed += 1;
-                    warn!(session = %s, agent = %agent, pid, "a stopped runtime could not be continued; ending it");
-                    signal_group(pid, GroupSignal::Kill);
+                    warn!(session = %s, agent = %agent, pid = member.pid, "a stopped runtime could not be continued; ending it");
+                    member.end();
                 }
             }
         }
-        !group.pids.is_empty()
+        !group.members.is_empty()
     });
     (continued, failed)
+}
+
+/// Does a Pause STOP `agent`'s processes (rather than end them)? Not on
+/// Windows, which has no process stop.
+pub(crate) fn stops_processes(session: &str, agent: &str) -> bool {
+    #[cfg(test)]
+    if groups().get(&(session.to_string(), agent.to_string())).is_some_and(|g| g.no_stop) {
+        return false;
+    }
+    let _ = (session, agent);
+    cfg!(unix)
+}
+
+/// Make `agent` of `session` behave as on a platform with no process stop.
+#[cfg(test)]
+pub(crate) fn simulate_no_stop(session: &str, agent: &str) {
+    groups().entry((session.to_string(), agent.to_string())).or_default().no_stop = true;
 }
 
 /// Is `agent` of `session` marked stopped?
@@ -185,7 +274,7 @@ impl Drop for ReapGroup {
 /// The processes `agent` of `session` owns.
 #[cfg(test)]
 pub(crate) fn groups_of(session: &str, agent: &str) -> Vec<u32> {
-    groups().get(&(session.to_string(), agent.to_string())).map(|g| g.pids.clone()).unwrap_or_default()
+    groups().get(&(session.to_string(), agent.to_string())).map(|g| g.members.iter().map(|m| m.pid).collect()).unwrap_or_default()
 }
 
 /// Sync, signal-safe child reaper. Walks the registered PIDs and
@@ -1155,6 +1244,12 @@ impl StopControl {
         self.incarnation.stop_commands("parent process stopped",None,true);
         if let Some(tx) = self.kill.lock().unwrap_or_else(|p| p.into_inner()).take() { let _ = tx.send(()); }
     }
+    /// Wait for the runtime's cleanup receipt, without asking it to stop.
+    pub async fn wait_stopped(&self, timeout: Duration) -> std::result::Result<(), String> {
+        let observer = self.stopped.clone().ok_or("runtime has no shutdown observer")?;
+        tokio::time::timeout(timeout, observe_stop(observer)).await
+            .map_err(|_| "runtime shutdown was not acknowledged before the deadline".to_string())?
+    }
     pub async fn retire_and_wait(&self, timeout: Duration) -> std::result::Result<(), String> {
         self.incarnation.retire().await;
         self.kill();
@@ -1349,12 +1444,17 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
     // expose pids (we only ship darwin/linux) or after the child has
     // already been reaped — the registration is best-effort either way.
     let child_pid = child.id();
+    // The handle's kill and incarnation exist before the process registers,
+    // so a Pause that must end it reaches it through its owner (#216).
+    let kill_tx = Arc::new(Mutex::new(Some(kill_tx)));
+    let incarnation = crate::agents::incarnation::Incarnation::new();
     if let Some(pid) = child_pid {
         CHILD_PIDS
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pid);
-        register_group(&cfg.session_id, &cfg.agent_name, pid);
+        let end = StopControl { incarnation: incarnation.clone(), kill: kill_tx.clone(), stopped: Some(stopped_rx.clone()) };
+        register_owned_group(&cfg.session_id, &cfg.agent_name, pid, Some(end));
     }
 
     let stdin = child.stdin.take().context("subprocess missing stdin")?;
@@ -1424,9 +1524,9 @@ async fn spawn_with_command(cfg: SpawnConfig, mut cmd: Command) -> Result<AgentH
         event_rx,
         input_tx: ParticipantInput::new(cfg.session_id, input_tx),
         control_tx,
-        kill_tx: Arc::new(Mutex::new(Some(kill_tx))),
+        kill_tx,
         interrupted_epoch: Arc::new(std::sync::atomic::AtomicU64::new(NO_INTERRUPT_EPOCH)),
-        incarnation: crate::agents::incarnation::Incarnation::new(),
+        incarnation,
     })
 }
 

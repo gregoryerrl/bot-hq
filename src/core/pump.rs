@@ -3049,20 +3049,32 @@ pub async fn pump_agent(
 }
 
 /// The channel is told once per runtime that the prompt gate does not guard
-/// it (#216, EYES 84548bd0), and what a Pause does about it.
+/// it (#216, EYES 84548bd0), and what a Pause does about it. Found while
+/// paused (a page written just before the Pause), the runtime is held now:
+/// stopped at the process, or — where it cannot be stopped — ended by its
+/// owner's kill and fenced until Resume (EYES 5b805da8; the tracker does
+/// both, whoever asks).
 async fn tell_gate_unarmed(storage: &Storage, cfg: &PumpConfig) {
     warn!(agent = %cfg.slug, "the prompt gate is not armed for this runtime");
-    // Found while paused (a page written just before the Pause): stop it now.
+    let mut now = String::new();
     if let Some(activity) = cfg.activity.as_ref() {
         for (slug, stopped) in activity.stop_unguarded() {
-            tracing::info!(slug, ?stopped, "an unguarded runtime found during a Pause was stopped");
+            tracing::info!(slug, ?stopped, "an unguarded runtime found during a Pause was held");
+            if *slug == *cfg.slug {
+                now = match stopped {
+                    crate::agents::spawn::GroupStop::Ended => format!(
+                        " The session is paused and {slug}'s process could not be stopped, so it was ended; Resume starts it again."
+                    ),
+                    _ => format!(" The session is paused, so {slug}'s process is held stopped until Resume."),
+                };
+            }
         }
     }
     let text = format!(
         "[System: bot-hq's Pause guard did not run before a turn of {slug}: its hook was not set up, could \
          not run, or a Claude Code setting outside bot-hq turns hooks off. Until {slug} is restarted with the \
-         guard running, a Pause also stops {slug}'s process (macOS and Linux; on Windows a Pause interrupts \
-         its turns but cannot stop one its runtime starts by itself).]",
+         guard running, a Pause also stops {slug}'s process, or ends it where it cannot be stopped (Windows); \
+         Resume starts it again.{now}]",
         slug = cfg.slug
     );
     if crate::core::post_system_notice(storage, cfg.bridge.as_deref(), &cfg.session_id, MessageKind::SystemNotice, text, None)
@@ -5495,6 +5507,61 @@ mod tests {
             drop(ev_tx);
             task.await.unwrap();
         }
+    }
+
+    /// EYES 5b805da8: a runtime found unguarded AFTER the Pause settled (a
+    /// page written just before it, echoed without its hook asking) is held
+    /// at once — and where its process cannot be stopped (Windows; here
+    /// simulated), ended through its owner's kill and fenced, and the
+    /// channel says so; never only logged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_runtime_found_unguarded_after_the_pause_is_ended_where_it_cannot_stop() {
+        let (storage, state) = setup().await;
+        let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        cfg.bridge = Some(Arc::clone(&bridge));
+        cfg.prompt_gated = true;
+        let cell = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        cfg.turn_epoch = Some(cell.clone());
+        // The process registry is keyed by the tracker's session.
+        let tracked = format!("s-late-unarmed-{}", std::process::id());
+        let activity = crate::core::ActivityTracker::new(
+            tracked.clone(), Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into()],
+        );
+        cfg.activity = Some(Arc::clone(&activity));
+        activity.prompt_gate.set_gated("hands", true);
+        activity.prompt_gate.decide("hands", "boot", false);
+        activity.prompt_gate.record_dealt("hands", 1, "p1", "[bot-hq page p1]\npage one");
+        let (ktx, mut krx) = tokio::sync::oneshot::channel::<()>();
+        let owner = crate::agents::AgentHandle::from_parts(
+            "hands".into(), "s1", mpsc::channel(1).1, mpsc::channel(1).0, mpsc::channel(1).0, ktx,
+        );
+        crate::agents::spawn::simulate_no_stop(&tracked, "hands");
+        crate::agents::spawn::register_owned_group(&tracked, "hands", 4_000_101, Some(owner.stop_control()));
+        // The Pause settled: nothing was unguarded when it ran.
+        activity.set_cancelling(true);
+        activity.set_paused(true);
+        assert!(activity.stop_unguarded().is_empty() && !activity.is_cancelling());
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+        ev_tx.send(AgentEvent::PromptEchoed("p1".into())).await.unwrap();
+        ev_tx.send(AgentEvent::Text("work".into())).await.unwrap();
+        ev_tx.send(turn_end()).await.unwrap();
+        assert_eq!(next_epoch(&mut ring_rx).await, 1);
+        assert!(krx.try_recv().is_ok(), "ended through its owner");
+        assert!(activity.respawn_fenced(), "fenced until Resume");
+        let rows = storage.messages_for_session("s1", None).await.unwrap();
+        assert!(
+            rows.iter().any(|m| m.content.contains("Pause guard did not run") && m.content.contains("could not be stopped, so it was ended")),
+            "{:?}",
+            rows.iter().map(|m| &m.content).collect::<Vec<_>>()
+        );
+        drop(ev_tx);
+        task.await.unwrap();
+        activity.set_paused(false);
+        crate::agents::spawn::unregister_group(&tracked, "hands", 4_000_101);
+        drop(owner);
     }
 
     /// Round 12 (the user's Q3): a transient errored turn RETRIES instead of

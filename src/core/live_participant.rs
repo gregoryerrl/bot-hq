@@ -185,9 +185,11 @@ impl CandidateDraft {
         let prompt_gated = config.runtime() == crate::agents::runtime::Runtime::ClaudeCode;
         context.activity.prompt_gate.set_gated(&self.p.slug, prompt_gated);
         // A runtime that starts during a Pause is not yet known to be guarded:
-        // it is stopped now and continued at Resume (#216, EYES 84548bd0).
+        // it is stopped now and continued at Resume — or, where it cannot be
+        // stopped, ended by its owner's kill and fenced until Resume (#216,
+        // EYES 84548bd0, 5b805da8; the tracker does both).
         for (slug, stopped) in context.activity.stop_unguarded() {
-            tracing::info!(slug, ?stopped, "a runtime started during a Pause was stopped");
+            tracing::info!(slug, ?stopped, "a runtime started during a Pause was held");
         }
         let pump = PumpConfig {
             participant_id: Some(self.p.id),
