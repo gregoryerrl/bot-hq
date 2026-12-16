@@ -15,7 +15,7 @@ use super::*;
 use crate::policy::hook_trust::{sign_answer, ticket_digest, SignedAnswer};
 use serde_json::json;
 
-pub use crate::policy::hook_trust::{FINDINGS_ENDPOINT, HOOK_TICKET_ENV, HOOK_TICKET_HEADER, POLICY_ENDPOINT};
+pub use crate::policy::hook_trust::{FINDINGS_ENDPOINT, HOOK_TICKET_ENV, HOOK_TICKET_HEADER, POLICY_ENDPOINT, PRE_PUSH_ENDPOINT};
 
 /// The ticket for a participant whose MCP secret is `mcp_token`.
 pub fn hook_ticket_for(mcp_token: &str) -> String {
@@ -42,6 +42,9 @@ pub(crate) enum HookRefusal {
     BadRequest(String),
     Unauthorized,
     Unavailable(String),
+    /// The push route's own refusal (a paused session's 423), passed on as
+    /// it is: unsigned, so the hook refuses on it.
+    Status(u16, String),
 }
 
 impl SignalingBridge {
@@ -98,6 +101,26 @@ impl SignalingBridge {
                     .await
                     .map_err(|e| HookRefusal::Unavailable(format!("the session's policy could not be read: {e}")))?;
                 json!({ "policy": policy }).to_string()
+            }
+            // The push decision, as `/hooks/pre-push` makes it: the request
+            // carries the hook's ref updates (and a re-run's nonce), and the
+            // answer waits for the user's pick on the same card. The ticket
+            // was checked before the card was parked, and is checked again
+            // below before the decision is signed.
+            PRE_PUSH_ENDPOINT => {
+                let mut request: serde_json::Value = serde_json::from_slice(request)
+                    .map_err(|e| HookRefusal::BadRequest(format!("bad request: {e}")))?;
+                // The ticket's own session and participant, whatever else the
+                // body says. `nonce` is the signing nonce here; a re-run's
+                // push nonce travels as `push_nonce`.
+                request["session_id"] = json!(ask.session_id);
+                request["agent"] = json!(ask.agent);
+                request["nonce"] = request.get("push_nonce").cloned().unwrap_or(serde_json::Value::Null);
+                let (status, text) = crate::signaling::server::pre_push_reply(self, &request).await;
+                if status != hyper::StatusCode::OK {
+                    return Err(HookRefusal::Status(status.as_u16(), text));
+                }
+                text
             }
             other => return Err(HookRefusal::BadRequest(format!("no such endpoint {other}"))),
         };

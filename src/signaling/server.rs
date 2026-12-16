@@ -211,7 +211,10 @@ async fn handle_request(
     // participant's hook ticket instead, and answer signed for the exact
     // request (`bridge::hook_answers`). Anything but a signed answer makes the
     // hook refuse.
-    if path == hook_answers::FINDINGS_ENDPOINT || path == hook_answers::POLICY_ENDPOINT {
+    // The push approval of a hook on the strict path (C2b-2d) goes the same
+    // way: the ticket in place of `hook-token`, the user's decision on the
+    // same card, the answer signed.
+    if path == hook_answers::FINDINGS_ENDPOINT || path == hook_answers::POLICY_ENDPOINT || path == hook_answers::PRE_PUSH_ENDPOINT {
         let ticket = req
             .headers()
             .get(hook_answers::HOOK_TICKET_HEADER)
@@ -229,6 +232,9 @@ async fn handle_request(
                 text_response(StatusCode::UNAUTHORIZED, "unauthorized: missing or wrong hook ticket for this session and participant")
             }
             Err(hook_answers::HookRefusal::Unavailable(m)) => text_response(StatusCode::SERVICE_UNAVAILABLE, &m),
+            Err(hook_answers::HookRefusal::Status(code, m)) => {
+                text_response(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), &m)
+            }
         });
     }
 
@@ -366,8 +372,19 @@ async fn handle_pre_push(body: Incoming, bridge: Arc<SignalingBridge>) -> Respon
         Ok(v) => v,
         Err(e) => return text_response(StatusCode::BAD_REQUEST, &format!("bad json: {e}")),
     };
+    let (status, text) = pre_push_reply(&bridge, &v).await;
+    text_response(status, &text)
+}
+
+/// The push hook's request `v` answered: the status and the body, the same
+/// for the `hook-token` route ([`handle_pre_push`]) and the signed route of a
+/// hook on the strict path (`hook_answers`, which signs a 200's body). A
+/// re-run's nonce is redeemed or refused at once; otherwise the push is parked
+/// for the user's decision, and the answer waits for it.
+pub(crate) async fn pre_push_reply(bridge: &SignalingBridge, v: &serde_json::Value) -> (StatusCode, String) {
+    let reply = |status: StatusCode, text: &str| (status, text.to_string());
     let Some(session_id) = v.get("session_id").and_then(|s| s.as_str()) else {
-        return text_response(StatusCode::BAD_REQUEST, "missing session_id");
+        return reply(StatusCode::BAD_REQUEST, "missing session_id");
     };
     // The pushing participant, from `BOT_HQ_AGENT` (injected at spawn). The
     // fallback is a LABEL, not a roster lookup — it only names the tray entry
@@ -412,14 +429,14 @@ async fn handle_pre_push(body: Incoming, bridge: Arc<SignalingBridge>) -> Respon
                 false
             }
         };
-        return text_response(StatusCode::OK, &json!({ "approved": approved }).to_string());
+        return reply(StatusCode::OK, &json!({ "approved": approved }).to_string());
     }
 
     // #216 A3: no push is asked for while the session is paused — the user
     // stopped it. (A re-run the user already approved, above, still runs.)
     let Some(fence) = bridge.pause_admission(session_id, false).await else {
         info!(%session_id, "pre-push: refused, the session is paused");
-        return text_response(StatusCode::LOCKED, crate::signaling::bridge::PAUSED_ACTION_REFUSAL);
+        return reply(StatusCode::LOCKED, crate::signaling::bridge::PAUSED_ACTION_REFUSAL);
     };
     let action = crate::policy::push_gate_action(branch.as_deref());
     let question = match &branch {
@@ -456,7 +473,7 @@ async fn handle_pre_push(body: Incoming, bridge: Arc<SignalingBridge>) -> Respon
     )
     .await
     {
-        Ok(decision) => text_response(
+        Ok(decision) => reply(
             StatusCode::OK,
             &json!({
                 "approved": decision.picked == "Approve",
@@ -469,7 +486,7 @@ async fn handle_pre_push(body: Incoming, bridge: Arc<SignalingBridge>) -> Respon
             // Canceled before the user picked (e.g. superseded). Treat as not
             // approved — the hook fail-closes and blocks the push.
             warn!(%session_id, error = %e, "pre-push request_approval did not resolve to a pick");
-            text_response(StatusCode::OK, &json!({ "approved": false }).to_string())
+            reply(StatusCode::OK, &json!({ "approved": false }).to_string())
         }
     }
 }

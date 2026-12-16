@@ -388,10 +388,117 @@ fn the_strict_path_refuses_without_the_app_or_a_trusted_answer() {
     let _ = server.join();
 }
 
-/// A push from the strict path is refused until its approval is signed.
+/// One branch created: a fast-forward push.
+fn new_branch() -> Vec<PushUpdate> {
+    vec![PushUpdate {
+        local_ref: "refs/heads/work".into(),
+        local_oid: "a".repeat(40),
+        remote_ref: "refs/heads/work".into(),
+        remote_oid: "0".repeat(40),
+    }]
+}
+
+impl App {
+    fn set_policy(&self, yaml: &str) {
+        std::fs::write(self.dir().join("config/general-policy.yaml"), yaml).unwrap();
+    }
+
+    /// Run the strict pre-push on its own thread; the card it parks, if any,
+    /// and its exit code.
+    fn push(&self, cx: StrictContext, push_nonce: Option<&str>, wait: Duration) -> (Option<String>, std::thread::JoinHandle<i32>) {
+        let mut events = self.bridge.subscribe();
+        let dir = self.dir().to_path_buf();
+        let nonce = push_nonce.map(str::to_string);
+        let hook = std::thread::spawn(move || strict_pre_push("test", &dir, Some("origin"), nonce.as_deref(), &cx, &new_branch, wait));
+        // A card, or the hook's end without one (then nothing was parked).
+        let card = self.rt.block_on(async {
+            for _ in 0..100 {
+                match tokio::time::timeout(Duration::from_millis(50), events.recv()).await {
+                    Ok(Ok(crate::signaling::SignalingEvent::PendingChoice(row))) => return Some(row.choice_id),
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(_)) => return None,
+                    Err(_) if hook.is_finished() => return None,
+                    Err(_) => continue,
+                }
+            }
+            None
+        });
+        (card, hook)
+    }
+
+    fn answer(&self, card: &str, pick: &str) {
+        let bridge = Arc::clone(&self.bridge);
+        let (card, pick) = (card.to_string(), pick.to_string());
+        self.rt.block_on(async move { bridge.resolve_choice(&card, pick).await.unwrap() });
+    }
+
+    fn open_cards(&self) -> usize {
+        let bridge = Arc::clone(&self.bridge);
+        self.rt.block_on(async move { bridge.list_pending_tray_open().await.unwrap().len() })
+    }
+}
+
+/// A push on the strict path parks the same card as a lenient hook and acts
+/// on the signed decision: Approve pushes, Reject refuses with the decision
+/// as made.
 #[test]
-fn a_push_on_the_strict_path_is_refused() {
-    assert_eq!(strict_pre_push("the boundary probe cannot be read here"), 1);
+fn a_strict_push_waits_for_the_users_signed_decision() {
+    let app = App::start();
+    app.set_policy("push_gate: ask\n");
+    let (card, hook) = app.push(valid(), None, Duration::from_secs(20));
+    let card = card.expect("the push parked a card");
+    app.answer(&card, "Approve");
+    assert_eq!(hook.join().unwrap(), 0, "approved");
+
+    let (card, hook) = app.push(valid(), None, Duration::from_secs(20));
+    app.answer(&card.expect("a second card"), "Reject — wait for the review");
+    assert_eq!(hook.join().unwrap(), 1, "rejected");
+}
+
+/// No card is parked, and the push is refused, when the session has an open
+/// blocking finding or the hook's ticket is not its participant's; with
+/// `push_gate: auto` it goes without a card.
+#[test]
+fn a_strict_push_is_refused_before_any_card_without_a_clean_session_and_a_ticket() {
+    let app = App::start();
+    app.set_policy("push_gate: auto\n");
+    let (card, hook) = app.push(valid(), None, SHORT);
+    assert_eq!((card, hook.join().unwrap()), (None, 0), "auto: no card");
+
+    app.set_policy("push_gate: ask\n");
+    let (card, hook) = app.push(cx("s1", Some("0".repeat(64))), None, SHORT);
+    assert_eq!((card, hook.join().unwrap()), (None, 1), "a wrong ticket");
+    let (card, hook) = app.push(cx("s1", None), None, SHORT);
+    assert_eq!((card, hook.join().unwrap()), (None, 1), "no ticket");
+
+    app.add_blocking_finding();
+    let (card, hook) = app.push(valid(), None, SHORT);
+    assert_eq!((card, hook.join().unwrap()), (None, 1), "an open blocking finding");
+    assert_eq!(app.open_cards(), 0);
+}
+
+/// A re-run's nonce that the app does not hold is refused at once, with no
+/// card; the signing nonce is never read as a push nonce.
+#[test]
+fn a_strict_rerun_with_an_unknown_nonce_is_refused_without_a_card() {
+    let app = App::start();
+    app.set_policy("push_gate: ask\n");
+    let (card, hook) = app.push(valid(), Some("not-a-nonce-the-app-made"), SHORT);
+    assert_eq!((card, hook.join().unwrap()), (None, 1));
+    assert_eq!(app.open_cards(), 0);
+}
+
+/// A participant replaced while its push card waits gets no signed decision:
+/// the ticket is checked again before the answer is signed.
+#[test]
+fn a_strict_push_whose_participant_was_replaced_is_refused_after_the_decision() {
+    let app = App::start();
+    app.set_policy("push_gate: ask\n");
+    let (card, hook) = app.push(valid(), None, Duration::from_secs(20));
+    let card = card.expect("the push parked a card");
+    app.bridge.register_mcp_token("s1", "hands", "mcp-secret-s1-replacement");
+    app.answer(&card, "Approve");
+    assert_eq!(hook.join().unwrap(), 1, "the old ticket's push is not approved");
 }
 
 /// A person's commit with the app closed and the probe readable: today's

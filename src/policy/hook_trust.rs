@@ -44,6 +44,9 @@ pub const HOOK_TICKET_ENV: &str = "BOT_HQ_HOOK_TICKET";
 /// The two read-only endpoints the strict path asks.
 pub const FINDINGS_ENDPOINT: &str = "/hooks/findings";
 pub const POLICY_ENDPOINT: &str = "/hooks/policy";
+/// The strict path's push approval: the same user decision as
+/// `/hooks/pre-push`, asked with the ticket and answered signed.
+pub const PRE_PUSH_ENDPOINT: &str = "/hooks/pre-push-signed";
 
 /// The probe file, under `<data_dir>/.local`.
 pub const PROBE_FILE: &str = "boundary-probe";

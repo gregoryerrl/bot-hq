@@ -17,7 +17,7 @@
 //! are read. The ticket is kept out of `Debug` and out of every error.
 use super::hook_trust::{
     nonce, read_verify_key, ticket_digest, verified_payload, FINDINGS_ENDPOINT, HOOK_TICKET_ENV, HOOK_TICKET_HEADER,
-    POLICY_ENDPOINT,
+    POLICY_ENDPOINT, PRE_PUSH_ENDPOINT,
 };
 use super::Policy;
 use std::path::Path;
@@ -94,19 +94,30 @@ pub type OpenFinding = (String, String, Option<String>);
 
 /// Ask `endpoint` and return its verified payload.
 pub async fn ask(data_dir: &Path, endpoint: &str, cx: &StrictContext, timeout: Duration) -> Result<serde_json::Value, String> {
-    let session = cx.session_id.as_deref().ok_or("this commit has no bot-hq session (BOT_HQ_SESSION_ID is not set)")?;
-    let agent = cx.agent.as_deref().ok_or("this commit names no participant (BOT_HQ_AGENT is not set)")?;
-    let ticket = cx.ticket.as_deref().ok_or_else(|| format!("this commit carries no hook ticket ({HOOK_TICKET_ENV} is not set)"))?;
+    ask_with(data_dir, endpoint, cx, serde_json::Map::new(), timeout).await
+}
+
+/// [`ask`] with more fields in the request (the push hook's ref updates); the
+/// session, participant and signing nonce are always the hook's own.
+pub async fn ask_with(
+    data_dir: &Path,
+    endpoint: &str,
+    cx: &StrictContext,
+    fields: serde_json::Map<String, serde_json::Value>,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let session = cx.session_id.as_deref().ok_or("this hook has no bot-hq session (BOT_HQ_SESSION_ID is not set)")?;
+    let agent = cx.agent.as_deref().ok_or("this hook names no participant (BOT_HQ_AGENT is not set)")?;
+    let ticket = cx.ticket.as_deref().ok_or_else(|| format!("this hook carries no hook ticket ({HOOK_TICKET_ENV} is not set)"))?;
     let key = read_verify_key(data_dir).map_err(|e| format!("the app's public key cannot be read: {e:#}"))?;
     let addr = crate::paths::read_signaling_addr(data_dir).ok_or("bot-hq is not running (no signaling address)")?;
     let addr = loopback_addr(&addr)?;
     let nonce = nonce().map_err(|e| format!("no fresh nonce: {e:#}"))?;
-    let body = serde_json::json!({
-        "session_id": session,
-        "agent": agent,
-        "nonce": nonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-    })
-    .to_string();
+    let mut request = fields;
+    request.insert("session_id".into(), session.into());
+    request.insert("agent".into(), agent.into());
+    request.insert("nonce".into(), nonce.iter().map(|b| format!("{b:02x}")).collect::<String>().into());
+    let body = serde_json::Value::Object(request).to_string();
     // No proxy (it would see the ticket) and no redirect (the ticket would
     // follow it to another address).
     let client = reqwest::Client::builder()
@@ -173,6 +184,39 @@ pub async fn policy(data_dir: &Path, cx: &StrictContext, timeout: Duration) -> R
     serde_json::from_value(policy.clone()).map_err(|e| format!("the signed policy cannot be read: {e}"))
 }
 
+/// How long a strict push waits for the user's decision, and for a re-run's
+/// redemption: as the lenient hook waits.
+pub const PUSH_WAIT: Duration = Duration::from_secs(1800);
+pub const REDEEM_WAIT: Duration = Duration::from_secs(30);
+
+/// The user's decision on a push, as the app signs it.
+#[derive(Debug, PartialEq)]
+pub struct PushAnswer {
+    pub approved: bool,
+    /// The pick as it was made (`Reject — <reason>`), when the app says.
+    pub decision: Option<String>,
+    /// Who made it, as the app attributes it.
+    pub decided_by: Option<String>,
+}
+
+/// Ask for the push approval of `fields` (the ref updates, the remote, the
+/// label; a re-run's `push_nonce`): the app parks the same card as for a
+/// lenient hook and signs the decision when it is made.
+pub async fn push_decision(
+    data_dir: &Path,
+    cx: &StrictContext,
+    fields: serde_json::Map<String, serde_json::Value>,
+    timeout: Duration,
+) -> Result<PushAnswer, String> {
+    let payload = ask_with(data_dir, PRE_PUSH_ENDPOINT, cx, fields, timeout).await?;
+    let approved = payload
+        .get("approved")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or("the signed push answer says neither approved nor rejected")?;
+    let text = |key: &str| payload.get(key).and_then(|v| v.as_str()).map(str::to_string);
+    Ok(PushAnswer { approved, decision: text("decision"), decided_by: text("decided_by") })
+}
+
 /// Run one of the above from a synchronous hook.
 pub fn block_on<T>(fut: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
     tokio::runtime::Builder::new_current_thread()
@@ -191,5 +235,18 @@ pub fn refusal_body(place: &str, why: &str) -> String {
          \n\
          The commit is refused. Make sure bot-hq is running, then retry from the \
          participant's own shell. Do NOT bypass with --no-verify.\n"
+    )
+}
+
+/// The body of a strict pre-push's refusal.
+pub fn push_refusal_body(place: &str, why: &str) -> String {
+    format!(
+        "This hook runs where bot-hq's records cannot be read ({place}), so it asks the \
+         running app and acts only on its signed answer. It has none: {why}.\n\
+         \n\
+         The push is refused. If the wait for the user ran out, the push card may still be \
+         in the user's tray, and a later Approve runs this exact push itself: do NOT \
+         re-issue it by another route. Otherwise make sure bot-hq is running and push again \
+         from the participant's own shell. Do NOT bypass with --no-verify.\n"
     )
 }

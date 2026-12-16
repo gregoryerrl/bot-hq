@@ -168,7 +168,15 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
             let remote = positional.first().map(String::as_str);
             match hook_place(&data_dir) {
                 HookPlace::Lenient => run_pre_push(&data_dir, project.as_deref(), remote, push_nonce.as_deref(), sid),
-                HookPlace::Strict(place) => Ok(strict_pre_push(&place)),
+                HookPlace::Strict(place) => Ok(strict_pre_push(
+                    &place,
+                    &data_dir,
+                    remote,
+                    push_nonce.as_deref(),
+                    &StrictContext::from_env(sid),
+                    &read_push_updates,
+                    hook_strict::PUSH_WAIT,
+                )),
             }
         }
         "tool-gate" => run_tool_gate(&data_dir, project.as_deref(), sid),
@@ -467,22 +475,84 @@ fn strict_pre_commit(
     }
 }
 
-/// The pre-push hook on the strict path refuses: a push's approval has no
-/// signed route yet (#217 C2b-2, a later step).
-fn strict_pre_push(place: &str) -> i32 {
-    eprintln!(
-        "{}",
-        blocked_banner(
-            "pre-push",
-            &format!(
-                "This hook runs where bot-hq's records cannot be read ({place}). A push from \
-                 there has no signed approval route yet, so it is refused.\n\
+/// The pre-push hook on the strict path (#217 C2b-2d): the lenient hook's
+/// checks, each answered by the app and signed: the session's open blocking
+/// findings, its policy (force push, push gate), and the user's decision on
+/// the same push card (`hook_strict::push_decision`). A re-run's nonce is
+/// redeemed the same way, at once. Every unsigned or missing answer refuses.
+/// Nothing is written to the data folder (the app records the decision).
+/// `read_updates` reads git's ref updates (stdin); `wait` bounds the decision.
+fn strict_pre_push(
+    place: &str,
+    data_dir: &Path,
+    remote: Option<&str>,
+    push_nonce: Option<&str>,
+    cx: &StrictContext,
+    read_updates: &dyn Fn() -> Vec<PushUpdate>,
+    wait: std::time::Duration,
+) -> i32 {
+    use crate::policy::{ForcePushMode, PushGateMode};
+    let refuse = |why: &str| {
+        eprintln!("{}", blocked_banner("pre-push", &hook_strict::push_refusal_body(place, why)));
+        1
+    };
+    let findings = match hook_strict::block_on(hook_strict::open_findings(data_dir, cx, hook_strict::ASK_TIMEOUT)) {
+        Ok(findings) => findings,
+        Err(why) => return refuse(&why),
+    };
+    if !findings.is_empty() {
+        eprintln!("{}", blocked_banner("pre-push", &findings_block_body(&findings)));
+        return 1;
+    }
+    let policy = match hook_strict::block_on(hook_strict::policy(data_dir, cx, hook_strict::ASK_TIMEOUT)) {
+        Ok(policy) => policy,
+        Err(why) => return refuse(&why),
+    };
+    let updates: std::cell::OnceCell<Vec<PushUpdate>> = std::cell::OnceCell::new();
+    if matches!(policy.force_push, ForcePushMode::Blocked) && pushing_non_fast_forward(updates.get_or_init(read_updates)) {
+        eprintln!(
+            "{}",
+            blocked_banner(
+                "pre-push",
+                "Force-push BLOCKED: this push rewrites published history \
+                 (non-fast-forward) and the force_push policy is 'blocked'.\n\
                  \n\
-                 Push from outside the sandbox. Do NOT bypass with --no-verify.\n"
-            ),
-        )
-    );
-    1
+                 Do not retry with --force / --force-with-lease. If a history rewrite is \
+                 genuinely required, ask the user to set force_push to 'allowed' in Session \
+                 Settings (per-action authorized), then push again.\n"
+            )
+        );
+        return 1;
+    }
+    if matches!(policy.push_gate, PushGateMode::Auto) {
+        return 0;
+    }
+    let updates = updates.get_or_init(read_updates);
+    let branch = push_target_label(&pushed_ref_names(updates), current_branch);
+    let mut fields = serde_json::Map::new();
+    fields.insert("branch".into(), serde_json::json!(branch));
+    fields.insert("remote".into(), serde_json::json!(remote));
+    fields.insert("updates".into(), serde_json::json!(updates));
+    fields.insert("push_nonce".into(), serde_json::json!(push_nonce));
+    let wait = if push_nonce.is_some() { wait.min(hook_strict::REDEEM_WAIT) } else { wait };
+    if push_nonce.is_none() {
+        eprintln!(
+            "bot-hq pre-push: awaiting user approval for `git push`{} (signed route)… (if this \
+             process is killed before the answer, the approval still runs the push — check \
+             `gate_status`)",
+            branch.as_deref().map(|b| format!(" to `{b}`")).unwrap_or_default()
+        );
+    }
+    match hook_strict::block_on(hook_strict::push_decision(data_dir, cx, fields, wait)) {
+        Ok(answer) if answer.approved => 0,
+        Ok(_) if push_nonce.is_some() => refuse("this re-run's approval could not be redeemed (already used, another session's, or the refs differ from what was approved)"),
+        Ok(answer) => {
+            let rejection = PushRejection { decision: answer.decision, decided_by: answer.decided_by };
+            eprintln!("{}", blocked_banner("pre-push", &push_rejected_text(&rejection)));
+            1
+        }
+        Err(why) => refuse(&why),
+    }
 }
 
 /// What a native check prints on stdout, alone, when the commit may go on.
