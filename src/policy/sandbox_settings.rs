@@ -627,10 +627,11 @@ fn config_dir_of(account_dir: Option<&Path>) -> Result<PathBuf, String> {
 /// The git places are the checkout's (its common folder and its hooks folder)
 /// with the worktree's own predicted at `<common>/worktrees/<name>`. The
 /// layers attested: the managed ones, the account's, the checkout's
-/// `.claude/settings*.json`, the worktree's `.claude/settings.json` as the
-/// base commit tracks it (read through the checkout; absent is fine, any
-/// other failure refuses), and the user's local settings the run's file
-/// carries (`local`).
+/// `.claude/settings*.json`, the worktree's `.claude/settings.json` and
+/// `settings.local.json` as the base commit's tree tracks them
+/// ([`tracked_settings`]: an entry the tree does not list is absent, any
+/// failed read refuses), and the user's local settings the run's file carries
+/// (`local`).
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_for_run(
     data_dir: &Path,
@@ -656,22 +657,29 @@ pub fn prepare_for_run(
         attest_value("the project's .claude/settings.local.json", local)?;
     }
     attest_layers(&settings_layers(&config_dir, &[&checkout])?)?;
-    if let Some(text) = tracked_settings(&checkout, base_commit)? {
-        attest_text(&format!(".claude/settings.json at {base_commit}"), &text)?;
+    for (path, text) in tracked_settings(&checkout, base_commit)? {
+        attest_text(&format!("{path} at {base_commit}"), &text)?;
     }
     let git = GitPlaces { top: wd.clone(), git_dir: places.common_dir.join("worktrees").join(name), ..places };
     let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&wd), git: Some(git), private_env };
     Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))? })
 }
 
-/// `.claude/settings.json` as `commit` tracks it, read through `checkout`:
-/// `None` when the commit has no such file; an error for anything else.
-fn tracked_settings(checkout: &Path, commit: &str) -> Result<Option<String>, String> {
+/// The Claude Code settings files a new worktree holds as tracked files.
+pub const TRACKED_SETTINGS: &[&str] = &[".claude/settings.json", ".claude/settings.local.json"];
+
+/// [`TRACKED_SETTINGS`] as `commit`'s tree holds them, read through
+/// `checkout`: each `(path, text)` the tree has. The tree is listed first
+/// (`ls-tree`, which fails for a commit that is not there): a path it does not
+/// list is absent; one it lists is read by its object id, and a read that
+/// fails is an error, never an absence. A listed path that is not a regular
+/// file (a link, a folder, a submodule) is an error too: Claude Code would
+/// read what it points to.
+fn tracked_settings(checkout: &Path, commit: &str) -> Result<Vec<(String, String)>, String> {
     let hex = commit.len() >= 7 && commit.bytes().all(|b| b.is_ascii_hexdigit());
     if !hex {
         return Err(format!("{commit:?} is not a commit id"));
     }
-    let spec = format!("{commit}:.claude/settings.json");
     // Hardened (no config-named program), and without any inherited `GIT_*`
     // variable, as `git_places_in`: the checkout itself is asked.
     let git = |args: &[&str]| {
@@ -680,21 +688,35 @@ fn tracked_settings(checkout: &Path, commit: &str) -> Result<Option<String>, Str
             .envs(std::env::vars_os().filter(|(name, _)| !name.to_string_lossy().starts_with("GIT_")))
             .args(args)
             .output()
+            .map_err(|err| format!("git did not run: {err}"))
     };
-    let kind = git(&["cat-file", "-t", "--end-of-options", &spec]).map_err(|err| format!("git did not run: {err}"))?;
-    if !kind.status.success() {
-        // Absent from the commit, or no such commit: tell them apart.
-        let commit_ok = git(&["cat-file", "-e", "--end-of-options", &format!("{commit}^{{commit}}")]).map_err(|err| format!("git did not run: {err}"))?;
-        return if commit_ok.status.success() { Ok(None) } else { Err(format!("the base commit {commit} is not in {}", checkout.display())) };
+    let tree = format!("{commit}^{{tree}}");
+    let mut args = vec!["ls-tree", "-z", "--full-tree", "--end-of-options", tree.as_str(), "--"];
+    args.extend_from_slice(TRACKED_SETTINGS);
+    let listed = git(&args)?;
+    if !listed.status.success() {
+        return Err(format!("the base commit {commit} cannot be listed in {}: {}", checkout.display(), String::from_utf8_lossy(&listed.stderr).trim()));
     }
-    if String::from_utf8_lossy(&kind.stdout).trim() != "blob" {
-        return Err(format!("{spec} is not a file"));
+    let mut out = Vec::new();
+    for entry in listed.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = std::str::from_utf8(entry).map_err(|_| "git listed a path that is not UTF-8".to_string())?;
+        let (meta, path) = entry.split_once('\t').ok_or_else(|| format!("git listed {entry:?}"))?;
+        let mut meta = meta.split(' ');
+        let (mode, kind, oid) = (meta.next().unwrap_or(""), meta.next().unwrap_or(""), meta.next().unwrap_or(""));
+        if !TRACKED_SETTINGS.contains(&path) {
+            return Err(format!("git listed {path:?}, which was not asked for"));
+        }
+        if kind != "blob" || !(mode == "100644" || mode == "100755") {
+            return Err(format!("{path} at {commit} is not a regular file (mode {mode}, {kind})"));
+        }
+        let blob = git(&["cat-file", "blob", "--end-of-options", oid])?;
+        if !blob.status.success() {
+            return Err(format!("{path} at {commit} cannot be read: {}", String::from_utf8_lossy(&blob.stderr).trim()));
+        }
+        let text = String::from_utf8(blob.stdout).map_err(|_| format!("{path} at {commit} is not UTF-8"))?;
+        out.push((path.to_string(), text));
     }
-    let out = git(&["cat-file", "blob", "--end-of-options", &spec]).map_err(|err| format!("git did not run: {err}"))?;
-    if !out.status.success() {
-        return Err(format!("{spec} cannot be read: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    String::from_utf8(out.stdout).map(Some).map_err(|_| format!("{spec} is not UTF-8"))
+    Ok(out)
 }
 
 /// Put prepared sandbox settings into a participant's `--settings`: the block
@@ -1050,10 +1072,49 @@ mod tests {
         git(&["add", ".claude/settings.json"]);
         git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "s"]);
         let later = git(&["rev-parse", "HEAD"]);
+        git(&["rm", "-q", "--cached", ".claude/settings.json"]);
+        git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "untrack"]);
         std::fs::remove_file(checkout.join(".claude/settings.json")).unwrap();
         let err = prepare_for_run(&data, &checkout, name, &later, Some(&account), vec![], None).unwrap_err();
         assert!(err.contains(&format!("at {later}")) && err.contains("allowRead"), "{err}");
         assert!(prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], None).is_ok(), "the earlier base tracks none");
+
+        // A tracked `settings.local.json` is a layer of the new worktree too.
+        let commit_file = |rel: &str, body: &str| {
+            std::fs::write(checkout.join(rel), body).unwrap();
+            git(&["add", "-f", rel]);
+            git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", rel]);
+            git(&["rm", "-q", "--cached", rel]);
+            git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "untrack"]);
+            std::fs::remove_file(checkout.join(rel)).unwrap();
+            git(&["rev-parse", "HEAD~1"])
+        };
+        let tracked_local = commit_file(".claude/settings.local.json", r#"{"sandbox":{"excludedCommands":["*"]}}"#);
+        let err = prepare_for_run(&data, &checkout, name, &tracked_local, Some(&account), vec![], None).unwrap_err();
+        assert!(err.contains(&format!(".claude/settings.local.json at {tracked_local}")) && err.contains("excludedCommands"), "{err}");
+
+        // A listed entry whose object cannot be read is a failure, never an absence.
+        let ok_body = r#"{"model":"x"}"#;
+        let unreadable = commit_file(".claude/settings.json", ok_body);
+        assert!(prepare_for_run(&data, &checkout, name, &unreadable, Some(&account), vec![], None).is_ok());
+        let oid = git(&["rev-parse", &format!("{unreadable}:.claude/settings.json")]);
+        let object = checkout.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        std::fs::remove_file(&object).unwrap();
+        let err = prepare_for_run(&data, &checkout, name, &unreadable, Some(&account), vec![], None).unwrap_err();
+        assert!(err.contains("cannot be read"), "{err}");
+
+        // A tracked link is refused: Claude Code would read what it points to.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/nonexistent-bot-hq-test", checkout.join(".claude/settings.json")).unwrap();
+            git(&["add", ".claude/settings.json"]);
+            git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "link"]);
+            let link = git(&["rev-parse", "HEAD"]);
+            git(&["rm", "-q", "--cached", ".claude/settings.json"]);
+            std::fs::remove_file(checkout.join(".claude/settings.json")).unwrap();
+            let err = prepare_for_run(&data, &checkout, name, &link, Some(&account), vec![], None).unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
 
         // The checkout's own local settings are a layer of the launch.
         std::fs::write(checkout.join(".claude/settings.local.json"), r#"{"sandbox":{"enableWeakerNestedSandbox":true}}"#).unwrap();
@@ -1061,7 +1122,7 @@ mod tests {
         std::fs::remove_file(checkout.join(".claude/settings.local.json")).unwrap();
 
         let missing = "0123456789abcdef0123456789abcdef01234567";
-        assert!(prepare_for_run(&data, &checkout, name, missing, Some(&account), vec![], None).unwrap_err().contains("is not in"));
+        assert!(prepare_for_run(&data, &checkout, name, missing, Some(&account), vec![], None).unwrap_err().contains("cannot be listed"));
         assert!(prepare_for_run(&data, &checkout, name, "HEAD", Some(&account), vec![], None).unwrap_err().contains("not a commit id"));
         assert!(prepare_for_run(&data, &checkout, "../x", &base, Some(&account), vec![], None).unwrap_err().contains("run name"));
     }
