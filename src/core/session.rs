@@ -5140,7 +5140,7 @@ mod tests {
                     assert_eq!(prepared.block["enabled"], true);
                     // The participant's own account folder is the one attested
                     // and kept from the file tools.
-                    let edit = crate::policy::boundary::absolute_rule_path(&account.path().join("settings.json")).unwrap();
+                    let edit = crate::policy::boundary::absolute_rule_path(&account.path().canonicalize().unwrap().join("settings.json")).unwrap();
                     assert!(
                         prepared.edit_denies.contains(&format!("Edit({edit})")),
                         "the account's settings are kept from the file tools: {:?}",

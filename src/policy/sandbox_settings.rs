@@ -223,9 +223,11 @@ pub fn deny_writes(inputs: &SandboxInputs<'_>) -> Result<Vec<String>, String> {
         // outside the sandbox: a linked worktree's `.git` file (it names the
         // git folder, so its config and hooks), Claude Code's project
         // settings (hooks) and MCP servers. A `.git` that is not a folder is
-        // denied whatever it is.
+        // denied whatever it is, and so is one not there yet (a native run's
+        // worktree is made after this is written); a main checkout's `.git`
+        // folder is its own git folder, kept.
         let dot_git = wd.join(".git");
-        if present(&dot_git)? && !dot_git.is_dir() {
+        if !(present(&dot_git)? && dot_git.is_dir()) {
             paths.push(dot_git);
         }
         for name in [".claude/settings.json", ".claude/settings.local.json", ".mcp.json"] {
@@ -518,17 +520,26 @@ fn attest_files(files: &[PathBuf]) -> Result<(), String> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(format!("{} cannot be read ({err})", file.display())),
         };
-        let value: Value =
-            serde_json::from_str(&text).map_err(|err| format!("{} is not valid JSON ({err})", file.display()))?;
-        if let Some(sandbox) = value.get("sandbox") {
-            let wide = widening_keys(sandbox);
-            if !wide.is_empty() {
-                return Err(format!(
-                    "{} sets sandbox {}, which can widen the sandbox or run a command outside it",
-                    file.display(),
-                    wide.join(", ")
-                ));
-            }
+        attest_text(&file.display().to_string(), &text)?;
+    }
+    Ok(())
+}
+
+/// A settings layer's text, as [`attest_files`] checks a file's: valid JSON,
+/// and nothing under `sandbox` that [`widening_keys`] names. `what` names it
+/// in the refusal.
+pub fn attest_text(what: &str, text: &str) -> Result<(), String> {
+    let value: Value = serde_json::from_str(text).map_err(|err| format!("{what} is not valid JSON ({err})"))?;
+    attest_value(what, &value)
+}
+
+/// A settings layer already parsed (a native run's copy of the user's local
+/// settings): nothing under `sandbox` that [`widening_keys`] names.
+pub fn attest_value(what: &str, value: &Value) -> Result<(), String> {
+    if let Some(sandbox) = value.get("sandbox") {
+        let wide = widening_keys(sandbox);
+        if !wide.is_empty() {
+            return Err(format!("{what} sets sandbox {}, which can widen the sandbox or run a command outside it", wide.join(", ")));
         }
     }
     Ok(())
@@ -559,16 +570,24 @@ pub fn prepare(
     account_dir: Option<&Path>,
     private_env: Vec<String>,
 ) -> Result<SandboxSettings, String> {
+    prepare_with(data_dir, working_dir, account_dir, private_env, &[])
+}
+
+/// [`prepare`], with more folders whose `.claude/settings*.json` are
+/// attested (a native run's checkout, which its launch starts from).
+pub fn prepare_with(
+    data_dir: &Path,
+    working_dir: Option<&Path>,
+    account_dir: Option<&Path>,
+    private_env: Vec<String>,
+    more_projects: &[&Path],
+) -> Result<SandboxSettings, String> {
     if cfg!(windows) {
         return Err("the project asks for Claude Code's sandbox, which Claude Code does not offer on Windows".into());
     }
     let working_dir = working_dir.ok_or("the project asks for Claude Code's sandbox and the participant has no working folder")?;
-    let resolve = |p: &Path| p.canonicalize().map_err(|err| format!("{} cannot be resolved ({err})", p.display()));
-    let (data_dir, working_dir) = (resolve(data_dir)?, resolve(working_dir)?);
-    let config_dir = match account_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => crate::paths::home_dir().map_err(|err| format!("the home folder is not known ({err})"))?.join(".claude"),
-    };
+    let (data_dir, working_dir) = (resolved(data_dir)?, resolved(working_dir)?);
+    let config_dir = config_dir_of(account_dir)?;
     let git = git_places(&working_dir)?;
     // The project settings Claude Code reads: the working folder's, and each
     // folder up to the checkout's top.
@@ -577,9 +596,105 @@ pub fn prepare(
         let top = git.top.canonicalize().unwrap_or_else(|_| git.top.clone());
         projects.extend(working_dir.ancestors().skip(1).take_while(|dir| dir.starts_with(&top)));
     }
+    projects.extend_from_slice(more_projects);
     attest_layers(&settings_layers(&config_dir, &projects)?)?;
     let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&working_dir), git, private_env };
     Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))? })
+}
+
+fn resolved(path: &Path) -> Result<PathBuf, String> {
+    path.canonicalize().map_err(|err| format!("{} cannot be resolved ({err})", path.display()))
+}
+
+/// The participant's Claude Code config folder: its account folder, or the
+/// default `~/.claude`; resolved when it exists, so its rule names the path
+/// the file tools see.
+fn config_dir_of(account_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let dir = match account_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => crate::paths::home_dir().map_err(|err| format!("the home folder is not known ({err})"))?.join(".claude"),
+    };
+    Ok(dir.canonicalize().unwrap_or(dir))
+}
+
+/// A native run's sandbox at its START, before Claude Code has made its
+/// worktree at `<checkout>/.claude/worktrees/<name>` (#217 C2b-4).
+///
+/// Only on macOS: elsewhere the protections of a worktree that does not exist
+/// yet cannot be verified (Linux binds only paths that exist), so the start
+/// is refused; a wake, on the made worktree, goes through [`prepare_with`].
+///
+/// The git places are the checkout's (its common folder and its hooks folder)
+/// with the worktree's own predicted at `<common>/worktrees/<name>`. The
+/// layers attested: the managed ones, the account's, the checkout's
+/// `.claude/settings*.json`, the worktree's `.claude/settings.json` as the
+/// base commit tracks it (read through the checkout; absent is fine, any
+/// other failure refuses), and the user's local settings the run's file
+/// carries (`local`).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_for_run(
+    data_dir: &Path,
+    checkout: &Path,
+    name: &str,
+    base_commit: &str,
+    account_dir: Option<&Path>,
+    private_env: Vec<String>,
+    local: Option<&Value>,
+) -> Result<SandboxSettings, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("the project asks for Claude Code's sandbox, and the protections of a task's first worktree cannot be verified on this system".into());
+    }
+    let ok_name = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !ok_name {
+        return Err(format!("{name:?} is not a run name the sandbox's paths can be built from"));
+    }
+    let (data_dir, checkout) = (resolved(data_dir)?, resolved(checkout)?);
+    let config_dir = config_dir_of(account_dir)?;
+    let places = git_places(&checkout)?.ok_or_else(|| format!("{} is not a git checkout", checkout.display()))?;
+    let wd = checkout.join(".claude").join("worktrees").join(name);
+    if let Some(local) = local {
+        attest_value("the project's .claude/settings.local.json", local)?;
+    }
+    attest_layers(&settings_layers(&config_dir, &[&checkout])?)?;
+    if let Some(text) = tracked_settings(&checkout, base_commit)? {
+        attest_text(&format!(".claude/settings.json at {base_commit}"), &text)?;
+    }
+    let git = GitPlaces { top: wd.clone(), git_dir: places.common_dir.join("worktrees").join(name), ..places };
+    let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&wd), git: Some(git), private_env };
+    Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))? })
+}
+
+/// `.claude/settings.json` as `commit` tracks it, read through `checkout`:
+/// `None` when the commit has no such file; an error for anything else.
+fn tracked_settings(checkout: &Path, commit: &str) -> Result<Option<String>, String> {
+    let hex = commit.len() >= 7 && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex {
+        return Err(format!("{commit:?} is not a commit id"));
+    }
+    let spec = format!("{commit}:.claude/settings.json");
+    // Hardened (no config-named program), and without any inherited `GIT_*`
+    // variable, as `git_places_in`: the checkout itself is asked.
+    let git = |args: &[&str]| {
+        let mut cmd = crate::core::git::hardened(checkout);
+        cmd.env_clear()
+            .envs(std::env::vars_os().filter(|(name, _)| !name.to_string_lossy().starts_with("GIT_")))
+            .args(args)
+            .output()
+    };
+    let kind = git(&["cat-file", "-t", "--end-of-options", &spec]).map_err(|err| format!("git did not run: {err}"))?;
+    if !kind.status.success() {
+        // Absent from the commit, or no such commit: tell them apart.
+        let commit_ok = git(&["cat-file", "-e", "--end-of-options", &format!("{commit}^{{commit}}")]).map_err(|err| format!("git did not run: {err}"))?;
+        return if commit_ok.status.success() { Ok(None) } else { Err(format!("the base commit {commit} is not in {}", checkout.display())) };
+    }
+    if String::from_utf8_lossy(&kind.stdout).trim() != "blob" {
+        return Err(format!("{spec} is not a file"));
+    }
+    let out = git(&["cat-file", "blob", "--end-of-options", &spec]).map_err(|err| format!("git did not run: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("{spec} cannot be read: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    String::from_utf8(out.stdout).map(Some).map_err(|_| format!("{spec} is not UTF-8"))
 }
 
 /// Put prepared sandbox settings into a participant's `--settings`: the block
@@ -877,7 +992,7 @@ mod tests {
         let ok = prepare(data.path(), Some(wd.path()), Some(account.path()), vec!["CANARY_TOKEN".into()]).unwrap();
         assert_eq!(ok.block["enabled"], true);
         assert_eq!(ok.block["credentials"]["envVars"], json!([{ "name": "CANARY_TOKEN", "mode": "deny" }]));
-        let edit = crate::policy::boundary::absolute_rule_path(&account.path().join("settings.json")).unwrap();
+        let edit = crate::policy::boundary::absolute_rule_path(&account.path().canonicalize().unwrap().join("settings.json")).unwrap();
         assert!(ok.edit_denies.contains(&format!("Edit({edit})")), "{:?}", ok.edit_denies);
 
         assert!(prepare(data.path(), None, Some(account.path()), vec![]).unwrap_err().contains("no working folder"));
@@ -888,6 +1003,67 @@ mod tests {
         std::fs::create_dir_all(wd.path().join(".claude")).unwrap();
         std::fs::write(wd.path().join(".claude/settings.local.json"), r#"{"sandbox":{"filesystem":{"allowRead":["/"]}}}"#).unwrap();
         assert!(prepare(data.path(), Some(wd.path()), Some(account.path()), vec![]).unwrap_err().contains("allowRead"));
+    }
+
+    /// A native run's start (#217 C2b-4): the worktree to be made is protected
+    /// by its predicted paths; every layer it will load is attested, the one
+    /// its base commit tracks included. Off macOS the start is refused.
+    #[test]
+    fn a_native_runs_start_is_prepared_for_the_worktree_to_come() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let checkout = data.join(".local/native/clone");
+        let account = dir.path().join("acct");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&account).unwrap();
+        let git = |args: &[&str]| {
+            let out = crate::process::command("git").args(args).current_dir(&checkout).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        let name = "proj-t1-r1-ab12";
+        if !cfg!(target_os = "macos") {
+            let err = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], None).unwrap_err();
+            assert!(err.contains("cannot be verified"), "{err}");
+            return;
+        }
+        let ok = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], None).unwrap();
+        let c = checkout.canonicalize().unwrap();
+        let wd = c.join(".claude/worktrees").join(name);
+        let deny: Vec<&str> = ok.block["filesystem"]["denyWrite"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for p in [wd.join(".git"), wd.join(".claude/settings.json"), wd.join(".mcp.json"), c.join(".git/hooks"), c.join(".git/config"), c.join(".git/worktrees").join(name).join("config.worktree")] {
+            assert!(deny.contains(&s(&p).as_str()), "{} in {deny:?}", p.display());
+        }
+        assert!(!deny.iter().any(|d| wd.starts_with(d)), "nothing above the worktree is denied: {deny:?}");
+        assert!(ok.edit_denies.iter().any(|r| r.contains(".claude/worktrees") && r.ends_with("/.git)")), "{:?}", ok.edit_denies);
+
+        let widening = json!({ "sandbox": { "excludedCommands": ["*"] } });
+        let err = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], Some(&widening)).unwrap_err();
+        assert!(err.contains("settings.local.json") && err.contains("excludedCommands"), "{err}");
+
+        // Tracked at a later base: what the new worktree will hold.
+        std::fs::create_dir_all(checkout.join(".claude")).unwrap();
+        std::fs::write(checkout.join(".claude/settings.json"), r#"{"sandbox":{"filesystem":{"allowRead":["/"]}}}"#).unwrap();
+        git(&["add", ".claude/settings.json"]);
+        git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "s"]);
+        let later = git(&["rev-parse", "HEAD"]);
+        std::fs::remove_file(checkout.join(".claude/settings.json")).unwrap();
+        let err = prepare_for_run(&data, &checkout, name, &later, Some(&account), vec![], None).unwrap_err();
+        assert!(err.contains(&format!("at {later}")) && err.contains("allowRead"), "{err}");
+        assert!(prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], None).is_ok(), "the earlier base tracks none");
+
+        // The checkout's own local settings are a layer of the launch.
+        std::fs::write(checkout.join(".claude/settings.local.json"), r#"{"sandbox":{"enableWeakerNestedSandbox":true}}"#).unwrap();
+        assert!(prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], None).unwrap_err().contains("enableWeakerNestedSandbox"));
+        std::fs::remove_file(checkout.join(".claude/settings.local.json")).unwrap();
+
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        assert!(prepare_for_run(&data, &checkout, name, missing, Some(&account), vec![], None).unwrap_err().contains("is not in"));
+        assert!(prepare_for_run(&data, &checkout, name, "HEAD", Some(&account), vec![], None).unwrap_err().contains("not a commit id"));
+        assert!(prepare_for_run(&data, &checkout, "../x", &base, Some(&account), vec![], None).unwrap_err().contains("run name"));
     }
 
     /// The file tools run outside the sandbox: each protected place, and the
