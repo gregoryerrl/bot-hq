@@ -1378,7 +1378,7 @@ mod tests {
             capabilities: crate::agents::ResolvedCapabilities::Known(crate::agents::CapabilitySet::preset_eyes()),
             overrides: crate::claude_config::AgentOverride::default(),
             blank_cli_attribution: true,
-            sandbox: false,
+            sandbox: None,
             hook_ticket: None,
             account_dir: Some("/h".into()),
             account_email: Some("me@example.com".into()),

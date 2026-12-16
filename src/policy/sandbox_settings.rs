@@ -31,6 +31,8 @@ pub const CACHE_WRITES: &[&str] = &["~/.cargo/registry", "~/.cargo/git", "~/.npm
 /// The repository's git folders a participant's work needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitPlaces {
+    /// The checkout's top folder (where its `.claude` project settings are).
+    pub top: PathBuf,
     /// The common git folder (objects, refs, the shared `config`).
     pub common_dir: PathBuf,
     /// This worktree's own git folder (`<common>/worktrees/<name>` for a
@@ -109,7 +111,7 @@ pub fn git_places_in(
     if ![&common_dir, &git_dir, &hooks_dir].iter().all(|p| p.is_absolute()) || !common_dir.is_dir() || !git_dir.is_dir() {
         return fail("git named folders that are not there".into());
     }
-    Ok(Some(GitPlaces { common_dir, git_dir, hooks_dir }))
+    Ok(Some(GitPlaces { top, common_dir, git_dir, hooks_dir }))
 }
 
 /// What the block is built from.
@@ -532,6 +534,65 @@ fn attest_files(files: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+/// What a sandboxed Claude Code participant's `--settings` gets, prepared
+/// before the spawn (where a failure can refuse it) and applied by
+/// `agents::spawn::build_command`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SandboxSettings {
+    /// [`sandbox_block`], before a role's or model row's own is merged in.
+    pub block: Value,
+    /// [`edit_deny_rules`], for `permissions.deny`.
+    pub edit_denies: Vec<String>,
+}
+
+/// Prepare a sandboxed participant's settings, or say why it cannot start:
+/// on Windows (Claude Code has no sandbox there); without a working folder;
+/// when a folder cannot be resolved; when git cannot establish a checkout's
+/// places ([`git_places`]); when another settings layer widens the sandbox or
+/// cannot be read ([`attest_layers`]); when a place cannot be looked at.
+/// `account_dir` is the participant's `CLAUDE_CONFIG_DIR` (`None`: the
+/// default `~/.claude`); `private_env` the private names of the app's
+/// environment.
+pub fn prepare(
+    data_dir: &Path,
+    working_dir: Option<&Path>,
+    account_dir: Option<&Path>,
+    private_env: Vec<String>,
+) -> Result<SandboxSettings, String> {
+    if cfg!(windows) {
+        return Err("the project asks for Claude Code's sandbox, which Claude Code does not offer on Windows".into());
+    }
+    let working_dir = working_dir.ok_or("the project asks for Claude Code's sandbox and the participant has no working folder")?;
+    let resolve = |p: &Path| p.canonicalize().map_err(|err| format!("{} cannot be resolved ({err})", p.display()));
+    let (data_dir, working_dir) = (resolve(data_dir)?, resolve(working_dir)?);
+    let config_dir = match account_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => crate::paths::home_dir().map_err(|err| format!("the home folder is not known ({err})"))?.join(".claude"),
+    };
+    let git = git_places(&working_dir)?;
+    // The project settings Claude Code reads: the working folder's, and each
+    // folder up to the checkout's top.
+    let mut projects: Vec<&Path> = vec![&working_dir];
+    if let Some(git) = &git {
+        let top = git.top.canonicalize().unwrap_or_else(|_| git.top.clone());
+        projects.extend(working_dir.ancestors().skip(1).take_while(|dir| dir.starts_with(&top)));
+    }
+    attest_layers(&settings_layers(&config_dir, &projects)?)?;
+    let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&working_dir), git, private_env };
+    Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))? })
+}
+
+/// Put prepared sandbox settings into a participant's `--settings`: the block
+/// merged with any `sandbox` already there ([`merge_into`], whose dropped keys
+/// are returned), the edit rules added to `permissions.deny`. An Err when
+/// `permissions` has a shape the rules cannot join; the caller then does not
+/// start the participant without them.
+pub fn apply(settings: &mut Map<String, Value>, prepared: &SandboxSettings) -> Result<Vec<String>, String> {
+    let dropped = merge_into(settings, prepared.block.clone());
+    crate::policy::boundary::merge_into(settings, &prepared.edit_denies, None)?;
+    Ok(dropped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,6 +639,7 @@ mod tests {
         let wd = tempfile::tempdir().unwrap();
         let common = wd.path().join("main/.git");
         let git = GitPlaces {
+            top: wd.path().join("w1"),
             common_dir: common.clone(),
             git_dir: common.join("worktrees/w1"),
             hooks_dir: wd.path().join("custom-hooks"),
@@ -800,6 +862,34 @@ mod tests {
         }
     }
 
+    /// `prepare`: a working folder and a clean account give the block and the
+    /// edit rules; no working folder, or an account layer that widens the
+    /// sandbox, refuses.
+    #[test]
+    fn prepare_refuses_what_it_cannot_establish() {
+        let data = tempfile::tempdir().unwrap();
+        let wd = tempfile::tempdir().unwrap();
+        let account = tempfile::tempdir().unwrap();
+        if cfg!(windows) {
+            assert!(prepare(data.path(), Some(wd.path()), Some(account.path()), vec![]).unwrap_err().contains("Windows"));
+            return;
+        }
+        let ok = prepare(data.path(), Some(wd.path()), Some(account.path()), vec!["CANARY_TOKEN".into()]).unwrap();
+        assert_eq!(ok.block["enabled"], true);
+        assert_eq!(ok.block["credentials"]["envVars"], json!([{ "name": "CANARY_TOKEN", "mode": "deny" }]));
+        let edit = crate::policy::boundary::absolute_rule_path(&account.path().join("settings.json")).unwrap();
+        assert!(ok.edit_denies.contains(&format!("Edit({edit})")), "{:?}", ok.edit_denies);
+
+        assert!(prepare(data.path(), None, Some(account.path()), vec![]).unwrap_err().contains("no working folder"));
+        std::fs::write(account.path().join("settings.json"), r#"{"sandbox":{"excludedCommands":["*"]}}"#).unwrap();
+        let err = prepare(data.path(), Some(wd.path()), Some(account.path()), vec![]).unwrap_err();
+        assert!(err.contains("excludedCommands"), "{err}");
+        std::fs::remove_file(account.path().join("settings.json")).unwrap();
+        std::fs::create_dir_all(wd.path().join(".claude")).unwrap();
+        std::fs::write(wd.path().join(".claude/settings.local.json"), r#"{"sandbox":{"filesystem":{"allowRead":["/"]}}}"#).unwrap();
+        assert!(prepare(data.path(), Some(wd.path()), Some(account.path()), vec![]).unwrap_err().contains("allowRead"));
+    }
+
     /// The file tools run outside the sandbox: each protected place, and the
     /// account's settings, is denied to `Edit` too.
     #[test]
@@ -807,6 +897,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let wd = tempfile::tempdir().unwrap();
         let git = GitPlaces {
+            top: wd.path().join("repo"),
             common_dir: wd.path().join("repo/.git"),
             git_dir: wd.path().join("repo/.git"),
             hooks_dir: wd.path().join("hooks-elsewhere"),

@@ -711,9 +711,12 @@ pub struct SpawnConfig {
     /// agent to write a commit the `commit-msg` hook refuses. `false` leaves
     /// the CLI's default alone.
     pub blank_cli_attribution: bool,
-    /// The session's resolved `sandbox` policy (#217 C2b). Carried only: no
-    /// spawn reads it before C2b-3, so `true` changes nothing yet.
-    pub sandbox: bool,
+    /// Claude Code's sandbox for this participant (#217 C2b-3), prepared by
+    /// the caller when the session's policy says `on`
+    /// (`policy::sandbox_settings::prepare`, which refuses the spawn when it
+    /// cannot be); `build_command` puts it into the participant's
+    /// `--settings`. `None`: no sandbox, the settings exactly as before.
+    pub sandbox: Option<crate::policy::sandbox_settings::SandboxSettings>,
     /// The participant's hook ticket (#217 C2b-2,
     /// `signaling::bridge::hook_answers`), carried to its runtime as
     /// `BOT_HQ_HOOK_TICKET` so a git hook inside its sandbox can ask the app
@@ -2295,6 +2298,34 @@ fn apply_boundary(settings: &mut serde_json::Map<String, serde_json::Value>, cfg
     }
 }
 
+/// Claude Code's sandbox in a participant's `--settings` (#217 C2b-3), after
+/// [`apply_boundary`]: the prepared block merged with a role's or model row's
+/// own `sandbox` (only what narrows is kept; what is dropped is logged), the
+/// file tools' deny rules joined to `permissions.deny`. Should those rules
+/// not join, `permissions` is replaced by the boundary's rules and these
+/// together — the participant never starts sandboxed without them. Nothing
+/// when the spawn has no sandbox.
+fn apply_sandbox(settings: &mut serde_json::Map<String, serde_json::Value>, cfg: &SpawnConfig) {
+    use crate::policy::sandbox_settings;
+    let Some(prepared) = &cfg.sandbox else {
+        return;
+    };
+    match sandbox_settings::apply(settings, prepared) {
+        Ok(dropped) if dropped.is_empty() => {}
+        Ok(dropped) => warn!(
+            agent = %cfg.agent_name,
+            dropped = %dropped.join(", "),
+            "the participant's own sandbox settings: what does not narrow the sandbox was left out"
+        ),
+        Err(why) => {
+            warn!(agent = %cfg.agent_name, %why, "the participant's settings: permissions replaced by the boundary's and the sandbox's deny rules");
+            let mut deny = crate::policy::boundary::read_deny_rules(Some(&cfg.data_dir));
+            deny.extend(prepared.edit_denies.iter().cloned());
+            settings.insert("permissions".into(), serde_json::json!({ "deny": deny }));
+        }
+    }
+}
+
 fn build_command(cfg: &SpawnConfig) -> Command {
     let bin = cfg.claude_bin.as_deref().unwrap_or("claude");
     let mut cmd = crate::process::tokio_command(bin);
@@ -2475,6 +2506,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
         apply_attribution_policy(&mut settings, cfg);
         apply_participant_knob_settings(&mut settings, cfg);
         apply_boundary(&mut settings, cfg, std::env::current_exe().ok().as_deref());
+        apply_sandbox(&mut settings, cfg);
         keep_hooks_on(&mut settings);
         if !settings.is_empty() {
             cmd.args(["--settings", &serde_json::Value::Object(settings).to_string()]);
@@ -2545,6 +2577,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                     apply_attribution_policy(map, cfg);
                     apply_participant_knob_settings(map, cfg);
                     apply_boundary(map, cfg, Some(&exe));
+                    apply_sandbox(map, cfg);
                     keep_hooks_on(map);
                 }
                 cmd.args(["--settings", &settings.to_string()]);
@@ -2562,6 +2595,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                 // shell's startup files.
                 let mut settings = serde_json::Map::new();
                 apply_boundary(&mut settings, cfg, None);
+                apply_sandbox(&mut settings, cfg);
                 cmd.args(["--settings", &serde_json::Value::Object(settings).to_string()]);
             }
         }
@@ -2838,7 +2872,7 @@ mod tests {
             ),
             overrides: crate::claude_config::AgentOverride::default(),
             blank_cli_attribution: false,
-            sandbox: false,
+            sandbox: None,
             hook_ticket: None,
             account_dir: None,
             account_email: None,
@@ -2947,6 +2981,47 @@ mod tests {
             let s = settings_arg_of(&strange).unwrap();
             assert!(s["permissions"]["deny"].as_array().unwrap().contains(&serde_json::json!("Read(//**/.env)")), "{s}");
             assert!(s["hooks"]["SessionStart"].as_array().unwrap().len() >= 2, "{s}");
+        }
+    }
+
+    /// #217 C2b-3: a prepared sandbox reaches `--settings` on both postures —
+    /// the block, merged with the model row's own `sandbox` keeping only what
+    /// narrows, and the file tools' deny rules beside the boundary's. Without
+    /// one, the settings carry the model row's `sandbox` untouched and no
+    /// sandbox rule. Deleting either `apply_sandbox` call turns its half red.
+    #[test]
+    fn a_prepared_sandbox_reaches_the_settings_of_both_postures() {
+        use crate::policy::sandbox_settings::SandboxSettings;
+        let prepared = SandboxSettings {
+            block: serde_json::json!({ "enabled": true, "allowUnsandboxedCommands": false, "filesystem": { "denyWrite": ["/tmp/data"] } }),
+            edit_denies: vec!["Edit(//tmp/data)".into(), "Edit(//tmp/data/**)".into()],
+        };
+        let row = r#"{"sandbox": {"excludedCommands": ["git *"], "filesystem": {"denyRead": ["~/.pgpass"]}}}"#;
+        for c in [cfg(), eyes_cfg()] {
+            let who = c.agent_name.clone();
+            let mut on = c.clone();
+            on.config.cli_settings = Some(row.into());
+            on.sandbox = Some(prepared.clone());
+            let s = settings_arg_of(&on).unwrap();
+            assert_eq!(s["sandbox"]["enabled"], serde_json::json!(true), "{who}: {s}");
+            assert!(s["sandbox"].get("excludedCommands").is_none(), "{who}: {s}");
+            assert_eq!(s["sandbox"]["filesystem"]["denyRead"], serde_json::json!(["~/.pgpass"]), "{who}: {s}");
+            let deny = s["permissions"]["deny"].as_array().unwrap();
+            assert!(deny.contains(&serde_json::json!("Edit(//tmp/data/**)")), "{who}: {s}");
+            assert!(deny.contains(&serde_json::json!("Read(//**/.env)")), "{who}: {s}");
+
+            // A `permissions` the rules cannot join: replaced, the rules kept.
+            let mut strange = on.clone();
+            strange.config.cli_settings = Some(r#"{"permissions": {"deny": "all"}}"#.into());
+            let s = settings_arg_of(&strange).unwrap();
+            let deny = s["permissions"]["deny"].as_array().unwrap();
+            assert!(deny.contains(&serde_json::json!("Edit(//tmp/data)")) && deny.contains(&serde_json::json!("Read(//**/.env)")), "{who}: {s}");
+
+            let mut off = c.clone();
+            off.config.cli_settings = Some(row.into());
+            let s = settings_arg_of(&off).unwrap();
+            assert_eq!(s["sandbox"], serde_json::from_str::<serde_json::Value>(row).unwrap()["sandbox"], "{who}: {s}");
+            assert!(!s.to_string().contains("Edit(//"), "{who}: {s}");
         }
     }
 

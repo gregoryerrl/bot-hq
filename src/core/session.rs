@@ -2470,20 +2470,40 @@ async fn build_participant_spawn(
     // choice cannot be read when the policy itself cannot be resolved, is not
     // started unprotected (`policy::sandbox_choice`). A Codex participant is
     // not sandboxed by C2b: the choice does not apply to it.
+    //
+    // When it says `on`, the sandbox's settings are prepared here too
+    // (`policy::sandbox_settings::prepare`), so what cannot be established —
+    // Windows, the checkout's git places, a settings layer that widens the
+    // sandbox — refuses the spawn with a notice instead of starting it with
+    // less than was asked.
     let resolved_policy = bridge.resolve_policy_for(session_id).await;
-    let sandbox = match runtime {
-        crate::agents::runtime::Runtime::Codex => false,
+    let sandbox_refusal = match runtime {
+        crate::agents::runtime::Runtime::Codex => Ok(None),
         crate::agents::runtime::Runtime::ClaudeCode => {
             use crate::policy::sandbox_choice::SandboxDecision;
             match bridge.sandbox_decision_for(session_id, &resolved_policy).await {
-                SandboxDecision::Off => false,
-                SandboxDecision::On => true,
-                SandboxDecision::Refuse(why) => {
-                    let text = format!("⚠ [bot-hq] {agent_name} was not started: {why}.");
-                    spawn_notice(storage, bridge, session_id, text, persistence, &mut notices).await;
-                    anyhow::bail!("{agent_name} was not started: {why}");
+                SandboxDecision::Off => Ok(None),
+                SandboxDecision::On => {
+                    let account_dir = account.account_dir().map(PathBuf::from);
+                    let private_env = crate::policy::boundary::private_env_names(std::env::vars_os());
+                    crate::policy::sandbox_settings::prepare(
+                        &paths.data_dir,
+                        working_dir.as_deref(),
+                        account_dir.as_deref(),
+                        private_env,
+                    )
+                    .map(Some)
                 }
+                SandboxDecision::Refuse(why) => Err(why),
             }
+        }
+    };
+    let sandbox = match sandbox_refusal {
+        Ok(sandbox) => sandbox,
+        Err(why) => {
+            let text = format!("⚠ [bot-hq] {agent_name} was not started: {why}.");
+            spawn_notice(storage, bridge, session_id, text, persistence, &mut notices).await;
+            anyhow::bail!("{agent_name} was not started: {why}");
         }
     };
     // Claude-config overrides for the ROLE this participant plays. Resolved
@@ -5076,6 +5096,14 @@ mod tests {
                 std::fs::write(&path, yaml).unwrap();
             }
             let mcp_temp = TempDir::new().unwrap();
+            // A working folder and an account folder of the test's own, so a
+            // sandboxed spawn reads no real settings file.
+            let wd = TempDir::new().unwrap();
+            let account = TempDir::new().unwrap();
+            for mut m in s.list_models().await.unwrap() {
+                m.claude_config_dir = Some(account.path().display().to_string());
+                s.upsert_model(&m).await.unwrap();
+            }
             let roster = s.participants_for_session("s1").await.unwrap();
             let bridge = SignalingBridge::new_with(None, Some(data_dir.path().to_path_buf()));
             bridge.set_storage(s.clone()).await;
@@ -5090,7 +5118,7 @@ mod tests {
                     "prompt".to_string(),
                     "127.0.0.1:1".parse().unwrap(),
                     mcp_temp.path(),
-                    None,
+                    Some(wd.path().to_path_buf()),
                     &bridge,
                     &*no_auth_probe(),
                     &*no_codex_probe(),
@@ -5107,7 +5135,18 @@ mod tests {
                     continue;
                 };
                 let cfg = cfg.expect("spawn config");
-                assert_eq!(cfg.sandbox, expect, "{slug}, policy {yaml:?}");
+                assert_eq!(cfg.sandbox.is_some(), expect, "{slug}, policy {yaml:?}");
+                if let Some(prepared) = &cfg.sandbox {
+                    assert_eq!(prepared.block["enabled"], true);
+                    // The participant's own account folder is the one attested
+                    // and kept from the file tools.
+                    let edit = crate::policy::boundary::absolute_rule_path(&account.path().join("settings.json")).unwrap();
+                    assert!(
+                        prepared.edit_denies.contains(&format!("Edit({edit})")),
+                        "the account's settings are kept from the file tools: {:?}",
+                        prepared.edit_denies
+                    );
+                }
                 // #217 C2b-2: the ticket the runtime carries is the one the
                 // bridge accepts for this participant now.
                 let ticket = cfg.hook_ticket.as_deref().expect("a spawn carries its hook ticket");
