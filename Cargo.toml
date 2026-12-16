@@ -41,6 +41,13 @@ subtle = "2"
 # collision-resistant hash (vs the non-cryptographic, toolchain-unstable
 # DefaultHasher it replaces). Already in the lockfile transitively.
 sha2 = "0.10"
+# Signed answers on the git hooks' strict path (#217 C2b-2). A hook inside a
+# worker's sandbox can read only what the worker can, so no shared secret can
+# show that an answer came from the app; the app signs, the hook verifies with
+# a public key kept where the sandbox cannot write.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+# Randomness for that key and for the hook's nonces (already in the lockfile).
+getrandom = "0.2"
 # The SQLite library sqlx links (same version, already in the lockfile): the
 # restart rehearsal confines a migration to its scratch file through
 # `sqlite3_limit` and `sqlite3_set_authorizer` (restart/install.rs).

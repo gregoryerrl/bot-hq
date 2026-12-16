@@ -72,12 +72,18 @@ pub const PRIVATE_IN_HOME: &[&str] = &[
 /// Private places in bot-hq's own data folder, under `.local`: the databases
 /// and their copies, the hook token, the backups, the restart records (which
 /// keep database copies) and the per-session policy snapshots. The worktrees
-/// stay readable: a participant works in one.
+/// stay readable: a participant works in one. Also the hooks' boundary probe
+/// and the app's signing key (C2b-2, `policy::hook_trust`): a sandbox that
+/// applies this list denies the probe, which is how a hook inside it knows
+/// where it runs. The probe's public partner, `hook-verify.pub`, stays
+/// readable on purpose.
 pub const PRIVATE_IN_DATA: &[&str] = &[
     "*.db",
     "*.db-*",
     "*.db.*",
     "hook-token",
+    "boundary-probe",
+    "hook-signing.key",
     "native/*.db",
     "native/*.db-*",
     "backups/**",

@@ -2497,6 +2497,11 @@ pub fn install_hooks(
     };
     std::fs::create_dir_all(&hooks_dir)
         .with_context(|| format!("creating hooks dir at {}", hooks_dir.display()))?;
+    // The boundary probe goes in place BEFORE the hooks that read it (#217
+    // C2b-2): a hook that finds no probe takes its strict path. Not written,
+    // nothing is installed.
+    crate::policy::hook_trust::ensure_probe(data_dir)
+        .context("writing the hooks' boundary probe before installing them")?;
 
     let bot_hq_bin = std::env::current_exe()
         .context("locating current bot-hq binary")?
@@ -3271,6 +3276,27 @@ mod tests {
         // pre-commit must NOT
         let pc = std::fs::read_to_string(repo.path().join(".git/hooks/pre-commit")).unwrap();
         assert!(!pc.contains("\"$1\""));
+    }
+
+    /// #217 C2b-2: the probe is in place before the hooks that read it, and
+    /// nothing is installed when it cannot be written.
+    #[test]
+    fn install_hooks_writes_the_boundary_probe_first() {
+        use crate::policy::hook_trust::{hook_place, probe_path, HookPlace};
+        let repo = tempdir().unwrap();
+        let data = tempdir().unwrap();
+        init_repo(repo.path());
+        assert!(matches!(hook_place(data.path()), HookPlace::Strict(_)));
+        install_hooks(repo.path(), data.path(), Some("foo")).unwrap();
+        assert_eq!(hook_place(data.path()), HookPlace::Lenient);
+        // A `.local` that is a file: the probe cannot be written, no hook goes in.
+        let other_repo = tempdir().unwrap();
+        let blocked = tempdir().unwrap();
+        init_repo(other_repo.path());
+        std::fs::write(blocked.path().join(".local"), "not a folder").unwrap();
+        assert!(install_hooks(other_repo.path(), blocked.path(), Some("foo")).is_err());
+        assert!(!other_repo.path().join(".git/hooks/pre-commit").exists());
+        assert!(!probe_path(blocked.path()).exists());
     }
 
     #[test]

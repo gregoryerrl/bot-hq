@@ -410,6 +410,14 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                 ),
             }
             server.set_hook_token_file(paths.hook_token_path.clone());
+            // The git hooks' boundary probe (#217 C2b-2, `policy::hook_trust`):
+            // written before any session installs or refreshes its hooks, and
+            // kept at shutdown, so a person's commit with the app closed still
+            // reads it. A hook that reads it and finds none takes its strict
+            // path (C2b-2c), which refuses what it cannot establish.
+            if let Err(e) = bot_hq::policy::hook_trust::ensure_probe(&paths.data_dir) {
+                tracing::error!(?e, "failed to write the hooks' boundary probe — session commits are refused until relaunch");
+            }
 
             // Local normalizing proxy for participants whose model row has a
             // custom `base_url` (a non-first-party, Anthropic-compatible
