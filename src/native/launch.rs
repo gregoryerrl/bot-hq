@@ -161,7 +161,10 @@ mod tests {
     fn a_task_starts_behind_the_boundary_beside_the_users_own_rules() {
         let local = json!({
             "permissions": {"deny": ["Bash(curl:*)"], "allow": ["Bash(npm test:*)"]},
-            "hooks": {"SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "their-step"}]}]},
+            "hooks": {
+                "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "their-step"}]}],
+                "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "their-check"}]}],
+            },
         });
         let made = guarded_settings(Some(&local), exe(), socket(), 4, Some(data())).unwrap();
         let deny = made["permissions"]["deny"].as_array().unwrap();
@@ -177,13 +180,20 @@ mod tests {
         assert_eq!(start[0], local["hooks"]["SessionStart"][0]);
         assert!(start[1]["hooks"][0]["command"].as_str().unwrap().contains("policy-check private-env-file --data-dir "), "{made}");
         assert_eq!(made["hooks"]["Stop"], json!([ours(4)]));
+        // The private-path check runs on Bash, after the user's own checks.
+        let pre = made["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2, "{made}");
+        assert_eq!(pre[0], local["hooks"]["PreToolUse"][0]);
+        assert_eq!(pre[1]["matcher"], json!("Bash"));
+        assert!(pre[1]["hooks"][0]["command"].as_str().unwrap().contains("policy-check private-path --data-dir "), "{made}");
         // Made again from the same file (as before a wake): the same, nothing doubled.
         assert_eq!(guarded_settings(Some(&local), exe(), socket(), 4, Some(data())).unwrap(), made);
         // No data folder known: the rules, and no step (it needs the folder).
         let bare = guarded_settings(None, exe(), socket(), 4, None).unwrap();
         assert!(bare["permissions"]["deny"].as_array().unwrap().contains(&json!("Read(//**/.env)")));
         assert!(bare["hooks"].get("SessionStart").is_none(), "{bare}");
-        for strange in [json!({"permissions": []}), json!({"permissions": {"deny": "x"}}), json!({"hooks": {"SessionStart": {}}})] {
+        assert!(bare["hooks"].get("PreToolUse").is_none(), "{bare}");
+        for strange in [json!({"permissions": []}), json!({"permissions": {"deny": "x"}}), json!({"hooks": {"SessionStart": {}}}), json!({"hooks": {"PreToolUse": {}}})] {
             let refused = guarded_settings(Some(&strange), exe(), socket(), 4, Some(data())).unwrap_err();
             assert!(format!("{refused:#}").contains("the local settings'"), "{strange}: {refused:#}");
         }

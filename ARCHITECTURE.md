@@ -1864,6 +1864,27 @@ around (limits below). It applies from each participant's next spawn.
   before the run and again after it, and `redact_known` replaces each (8 bytes
   or more) with `[redacted: a private value]` before the finders run.
 - **Unchanged:** the Codex worker and review on call.
+- **The private-path check** (`policy/private_path.rs`, option B of the C2b
+  plan's first section, the user's pick): a check on a Bash command's text in
+  the Bash `PreToolUse` hooks of a classic Claude participant
+  (`policy-check tool-gate`, the review role's `shell-lint`) and of a native
+  Claude task (`policy-check private-path`, added by
+  `meeting::external::add_boundary` after the user's own groups). It refuses
+  (exit 2, never parked for approval) a command that names a private path —
+  a word, the part after an `=` in one, or a word of a `bash -c` script or an
+  interpreter's inline code, against the lists above, the home and data-folder
+  ones resolved from the hook's `cwd` — and ALSO holds a shape outside a
+  conservative analysable grammar (`unanalysable_shape`): a special
+  parameter, `${…}`, `$(…)`, a backtick, `<(…)`, `<<`, a brace, a lone `&`, a
+  loop or conditional keyword, a command that runs another (`eval`, `xargs`,
+  `env`, `nohup`, …), `bash -c`, an interpreter's `-c`/`-e`, `-exec`, a
+  function, an unclosed quote. A plainly written command is left to Claude
+  Code's own rule. It wrongly refuses `rm .env; echo rc=$?` and the like. It
+  is not a file-access boundary: a name built at run time, a glob, a folder
+  walk, a path an interpreter builds, the plain readers below, a Codex
+  participant, the `Monitor` tool, hooks and MCP servers pass it; it leans on
+  Claude Code's own check for plain commands, so a later Claude Code version
+  that analyses less reopens a gap until it is measured again.
 
 **What a refused worker sees.** The file tool: "File is in a directory that is
 denied by your permission settings."; a checked shell command: "Permission to
@@ -1880,9 +1901,18 @@ tell the worker to ask the user for what it needs.
   `$1`), a `${…}` expansion, a `$(…)` or backtick substitution, a nested
   shell (`bash -c`, `eval`), a brace group or a loop read the file in the same
   measurement — `cat .env; echo rc=$?` among them; why is not established.
-  A script or interpreter that opens the file itself, `grep -r` over a folder
-  (measured: it read the private files) and hooks and MCP servers are not
-  stopped either; C2b's OS boundary is for those.
+  The private-path check above refuses those shapes when they name a private
+  path. A script or interpreter that opens the file itself, `grep -r` over a
+  folder (measured: it read the private files) and hooks and MCP servers are
+  not stopped either; C2b's OS boundary is for those.
+- Plain commands Claude Code's own rule lets through (measured with Claude
+  Code 2.1.347 in bypass mode, a synthetic `.env`): `grep = .env` printed the
+  file; `dd if=.env of=x` made a copy under a name no rule covers; `tar cf
+  x.tar .env` then `tar xOf x.tar` printed it; `source .env` ran (it loads
+  the file into that command's shell); `ln -s .env x` made the link (reading
+  through it was refused). `cp` and `mv` with the file as the source,
+  `base64`, `sort`, `awk` and `sed` were refused. Other readers (`cut`, `nl`,
+  `od`, `xxd`, `strings`, `diff`, `cmp`, `less`) were not measured.
 - The `SessionStart` step is measured for Bash commands; background tasks and
   `Monitor` are not measured. `BASH_ENV` was not exercised (the shell was zsh).
   A variable a command or a child shell creates is not touched. Windows hook

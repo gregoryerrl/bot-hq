@@ -235,12 +235,17 @@ pub fn redact_json(value: &Value) -> std::borrow::Cow<'_, Value> {
 /// `Read(…)` deny rules joined to the user's own, and — when bot-hq's data
 /// folder is known, for the step's `--data-dir` — the `SessionStart` step
 /// that unsets private variables before each Bash command, after the user's
-/// own groups. A shape Claude Code does not document is refused, never
-/// replaced: the caller does not start on a guess.
+/// own groups, and the Bash `PreToolUse` private-path check
+/// (`policy::private_path`) after the user's own. A shape Claude Code does not
+/// document is refused, never replaced: the caller does not start on a guess.
 pub fn add_boundary(settings: &mut serde_json::Map<String, Value>, exe: &std::path::Path, data_dir: Option<&std::path::Path>) -> std::result::Result<(), String> {
     use crate::policy::boundary;
     let rules = boundary::read_deny_rules(data_dir);
-    boundary::merge_into(settings, &rules, data_dir.map(|data| boundary::env_scrub_group(exe, data)))
+    boundary::merge_into(settings, &rules, data_dir.map(|data| boundary::env_scrub_group(exe, data)))?;
+    match data_dir {
+        Some(data) => boundary::add_pre_tool_use(settings, boundary::private_path_group(exe, data)),
+        None => Ok(()),
+    }
 }
 
 #[cfg(all(test, unix))]

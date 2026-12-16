@@ -196,6 +196,31 @@ pub fn env_scrub_group(exe: &Path, data_dir: &Path) -> Value {
     json!({ "hooks": [{ "type": "command", "command": command }] })
 }
 
+/// The `PreToolUse` `Bash` hook group of a native Claude task (#217, the
+/// private-path check; `policy::private_path`). Quoted as
+/// [`env_scrub_group`] is.
+pub fn private_path_group(exe: &Path, data_dir: &Path) -> Value {
+    let command = format!(
+        "{} policy-check private-path --data-dir {}",
+        sh_quote(&exe.to_string_lossy()),
+        sh_quote(&data_dir.to_string_lossy())
+    );
+    json!({ "matcher": "Bash", "hooks": [{ "type": "command", "command": command }] })
+}
+
+/// Append `group` to `hooks.PreToolUse`, after any group already there. A
+/// shape Claude Code does not document is refused, never replaced.
+pub fn add_pre_tool_use(settings: &mut Map<String, Value>, group: Value) -> Result<(), String> {
+    let Some(hooks) = settings.entry("hooks").or_insert_with(|| json!({})).as_object_mut() else {
+        return Err("`hooks` is not an object, so the private-path check cannot be added".into());
+    };
+    let Some(pre) = hooks.entry("PreToolUse").or_insert_with(|| json!([])).as_array_mut() else {
+        return Err("`hooks.PreToolUse` is not a list, so the private-path check cannot be added".into());
+    };
+    pre.push(group);
+    Ok(())
+}
+
 /// Add the boundary to a Claude Code settings object: `rules` joined to
 /// `permissions.deny` (a union, in order, nothing of what is there dropped)
 /// and `session_start` appended to `hooks.SessionStart` after any group

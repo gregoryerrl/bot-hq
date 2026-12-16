@@ -177,6 +177,9 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
         // file Claude Code sources before each Bash command. No such file (an
         // older Claude Code), nothing to do.
         "private-env-file" => run_private_env_file(&data_dir, std::env::var_os("CLAUDE_ENV_FILE")).map(|()| 0),
+        // A native Claude task's Bash PreToolUse entry: only the private-path
+        // check on the command's text (`policy::private_path`).
+        "private-path" => Ok(run_private_path(&data_dir)),
         // The prompt gate (#216): before EVERY turn of a Claude Code
         // participant, dealt or self-started, ask the running app — as this
         // participant, through its own MCP address — whether the session is
@@ -1645,6 +1648,12 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
         eprintln!("{refusal}");
         return Ok(2);
     }
+    // A private path in a shape Claude Code does not analyse (#217, the
+    // stopgap before the sandbox) — never parked: there is nothing to approve.
+    if let Some(refusal) = private_path_refusal_for(&buf, &command, data_dir) {
+        eprintln!("{refusal}");
+        return Ok(2);
+    }
     // Session-snapshot-first, global-fallback — the shared two-tier resolve
     // (`tool_gate::resolve_keywords`), same list `action_gate` enforces.
     // Fail-open on snapshot read errors, mirroring
@@ -2024,6 +2033,10 @@ fn run_shell_lint(data_dir: &Path, session_id: Option<&str>) -> Result<i32> {
     if let Some(refusal) = shell_trap_refusal(&command) {
         // Exit 2 = claude-code's blocking error, its stderr fed to the
         // agent — the form honored in every permission mode.
+        eprintln!("{refusal}");
+        return Ok(2);
+    }
+    if let Some(refusal) = private_path_refusal_for(&buf, &command, data_dir) {
         eprintln!("{refusal}");
         return Ok(2);
     }
@@ -2410,6 +2423,37 @@ fn classify_park_response(status: reqwest::StatusCode, body: &str) -> Option<Par
 
 /// Extract the Bash command from a claude-code PreToolUse payload. None for
 /// non-Bash tools or a missing/empty command.
+/// The private-path refusal for a Bash PreToolUse payload `json` whose
+/// command is `command`: the working folder from the payload's `cwd`, the
+/// home folder, and the data folder this hook was given.
+fn private_path_refusal_for(json: &str, command: &str, data_dir: &Path) -> Option<String> {
+    let cwd = serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v.get("cwd").and_then(|c| c.as_str()).map(PathBuf::from));
+    let home = crate::paths::home_dir().ok();
+    crate::policy::private_path::private_path_refusal(command, cwd.as_deref(), home.as_deref(), Some(data_dir))
+}
+
+/// `policy-check private-path`: read a Bash PreToolUse payload on stdin and
+/// refuse (exit 2, the reason on stderr) a command the private-path check
+/// refuses. Anything it cannot read passes: Claude Code's own rules still
+/// stand behind it.
+fn run_private_path(data_dir: &Path) -> i32 {
+    use std::io::Read;
+    let mut buf = String::new();
+    if std::io::stdin().read_to_string(&mut buf).is_err() {
+        return 0;
+    }
+    let Some(command) = parse_pretool_bash_command(&buf) else { return 0 };
+    match private_path_refusal_for(&buf, &command, data_dir) {
+        Some(refusal) => {
+            eprintln!("{refusal}");
+            2
+        }
+        None => 0,
+    }
+}
+
 fn parse_pretool_bash_command(json: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     if v.get("tool_name").and_then(|t| t.as_str()) != Some("Bash") {
