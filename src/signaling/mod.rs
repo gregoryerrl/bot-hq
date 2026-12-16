@@ -53,6 +53,8 @@ pub use bridge::{
 /// The git hooks' strict path (#217 C2b-2): the ticket a participant's runtime
 /// carries and the two signed read-only routes (`bridge::hook_answers`).
 pub(crate) use bridge::hook_answers::{hook_ticket_for, HOOK_TICKET_ENV};
+#[cfg(test)]
+pub(crate) use bridge::hook_answers::HookRefusal;
 
 /// MCP server keys bot-hq strips from a spawned agent's forwarded
 /// `--mcp-config`. `bot-hq`: would create a recursive driver loop (the agent

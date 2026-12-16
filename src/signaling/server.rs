@@ -382,6 +382,20 @@ async fn handle_pre_push(body: Incoming, bridge: Arc<SignalingBridge>) -> Respon
 /// re-run's nonce is redeemed or refused at once; otherwise the push is parked
 /// for the user's decision, and the answer waits for it.
 pub(crate) async fn pre_push_reply(bridge: &SignalingBridge, v: &serde_json::Value) -> (StatusCode, String) {
+    pre_push_reply_for(bridge, v, None).await
+}
+
+/// [`pre_push_reply`] with an optional `still_valid`, the strict route's
+/// (`hook_answers`): its asker's ticket must stay current. A fenced request
+/// redeems no re-run nonce (the app's own re-run runs where its hook reads
+/// the records, on the `hook-token` route), its card carries no command for
+/// a late approve to run, and the card is withdrawn when the ticket retires
+/// or the hook stops waiting ([`SignalingBridge::request_gate_decision_while`]).
+pub(crate) async fn pre_push_reply_for(
+    bridge: &SignalingBridge,
+    v: &serde_json::Value,
+    still_valid: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> (StatusCode, String) {
     let reply = |status: StatusCode, text: &str| (status, text.to_string());
     let Some(session_id) = v.get("session_id").and_then(|s| s.as_str()) else {
         return reply(StatusCode::BAD_REQUEST, "missing session_id");
@@ -413,6 +427,12 @@ pub(crate) async fn pre_push_reply(bridge: &SignalingBridge, v: &serde_json::Val
         .and_then(|s| s.as_str())
         .filter(|s| !s.is_empty());
     if let Some(nonce) = v.get("nonce").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+        if still_valid.is_some() {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                "a re-run's approval nonce is redeemed only by a hook that reads bot-hq's records",
+            );
+        }
         // **Redeem or refuse, never ask** (EYES F9): a re-run presenting a
         // nonce gets an answer at once. The refspecs must be the approved set
         // (`redeem_push_nonce` compares `<oid>:<ref>` pairs, order-free) —
@@ -447,7 +467,10 @@ pub(crate) async fn pre_push_reply(bridge: &SignalingBridge, v: &serde_json::Val
     // sha-pinned to what git reported, over the remote name. None when the
     // push cannot be rebuilt faithfully (an old hook body forwards no remote;
     // a delete) — then a late approve simply runs nothing, as before.
-    let command = remote.and_then(|r| crate::policy::push_rerun_command(r, &updates));
+    let command = match still_valid {
+        Some(_) => None,
+        None => remote.and_then(|r| crate::policy::push_rerun_command(r, &updates)),
+    };
     let ctx = ApprovalContext {
         kind: ViolationKind::PushGate,
         action,
@@ -461,18 +484,31 @@ pub(crate) async fn pre_push_reply(bridge: &SignalingBridge, v: &serde_json::Val
     // reason the user typed, and even when a delegated controller decided.
     // The card is written under the commit fence (EYES 31ada6d1); a refused
     // write is not approved, and git aborts.
-    match crate::storage::with_commit_fence(
-        fence,
-        bridge.request_gate_decision(
-            session_id.to_string(),
-            agent.to_string(),
-            question,
-            vec!["Approve".to_string(), "Reject".to_string()],
-            ctx,
-        ),
-    )
-    .await
-    {
+    let options = vec!["Approve".to_string(), "Reject".to_string()];
+    let decided = match still_valid {
+        None => {
+            crate::storage::with_commit_fence(
+                fence,
+                bridge.request_gate_decision(session_id.to_string(), agent.to_string(), question, options, ctx),
+            )
+            .await
+        }
+        Some(still_valid) => {
+            crate::storage::with_commit_fence(
+                fence,
+                bridge.request_gate_decision_while(
+                    session_id.to_string(),
+                    agent.to_string(),
+                    question,
+                    options,
+                    ctx,
+                    still_valid,
+                ),
+            )
+            .await
+        }
+    };
+    match decided {
         Ok(decision) => reply(
             StatusCode::OK,
             &json!({

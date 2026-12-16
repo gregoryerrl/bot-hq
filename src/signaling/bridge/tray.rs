@@ -41,6 +41,28 @@ enum Asked {
     Decided(GateDecision),
 }
 
+/// How often a fenced gate ([`SignalingBridge::request_gate_decision_while`])
+/// checks that its asker is still current.
+pub(crate) const GATE_FENCE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Withdraws a fenced gate's card when its waiting future is dropped before
+/// a decision (the asker went away). Cleared once the wait ends on its own.
+struct WithdrawOnDrop {
+    bridge: std::sync::Weak<SignalingBridge>,
+    choice_id: Option<String>,
+}
+
+impl Drop for WithdrawOnDrop {
+    fn drop(&mut self) {
+        let (Some(choice_id), Some(bridge)) = (self.choice_id.take(), self.bridge.upgrade()) else { return };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                bridge.withdraw_question_for(&choice_id, None).await;
+            });
+        }
+    }
+}
+
 /// What [`SignalingBridge::withdraw_question_for`] did — the three states an
 /// agent's `withdraw_question` answer must keep apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -573,7 +595,7 @@ impl SignalingBridge {
         gate: bool,
     ) -> Result<String> {
         match self
-            .ask_user_choice_decided(session_id, agent, question, options, approval, superseded, blocking, gate)
+            .ask_user_choice_decided(session_id, agent, question, options, approval, superseded, blocking, gate, None)
             .await?
         {
             Asked::Parked(ack) => Ok(ack),
@@ -597,7 +619,34 @@ impl SignalingBridge {
             .auto_supersede_prior_pending(&session_id, &agent, &question)
             .await;
         match self
-            .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true)
+            .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true, None)
+            .await?
+        {
+            Asked::Decided(decision) => Ok(decision),
+            Asked::Parked(_) => Err(anyhow::anyhow!("a blocking gate was parked without a decision")),
+        }
+    }
+
+    /// [`Self::request_gate_decision`] for an asker that can be retired while
+    /// its card waits (a strict git hook's ticket, #217 C2b-2d): `still_valid`
+    /// is checked as soon as the card is parked and every
+    /// [`GATE_FENCE_EVERY`] after. When it fails, or when the waiting call is
+    /// dropped (the hook went away), the card is withdrawn, so it never
+    /// stays actionable for an asker that is gone; the call answers an error.
+    pub(crate) async fn request_gate_decision_while(
+        &self,
+        session_id: String,
+        agent: String,
+        question: String,
+        options: Vec<String>,
+        ctx: ApprovalContext,
+        still_valid: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<GateDecision> {
+        let superseded = self
+            .auto_supersede_prior_pending(&session_id, &agent, &question)
+            .await;
+        match self
+            .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true, Some(still_valid))
             .await?
         {
             Asked::Decided(decision) => Ok(decision),
@@ -625,6 +674,10 @@ impl SignalingBridge {
         // = an agent's `request_approval` (round 12): `kind = request`, a tray
         // item, audited, latching nothing. Ignored when `approval` is None.
         gate: bool,
+        // A blocking park's asker that can be retired while it waits
+        // ([`Self::request_gate_decision_while`]): the card is withdrawn when
+        // this fails or the wait is dropped. None for every other park.
+        fence: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<Asked> {
         // **F10: the question and its options are redacted ONCE, here** — every
         // park goes through this function (questions, requests, gates,
@@ -766,9 +819,30 @@ impl SignalingBridge {
         // Blocking path (request_approval / pre-push gate): the caller needs a
         // synchronous decision (a git hook awaits a bool), so hold the request
         // open until the UI resolves.
-        let decision = rx.await.map_err(|_| {
-            anyhow::anyhow!("ask_user_choice canceled before user picked an option")
-        })?;
+        let canceled = || anyhow::anyhow!("ask_user_choice canceled before user picked an option");
+        let decision = match fence {
+            None => rx.await.map_err(|_| canceled())?,
+            Some(still_valid) => {
+                // Withdrawn on every way out but a decision: a failed fence
+                // below, or this future dropped by a caller that went away.
+                let mut guard = WithdrawOnDrop { bridge: self.me.clone(), choice_id: Some(choice_id.clone()) };
+                let mut rx = rx;
+                loop {
+                    if !still_valid() {
+                        guard.choice_id = None;
+                        self.withdraw_question_for(&choice_id, None).await;
+                        return Err(anyhow::anyhow!("the asker was retired while its card waited; the card was withdrawn"));
+                    }
+                    tokio::select! {
+                        picked = &mut rx => {
+                            guard.choice_id = None;
+                            break picked.map_err(|_| canceled())?;
+                        }
+                        _ = tokio::time::sleep(GATE_FENCE_EVERY) => {}
+                    }
+                }
+            }
+        };
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
             choice_id,
             picked: decision.picked.clone(),

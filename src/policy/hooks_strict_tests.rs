@@ -2,8 +2,8 @@
 //! one (#217 C2b-2). Included by `hooks.rs`.
 use super::*;
 use crate::policy::hook_strict::{ask, StrictContext};
-use crate::policy::hook_trust::{ensure_probe, ensure_signing_key, sign_answer, ticket_digest, verify_key_path, FINDINGS_ENDPOINT, POLICY_ENDPOINT};
-use crate::signaling::{hook_ticket_for, SignalingBridge};
+use crate::policy::hook_trust::{ensure_probe, ensure_signing_key, sign_answer, ticket_digest, verify_key_path, FINDINGS_ENDPOINT, POLICY_ENDPOINT, PRE_PUSH_ENDPOINT};
+use crate::signaling::{hook_ticket_for, HookRefusal, SignalingBridge};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +22,12 @@ struct App {
 
 impl App {
     fn start() -> Self {
+        Self::start_signing(true)
+    }
+
+    /// `signing`: whether the app has its signing key (false: the key could
+    /// not be set at launch).
+    fn start_signing(signing: bool) -> Self {
         let data = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(data.path().join(".local")).unwrap();
         std::fs::create_dir_all(data.path().join("config")).unwrap();
@@ -38,7 +44,10 @@ impl App {
             storage.create_session("s1", "t", None).await.unwrap();
             storage.create_session("s2", "t", None).await.unwrap();
             bridge.set_storage(storage).await;
-            bridge.set_hook_signing_key(ensure_signing_key(&dir).unwrap());
+            let key = ensure_signing_key(&dir).unwrap();
+            if signing {
+                bridge.set_hook_signing_key(key);
+            }
             bridge.register_mcp_token("s1", "hands", SECRET);
             let server = crate::signaling::start_signaling_server(Arc::clone(&bridge)).await.unwrap();
             (bridge, server)
@@ -477,28 +486,102 @@ fn a_strict_push_is_refused_before_any_card_without_a_clean_session_and_a_ticket
     assert_eq!(app.open_cards(), 0);
 }
 
-/// A re-run's nonce that the app does not hold is refused at once, with no
-/// card; the signing nonce is never read as a push nonce.
+impl App {
+    /// The signed push route asked directly, with `ticket` and `extra` fields.
+    fn ask_push(&self, ticket: &str, extra: serde_json::Value) -> Result<(), HookRefusal> {
+        let mut body = serde_json::json!({
+            "session_id": "s1",
+            "agent": "hands",
+            "nonce": "ab".repeat(32),
+            "remote": "origin",
+            "updates": new_branch(),
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let bridge = Arc::clone(&self.bridge);
+        let ticket = ticket.to_string();
+        self.rt.block_on(async move {
+            let bytes = serde_json::to_vec(&body).unwrap();
+            tokio::time::timeout(Duration::from_secs(5), bridge.hook_answer(PRE_PUSH_ENDPOINT, Some(&ticket), &bytes))
+                .await
+                .expect("the push route answered at once")
+                .map(|_| ())
+        })
+    }
+
+    /// Wait up to 5 s for the tray to hold no open card.
+    fn cards_drain(&self) -> bool {
+        for _ in 0..100 {
+            if self.open_cards() == 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}
+
+/// A re-run's nonce is never redeemed on the strict path: the hook refuses
+/// it before asking, the signed route refuses it without a card, and an
+/// approval nonce the app holds stays unclaimed for the app's own re-run.
 #[test]
-fn a_strict_rerun_with_an_unknown_nonce_is_refused_without_a_card() {
+fn a_strict_rerun_nonce_is_never_redeemed_or_carded() {
     let app = App::start();
     app.set_policy("push_gate: ask\n");
-    let (card, hook) = app.push(valid(), Some("not-a-nonce-the-app-made"), SHORT);
+    let updates: Vec<crate::policy::PushRef> = serde_json::from_value(serde_json::json!(new_branch())).unwrap();
+    let refspecs = crate::policy::push_refspecs(&updates).unwrap();
+    let nonce = app.bridge.mint_push_nonce("s1", "c1", refspecs.clone());
+
+    let (card, hook) = app.push(valid(), Some(&nonce), SHORT);
+    assert_eq!((card, hook.join().unwrap()), (None, 1), "the hook refuses a nonce");
+    let refused = app.ask_push(&hook_ticket_for(SECRET), serde_json::json!({ "push_nonce": nonce }));
+    assert!(matches!(refused, Err(HookRefusal::BadRequest(_))), "{refused:?}");
+    assert_eq!(app.open_cards(), 0);
+    assert!(app.bridge.redeem_push_nonce("s1", &nonce, &refspecs).is_ok(), "the nonce was not claimed");
+}
+
+/// With no signing key, the signed push route answers "unavailable" before
+/// it parks a card or reads anything.
+#[test]
+fn a_strict_push_without_a_signer_parks_nothing() {
+    let app = App::start_signing(false);
+    app.set_policy("push_gate: ask\n");
+    let refused = app.ask_push(&hook_ticket_for(SECRET), serde_json::json!({}));
+    assert!(
+        matches!(&refused, Err(HookRefusal::Unavailable(why)) if why.contains("signing key")),
+        "{refused:?}"
+    );
+    let (card, hook) = app.push(valid(), None, SHORT);
     assert_eq!((card, hook.join().unwrap()), (None, 1));
     assert_eq!(app.open_cards(), 0);
 }
 
-/// A participant replaced while its push card waits gets no signed decision:
-/// the ticket is checked again before the answer is signed.
+/// A participant replaced while its push card waits: the card is withdrawn
+/// at once (it never stays actionable for a retired ticket) and the hook gets
+/// no signed decision.
 #[test]
-fn a_strict_push_whose_participant_was_replaced_is_refused_after_the_decision() {
+fn a_strict_push_card_is_withdrawn_when_its_participant_is_replaced() {
     let app = App::start();
     app.set_policy("push_gate: ask\n");
     let (card, hook) = app.push(valid(), None, Duration::from_secs(20));
-    let card = card.expect("the push parked a card");
+    card.expect("the push parked a card");
+    assert_eq!(app.open_cards(), 1);
     app.bridge.register_mcp_token("s1", "hands", "mcp-secret-s1-replacement");
-    app.answer(&card, "Approve");
+    assert!(app.cards_drain(), "the card was withdrawn");
     assert_eq!(hook.join().unwrap(), 1, "the old ticket's push is not approved");
+}
+
+/// A hook that stops waiting (its bound ran out, or it was killed) leaves no
+/// card behind: there is nothing for a late Approve to run.
+#[test]
+fn a_strict_push_card_is_withdrawn_when_the_hook_stops_waiting() {
+    let app = App::start();
+    app.set_policy("push_gate: ask\n");
+    let (card, hook) = app.push(valid(), None, Duration::from_secs(1));
+    card.expect("the push parked a card");
+    assert_eq!(hook.join().unwrap(), 1, "no decision within the bound");
+    assert!(app.cards_drain(), "the card was withdrawn");
 }
 
 /// A person's commit with the app closed and the probe readable: today's

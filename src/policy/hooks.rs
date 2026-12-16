@@ -478,8 +478,9 @@ fn strict_pre_commit(
 /// The pre-push hook on the strict path (#217 C2b-2d): the lenient hook's
 /// checks, each answered by the app and signed: the session's open blocking
 /// findings, its policy (force push, push gate), and the user's decision on
-/// the same push card (`hook_strict::push_decision`). A re-run's nonce is
-/// redeemed the same way, at once. Every unsigned or missing answer refuses.
+/// the same push card (`hook_strict::push_decision`; the app withdraws it if
+/// this hook stops waiting or its ticket retires). A re-run's nonce is refused
+/// before anything is asked. Every unsigned or missing answer refuses.
 /// Nothing is written to the data folder (the app records the decision).
 /// `read_updates` reads git's ref updates (stdin); `wait` bounds the decision.
 fn strict_pre_push(
@@ -496,6 +497,11 @@ fn strict_pre_push(
         eprintln!("{}", blocked_banner("pre-push", &hook_strict::push_refusal_body(place, why)));
         1
     };
+    // The app's own re-run of an approved push runs where its hook reads the
+    // records; a nonce here is not redeemed and nothing is asked.
+    if push_nonce.is_some() {
+        return refuse("a re-run's approval nonce is redeemed only by a hook that reads bot-hq's records");
+    }
     let findings = match hook_strict::block_on(hook_strict::open_findings(data_dir, cx, hook_strict::ASK_TIMEOUT)) {
         Ok(findings) => findings,
         Err(why) => return refuse(&why),
@@ -533,19 +539,13 @@ fn strict_pre_push(
     fields.insert("branch".into(), serde_json::json!(branch));
     fields.insert("remote".into(), serde_json::json!(remote));
     fields.insert("updates".into(), serde_json::json!(updates));
-    fields.insert("push_nonce".into(), serde_json::json!(push_nonce));
-    let wait = if push_nonce.is_some() { wait.min(hook_strict::REDEEM_WAIT) } else { wait };
-    if push_nonce.is_none() {
-        eprintln!(
-            "bot-hq pre-push: awaiting user approval for `git push`{} (signed route)… (if this \
-             process is killed before the answer, the approval still runs the push — check \
-             `gate_status`)",
-            branch.as_deref().map(|b| format!(" to `{b}`")).unwrap_or_default()
-        );
-    }
+    eprintln!(
+        "bot-hq pre-push: awaiting user approval for `git push`{} (signed route)… (if this \
+         process stops before the answer, the card is withdrawn and nothing is pushed)",
+        branch.as_deref().map(|b| format!(" to `{b}`")).unwrap_or_default()
+    );
     match hook_strict::block_on(hook_strict::push_decision(data_dir, cx, fields, wait)) {
         Ok(answer) if answer.approved => 0,
-        Ok(_) if push_nonce.is_some() => refuse("this re-run's approval could not be redeemed (already used, another session's, or the refs differ from what was approved)"),
         Ok(answer) => {
             let rejection = PushRejection { decision: answer.decision, decided_by: answer.decided_by };
             eprintln!("{}", blocked_banner("pre-push", &push_rejected_text(&rejection)));

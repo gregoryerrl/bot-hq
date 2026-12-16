@@ -77,6 +77,14 @@ impl SignalingBridge {
             return Err(HookRefusal::Unauthorized);
         }
         let ticket = presented_ticket.unwrap_or_default();
+        // Before anything is read or parked: an answer that could not be
+        // signed would leave a card or a claim behind for nothing.
+        let key = self
+            .hook_signing_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| HookRefusal::Unavailable("the app has no signing key".into()))?;
         let payload = match endpoint {
             FINDINGS_ENDPOINT => {
                 let storage = self
@@ -103,20 +111,29 @@ impl SignalingBridge {
                 json!({ "policy": policy }).to_string()
             }
             // The push decision, as `/hooks/pre-push` makes it: the request
-            // carries the hook's ref updates (and a re-run's nonce), and the
-            // answer waits for the user's pick on the same card. The ticket
-            // was checked before the card was parked, and is checked again
-            // below before the decision is signed.
+            // carries the hook's ref updates, and the answer waits for the
+            // user's pick on the same card. The card is fenced by the ticket:
+            // withdrawn when it retires or the hook stops waiting, and it
+            // carries no command for a late approve to run. No re-run nonce
+            // is redeemed here. The ticket is checked again below before the
+            // decision is signed.
             PRE_PUSH_ENDPOINT => {
                 let mut request: serde_json::Value = serde_json::from_slice(request)
                     .map_err(|e| HookRefusal::BadRequest(format!("bad request: {e}")))?;
+                if request.get("push_nonce").is_some_and(|n| !n.is_null()) {
+                    return Err(HookRefusal::BadRequest(
+                        "a re-run's approval nonce is redeemed only by a hook that reads bot-hq's records".into(),
+                    ));
+                }
                 // The ticket's own session and participant, whatever else the
-                // body says. `nonce` is the signing nonce here; a re-run's
-                // push nonce travels as `push_nonce`.
+                // body says. `nonce` is the signing nonce here, never a push
+                // nonce.
                 request["session_id"] = json!(ask.session_id);
                 request["agent"] = json!(ask.agent);
-                request["nonce"] = request.get("push_nonce").cloned().unwrap_or(serde_json::Value::Null);
-                let (status, text) = crate::signaling::server::pre_push_reply(self, &request).await;
+                request["nonce"] = serde_json::Value::Null;
+                let still_valid = || self.hook_ticket_matches(&ask.session_id, &ask.agent, Some(ticket));
+                let (status, text) =
+                    crate::signaling::server::pre_push_reply_for(self, &request, Some(&still_valid)).await;
                 if status != hyper::StatusCode::OK {
                     return Err(HookRefusal::Status(status.as_u16(), text));
                 }
@@ -124,12 +141,6 @@ impl SignalingBridge {
             }
             other => return Err(HookRefusal::BadRequest(format!("no such endpoint {other}"))),
         };
-        let key = self
-            .hook_signing_key
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .ok_or_else(|| HookRefusal::Unavailable("the app has no signing key".into()))?;
         #[cfg(test)]
         test_hold::wait(self, &ask.session_id).await;
         // The reads above awaited, and the runtime may have been replaced or

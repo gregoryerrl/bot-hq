@@ -184,10 +184,9 @@ pub async fn policy(data_dir: &Path, cx: &StrictContext, timeout: Duration) -> R
     serde_json::from_value(policy.clone()).map_err(|e| format!("the signed policy cannot be read: {e}"))
 }
 
-/// How long a strict push waits for the user's decision, and for a re-run's
-/// redemption: as the lenient hook waits.
+/// How long a strict push waits for the user's decision: as the lenient hook
+/// waits.
 pub const PUSH_WAIT: Duration = Duration::from_secs(1800);
-pub const REDEEM_WAIT: Duration = Duration::from_secs(30);
 
 /// The user's decision on a push, as the app signs it.
 #[derive(Debug, PartialEq)]
@@ -200,8 +199,8 @@ pub struct PushAnswer {
 }
 
 /// Ask for the push approval of `fields` (the ref updates, the remote, the
-/// label; a re-run's `push_nonce`): the app parks the same card as for a
-/// lenient hook and signs the decision when it is made.
+/// label): the app parks the same card as for a lenient hook, without a
+/// command for a late approve, and signs the decision when it is made.
 pub async fn push_decision(
     data_dir: &Path,
     cx: &StrictContext,
@@ -244,9 +243,8 @@ pub fn push_refusal_body(place: &str, why: &str) -> String {
         "This hook runs where bot-hq's records cannot be read ({place}), so it asks the \
          running app and acts only on its signed answer. It has none: {why}.\n\
          \n\
-         The push is refused. If the wait for the user ran out, the push card may still be \
-         in the user's tray, and a later Approve runs this exact push itself: do NOT \
-         re-issue it by another route. Otherwise make sure bot-hq is running and push again \
-         from the participant's own shell. Do NOT bypass with --no-verify.\n"
+         The push is refused, and no card for it stays in the user's tray. Do NOT \
+         re-issue it by another route: make sure bot-hq is running and push again from \
+         the participant's own shell. Do NOT bypass with --no-verify.\n"
     )
 }
