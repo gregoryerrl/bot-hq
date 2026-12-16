@@ -95,7 +95,7 @@ pub const PRIVATE_IN_DATA: &[&str] = &[
 
 /// A path as Claude Code's rules read an absolute one: `//` then the path in
 /// POSIX form (`C:\Users\a` is `//c/Users/a`, per its documentation).
-fn absolute_rule_path(path: &Path) -> Option<String> {
+pub(crate) fn absolute_rule_path(path: &Path) -> Option<String> {
     let text = path.to_str()?.replace('\\', "/");
     let bytes = text.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
