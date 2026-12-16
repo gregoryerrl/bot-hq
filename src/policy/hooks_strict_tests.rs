@@ -207,6 +207,13 @@ enum Fake {
     OtherEndpoint,
     /// Signs with the app's key, with a payload the hook cannot read.
     BadPayload,
+    /// Redirects to the fake's own address with a valid signed answer there
+    /// would be; the hook must not follow.
+    Redirect,
+    /// A correctly signed answer padded past the hook's bound.
+    Huge,
+    /// An error page that repeats the ticket the hook sent.
+    EchoTicket,
     /// Answers 200 with text that is not a signed answer.
     NotSigned,
     /// Answers 500.
@@ -263,7 +270,14 @@ fn fake_app(data: &Path, fake: Fake, key: &ed25519_dalek::SigningKey) -> std::th
             serde_json::to_string(&sign_answer(key, nonce, session, &digest, endpoint, &request, payload)).unwrap()
         };
         let other_endpoint = if endpoint == FINDINGS_ENDPOINT { POLICY_ENDPOINT } else { FINDINGS_ENDPOINT };
+        let mut extra = String::new();
         let (status, body) = match fake {
+            Fake::Redirect => {
+                extra = format!("location: http://127.0.0.1:9{endpoint}\r\n");
+                (307, String::new())
+            }
+            Fake::Huge => (200, format!("{}{}", sign(&key, &nonce, "s1", &endpoint, payload), " ".repeat(hook_strict::MAX_ANSWER))),
+            Fake::EchoTicket => (500, format!("no such ticket: {ticket}")),
             Fake::Silent => {
                 std::thread::sleep(Duration::from_secs(3));
                 return;
@@ -279,10 +293,35 @@ fn fake_app(data: &Path, fake: Fake, key: &ed25519_dalek::SigningKey) -> std::th
         };
         let _ = write!(
             stream,
-            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
     })
+}
+
+/// The request goes only to a loopback address, follows no redirect, reads a
+/// bounded answer, and never shows the ticket (EYES's follow-up to C2b-2c).
+#[test]
+fn the_strict_ask_stays_on_loopback_and_keeps_the_ticket_to_itself() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(data.path().join(".local")).unwrap();
+    let key = ensure_signing_key(data.path()).unwrap();
+    let ticket = valid().ticket.unwrap();
+    // Not loopback, or not an address: refused before any connection.
+    for (addr, why_part) in [("192.0.2.1:80", "not a loopback address"), ("[2001:db8::1]:80", "not a loopback address"), ("localhost:80", "not an IP address")] {
+        std::fs::write(data.path().join(".local/signaling-addr"), addr).unwrap();
+        let err = hook_strict::block_on(ask(data.path(), FINDINGS_ENDPOINT, &valid(), SHORT)).unwrap_err();
+        assert!(err.contains(why_part), "{addr}: {err}");
+    }
+    for (fake, why_part) in [(Fake::Redirect, "307"), (Fake::Huge, "larger than"), (Fake::EchoTicket, "500")] {
+        let server = fake_app(data.path(), fake, &key);
+        let err = hook_strict::block_on(ask(data.path(), FINDINGS_ENDPOINT, &valid(), SHORT)).unwrap_err();
+        assert!(err.contains(why_part), "{fake:?}: {err}");
+        assert!(!err.contains(&ticket), "{fake:?}: the ticket is shown: {err}");
+        let _ = server.join();
+    }
+    let shown = format!("{:?}", valid());
+    assert!(!shown.contains(&ticket) && shown.contains("[hidden]"), "{shown}");
 }
 
 /// No app, no key, a slow app, or any answer not signed by the app for this

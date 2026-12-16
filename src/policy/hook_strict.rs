@@ -10,9 +10,11 @@
 //! an error here, and the hook refuses on it.
 //!
 //! The answer's authority is the signature, never the address: the request
-//! goes to the address the app wrote in the data folder, directly (no proxy,
-//! which would see the ticket), and a process that answers there without the
-//! app's key is refused.
+//! goes to the address the app wrote in the data folder, only when it is a
+//! loopback address, directly (no proxy, which would see the ticket, and no
+//! redirect, which would carry it elsewhere), and a process that answers there
+//! without the app's key is refused. At most [`MAX_ANSWER`] bytes of an answer
+//! are read. The ticket is kept out of `Debug` and out of every error.
 use super::hook_trust::{
     nonce, read_verify_key, ticket_digest, verified_payload, FINDINGS_ENDPOINT, HOOK_TICKET_ENV, HOOK_TICKET_HEADER,
     POLICY_ENDPOINT,
@@ -24,12 +26,54 @@ use std::time::Duration;
 /// How long a strict hook waits for each answer.
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The most of an answer a strict hook reads; a longer one is refused unread.
+/// The app's signed answers are a few kilobytes (a policy, a findings list).
+pub const MAX_ANSWER: usize = 256 * 1024;
+
 /// Who the hook asks as: read once, in `hooks::run_cli`.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct StrictContext {
     pub session_id: Option<String>,
     pub agent: Option<String>,
     pub ticket: Option<String>,
+}
+
+/// The ticket is never printed: a `{:?}` of the context names only whether
+/// it has one.
+impl std::fmt::Debug for StrictContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StrictContext")
+            .field("session_id", &self.session_id)
+            .field("agent", &self.agent)
+            .field("ticket", &self.ticket.as_ref().map(|_| "[hidden]"))
+            .finish()
+    }
+}
+
+/// The app's address as the data folder holds it, accepted only when it is a
+/// loopback address: the app listens on loopback, and the ticket goes nowhere
+/// else.
+fn loopback_addr(addr: &str) -> Result<std::net::SocketAddr, String> {
+    let parsed: std::net::SocketAddr = addr.parse().map_err(|_| "bot-hq's address is not an IP address and port".to_string())?;
+    if !parsed.ip().is_loopback() {
+        return Err("bot-hq's address is not a loopback address".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Read at most [`MAX_ANSWER`] bytes of `resp`'s body.
+async fn bounded_text(mut resp: reqwest::Response) -> Result<String, String> {
+    if resp.content_length().is_some_and(|n| n > MAX_ANSWER as u64) {
+        return Err(format!("bot-hq's answer is larger than {MAX_ANSWER} bytes"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("bot-hq's answer could not be read: {}", e.without_url()))? {
+        if body.len() + chunk.len() > MAX_ANSWER {
+            return Err(format!("bot-hq's answer is larger than {MAX_ANSWER} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| "bot-hq's answer is not text".to_string())
 }
 
 impl StrictContext {
@@ -55,6 +99,7 @@ pub async fn ask(data_dir: &Path, endpoint: &str, cx: &StrictContext, timeout: D
     let ticket = cx.ticket.as_deref().ok_or_else(|| format!("this commit carries no hook ticket ({HOOK_TICKET_ENV} is not set)"))?;
     let key = read_verify_key(data_dir).map_err(|e| format!("the app's public key cannot be read: {e:#}"))?;
     let addr = crate::paths::read_signaling_addr(data_dir).ok_or("bot-hq is not running (no signaling address)")?;
+    let addr = loopback_addr(&addr)?;
     let nonce = nonce().map_err(|e| format!("no fresh nonce: {e:#}"))?;
     let body = serde_json::json!({
         "session_id": session,
@@ -62,11 +107,15 @@ pub async fn ask(data_dir: &Path, endpoint: &str, cx: &StrictContext, timeout: D
         "nonce": nonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
     })
     .to_string();
+    // No proxy (it would see the ticket) and no redirect (the ticket would
+    // follow it to another address).
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| format!("the request could not be prepared: {e}"))?;
+        .map_err(|e| format!("the request could not be prepared: {}", e.without_url()))?;
+    let hidden = |text: String| text.replace(ticket, "[ticket]");
     let resp = client
         .post(format!("http://{addr}{endpoint}"))
         .header("content-type", "application/json")
@@ -80,17 +129,17 @@ pub async fn ask(data_dir: &Path, endpoint: &str, cx: &StrictContext, timeout: D
             } else if e.is_connect() {
                 "bot-hq could not be reached".to_string()
             } else {
-                format!("the request to bot-hq failed: {e}")
+                hidden(format!("the request to bot-hq failed: {}", e.without_url()))
             }
         })?;
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| format!("bot-hq's answer could not be read: {e}"))?;
+    let text = bounded_text(resp).await.map_err(hidden)?;
     if !status.is_success() {
         let said: String = text.chars().take(300).collect();
-        return Err(format!("bot-hq answered {status}: {said}"));
+        return Err(hidden(format!("bot-hq answered {status}: {said}")));
     }
     verified_payload(&key, &nonce, session, &ticket_digest(ticket), endpoint, body.as_bytes(), &text)
-        .map_err(|e| format!("{e:#}"))
+        .map_err(|e| hidden(format!("{e:#}")))
 }
 
 /// The session's open blocking findings, as the app signs them.
