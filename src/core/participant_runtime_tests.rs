@@ -48,6 +48,7 @@ fn fake_agent(session: &str, slug: &str) -> (AgentHandle, Seat) {
 
 struct Spawned {
     config: AgentConfig,
+    hook_ticket: Option<String>,
     resume: Option<String>,
     prompt: String,
     seat: Seat,
@@ -70,6 +71,7 @@ fn services(fail: bool) -> (SpawnServices, mpsc::UnboundedReceiver<Spawned>) {
                     tx.send(Spawned {
                         prompt: std::fs::read_to_string(&cfg.system_prompt_path).unwrap(),
                         config: cfg.config,
+                        hook_ticket: cfg.hook_ticket,
                         resume: cfg.resume_session_id,
                         seat,
                     })
@@ -1866,6 +1868,13 @@ async fn worker_switches_both_connectors_without_restarting_peers_and_receives_n
             &f.rows[0].slug,
             Some(&format!("token-{}", f.rows[0].slug))
         ));
+        // The replaced runtime's hook ticket is retired with its secret; the
+        // candidate's, carried on its spawn, is current once installed.
+        let retired = crate::signaling::hook_ticket_for(&format!("token-{}", f.rows[0].slug));
+        assert!(!f.state.bridge.hook_ticket_matches("s1", &f.rows[0].slug, Some(&retired)));
+        let ticket = fresh.hook_ticket.clone().expect("a candidate carries its hook ticket");
+        assert!(f.state.bridge.hook_ticket_matches("s1", &f.rows[0].slug, Some(&ticket)));
+        assert!(!f.state.bridge.hook_ticket_matches("s1", &f.rows[1].slug, Some(&ticket)));
         let sessions = f.state.sessions.lock().await;
         let now = &sessions["s1"];
         assert_eq!(now.participants[1].handle.incarnation().id(), original_peer);

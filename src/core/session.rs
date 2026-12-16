@@ -2654,8 +2654,9 @@ async fn build_participant_spawn(
         overrides,
         blank_cli_attribution,
         sandbox,
-        hook_ticket: (persistence == SpawnPersistence::Immediate)
-            .then(|| crate::signaling::hook_ticket_for(&mcp_token)),
+        // Derived from the MCP secret, so a deferred candidate's ticket
+        // authorizes nothing until its install registers that secret.
+        hook_ticket: Some(crate::signaling::hook_ticket_for(&mcp_token)),
         account_dir: account.account_dir(),
         account_email: account.email.clone(),
         account_org: account.org.clone(),

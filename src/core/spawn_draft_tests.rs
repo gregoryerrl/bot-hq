@@ -290,6 +290,50 @@ mod spawn_drafts {
     }
 
     #[tokio::test]
+    async fn a_drafts_hook_ticket_authorizes_nothing_until_its_secret_is_installed() {
+        let s = Storage::memory().await.unwrap();
+        s.upsert_model(&fable_row("model")).await.unwrap();
+        let p = seed_hands_on(&s, "model").await;
+        let dirs = TempDir::new().unwrap();
+        let paths = Paths::for_data_dir(dirs.path().join("data"));
+        let files = TempDir::new().unwrap();
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(s.clone()).await;
+        bridge.register_mcp_token("s1", &p.slug, "the-running-runtimes-secret");
+        let probe: Box<AuthProbeFn> =
+            Box::new(|_| Box::pin(async { logged_in("now@example.com", "new-org") }));
+        let cfg = resolve_participant_config(&s, &p).await;
+        let draft = participant_spawn_draft(
+            &s,
+            &p,
+            cfg,
+            &paths,
+            &None,
+            "prompt".into(),
+            "127.0.0.1:4242".parse().unwrap(),
+            files.path(),
+            None,
+            &bridge,
+            &*probe,
+            &*no_codex_probe(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let ticket = draft.config.hook_ticket.clone().expect("a deferred draft carries its hook ticket");
+        assert_eq!(ticket, crate::signaling::hook_ticket_for(&draft.mcp_token));
+        let running = crate::signaling::hook_ticket_for("the-running-runtimes-secret");
+        // Built, not installed: the candidate's ticket is refused and the
+        // running runtime's still answers.
+        assert!(!bridge.hook_ticket_matches("s1", &p.slug, Some(&ticket)));
+        assert!(bridge.hook_ticket_matches("s1", &p.slug, Some(&running)));
+        // Installed: the candidate's answers and the retired one is refused.
+        bridge.register_mcp_token("s1", &p.slug, &draft.mcp_token);
+        assert!(bridge.hook_ticket_matches("s1", &p.slug, Some(&ticket)));
+        assert!(!bridge.hook_ticket_matches("s1", &p.slug, Some(&running)));
+    }
+
+    #[tokio::test]
     async fn a_draft_keeps_account_warnings_for_its_owner_instead_of_posting_them() {
         let s = Storage::memory().await.unwrap();
         s.upsert_model(&fable_row("model")).await.unwrap();

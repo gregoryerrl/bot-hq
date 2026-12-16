@@ -63,12 +63,9 @@ impl SignalingBridge {
     /// Does `presented` belong to the runtime registered for `(session, agent)`
     /// now? Constant-time, and false for a pair with no runtime.
     pub(crate) fn hook_ticket_matches(&self, session_id: &str, agent: &str, presented: Option<&str>) -> bool {
-        use subtle::ConstantTimeEq;
         let Some(presented) = presented else { return false };
         let tokens = self.mcp_tokens.lock().unwrap_or_else(|p| p.into_inner());
-        tokens
-            .get(&format!("{session_id}:{agent}"))
-            .is_some_and(|token| bool::from(hook_ticket_for(token).as_bytes().ct_eq(presented.as_bytes())))
+        ticket_is_current(&tokens, session_id, agent, presented)
     }
 
     /// The signed answer to `request` (the exact body bytes) on `endpoint`.
@@ -118,7 +115,59 @@ impl SignalingBridge {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or_else(|| HookRefusal::Unavailable("the app has no signing key".into()))?;
-        Ok(sign_answer(&key, &nonce, &ask.session_id, &ticket_digest(ticket), endpoint, request, payload))
+        #[cfg(test)]
+        test_hold::wait(&ask.session_id).await;
+        // The reads above awaited, and the runtime may have been replaced or
+        // revoked meanwhile. Check the ticket again and sign under the same
+        // lock, so a retired ticket never receives a signed answer.
+        let tokens = self.mcp_tokens.lock().unwrap_or_else(|p| p.into_inner());
+        if !ticket_is_current(&tokens, &ask.session_id, &ask.agent, ticket) {
+            return Err(HookRefusal::Unauthorized);
+        }
+        let answer = sign_answer(&key, &nonce, &ask.session_id, &ticket_digest(ticket), endpoint, request, payload);
+        drop(tokens);
+        Ok(answer)
+    }
+}
+
+fn ticket_is_current(
+    tokens: &std::collections::HashMap<String, String>,
+    session_id: &str,
+    agent: &str,
+    presented: &str,
+) -> bool {
+    use subtle::ConstantTimeEq;
+    tokens
+        .get(&format!("{session_id}:{agent}"))
+        .is_some_and(|token| bool::from(hook_ticket_for(token).as_bytes().ct_eq(presented.as_bytes())))
+}
+
+/// A test seam: hold a request after its reads and before its signing claim.
+#[cfg(test)]
+pub(crate) mod test_hold {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use tokio::sync::Notify;
+
+    type Holds = Mutex<HashMap<String, (Arc<Notify>, Arc<Notify>)>>;
+    fn holds() -> &'static Holds {
+        static HOLDS: OnceLock<Holds> = OnceLock::new();
+        HOLDS.get_or_init(Default::default)
+    }
+
+    /// Hold the next request for `session_id`: (reached, release).
+    pub(crate) fn arm(session_id: &str) -> (Arc<Notify>, Arc<Notify>) {
+        let pair = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        holds().lock().unwrap().insert(session_id.to_string(), pair.clone());
+        pair
+    }
+
+    pub(super) async fn wait(session_id: &str) {
+        let held = holds().lock().unwrap().remove(session_id);
+        if let Some((reached, release)) = held {
+            reached.notify_one();
+            release.notified().await;
+        }
     }
 }
 
@@ -244,6 +293,51 @@ mod tests {
             bridge.hook_answer("/hooks/other", Some(&ticket), &ask("s1", "hands", &n)).await,
             Err(HookRefusal::BadRequest(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_request_held_through_a_replacement_or_a_revocation_is_not_signed() {
+        let data = tempfile::tempdir().unwrap();
+        let bridge = bridge_with_key(data.path()).await;
+        for (endpoint, retire) in [
+            (FINDINGS_ENDPOINT, "replace"),
+            (POLICY_ENDPOINT, "replace"),
+            (FINDINGS_ENDPOINT, "revoke"),
+            (POLICY_ENDPOINT, "revoke"),
+        ] {
+            bridge.register_mcp_token("s1", "hands", "mcp-secret-old");
+            let ticket = hook_ticket_for("mcp-secret-old");
+            let body = ask("s1", "hands", &nonce().unwrap());
+            let (reached, release) = test_hold::arm("s1");
+            let held = {
+                let bridge = bridge.clone();
+                let ticket = ticket.clone();
+                let body = body.clone();
+                tokio::spawn(async move { bridge.hook_answer(endpoint, Some(&ticket), &body).await })
+            };
+            // The request passed its first check and its reads; now retire it.
+            reached.notified().await;
+            if retire == "replace" {
+                bridge.register_mcp_token("s1", "hands", "mcp-secret-new");
+            } else {
+                assert!(bridge.revoke_mcp_token("s1", "hands", "mcp-secret-old"));
+            }
+            release.notify_one();
+            assert_eq!(held.await.unwrap().unwrap_err(), HookRefusal::Unauthorized, "{endpoint} after {retire}");
+        }
+        // Held but not retired: still answered.
+        bridge.register_mcp_token("s1", "hands", "mcp-secret-kept");
+        let ticket = hook_ticket_for("mcp-secret-kept");
+        let body = ask("s1", "hands", &nonce().unwrap());
+        let (reached, release) = test_hold::arm("s1");
+        let held = {
+            let bridge = bridge.clone();
+            let ticket = ticket.clone();
+            tokio::spawn(async move { bridge.hook_answer(FINDINGS_ENDPOINT, Some(&ticket), &body).await })
+        };
+        reached.notified().await;
+        release.notify_one();
+        assert!(held.await.unwrap().is_ok());
     }
 
     #[test]
