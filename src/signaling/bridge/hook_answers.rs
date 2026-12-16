@@ -116,7 +116,7 @@ impl SignalingBridge {
             .clone()
             .ok_or_else(|| HookRefusal::Unavailable("the app has no signing key".into()))?;
         #[cfg(test)]
-        test_hold::wait(&ask.session_id).await;
+        test_hold::wait(self, &ask.session_id).await;
         // The reads above awaited, and the runtime may have been replaced or
         // revoked meanwhile. Check the ticket again and sign under the same
         // lock, so a retired ticket never receives a signed answer.
@@ -143,30 +143,40 @@ fn ticket_is_current(
 }
 
 /// A test seam: hold a request after its reads and before its signing claim.
+/// Armed for one bridge and one session, so a parallel test's request on
+/// another bridge never takes it; the held request waits at most 10 s.
 #[cfg(test)]
 pub(crate) mod test_hold {
+    use super::SignalingBridge;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::Duration;
     use tokio::sync::Notify;
 
-    type Holds = Mutex<HashMap<String, (Arc<Notify>, Arc<Notify>)>>;
+    type Key = (usize, String);
+    type Holds = Mutex<HashMap<Key, (Arc<Notify>, Arc<Notify>)>>;
     fn holds() -> &'static Holds {
         static HOLDS: OnceLock<Holds> = OnceLock::new();
         HOLDS.get_or_init(Default::default)
     }
+    fn key(bridge: &SignalingBridge, session_id: &str) -> Key {
+        (bridge as *const SignalingBridge as usize, session_id.to_string())
+    }
 
-    /// Hold the next request for `session_id`: (reached, release).
-    pub(crate) fn arm(session_id: &str) -> (Arc<Notify>, Arc<Notify>) {
+    /// Hold the next request on `bridge` for `session_id`: (reached, release).
+    pub(crate) fn arm(bridge: &SignalingBridge, session_id: &str) -> (Arc<Notify>, Arc<Notify>) {
         let pair = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        holds().lock().unwrap().insert(session_id.to_string(), pair.clone());
+        holds().lock().unwrap().insert(key(bridge, session_id), pair.clone());
         pair
     }
 
-    pub(super) async fn wait(session_id: &str) {
-        let held = holds().lock().unwrap().remove(session_id);
+    pub(super) async fn wait(bridge: &SignalingBridge, session_id: &str) {
+        let held = holds().lock().unwrap().remove(&key(bridge, session_id));
         if let Some((reached, release)) = held {
             reached.notify_one();
-            release.notified().await;
+            tokio::time::timeout(Duration::from_secs(10), release.notified())
+                .await
+                .expect("a held hook request was never released");
         }
     }
 }
@@ -299,45 +309,45 @@ mod tests {
     async fn a_request_held_through_a_replacement_or_a_revocation_is_not_signed() {
         let data = tempfile::tempdir().unwrap();
         let bridge = bridge_with_key(data.path()).await;
-        for (endpoint, retire) in [
-            (FINDINGS_ENDPOINT, "replace"),
-            (POLICY_ENDPOINT, "replace"),
-            (FINDINGS_ENDPOINT, "revoke"),
-            (POLICY_ENDPOINT, "revoke"),
-        ] {
-            bridge.register_mcp_token("s1", "hands", "mcp-secret-old");
-            let ticket = hook_ticket_for("mcp-secret-old");
-            let body = ask("s1", "hands", &nonce().unwrap());
-            let (reached, release) = test_hold::arm("s1");
+        // A session no other test uses, on this test's own bridge.
+        const S: &str = "s-held-request";
+        bridge.storage_handle().await.unwrap().create_session(S, "t", None).await.unwrap();
+        let bounded = |n: Arc<tokio::sync::Notify>| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), n.notified())
+                .await
+                .expect("the request never reached its hold");
+        };
+        let mut cases: Vec<(&str, Option<&str>)> = vec![];
+        for endpoint in [FINDINGS_ENDPOINT, POLICY_ENDPOINT] {
+            cases.extend([(endpoint, Some("replace")), (endpoint, Some("revoke")), (endpoint, None)]);
+        }
+        for (i, (endpoint, retire)) in cases.into_iter().enumerate() {
+            let secret = format!("mcp-secret-{i}");
+            bridge.register_mcp_token(S, "hands", &secret);
+            let ticket = hook_ticket_for(&secret);
+            let body = ask(S, "hands", &nonce().unwrap());
+            let (reached, release) = test_hold::arm(&bridge, S);
             let held = {
                 let bridge = bridge.clone();
-                let ticket = ticket.clone();
-                let body = body.clone();
                 tokio::spawn(async move { bridge.hook_answer(endpoint, Some(&ticket), &body).await })
             };
             // The request passed its first check and its reads; now retire it.
-            reached.notified().await;
-            if retire == "replace" {
-                bridge.register_mcp_token("s1", "hands", "mcp-secret-new");
-            } else {
-                assert!(bridge.revoke_mcp_token("s1", "hands", "mcp-secret-old"));
+            bounded(reached).await;
+            match retire {
+                Some("replace") => bridge.register_mcp_token(S, "hands", &format!("{secret}-new")),
+                Some(_) => assert!(bridge.revoke_mcp_token(S, "hands", &secret)),
+                None => {}
             }
             release.notify_one();
-            assert_eq!(held.await.unwrap().unwrap_err(), HookRefusal::Unauthorized, "{endpoint} after {retire}");
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(10), held)
+                .await
+                .expect("the held request never finished")
+                .unwrap();
+            match retire {
+                Some(how) => assert_eq!(answer.unwrap_err(), HookRefusal::Unauthorized, "{endpoint} after {how}"),
+                None => assert!(answer.is_ok(), "{endpoint} held, not retired"),
+            }
         }
-        // Held but not retired: still answered.
-        bridge.register_mcp_token("s1", "hands", "mcp-secret-kept");
-        let ticket = hook_ticket_for("mcp-secret-kept");
-        let body = ask("s1", "hands", &nonce().unwrap());
-        let (reached, release) = test_hold::arm("s1");
-        let held = {
-            let bridge = bridge.clone();
-            let ticket = ticket.clone();
-            tokio::spawn(async move { bridge.hook_answer(FINDINGS_ENDPOINT, Some(&ticket), &body).await })
-        };
-        reached.notified().await;
-        release.notify_one();
-        assert!(held.await.unwrap().is_ok());
     }
 
     #[test]
