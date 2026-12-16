@@ -6,9 +6,10 @@
 //! from each tier involved, tolerantly: a project that never opted in keeps
 //! spawning with a broken unrelated key, and a project that did, or whose
 //! choice cannot be read, is not given an unprotected worker. The session
-//! snapshot is read the same way: a snapshot that says `on` holds even where
-//! `resolve` fell back past it, and one that cannot be read is passed over,
-//! as `resolve` passes over it.
+//! snapshot is read the same way, whatever `resolve` made of it: absent, the
+//! tiers decide; saying `on`, it holds even where `resolve` fell back past
+//! it; existing and unreadable (or not valid YAML), it refuses, because it
+//! may be the only tier that turned the sandbox on.
 use super::{general_policy_path, session_policy::session_policy_path, Policy, SandboxMode};
 use std::path::{Path, PathBuf};
 
@@ -79,11 +80,19 @@ pub fn sandbox_decision(
     session_id: Option<&str>,
 ) -> SandboxDecision {
     let not_started = "a participant of a project that turned Claude Code's sandbox on is not started without it";
-    // The snapshot: `on` holds, an unknown value refuses, and a snapshot that
-    // cannot be read is passed over.
+    // The snapshot: absent is normal (the tiers decide); `on` holds; an
+    // unknown value refuses, and so does a snapshot that exists and cannot be
+    // read — it may be the only tier that turned the sandbox on, even where
+    // `resolve` returned a policy after passing over it.
     let snapshot = session_id.map(|sid| tier_key(&session_policy_path(data_dir, sid)));
     match &snapshot {
         Some(TierKey::Unknown(why)) => return SandboxDecision::Refuse(format!("{why}; {not_started}")),
+        Some(TierKey::Unreadable(why)) => {
+            return SandboxDecision::Refuse(format!(
+                "this session's policy snapshot cannot be used: {why}, so bot-hq cannot tell whether \
+                 it turned Claude Code's sandbox on; {not_started}"
+            ))
+        }
         Some(TierKey::Set(SandboxMode::On)) => return SandboxDecision::On,
         _ => {}
     }
@@ -182,16 +191,24 @@ mod tests {
         assert!(refused(&decide(dir.path()), "not a policy mapping"));
     }
 
-    /// The snapshot: unreadable, it is passed over as `resolve` passes over
-    /// it; readable with `on`, it holds even where `resolve` fell back past it.
+    /// The snapshot: absent, the tiers decide; existing and not valid YAML or
+    /// unreadable, it refuses even though `resolve` returns the blueprints'
+    /// policy past it (the blueprints say nothing of the sandbox here);
+    /// readable with `on`, it holds even where `resolve` fell back past it.
     #[test]
-    fn the_snapshot_is_passed_over_when_unreadable_and_holds_when_on() {
+    fn the_snapshot_refuses_when_unreadable_and_holds_when_on() {
         let dir = tempfile::tempdir().unwrap();
+        assert_eq!(decide(dir.path()), SandboxDecision::Off, "no snapshot: the tiers decide");
         let snapshot = session_policy_path(dir.path(), "s1");
         write(&snapshot, "sandbox: [\n");
-        assert_eq!(decide(dir.path()), SandboxDecision::Off, "passed over; the tiers say nothing");
-        write(&project(dir.path()), "sandbox: on\n");
-        assert_eq!(decide(dir.path()), SandboxDecision::On, "the tiers decide");
+        assert!(Policy::resolve(dir.path(), Some("foo"), Some("s1")).is_ok(), "resolve passes over it");
+        let d = decide(dir.path());
+        assert!(refused(&d, "policy snapshot cannot be used") && refused(&d, "is not valid YAML"), "{d:?}");
+        // A snapshot that exists but cannot be read (a folder in its place).
+        std::fs::remove_file(&snapshot).unwrap();
+        std::fs::create_dir_all(&snapshot).unwrap();
+        assert!(Policy::resolve(dir.path(), Some("foo"), Some("s1")).is_ok(), "resolve passes over it");
+        assert!(refused(&decide(dir.path()), "cannot be read"));
 
         let dir = tempfile::tempdir().unwrap();
         let snapshot = session_policy_path(dir.path(), "s1");
