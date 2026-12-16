@@ -11,14 +11,14 @@
 //! names a private path AND holds a shape outside a conservative analysable
 //! grammar ([`unanalysable_shape`]); a plainly written command is left to
 //! Claude Code's own check, except a measured reading command that check
-//! lets through ([`READERS`]: `grep`, `dd if=`, `tar`, `source`/`.`, the
-//! target of `ln -s`, `xxd`, `less`), refused with a private path in any
-//! shape.
+//! lets through ([`READERS`]: `grep`, `egrep`, `fgrep`, `rg`, `dd if=`,
+//! `tar`, `source`/`.`, the target of `ln -s`, `xxd`, `less`), refused with a
+//! private path in any shape.
 //!
 //! What it is not: a file-access boundary. It reads words, so it misses a name
-//! built at run time, a glob, a folder walk (`grep -r`), an interpreter that
-//! opens a path from its own text, and a reader not on the list (measured
-//! passing: `egrep`, `fgrep`, `rg`). Only the OS sandbox stops those.
+//! built at run time, a glob, a folder walk (`grep -r`, `rg -g .env`), an
+//! interpreter that opens a path from its own text, and a reader not on the
+//! list. Only the OS sandbox stops those.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -451,11 +451,42 @@ fn private_name(word: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: O
 /// Reading commands that Claude Code's own file rules let through with a
 /// private file as their argument, in any shape (the user's pick of
 /// 2026-12-16; measured that day on Claude Code 2.1.347 in bypass mode, and
-/// to be measured again when that version changes): `grep` (not its pattern),
-/// `tar`, `source` and `.`, `xxd` and `less`. `dd`'s `if=` and the target of
-/// `ln -s` are read by [`files_read`] too. Measured and left to Claude Code,
-/// which refuses them itself: `cut`, `nl`, `od`, `strings`, `diff`, `cmp`.
-const READERS: &[&str] = &["grep", "tar", "source", ".", "xxd", "less"];
+/// to be measured again when that version changes): `grep`, `egrep`, `fgrep`
+/// and `rg` (not their pattern), `tar`, `source` and `.`, `xxd` and `less`.
+/// `dd`'s `if=` and the target of `ln -s` are read by [`files_read`] too.
+/// Measured and left to Claude Code, which refuses them itself: `cut`, `nl`,
+/// `od`, `strings`, `diff`, `cmp`.
+const READERS: &[&str] = &["grep", "egrep", "fgrep", "rg", "tar", "source", ".", "xxd", "less"];
+
+/// How a search command takes its pattern and its options' values.
+struct SearchSyntax {
+    /// Short options that take a value (in the word, or as the next word).
+    short_with_value: &'static str,
+    /// Long options that take a value (`--name=v`, or `--name v`).
+    long_with_value: &'static [&'static str],
+    /// Long flags under which no pattern is taken (`rg --files`).
+    no_pattern: &'static [&'static str],
+}
+
+/// `grep`, `egrep` and `fgrep` (GNU and BSD).
+const GREP: SearchSyntax = SearchSyntax {
+    short_with_value: "ABCDdefm",
+    long_with_value: &[
+        "regexp", "file", "after-context", "before-context", "context", "max-count", "devices", "directories", "include", "exclude", "exclude-dir", "label", "binary-files",
+    ],
+    no_pattern: &[],
+};
+
+/// ripgrep 14.
+const RG: SearchSyntax = SearchSyntax {
+    short_with_value: "ABCdEefgjMmrTt",
+    long_with_value: &[
+        "regexp", "file", "after-context", "before-context", "context", "max-count", "max-depth", "glob", "iglob", "type", "type-not", "type-add", "type-clear", "replace",
+        "encoding", "engine", "threads", "max-columns", "max-filesize", "pre", "pre-glob", "ignore-file", "sort", "sortr", "color", "colors", "context-separator",
+        "path-separator", "field-context-separator", "field-match-separator", "dfa-size-limit", "regex-size-limit", "hostname-bin", "hyperlink-format", "generate",
+    ],
+    no_pattern: &["files", "type-list"],
+};
 
 /// The files one simple command reads, when it is a reading command of
 /// [`READERS`], `dd` or `ln -s`: those of its arguments, and its input
@@ -463,7 +494,8 @@ const READERS: &[&str] = &["grep", "tar", "source", ".", "xxd", "less"];
 fn files_read(command: &SimpleCommand) -> Vec<String> {
     let args = &command.args;
     let mut files: Vec<&str> = match command.name.as_str() {
-        "grep" => grep_files(args),
+        "grep" | "egrep" | "fgrep" => search_files(args, &GREP),
+        "rg" => search_files(args, &RG),
         "dd" => args.iter().filter_map(|a| a.strip_prefix("if=")).collect(),
         "ln" => return ln_targets(args),
         name if READERS.contains(&name) => args.iter().map(String::as_str).collect(),
@@ -473,14 +505,11 @@ fn files_read(command: &SimpleCommand) -> Vec<String> {
     files.into_iter().map(str::to_string).collect()
 }
 
-/// `grep`'s file arguments: every argument but its pattern (the first
-/// operand, unless `-e` or `-f` gives the pattern) and the values of the
-/// options that take one; `-f`'s file is read, so it counts.
-fn grep_files(args: &[String]) -> Vec<&str> {
-    const SHORT_WITH_VALUE: &str = "ABCDdefm";
-    const LONG_WITH_VALUE: &[&str] = &[
-        "regexp", "file", "after-context", "before-context", "context", "max-count", "devices", "directories", "include", "exclude", "exclude-dir", "label", "binary-files",
-    ];
+/// A search command's file arguments: every argument but its pattern (the
+/// first operand, unless `-e`/`--regexp` or `-f`/`--file` gives the pattern,
+/// or a flag such as `rg --files` takes none) and the values of the options
+/// that take one; `-f`'s file is read, so it counts.
+fn search_files<'a>(args: &'a [String], syntax: &SearchSyntax) -> Vec<&'a str> {
     let mut files = Vec::new();
     let mut operands = Vec::new();
     let mut pattern_given = false;
@@ -498,7 +527,8 @@ fn grep_files(args: &[String]) -> Vec<&str> {
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
-            if !LONG_WITH_VALUE.contains(&name) {
+            pattern_given |= syntax.no_pattern.contains(&name);
+            if !syntax.long_with_value.contains(&name) {
                 continue;
             }
             let value = value.or_else(|| {
@@ -511,7 +541,7 @@ fn grep_files(args: &[String]) -> Vec<&str> {
             }
         } else {
             let cluster = &a[1..];
-            if let Some(at) = cluster.find(|c| SHORT_WITH_VALUE.contains(c)) {
+            if let Some(at) = cluster.find(|c| syntax.short_with_value.contains(c)) {
                 let option = cluster.as_bytes()[at] as char;
                 let rest = &cluster[at + 1..];
                 let value = if rest.is_empty() {
@@ -727,17 +757,13 @@ mod tests {
             "cat < .env",
             "git rm --cached .env",
             "ls -la ~/.ssh",
-            // Readers Claude Code refuses itself (measured), and readers
-            // measured passing that are not on the list (the user's call).
+            // Readers Claude Code refuses itself (measured).
             "cut -c1-200 .env",
             "nl .env",
             "od -c .env",
             "strings .env",
             "diff .env readme.txt",
             "cmp -l .env readme.txt",
-            "egrep = .env",
-            "fgrep = .env",
-            "rg = .env",
         ] {
             assert_eq!(refused(command), None, "{command}");
         }
@@ -755,6 +781,16 @@ mod tests {
             ("grep KEY < .env", ".env", "grep"),
             ("< .env grep KEY", ".env", "grep"),
             ("cat notes.txt | grep KEY ~/.aws/credentials", "~/.aws/credentials", "grep"),
+            ("egrep = .env", ".env", "egrep"),
+            ("fgrep -x KEY .env.local", ".env.local", "fgrep"),
+            ("rg = .env", ".env", "rg"),
+            ("rg -q KEY .env", ".env", "rg"),
+            ("rg -n -g '*.rs' KEY src .env", ".env", "rg"),
+            ("rg -e KEY -t py .env", ".env", "rg"),
+            ("rg --regexp KEY --max-depth 2 -- .env", ".env", "rg"),
+            ("rg -f .env src", ".env", "rg"),
+            ("rg --files .env", ".env", "rg"),
+            ("rg KEY < .env", ".env", "rg"),
             ("dd if=.env of=copy", ".env", "dd"),
             ("dd if=/home/u/.ssh/config of=x bs=1", "~/.ssh/config", "dd"),
             ("tar cf copy.tar .env", ".env", "tar"),
@@ -817,6 +853,17 @@ mod tests {
             "grep -e .env -e secret .gitignore",
             "grep -n --regexp .env .gitignore README.md",
             "grep -rn API_KEY src",
+            "egrep '.env|secret' .gitignore",
+            "fgrep -e .env .gitignore",
+            // rg's pattern and its options' values are not files named to it.
+            // A glob or type that selects private files in a folder walk
+            // (`-g .env … src`) is NOT stopped: a stated limit.
+            "rg .env .gitignore",
+            "rg -g .env KEY src",
+            "rg -g '*.py' .env notes.md",
+            "rg -t env -e .env src",
+            "rg --glob=.env --type-not py KEY",
+            "rg -r .env KEY notes.md",
             // An output redirection writes, it does not read.
             "grep KEY .env.example > .env",
             "tar xf release.tar 2>&1 > .env",

@@ -1880,20 +1880,30 @@ around (limits below). It applies from each participant's next spawn.
   `env`, `nohup`, …), `bash -c`, an interpreter's `-c`/`-e`, `-exec`, a
   function, an unclosed quote. A plainly written command is left to Claude
   Code's own rule, except a reading command that rule was measured to let
-  through (`READERS`, the user's pick of 2026-12-16): a private path given to
-  `grep` (its pattern excepted), to `dd` as `if=`, to `tar`, to `source` or
-  `.`, to `xxd` or `less`, or as the target of `ln -s`, as an argument or
-  through `<`, is refused in any shape. A relative `ln -s` target is read as
+  through (`READERS`, the user's picks of 2026-12-16): a private path given to
+  `grep`, `egrep`, `fgrep` or `rg` (their pattern excepted), to `dd` as
+  `if=`, to `tar`, to `source` or `.`, to `xxd` or `less`, or as the target
+  of `ln -s`, as an argument or through `<`, is refused in any shape. For
+  `rg` the check covers a path given as an operand (after `--` too), the
+  file of `-f`/`--file`, and a file read in through `<`; the pattern is
+  taken as the first operand unless `-e`/`--regexp` or `-f` gives it, and no
+  pattern under `--files`. It reads ripgrep 14's value-taking options
+  (`-g`, `-t`, `-T`, `-r`, `-m`, `-d`, `-A`/`-B`/`-C`, `-E`, `-j`, `-M` and
+  their long forms) so their values are not taken for the pattern or a path.
+  It does not cover a path a glob or type selects in a folder walk
+  (`rg -g .env KEY src`), a search of the working folder
+  with no path (`rg KEY`), the `--pre` command, `--ignore-file`, or a value
+  option it does not know (its value is then read as an operand). A relative `ln -s` target is read as
   the link resolves it, from the link's folder (the `-t` folder, or the last
   operand as a folder and as a link name's parent, since the text does not
   say which), and also from the working folder (`--relative`). The list rests on the measurement in
   Limits (2026-12-16, Claude Code 2.1.347, bypass mode) and is measured again
   when that version changes. It wrongly refuses `rm .env; echo rc=$?`,
-  `grep -q KEY .env`, `source .env && npm run dev`, `ln -s ../.env .env`, any
-  `tar` naming `.env`, and the like. It is not a file-access boundary: a
-  recursive search over a folder (`grep -r KEY .`), a name built at run
-  time, a glob, a path an interpreter builds, a reader not on the list
-  (`egrep`, `fgrep`, `rg`, measured passing), a Codex participant, the
+  `grep -q KEY .env`, `rg -q KEY .env`, `source .env && npm run dev`,
+  `ln -s ../.env .env`, any `tar` naming `.env`, and the like. It is not a
+  file-access boundary: a recursive search over a folder (`grep -r KEY .`),
+  a name built at run time, a glob, a path an interpreter builds, a reader
+  not on the list, a Codex participant, the
   `Monitor` tool, hooks and MCP servers pass it; it leans on Claude Code's own
   check for every other plain command, so a later Claude Code version that
   analyses less reopens a gap until it is measured again.
@@ -1927,8 +1937,7 @@ tell the worker to ask the user for what it needs.
   (2026-12-16): `xxd .env` and `less .env` printed the file, and so did
   `egrep`, `fgrep` and `rg` with the file as argument; `cut`, `nl`, `od`,
   `strings`, `diff` and `cmp -l` were refused. The private-path check refuses
-  the first group of each run (`READERS`); `egrep`, `fgrep` and `rg` are not
-  on its list. Claude Code's own `Grep` tool was not offered in that run
+  the first group of each run (`READERS`). Claude Code's own `Grep` tool was not offered in that run
   ("No such tool available"). In a classic Claude participant of the
   installed build, under its read rules (Claude Code 2.1.347, the same date;
   one canary, one session, the Driver's measurement), `Grep` with the
