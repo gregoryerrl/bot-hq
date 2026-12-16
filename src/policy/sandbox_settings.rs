@@ -57,7 +57,9 @@ pub fn git_places_in(
     working_dir: &Path,
     inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Result<Option<GitPlaces>, String> {
-    let checkout = working_dir.ancestors().any(|dir| dir.join(".git").symlink_metadata().is_ok());
+    // A `.git` that cannot be looked at counts as one: only "not found"
+    // everywhere above makes this "not a checkout".
+    let checkout = working_dir.ancestors().any(|dir| present(&dir.join(".git")).unwrap_or(true));
     let fail = |why: String| {
         if checkout {
             Err(format!("the git folders of {} could not be established ({why})", working_dir.display()))
@@ -131,30 +133,48 @@ fn sandbox_path(path: &Path) -> Option<String> {
 /// `keep` lies under `root`, `root` itself; otherwise, at each level, every
 /// existing entry that is neither a kept path nor on the way to one. A kept
 /// path is left whole. Entries created after this runs are not listed.
-pub fn deny_beside(root: &Path, keep: &[&Path]) -> Vec<PathBuf> {
+pub fn deny_beside(root: &Path, keep: &[&Path]) -> Result<Vec<PathBuf>, String> {
     let under: Vec<&Path> = keep.iter().copied().filter(|k| k.starts_with(root)).collect();
     if under.contains(&root) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if under.is_empty() {
-        return vec![root.to_path_buf()];
+        return Ok(vec![root.to_path_buf()]);
     }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        // Unreadable: deny nothing beneath a folder that holds a kept path;
-        // the explicit anchors still apply.
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    let mut names: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    names.sort();
-    for entry in names {
+    for entry in entries(root)? {
         if under.iter().any(|k| k.starts_with(&entry)) {
-            out.extend(deny_beside(&entry, &under));
+            out.extend(deny_beside(&entry, &under)?);
         } else {
             out.push(entry);
         }
     }
-    out
+    Ok(out)
+}
+
+/// Whether `path` exists. Only "not found" is absence; any other failure to
+/// look is an error, so an unverified place never passes as missing.
+pub fn present(path: &Path) -> Result<bool, String> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("{} cannot be checked ({err})", path.display())),
+    }
+}
+
+/// The entries of `dir`, sorted. Empty only when `dir` is not found; a
+/// folder that cannot be listed, or an entry that cannot be read, is an error.
+pub fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let listed = match std::fs::read_dir(dir) {
+        Ok(listed) => listed,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("{} cannot be listed ({err})", dir.display())),
+    };
+    let mut out = listed
+        .map(|entry| entry.map(|e| e.path()).map_err(|err| format!("{} cannot be listed ({err})", dir.display())))
+        .collect::<Result<Vec<_>, _>>()?;
+    out.sort();
+    Ok(out)
 }
 
 /// The data folder's places a sandboxed command must never write, whether or
@@ -183,8 +203,9 @@ fn data_anchors(data_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The `filesystem.denyWrite` list, sorted and without repeats.
-pub fn deny_writes(inputs: &SandboxInputs<'_>) -> Vec<String> {
+/// The `filesystem.denyWrite` list, sorted and without repeats. An error
+/// when a place it must list cannot be looked at or written as a path.
+pub fn deny_writes(inputs: &SandboxInputs<'_>) -> Result<Vec<String>, String> {
     let mut paths: Vec<PathBuf> = Vec::new();
     if let Some(git) = &inputs.git {
         paths.push(git.hooks_dir.clone());
@@ -193,17 +214,17 @@ pub fn deny_writes(inputs: &SandboxInputs<'_>) -> Vec<String> {
         paths.push(git.git_dir.join("config.worktree"));
         // Every linked worktree's own config, by name: a write list takes no
         // wildcard in the middle on Linux.
-        if let Ok(entries) = std::fs::read_dir(git.common_dir.join("worktrees")) {
-            paths.extend(entries.filter_map(|e| e.ok()).map(|e| e.path().join("config.worktree")));
-        }
+        paths.extend(entries(&git.common_dir.join("worktrees"))?.into_iter().map(|e| e.join("config.worktree")));
     }
     if let Some(wd) = inputs.working_dir {
         // What redirects or extends a program run here by someone else,
         // outside the sandbox: a linked worktree's `.git` file (it names the
         // git folder, so its config and hooks), Claude Code's project
-        // settings (hooks) and MCP servers.
-        if wd.join(".git").is_file() {
-            paths.push(wd.join(".git"));
+        // settings (hooks) and MCP servers. A `.git` that is not a folder is
+        // denied whatever it is.
+        let dot_git = wd.join(".git");
+        if present(&dot_git)? && !dot_git.is_dir() {
+            paths.push(dot_git);
         }
         for name in [".claude/settings.json", ".claude/settings.local.json", ".mcp.json"] {
             paths.push(wd.join(name));
@@ -217,18 +238,18 @@ pub fn deny_writes(inputs: &SandboxInputs<'_>) -> Vec<String> {
         keep.push(&git.common_dir);
         keep.push(&git.git_dir);
     }
-    paths.extend(deny_beside(inputs.data_dir, &keep));
+    paths.extend(deny_beside(inputs.data_dir, &keep)?);
     paths.extend(data_anchors(inputs.data_dir));
     // A kept place is never denied whole by an anchor (the working folder
     // itself inside the data folder stays writable).
     let mut out: Vec<String> = paths
         .into_iter()
         .filter(|p| !keep.iter().any(|k| k.starts_with(p)))
-        .filter_map(|p| sandbox_path(&p))
-        .collect();
+        .map(|p| sandbox_path(&p).ok_or_else(|| format!("{} cannot be named in the sandbox's settings", p.display())))
+        .collect::<Result<_, _>>()?;
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 
 /// The `filesystem.denyRead` list: each C2a anywhere-pattern under the
@@ -255,24 +276,24 @@ fn env_name_ok(name: &str) -> bool {
 }
 
 /// Our block, before a role's or model row's own is merged in.
-pub fn sandbox_block(inputs: &SandboxInputs<'_>) -> Value {
+pub fn sandbox_block(inputs: &SandboxInputs<'_>) -> Result<Value, String> {
     let mut names: Vec<&str> = inputs.private_env.iter().map(String::as_str).filter(|n| env_name_ok(n)).collect();
     names.sort_unstable();
     names.dedup();
-    json!({
+    Ok(json!({
         "enabled": true,
         "failIfUnavailable": true,
         "allowUnsandboxedCommands": false,
         "network": { "allowLocalBinding": true },
         "filesystem": {
             "allowWrite": CACHE_WRITES,
-            "denyWrite": deny_writes(inputs),
+            "denyWrite": deny_writes(inputs)?,
             "denyRead": deny_reads(inputs),
         },
         "credentials": {
             "envVars": names.iter().map(|n| json!({ "name": n, "mode": "deny" })).collect::<Vec<_>>(),
         },
-    })
+    }))
 }
 
 /// The strings of `value[a][b]`, when it is an array of strings.
@@ -382,22 +403,22 @@ pub fn merge_into(settings: &mut Map<String, Value>, ours: Value) -> Vec<String>
 /// `settings.json` and the project's (Claude Code reloads a changed settings
 /// file in a running session). A rule for the path itself and one for what
 /// lies under it.
-pub fn edit_deny_rules(inputs: &SandboxInputs<'_>, config_dir: Option<&Path>) -> Vec<String> {
-    let mut paths: Vec<PathBuf> = deny_writes(inputs).into_iter().map(PathBuf::from).collect();
+pub fn edit_deny_rules(inputs: &SandboxInputs<'_>, config_dir: Option<&Path>) -> Result<Vec<String>, String> {
+    let mut paths: Vec<PathBuf> = deny_writes(inputs)?.into_iter().map(PathBuf::from).collect();
     if let Some(dir) = config_dir {
         paths.push(dir.join("settings.json"));
     }
     let mut rules = Vec::new();
     for path in paths {
-        if let Some(rule) = crate::policy::boundary::absolute_rule_path(&path) {
-            let rule = rule.trim_end_matches('/').to_string();
-            rules.push(format!("Edit({rule})"));
-            rules.push(format!("Edit({rule}/**)"));
-        }
+        let rule = crate::policy::boundary::absolute_rule_path(&path)
+            .ok_or_else(|| format!("{} cannot be named in a permission rule", path.display()))?;
+        let rule = rule.trim_end_matches('/').to_string();
+        rules.push(format!("Edit({rule})"));
+        rules.push(format!("Edit({rule}/**)"));
     }
     rules.sort();
     rules.dedup();
-    rules
+    Ok(rules)
 }
 
 /// The managed settings Claude Code reads above every other layer, this
@@ -414,16 +435,18 @@ const MANAGED_UNREADABLE: &[&str] = &["/Library/Managed Preferences/com.anthropi
 /// The settings files of the other layers a participant's Claude Code loads
 /// beside its `--settings`: the managed ones (with each file of a
 /// `managed-settings.d` folder), the account's `settings.json`, and each
-/// project folder's `.claude/settings.json` and `settings.local.json`.
-pub fn settings_layers(config_dir: &Path, project_dirs: &[&Path]) -> Vec<PathBuf> {
+/// project folder's `.claude/settings.json` and `settings.local.json`. An
+/// error when a `managed-settings.d` folder exists and cannot be listed.
+pub fn settings_layers(config_dir: &Path, project_dirs: &[&Path]) -> Result<Vec<PathBuf>, String> {
+    let roots: Vec<&Path> = MANAGED_ROOTS.iter().map(Path::new).collect();
+    settings_layers_at(&roots, config_dir, project_dirs)
+}
+
+fn settings_layers_at(managed_roots: &[&Path], config_dir: &Path, project_dirs: &[&Path]) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
-    for root in MANAGED_ROOTS.iter().map(Path::new) {
+    for root in managed_roots {
         out.push(root.join("managed-settings.json"));
-        if let Ok(entries) = std::fs::read_dir(root.join("managed-settings.d")) {
-            let mut files: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            files.sort();
-            out.extend(files);
-        }
+        out.extend(entries(&root.join("managed-settings.d"))?);
     }
     out.push(config_dir.join("settings.json"));
     for dir in project_dirs {
@@ -431,7 +454,7 @@ pub fn settings_layers(config_dir: &Path, project_dirs: &[&Path]) -> Vec<PathBuf
         out.push(dir.join(".claude/settings.local.json"));
     }
     out.dedup();
-    out
+    Ok(out)
 }
 
 /// What a `sandbox` block of another layer says that this block does not
@@ -471,12 +494,19 @@ pub fn widening_keys(sandbox: &Value) -> Vec<String> {
 /// `sandbox` that [`widening_keys`] names, refuses it. So does a managed
 /// preference bot-hq cannot read. Absent files are fine.
 pub fn attest_layers(files: &[PathBuf]) -> Result<(), String> {
-    for marker in MANAGED_UNREADABLE.iter().map(Path::new) {
-        if marker.symlink_metadata().is_ok() {
+    let markers: Vec<&Path> = MANAGED_UNREADABLE.iter().map(Path::new).collect();
+    attest_markers(&markers)?;
+    attest_files(files)
+}
+
+/// A marker that exists refuses; so does one that cannot be looked at.
+fn attest_markers(markers: &[&Path]) -> Result<(), String> {
+    for marker in markers {
+        if present(marker)? {
             return Err(format!("{} holds managed Claude Code settings bot-hq cannot read", marker.display()));
         }
     }
-    attest_files(files)
+    Ok(())
 }
 
 fn attest_files(files: &[PathBuf]) -> Result<(), String> {
@@ -520,7 +550,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut i = inputs(data.path(), None, None);
         i.private_env = vec!["GITHUB_TOKEN".into(), "BAD-NAME".into(), "9X".into(), "DB_PASSWORD".into(), "GITHUB_TOKEN".into()];
-        let b = sandbox_block(&i);
+        let b = sandbox_block(&i).unwrap();
         assert_eq!(b["enabled"], true);
         assert_eq!(b["failIfUnavailable"], true);
         assert_eq!(b["allowUnsandboxedCommands"], false);
@@ -552,7 +582,7 @@ mod tests {
             git_dir: common.join("worktrees/w1"),
             hooks_dir: wd.path().join("custom-hooks"),
         };
-        let w = deny_writes(&inputs(data.path(), Some(&wd.path().join("w1")), Some(git)));
+        let w = deny_writes(&inputs(data.path(), Some(&wd.path().join("w1")), Some(git))).unwrap();
         for p in [
             data.path().to_path_buf(),
             wd.path().join("custom-hooks"),
@@ -582,7 +612,7 @@ mod tests {
         }
         std::fs::write(local.join("bot-hq.db"), "").unwrap();
         std::fs::write(local.join("worktrees/s-a/note"), "").unwrap();
-        let w = deny_writes(&inputs(data.path(), Some(&mine), None));
+        let w = deny_writes(&inputs(data.path(), Some(&mine), None)).unwrap();
         for p in [local.join("worktrees/s-b"), local.join("worktrees/s-a/note"), local.join("bot-hq.db"), local.join("session-policies"), data.path().join("library"), data.path().join("config")] {
             assert!(w.contains(&s(&p)), "{} in {w:?}", p.display());
         }
@@ -610,7 +640,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut i = inputs(data.path(), None, None);
         i.private_env = vec!["GITHUB_TOKEN".into()];
-        let ours = sandbox_block(&i);
+        let ours = sandbox_block(&i).unwrap();
         let mut settings = Map::new();
         settings.insert(
             "sandbox".into(),
@@ -666,7 +696,7 @@ mod tests {
     #[test]
     fn without_their_block_ours_goes_in_as_built() {
         let data = tempfile::tempdir().unwrap();
-        let ours = sandbox_block(&inputs(data.path(), None, None));
+        let ours = sandbox_block(&inputs(data.path(), None, None)).unwrap();
         let mut settings = Map::new();
         assert!(merge_into(&mut settings, ours.clone()).is_empty());
         assert_eq!(settings["sandbox"], ours);
@@ -681,7 +711,7 @@ mod tests {
         let project = dir.path().join("proj");
         std::fs::create_dir_all(config.clone()).unwrap();
         std::fs::create_dir_all(project.join(".claude")).unwrap();
-        let layers = settings_layers(&config, &[&project]);
+        let layers = settings_layers(&config, &[&project]).unwrap();
         for p in [config.join("settings.json"), project.join(".claude/settings.json"), project.join(".claude/settings.local.json")] {
             assert!(layers.contains(&p), "{} in {layers:?}", p.display());
         }
@@ -714,6 +744,62 @@ mod tests {
         assert!(attest_files(&layers).unwrap_err().contains("cannot be read"), "a folder where the file goes");
     }
 
+    /// Only "not found" is absence. A managed folder, a marker's folder or the
+    /// data folder that exists and cannot be listed or looked into refuses.
+    #[cfg(unix)]
+    #[test]
+    fn a_place_that_exists_and_cannot_be_looked_at_is_never_absent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let open = |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Missing managed root: no files from it, no error.
+        let managed = dir.path().join("managed");
+        let config = dir.path().join("acct");
+        let layers = settings_layers_at(&[&managed], &config, &[]).unwrap();
+        assert_eq!(layers, vec![managed.join("managed-settings.json"), config.join("settings.json")]);
+
+        // Its drop-in folder present but unlistable.
+        let drop_in = managed.join("managed-settings.d");
+        std::fs::create_dir_all(&drop_in).unwrap();
+        std::fs::write(drop_in.join("10-x.json"), r#"{"sandbox":{"excludedCommands":["*"]}}"#).unwrap();
+        assert!(settings_layers_at(&[&managed], &config, &[]).unwrap().contains(&drop_in.join("10-x.json")));
+        locked(&drop_in);
+        if std::fs::read_dir(&drop_in).is_ok() {
+            open(&drop_in);
+            return; // permissions are not enforced for this user (root)
+        }
+        let err = settings_layers_at(&[&managed], &config, &[]).unwrap_err();
+        assert!(err.contains("cannot be listed"), "{err}");
+
+        // A marker whose folder cannot be looked into.
+        let marker_dir = dir.path().join("prefs");
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        locked(&marker_dir);
+        let err = attest_markers(&[&marker_dir.join("x.plist")]).unwrap_err();
+        assert!(err.contains("cannot be checked"), "{err}");
+        assert_eq!(attest_markers(&[&dir.path().join("nothing/x.plist")]), Ok(()));
+
+        // The data folder holding the working folder, unlistable.
+        let data = dir.path().join("data");
+        let mine = data.join(".local/worktrees/s-a/repo");
+        std::fs::create_dir_all(&mine).unwrap();
+        let worktrees = data.join(".local/worktrees");
+        locked(&worktrees);
+        let err = deny_writes(&inputs(&data, Some(&mine), None)).unwrap_err();
+        assert!(err.contains(&worktrees.display().to_string()), "{err}");
+        // Without the `.git` probe in the way, the listing itself refuses.
+        let err = deny_beside(&data, &[&mine]).unwrap_err();
+        assert!(err.contains("cannot be listed"), "{err}");
+        assert!(sandbox_block(&inputs(&data, Some(&mine), None)).is_err());
+        assert!(edit_deny_rules(&inputs(&data, Some(&mine), None), None).is_err());
+
+        for p in [&drop_in, &marker_dir, &worktrees] {
+            open(p);
+        }
+    }
+
     /// The file tools run outside the sandbox: each protected place, and the
     /// account's settings, is denied to `Edit` too.
     #[test]
@@ -726,7 +812,7 @@ mod tests {
             hooks_dir: wd.path().join("hooks-elsewhere"),
         };
         let config = wd.path().join("acct");
-        let rules = edit_deny_rules(&inputs(data.path(), Some(&wd.path().join("repo")), Some(git)), Some(&config));
+        let rules = edit_deny_rules(&inputs(data.path(), Some(&wd.path().join("repo")), Some(git)), Some(&config)).unwrap();
         let rule = |p: &Path| crate::policy::boundary::absolute_rule_path(p).unwrap();
         for p in [wd.path().join("hooks-elsewhere"), wd.path().join("repo/.git/config"), data.path().to_path_buf(), wd.path().join("repo/.claude/settings.local.json")] {
             assert!(rules.contains(&format!("Edit({})", rule(&p))), "{} in {rules:?}", p.display());
@@ -782,7 +868,7 @@ mod tests {
         // What a sandboxed command in the worktree may not write: the `.git`
         // file, each worktree's config, the project's Claude Code settings.
         let data = tempfile::tempdir().unwrap();
-        let w = deny_writes(&inputs(data.path(), Some(&wt), Some(places.clone())));
+        let w = deny_writes(&inputs(data.path(), Some(&wt), Some(places.clone()))).unwrap();
         for p in [
             wt.join(".git"),
             places.common_dir.join("worktrees/wt/config.worktree"),
@@ -792,7 +878,7 @@ mod tests {
         ] {
             assert!(w.contains(&s(&p)), "{} in {w:?}", p.display());
         }
-        let main_w = deny_writes(&inputs(data.path(), Some(&main), git_places(&main).unwrap()));
+        let main_w = deny_writes(&inputs(data.path(), Some(&main), git_places(&main).unwrap())).unwrap();
         assert!(!main_w.contains(&s(&main.join(".git"))), "a main checkout's .git folder stays writable: {main_w:?}");
     }
 }
