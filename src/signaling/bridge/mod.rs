@@ -2555,6 +2555,26 @@ impl SignalingBridge {
         )
     }
 
+    /// Whether a Claude Code participant of `session_id` is spawned in
+    /// Claude Code's sandbox, given the session's `resolved` policy (#217
+    /// C2b-3; `policy::sandbox_choice`): an unresolvable policy reads the key
+    /// alone from each tier and refuses where it is on or cannot be read.
+    pub async fn sandbox_decision_for(
+        &self,
+        session_id: &str,
+        resolved: &Result<Policy>,
+    ) -> crate::policy::sandbox_choice::SandboxDecision {
+        use crate::policy::sandbox_choice::{sandbox_decision, SandboxDecision};
+        let Some(data_dir) = self.data_dir.as_ref() else {
+            return match resolved {
+                Ok(p) if p.sandbox == crate::policy::SandboxMode::On => SandboxDecision::On,
+                _ => SandboxDecision::Off,
+            };
+        };
+        let (project, project_root) = self.resolve_project_and_root(data_dir, session_id).await;
+        sandbox_decision(resolved, data_dir, project.as_deref(), project_root.as_deref(), Some(session_id))
+    }
+
     /// Delete the canonical session-policy snapshot. Called by
     /// `core::state::close_session` when the session closes — the snapshot is
     /// per-session state that must not leak into the next session (which

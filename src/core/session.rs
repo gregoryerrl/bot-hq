@@ -2464,6 +2464,28 @@ async fn build_participant_spawn(
     if let Some(text) = account_limited_notice(storage, p, &account, &config.model_name).await {
         spawn_notice(storage, bridge, session_id, text, persistence, &mut notices).await;
     }
+    // The session's policy, and from it the project's choice of Claude Code's
+    // sandbox (#217 C2b-3), decided before anything of this spawn is written
+    // or registered. A Claude Code participant whose policy says `on`, or whose
+    // choice cannot be read when the policy itself cannot be resolved, is not
+    // started unprotected (`policy::sandbox_choice`). A Codex participant is
+    // not sandboxed by C2b: the choice does not apply to it.
+    let resolved_policy = bridge.resolve_policy_for(session_id).await;
+    let sandbox = match runtime {
+        crate::agents::runtime::Runtime::Codex => false,
+        crate::agents::runtime::Runtime::ClaudeCode => {
+            use crate::policy::sandbox_choice::SandboxDecision;
+            match bridge.sandbox_decision_for(session_id, &resolved_policy).await {
+                SandboxDecision::Off => false,
+                SandboxDecision::On => true,
+                SandboxDecision::Refuse(why) => {
+                    let text = format!("⚠ [bot-hq] {agent_name} was not started: {why}.");
+                    spawn_notice(storage, bridge, session_id, text, persistence, &mut notices).await;
+                    anyhow::bail!("{agent_name} was not started: {why}");
+                }
+            }
+        }
+    };
     // Claude-config overrides for the ROLE this participant plays. Resolved
     // HERE, from the participant, so the set that filters the mcp-config below
     // and the set that reaches `SpawnConfig` are the same one — see
@@ -2574,7 +2596,6 @@ async fn build_participant_spawn(
     // the `commit-msg` hook would refuse the very commit the CLI asked for, so
     // the CLI's attribution is blanked at spawn (feedback #90). A policy that
     // cannot be read leaves the CLI's default alone — the hook still enforces.
-    let resolved_policy = bridge.resolve_policy_for(session_id).await;
     let blank_cli_attribution = match &resolved_policy {
         Ok(policy) => policy.forbids_cli_attribution(),
         Err(e) => {
@@ -2582,9 +2603,6 @@ async fn build_participant_spawn(
             false
         }
     };
-    // The project's choice of Claude Code's sandbox (#217 C2b). A policy that
-    // cannot be read leaves it off, as every other spawn setting of the policy.
-    let sandbox = matches!(&resolved_policy, Ok(policy) if policy.sandbox == crate::policy::SandboxMode::On);
     // The file the post-compaction hook prints (`agents::handoff`), rendered
     // from the participant's handoff doc as it stands — so it exists from the
     // first spawn (as the "no handoff doc" text) and again after a relaunch.
@@ -5030,17 +5048,22 @@ mod tests {
         assert_eq!(crate::agents::handoff::parse_user_words_file(&text)[0].text, "keep gating reads");
     }
 
-    /// The wire for #217 C2b-1: the session's resolved `sandbox` reaches the
-    /// spawn config of every participant; no policy, `off` or an unreadable
-    /// policy leaves it false. Deleting the read in `participant_spawn_config`
+    /// The wire for #217 C2b-1 and C2b-3: the session's resolved `sandbox`
+    /// reaches the spawn config of every participant; no policy or `off`
+    /// leaves it false. A policy that cannot be resolved spawns unsandboxed
+    /// only when it plainly does not turn the sandbox on; with `on` in it, or
+    /// when it is not YAML at all, no participant is started (`None`) and the
+    /// session is told why. Deleting the read in `participant_spawn_config`
     /// must turn this red.
     #[tokio::test]
     async fn the_sessions_sandbox_policy_reaches_the_spawn_config() {
         for (yaml, expect) in [
-            (Some("sandbox: on\n"), true),
-            (Some("sandbox: off\n"), false),
-            (Some("sandbox: [\n"), false),
-            (None, false),
+            (Some("sandbox: on\n"), Some(true)),
+            (Some("sandbox: off\n"), Some(false)),
+            (Some("push_gate: sometimes\n"), Some(false)),
+            (Some("sandbox: on\npush_gate: sometimes\n"), None),
+            (Some("sandbox: [\n"), None),
+            (None, Some(false)),
         ] {
             let s = Storage::memory().await.unwrap();
             s.create_session("s1", "t", None).await.unwrap();
@@ -5072,8 +5095,18 @@ mod tests {
                     &*no_auth_probe(),
                     &*no_codex_probe(),
                 )
-                .await
-                .expect("spawn config");
+                .await;
+                let Some(expect) = expect else {
+                    let Err(err) = cfg else { panic!("refused: no participant is started ({slug}, {yaml:?})") };
+                    assert!(format!("{err:#}").contains("not started"), "{slug}: {err:#}");
+                    let rows = s.messages_for_session("s1", None).await.unwrap();
+                    assert!(
+                        rows.iter().any(|m| m.content.contains(&format!("{slug} was not started")) && m.content.contains("general-policy.yaml")),
+                        "a notice names the file: {rows:?}"
+                    );
+                    continue;
+                };
+                let cfg = cfg.expect("spawn config");
                 assert_eq!(cfg.sandbox, expect, "{slug}, policy {yaml:?}");
                 // #217 C2b-2: the ticket the runtime carries is the one the
                 // bridge accepts for this participant now.
