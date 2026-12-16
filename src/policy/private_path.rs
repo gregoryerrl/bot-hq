@@ -460,9 +460,9 @@ const READERS: &[&str] = &["grep", "tar", "source", ".", "xxd", "less"];
 /// The files one simple command reads, when it is a reading command of
 /// [`READERS`], `dd` or `ln -s`: those of its arguments, and its input
 /// redirections; none for any other command.
-fn files_read(command: &SimpleCommand) -> Vec<&str> {
+fn files_read(command: &SimpleCommand) -> Vec<String> {
     let args = &command.args;
-    let mut files = match command.name.as_str() {
+    let mut files: Vec<&str> = match command.name.as_str() {
         "grep" => grep_files(args),
         "dd" => args.iter().filter_map(|a| a.strip_prefix("if=")).collect(),
         "ln" => return ln_targets(args),
@@ -470,7 +470,7 @@ fn files_read(command: &SimpleCommand) -> Vec<&str> {
         _ => return Vec::new(),
     };
     files.extend(command.inputs.iter().map(String::as_str));
-    files
+    files.into_iter().map(str::to_string).collect()
 }
 
 /// `grep`'s file arguments: every argument but its pattern (the first
@@ -531,12 +531,22 @@ fn grep_files(args: &[String]) -> Vec<&str> {
     files
 }
 
-/// The targets of `ln -s` (the files the link would point at): every operand
-/// with `-t`, the only one, or all but the last (the link or its folder).
-/// None for a hard link: `ln` without `-s` copies no content into view.
-fn ln_targets(args: &[String]) -> Vec<&str> {
+/// The targets of `ln -s` (the files the link would point at), each as the
+/// link would resolve it: every operand with `-t`, the only one, or all but
+/// the last (the link or its folder). None for a hard link (`ln` without
+/// `-s`): it was not measured and is not on the user's list, though a second
+/// name for a file's content is read under that name.
+///
+/// A relative target is stored as written and resolved from the folder the
+/// link is in, not from the command's working folder (`ln -s ../.ssh/config
+/// sub/x` points at `.ssh/config` beside the working folder). Whether the last
+/// operand is a folder is not known from the text, so a relative target is
+/// returned as written (for the working folder, and for `--relative`, which
+/// reads it from there), joined to the `-t` folder, and joined to the last
+/// operand both as a folder and as a link name's parent.
+fn ln_targets(args: &[String]) -> Vec<String> {
     let mut symbolic = false;
-    let mut target_folder = false;
+    let mut folders: Vec<&str> = Vec::new();
     let mut options_done = false;
     let mut operands = Vec::new();
     let mut i = 0;
@@ -548,12 +558,18 @@ fn ln_targets(args: &[String]) -> Vec<&str> {
         } else if a == "--" {
             options_done = true;
         } else if let Some(long) = a.strip_prefix("--") {
-            let name = long.split_once('=').map_or(long, |(n, _)| n);
+            let (name, value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
             symbolic |= name == "symbolic";
             if matches!(name, "target-directory" | "suffix") {
-                target_folder |= name == "target-directory";
-                if !long.contains('=') {
+                let value = value.or_else(|| {
                     i += 1;
+                    args.get(i - 1).map(String::as_str)
+                });
+                if let (Some(v), "target-directory") = (value, name) {
+                    folders.push(v);
                 }
             }
         } else {
@@ -561,18 +577,42 @@ fn ln_targets(args: &[String]) -> Vec<&str> {
             let valued = cluster.find(['S', 't']);
             symbolic |= cluster[..valued.unwrap_or(cluster.len())].contains('s');
             if let Some(at) = valued {
-                target_folder |= cluster.as_bytes()[at] == b't';
-                if at + 1 == cluster.len() {
+                let rest = &cluster[at + 1..];
+                let value = if rest.is_empty() {
                     i += 1;
+                    args.get(i - 1).map(String::as_str)
+                } else {
+                    Some(rest)
+                };
+                if let (Some(v), b't') = (value, cluster.as_bytes()[at]) {
+                    folders.push(v);
                 }
             }
         }
     }
-    match (symbolic, target_folder, operands.len()) {
-        (false, ..) => Vec::new(),
-        (true, true, _) | (true, false, 1) => operands,
-        (true, false, n) => operands[..n.saturating_sub(1)].to_vec(),
+    if !symbolic {
+        return Vec::new();
     }
+    let targets = match (folders.is_empty(), operands.len()) {
+        (false, _) | (true, 0 | 1) => &operands[..],
+        (true, n) => {
+            let link = operands[n - 1];
+            folders.push(link);
+            if let Some((parent, _)) = link.trim_end_matches('/').rsplit_once('/') {
+                folders.push(if parent.is_empty() { "/" } else { parent });
+            }
+            &operands[..n - 1]
+        }
+    };
+    let relative = |t: &str| !(t.starts_with('/') || t.starts_with('~') || t.starts_with("$HOME"));
+    let mut resolved = Vec::new();
+    for target in targets {
+        resolved.push(target.to_string());
+        if relative(target) {
+            resolved.extend(folders.iter().map(|folder| format!("{}/{target}", folder.trim_end_matches('/'))));
+        }
+    }
+    resolved
 }
 
 const ASK_TAIL: &str = "If the task needs the file's contents, ask the user. (This is a check on the command's text, not a file-access boundary.)";
@@ -588,7 +628,7 @@ pub fn private_path_refusal(command: &str, cwd: Option<&Path>, home: Option<&Pat
     let name_in = |w: &str| w.split_once('=').and_then(|(_, v)| private_name(v, cwd, home, data_dir)).or_else(|| private_name(w, cwd, home, data_dir));
     let reading = read_command(command);
     for command in &reading.commands {
-        if let Some(name) = files_read(command).into_iter().find_map(name_in) {
+        if let Some(name) = files_read(command).iter().find_map(|file| name_in(file)) {
             let cmd = &command.name;
             return Some(format!(
                 "This command gives a private file (`{name}`) to `{cmd}`, a reading command that Claude \
@@ -736,6 +776,37 @@ mod tests {
         for command in ["grep -q KEY .env", "source .env && npm run dev", "ln -s ../.env .env", "tar xf release.tar .env"] {
             assert!(refused(command).is_some(), "{command}");
         }
+    }
+
+    #[test]
+    fn a_relative_link_target_is_read_from_the_links_folder() {
+        // EYES 9dec9671. The working folder /home/u/w, the home /home/u: from
+        // there `../../.aws/credentials` is /home/.aws/credentials, but from a
+        // link in /home/u/w/sub it is /home/u/.aws/credentials.
+        let in_w = |command: &str| private_path_refusal(command, Some(Path::new("/home/u/w")), Some(Path::new("/home/u")), Some(Path::new("/home/u/.bot-hq")));
+        for (command, name) in [
+            ("ln -s ../../.aws/credentials sub/x", "~/.aws/credentials"),
+            ("ln -s ../../.aws/credentials sub/", "~/.aws/credentials"),
+            ("ln -s ../../.aws/credentials sub", "~/.aws/credentials"),
+            ("ln -s -t sub ../../.aws/credentials", "~/.aws/credentials"),
+            ("ln -st sub ../../.aws/credentials", "~/.aws/credentials"),
+            ("ln -s --target-directory sub ../../.aws/credentials", "~/.aws/credentials"),
+            ("ln -s --target-directory=a/b ../../../.bot-hq/.local/bot-hq.db", "bot-hq's .local/bot-hq.db"),
+            ("ln -s ../../../.bot-hq/.local/bot-hq.db a/b/", "bot-hq's .local/bot-hq.db"),
+            ("ln -s ../../../.bot-hq/.local/bot-hq.db a/b/link", "bot-hq's .local/bot-hq.db"),
+            // `--relative` reads the target from the working folder.
+            ("ln -sr ../.aws/credentials sub/x", "~/.aws/credentials"),
+            ("ln -s --relative ../.aws/credentials sub/x", "~/.aws/credentials"),
+        ] {
+            let why = in_w(command).unwrap_or_else(|| panic!("passed: {command}"));
+            assert!(why.contains(&format!("(`{name}`) to `ln`")), "{command}: {why}");
+        }
+        // Read from the working folder and from the link's folder, the
+        // target is no private file.
+        assert_eq!(in_w("ln -s ../notes.md sub/x"), None);
+        assert_eq!(in_w("ln -s /etc/hosts sub/x"), None);
+        // A hard link is not on the list (not measured).
+        assert_eq!(in_w("ln ../../.aws/credentials sub/x"), None);
     }
 
     #[test]

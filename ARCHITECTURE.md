@@ -1883,7 +1883,10 @@ around (limits below). It applies from each participant's next spawn.
   through (`READERS`, the user's pick of 2026-12-16): a private path given to
   `grep` (its pattern excepted), to `dd` as `if=`, to `tar`, to `source` or
   `.`, to `xxd` or `less`, or as the target of `ln -s`, as an argument or
-  through `<`, is refused in any shape. The list rests on the measurement in
+  through `<`, is refused in any shape. A relative `ln -s` target is read as
+  the link resolves it, from the link's folder (the `-t` folder, or the last
+  operand as a folder and as a link name's parent, since the text does not
+  say which), and also from the working folder (`--relative`). The list rests on the measurement in
   Limits (2026-12-16, Claude Code 2.1.347, bypass mode) and is measured again
   when that version changes. It wrongly refuses `rm .env; echo rc=$?`,
   `grep -q KEY .env`, `source .env && npm run dev`, `ln -s ../.env .env`, any
