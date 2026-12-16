@@ -35,6 +35,16 @@ use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
+/// The header a hook presents its ticket in.
+pub const HOOK_TICKET_HEADER: &str = "x-bot-hq-hook-ticket";
+/// The environment variable a participant's runtime carries its ticket in.
+/// Not a private name (`policy::boundary::is_private_env`), so the spawn's
+/// scrub and the `SessionStart` unset step keep it for the git hooks.
+pub const HOOK_TICKET_ENV: &str = "BOT_HQ_HOOK_TICKET";
+/// The two read-only endpoints the strict path asks.
+pub const FINDINGS_ENDPOINT: &str = "/hooks/findings";
+pub const POLICY_ENDPOINT: &str = "/hooks/policy";
+
 /// The probe file, under `<data_dir>/.local`.
 pub const PROBE_FILE: &str = "boundary-probe";
 /// What the probe holds. Fixed, so a hook can tell the app's probe from a

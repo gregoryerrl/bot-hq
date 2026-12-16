@@ -15,15 +15,7 @@ use super::*;
 use crate::policy::hook_trust::{sign_answer, ticket_digest, SignedAnswer};
 use serde_json::json;
 
-/// The header a hook presents its ticket in.
-pub const HOOK_TICKET_HEADER: &str = "x-bot-hq-hook-ticket";
-/// The environment variable a participant's runtime carries its ticket in.
-/// Not a private name (`policy::boundary::is_private_env`), so the spawn's
-/// scrub and the `SessionStart` unset step keep it for the git hooks.
-pub const HOOK_TICKET_ENV: &str = "BOT_HQ_HOOK_TICKET";
-/// The two read-only endpoints.
-pub const FINDINGS_ENDPOINT: &str = "/hooks/findings";
-pub const POLICY_ENDPOINT: &str = "/hooks/policy";
+pub use crate::policy::hook_trust::{FINDINGS_ENDPOINT, HOOK_TICKET_ENV, HOOK_TICKET_HEADER, POLICY_ENDPOINT};
 
 /// The ticket for a participant whose MCP secret is `mcp_token`.
 pub fn hook_ticket_for(mcp_token: &str) -> String {

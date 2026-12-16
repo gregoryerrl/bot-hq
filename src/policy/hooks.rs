@@ -33,6 +33,8 @@
 //!   guidance.
 
 use crate::policy::violations::{ViolationKind, ViolationOutcome, ViolationsLog};
+use crate::policy::hook_strict::{self, StrictContext};
+use crate::policy::hook_trust::{hook_place, HookPlace};
 use crate::policy::Policy;
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
@@ -150,17 +152,24 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
                 .ok_or_else(|| {
                     anyhow!("commit-msg needs the message file path (as positional or --msg-file)")
                 })?;
-            run_commit_msg(&data_dir, project.as_deref(), &path, sid)
+            let place = hook_place(&data_dir);
+            commit_msg_at(&place, &data_dir, project.as_deref(), &path, &StrictContext::from_env(sid), sid)
         }
         // `"."` — every hook git invokes runs with the repo root as its CWD.
-        "pre-commit" => run_pre_commit(&data_dir, project.as_deref(), Path::new("."), sid),
+        "pre-commit" => {
+            let place = hook_place(&data_dir);
+            pre_commit_at(&place, &data_dir, project.as_deref(), Path::new("."), &StrictContext::from_env(sid), sid)
+        }
         "post-commit" => run_post_commit(&data_dir, project.as_deref(), Path::new("."), sid),
         // git passes the remote NAME as $1 (and its URL as $2, not forwarded);
         // the re-run command is `git push <remote> <oid>:<ref>`, so the name
         // travels to the app with the ref updates.
         "pre-push" => {
             let remote = positional.first().map(String::as_str);
-            run_pre_push(&data_dir, project.as_deref(), remote, push_nonce.as_deref(), sid)
+            match hook_place(&data_dir) {
+                HookPlace::Lenient => run_pre_push(&data_dir, project.as_deref(), remote, push_nonce.as_deref(), sid),
+                HookPlace::Strict(place) => Ok(strict_pre_push(&place)),
+            }
         }
         "tool-gate" => run_tool_gate(&data_dir, project.as_deref(), sid),
         "shell-lint" => run_shell_lint(&data_dir, sid),
@@ -268,6 +277,11 @@ fn run_commit_msg(
 ) -> Result<i32> {
     audit_at_hook(data_dir, project, "commit-msg");
     let policy = Policy::resolve(data_dir, project, session_id)?;
+    commit_msg_verdict(&policy, project, msg_path)
+}
+
+/// The commit-msg check against a policy, wherever the policy came from.
+fn commit_msg_verdict(policy: &Policy, project: Option<&str>, msg_path: &Path) -> Result<i32> {
     if policy.forbidden_in_commits.is_empty() {
         return Ok(0);
     }
@@ -331,6 +345,11 @@ fn run_pre_commit(
     // `forbidden_in_content` narrows it — a filename like `CLAUDE.md` may be
     // legitimate in source while the vendor's name stays out of a message).
     let policy = Policy::resolve(data_dir, project, session_id)?;
+    pre_commit_content_verdict(&policy, project, repo)
+}
+
+/// The pre-commit content check against a policy, wherever it came from.
+fn pre_commit_content_verdict(policy: &Policy, project: Option<&str>, repo: &Path) -> Result<i32> {
     if policy.content_forbidden_words().is_empty() {
         return Ok(0);
     }
@@ -356,6 +375,114 @@ fn run_pre_commit(
             Ok(1)
         }
     }
+}
+
+/// The commit-msg hook where it runs (#217 C2b-2): today's check when the
+/// probe reads back, else the strict path. On the strict path every failure
+/// refuses (exit 1); nothing returns an error that `run_policy_check_cli`
+/// would turn into a pass.
+fn commit_msg_at(
+    place: &HookPlace,
+    data_dir: &Path,
+    project: Option<&str>,
+    msg_path: &Path,
+    cx: &StrictContext,
+    session_id: Option<&str>,
+) -> Result<i32> {
+    let HookPlace::Strict(place) = place else {
+        return run_commit_msg(data_dir, project, msg_path, session_id);
+    };
+    Ok(strict_commit_msg(place, data_dir, project, msg_path, cx, hook_strict::ASK_TIMEOUT))
+}
+
+fn strict_commit_msg(
+    place: &str,
+    data_dir: &Path,
+    project: Option<&str>,
+    msg_path: &Path,
+    cx: &StrictContext,
+    timeout: std::time::Duration,
+) -> i32 {
+    let refuse = |why: &str| {
+        eprintln!("{}", blocked_banner("commit-msg", &hook_strict::refusal_body(place, why)));
+        1
+    };
+    let policy = match hook_strict::block_on(hook_strict::policy(data_dir, cx, timeout)) {
+        Ok(policy) => policy,
+        Err(why) => return refuse(&why),
+    };
+    match commit_msg_verdict(&policy, project, msg_path) {
+        Ok(code) => code,
+        Err(e) => refuse(&format!("{e:#}")),
+    }
+}
+
+/// The pre-commit hook where it runs (#217 C2b-2). The strict path asks the
+/// app for the session's open blocking findings and its policy; the
+/// immutable-artifact guard reads only the repository and runs as today.
+fn pre_commit_at(
+    place: &HookPlace,
+    data_dir: &Path,
+    project: Option<&str>,
+    repo: &Path,
+    cx: &StrictContext,
+    session_id: Option<&str>,
+) -> Result<i32> {
+    let HookPlace::Strict(place) = place else {
+        return run_pre_commit(data_dir, project, repo, session_id);
+    };
+    Ok(strict_pre_commit(place, data_dir, project, repo, cx, hook_strict::ASK_TIMEOUT))
+}
+
+fn strict_pre_commit(
+    place: &str,
+    data_dir: &Path,
+    project: Option<&str>,
+    repo: &Path,
+    cx: &StrictContext,
+    timeout: std::time::Duration,
+) -> i32 {
+    let refuse = |why: &str| {
+        eprintln!("{}", blocked_banner("pre-commit", &hook_strict::refusal_body(place, why)));
+        1
+    };
+    let findings = match hook_strict::block_on(hook_strict::open_findings(data_dir, cx, timeout)) {
+        Ok(findings) => findings,
+        Err(why) => return refuse(&why),
+    };
+    if !findings.is_empty() {
+        eprintln!("{}", blocked_banner("pre-commit", &findings_block_body(&findings)));
+        return 1;
+    }
+    if check_immutable_artifacts(repo) != 0 {
+        return 1;
+    }
+    let policy = match hook_strict::block_on(hook_strict::policy(data_dir, cx, timeout)) {
+        Ok(policy) => policy,
+        Err(why) => return refuse(&why),
+    };
+    match pre_commit_content_verdict(&policy, project, repo) {
+        Ok(code) => code,
+        Err(e) => refuse(&format!("{e:#}")),
+    }
+}
+
+/// The pre-push hook on the strict path refuses: a push's approval has no
+/// signed route yet (#217 C2b-2, a later step).
+fn strict_pre_push(place: &str) -> i32 {
+    eprintln!(
+        "{}",
+        blocked_banner(
+            "pre-push",
+            &format!(
+                "This hook runs where bot-hq's records cannot be read ({place}). A push from \
+                 there has no signed approval route yet, so it is refused.\n\
+                 \n\
+                 Push from outside the sandbox. Do NOT bypass with --no-verify.\n"
+            ),
+        )
+    );
+    1
 }
 
 /// What a native check prints on stdout, alone, when the commit may go on.
@@ -2947,6 +3074,10 @@ fn run_private_env_file(data_dir: &Path, env_file: Option<std::ffi::OsString>) -
 }
 
 #[cfg(test)]
+#[path = "hooks_strict_tests.rs"]
+mod strict_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
@@ -3871,8 +4002,8 @@ mod tests {
         let cli = &cli[..cli.find("\nfn ").unwrap_or(cli.len())];
         assert!(cli.contains("hook_session_id()"), "run_cli reads the env");
         for hook in [
-            "run_commit_msg(",
-            "run_pre_commit(",
+            "commit_msg_at(",
+            "pre_commit_at(",
             "run_post_commit(",
             "run_pre_push(",
             "run_tool_gate(",
@@ -4350,9 +4481,11 @@ mod tests {
             "--project".to_string(),
             "foo".to_string(),
         ];
-        let code = run_cli(&args).unwrap();
-        // No policy → exit 0
-        assert_eq!(code, 0);
+        // No probe: the strict path, with no signed answer → refused.
+        assert_eq!(run_cli(&args).unwrap(), 1);
+        // The app's probe: today's path; no policy → exit 0.
+        crate::policy::hook_trust::ensure_probe(data.path()).unwrap();
+        assert_eq!(run_cli(&args).unwrap(), 0);
     }
 
     #[test]

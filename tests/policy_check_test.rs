@@ -531,6 +531,11 @@ fn the_native_checks_fail_closed_and_say_a_pass() {
     assert!(code == 2 && out.is_empty() && err.contains("BLOCKED"), "{code} {err}");
     let (code, out, err) = run(&["policy-check", "native-pre-commit", "--data-dir", data, "--project", "pilot"]);
     assert!(code == 2 && out.is_empty() && err.contains("BLOCKED"), "{code} {err}");
+    // The classic hook: with no app probe it takes the strict path and,
+    // with no signed answer, refuses; with the probe it is unchanged.
+    let (code, _, err) = run(&["policy-check", "commit-msg", "--data-dir", data, "--project", "pilot", msg]);
+    assert!(code == 1 && err.contains("BLOCKED"), "the classic hook without the probe: {code} {err}");
+    bot_hq::policy::hook_trust::ensure_probe(b.data.path()).unwrap();
     let (code, _, _) = run(&["policy-check", "commit-msg", "--data-dir", data, "--project", "pilot", msg]);
     assert_eq!(code, 0, "the classic hook is unchanged");
     let (ok, said) = b.commit("x.txt", b"x\n", "x");
