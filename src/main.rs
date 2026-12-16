@@ -418,6 +418,13 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             if let Err(e) = bot_hq::policy::hook_trust::ensure_probe(&paths.data_dir) {
                 tracing::error!(?e, "failed to write the hooks' boundary probe — session commits are refused until relaunch");
             }
+            // The key the app signs those hooks' strict-path answers with. Made
+            // (with its public half) before the server answers any of them;
+            // without it the answers are "unavailable" and the hooks refuse.
+            match bot_hq::policy::hook_trust::ensure_signing_key(&paths.data_dir) {
+                Ok(key) => bridge.set_hook_signing_key(key),
+                Err(e) => tracing::error!(?e, "failed to load the hooks' signing key — strict-path hooks refuse until relaunch"),
+            }
 
             // Local normalizing proxy for participants whose model row has a
             // custom `base_url` (a non-first-party, Anthropic-compatible

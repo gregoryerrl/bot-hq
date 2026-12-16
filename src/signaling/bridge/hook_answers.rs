@@ -1,0 +1,253 @@
+//! The running app's signed answers to a git hook on its strict path (#217
+//! C2b-2, `policy::hook_trust`).
+//!
+//! A hook inside a worker's sandbox cannot read the database, `hook-token` or
+//! the policy snapshots. It presents its participant's **hook ticket** and asks
+//! here; the answer is signed with the app's key for exactly that request.
+//!
+//! The ticket is derived from the participant's per-spawn MCP secret
+//! ([`hook_ticket_for`]), so it has that secret's lifecycle with no registry of
+//! its own: minted at each spawn, gone when the runtime is replaced or revoked.
+//! It is one-way: holding the ticket does not give the MCP secret. It
+//! authorizes only these read-only answers about its own session; a worker
+//! that reads it learns nothing its own `git commit` would not ask for.
+use super::*;
+use crate::policy::hook_trust::{sign_answer, ticket_digest, SignedAnswer};
+use serde_json::json;
+
+/// The header a hook presents its ticket in.
+pub const HOOK_TICKET_HEADER: &str = "x-bot-hq-hook-ticket";
+/// The environment variable a participant's runtime carries its ticket in.
+/// Not a private name (`policy::boundary::is_private_env`), so the spawn's
+/// scrub and the `SessionStart` unset step keep it for the git hooks.
+pub const HOOK_TICKET_ENV: &str = "BOT_HQ_HOOK_TICKET";
+/// The two read-only endpoints.
+pub const FINDINGS_ENDPOINT: &str = "/hooks/findings";
+pub const POLICY_ENDPOINT: &str = "/hooks/policy";
+
+/// The ticket for a participant whose MCP secret is `mcp_token`.
+pub fn hook_ticket_for(mcp_token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"bhq-hook-ticket/v1\0");
+    h.update(mcp_token.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a strict-path request carries.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct HookAsk {
+    pub session_id: String,
+    pub agent: String,
+    /// 64 hex characters, fresh per request.
+    pub nonce: String,
+}
+
+/// Why a strict-path request got no signed answer. The status the route
+/// answers with; the hook refuses on any of them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HookRefusal {
+    BadRequest(String),
+    Unauthorized,
+    Unavailable(String),
+}
+
+impl SignalingBridge {
+    /// Register the app's signing key for the strict-path answers. Called
+    /// once from `main.rs`; with no key the endpoints answer "unavailable" and
+    /// the hooks refuse.
+    pub fn set_hook_signing_key(&self, key: ed25519_dalek::SigningKey) {
+        *self.hook_signing_key.lock().unwrap_or_else(|p| p.into_inner()) = Some(key);
+    }
+
+    /// Does `presented` belong to the runtime registered for `(session, agent)`
+    /// now? Constant-time, and false for a pair with no runtime.
+    pub(crate) fn hook_ticket_matches(&self, session_id: &str, agent: &str, presented: Option<&str>) -> bool {
+        use subtle::ConstantTimeEq;
+        let Some(presented) = presented else { return false };
+        let tokens = self.mcp_tokens.lock().unwrap_or_else(|p| p.into_inner());
+        tokens
+            .get(&format!("{session_id}:{agent}"))
+            .is_some_and(|token| bool::from(hook_ticket_for(token).as_bytes().ct_eq(presented.as_bytes())))
+    }
+
+    /// The signed answer to `request` (the exact body bytes) on `endpoint`.
+    pub(crate) async fn hook_answer(
+        &self,
+        endpoint: &str,
+        presented_ticket: Option<&str>,
+        request: &[u8],
+    ) -> Result<SignedAnswer, HookRefusal> {
+        let ask: HookAsk = serde_json::from_slice(request)
+            .map_err(|e| HookRefusal::BadRequest(format!("bad request: {e}")))?;
+        let nonce = decode_nonce(&ask.nonce).ok_or_else(|| HookRefusal::BadRequest("the nonce is not 64 hex characters".into()))?;
+        if !self.hook_ticket_matches(&ask.session_id, &ask.agent, presented_ticket) {
+            return Err(HookRefusal::Unauthorized);
+        }
+        let ticket = presented_ticket.unwrap_or_default();
+        let payload = match endpoint {
+            FINDINGS_ENDPOINT => {
+                let storage = self
+                    .storage_handle()
+                    .await
+                    .ok_or_else(|| HookRefusal::Unavailable("the app has no database open".into()))?;
+                let open = storage
+                    .open_blocking_findings_for_session(&ask.session_id)
+                    .await
+                    .map_err(|e| HookRefusal::Unavailable(format!("the findings could not be read: {e}")))?;
+                json!({
+                    "open": open
+                        .into_iter()
+                        .map(|f| json!([f.finding_uid, f.summary, f.code_ref]))
+                        .collect::<Vec<_>>()
+                })
+                .to_string()
+            }
+            POLICY_ENDPOINT => {
+                let policy = self
+                    .resolve_policy_for(&ask.session_id)
+                    .await
+                    .map_err(|e| HookRefusal::Unavailable(format!("the session's policy could not be read: {e}")))?;
+                json!({ "policy": policy }).to_string()
+            }
+            other => return Err(HookRefusal::BadRequest(format!("no such endpoint {other}"))),
+        };
+        let key = self
+            .hook_signing_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| HookRefusal::Unavailable("the app has no signing key".into()))?;
+        Ok(sign_answer(&key, &nonce, &ask.session_id, &ticket_digest(ticket), endpoint, request, payload))
+    }
+}
+
+fn decode_nonce(text: &str) -> Option<[u8; 32]> {
+    let text = text.trim();
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, chunk) in text.as_bytes().chunks(2).enumerate() {
+        out[i] = u8::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::hook_trust::{ensure_signing_key, nonce, read_verify_key, verified_payload};
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    async fn bridge_with_key(data: &Path) -> Arc<SignalingBridge> {
+        let bridge = SignalingBridge::new_with(None, Some(data.to_path_buf()));
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        storage.create_session("s1", "t", None).await.unwrap();
+        bridge.set_storage(storage).await;
+        bridge.set_hook_signing_key(ensure_signing_key(data).unwrap());
+        bridge
+    }
+
+    fn ask(session: &str, agent: &str, nonce: &[u8; 32]) -> Vec<u8> {
+        json!({"session_id": session, "agent": agent, "nonce": hex(nonce)}).to_string().into_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_signed_answer_is_given_only_for_the_current_runtimes_ticket() {
+        let data = tempfile::tempdir().unwrap();
+        let bridge = bridge_with_key(data.path()).await;
+        bridge.register_mcp_token("s1", "hands", "mcp-secret-1");
+        let ticket = hook_ticket_for("mcp-secret-1");
+        assert_ne!(ticket, "mcp-secret-1");
+        let n = nonce().unwrap();
+        let body = ask("s1", "hands", &n);
+        let public = read_verify_key(data.path()).unwrap();
+        for endpoint in [FINDINGS_ENDPOINT, POLICY_ENDPOINT] {
+            let answer = bridge.hook_answer(endpoint, Some(&ticket), &body).await.unwrap();
+            let text = serde_json::to_string(&answer).unwrap();
+            let payload = verified_payload(&public, &n, "s1", &ticket_digest(&ticket), endpoint, &body, &text).unwrap();
+            if endpoint == FINDINGS_ENDPOINT {
+                assert_eq!(payload, json!({"open": []}));
+            } else {
+                assert!(payload.get("policy").is_some(), "{payload}");
+            }
+        }
+        // No ticket, a wrong one, another agent's pair, another session.
+        for (t, b) in [
+            (None, ask("s1", "hands", &n)),
+            (Some("0".repeat(64)), ask("s1", "hands", &n)),
+            (Some(ticket.clone()), ask("s1", "eyes", &n)),
+            (Some(ticket.clone()), ask("s2", "hands", &n)),
+        ] {
+            assert_eq!(bridge.hook_answer(FINDINGS_ENDPOINT, t.as_deref(), &b).await.unwrap_err(), HookRefusal::Unauthorized);
+        }
+        // A replaced runtime's ticket stops working; the new one works.
+        bridge.register_mcp_token("s1", "hands", "mcp-secret-2");
+        assert_eq!(bridge.hook_answer(FINDINGS_ENDPOINT, Some(&ticket), &body).await.unwrap_err(), HookRefusal::Unauthorized);
+        let fresh = hook_ticket_for("mcp-secret-2");
+        assert!(bridge.hook_answer(FINDINGS_ENDPOINT, Some(&fresh), &body).await.is_ok());
+        // A revoked runtime's ticket stops working.
+        assert!(bridge.revoke_mcp_token("s1", "hands", "mcp-secret-2"));
+        assert_eq!(bridge.hook_answer(FINDINGS_ENDPOINT, Some(&fresh), &body).await.unwrap_err(), HookRefusal::Unauthorized);
+    }
+
+    #[tokio::test]
+    async fn the_findings_answer_lists_the_sessions_open_blocking_findings() {
+        let data = tempfile::tempdir().unwrap();
+        let bridge = bridge_with_key(data.path()).await;
+        bridge.register_mcp_token("s1", "hands", "mcp-secret");
+        let storage = bridge.storage_handle().await.unwrap();
+        storage
+            .insert_finding("s1", "f-1", "eyes", crate::storage::FindingSeverity::Blocking, "a real bug", Some("src/x.rs:1"))
+            .await
+            .unwrap();
+        let ticket = hook_ticket_for("mcp-secret");
+        let n = nonce().unwrap();
+        let body = ask("s1", "hands", &n);
+        let answer = bridge.hook_answer(FINDINGS_ENDPOINT, Some(&ticket), &body).await.unwrap();
+        let payload = verified_payload(
+            &read_verify_key(data.path()).unwrap(),
+            &n,
+            "s1",
+            &ticket_digest(&ticket),
+            FINDINGS_ENDPOINT,
+            &body,
+            &serde_json::to_string(&answer).unwrap(),
+        )
+        .unwrap();
+        let open = payload["open"].as_array().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0][1], "a real bug");
+        assert_eq!(open[0][2], "src/x.rs:1");
+    }
+
+    #[tokio::test]
+    async fn no_key_a_bad_nonce_or_a_bad_body_gets_no_answer() {
+        let data = tempfile::tempdir().unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(data.path().to_path_buf()));
+        bridge.register_mcp_token("s1", "hands", "mcp-secret");
+        let ticket = hook_ticket_for("mcp-secret");
+        let n = nonce().unwrap();
+        assert!(matches!(
+            bridge.hook_answer(POLICY_ENDPOINT, Some(&ticket), &ask("s1", "hands", &n)).await,
+            Err(HookRefusal::Unavailable(_))
+        ));
+        bridge.set_hook_signing_key(ensure_signing_key(data.path()).unwrap());
+        let short = json!({"session_id": "s1", "agent": "hands", "nonce": "abcd"}).to_string();
+        assert!(matches!(bridge.hook_answer(POLICY_ENDPOINT, Some(&ticket), short.as_bytes()).await, Err(HookRefusal::BadRequest(_))));
+        assert!(matches!(bridge.hook_answer(POLICY_ENDPOINT, Some(&ticket), b"not json").await, Err(HookRefusal::BadRequest(_))));
+        assert!(matches!(
+            bridge.hook_answer("/hooks/other", Some(&ticket), &ask("s1", "hands", &n)).await,
+            Err(HookRefusal::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn the_ticket_variable_is_not_a_private_name() {
+        assert!(!crate::policy::boundary::is_private_env(HOOK_TICKET_ENV, &"a".repeat(64)));
+    }
+}

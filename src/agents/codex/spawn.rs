@@ -1379,6 +1379,7 @@ mod tests {
             overrides: crate::claude_config::AgentOverride::default(),
             blank_cli_attribution: true,
             sandbox: false,
+            hook_ticket: None,
             account_dir: Some("/h".into()),
             account_email: Some("me@example.com".into()),
             account_org: Some("acct".into()),

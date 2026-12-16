@@ -50,6 +50,10 @@ pub use bridge::{
     WorkHoldDelivery, RETIREMENT_MARKERS, STALE_GATE_MAX_AGE_SECS, WORK_HOLD_DELIVERY_TIMEOUT,
 };
 
+/// The git hooks' strict path (#217 C2b-2): the ticket a participant's runtime
+/// carries and the two signed read-only routes (`bridge::hook_answers`).
+pub(crate) use bridge::hook_answers::{hook_ticket_for, HOOK_TICKET_ENV};
+
 /// MCP server keys bot-hq strips from a spawned agent's forwarded
 /// `--mcp-config`. `bot-hq`: would create a recursive driver loop (the agent
 /// already has `bot-hq-signaling` for its per-(session,agent) channel).

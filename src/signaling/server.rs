@@ -12,6 +12,7 @@
 
 use crate::policy::ViolationKind;
 use crate::signaling::bridge::{ApprovalContext, SignalingBridge};
+use crate::signaling::bridge::hook_answers;
 use crate::signaling::jsonrpc::{dispatch, CallerIdentity};
 use crate::signaling::response::{
     decode_jsonrpc_body, dispatch_outcome_to_response, text_response,
@@ -205,6 +206,32 @@ async fn handle_request(
     // routes now require this launch's hook secret (minted by `main.rs`,
     // written 0600 to `<data_dir>/.local/hook-token`, read by the hook binary
     // at run time), checked BEFORE the body is read.
+    // The git hooks' strict path (#217 C2b-2): a hook inside a worker's
+    // sandbox cannot read `hook-token`, so these two read-only routes take the
+    // participant's hook ticket instead, and answer signed for the exact
+    // request (`bridge::hook_answers`). Anything but a signed answer makes the
+    // hook refuse.
+    if path == hook_answers::FINDINGS_ENDPOINT || path == hook_answers::POLICY_ENDPOINT {
+        let ticket = req
+            .headers()
+            .get(hook_answers::HOOK_TICKET_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = match req.into_body().collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(e) => return Ok(text_response(StatusCode::BAD_REQUEST, &format!("body read failed: {e}"))),
+        };
+        return Ok(match bridge.hook_answer(&path, ticket.as_deref(), &bytes).await {
+            Ok(answer) => text_response(StatusCode::OK, &serde_json::to_string(&answer).unwrap_or_default()),
+            Err(hook_answers::HookRefusal::BadRequest(m)) => text_response(StatusCode::BAD_REQUEST, &m),
+            Err(hook_answers::HookRefusal::Unauthorized) => {
+                warn!(%path, presented = ticket.is_some(), "hook route refused: missing or wrong hook ticket");
+                text_response(StatusCode::UNAUTHORIZED, "unauthorized: missing or wrong hook ticket for this session and participant")
+            }
+            Err(hook_answers::HookRefusal::Unavailable(m)) => text_response(StatusCode::SERVICE_UNAVAILABLE, &m),
+        });
+    }
+
     if path == "/hooks/pre-push" || path == "/hooks/tool-gate" || path == "/hooks/posture" {
         let presented = req
             .headers()
@@ -766,6 +793,51 @@ mod tests {
         assert!(parse_path("/").is_none());
         assert!(parse_path("/sessions/abc/hands").is_none());
         assert!(parse_path("/other/abc/hands/mcp").is_none());
+    }
+
+    /// #217 C2b-2: the strict-path routes over a real socket. A signed answer
+    /// for the current ticket only; the hook token is not a ticket.
+    #[tokio::test]
+    async fn the_strict_path_routes_answer_signed_for_the_ticket_only() {
+        use crate::policy::hook_trust::{ensure_signing_key, nonce, read_verify_key, ticket_digest, verified_payload};
+        let data = tempfile::tempdir().unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(data.path().to_path_buf()));
+        bridge.set_hook_token(HOOK_SECRET);
+        bridge.set_hook_signing_key(ensure_signing_key(data.path()).unwrap());
+        bridge.register_mcp_token("s1", "hands", "mcp-secret");
+        let ticket = crate::signaling::hook_ticket_for("mcp-secret");
+        let server = start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+        let client = reqwest::Client::new();
+        let n = nonce().unwrap();
+        let body = json!({"session_id": "s1", "agent": "hands", "nonce": n.iter().map(|b| format!("{b:02x}")).collect::<String>()}).to_string();
+        let post = |endpoint: &'static str, header: Option<(&'static str, String)>| {
+            let mut req = client
+                .post(format!("http://{}{endpoint}", server.local_addr))
+                .header("content-type", "application/json")
+                .body(body.clone());
+            if let Some((name, value)) = header {
+                req = req.header(name, value);
+            }
+            req.send()
+        };
+        let resp = post(hook_answers::POLICY_ENDPOINT, Some((hook_answers::HOOK_TICKET_HEADER, ticket.clone()))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = resp.text().await.unwrap();
+        let payload = verified_payload(
+            &read_verify_key(data.path()).unwrap(),
+            &n,
+            "s1",
+            &ticket_digest(&ticket),
+            hook_answers::POLICY_ENDPOINT,
+            body.as_bytes(),
+            &text,
+        )
+        .unwrap();
+        assert!(payload.get("policy").is_some());
+        for header in [None, Some((HOOK_TOKEN_HEADER, HOOK_SECRET.to_string())), Some((hook_answers::HOOK_TICKET_HEADER, "0".repeat(64)))] {
+            let resp = post(hook_answers::FINDINGS_ENDPOINT, header).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
     }
 
     #[tokio::test]

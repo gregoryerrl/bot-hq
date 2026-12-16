@@ -2654,6 +2654,8 @@ async fn build_participant_spawn(
         overrides,
         blank_cli_attribution,
         sandbox,
+        hook_ticket: (persistence == SpawnPersistence::Immediate)
+            .then(|| crate::signaling::hook_ticket_for(&mcp_token)),
         account_dir: account.account_dir(),
         account_email: account.email.clone(),
         account_org: account.org.clone(),
@@ -5072,6 +5074,11 @@ mod tests {
                 .await
                 .expect("spawn config");
                 assert_eq!(cfg.sandbox, expect, "{slug}, policy {yaml:?}");
+                // #217 C2b-2: the ticket the runtime carries is the one the
+                // bridge accepts for this participant now.
+                let ticket = cfg.hook_ticket.as_deref().expect("a spawn carries its hook ticket");
+                assert!(bridge.hook_ticket_matches("s1", slug, Some(ticket)), "{slug}");
+                assert!(!bridge.hook_ticket_matches("s1", if slug == "hands" { "eyes" } else { "hands" }, Some(ticket)));
             }
         }
     }

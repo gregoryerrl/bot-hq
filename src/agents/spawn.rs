@@ -714,6 +714,12 @@ pub struct SpawnConfig {
     /// The session's resolved `sandbox` policy (#217 C2b). Carried only: no
     /// spawn reads it before C2b-3, so `true` changes nothing yet.
     pub sandbox: bool,
+    /// The participant's hook ticket (#217 C2b-2,
+    /// `signaling::bridge::hook_answers`), carried to its runtime as
+    /// `BOT_HQ_HOOK_TICKET` so a git hook inside its sandbox can ask the app
+    /// for signed answers. Derived from this spawn's MCP secret; `None` for a
+    /// spawn that registers none.
+    pub hook_ticket: Option<String>,
     /// The user MCP servers this participant's mcp-config forwards, by name —
     /// the keys of the map `core::session::user_mcp_servers_for_agent` chose,
     /// after the capability and the role's overrides (feedback #141). Only the
@@ -2582,6 +2588,11 @@ fn build_command(cfg: &SpawnConfig) -> Command {
     // the pushing agent (a read-only participant cannot push).
     // All agents route through build_command, so this lands for every participant.
     cmd.env("BOT_HQ_AGENT", &cfg.agent_name);
+    // The git hooks' ticket for the strict path (#217 C2b-2). Not a private
+    // name, so the scrub keeps it; read only by bot-hq's own hooks.
+    if let Some(ticket) = &cfg.hook_ticket {
+        cmd.env(crate::signaling::HOOK_TICKET_ENV, ticket);
+    }
     if let Some(value) = silent_turn_reminder_env(std::env::var_os(SILENT_TURN_REMINDER_ENV)) {
         cmd.env(SILENT_TURN_REMINDER_ENV, value);
     }
@@ -2828,6 +2839,7 @@ mod tests {
             overrides: crate::claude_config::AgentOverride::default(),
             blank_cli_attribution: false,
             sandbox: false,
+            hook_ticket: None,
             account_dir: None,
             account_email: None,
             account_org: None,
@@ -3333,6 +3345,21 @@ mod tests {
     /// gate silently skipped, pushes under `ask` blocked") until round 8.
     /// Kill-tested: comment out the `BOT_HQ_SESSION_ID` env line in
     /// `build_command` and this goes red.
+    /// #217 C2b-2: the hook ticket reaches the runtime when the spawn has one,
+    /// and nothing named like it is set when it does not.
+    #[test]
+    fn build_command_carries_the_hook_ticket_when_the_spawn_has_one() {
+        let env_of = |c: &SpawnConfig| {
+            build_command(c).as_std().get_envs().find_map(|(k, v)| {
+                (k == std::ffi::OsStr::new(crate::signaling::HOOK_TICKET_ENV)).then(|| v.map(|v| v.to_owned()))
+            })
+        };
+        let mut c = cfg();
+        assert_eq!(env_of(&c), None);
+        c.hook_ticket = Some("t".repeat(64));
+        assert_eq!(env_of(&c).flatten().as_deref(), Some(std::ffi::OsStr::new(&"t".repeat(64))));
+    }
+
     #[test]
     fn build_command_sets_the_session_id_the_hooks_read() {
         let c = cfg();

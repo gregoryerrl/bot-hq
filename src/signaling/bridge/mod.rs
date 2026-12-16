@@ -69,6 +69,7 @@ mod outward_body;
 pub(crate) use outward_body::{commands_run, gate_surface, is_gh_api_read, is_outward, GateSurface, RunCommand};
 mod prod_read;
 mod prompt_gate;
+pub(crate) mod hook_answers;
 pub(crate) use prompt_gate::PAUSED_ACTION_REFUSAL;
 pub(crate) mod prod_read_configure;
 mod readback;
@@ -808,6 +809,10 @@ pub struct SignalingBridge {
     /// park falls back to its call-`action_gate` wording, which costs
     /// convenience, never safety.
     hook_token: std::sync::Mutex<Option<String>>,
+    /// The app's key for the git hooks' strict-path answers (#217 C2b-2,
+    /// `hook_answers`), set once by `main.rs`. `None` answers "unavailable",
+    /// and a hook on its strict path refuses.
+    hook_signing_key: std::sync::Mutex<Option<ed25519_dalek::SigningKey>>,
     /// The most recent detached library push (rc3 P6, detached for real in
     /// round 9). Production never awaits it — a CL write returns before the
     /// network round trip — but the tests that assert on the remote need to,
@@ -982,6 +987,7 @@ impl SignalingBridge {
             turn_passes: std::sync::Mutex::new(HashMap::new()),
             mcp_tokens: std::sync::Mutex::new(HashMap::new()),
             hook_token: std::sync::Mutex::new(None),
+            hook_signing_key: std::sync::Mutex::new(None),
             library_push: std::sync::Mutex::new(None),
             library_push_seen: std::sync::Mutex::new(None),
         })
