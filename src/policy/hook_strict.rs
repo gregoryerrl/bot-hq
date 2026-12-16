@@ -135,8 +135,10 @@ pub async fn ask(data_dir: &Path, endpoint: &str, cx: &StrictContext, timeout: D
     let status = resp.status();
     let text = bounded_text(resp).await.map_err(hidden)?;
     if !status.is_success() {
-        let said: String = text.chars().take(300).collect();
-        return Err(hidden(format!("bot-hq answered {status}: {said}")));
+        // The status alone: an unsigned body is not repeated, so no part of
+        // the ticket can come back in it (a clipped body could carry a prefix
+        // the replacement would miss).
+        return Err(format!("bot-hq answered {status}"));
     }
     verified_payload(&key, &nonce, session, &ticket_digest(ticket), endpoint, body.as_bytes(), &text)
         .map_err(|e| hidden(format!("{e:#}")))

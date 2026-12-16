@@ -277,7 +277,8 @@ fn fake_app(data: &Path, fake: Fake, key: &ed25519_dalek::SigningKey) -> std::th
                 (307, String::new())
             }
             Fake::Huge => (200, format!("{}{}", sign(&key, &nonce, "s1", &endpoint, payload), " ".repeat(hook_strict::MAX_ANSWER))),
-            Fake::EchoTicket => (500, format!("no such ticket: {ticket}")),
+            // The ticket starts where a 300-character clip would cut it.
+            Fake::EchoTicket => (500, format!("{}{ticket}", "x".repeat(290))),
             Fake::Silent => {
                 std::thread::sleep(Duration::from_secs(3));
                 return;
@@ -317,7 +318,8 @@ fn the_strict_ask_stays_on_loopback_and_keeps_the_ticket_to_itself() {
         let server = fake_app(data.path(), fake, &key);
         let err = hook_strict::block_on(ask(data.path(), FINDINGS_ENDPOINT, &valid(), SHORT)).unwrap_err();
         assert!(err.contains(why_part), "{fake:?}: {err}");
-        assert!(!err.contains(&ticket), "{fake:?}: the ticket is shown: {err}");
+        assert!(!err.contains(&ticket[..8]), "{fake:?}: the ticket, or a part of it, is shown: {err}");
+        assert!(!err.contains("xxxx"), "{fake:?}: an unsigned body is repeated: {err}");
         let _ = server.join();
     }
     let shown = format!("{:?}", valid());
