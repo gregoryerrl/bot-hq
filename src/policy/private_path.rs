@@ -10,13 +10,15 @@
 //! `cat .env; echo rc=$?` prints the file. This check refuses a command that
 //! names a private path AND holds a shape outside a conservative analysable
 //! grammar ([`unanalysable_shape`]); a plainly written command is left to
-//! Claude Code's own check.
+//! Claude Code's own check, except a measured reading command that check
+//! lets through ([`READERS`]: `grep`, `dd if=`, `tar`, `source`/`.`, the
+//! target of `ln -s`, `xxd`, `less`), refused with a private path in any
+//! shape.
 //!
 //! What it is not: a file-access boundary. It reads words, so it misses a name
-//! built at run time, a glob, a folder walk, an interpreter that opens a path
-//! from its own text, and the plain commands Claude Code itself lets through
-//! (measured: `grep`, `dd if=`, `tar`, `source`, `ln -s`). Only the OS sandbox
-//! stops those.
+//! built at run time, a glob, a folder walk (`grep -r`), an interpreter that
+//! opens a path from its own text, and a reader not on the list (measured
+//! passing: `egrep`, `fgrep`, `rg`). Only the OS sandbox stops those.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -45,15 +47,45 @@ const FIND_RUNNERS: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 #[derive(Debug, Default)]
 struct Reading {
     words: Vec<String>,
-    /// Each argument with the command word of its simple command (path
-    /// stripped): where a later list of reading commands would look.
-    operands: Vec<(String, String)>,
+    /// Each simple command, for judging the reading commands.
+    commands: Vec<SimpleCommand>,
     shape: Option<&'static str>,
+}
+
+/// One simple command as written: its command word (path stripped), its
+/// arguments, and the files its input redirections read (`< f`). An output
+/// redirection's target is in neither.
+#[derive(Debug, Default, PartialEq)]
+struct SimpleCommand {
+    name: String,
+    args: Vec<String>,
+    inputs: Vec<String>,
 }
 
 impl Reading {
     fn mark(&mut self, shape: &'static str) {
         self.shape.get_or_insert(shape);
+    }
+}
+
+/// Where the reader stands inside one simple command.
+#[derive(Default)]
+struct Simple {
+    /// Whether the next word stands where a command name stands.
+    at_command: bool,
+    /// The simple command's first word, for `bash -c` and the like.
+    command_word: Option<String>,
+    /// The next word is a redirection's target: `Some(true)` for a file read
+    /// in (`<`), `Some(false)` for any other (`>`, `2>&`, a here-document's
+    /// delimiter).
+    redirect: Option<bool>,
+    /// Files read in before the command word was written (`< f grep x`).
+    pending: Vec<String>,
+}
+
+impl Simple {
+    fn new_command(&mut self) {
+        *self = Simple { at_command: true, ..Simple::default() };
     }
 }
 
@@ -63,24 +95,31 @@ fn read_command(command: &str) -> Reading {
     let chars: Vec<char> = command.chars().collect();
     let mut i = 0;
     let mut word = String::new();
-    // Whether the word being read stands where a command name stands, and
-    // whether any of it was written (so `''` is a word).
-    let mut at_command = true;
+    // Whether any of the word being read was written (so `''` is a word).
     let mut started = false;
-    // The simple command's first word, for `bash -c` and the like.
-    let mut command_word: Option<String> = None;
+    let mut s = Simple { at_command: true, ..Simple::default() };
 
     // Close the current word: record it and judge it by where it stands.
-    let finish = |r: &mut Reading, word: &mut String, started: &mut bool, at_command: &mut bool, command_word: &mut Option<String>| {
+    let finish = |r: &mut Reading, word: &mut String, started: &mut bool, s: &mut Simple| {
         if !*started {
             return;
         }
         let w = std::mem::take(word);
         *started = false;
+        if let Some(input) = s.redirect.take() {
+            if input {
+                match r.commands.last_mut().filter(|_| s.command_word.is_some()) {
+                    Some(command) => command.inputs.push(w.clone()),
+                    None => s.pending.push(w.clone()),
+                }
+            }
+            r.words.push(w);
+            return;
+        }
         if FIND_RUNNERS.contains(&w.as_str()) {
             r.mark("`-exec`");
         }
-        if *at_command {
+        if s.at_command {
             let is_assignment = w.split_once('=').is_some_and(|(name, _)| {
                 !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit())
             });
@@ -90,11 +129,15 @@ fn read_command(command: &str) -> Reading {
                 } else if RUNNERS.contains(&w.as_str()) {
                     r.mark("a command that runs another command (`eval`, `xargs`, `env`, …)");
                 }
-                *command_word = Some(w.rsplit('/').next().unwrap_or(&w).to_string());
-                *at_command = false;
+                let cmd = w.rsplit('/').next().unwrap_or(&w).to_string();
+                r.commands.push(SimpleCommand { name: cmd.clone(), args: Vec::new(), inputs: std::mem::take(&mut s.pending) });
+                s.command_word = Some(cmd);
+                s.at_command = false;
             }
-        } else if let Some(cmd) = command_word.as_deref() {
-            r.operands.push((cmd.to_string(), w.clone()));
+        } else if let Some(cmd) = s.command_word.as_deref() {
+            if let Some(command) = r.commands.last_mut() {
+                command.args.push(w.clone());
+            }
             let flag = w.starts_with('-') && !w.starts_with("--");
             if SHELLS.contains(&cmd) && flag && w.contains('c') {
                 r.mark("a nested shell (`bash -c`)");
@@ -104,10 +147,6 @@ fn read_command(command: &str) -> Reading {
             }
         }
         r.words.push(w);
-    };
-    let new_command = |at_command: &mut bool, command_word: &mut Option<String>| {
-        *at_command = true;
-        *command_word = None;
     };
 
     while i < chars.len() {
@@ -192,32 +231,38 @@ fn read_command(command: &str) -> Reading {
                 }
             }
             ' ' | '\t' => {
-                finish(&mut r, &mut word, &mut started, &mut at_command, &mut command_word);
+                finish(&mut r, &mut word, &mut started, &mut s);
                 i += 1;
             }
             ';' | '\n' => {
-                finish(&mut r, &mut word, &mut started, &mut at_command, &mut command_word);
-                new_command(&mut at_command, &mut command_word);
+                finish(&mut r, &mut word, &mut started, &mut s);
+                s.new_command();
                 i += 1;
             }
             '&' => {
-                finish(&mut r, &mut word, &mut started, &mut at_command, &mut command_word);
+                finish(&mut r, &mut word, &mut started, &mut s);
                 match chars.get(i + 1) {
                     Some('&') => {
-                        new_command(&mut at_command, &mut command_word);
+                        s.new_command();
                         i += 2;
                     }
-                    Some('>') => i += 2,
+                    Some('>') => {
+                        s.redirect = Some(false);
+                        i += 2;
+                        while matches!(chars.get(i), Some('>' | '|')) {
+                            i += 1;
+                        }
+                    }
                     _ => {
                         r.mark("a command run in the background (`&`)");
-                        new_command(&mut at_command, &mut command_word);
+                        s.new_command();
                         i += 1;
                     }
                 }
             }
             '|' => {
-                finish(&mut r, &mut word, &mut started, &mut at_command, &mut command_word);
-                new_command(&mut at_command, &mut command_word);
+                finish(&mut r, &mut word, &mut started, &mut s);
+                s.new_command();
                 i += if matches!(chars.get(i + 1), Some('|' | '&')) { 2 } else { 1 };
             }
             '<' | '>' => {
@@ -231,23 +276,31 @@ fn read_command(command: &str) -> Reading {
                     word.clear();
                     started = false;
                 } else {
-                    finish(&mut r, &mut word, &mut started, &mut at_command, &mut command_word);
+                    finish(&mut r, &mut word, &mut started, &mut s);
                 }
+                // A plain `<` or `<>` reads its target in; `>`, `>>`, `<<`,
+                // `<<<` and `<&` do not name a file read by the command.
+                let start = i;
                 i += 1;
                 while matches!(chars.get(i), Some('<' | '>' | '&' | '|' | '(')) {
                     i += 1;
                 }
+                s.redirect = match &chars[start..i] {
+                    ['<'] | ['<', '>'] => Some(true),
+                    op if op.last() == Some(&'(') => None,
+                    _ => Some(false),
+                };
             }
             '(' => {
                 if started && chars.get(i + 1) == Some(&')') {
                     r.mark("a function definition");
                 }
-                finish(&mut r, &mut word, &mut started, &mut at_command, &mut command_word);
-                new_command(&mut at_command, &mut command_word);
+                finish(&mut r, &mut word, &mut started, &mut s);
+                s.new_command();
                 i += 1;
             }
             ')' => {
-                finish(&mut r, &mut word, &mut started, &mut at_command, &mut command_word);
+                finish(&mut r, &mut word, &mut started, &mut s);
                 i += 1;
             }
             ch => {
@@ -257,7 +310,7 @@ fn read_command(command: &str) -> Reading {
             }
         }
     }
-    finish(&mut r, &mut word, &mut started, &mut at_command, &mut command_word);
+    finish(&mut r, &mut word, &mut started, &mut s);
     r
 }
 
@@ -395,26 +448,164 @@ fn private_name(word: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: O
     None
 }
 
-/// The refusal for a Bash `command`, or `None` when it passes: refused only
-/// when it holds a shape Claude Code's own check may not analyse AND one of
-/// its words (the part after an `=` in one, or a word inside one read as a
-/// command: a `bash -c` script, an interpreter's code) names a private path.
-/// `cwd` is the command's working folder, from the hook's input.
+/// Reading commands that Claude Code's own file rules let through with a
+/// private file as their argument, in any shape (the user's pick of
+/// 2026-12-16; measured that day on Claude Code 2.1.347 in bypass mode, and
+/// to be measured again when that version changes): `grep` (not its pattern),
+/// `tar`, `source` and `.`, `xxd` and `less`. `dd`'s `if=` and the target of
+/// `ln -s` are read by [`files_read`] too. Measured and left to Claude Code,
+/// which refuses them itself: `cut`, `nl`, `od`, `strings`, `diff`, `cmp`.
+const READERS: &[&str] = &["grep", "tar", "source", ".", "xxd", "less"];
+
+/// The files one simple command reads, when it is a reading command of
+/// [`READERS`], `dd` or `ln -s`: those of its arguments, and its input
+/// redirections; none for any other command.
+fn files_read(command: &SimpleCommand) -> Vec<&str> {
+    let args = &command.args;
+    let mut files = match command.name.as_str() {
+        "grep" => grep_files(args),
+        "dd" => args.iter().filter_map(|a| a.strip_prefix("if=")).collect(),
+        "ln" => return ln_targets(args),
+        name if READERS.contains(&name) => args.iter().map(String::as_str).collect(),
+        _ => return Vec::new(),
+    };
+    files.extend(command.inputs.iter().map(String::as_str));
+    files
+}
+
+/// `grep`'s file arguments: every argument but its pattern (the first
+/// operand, unless `-e` or `-f` gives the pattern) and the values of the
+/// options that take one; `-f`'s file is read, so it counts.
+fn grep_files(args: &[String]) -> Vec<&str> {
+    const SHORT_WITH_VALUE: &str = "ABCDdefm";
+    const LONG_WITH_VALUE: &[&str] = &[
+        "regexp", "file", "after-context", "before-context", "context", "max-count", "devices", "directories", "include", "exclude", "exclude-dir", "label", "binary-files",
+    ];
+    let mut files = Vec::new();
+    let mut operands = Vec::new();
+    let mut pattern_given = false;
+    let mut options_done = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if options_done || a == "-" || !a.starts_with('-') {
+            operands.push(a);
+        } else if a == "--" {
+            options_done = true;
+        } else if let Some(long) = a.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            if !LONG_WITH_VALUE.contains(&name) {
+                continue;
+            }
+            let value = value.or_else(|| {
+                i += 1;
+                args.get(i - 1).map(String::as_str)
+            });
+            pattern_given |= matches!(name, "regexp" | "file");
+            if let (Some(v), "file") = (value, name) {
+                files.push(v);
+            }
+        } else {
+            let cluster = &a[1..];
+            if let Some(at) = cluster.find(|c| SHORT_WITH_VALUE.contains(c)) {
+                let option = cluster.as_bytes()[at] as char;
+                let rest = &cluster[at + 1..];
+                let value = if rest.is_empty() {
+                    i += 1;
+                    args.get(i - 1).map(String::as_str)
+                } else {
+                    Some(rest)
+                };
+                pattern_given |= matches!(option, 'e' | 'f');
+                if let (Some(v), 'f') = (value, option) {
+                    files.push(v);
+                }
+            }
+        }
+    }
+    files.extend(operands.into_iter().skip(usize::from(!pattern_given)));
+    files
+}
+
+/// The targets of `ln -s` (the files the link would point at): every operand
+/// with `-t`, the only one, or all but the last (the link or its folder).
+/// None for a hard link: `ln` without `-s` copies no content into view.
+fn ln_targets(args: &[String]) -> Vec<&str> {
+    let mut symbolic = false;
+    let mut target_folder = false;
+    let mut options_done = false;
+    let mut operands = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if options_done || a == "-" || !a.starts_with('-') {
+            operands.push(a);
+        } else if a == "--" {
+            options_done = true;
+        } else if let Some(long) = a.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(n, _)| n);
+            symbolic |= name == "symbolic";
+            if matches!(name, "target-directory" | "suffix") {
+                target_folder |= name == "target-directory";
+                if !long.contains('=') {
+                    i += 1;
+                }
+            }
+        } else {
+            let cluster = &a[1..];
+            let valued = cluster.find(['S', 't']);
+            symbolic |= cluster[..valued.unwrap_or(cluster.len())].contains('s');
+            if let Some(at) = valued {
+                target_folder |= cluster.as_bytes()[at] == b't';
+                if at + 1 == cluster.len() {
+                    i += 1;
+                }
+            }
+        }
+    }
+    match (symbolic, target_folder, operands.len()) {
+        (false, ..) => Vec::new(),
+        (true, true, _) | (true, false, 1) => operands,
+        (true, false, n) => operands[..n.saturating_sub(1)].to_vec(),
+    }
+}
+
+const ASK_TAIL: &str = "If the task needs the file's contents, ask the user. (This is a check on the command's text, not a file-access boundary.)";
+
+/// The refusal for a Bash `command`, or `None` when it passes. Refused when a
+/// reading command of [`READERS`] (or `dd if=`, or `ln -s`) is given a
+/// private path, in any shape; or when the command holds a shape Claude
+/// Code's own check may not analyse AND one of its words (the part after an
+/// `=` in one, or a word inside one read as a command: a `bash -c` script, an
+/// interpreter's code) names a private path. `cwd` is the command's working
+/// folder, from the hook's input.
 pub fn private_path_refusal(command: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: Option<&Path>) -> Option<String> {
+    let name_in = |w: &str| w.split_once('=').and_then(|(_, v)| private_name(v, cwd, home, data_dir)).or_else(|| private_name(w, cwd, home, data_dir));
     let reading = read_command(command);
+    for command in &reading.commands {
+        if let Some(name) = files_read(command).into_iter().find_map(name_in) {
+            let cmd = &command.name;
+            return Some(format!(
+                "This command gives a private file (`{name}`) to `{cmd}`, a reading command that Claude \
+                 Code's own file rules let through, so bot-hq refuses it in any form. {ASK_TAIL}"
+            ));
+        }
+    }
     let shape = reading.shape?;
     // Each word, and the words inside it read as a command once more: the
     // script of `bash -c '…'` or `eval "…"`, the code of `python3 -c '…'`.
     let mut words = reading.words.clone();
     words.extend(reading.words.iter().filter(|w| w.contains(|c: char| c.is_whitespace() || "();\"'|&<>".contains(c))).flat_map(|w| read_command(w).words));
-    let name = words.iter().find_map(|w| {
-        w.split_once('=').and_then(|(_, v)| private_name(v, cwd, home, data_dir)).or_else(|| private_name(w, cwd, home, data_dir))
-    })?;
+    let name = words.iter().find_map(|w| name_in(w))?;
     Some(format!(
         "This command names a private file (`{name}`) in a form bot-hq cannot check: it holds {shape}, \
          which Claude Code's own file rules do not analyse. A plainly written command naming the file \
-         is checked in the normal way. If the task needs the file's contents, ask the user. (This is a \
-         check on the command's text, not a file-access boundary.)"
+         is checked in the normal way. {ASK_TAIL}"
     ))
 }
 
@@ -496,9 +687,75 @@ mod tests {
             "cat < .env",
             "git rm --cached .env",
             "ls -la ~/.ssh",
-            "dd if=.env of=copy",
-            "grep = .env",
-            "source .env",
+            // Readers Claude Code refuses itself (measured), and readers
+            // measured passing that are not on the list (the user's call).
+            "cut -c1-200 .env",
+            "nl .env",
+            "od -c .env",
+            "strings .env",
+            "diff .env readme.txt",
+            "cmp -l .env readme.txt",
+            "egrep = .env",
+            "fgrep = .env",
+            "rg = .env",
+        ] {
+            assert_eq!(refused(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_measured_reader_given_a_private_path_is_refused_in_any_shape() {
+        for (command, name, reader) in [
+            ("grep = .env", ".env", "grep"),
+            ("/usr/bin/grep -n KEY .env.local", ".env.local", "grep"),
+            ("grep -e KEY -- .env", ".env", "grep"),
+            ("grep --regexp=KEY .env", ".env", "grep"),
+            ("grep -A 2 KEY .env", ".env", "grep"),
+            ("grep -f .env notes.txt", ".env", "grep"),
+            ("grep KEY < .env", ".env", "grep"),
+            ("< .env grep KEY", ".env", "grep"),
+            ("cat notes.txt | grep KEY ~/.aws/credentials", "~/.aws/credentials", "grep"),
+            ("dd if=.env of=copy", ".env", "dd"),
+            ("dd if=/home/u/.ssh/config of=x bs=1", "~/.ssh/config", "dd"),
+            ("tar cf copy.tar .env", ".env", "tar"),
+            ("tar -czf backup.tgz src .env.production", ".env.production", "tar"),
+            ("tar --file=.env -t", ".env", "tar"),
+            ("source .env", ".env", "source"),
+            (". ./.env", ".env", "."),
+            ("ln -s .env link.txt", ".env", "ln"),
+            ("ln -sf ../.env .env", ".env", "ln"),
+            ("ln --symbolic -t links/ .env", ".env", "ln"),
+            ("xxd .env", ".env", "xxd"),
+            ("less -R server.pem", "server.pem", "less"),
+        ] {
+            let why = refused(command).unwrap_or_else(|| panic!("passed: {command}"));
+            assert!(why.contains(&format!("(`{name}`) to `{reader}`")), "{command}: {why}");
+            assert!(why.contains("ask the user") && why.contains("not a file-access boundary"), "{why}");
+        }
+        // The user's four stated false refusals.
+        for command in ["grep -q KEY .env", "source .env && npm run dev", "ln -s ../.env .env", "tar xf release.tar .env"] {
+            assert!(refused(command).is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_reader_given_no_private_path_passes() {
+        for command in [
+            // grep's pattern is not a file it reads.
+            "grep .env .gitignore",
+            "grep -e .env -e secret .gitignore",
+            "grep -n --regexp .env .gitignore README.md",
+            "grep -rn API_KEY src",
+            // An output redirection writes, it does not read.
+            "grep KEY .env.example > .env",
+            "tar xf release.tar 2>&1 > .env",
+            "dd if=/dev/zero of=.env count=1",
+            // A hard link, and a symbolic link to another file named `.env`.
+            "ln .env hard.txt",
+            "ln -s .env.example .env",
+            "source venv/bin/activate",
+            "less README.md",
+            "xxd -l 16 build/app",
         ] {
             assert_eq!(refused(command), None, "{command}");
         }
@@ -578,12 +835,10 @@ mod tests {
 
     #[test]
     fn each_argument_is_kept_with_its_command() {
-        let r = read_command("FOO=1 /usr/bin/grep -n = .env | sort; dd if=.env of=x");
-        assert_eq!(
-            r.operands,
-            [("grep", "-n"), ("grep", "="), ("grep", ".env"), ("dd", "if=.env"), ("dd", "of=x")]
-                .map(|(c, w)| (c.to_string(), w.to_string()))
-        );
+        let r = read_command("FOO=1 /usr/bin/grep -n = .env 2>&1 | sort > out; < in dd if=.env of=x");
+        let strings = |v: &[&str]| v.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let command = |name: &str, args: &[&str], inputs: &[&str]| SimpleCommand { name: name.to_string(), args: strings(args), inputs: strings(inputs) };
+        assert_eq!(r.commands, [command("grep", &["-n", "=", ".env"], &[]), command("sort", &[], &[]), command("dd", &["if=.env", "of=x"], &["in"])]);
     }
 
     #[test]

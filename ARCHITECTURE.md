@@ -1879,12 +1879,21 @@ around (limits below). It applies from each participant's next spawn.
   loop or conditional keyword, a command that runs another (`eval`, `xargs`,
   `env`, `nohup`, …), `bash -c`, an interpreter's `-c`/`-e`, `-exec`, a
   function, an unclosed quote. A plainly written command is left to Claude
-  Code's own rule. It wrongly refuses `rm .env; echo rc=$?` and the like. It
-  is not a file-access boundary: a name built at run time, a glob, a folder
-  walk, a path an interpreter builds, the plain readers below, a Codex
-  participant, the `Monitor` tool, hooks and MCP servers pass it; it leans on
-  Claude Code's own check for plain commands, so a later Claude Code version
-  that analyses less reopens a gap until it is measured again.
+  Code's own rule, except a reading command that rule was measured to let
+  through (`READERS`, the user's pick of 2026-12-16): a private path given to
+  `grep` (its pattern excepted), to `dd` as `if=`, to `tar`, to `source` or
+  `.`, to `xxd` or `less`, or as the target of `ln -s`, as an argument or
+  through `<`, is refused in any shape. The list rests on the measurement in
+  Limits (2026-12-16, Claude Code 2.1.347, bypass mode) and is measured again
+  when that version changes. It wrongly refuses `rm .env; echo rc=$?`,
+  `grep -q KEY .env`, `source .env && npm run dev`, `ln -s ../.env .env`, any
+  `tar` naming `.env`, and the like. It is not a file-access boundary: a
+  recursive search over a folder (`grep -r KEY .`), a name built at run
+  time, a glob, a path an interpreter builds, a reader not on the list
+  (`egrep`, `fgrep`, `rg`, measured passing), a Codex participant, the
+  `Monitor` tool, hooks and MCP servers pass it; it leans on Claude Code's own
+  check for every other plain command, so a later Claude Code version that
+  analyses less reopens a gap until it is measured again.
 
 **What a refused worker sees.** The file tool: "File is in a directory that is
 denied by your permission settings."; a checked shell command: "Permission to
@@ -1911,11 +1920,17 @@ tell the worker to ask the user for what it needs.
   x.tar .env` then `tar xOf x.tar` printed it; `source .env` ran (it loads
   the file into that command's shell); `ln -s .env x` made the link (reading
   through it was refused). `cp` and `mv` with the file as the source,
-  `base64`, `sort`, `awk` and `sed` were refused. Other readers (`cut`, `nl`,
-  `od`, `xxd`, `strings`, `diff`, `cmp`, `less`) are untested.
+  `base64`, `sort`, `awk` and `sed` were refused. A second run the same way
+  (2026-12-16): `xxd .env` and `less .env` printed the file, and so did
+  `egrep`, `fgrep` and `rg` with the file as argument; `cut`, `nl`, `od`,
+  `strings`, `diff` and `cmp -l` were refused. The private-path check refuses
+  the first group of each run (`READERS`); `egrep`, `fgrep` and `rg` are not
+  on its list. Claude Code's own `Grep` tool was not offered in that build
+  ("No such tool available"), so it was not measured.
 - A Codex participant has no `Read(…)` rules, so its shell reads a private
-  file with a plain `cat`, as before C2a; the private-path check does not run
-  for it (it is defined by what Claude Code analyses).
+  file with a plain `cat`, as before C2a; the private-path check and its
+  readers do not run for it (they are defined by what Claude Code analyses),
+  until the OS sandbox (C2b).
 - The `SessionStart` step is measured for Bash commands; background tasks and
   `Monitor` are not measured. `BASH_ENV` was not exercised (the shell was zsh).
   A variable a command or a child shell creates is not touched. Windows hook

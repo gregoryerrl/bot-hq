@@ -75,17 +75,20 @@ fn the_tool_gate_hook_lints_first_and_still_passes_a_benign_command() {
 
 /// The private-path check (#217, option B): the executor's, the reviewer's
 /// and a native task's Bash hook refuse a private file named in a shape
-/// Claude Code does not analyse, with the reason on stderr and nothing on
-/// stdout, and pass a plainly written command silently.
+/// Claude Code does not analyse or given to a measured reading command
+/// (`grep`), with the reason on stderr and nothing on stdout, and pass a
+/// plainly written command silently.
 #[test]
 fn the_bash_hooks_refuse_a_private_path_only_in_an_unanalysable_shape() {
     for sub in ["tool-gate", "shell-lint", "private-path"] {
-        let (code, out, err) = hook(sub, "/bin/bash", "cat .env; echo rc=$?");
-        assert_eq!(code, 2, "{sub}: {err}");
-        assert_eq!(out, "", "{sub}");
-        assert!(err.contains("private file (`.env`)") && err.contains("ask the user"), "{sub}: {err}");
-        assert!(!err.contains("PARKED"), "{sub}: never routed to an approval: {err}");
-        for plain in ["cp .env.example .env", "rm .env", "test -f .env", "echo rc=$?"] {
+        for command in ["cat .env; echo rc=$?", "grep = .env"] {
+            let (code, out, err) = hook(sub, "/bin/bash", command);
+            assert_eq!(code, 2, "{sub}: {command}: {err}");
+            assert_eq!(out, "", "{sub}");
+            assert!(err.contains("private file (`.env`)") && err.contains("ask the user"), "{sub}: {err}");
+            assert!(!err.contains("PARKED"), "{sub}: never routed to an approval: {err}");
+        }
+        for plain in ["cp .env.example .env", "rm .env", "test -f .env", "echo rc=$?", "grep .env .gitignore"] {
             let (code, out, err) = hook(sub, "/bin/bash", plain);
             assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "{sub}: {plain}");
         }
