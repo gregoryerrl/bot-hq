@@ -45,6 +45,9 @@ const FIND_RUNNERS: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 #[derive(Debug, Default)]
 struct Reading {
     words: Vec<String>,
+    /// Each argument with the command word of its simple command (path
+    /// stripped): where a later list of reading commands would look.
+    operands: Vec<(String, String)>,
     shape: Option<&'static str>,
 }
 
@@ -91,6 +94,7 @@ fn read_command(command: &str) -> Reading {
                 *at_command = false;
             }
         } else if let Some(cmd) = command_word.as_deref() {
+            r.operands.push((cmd.to_string(), w.clone()));
             let flag = w.starts_with('-') && !w.starts_with("--");
             if SHELLS.contains(&cmd) && flag && w.contains('c') {
                 r.mark("a nested shell (`bash -c`)");
@@ -570,6 +574,16 @@ mod tests {
         assert!(why.is_some_and(|w| w.contains("~/.aws/credentials")));
         // The same relative path elsewhere is not a home credential.
         assert_eq!(private_path_refusal("cat .aws/credentials; echo $?", Some(Path::new("/work")), Some(Path::new("/home/u")), None), None);
+    }
+
+    #[test]
+    fn each_argument_is_kept_with_its_command() {
+        let r = read_command("FOO=1 /usr/bin/grep -n = .env | sort; dd if=.env of=x");
+        assert_eq!(
+            r.operands,
+            [("grep", "-n"), ("grep", "="), ("grep", ".env"), ("dd", "if=.env"), ("dd", "of=x")]
+                .map(|(c, w)| (c.to_string(), w.to_string()))
+        );
     }
 
     #[test]

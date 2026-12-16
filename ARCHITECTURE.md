@@ -1912,7 +1912,10 @@ tell the worker to ask the user for what it needs.
   the file into that command's shell); `ln -s .env x` made the link (reading
   through it was refused). `cp` and `mv` with the file as the source,
   `base64`, `sort`, `awk` and `sed` were refused. Other readers (`cut`, `nl`,
-  `od`, `xxd`, `strings`, `diff`, `cmp`, `less`) were not measured.
+  `od`, `xxd`, `strings`, `diff`, `cmp`, `less`) are untested.
+- A Codex participant has no `Read(…)` rules, so its shell reads a private
+  file with a plain `cat`, as before C2a; the private-path check does not run
+  for it (it is defined by what Claude Code analyses).
 - The `SessionStart` step is measured for Bash commands; background tasks and
   `Monitor` are not measured. `BASH_ENV` was not exercised (the shell was zsh).
   A variable a command or a child shell creates is not touched. Windows hook
