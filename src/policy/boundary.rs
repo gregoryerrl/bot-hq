@@ -73,7 +73,8 @@ pub const PRIVATE_IN_HOME: &[&str] = &[
 /// and their copies, the hook token, the backups, the restart records (which
 /// keep database copies) and the per-session policy snapshots. The worktrees
 /// stay readable: a participant works in one. Also the hooks' boundary probe
-/// and the app's signing key (C2b-2, `policy::hook_trust`): a sandbox that
+/// and the folder of the app's signing key, whole, so the temporary file a
+/// key is written through is denied too (C2b-2, `policy::hook_trust`): a sandbox that
 /// applies this list denies the probe, which is how a hook inside it knows
 /// where it runs. The probe's public partner, `hook-verify.pub`, stays
 /// readable on purpose.
@@ -83,7 +84,7 @@ pub const PRIVATE_IN_DATA: &[&str] = &[
     "*.db.*",
     "hook-token",
     "boundary-probe",
-    "hook-signing.key",
+    "hook-keys/**",
     "native/*.db",
     "native/*.db-*",
     "backups/**",

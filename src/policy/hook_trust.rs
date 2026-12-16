@@ -40,7 +40,12 @@ pub const PROBE_FILE: &str = "boundary-probe";
 /// What the probe holds. Fixed, so a hook can tell the app's probe from a
 /// file of the same name that holds anything else.
 pub const PROBE_CONTENTS: &[u8] = b"bot-hq boundary probe v1\n";
-/// The app's signing key (32 raw bytes, 0600), under `<data_dir>/.local`.
+/// The folder that holds the app's signing key, under `<data_dir>/.local`
+/// (0700). The whole folder is on the private list, so the key is never
+/// readable to a worker: not as the key, and not as the temporary file it is
+/// written through when it is made or rolled over.
+pub const SIGNING_KEY_DIR: &str = "hook-keys";
+/// The app's signing key (32 raw bytes, 0600), in [`SIGNING_KEY_DIR`].
 pub const SIGNING_KEY_FILE: &str = "hook-signing.key";
 /// The matching public key (64 hex characters and a newline), beside it.
 pub const VERIFY_KEY_FILE: &str = "hook-verify.pub";
@@ -57,8 +62,12 @@ pub fn probe_path(data_dir: &Path) -> PathBuf {
     local_dir(data_dir).join(PROBE_FILE)
 }
 
+pub fn signing_key_dir(data_dir: &Path) -> PathBuf {
+    local_dir(data_dir).join(SIGNING_KEY_DIR)
+}
+
 pub fn signing_key_path(data_dir: &Path) -> PathBuf {
-    local_dir(data_dir).join(SIGNING_KEY_FILE)
+    signing_key_dir(data_dir).join(SIGNING_KEY_FILE)
 }
 
 pub fn verify_key_path(data_dir: &Path) -> PathBuf {
@@ -130,9 +139,10 @@ fn libc_eperm() -> i32 {
     1
 }
 
-/// Write `bytes` to `path` all at once: a temporary file beside it, its mode
-/// set, synced, then renamed over the target. A reader sees the old file or
-/// the new one, never a part.
+/// Write `bytes` to `path` all at once: a temporary file beside it (so in the
+/// same folder, and under the same deny rule when the folder is private), its
+/// mode set, synced, then renamed over the target. A reader sees the old file
+/// or the new one, never a part.
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let dir = path.parent().ok_or_else(|| anyhow!("{} has no parent", path.display()))?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -200,6 +210,14 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 /// 32 bytes is replaced by a new pair (a rollover): hooks verifying against
 /// the old public key refuse until they read the new one.
 pub fn ensure_signing_key(data_dir: &Path) -> Result<SigningKey> {
+    let dir = signing_key_dir(data_dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("making {} private", dir.display()))?;
+    }
     let path = signing_key_path(data_dir);
     let existing = match open_regular(&path) {
         Ok(mut file) => {
@@ -399,6 +417,27 @@ mod tests {
             assert_eq!(mode(signing_key_path(d.path())), 0o600);
             assert_eq!(mode(verify_key_path(d.path())), 0o644);
         }
+        // The key, and every file written while making it, are inside the
+        // private folder; `.local` itself holds only the public half.
+        assert_eq!(signing_key_path(d.path()).parent().unwrap(), signing_key_dir(d.path()));
+        let in_local: Vec<String> = std::fs::read_dir(d.path().join(".local"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let mut in_local = in_local;
+        in_local.sort();
+        assert_eq!(in_local, [SIGNING_KEY_DIR, VERIFY_KEY_FILE]);
+        let in_keys: Vec<String> = std::fs::read_dir(signing_key_dir(d.path()))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(in_keys, [SIGNING_KEY_FILE]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(signing_key_dir(d.path())).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
         // A lost public half is written again from the key.
         std::fs::remove_file(verify_key_path(d.path())).unwrap();
         ensure_signing_key(d.path()).unwrap();
@@ -409,6 +448,27 @@ mod tests {
         let rolled = ensure_signing_key(d.path()).unwrap();
         assert_ne!(rolled.to_bytes(), first.to_bytes());
         assert_eq!(read_verify_key(d.path()).unwrap(), rolled.verifying_key());
+        let after: Vec<String> = std::fs::read_dir(signing_key_dir(d.path()))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(after, [SIGNING_KEY_FILE], "no staging file left after a rollover");
+    }
+
+    /// EYES `afbc0ee5`: the rules a participant is spawned with deny the
+    /// key's whole folder (so the file it is staged through on creation and
+    /// rollover) and the probe, and leave the public half readable.
+    #[test]
+    fn the_effective_deny_rules_cover_the_keys_folder_and_the_probe_only() {
+        let d = data();
+        ensure_signing_key(d.path()).unwrap();
+        let rules = crate::policy::boundary::read_deny_rules(Some(d.path()));
+        let rule = |p: PathBuf| format!("Read(/{})", p.display());
+        assert!(rules.contains(&rule(signing_key_dir(d.path()).join("**"))), "{rules:?}");
+        assert!(rules.contains(&rule(probe_path(d.path()))), "{rules:?}");
+        let public = verify_key_path(d.path()).display().to_string();
+        assert!(!rules.iter().any(|r| r.contains(&public)), "{rules:?}");
+        assert!(!rules.iter().any(|r| r.contains(SIGNING_KEY_FILE)), "only the folder rule names the key: {rules:?}");
     }
 
     #[test]
