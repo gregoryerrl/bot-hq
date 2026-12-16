@@ -1928,8 +1928,13 @@ tell the worker to ask the user for what it needs.
   `egrep`, `fgrep` and `rg` with the file as argument; `cut`, `nl`, `od`,
   `strings`, `diff` and `cmp -l` were refused. The private-path check refuses
   the first group of each run (`READERS`); `egrep`, `fgrep` and `rg` are not
-  on its list. Claude Code's own `Grep` tool was not offered in that build
-  ("No such tool available"), so it was not measured.
+  on its list. Claude Code's own `Grep` tool was not offered in that run
+  ("No such tool available"). In a classic Claude participant of the
+  installed build, under its read rules (Claude Code 2.1.347, the same date;
+  one canary, one session, the Driver's measurement), `Grep` with the
+  `.env` as its path was refused, `Grep` over the folder with a pattern the
+  canary matches found no files, and `Glob` `.env*` found none; the same tool
+  does search a hidden file no rule covers.
 - A Codex participant has no `Read(…)` rules, so its shell reads a private
   file with a plain `cat`, as before C2a; the private-path check and its
   readers do not run for it (they are defined by what Claude Code analyses),
