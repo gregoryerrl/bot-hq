@@ -28,6 +28,12 @@ impl App {
     /// `signing`: whether the app has its signing key (false: the key could
     /// not be set at launch).
     fn start_signing(signing: bool) -> Self {
+        Self::start_with(signing, false)
+    }
+
+    /// `file_db`: a database file, whose writer a test can hold (an
+    /// in-memory one otherwise).
+    fn start_with(signing: bool, file_db: bool) -> Self {
         let data = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(data.path().join(".local")).unwrap();
         std::fs::create_dir_all(data.path().join("config")).unwrap();
@@ -40,7 +46,12 @@ impl App {
         let dir = data.path().to_path_buf();
         let (bridge, server) = rt.block_on(async move {
             let bridge = SignalingBridge::new_with(None, Some(dir.clone()));
-            let storage = crate::storage::Storage::memory().await.unwrap();
+            let storage = if file_db {
+                std::fs::create_dir_all(dir.join("db")).unwrap();
+                crate::storage::Storage::file_for_test(&dir.join("db")).await
+            } else {
+                crate::storage::Storage::memory().await.unwrap()
+            };
             storage.create_session("s1", "t", None).await.unwrap();
             storage.create_session("s2", "t", None).await.unwrap();
             bridge.set_storage(storage).await;
@@ -489,6 +500,15 @@ fn a_strict_push_is_refused_before_any_card_without_a_clean_session_and_a_ticket
 impl App {
     /// The signed push route asked directly, with `ticket` and `extra` fields.
     fn ask_push(&self, ticket: &str, extra: serde_json::Value) -> Result<(), HookRefusal> {
+        let ask = self.spawn_push(ticket, extra);
+        self.rt
+            .block_on(async move { tokio::time::timeout(Duration::from_secs(5), ask).await })
+            .expect("the push route answered at once")
+            .unwrap()
+    }
+
+    /// The signed push route asked on the app's runtime: its task.
+    fn spawn_push(&self, ticket: &str, extra: serde_json::Value) -> tokio::task::JoinHandle<Result<(), HookRefusal>> {
         let mut body = serde_json::json!({
             "session_id": "s1",
             "agent": "hands",
@@ -501,13 +521,17 @@ impl App {
         }
         let bridge = Arc::clone(&self.bridge);
         let ticket = ticket.to_string();
-        self.rt.block_on(async move {
+        self.rt.spawn(async move {
             let bytes = serde_json::to_vec(&body).unwrap();
-            tokio::time::timeout(Duration::from_secs(5), bridge.hook_answer(PRE_PUSH_ENDPOINT, Some(&ticket), &bytes))
-                .await
-                .expect("the push route answered at once")
-                .map(|_| ())
+            bridge.hook_answer(PRE_PUSH_ENDPOINT, Some(&ticket), &bytes).await.map(|_| ())
         })
+    }
+
+    /// Hold the database writer (a file database) until the returned
+    /// transaction is committed.
+    fn hold_writer(&self) -> sqlx::Transaction<'static, sqlx::Sqlite> {
+        let bridge = Arc::clone(&self.bridge);
+        self.rt.block_on(async move { bridge.storage_handle().await.unwrap().hold_writer().await })
     }
 
     /// Wait up to 5 s for the tray to hold no open card.
@@ -582,6 +606,92 @@ fn a_strict_push_card_is_withdrawn_when_the_hook_stops_waiting() {
     card.expect("the push parked a card");
     assert_eq!(hook.join().unwrap(), 1, "no decision within the bound");
     assert!(app.cards_drain(), "the card was withdrawn");
+}
+
+/// A strict push admitted with a current ticket, then kept waiting for the
+/// database writer while its participant is replaced, writes no card and
+/// supersedes nothing: the ticket is checked under the writer, at the same
+/// write that would retire the same participant's pending push card.
+#[test]
+fn a_strict_push_retired_behind_the_writer_parks_nothing_and_supersedes_nothing() {
+    let app = App::start_with(true, true);
+    app.set_policy("push_gate: ask\n");
+    // The same participant's pending push card, as its new runtime's
+    // lenient hook parks it (same question: no branch label).
+    let bridge = Arc::clone(&app.bridge);
+    let kept = app.rt.spawn(async move {
+        bridge
+            .request_gate_decision(
+                "s1".into(),
+                "hands".into(),
+                "Allow `git push` in this session's repo?".into(),
+                vec!["Approve".into(), "Reject".into()],
+                crate::signaling::ApprovalContext {
+                    kind: crate::policy::ViolationKind::PushGate,
+                    action: crate::policy::push_gate_action(None),
+                    detail: None,
+                    command: None,
+                },
+            )
+            .await
+    });
+    let mut kept_card = None;
+    for _ in 0..100 {
+        let bridge = Arc::clone(&app.bridge);
+        if let Some(row) = app.rt.block_on(async move { bridge.list_pending_tray_open().await.unwrap() }).first() {
+            kept_card = Some(row.choice_id.clone());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let kept_card = kept_card.expect("the kept card was parked");
+
+    let writer = app.hold_writer();
+    let old = app.spawn_push(&hook_ticket_for(SECRET), serde_json::json!({}));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!old.is_finished(), "admitted, it waits for the writer");
+    app.bridge.register_mcp_token("s1", "hands", "mcp-secret-s1-replacement");
+    app.rt.block_on(writer.commit()).unwrap();
+    let refused = app.rt.block_on(async move { tokio::time::timeout(Duration::from_secs(5), old).await }).unwrap().unwrap();
+    assert!(refused.is_err(), "{refused:?}");
+
+    let bridge = Arc::clone(&app.bridge);
+    let card = kept_card.clone();
+    assert!(app.rt.block_on(async move { bridge.has_pending_choice(&card).await }), "the kept card was not superseded");
+    let open = {
+        let bridge = Arc::clone(&app.bridge);
+        app.rt.block_on(async move { bridge.list_pending_tray_open().await.unwrap() })
+    };
+    assert_eq!(open.iter().map(|r| r.choice_id.as_str()).collect::<Vec<_>>(), [kept_card.as_str()]);
+    assert!(!kept.is_finished(), "the kept card still waits for its decision");
+}
+
+/// A strict push whose wait is dropped before its card exists in the tray
+/// (here while its write waits for the database writer) leaves nothing
+/// parked: the withdrawal is armed before the in-memory park.
+#[test]
+fn a_strict_push_dropped_before_its_card_was_written_leaves_nothing_parked() {
+    let app = App::start_with(true, true);
+    app.set_policy("push_gate: ask\n");
+    let writer = app.hold_writer();
+    let ask = app.spawn_push(&hook_ticket_for(SECRET), serde_json::json!({}));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!ask.is_finished(), "admitted, it waits for the writer");
+    let in_memory = |app: &App| {
+        let bridge = Arc::clone(&app.bridge);
+        app.rt.block_on(async move { bridge.pending_choice_count().await })
+    };
+    assert_eq!(in_memory(&app), 1, "parked in memory, not yet written");
+    ask.abort();
+    app.rt.block_on(writer.commit()).unwrap();
+    for _ in 0..100 {
+        if in_memory(&app) == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(in_memory(&app), 0, "the in-memory park was withdrawn");
+    assert_eq!(app.open_cards(), 0, "no card in the tray");
 }
 
 /// A person's commit with the app closed and the probe readable: today's

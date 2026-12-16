@@ -44,6 +44,13 @@ impl CommitFence {
         holds
     }
 
+    /// This fence and `also`: a write holds only while both do (checked
+    /// under the writer together). Shares the refusal record.
+    pub fn also(self, also: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        let holds = self.holds;
+        Self { holds: std::sync::Arc::new(move || holds() && also()), refused: self.refused }
+    }
+
     /// Did a write under this fence meet it fallen?
     pub fn was_refused(&self) -> bool {
         self.refused.load(std::sync::atomic::Ordering::SeqCst)
@@ -75,6 +82,13 @@ pub fn with_commit_fence<F: std::future::Future>(
 ) -> tokio::task::futures::TaskLocalFuture<Option<CommitFence>, F> {
     let fence = fence.or_else(|| COMMIT_FENCE.try_with(|outer| outer.clone()).ok().flatten());
     COMMIT_FENCE.scope(fence, f)
+}
+
+/// Run `f` under no fence at all, whatever this task runs under: for the
+/// cleanup of what a fenced action itself left (a card it withdraws once
+/// its fence fell), which must never be refused by that fence.
+pub fn without_commit_fence<F: std::future::Future>(f: F) -> tokio::task::futures::TaskLocalFuture<Option<CommitFence>, F> {
+    COMMIT_FENCE.scope(None, f)
 }
 
 /// Does this task's fence (if any) still hold?

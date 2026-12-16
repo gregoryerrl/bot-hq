@@ -32,7 +32,8 @@ pub use control_watches::{condition_event_owner, condition_event_ref, condition_
 mod codex_hook_trust;
 mod commit_fence;
 pub use commit_fence::{
-    commit_fence_holds, current_commit_fence, is_fenced_out, with_commit_fence, CommitFence, COMMIT_FENCE_REFUSAL,
+    commit_fence_holds, current_commit_fence, is_fenced_out, with_commit_fence, without_commit_fence, CommitFence,
+    COMMIT_FENCE_REFUSAL,
 };
 mod control_events;
 mod control_watches;

@@ -394,7 +394,7 @@ pub(crate) async fn pre_push_reply(bridge: &SignalingBridge, v: &serde_json::Val
 pub(crate) async fn pre_push_reply_for(
     bridge: &SignalingBridge,
     v: &serde_json::Value,
-    still_valid: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    still_valid: Option<crate::signaling::bridge::StillValid>,
 ) -> (StatusCode, String) {
     let reply = |status: StatusCode, text: &str| (status, text.to_string());
     let Some(session_id) = v.get("session_id").and_then(|s| s.as_str()) else {
@@ -467,7 +467,7 @@ pub(crate) async fn pre_push_reply_for(
     // sha-pinned to what git reported, over the remote name. None when the
     // push cannot be rebuilt faithfully (an old hook body forwards no remote;
     // a delete) — then a late approve simply runs nothing, as before.
-    let command = match still_valid {
+    let command = match &still_valid {
         Some(_) => None,
         None => remote.and_then(|r| crate::policy::push_rerun_command(r, &updates)),
     };

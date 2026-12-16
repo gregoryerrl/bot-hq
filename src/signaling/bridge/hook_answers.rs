@@ -131,9 +131,15 @@ impl SignalingBridge {
                 request["session_id"] = json!(ask.session_id);
                 request["agent"] = json!(ask.agent);
                 request["nonce"] = serde_json::Value::Null;
-                let still_valid = || self.hook_ticket_matches(&ask.session_id, &ask.agent, Some(ticket));
+                let still_valid: super::StillValid = {
+                    let (me, session_id, agent, ticket) =
+                        (self.me.clone(), ask.session_id.clone(), ask.agent.clone(), ticket.to_string());
+                    std::sync::Arc::new(move || {
+                        me.upgrade().is_some_and(|bridge| bridge.hook_ticket_matches(&session_id, &agent, Some(&ticket)))
+                    })
+                };
                 let (status, text) =
-                    crate::signaling::server::pre_push_reply_for(self, &request, Some(&still_valid)).await;
+                    crate::signaling::server::pre_push_reply_for(self, &request, Some(still_valid)).await;
                 if status != hyper::StatusCode::OK {
                     return Err(HookRefusal::Status(status.as_u16(), text));
                 }

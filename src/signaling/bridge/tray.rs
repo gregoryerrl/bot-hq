@@ -45,6 +45,9 @@ enum Asked {
 /// checks that its asker is still current.
 pub(crate) const GATE_FENCE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// A fenced gate's test of its asker: true while the asker is current.
+pub(crate) type StillValid = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Withdraws a fenced gate's card when its waiting future is dropped before
 /// a decision (the asker went away). Cleared once the wait ends on its own.
 struct WithdrawOnDrop {
@@ -582,6 +585,12 @@ impl SignalingBridge {
         self.pending.lock().await.contains_key(choice_id)
     }
 
+    /// How many choices are parked in memory. (Tests outside the bridge.)
+    #[cfg(test)]
+    pub(crate) async fn pending_choice_count(&self) -> usize {
+        self.pending.lock().await.len()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn ask_user_choice_inner(
         &self,
@@ -628,11 +637,18 @@ impl SignalingBridge {
     }
 
     /// [`Self::request_gate_decision`] for an asker that can be retired while
-    /// its card waits (a strict git hook's ticket, #217 C2b-2d): `still_valid`
-    /// is checked as soon as the card is parked and every
-    /// [`GATE_FENCE_EVERY`] after. When it fails, or when the waiting call is
-    /// dropped (the hook went away), the card is withdrawn, so it never
-    /// stays actionable for an asker that is gone; the call answers an error.
+    /// its card waits (a strict git hook's ticket, #217 C2b-2d).
+    ///
+    /// - `still_valid` joins the fence this task runs under (a Pause's), and
+    ///   both are checked under the database writer at the card's write — the
+    ///   same write that retires a card it supersedes. A retired asker
+    ///   therefore writes no card and supersedes nothing.
+    /// - The withdrawal is armed before the card is parked in memory: a wait
+    ///   dropped at any point after (the hook went away) withdraws it.
+    /// - Once parked, `still_valid` is checked at once and every
+    ///   [`GATE_FENCE_EVERY`]; a failed check withdraws the card.
+    ///
+    /// The call answers an error in each of those cases.
     pub(crate) async fn request_gate_decision_while(
         &self,
         session_id: String,
@@ -640,18 +656,31 @@ impl SignalingBridge {
         question: String,
         options: Vec<String>,
         ctx: ApprovalContext,
-        still_valid: &(dyn Fn() -> bool + Send + Sync),
+        still_valid: StillValid,
     ) -> Result<GateDecision> {
-        let superseded = self
-            .auto_supersede_prior_pending(&session_id, &agent, &question)
-            .await;
-        match self
-            .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true, Some(still_valid))
-            .await?
-        {
-            Asked::Decided(decision) => Ok(decision),
-            Asked::Parked(_) => Err(anyhow::anyhow!("a blocking gate was parked without a decision")),
+        if !still_valid() {
+            anyhow::bail!("the asker was retired before its card was parked");
         }
+        let claim = {
+            let still_valid = still_valid.clone();
+            match crate::storage::current_commit_fence() {
+                Some(outer) => outer.also(move || still_valid()),
+                None => crate::storage::CommitFence::new(move || still_valid()),
+            }
+        };
+        crate::storage::with_commit_fence(Some(claim), async move {
+            let superseded = self
+                .auto_supersede_prior_pending(&session_id, &agent, &question)
+                .await;
+            match self
+                .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true, Some(still_valid))
+                .await?
+            {
+                Asked::Decided(decision) => Ok(decision),
+                Asked::Parked(_) => Err(anyhow::anyhow!("a blocking gate was parked without a decision")),
+            }
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -677,7 +706,7 @@ impl SignalingBridge {
         // A blocking park's asker that can be retired while it waits
         // ([`Self::request_gate_decision_while`]): the card is withdrawn when
         // this fails or the wait is dropped. None for every other park.
-        fence: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        fence: Option<StillValid>,
     ) -> Result<Asked> {
         // **F10: the question and its options are redacted ONCE, here** — every
         // park goes through this function (questions, requests, gates,
@@ -692,6 +721,15 @@ impl SignalingBridge {
             .map(crate::policy::secret_scan::redact_string)
             .collect();
         let choice_id = Uuid::new_v4().to_string();
+        // A fenced park's withdrawal, armed before anything of the card
+        // exists: this future dropped at any await below (the asker went
+        // away) withdraws whatever of it was parked — the in-memory park, the
+        // row, the ring latch. Cleared only by a decision or an explicit
+        // withdrawal.
+        let mut withdraw_guard = WithdrawOnDrop {
+            bridge: self.me.clone(),
+            choice_id: fence.as_ref().map(|_| choice_id.clone()),
+        };
         // Persist the command for an action_gate (ToolBlocklist) approval so it
         // can still execute on approve after the in-memory oneshot is gone
         // (client timeout / restart). Extracted before `approval` moves into
@@ -823,19 +861,21 @@ impl SignalingBridge {
         let decision = match fence {
             None => rx.await.map_err(|_| canceled())?,
             Some(still_valid) => {
-                // Withdrawn on every way out but a decision: a failed fence
-                // below, or this future dropped by a caller that went away.
-                let mut guard = WithdrawOnDrop { bridge: self.me.clone(), choice_id: Some(choice_id.clone()) };
+                // Withdrawn on every way out but a decision: a failed check
+                // below, or this future dropped by a caller that went away
+                // (`withdraw_guard`, armed before the park).
                 let mut rx = rx;
                 loop {
                     if !still_valid() {
-                        guard.choice_id = None;
-                        self.withdraw_question_for(&choice_id, None).await;
+                        // Unfenced: the fence this park ran under has fallen
+                        // with the asker, and must not refuse its cleanup.
+                        crate::storage::without_commit_fence(self.withdraw_question_for(&choice_id, None)).await;
+                        withdraw_guard.choice_id = None;
                         return Err(anyhow::anyhow!("the asker was retired while its card waited; the card was withdrawn"));
                     }
                     tokio::select! {
                         picked = &mut rx => {
-                            guard.choice_id = None;
+                            withdraw_guard.choice_id = None;
                             break picked.map_err(|_| canceled())?;
                         }
                         _ = tokio::time::sleep(GATE_FENCE_EVERY) => {}

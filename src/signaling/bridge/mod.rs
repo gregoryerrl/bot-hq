@@ -80,6 +80,7 @@ pub(crate) use session_docs::{
 mod tray;
 mod turn_digest;
 pub use tray::{gate_age_secs, is_scheduled, temporary_halt_is, HaltWakeOutcome, Withdrawal, STALE_GATE_MAX_AGE_SECS};
+pub(crate) use tray::StillValid;
 mod util;
 
 /// What `queue_close_card` did with an agent's close (feedback #73 (2)).
