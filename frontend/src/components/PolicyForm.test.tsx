@@ -15,6 +15,16 @@ describe("PolicyForm", () => {
     expect(screen.getByText("Round cap (laps)")).toBeInTheDocument();
   });
 
+  // #217 C2b-1: the sandbox is read-only here — shown, never edited.
+  it("shows the sandbox as off unless the policy says on, with no control", () => {
+    const { rerender } = render(<PolicyForm value={EMPTY} onChange={() => {}} />);
+    expect(screen.getByText("Claude Code sandbox")).toBeInTheDocument();
+    expect(screen.getByTestId("policy-sandbox")).toHaveTextContent("Off");
+    rerender(<PolicyForm value={{ sandbox: "on" }} onChange={() => {}} />);
+    expect(screen.getByTestId("policy-sandbox")).toHaveTextContent("On");
+    expect(screen.getByTestId("policy-sandbox").tagName).toBe("SPAN");
+  });
+
   it("defaults the toggles to auto / allowed when the policy is empty", () => {
     render(<PolicyForm value={EMPTY} onChange={() => {}} />);
     // Active toggle carries the tone class; assert via aria — simplest is the

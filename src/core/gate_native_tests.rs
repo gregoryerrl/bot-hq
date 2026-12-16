@@ -191,7 +191,7 @@ async fn codex_probe(f: &Fixture, brief: &str, trace: &mut Trace, pause: bool) -
             working_dir:Some(f._temp.path().into()),claude_bin:None,resume_session_id:None,
             data_dir:f._temp.path().join("data"),capabilities:crate::agents::ResolvedCapabilities::Known(
                 crate::agents::CapabilitySet::from_slugs(&["read_channel"])),
-            overrides:Default::default(),blank_cli_attribution:true,account_dir:Some(home.clone()),
+            overrides:Default::default(),blank_cli_attribution:true,sandbox:false,account_dir:Some(home.clone()),
             account_email:None,account_org:None,codex:Some(codex.clone()),forwarded_mcp:Vec::new(),
         };
         crate::agents::codex::spawn::build_codex_command(&cfg,&codex)

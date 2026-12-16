@@ -118,7 +118,7 @@ pub fn purge_session_policies_except(data_dir: &Path, keep: &std::collections::H
 mod tests {
     use super::*;
     use crate::policy::tool_gate::{GateMode, GatedKeyword};
-    use crate::policy::{ForcePushMode, Policy, PushGateMode};
+    use crate::policy::{ForcePushMode, Policy, PushGateMode, SandboxMode};
     use tempfile::tempdir;
 
     fn sample() -> SessionPolicy {
@@ -129,6 +129,8 @@ mod tests {
                 forbidden_in_content: vec!["Acme-Trailer".into()],
                 push_gate: PushGateMode::Ask,
                 force_push: ForcePushMode::Blocked,
+                // Non-default, so the round-trip below carries it.
+                sandbox: SandboxMode::On,
                 per_action_approval: vec!["terraform apply".into()],
                 production_reads: vec!["gcloud logging read".into()],
                 staging_reads: vec!["psql -h staging-".into()],

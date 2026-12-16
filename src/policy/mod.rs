@@ -82,6 +82,14 @@ pub struct Policy {
     #[serde(default)]
     pub force_push: ForcePushMode,
 
+    /// Claude Code's OS sandbox for this project's participants (#217 C2b).
+    /// `off` (the default) leaves every spawn as it was. `on` is a choice the
+    /// user makes per project after the measured breakage; like the gates
+    /// above, a tier can turn it on but never back off for the tiers below.
+    /// An unknown value fails the policy's parse, as `push_gate` does.
+    #[serde(default)]
+    pub sandbox: SandboxMode,
+
     /// Bash commands that always require approval — `request_approval`
     /// kind="per_action", every invocation.
     #[serde(default)]
@@ -257,6 +265,17 @@ pub enum ForcePushMode {
     /// blocking by writing `force_push: blocked` in policy.yaml.
     #[default]
     Allowed,
+}
+
+/// Claude Code's OS sandbox (#217 C2b).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    /// No sandbox: spawns are as they were before C2b.
+    #[default]
+    Off,
+    /// Participants run inside Claude Code's sandbox.
+    On,
 }
 
 /// The marker a co-author trailer opens with, as the claude CLI writes it.
@@ -564,6 +583,7 @@ pub(crate) const POLICY_KNOWN_KEYS: &[&str] = &[
     "forbidden_in_content",
     "push_gate",
     "force_push",
+    "sandbox",
     "per_action_approval",
     "production_reads",
     "staging_reads",
@@ -581,6 +601,7 @@ pub(crate) const SESSION_POLICY_KNOWN_KEYS: &[&str] = &[
     "forbidden_in_content",
     "push_gate",
     "force_push",
+    "sandbox",
     "per_action_approval",
     "production_reads",
     "staging_reads",
@@ -832,6 +853,11 @@ fn merge(base: Policy, overlay: Option<Policy>) -> Policy {
         } else {
             o.force_push
         },
+        sandbox: if matches!(o.sandbox, SandboxMode::Off) {
+            base.sandbox
+        } else {
+            o.sandbox
+        },
         per_action_approval: if o.per_action_approval.is_empty() {
             base.per_action_approval
         } else {
@@ -1005,6 +1031,25 @@ mod tests {
         let p = Policy::resolve(dir.path(), Some("foo"), None).unwrap();
         // overlay replaces (not merges): only project list wins
         assert_eq!(p.forbidden_in_commits, vec!["bot-hq", "hands"]);
+    }
+
+    #[test]
+    fn the_sandbox_is_off_unless_a_tier_turns_it_on() {
+        let dir = tempdir().unwrap();
+        assert_eq!(Policy::resolve(dir.path(), Some("foo"), None).unwrap().sandbox, SandboxMode::Off);
+        // A project turns it on; a general `off` does not undo that.
+        write(&general_policy_path(dir.path()), "sandbox: off\n");
+        write(&dir.path().join("library/projects/foo/policy.yaml"), "sandbox: on\n");
+        assert_eq!(Policy::resolve(dir.path(), Some("foo"), None).unwrap().sandbox, SandboxMode::On);
+        assert_eq!(Policy::resolve(dir.path(), Some("bar"), None).unwrap().sandbox, SandboxMode::Off);
+        // General on reaches every project; a project's `off` cannot loosen it.
+        write(&general_policy_path(dir.path()), "sandbox: on\n");
+        write(&dir.path().join("library/projects/foo/policy.yaml"), "sandbox: off\n");
+        assert_eq!(Policy::resolve(dir.path(), Some("foo"), None).unwrap().sandbox, SandboxMode::On);
+        // An unknown value is refused, never read as off.
+        write(&dir.path().join("library/projects/foo/policy.yaml"), "sandbox: yes\n");
+        assert!(Policy::resolve(dir.path(), Some("foo"), None).is_err());
+        assert!(check_unknown_policy_keys(Path::new("policy.yaml"), "sandbox: on\n", POLICY_KNOWN_KEYS).is_empty());
     }
 
     #[test]

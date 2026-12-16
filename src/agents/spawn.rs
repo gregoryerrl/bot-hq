@@ -711,6 +711,9 @@ pub struct SpawnConfig {
     /// agent to write a commit the `commit-msg` hook refuses. `false` leaves
     /// the CLI's default alone.
     pub blank_cli_attribution: bool,
+    /// The session's resolved `sandbox` policy (#217 C2b). Carried only: no
+    /// spawn reads it before C2b-3, so `true` changes nothing yet.
+    pub sandbox: bool,
     /// The user MCP servers this participant's mcp-config forwards, by name —
     /// the keys of the map `core::session::user_mcp_servers_for_agent` chose,
     /// after the capability and the role's overrides (feedback #141). Only the
@@ -2824,6 +2827,7 @@ mod tests {
             ),
             overrides: crate::claude_config::AgentOverride::default(),
             blank_cli_attribution: false,
+            sandbox: false,
             account_dir: None,
             account_email: None,
             account_org: None,

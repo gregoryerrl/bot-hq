@@ -3439,6 +3439,14 @@ push_gate?: PushGateMode;
  */
 force_push?: ForcePushMode; 
 /**
+ * Claude Code's OS sandbox for this project's participants (#217 C2b).
+ * `off` (the default) leaves every spawn as it was. `on` is a choice the
+ * user makes per project after the measured breakage; like the gates
+ * above, a tier can turn it on but never back off for the tiers below.
+ * An unknown value fails the policy's parse, as `push_gate` does.
+ */
+sandbox?: SandboxMode; 
+/**
  * Bash commands that always require approval — `request_approval`
  * kind="per_action", every invocation.
  */
@@ -3851,6 +3859,18 @@ runtime: string;
  * Code run.
  */
 codex?: CodexRunView | null }
+/**
+ * Claude Code's OS sandbox (#217 C2b).
+ */
+export type SandboxMode = 
+/**
+ * No sandbox: spawns are as they were before C2b.
+ */
+"off" | 
+/**
+ * Participants run inside Claude Code's sandbox.
+ */
+"on"
 /**
  * What a Save did.
  */

@@ -2574,13 +2574,17 @@ async fn build_participant_spawn(
     // the `commit-msg` hook would refuse the very commit the CLI asked for, so
     // the CLI's attribution is blanked at spawn (feedback #90). A policy that
     // cannot be read leaves the CLI's default alone — the hook still enforces.
-    let blank_cli_attribution = match bridge.resolve_policy_for(session_id).await {
+    let resolved_policy = bridge.resolve_policy_for(session_id).await;
+    let blank_cli_attribution = match &resolved_policy {
         Ok(policy) => policy.forbids_cli_attribution(),
         Err(e) => {
             warn!(participant = %p.slug, ?e, "resolving the policy for the CLI attribution setting failed");
             false
         }
     };
+    // The project's choice of Claude Code's sandbox (#217 C2b). A policy that
+    // cannot be read leaves it off, as every other spawn setting of the policy.
+    let sandbox = matches!(&resolved_policy, Ok(policy) if policy.sandbox == crate::policy::SandboxMode::On);
     // The file the post-compaction hook prints (`agents::handoff`), rendered
     // from the participant's handoff doc as it stands — so it exists from the
     // first spawn (as the "no handoff doc" text) and again after a relaunch.
@@ -2649,6 +2653,7 @@ async fn build_participant_spawn(
         capabilities,
         overrides,
         blank_cli_attribution,
+        sandbox,
         account_dir: account.account_dir(),
         account_email: account.email.clone(),
         account_org: account.org.clone(),
@@ -5020,6 +5025,55 @@ mod tests {
         let words = crate::agents::handoff::user_words_path(handoffs.path(), "s1").unwrap();
         let text = std::fs::read_to_string(&words).expect("the user-words file after the spawn config");
         assert_eq!(crate::agents::handoff::parse_user_words_file(&text)[0].text, "keep gating reads");
+    }
+
+    /// The wire for #217 C2b-1: the session's resolved `sandbox` reaches the
+    /// spawn config of every participant; no policy, `off` or an unreadable
+    /// policy leaves it false. Deleting the read in `participant_spawn_config`
+    /// must turn this red.
+    #[tokio::test]
+    async fn the_sessions_sandbox_policy_reaches_the_spawn_config() {
+        for (yaml, expect) in [
+            (Some("sandbox: on\n"), true),
+            (Some("sandbox: off\n"), false),
+            (Some("sandbox: [\n"), false),
+            (None, false),
+        ] {
+            let s = Storage::memory().await.unwrap();
+            s.create_session("s1", "t", None).await.unwrap();
+            s.ensure_session_roster("s1", crate::storage::MAX_SESSION_PARTICIPANTS).await.unwrap();
+            let data_dir = TempDir::new().unwrap();
+            let paths = Paths::for_data_dir(data_dir.path().to_path_buf());
+            if let Some(yaml) = yaml {
+                let path = crate::policy::general_policy_path(data_dir.path());
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, yaml).unwrap();
+            }
+            let mcp_temp = TempDir::new().unwrap();
+            let roster = s.participants_for_session("s1").await.unwrap();
+            let bridge = SignalingBridge::new_with(None, Some(data_dir.path().to_path_buf()));
+            bridge.set_storage(s.clone()).await;
+            for slug in ["hands", "eyes"] {
+                let me = roster.iter().find(|p| p.slug == slug).expect("in the roster").clone();
+                let cfg = participant_spawn_config(
+                    &s,
+                    &me,
+                    resolve_participant_config(&s, &me).await,
+                    &paths,
+                    &None,
+                    "prompt".to_string(),
+                    "127.0.0.1:1".parse().unwrap(),
+                    mcp_temp.path(),
+                    None,
+                    &bridge,
+                    &*no_auth_probe(),
+                    &*no_codex_probe(),
+                )
+                .await
+                .expect("spawn config");
+                assert_eq!(cfg.sandbox, expect, "{slug}, policy {yaml:?}");
+            }
+        }
     }
 
     /// The wire for feedback #90: the session's RESOLVED policy decides whether

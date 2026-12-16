@@ -61,6 +61,15 @@ export function PolicyForm({
       </div>
 
       <Field
+        label="Claude Code sandbox"
+        hint="Set only in the policy file (sandbox: on). Off leaves every participant's spawn as it was."
+      >
+        <span data-testid="policy-sandbox" className="font-body-md text-body-md text-on-surface">
+          {value.sandbox === "on" ? "On" : "Off"}
+        </span>
+      </Field>
+
+      <Field
         label="Per-action approval"
         hint="Bash command prefixes the agent is told to request_approval for on every invocation — described to the agent, not mechanically enforced (the Tool Gate is the enforced list)."
       >

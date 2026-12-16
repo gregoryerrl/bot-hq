@@ -354,6 +354,8 @@ mod tests {
             forbidden_in_content: vec!["Acme-Trailer".into()],
             push_gate: PushGateMode::Ask,
             force_push: ForcePushMode::Blocked,
+            // Non-default, so the file round-trips below cover it.
+            sandbox: crate::policy::SandboxMode::On,
             per_action_approval: vec!["terraform apply".into()],
             production_reads: vec!["gcloud logging read".into()],
             staging_reads: vec!["psql -h staging-".into()],

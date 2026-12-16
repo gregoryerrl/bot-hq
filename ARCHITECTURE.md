@@ -1635,7 +1635,10 @@ forgets to call the MCP tool.
 
 Fields (`policy/mod.rs::Policy`): `push_gate` (scalar `auto`|`ask`),
 `force_push` (scalar `blocked`|`allowed`), `per_action_approval`,
-`branch_pattern`, `forbidden_in_commits`, `commit_style`, `round_cap`.
+`branch_pattern`, `forbidden_in_commits`, `commit_style`, `round_cap`,
+`sandbox` (scalar `off`|`on`, default `off`: Claude Code's sandbox for a
+project's participants, #217 C2b; a tier can turn it on, never back off;
+carried into the spawn config and read by no spawn yet).
 (push_gate/force_push are per-tier toggles inherited
 general→project→session; there are no per-branch "remembered approvals"
 or agent-side grants.) `tool_blocklist` is RETIRED — superseded by the
