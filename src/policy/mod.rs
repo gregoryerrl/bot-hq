@@ -37,6 +37,7 @@ pub mod private_path;
 pub mod prod_read_setup;
 pub mod read_only_rules;
 pub mod sandbox_choice;
+pub mod sandbox_settings;
 pub mod secret_scan;
 pub mod session_policy;
 pub mod shell_lint;
