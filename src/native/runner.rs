@@ -896,24 +896,35 @@ pub(crate) fn own_worktree(checkout: &Path, name: &str) -> PathBuf {
 }
 
 /// Where a run's session wakes, when that is the run's own worktree (#217
-/// C2b-4): the folder the run's folder's list shows the session in, or, with
-/// no such row, the one recorded when the list showed it there
-/// ([`own_worktree_seen`]). An Err when neither says, or when what says is
-/// not the run's own worktree (the checkout itself, another worktree, a
-/// folder that is gone): a sandbox prepared for one place is not one for
-/// another, so an opted-in wake is then refused.
+/// C2b-4): the folder the run's folder's list shows the session in. An Err —
+/// and an opted-in wake is refused, since a sandbox prepared for one place is
+/// not one for another — when the list has no row for the session, or a row
+/// without a folder (the record of where it was seen once is no evidence of
+/// where it wakes now); when the shown folder, or the one recorded, is not
+/// the run's own worktree (the checkout itself, another worktree, a folder
+/// that is gone); and when the own worktree is not a plain folder reached
+/// without a link from the checkout: a link put at that place leads
+/// elsewhere, whatever the two paths resolve to.
 fn wake_place(listed: &Lists, run: &Run, session: &str, checkout: &Path) -> std::result::Result<PathBuf, String> {
-    let shown = listed.in_folder(run.folder()).and_then(|local| registry::row_of(local, session)).and_then(|row| row.cwd.clone());
-    let place = match (shown, run.own_worktree.as_deref()) {
-        (Some(cwd), _) => PathBuf::from(cwd),
-        (None, Some(recorded)) => PathBuf::from(recorded),
-        (None, None) => return Err("where the session wakes is neither shown by Claude Code's list nor recorded".into()),
+    let row = listed.in_folder(run.folder()).and_then(|local| registry::row_of(local, session));
+    let shown = match row {
+        None => return Err("Claude Code's list does not show the session, so where it wakes is not known".into()),
+        Some(row) => row.cwd.as_deref().ok_or("Claude Code's list shows the session without its folder, so where it wakes is not known")?,
     };
-    let own = own_worktree(checkout, &run.name);
-    match (place.canonicalize(), own.canonicalize()) {
-        (Ok(at), Ok(made)) if at == made => Ok(made),
-        _ => Err(format!("the session wakes in {}, which is not the run's own worktree {}", place.display(), own.display())),
+    let checkout = checkout.canonicalize().map_err(|err| format!("the checkout {} cannot be resolved ({err})", checkout.display()))?;
+    // The own worktree as a plain path under the resolved checkout: a link
+    // anywhere below the checkout makes it resolve to something else.
+    let own = own_worktree(&checkout, &run.name);
+    let plain = std::fs::symlink_metadata(&own).is_ok_and(|meta| meta.is_dir()) && own.canonicalize().is_ok_and(|real| real == own);
+    if !plain {
+        return Err(format!("the run's own worktree {} is not a folder reached without a link", own.display()));
     }
+    for (what, place) in std::iter::once(("the session wakes in", shown)).chain(run.own_worktree.as_deref().map(|recorded| ("the session was recorded in", recorded))) {
+        if Path::new(place).canonicalize().ok().as_ref() != Some(&own) {
+            return Err(format!("{what} {place}, which is not the run's own worktree {}", own.display()));
+        }
+    }
+    Ok(own)
 }
 
 /// What is in the way of a worktree that is to be made at `own`, in words;
@@ -7978,7 +7989,7 @@ mod tests {
         std::fs::remove_dir_all(&worktree).unwrap();
         let (_, wake) = runner.follow_up(w.task, "And the tests.", Actor::User).await.unwrap();
         assert_eq!(word(&wake), (State::Nothing, "sandbox_refused"), "{wake:?}");
-        assert!(wake.text.contains("is not the run's own worktree"), "{}", wake.text);
+        assert!(wake.text.contains("is not a folder reached without a link"), "{}", wake.text);
         let _ = run;
     }
 
@@ -7997,19 +8008,44 @@ mod tests {
             settings: None, set_going_at: None, own_worktree: recorded.map(|p| p.display().to_string()), task_status: "running".into(),
             failed_turn: None, resume_owed: 0, account_dir: None, codex: false,
         };
-        let listed = |cwd: Option<&Path>| {
-            let rows: Vec<Value> = cwd.map(|cwd| json!({"id": short(SESSIONS[0]), "sessionId": SESSIONS[0], "kind": "background", "cwd": cwd.display().to_string()})).into_iter().collect();
-            Lists::of_the_default(registry::parse(&Value::Array(rows).to_string()).unwrap())
+        let rows = |rows: Vec<Value>| Lists::of_the_default(registry::parse(&Value::Array(rows).to_string()).unwrap());
+        let row = || json!({"id": short(SESSIONS[0]), "sessionId": SESSIONS[0], "kind": "background"});
+        let listed = |cwd: &Path| {
+            let mut row = row();
+            row["cwd"] = json!(cwd.display().to_string());
+            rows(vec![row])
         };
         let real_own = own.canonicalize().unwrap();
-        assert_eq!(wake_place(&listed(Some(&own)), &run(None), SESSIONS[0], &checkout), Ok(real_own.clone()));
-        assert_eq!(wake_place(&listed(None), &run(Some(&own)), SESSIONS[0], &checkout), Ok(real_own.clone()), "recorded");
-        // The list wins over the record.
-        assert!(wake_place(&listed(Some(&other)), &run(Some(&own)), SESSIONS[0], &checkout).is_err());
-        assert!(wake_place(&listed(Some(&checkout)), &run(None), SESSIONS[0], &checkout).is_err());
-        assert!(wake_place(&listed(None), &run(None), SESSIONS[0], &checkout).unwrap_err().contains("neither shown"));
+        assert_eq!(wake_place(&listed(&own), &run(None), SESSIONS[0], &checkout), Ok(real_own.clone()));
+        assert_eq!(wake_place(&listed(&own), &run(Some(&own)), SESSIONS[0], &checkout), Ok(real_own.clone()), "shown and recorded agree");
+        // The record is no evidence on its own: no row, or a row without a folder, refuses.
+        assert!(wake_place(&rows(vec![]), &run(Some(&own)), SESSIONS[0], &checkout).unwrap_err().contains("does not show"));
+        assert!(wake_place(&rows(vec![row()]), &run(Some(&own)), SESSIONS[0], &checkout).unwrap_err().contains("without its folder"));
+        // Shown or recorded elsewhere.
+        assert!(wake_place(&listed(&other), &run(Some(&own)), SESSIONS[0], &checkout).unwrap_err().contains("wakes in"));
+        assert!(wake_place(&listed(&own), &run(Some(&other)), SESSIONS[0], &checkout).unwrap_err().contains("recorded in"));
+        assert!(wake_place(&listed(&checkout), &run(None), SESSIONS[0], &checkout).is_err());
+        // A link put at the own worktree's place, shown as where it leads: both resolve alike, and it is refused.
+        #[cfg(unix)]
+        {
+            let away = dir.path().join("away");
+            std::fs::create_dir_all(&away).unwrap();
+            std::fs::remove_dir_all(&own).unwrap();
+            std::os::unix::fs::symlink(&away, &own).unwrap();
+            assert_eq!(own.canonicalize().unwrap(), away.canonicalize().unwrap());
+            assert!(wake_place(&listed(&away), &run(None), SESSIONS[0], &checkout).unwrap_err().contains("without a link"));
+            std::fs::remove_file(&own).unwrap();
+            // And a link higher up, the checkout's worktrees folder.
+            let worktrees = checkout.join(".claude/worktrees");
+            std::fs::rename(&worktrees, dir.path().join("moved")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("moved"), &worktrees).unwrap();
+            std::fs::create_dir_all(dir.path().join("moved/bhq-pilot-t1-r1-ab12")).unwrap();
+            assert!(wake_place(&listed(&own), &run(None), SESSIONS[0], &checkout).unwrap_err().contains("without a link"));
+            std::fs::remove_file(&worktrees).unwrap();
+            std::fs::create_dir_all(&own).unwrap();
+        }
         std::fs::remove_dir_all(&own).unwrap();
-        assert!(wake_place(&listed(Some(&own)), &run(None), SESSIONS[0], &checkout).is_err(), "gone");
+        assert!(wake_place(&listed(&own), &run(None), SESSIONS[0], &checkout).is_err(), "gone");
     }
 
     fn codex_row(home: &Path) -> crate::native::models::ModelRow {
