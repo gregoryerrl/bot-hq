@@ -119,6 +119,10 @@ pub struct Config {
     /// ([`crate::native::codex`]). `None`: a Codex row is refused
     /// (`model_codex`), as before.
     pub codex: Option<Arc<dyn crate::native::codex::workers::Daemons>>,
+    /// Where a project's registered Context Library folder is, for the
+    /// policy that decides its Claude runs' sandbox (#217 C2b-4). `None`: the
+    /// default folder.
+    pub policy_roots: Option<crate::native::runner::PolicyRoots>,
 }
 
 /// The API answers again after a turn a passing API error ended, and bot-hq
@@ -229,6 +233,7 @@ impl Config {
             api_answers: None,
             // The app's own: `codex` on its PATH and its user's home (macOS only, as the pilot).
             codex: if cfg!(target_os = "macos") { crate::native::codex::workers::Workers::of_the_app().map(|workers| Arc::new(workers) as Arc<dyn crate::native::codex::workers::Daemons>) } else { None },
+            policy_roots: None,
         }
     }
 }
@@ -356,6 +361,9 @@ impl Native {
         let mut runner = Runner::new(db.clone(), Arc::clone(&config.claude), config.checkouts, follow_ups.clone(), places).with_models(config.models).with_waits(config.waits);
         if let Some(codex) = config.codex {
             runner = runner.with_codex(codex);
+        }
+        if let Some(roots) = config.policy_roots {
+            runner = runner.with_policy_roots(roots);
         }
         let runner = Arc::new(runner);
         // Every known project's clone carries its commit hooks before anything of a task runs.
@@ -1751,6 +1759,7 @@ mod tests {
                 journal: None,
                 api_answers: None,
                 codex: None,
+                policy_roots: None,
             }
         }
 

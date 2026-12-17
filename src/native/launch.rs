@@ -78,7 +78,7 @@ pub fn settings(local: Option<&Value>, exe: &Path, socket: &Path, run: i64) -> R
 /// `<runs_dir>/<run>/settings.json`, in a folder of the user's alone. Written
 /// whole, then moved into place, so Claude Code never reads half of it.
 pub fn write_settings(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path, data_dir: Option<&Path>) -> Result<PathBuf> {
-    write_settings_for_start(runs_dir, run, local, exe, socket, data_dir, false, None)
+    write_settings_for_start(runs_dir, run, local, exe, socket, data_dir, false, None, None)
 }
 
 /// [`settings`] behind the boundary (#217 C2a): the private files refused to
@@ -96,10 +96,20 @@ pub fn guarded_settings(local: Option<&Value>, exe: &Path, socket: &Path, run: i
     Ok(made)
 }
 
+/// [`guarded_settings`] with the run's effort, its local-main base and — for
+/// a project whose policy turns Claude Code's sandbox on — the prepared
+/// `sandbox` (#217 C2b-4, [`crate::meeting::external::native_sandbox`]),
+/// written to the run's file.
 #[allow(clippy::too_many_arguments)]
-pub fn write_settings_for_start(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path, data_dir: Option<&Path>, local_main: bool, selected_effort: Option<&str>) -> Result<PathBuf> {
+pub fn write_settings_for_start(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path, data_dir: Option<&Path>, local_main: bool, selected_effort: Option<&str>, sandbox: Option<&crate::meeting::external::NativeSandbox>) -> Result<PathBuf> {
     use std::io::Write;
     let mut made = guarded_settings(local, exe, socket, run, data_dir)?;
+    if let Some(sandbox) = sandbox {
+        let all = made.as_object_mut().context("launch settings must be an object")?;
+        if let Err(why) = crate::meeting::external::add_sandbox(all, sandbox) {
+            bail!("the sandbox settings could not be joined: {why}");
+        }
+    }
     if let Some(effort) = selected_effort {
         let env = made.as_object_mut().context("launch settings must be an object")?
             .entry("env").or_insert_with(|| serde_json::json!({}));

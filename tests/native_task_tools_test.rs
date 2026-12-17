@@ -186,6 +186,7 @@ async fn world() -> World {
         journal: None,
         api_answers: None,
         codex: None,
+        policy_roots: None,
     };
     handle.begin(move |wanted| async move { Native::bring_up(config, wanted).await });
     for _ in 0..1000 {

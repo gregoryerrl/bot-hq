@@ -204,6 +204,7 @@ impl Live {
                     journal: None,
                     api_answers: None,
                     codex: None,
+                    policy_roots: None,
                 }
             }
         };

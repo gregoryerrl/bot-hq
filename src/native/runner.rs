@@ -216,6 +216,10 @@ impl Actor {
     }
 }
 
+/// Where a project's registered Context Library folder is (the app's
+/// `Storage::cl_path_for_project`): the project's policy is read there.
+pub type PolicyRoots = Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<PathBuf>> + Send + Sync>;
+
 /// Where the runner's files are.
 #[derive(Debug, Clone)]
 pub struct Places {
@@ -1157,6 +1161,10 @@ pub struct Runner {
     /// The Codex worker homes' daemons, for a start on a saved Codex row
     /// ([`Self::with_codex`]). Without them such a start is refused.
     codex: Option<Arc<dyn crate::native::codex::workers::Daemons>>,
+    /// Where a project's registered Context Library folder is, for the
+    /// policy that decides its runs' sandbox ([`Self::with_policy_roots`]).
+    /// Without it the default folder is read.
+    policy_roots: Option<PolicyRoots>,
     /// The reviews on call, made at their first use ([`Self::reviews`]), and
     /// who is told of their ends ([`Self::tell_reviews_with`]).
     reviews: std::sync::OnceLock<Arc<crate::native::review::life::Reviews>>,
@@ -1212,6 +1220,7 @@ impl Runner {
             reviews: Default::default(),
             review_tell: Default::default(),
             codex: None,
+            policy_roots: None,
             reports,
             models: Arc::new(crate::native::models::NoModels),
             settle_looks: Default::default(),
@@ -1518,6 +1527,27 @@ impl Runner {
     pub fn with_codex(mut self, workers: Arc<dyn crate::native::codex::workers::Daemons>) -> Self {
         self.codex = Some(workers);
         self
+    }
+
+    /// With the lookup of a project's registered Context Library folder, for
+    /// the policy that decides its Claude runs' sandbox (#217 C2b-4).
+    pub fn with_policy_roots(mut self, roots: PolicyRoots) -> Self {
+        self.policy_roots = Some(roots);
+        self
+    }
+
+    /// The prepared sandbox of a Claude run of `project`, or why the run is
+    /// not set going (`sandbox_refused`). `None` without a data folder (no
+    /// policy is read) or when the project's policy leaves it off.
+    async fn sandbox_for(&self, project: &str, checkout: &Path, at: crate::meeting::external::NativeSandboxAt<'_>, account_dir: Option<&str>, local: Option<&serde_json::Value>) -> Result<Option<crate::meeting::external::NativeSandbox>, String> {
+        let Some(data_dir) = self.places.data_dir.as_deref() else {
+            return Ok(None);
+        };
+        let root = match &self.policy_roots {
+            Some(roots) => Some(roots(project.to_string()).await.map_err(|failed| format!("where the project's policy is could not be read: {failed:#}"))?),
+            None => None,
+        };
+        crate::meeting::external::native_sandbox(data_dir, project, root.as_deref(), checkout, at, account_dir.map(Path::new), local)
     }
 
     /// The Codex worker homes' daemons, when the runner has them.
@@ -2794,7 +2824,18 @@ impl Runner {
             self.end_run(run).await?;
             return self.finish(op, Some(run), State::Failed, "worktree_in_the_way", what).await;
         }
-        let settings = match launch::write_settings_for_start(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket, self.places.data_dir.as_deref(), local_main, chosen.effort.as_deref()) {
+        // The project's policy may ask for Claude Code's sandbox: it is
+        // prepared for the worktree Claude Code is about to make, or the run
+        // is not launched.
+        let at = crate::meeting::external::NativeSandboxAt::Start { name: &name, base_commit: &base.head };
+        let sandbox = match self.sandbox_for(&task.project, &checkout.path, at, chosen.account_dir.as_deref(), local.as_ref()).await {
+            Ok(sandbox) => sandbox,
+            Err(why) => {
+                self.end_run(run).await?;
+                return self.finish(op, Some(run), State::Failed, "sandbox_refused", format!("{why}.")).await;
+            }
+        };
+        let settings = match launch::write_settings_for_start(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket, self.places.data_dir.as_deref(), local_main, chosen.effort.as_deref(), sandbox.as_ref()) {
             Ok(settings) => settings,
             Err(failed) => {
                 self.end_run(run).await?;
@@ -4696,7 +4737,16 @@ impl Runner {
         }
         let effort: Option<String> = sqlx::query_scalar("SELECT CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload,'$.chosen.effort'), json_extract(payload,'$.selection.effort')) END FROM ops WHERE run_id=? AND kind='start' ORDER BY id DESC LIMIT 1")
             .bind(run.id).fetch_optional(self.db.pool()).await?.flatten();
-        if let Err(failed) = launch::write_settings_for_start(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket, self.places.data_dir.as_deref(), false, effort.as_deref()) {
+        // A sandbox the project's policy asks for is prepared anew on the
+        // worktree the session wakes in: a task started before it gets it
+        // now, or is not set going.
+        let worktree = own_worktree(&project.checkout_path, &run.name);
+        let at = crate::meeting::external::NativeSandboxAt::Wake { worktree: &worktree };
+        let sandbox = match self.sandbox_for(&task.project, &project.checkout_path, at, run.account_dir.as_deref(), local.as_ref()).await {
+            Ok(sandbox) => sandbox,
+            Err(why) => return Ok(Some(NotNow { code: "sandbox_refused", text: format!("{why}.") })),
+        };
+        if let Err(failed) = launch::write_settings_for_start(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket, self.places.data_dir.as_deref(), false, effort.as_deref(), sandbox.as_ref()) {
             return Ok(Some(NotNow { code: "settings_failed", text: format!("the run's settings file could not be written: {failed:#}.") }));
         }
         Ok(None)
@@ -7793,6 +7843,104 @@ mod tests {
             assert!(!relevant.is_empty() && relevant.iter().all(|call| call.ends_with(&format!("@{account}"))), "{verb}: {calls:?}");
         }
         assert_eq!(w.fake.rows.lock().unwrap().len(), 1, "the other account's session must survive");
+    }
+
+    /// #217 C2b-4: a project whose policy, in its REGISTERED Context Library
+    /// folder, turns Claude Code's sandbox on. A start is prepared for the
+    /// worktree Claude Code is about to make, and a wake on the worktree it
+    /// made; a policy that cannot be read to say otherwise, a local settings
+    /// file that widens the sandbox, and a worktree that is gone each refuse
+    /// with `sandbox_refused`. The account is a folder of the test's own, never
+    /// the developer's `~/.claude`.
+    #[tokio::test]
+    async fn a_project_that_turns_the_sandbox_on_gets_it_at_the_start_and_at_each_wake() {
+        let w = World::new().await;
+        let data = w.path("bhq-data");
+        std::fs::create_dir_all(data.join("config")).unwrap();
+        // The default folder says off; the registered one decides.
+        let default_policy = data.join("library/projects/pilot/policy.yaml");
+        std::fs::create_dir_all(default_policy.parent().unwrap()).unwrap();
+        std::fs::write(&default_policy, "sandbox: off\n").unwrap();
+        let registered = w.path("elsewhere/library/pilot");
+        std::fs::create_dir_all(&registered).unwrap();
+        let account = w.path("acct");
+        std::fs::create_dir_all(&account).unwrap();
+        let account_str = account.to_str().unwrap().to_string();
+        let places = Places { native_dir: w.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), data_dir: Some(data.clone()), socket: w.path("data/native/hook.sock") };
+        let waits = Waits { stopped: Duration::from_millis(300), listed: Duration::from_millis(300), poll: Duration::from_millis(10), settle: Duration::ZERO, placed: Duration::ZERO, settle_again: Duration::ZERO };
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let roots: PolicyRoots = {
+            let (asked, registered) = (Arc::clone(&asked), registered.clone());
+            Arc::new(move |project: String| {
+                asked.lock().unwrap().push(project);
+                let registered = registered.clone();
+                Box::pin(async move { Ok(registered) })
+            })
+        };
+        let runner = Runner::new(w.db.clone(), w.fake.clone(), w.checkouts(), w.queue.clone(), places)
+            .with_waits(waits)
+            .with_models(Arc::new(crate::native::models::FixedModels(vec![saved_row(&account)])))
+            .with_policy_roots(roots);
+        let start = || runner.start_selected(w.task, "brief", Actor::Controller, saved_selection(), None);
+
+        // An opt-in that cannot be read refuses, whatever the default folder says.
+        std::fs::write(registered.join("policy.yaml"), "sandbox: on\nforbidden_words: [unclosed\n").unwrap();
+        let report = start().await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "sandbox_refused"), "{report:?}");
+        assert!(report.text.contains(&registered.join("policy.yaml").display().to_string()), "{}", report.text);
+        assert_eq!(asked.lock().unwrap().as_slice(), ["pilot"], "the registered folder was asked for the project");
+        assert!(w.fake.calls().iter().all(|call| !call.starts_with("launch ")), "a refused start launched");
+
+        // A local settings file that widens the sandbox refuses by name.
+        std::fs::write(registered.join("policy.yaml"), "sandbox: on\n").unwrap();
+        let local = w.path("user/.claude/settings.local.json");
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, r#"{"sandbox": {"excludedCommands": ["git"]}}"#).unwrap();
+        let report = start().await.unwrap();
+        assert_eq!(word(&report), (State::Failed, "sandbox_refused"), "{report:?}");
+        assert!(report.text.contains("settings.local.json") && report.text.contains("excludedCommands"), "{}", report.text);
+        std::fs::write(&local, r#"{"env": {"SOME_SETTING": "1"}}"#).unwrap();
+
+        w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
+        let report = start().await.unwrap();
+        if !cfg!(target_os = "macos") {
+            // The first worktree's protections cannot be verified off macOS.
+            assert_eq!(word(&report), (State::Failed, "sandbox_refused"), "{report:?}");
+            return;
+        }
+        assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
+        let (run, name, file): (i64, String, String) = sqlx::query_as("SELECT id, name_tag, launch_settings_path FROM runs WHERE ended_at IS NULL").fetch_one(w.db.pool()).await.unwrap();
+        let read = |file: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap() };
+        let worktree = w.checkout().canonicalize().unwrap().join(".claude/worktrees").join(&name);
+        let settings = read(&file);
+        assert_eq!((&settings["sandbox"]["enabled"], &settings["sandbox"]["allowUnsandboxedCommands"]), (&json!(true), &json!(false)), "{settings}");
+        let denied = |settings: &Value, place: &Path| settings["sandbox"]["filesystem"]["denyWrite"].as_array().unwrap().iter().any(|p| p == &json!(place.display().to_string()));
+        for place in [worktree.join(".git"), worktree.join(".claude/settings.local.json"), worktree.join(".mcp.json"), data.canonicalize().unwrap().join("library")] {
+            assert!(denied(&settings, &place), "{} is not denied at the start: {settings}", place.display());
+        }
+        let edit = format!("Edit(/{})", account.canonicalize().unwrap().join("settings.json").display());
+        assert!(settings["permissions"]["deny"].as_array().unwrap().iter().any(|rule| rule == &json!(edit)), "{settings}");
+        assert_eq!(settings["env"]["SOME_SETTING"], "1", "the user's own settings are kept");
+
+        // A wake prepares it again on the worktree that was made.
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        w.fake.rows.lock().unwrap()[0][FOLDER_KEY] = json!(account_str);
+        std::fs::write(&file, "{}").unwrap();
+        let (_, wake) = runner.follow_up(w.task, "Continue.", Actor::User).await.unwrap();
+        assert_eq!(wake.code, "woke", "{wake:?}");
+        let settings = read(&file);
+        assert!(denied(&settings, &worktree.join(".git")) && settings["sandbox"]["failIfUnavailable"] == json!(true), "{settings}");
+
+        // A worktree that is gone is not woken into.
+        w.long_ago().await;
+        w.show_retired(SESSIONS[0]);
+        w.fake.rows.lock().unwrap()[0][FOLDER_KEY] = json!(account_str);
+        std::fs::remove_dir_all(&worktree).unwrap();
+        let (_, wake) = runner.follow_up(w.task, "And the tests.", Actor::User).await.unwrap();
+        assert_eq!(word(&wake), (State::Nothing, "sandbox_refused"), "{wake:?}");
+        assert!(wake.text.contains("is not there"), "{}", wake.text);
+        let _ = run;
     }
 
     fn codex_row(home: &Path) -> crate::native::models::ModelRow {

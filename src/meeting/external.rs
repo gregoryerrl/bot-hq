@@ -248,6 +248,75 @@ pub fn add_boundary(settings: &mut serde_json::Map<String, Value>, exe: &std::pa
     }
 }
 
+/// A native Claude run's prepared sandbox settings (#217 C2b-4), for
+/// [`add_sandbox`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeSandbox(crate::policy::sandbox_settings::SandboxSettings);
+
+/// Where a native run's sandbox is prepared for.
+#[derive(Debug, Clone, Copy)]
+pub enum NativeSandboxAt<'a> {
+    /// A start: Claude Code makes the run's worktree `name` from `base_commit`
+    /// in the checkout after the settings are written.
+    Start { name: &'a str, base_commit: &'a str },
+    /// A wake: the run's worktree, made at its start.
+    Wake { worktree: &'a std::path::Path },
+}
+
+/// A native Claude run's sandbox, as its project's policy decides it: `None`
+/// when the policy leaves it off; an Err, which refuses the start or the
+/// wake, when the policy turns it on (or cannot be read to say it does not)
+/// and the settings cannot be prepared. `policy_root` is the project's
+/// registered Context Library folder (`None`: the default one); `local` the
+/// user's `.claude/settings.local.json` the run's settings file carries,
+/// attested like every other layer; `account_dir` the run's config folder.
+pub fn native_sandbox(
+    data_dir: &std::path::Path,
+    project: &str,
+    policy_root: Option<&std::path::Path>,
+    checkout: &std::path::Path,
+    at: NativeSandboxAt<'_>,
+    account_dir: Option<&std::path::Path>,
+    local: Option<&Value>,
+) -> std::result::Result<Option<NativeSandbox>, String> {
+    use crate::policy::sandbox_choice::{sandbox_decision, SandboxDecision};
+    use crate::policy::{boundary, sandbox_settings, Policy};
+    let resolved = Policy::resolve_at_root(data_dir, Some(project), policy_root, None);
+    match sandbox_decision(&resolved, data_dir, Some(project), policy_root, None) {
+        SandboxDecision::Off => Ok(None),
+        SandboxDecision::Refuse(why) => Err(why),
+        SandboxDecision::On => {
+            let private = boundary::private_env_names(std::env::vars_os());
+            let prepared = match at {
+                NativeSandboxAt::Start { name, base_commit } => {
+                    sandbox_settings::prepare_for_run(data_dir, checkout, name, base_commit, account_dir, private, local)?
+                }
+                NativeSandboxAt::Wake { worktree } => {
+                    if !sandbox_settings::present(worktree)? {
+                        return Err(format!(
+                            "the run's worktree {} is not there, so the protections of the place its session wakes in cannot be verified",
+                            worktree.display()
+                        ));
+                    }
+                    if let Some(local) = local {
+                        sandbox_settings::attest_value("the project's .claude/settings.local.json", local)?;
+                    }
+                    sandbox_settings::prepare_with(data_dir, Some(worktree), account_dir, private, &[checkout])?
+                }
+            };
+            Ok(Some(NativeSandbox(prepared)))
+        }
+    }
+}
+
+/// Put a prepared [`NativeSandbox`] into a run's settings: the block merged
+/// with the narrowing parts of any `sandbox` already there, the file tools'
+/// rules joined to `permissions.deny`. An Err when `permissions` has a shape
+/// the rules cannot join.
+pub fn add_sandbox(settings: &mut serde_json::Map<String, Value>, sandbox: &NativeSandbox) -> std::result::Result<(), String> {
+    crate::policy::sandbox_settings::apply(settings, &sandbox.0).map(|_dropped| ())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

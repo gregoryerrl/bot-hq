@@ -441,7 +441,7 @@ pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn
         let answers = Arc::clone(&bridge);
         let strict = Arc::clone(&bridge);
         let mut config = Config::real(local_dir, exe, home, Library::new(bridge), terminals, Some(&wanted));
-        config.models = Arc::new(storage);
+        config.models = Arc::new(storage.clone());
         config.turn_ends = Some(Arc::new(move |seen| journal.native_turn_end(seen)));
         // A Codex worker's, through the journal's task, answered once durable (the outbox's acknowledgement).
         config.journal = Some(Arc::new(move |said| {
@@ -450,6 +450,12 @@ pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn
         }));
         // A pass of the check of whether the API answers again that bot-hq may not act on, likewise.
         config.api_answers = Some(Arc::new(move |seen| answers.native_api_answers(seen)));
+        // Where a project's policy is: its registered Context Library folder, as for its classic sessions.
+        let (roots, data_dir) = (storage.clone(), config.local_dir.parent().map(std::path::Path::to_path_buf).unwrap_or_else(|| config.local_dir.clone()));
+        config.policy_roots = Some(Arc::new(move |project: String| {
+            let (roots, data_dir) = (roots.clone(), data_dir.clone());
+            Box::pin(async move { roots.cl_path_for_project(&data_dir, &project).await })
+        }));
         let area = Native::bring_up(config, wanted.clone()).await?;
         // Not for an app that is closing meanwhile: what was built is then the closing's to end.
         if wanted.still() {

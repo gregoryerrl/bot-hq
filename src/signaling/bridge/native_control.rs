@@ -1201,6 +1201,7 @@ mod chain {
             journal: None,
             api_answers: None,
             codex,
+            policy_roots: None,
         };
         owner.begin(move |wanted| async move { Native::bring_up(config, wanted).await });
         for _ in 0..1000 {
