@@ -1637,8 +1637,8 @@ Fields (`policy/mod.rs::Policy`): `push_gate` (scalar `auto`|`ask`),
 `force_push` (scalar `blocked`|`allowed`), `per_action_approval`,
 `branch_pattern`, `forbidden_in_commits`, `commit_style`, `round_cap`,
 `sandbox` (scalar `off`|`on`, default `off`: Claude Code's sandbox for a
-project's participants, #217 C2b; a tier can turn it on, never back off;
-carried into the spawn config and read by no spawn yet).
+project's Claude Code participants and native Claude tasks, #217 C2b; a
+tier can turn it on, never back off; see "The OS boundary (C2b)").
 (push_gate/force_push are per-tier toggles inherited
 general→project→session; there are no per-branch "remembered approvals"
 or agent-side grants.) `tool_blocklist` is RETIRED — superseded by the
@@ -1965,6 +1965,87 @@ tell the worker to ask the user for what it needs.
   (base64, hex) or split across writes passes. It is a backstop on
   `action_gate`'s existing output, not a protected route for commands that
   need credentials (a typed-result contract is a separate decision).
+
+## The OS boundary (C2b)
+
+Claude Code's own sandbox (Seatbelt on macOS, bubblewrap on Linux) for the
+shell commands of a project that turns it on (`sandbox: on`, the policy key
+above; off by default, and turning it on for a project is the user's word).
+It stops what C2a's rules cannot: a script or interpreter that opens a file
+itself, a command Claude Code cannot analyse, a background command. Codex
+participants, the Codex worker and review on call are not covered.
+
+**The block** (`src/policy/sandbox_settings.rs::sandbox_block`): sandbox on,
+`failIfUnavailable` (no sandbox, no start), `allowUnsandboxedCommands: false`
+(no retry outside it), loopback binding, writes to the Cargo and npm caches;
+`denyWrite` of the git trust anchors (`git_places`, asked of git with no
+inherited `GIT_*` variable: the hooks wherever `core.hooksPath` puts them, the
+common `config`, each `config.worktree`, a linked worktree's `.git` file), the
+working folder's Claude Code settings and `.mcp.json`, and everything of
+bot-hq's data folder beside the path down to the working folder
+(`deny_beside`); `denyRead` of C2a's file patterns in the forms Linux accepts;
+a `deny` entry for each private variable name present at spawn. A role's or
+model row's own `sandbox` keeps only what narrows it (`merge_into`). The file
+tools run outside the sandbox, so `Edit(…)` deny rules keep them off the same
+places and off the account's `settings.json` (`edit_deny_rules`).
+
+**What refuses a start.** Windows; no working folder; a checkout whose git
+places cannot be established; another Claude Code settings layer (managed,
+account, project, local, and for a native run its checkout's) that widens the
+sandbox (`excludedCommands`, `allowRead`, `allowWrite`, …) or cannot be read
+(`attest_layers`; only a missing file is absent); a place to protect that
+cannot be looked at. A policy that cannot be read refuses when any tier
+involved says `on`, is unreadable or holds another value
+(`sandbox_choice::sandbox_decision`); a project that never opted in keeps
+starting.
+
+**Classic participants** (`core::session::build_participant_spawn` →
+`sandbox_settings::prepare`; `agents::spawn::apply_sandbox`, both postures):
+an Err posts "⚠ [bot-hq] … was not started: …" and the participant is not
+spawned. Their git hooks run inside the sandbox and cannot read bot-hq's
+records: they take the strict path (the probe file, the participant's hook
+ticket, the app's signed answers on findings and policy; any failure refuses
+— CHANGELOG [Unreleased]).
+
+**Native Claude tasks** (`native::runner::sandbox_for` →
+`meeting::external::native_sandbox`): the project's policy is read at its
+registered Context Library folder (`PolicyRoots`, the app's
+`Storage::cl_path_for_project`). A start is prepared before Claude Code makes
+the worktree (`prepare_for_run`, macOS only: the worktree's paths are
+predicted, its git dir at `<common>/worktrees/<name>`, and the base commit's
+tracked `.claude/settings.json` and `settings.local.json` are attested from
+the exact tree). Every wake prepares again on the place the session wakes in
+(`wake_place`: the run's list must show the session there, and it must be the
+run's own worktree, a plain folder under the checkout). An Err is
+`sandbox_refused`; a failed lookup of the registered folder refuses too.
+Measured (probe 3, macOS, Claude Code 2.1.347, bypass mode, a foreground
+`-w` launch): the native clone's commit hooks work inside the sandbox (a
+clean commit passes, a forbidden word in the message or a line is refused),
+and when the sandbox makes the policy unreadable they refuse every commit.
+
+**Limits.**
+- Hooks, MCP servers, `WebFetch` and the file tools run outside the sandbox
+  (Claude Code's documentation). The `Edit` deny rules cover the file tools
+  for the protected places only.
+- The network is not limited beyond Claude Code's own defaults: bypass mode
+  connects unknown hosts. Network allow lists are a separate decision.
+- The Keychain and the SSH agent are not measured.
+- Linux is not tested live. bubblewrap binds only paths that exist, so a
+  native task's first start is refused off macOS.
+- `deny_beside` lists the data folder's entries as they are at a spawn or a
+  wake; one created later is not on the list until the next.
+- Measured on macOS in bypass mode only: other permission modes, a `--bg`
+  launch and a live native wake are not measured (the Rust tests cover the
+  wake's settings).
+- `/tmp` is not writable inside the sandbox (measured); a build that writes
+  there fails.
+- The native clone's commit hooks read the project's policy at the default
+  `projects/<p>` folder, not a registered one: a project whose Context
+  Library folder is registered elsewhere is not screened by them (probe 3;
+  this predates C2b).
+- A worker that runs `git` itself can skip hooks (`--no-verify`,
+  `-c core.hooksPath=…`); hooks check cooperative work, they are not a
+  boundary.
 
 ---
 

@@ -215,7 +215,7 @@ If a user explicitly says \"go ahead and query prod, here's why\" in the chat (n
 
 bot-hq keeps credentials out of your reach — the user's boundary, not a fault to work around:
 
-- **Files (Claude Code participants).** Your file tools, and the shell commands Claude Code checks, refuse environment files (`.env`, `.env.local`, `.env.production` and the like — `.env.example`, `.env.sample` and `.env.template` stay readable), key files (`*.pem`, `*.key`, `id_rsa` and the like), the credential folders and files of the home folder (`~/.ssh`, `~/.aws`, `~/.kube`, `~/.config/gh`, `~/.netrc`, `~/.npmrc` and the like), the providers' sign-in files and bot-hq's own databases. A refusal reads \"File is in a directory that is denied by your permission settings.\" or \"Permission to use Bash with command … has been denied.\"
+- **Files (Claude Code participants).** Your file tools, and the shell commands Claude Code checks, refuse environment files (`.env`, `.env.local`, `.env.production` and the like — `.env.example`, `.env.sample` and `.env.template` stay readable), key files (`*.pem`, `*.key`, `id_rsa` and the like), the credential folders and files of the home folder (`~/.ssh`, `~/.aws`, `~/.kube`, `~/.config/gh`, `~/.netrc`, `~/.npmrc` and the like), the providers' sign-in files and bot-hq's own databases. A refusal reads \"File is in a directory that is denied by your permission settings.\" or \"Permission to use Bash with command … has been denied.\" Where the project runs you in Claude Code's sandbox, a command that touches such a file, a git hook or config, the project's Claude Code settings or bot-hq's data folder fails with \"Operation not permitted\": the same boundary, not a fault to work around.
 - **Variables (every participant).** A variable whose name reads as a credential (`TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, a name ending in `_KEY` or `_DSN`, `DATABASE_URL`, …) or whose value is a URL with a password is not passed to you or to the commands you run. An empty value there is the boundary, not a misconfiguration.
 - **When a task needs one of them, ask the user.** Say what you need and why. Do not reach it another way — a script that opens the file, a copy, another tool, a gated command: that goes around the user's decision exactly as rewording a refused command does.
 - What a host-run command prints is cleaned of the private values bot-hq knows it was given. That is a backstop for what slips through, never a channel for credentials.
@@ -914,6 +914,8 @@ mod tests {
         assert!(section.contains("ask the user"), "{section}");
         assert!(section.contains("File is in a directory that is denied by your permission settings."));
         assert!(section.contains("never a channel for credentials"));
+        // #217 C2b: the sandbox's refusal is named as the same boundary.
+        assert!(section.contains("\"Operation not permitted\": the same boundary"), "{section}");
         assert!(!section.contains("action_gate"), "the paragraph must not route credentials through action_gate");
     }
 
