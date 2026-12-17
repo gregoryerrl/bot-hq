@@ -895,6 +895,27 @@ pub(crate) fn own_worktree(checkout: &Path, name: &str) -> PathBuf {
     checkout.join(".claude").join("worktrees").join(name)
 }
 
+/// Where a run's session wakes, when that is the run's own worktree (#217
+/// C2b-4): the folder the run's folder's list shows the session in, or, with
+/// no such row, the one recorded when the list showed it there
+/// ([`own_worktree_seen`]). An Err when neither says, or when what says is
+/// not the run's own worktree (the checkout itself, another worktree, a
+/// folder that is gone): a sandbox prepared for one place is not one for
+/// another, so an opted-in wake is then refused.
+fn wake_place(listed: &Lists, run: &Run, session: &str, checkout: &Path) -> std::result::Result<PathBuf, String> {
+    let shown = listed.in_folder(run.folder()).and_then(|local| registry::row_of(local, session)).and_then(|row| row.cwd.clone());
+    let place = match (shown, run.own_worktree.as_deref()) {
+        (Some(cwd), _) => PathBuf::from(cwd),
+        (None, Some(recorded)) => PathBuf::from(recorded),
+        (None, None) => return Err("where the session wakes is neither shown by Claude Code's list nor recorded".into()),
+    };
+    let own = own_worktree(checkout, &run.name);
+    match (place.canonicalize(), own.canonicalize()) {
+        (Ok(at), Ok(made)) if at == made => Ok(made),
+        _ => Err(format!("the session wakes in {}, which is not the run's own worktree {}", place.display(), own.display())),
+    }
+}
+
 /// What is in the way of a worktree that is to be made at `own`, in words;
 /// `None` when nothing is there. Anything at that place is in the way, a
 /// link that leads nowhere included: it is not the run's, and a session is
@@ -4740,8 +4761,8 @@ impl Runner {
         // A sandbox the project's policy asks for is prepared anew on the
         // worktree the session wakes in: a task started before it gets it
         // now, or is not set going.
-        let worktree = own_worktree(&project.checkout_path, &run.name);
-        let at = crate::meeting::external::NativeSandboxAt::Wake { worktree: &worktree };
+        let place = wake_place(listed, run, session, &project.checkout_path);
+        let at = crate::meeting::external::NativeSandboxAt::Wake { worktree: place.as_deref().map_err(String::as_str) };
         let sandbox = match self.sandbox_for(&task.project, &project.checkout_path, at, run.account_dir.as_deref(), local.as_ref()).await {
             Ok(sandbox) => sandbox,
             Err(why) => return Ok(Some(NotNow { code: "sandbox_refused", text: format!("{why}.") })),
@@ -7922,25 +7943,73 @@ mod tests {
         assert!(settings["permissions"]["deny"].as_array().unwrap().iter().any(|rule| rule == &json!(edit)), "{settings}");
         assert_eq!(settings["env"]["SOME_SETTING"], "1", "the user's own settings are kept");
 
-        // A wake prepares it again on the worktree that was made.
+        // At rest, listed in `cwd`, under the run's account.
+        let at_rest_in = |cwd: &Path| {
+            w.show_retired(SESSIONS[0]);
+            let mut rows = w.fake.rows.lock().unwrap();
+            rows[0][FOLDER_KEY] = json!(account_str);
+            rows[0]["cwd"] = json!(cwd.display().to_string());
+        };
+
+        // A session listed somewhere other than its own worktree is not woken,
+        // although the worktree its name gives is there: the sandbox would be
+        // for the wrong place. Not the checkout, and not another worktree.
         w.long_ago().await;
-        w.show_retired(SESSIONS[0]);
-        w.fake.rows.lock().unwrap()[0][FOLDER_KEY] = json!(account_str);
+        for elsewhere in [w.checkout(), w.checkout().join(".claude/worktrees/a-task")] {
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            at_rest_in(&elsewhere);
+            let (_, wake) = runner.follow_up(w.task, "Continue.", Actor::User).await.unwrap();
+            assert_eq!(word(&wake), (State::Nothing, "sandbox_refused"), "{}: {wake:?}", elsewhere.display());
+            assert!(wake.text.contains("is not the run's own worktree"), "{}", wake.text);
+            assert!(w.fake.calls().iter().all(|call| !call.starts_with("resume ")), "woken in {}", elsewhere.display());
+        }
+
+        // Listed in its own worktree, a wake prepares it again there.
+        at_rest_in(&worktree);
         std::fs::write(&file, "{}").unwrap();
-        let (_, wake) = runner.follow_up(w.task, "Continue.", Actor::User).await.unwrap();
+        let wake = runner.pump(w.task).await.unwrap();
         assert_eq!(wake.code, "woke", "{wake:?}");
         let settings = read(&file);
         assert!(denied(&settings, &worktree.join(".git")) && settings["sandbox"]["failIfUnavailable"] == json!(true), "{settings}");
 
-        // A worktree that is gone is not woken into.
+        // A worktree that is gone is not woken into, whatever the list or the record says.
         w.long_ago().await;
-        w.show_retired(SESSIONS[0]);
-        w.fake.rows.lock().unwrap()[0][FOLDER_KEY] = json!(account_str);
+        at_rest_in(&worktree);
         std::fs::remove_dir_all(&worktree).unwrap();
         let (_, wake) = runner.follow_up(w.task, "And the tests.", Actor::User).await.unwrap();
         assert_eq!(word(&wake), (State::Nothing, "sandbox_refused"), "{wake:?}");
-        assert!(wake.text.contains("is not there"), "{}", wake.text);
+        assert!(wake.text.contains("is not the run's own worktree"), "{}", wake.text);
         let _ = run;
+    }
+
+    /// Where a run's session wakes, for its sandbox: the list's folder for it,
+    /// else the recorded one, and only when that is the run's own worktree.
+    #[test]
+    fn a_session_wakes_for_the_sandbox_only_in_its_own_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("clone");
+        let own = own_worktree(&checkout, "bhq-pilot-t1-r1-ab12");
+        let other = own_worktree(&checkout, "another");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let run = |recorded: Option<&Path>| Run {
+            id: 1, name: "bhq-pilot-t1-r1-ab12".into(), session: Some(SESSIONS[0].into()), short: None, attached: false, task_number: 1,
+            settings: None, set_going_at: None, own_worktree: recorded.map(|p| p.display().to_string()), task_status: "running".into(),
+            failed_turn: None, resume_owed: 0, account_dir: None, codex: false,
+        };
+        let listed = |cwd: Option<&Path>| {
+            let rows: Vec<Value> = cwd.map(|cwd| json!({"id": short(SESSIONS[0]), "sessionId": SESSIONS[0], "kind": "background", "cwd": cwd.display().to_string()})).into_iter().collect();
+            Lists::of_the_default(registry::parse(&Value::Array(rows).to_string()).unwrap())
+        };
+        let real_own = own.canonicalize().unwrap();
+        assert_eq!(wake_place(&listed(Some(&own)), &run(None), SESSIONS[0], &checkout), Ok(real_own.clone()));
+        assert_eq!(wake_place(&listed(None), &run(Some(&own)), SESSIONS[0], &checkout), Ok(real_own.clone()), "recorded");
+        // The list wins over the record.
+        assert!(wake_place(&listed(Some(&other)), &run(Some(&own)), SESSIONS[0], &checkout).is_err());
+        assert!(wake_place(&listed(Some(&checkout)), &run(None), SESSIONS[0], &checkout).is_err());
+        assert!(wake_place(&listed(None), &run(None), SESSIONS[0], &checkout).unwrap_err().contains("neither shown"));
+        std::fs::remove_dir_all(&own).unwrap();
+        assert!(wake_place(&listed(Some(&own)), &run(None), SESSIONS[0], &checkout).is_err(), "gone");
     }
 
     fn codex_row(home: &Path) -> crate::native::models::ModelRow {

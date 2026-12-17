@@ -259,8 +259,10 @@ pub enum NativeSandboxAt<'a> {
     /// A start: Claude Code makes the run's worktree `name` from `base_commit`
     /// in the checkout after the settings are written.
     Start { name: &'a str, base_commit: &'a str },
-    /// A wake: the run's worktree, made at its start.
-    Wake { worktree: &'a std::path::Path },
+    /// A wake: the run's own worktree, made at its start, where the session
+    /// wakes; or why that place cannot be established (refused only when the
+    /// policy turns the sandbox on).
+    Wake { worktree: std::result::Result<&'a std::path::Path, &'a str> },
 }
 
 /// A native Claude run's sandbox, as its project's policy decides it: `None`
@@ -292,6 +294,7 @@ pub fn native_sandbox(
                     sandbox_settings::prepare_for_run(data_dir, checkout, name, base_commit, account_dir, private, local)?
                 }
                 NativeSandboxAt::Wake { worktree } => {
+                    let worktree = worktree.map_err(str::to_string)?;
                     if !sandbox_settings::present(worktree)? {
                         return Err(format!(
                             "the run's worktree {} is not there, so the protections of the place its session wakes in cannot be verified",
