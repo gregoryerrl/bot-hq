@@ -71,12 +71,15 @@ pub enum CancelOutcome {
 pub struct PauseTicket {
     generation: u64,
     runtimes: Vec<(String, String)>,
+    /// What the Pause's database record is written with (#199) — `None` for
+    /// a ticket made outside `cancel_session_turn_inner`.
+    stamp: Option<crate::core::pause_record::PauseStamp>,
 }
 
 impl PauseTicket {
     fn of(handle: &SessionHandle, generation: u64) -> Self {
         let runtimes = handle.agents().map(|a| (a.slug.clone(), a.handle.incarnation().id().to_string())).collect();
-        Self { generation, runtimes }
+        Self { generation, runtimes, stamp: None }
     }
 
     fn owns(&self, agent: &SessionAgent) -> bool {
@@ -346,6 +349,9 @@ pub struct AppState {
     /// it, prepending a wire-only directive so the resumed agent verifies the
     /// workspace (lock files / partial writes) before acting on the new message.
     pending_reconcile: Mutex<HashSet<String>>,
+    /// The Pause records kept in the database (#199): the late write after a
+    /// Pause's interrupt, and each release's delete — `pause_record`.
+    pub(crate) pause_records: crate::core::pause_record::PauseRecords,
     /// How many boundaries in a row `deliver_staged` has FAILED to deliver a
     /// session's stage. Reset by a delivery or an unstage. At
     /// [`STAGED_DELIVERY_MAX_ATTEMPTS`] the stage stays (content + row) but the
@@ -561,6 +567,7 @@ impl AppState {
             app_handle: std::sync::OnceLock::new(),
             fs_watcher: std::sync::OnceLock::new(),
             pending_reconcile: Mutex::new(HashSet::new()),
+            pause_records: Default::default(),
             staged_responses: Mutex::new(std::collections::HashMap::new()),
             staged_attempts: std::sync::Mutex::new(HashMap::new()),
             terminals: Arc::new(crate::core::TerminalRegistry::new()),
@@ -1009,7 +1016,10 @@ impl AppState {
             // would settle at the mark.
             handle.activity.begin_pause_stop();
             handle.activity.set_cancelling(true);
-            let ticket = PauseTicket::of(handle, handle.activity.latch_pause());
+            let mut ticket = PauseTicket::of(handle, handle.activity.latch_pause());
+            // Read under this lock, as the releases are: the record written
+            // later is this Pause's only while no release came between (#199).
+            ticket.stamp = Some(self.pause_records.stamp(session_id, ticket.generation, &handle.activity));
             // Only timestamp the request here. Cancellation still flows
             // through interrupt_at after the existing atomic-tool deferral.
             for agent in handle.agents() { agent.handle.incarnation().note_command_pause(); }
@@ -1142,6 +1152,10 @@ impl AppState {
             .is_some_and(|h| h.booting.load(Ordering::Acquire));
         let outcome = self.cancel_session_turn_inner(session_id, control).await?;
         let paused = !matches!(outcome, CancelOutcome::Done);
+        let stamp = match &outcome {
+            CancelOutcome::Done => None,
+            CancelOutcome::Interrupting(ticket) | CancelOutcome::Deferred(_, ticket) => ticket.stamp.clone(),
+        };
         // The escalation is scheduled FIRST, then the press is said: a busy
         // database delays the notice, never the interrupt (#216, EYES
         // 8ab2bcc6).
@@ -1184,6 +1198,32 @@ impl AppState {
                     this.interrupt_then_escalate(&sid, &pressed_at, deferred_ms, capped, snapshot, ticket)
                         .await;
                 });
+            }
+        }
+        // The Pause's record, written only now that its stop is under way: a
+        // busy database delays the record, never the interrupt (#199, EYES
+        // 8ab2bcc6). One that cannot be written is said, so nobody believes a
+        // relaunch will keep it.
+        if let Some(stamp) = stamp {
+            let by = match control {
+                Some((claim, _)) => crate::storage::PausedBy::Controller {
+                    session: claim.actor.session_id.clone(),
+                    slug: claim.actor.slug.clone(),
+                },
+                None => crate::storage::PausedBy::User,
+            };
+            if let crate::core::pause_record::RecordOutcome::Failed(_) =
+                self.pause_records.record(&self.storage, session_id, &stamp, &by).await
+            {
+                crate::core::post_system_notice(
+                    &self.storage,
+                    Some(&self.bridge),
+                    session_id,
+                    MessageKind::SystemNotice,
+                    crate::core::pause_record::PAUSE_NOT_STORED_NOTICE,
+                    None,
+                )
+                .await;
             }
         }
         if let Some(snap) = snapshot.as_ref() {
@@ -1335,6 +1375,10 @@ impl AppState {
             activity.mark_exit_unconfirmed(generation);
         }
         activity.end_pause_stop(generation);
+        // The stored reading follows the settled one (display only, #199).
+        if let Some(stamp) = &ticket.stamp {
+            self.pause_records.refresh(&self.storage, session_id, stamp).await;
+        }
         if !stopped.is_empty() {
             tracing::info!(session_id, ?stopped, window_ms = stop_window_ms, "pause: unguarded runtimes stopped at the process");
         }
@@ -2284,6 +2328,9 @@ impl AppState {
         // below runs the session normally (a Send while Paused = clarify/steer; the
         // Resume button routes here too, as a resume-notice broadcast).
         handle.activity.set_paused(false);
+        // And its database record, under this same hold — a Pause latched
+        // after this release cannot have its record deleted by it (#199).
+        self.pause_records.release(&self.storage, session_id).await;
         let phase = handle.ipav.lock().await.current_phase;
         // Consume any queued post-cancel reconciliation directive for this
         // session (set by cancel_session_turn) — prepended wire-only so the
@@ -2451,6 +2498,7 @@ impl AppState {
                     self.pending_reconcile.lock().await.insert(session_id.to_string());
                 }
                 handle.activity.set_paused(false);
+                self.pause_records.release(&self.storage, session_id).await;
             }
         }
         self.user_responded(session_id, Vec::new(), true, true, None).await;
@@ -4401,6 +4449,46 @@ mod tests {
             }
             activity.set_paused(false);
         }
+    }
+
+    /// #199 (EYES, plan review): the Pause's record is written AFTER its
+    /// interrupt — with the database's writer held, the interrupt goes out
+    /// and no row exists yet; once the writer is free the row is there.
+    #[tokio::test]
+    async fn the_pause_record_waits_for_the_writer_and_the_interrupt_does_not() {
+        let sid = format!("s-pause-record-writer-{}", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("t.db")).await.unwrap();
+        storage.create_session(&sid, "t", None).await.unwrap();
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let server = crate::signaling::start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+        let state = Arc::new(AppState::new(crate::paths::Paths::for_data_dir(dir.path().to_path_buf()), storage.clone(), server).await);
+        let (mut handle, _stdin) = crate::core::session::stub_session_for_tests(&sid, &bridge).await;
+        let (ctx, mut crx) = tokio::sync::mpsc::channel(4);
+        let (ktx, _krx) = tokio::sync::oneshot::channel();
+        let (itx, _irx) = tokio::sync::mpsc::channel(4);
+        let (_etx, erx) = tokio::sync::mpsc::channel(1);
+        handle.participants[0].handle = crate::agents::AgentHandle::from_parts("hands".into(), sid.as_str(), erx, itx, ctx, ktx);
+        let activity = Arc::clone(&handle.activity);
+        state.sessions.lock().await.insert(sid.clone(), handle);
+        activity.set_busy_slug("hands", true);
+        let mut writer = storage.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+        let press = tokio::spawn({
+            let state = Arc::clone(&state);
+            let sid = sid.clone();
+            async move { state.cancel_and_escalate(&sid, "2026-12-19T15:00:00Z".into()).await }
+        });
+        let interrupt = tokio::time::timeout(std::time::Duration::from_secs(1), crx.recv()).await;
+        assert!(matches!(interrupt, Ok(Some(_))), "interrupted while the writer is held");
+        assert!(!press.is_finished(), "the record is what waits");
+        activity.set_busy_slug("hands", false);
+        sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+        drop(writer);
+        tokio::time::timeout(std::time::Duration::from_secs(10), press).await.expect("bounded").unwrap().unwrap();
+        assert!(storage.pause_of(&sid).await.unwrap().is_some(), "stored once the writer was free");
+        activity.set_paused(false);
     }
 
     /// #216 (EYES 39573ed7): a stale session whose runtime a Pause ended is

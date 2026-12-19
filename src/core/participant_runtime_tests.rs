@@ -352,6 +352,9 @@ async fn restart_barrier_refuses_input_and_replays_a_parked_deal_on_abort() {
 #[path = "restart_runtime_tests.rs"]
 mod restart_runtime_tests;
 
+#[path = "pause_persistence_tests.rs"]
+mod pause_persistence_tests;
+
 /// A fixture whose first participant holds a live turn: the user's message
 /// was handed to it, so a direct command it asks for runs inside that turn.
 #[cfg(unix)]
