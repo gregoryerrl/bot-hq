@@ -122,38 +122,44 @@ impl PauseRelease {
         Some(row)
     }
 
+    /// The restore, on a task of its own that keeps the session's serial
+    /// lock: it runs to its end whatever becomes of the caller.
+    fn restore_on_task(&mut self) -> Option<tokio::task::JoinHandle<bool>> {
+        let row = self.take_restore()?;
+        let serial = self.serial.take();
+        let storage = self.storage.clone();
+        let session_id = self.session_id.clone();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(%session_id, "pause: a released row could not be put back (no runtime)");
+            return None;
+        };
+        Some(runtime.spawn(async move {
+            let _serial = serial;
+            match storage.restore_pause(&row).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(%session_id, error = %e, "pause: a released row could not be put back");
+                    false
+                }
+            }
+        }))
+    }
+
     /// End the release. One that never lowered the latch puts the row it
     /// deleted back, so the Pause that still stands stays stored. Returns
-    /// whether that restore failed (the Pause is then in memory only).
+    /// whether that restore failed (the Pause is then in memory only). The
+    /// restore is a task of its own: cancelling this call does not stop it.
     pub(crate) async fn finish(mut self) -> bool {
-        let Some(row) = self.take_restore() else { return false };
-        match self.storage.restore_pause(&row).await {
-            Ok(()) => false,
-            Err(e) => {
-                tracing::warn!(session_id = %self.session_id, error = %e, "pause: a released row could not be put back");
-                true
-            }
+        match self.restore_on_task() {
+            None => false,
+            Some(task) => !task.await.unwrap_or(false),
         }
     }
 }
 
 impl Drop for PauseRelease {
     fn drop(&mut self) {
-        let Some(row) = self.take_restore() else { return };
-        let serial = self.serial.take();
-        let storage = self.storage.clone();
-        let session_id = self.session_id.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    let _serial = serial;
-                    if let Err(e) = storage.restore_pause(&row).await {
-                        tracing::warn!(%session_id, error = %e, "pause: a cancelled release's row could not be put back");
-                    }
-                });
-            }
-            Err(_) => tracing::warn!(%session_id, "pause: a cancelled release's row could not be put back (no runtime)"),
-        }
+        let _ = self.restore_on_task();
     }
 }
 
@@ -221,31 +227,75 @@ impl PauseRecords {
     /// session's serial lock and delete a row that may be stored. A delete
     /// that fails refuses the release ([`PAUSE_NOT_CLEARED_REFUSAL`]); the
     /// latch is then never lowered.
+    ///
+    /// **Uncancellable** (EYES 2e3a03d2): the read and the delete run on a
+    /// task of their own, so a caller cancelled at any await — the database
+    /// boundary included — cannot lose the delete's result. The task always
+    /// finishes; a release nobody receives is dropped there, and its `Drop`
+    /// puts the row back.
     pub(crate) async fn begin_release(&self, storage: &Storage, session_id: &str) -> anyhow::Result<PauseRelease> {
-        let serial = self.serial(session_id).lock_owned().await;
-        let mut release = PauseRelease {
-            serial: Some(serial),
-            session_id: session_id.to_string(),
-            deleted: None,
-            lowered: false,
-            book: Arc::clone(&self.book),
-            storage: storage.clone(),
-        };
-        if !self.book().get(session_id).is_some_and(|b| b.maybe_stored) {
+        let task = tokio::spawn(begin_release_owned(
+            Arc::clone(&self.book),
+            self.serial(session_id),
+            storage.clone(),
+            session_id.to_string(),
+        ));
+        task.await.map_err(|e| anyhow::anyhow!("the Pause's release did not run: {e}"))?
+    }
+}
+
+async fn begin_release_owned(
+    book: Arc<std::sync::Mutex<HashMap<String, Book>>>,
+    serial: Arc<tokio::sync::Mutex<()>>,
+    storage: Storage,
+    session_id: String,
+) -> anyhow::Result<PauseRelease> {
+    let serial = serial.lock_owned().await;
+    let maybe_stored = |set: Option<bool>| {
+        let mut book = book.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = book.entry(session_id.clone()).or_default();
+        if let Some(value) = set {
+            entry.maybe_stored = value;
+        }
+        entry.maybe_stored
+    };
+    let stored = maybe_stored(None);
+    let mut release = PauseRelease {
+        serial: Some(serial),
+        session_id: session_id.clone(),
+        deleted: None,
+        lowered: false,
+        book: Arc::clone(&book),
+        storage: storage.clone(),
+    };
+    if !stored {
+        return Ok(release);
+    }
+    // The row is read BEFORE it is deleted and held by the release from that
+    // moment: a delete that errs after it went in is undone from this copy
+    // by `Drop`. Nothing else writes the row meanwhile: the session's serial
+    // lock is held.
+    match storage.pause_of(&session_id).await {
+        Ok(Some(row)) => release.deleted = Some(row),
+        Ok(None) => {
+            maybe_stored(Some(false));
             return Ok(release);
         }
-        match storage.clear_pause(session_id).await {
-            Ok(row) => {
-                release.deleted = row;
-                if let Some(entry) = self.book().get_mut(session_id) {
-                    entry.maybe_stored = false;
-                }
-                Ok(release)
-            }
-            Err(e) => {
-                tracing::warn!(session_id, error = %e, "pause: the stored Pause could not be deleted; the release is refused");
-                anyhow::bail!(PAUSE_NOT_CLEARED_REFUSAL)
-            }
+        Err(e) => {
+            tracing::warn!(%session_id, error = %e, "pause: the stored Pause could not be read; the release is refused");
+            anyhow::bail!(PAUSE_NOT_CLEARED_REFUSAL)
+        }
+    }
+    match storage.clear_pause(&session_id).await {
+        Ok(_) => {
+            maybe_stored(Some(false));
+            Ok(release)
+        }
+        Err(e) => {
+            // Refused; the release is dropped here and its `Drop` puts the
+            // row back in case the delete went in after all.
+            tracing::warn!(%session_id, error = %e, "pause: the stored Pause could not be deleted; the release is refused");
+            anyhow::bail!(PAUSE_NOT_CLEARED_REFUSAL)
         }
     }
 }
@@ -427,6 +477,54 @@ mod tests {
         assert_eq!(r.deleted.as_ref(), Some(&before), "the restored row is what the next release deletes");
         assert!(!r.finish().await);
         assert_eq!(storage.pause_of("s1").await.unwrap(), Some(before));
+    }
+
+    /// A release cancelled while its delete is still in the database's
+    /// hands — waiting for a writer someone else holds — leaves the row
+    /// stored: the delete runs to its end on its own task and the release
+    /// nobody received puts the row back (EYES 2e3a03d2).
+    #[tokio::test]
+    async fn a_release_cancelled_during_its_delete_leaves_the_row_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("t.db")).await.unwrap();
+        storage.create_session("s1", "t", None).await.unwrap();
+        let (_unused, activity, records) = fixture().await;
+        let stamp = records.stamp("s1", activity.latch_pause(), &activity);
+        records.record(&storage, "s1", &stamp, &PausedBy::User).await;
+        let before = storage.pause_of("s1").await.unwrap().unwrap();
+        let mut writer = storage.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+        let begin = records.begin_release(&storage, "s1");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), begin).await.is_err(), "the delete waits");
+        sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+        drop(writer);
+        // The next release waits for the restore and finds the row as it was.
+        let r = records.begin_release(&storage, "s1").await.unwrap();
+        assert_eq!(r.deleted.as_ref(), Some(&before));
+        assert!(!r.finish().await);
+        assert_eq!(storage.pause_of("s1").await.unwrap(), Some(before));
+    }
+
+    /// `finish` cancelled while its restore waits for the writer: the
+    /// restore is its own task and still puts the row back (EYES 2e3a03d2).
+    #[tokio::test]
+    async fn a_finish_cancelled_during_its_restore_still_puts_the_row_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("t.db")).await.unwrap();
+        storage.create_session("s1", "t", None).await.unwrap();
+        let (_unused, activity, records) = fixture().await;
+        let stamp = records.stamp("s1", activity.latch_pause(), &activity);
+        records.record(&storage, "s1", &stamp, &PausedBy::User).await;
+        let before = storage.pause_of("s1").await.unwrap().unwrap();
+        let r = records.begin_release(&storage, "s1").await.unwrap();
+        let mut writer = storage.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), r.finish()).await.is_err(), "the restore waits");
+        sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+        drop(writer);
+        let r = records.begin_release(&storage, "s1").await.unwrap();
+        assert_eq!(r.deleted.as_ref(), Some(&before), "the restore went in after all");
+        assert!(!r.finish().await);
     }
 
     #[tokio::test]
