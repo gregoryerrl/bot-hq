@@ -2250,7 +2250,7 @@ impl AppState {
         // without lowering the latch puts the row back.
         let mut release = self.pause_records.begin_release(&self.storage, session_id).await?;
         let result = self.broadcast_as_released(session_id, text, send, authored, claim, &mut release).await;
-        if release.finish(&self.pause_records, &self.storage).await {
+        if release.finish().await {
             self.say_pause_not_stored(session_id).await;
         }
         result
@@ -2526,7 +2526,7 @@ impl AppState {
                 release.lower(&self.pause_records);
             }
         }
-        if release.finish(&self.pause_records, &self.storage).await {
+        if release.finish().await {
             self.say_pause_not_stored(session_id).await;
         }
         self.user_responded(session_id, Vec::new(), true, true, None).await;
@@ -4576,6 +4576,53 @@ mod tests {
         assert!(!activity_a.is_paused(), "and A is resumed");
         assert!(storage.pause_of(&b).await.unwrap().is_some(), "B's Pause is stored");
         activity_b.set_paused(false);
+    }
+
+    /// #199 (EYES 04c25118): a Send cancelled after its release deleted the
+    /// stored row and before the latch was lowered — here it waits on a
+    /// respawn that never finishes — puts the row back: a relaunch still
+    /// finds the Pause the session never left.
+    #[tokio::test]
+    async fn a_send_cancelled_before_the_latch_puts_the_stored_pause_back() {
+        let (state, storage, _tmp) = state_with_stub().await;
+        let state = Arc::new(state);
+        let spawning = Arc::new(tokio::sync::Notify::new());
+        state.set_session_starter(Arc::new({
+            let spawning = Arc::clone(&spawning);
+            move |_| {
+                spawning.notify_one();
+                Box::pin(std::future::pending())
+            }
+        }));
+        // The stub's stdin is closed: the handle reads stale, so the Send
+        // respawns before it lowers the latch.
+        let activity = Arc::clone(&state.sessions.lock().await["s1"].activity);
+        assert!(state.sessions.lock().await["s1"].is_stale());
+        let stamp = state.pause_records.stamp("s1", activity.latch_pause(), &activity);
+        state.pause_records.record(&storage, "s1", &stamp, &crate::storage::PausedBy::User).await;
+        let before = storage.pause_of("s1").await.unwrap().expect("stored");
+        let send = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.broadcast("s1", "steer", Authored::ByUser).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), spawning.notified()).await.expect("the Send reached the respawn");
+        assert_eq!(storage.pause_of("s1").await.unwrap(), None, "the row went before the latch");
+        send.abort();
+        let _ = send.await;
+        // The restore runs on its own task, under the session's serial lock:
+        // the next release of the session waits for it.
+        let restored = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(row) = storage.pause_of("s1").await.unwrap() {
+                    break row;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the row is put back");
+        assert_eq!(restored, before);
+        assert!(activity.is_paused(), "the latch was never lowered");
     }
 
     /// #216 (EYES 39573ed7): a stale session whose runtime a Pause ended is

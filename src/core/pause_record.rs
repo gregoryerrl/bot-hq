@@ -83,11 +83,22 @@ pub(crate) const PAUSE_NOT_CLEARED_REFUSAL: &str = "The session stays paused: bo
 
 /// A release in progress: the session's serial lock, held until the latch
 /// is lowered or the release is given up, and the row it deleted.
+///
+/// **An owned operation** (EYES 04c25118): a release that ends without
+/// lowering the latch puts the deleted row back — through [`finish`]
+/// normally, and from `Drop` when the request carrying it is cancelled
+/// between the delete and the latch. The drop path marks the row possibly
+/// stored at once and restores it on a task that keeps the serial lock, so
+/// no write or release of the session runs before the row is back.
+///
+/// [`finish`]: Self::finish
 pub(crate) struct PauseRelease {
-    _serial: tokio::sync::OwnedMutexGuard<()>,
+    serial: Option<tokio::sync::OwnedMutexGuard<()>>,
     session_id: String,
     deleted: Option<SessionPause>,
     lowered: bool,
+    book: Arc<std::sync::Mutex<HashMap<String, Book>>>,
+    storage: Storage,
 }
 
 impl PauseRelease {
@@ -100,19 +111,24 @@ impl PauseRelease {
         self.lowered = true;
     }
 
+    /// The row to put back, if the release never lowered the latch; marks
+    /// it possibly stored from this moment.
+    fn take_restore(&mut self) -> Option<SessionPause> {
+        if self.lowered {
+            return None;
+        }
+        let row = self.deleted.take()?;
+        self.book.lock().unwrap_or_else(|p| p.into_inner()).entry(self.session_id.clone()).or_default().maybe_stored = true;
+        Some(row)
+    }
+
     /// End the release. One that never lowered the latch puts the row it
     /// deleted back, so the Pause that still stands stays stored. Returns
     /// whether that restore failed (the Pause is then in memory only).
-    pub(crate) async fn finish(self, records: &PauseRecords, storage: &Storage) -> bool {
-        if self.lowered {
-            return false;
-        }
-        let Some(row) = self.deleted else { return false };
-        match storage.restore_pause(&row).await {
-            Ok(()) => {
-                records.book().entry(self.session_id.clone()).or_default().maybe_stored = true;
-                false
-            }
+    pub(crate) async fn finish(mut self) -> bool {
+        let Some(row) = self.take_restore() else { return false };
+        match self.storage.restore_pause(&row).await {
+            Ok(()) => false,
             Err(e) => {
                 tracing::warn!(session_id = %self.session_id, error = %e, "pause: a released row could not be put back");
                 true
@@ -121,9 +137,29 @@ impl PauseRelease {
     }
 }
 
+impl Drop for PauseRelease {
+    fn drop(&mut self) {
+        let Some(row) = self.take_restore() else { return };
+        let serial = self.serial.take();
+        let storage = self.storage.clone();
+        let session_id = self.session_id.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    let _serial = serial;
+                    if let Err(e) = storage.restore_pause(&row).await {
+                        tracing::warn!(%session_id, error = %e, "pause: a cancelled release's row could not be put back");
+                    }
+                });
+            }
+            Err(_) => tracing::warn!(%session_id, "pause: a cancelled release's row could not be put back (no runtime)"),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PauseRecords {
-    book: std::sync::Mutex<HashMap<String, Book>>,
+    book: Arc<std::sync::Mutex<HashMap<String, Book>>>,
 }
 
 impl PauseRecords {
@@ -187,7 +223,14 @@ impl PauseRecords {
     /// latch is then never lowered.
     pub(crate) async fn begin_release(&self, storage: &Storage, session_id: &str) -> anyhow::Result<PauseRelease> {
         let serial = self.serial(session_id).lock_owned().await;
-        let mut release = PauseRelease { _serial: serial, session_id: session_id.to_string(), deleted: None, lowered: false };
+        let mut release = PauseRelease {
+            serial: Some(serial),
+            session_id: session_id.to_string(),
+            deleted: None,
+            lowered: false,
+            book: Arc::clone(&self.book),
+            storage: storage.clone(),
+        };
         if !self.book().get(session_id).is_some_and(|b| b.maybe_stored) {
             return Ok(release);
         }
@@ -227,7 +270,7 @@ mod tests {
         let mut r = records.begin_release(storage, "s1").await.unwrap();
         activity.set_paused(false);
         r.lower(records);
-        assert!(!r.finish(records, storage).await);
+        assert!(!r.finish().await);
     }
 
     #[tokio::test]
@@ -249,7 +292,7 @@ mod tests {
         // The resume respawned the session: the old tracker still reads paused.
         let mut r = records.begin_release(&storage, "s1").await.unwrap();
         r.lower(&records);
-        r.finish(&records, &storage).await;
+        r.finish().await;
         assert_eq!(records.record(&storage, "s1", &stamp, &PausedBy::User).await, RecordOutcome::Superseded);
         assert_eq!(storage.pause_of("s1").await.unwrap(), None);
     }
@@ -273,7 +316,7 @@ mod tests {
                 activity.set_paused(false);
                 r.lower(&records);
             }
-            r.finish(&records, &storage).await;
+            r.finish().await;
             let outcome = write.await.unwrap();
             if lowers {
                 assert_eq!(outcome, RecordOutcome::Superseded);
@@ -361,10 +404,29 @@ mod tests {
         let before = storage.pause_of("s1").await.unwrap().unwrap();
         let r = records.begin_release(&storage, "s1").await.unwrap();
         assert_eq!(storage.pause_of("s1").await.unwrap(), None);
-        assert!(!r.finish(&records, &storage).await);
+        assert!(!r.finish().await);
         assert_eq!(storage.pause_of("s1").await.unwrap(), Some(before));
         release(&records, &storage, &activity).await;
         assert_eq!(storage.pause_of("s1").await.unwrap(), None);
+    }
+
+    /// A release dropped between its delete and the latch (its request was
+    /// cancelled) puts the row back before any other write or release of
+    /// the session runs (EYES 04c25118).
+    #[tokio::test]
+    async fn a_release_dropped_before_the_latch_puts_the_row_back() {
+        let (storage, activity, records) = fixture().await;
+        let stamp = records.stamp("s1", activity.latch_pause(), &activity);
+        records.record(&storage, "s1", &stamp, &PausedBy::User).await;
+        let before = storage.pause_of("s1").await.unwrap().unwrap();
+        let r = records.begin_release(&storage, "s1").await.unwrap();
+        assert_eq!(storage.pause_of("s1").await.unwrap(), None);
+        drop(r);
+        // The next release of the session waits for the restore, then sees it.
+        let r = records.begin_release(&storage, "s1").await.unwrap();
+        assert_eq!(r.deleted.as_ref(), Some(&before), "the restored row is what the next release deletes");
+        assert!(!r.finish().await);
+        assert_eq!(storage.pause_of("s1").await.unwrap(), Some(before));
     }
 
     #[tokio::test]
