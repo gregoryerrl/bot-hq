@@ -592,9 +592,16 @@ impl Storage {
         .bind(now_utc())
         .bind(if archive { 1 } else { 0 })
         .bind(id)
-        .execute(conn)
+        .execute(&mut *conn)
         .await
         .with_context(|| format!("closing session {id}"))?;
+        // A closed session is not paused (#199): a close is not a row delete,
+        // so the Pause row's cascade does not fire.
+        sqlx::query("DELETE FROM session_pauses WHERE session_id = ?")
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("clearing the Pause of closed session {id}"))?;
         Ok(())
     }
 

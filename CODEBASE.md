@@ -517,6 +517,7 @@ applied migration again, add a forward no-op). One timestamp helper
 | `src/storage/tray.rs` | `session_tray` (questions/approvals/gated commands), `pending_gate_ids`, `active_close_card` / `insert_close_card` (archive intent persisted before review), purge, closed/orphan withdraw | M |
 | `src/storage/findings.rs` | EYES findings CRUD + `count_open_blocking_findings` | M |
 | `src/storage/session_docs.rs` | per-session IPAV docs + archives | M |
+| `src/storage/session_pauses.rs` | a classic session's Pause kept across a relaunch (`session_pauses`, 0120, #199): record at the latch, the reading, clear on release and close, `carry_pauses_at_boot` (marks `carried`, clears those sessions' turn record) | S |
 | `src/storage/session_history.rs` | caller-scoped channel/human-ledger pages and UTF-8 byte chunks, encoded reply bounds, no cursor/receipt mutation; consumed by the `session_history` MCP dispatch | S |
 | `src/storage/application_control.rs`, `src/signaling/bridge/application_control.rs`, `src/signaling/bridge/application_admin.rs`, `src/signaling/bridge/control_claim.rs` | explicit controller authority, current-role revocation and application audit; cross-session reads, answer/send, lifecycle, dialog-backed creation, configuration administration and delegated roster claims | S / M |
 | `src/signaling/bridge/control_claim.rs` | delegated decision claim: HTTP credential proof, current-role check under the writer lock, source/target Pause tickets and exact choice hash (0109) | M |
