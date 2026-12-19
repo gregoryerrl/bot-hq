@@ -1215,15 +1215,7 @@ impl AppState {
             if let crate::core::pause_record::RecordOutcome::Failed(_) =
                 self.pause_records.record(&self.storage, session_id, &stamp, &by).await
             {
-                crate::core::post_system_notice(
-                    &self.storage,
-                    Some(&self.bridge),
-                    session_id,
-                    MessageKind::SystemNotice,
-                    crate::core::pause_record::PAUSE_NOT_STORED_NOTICE,
-                    None,
-                )
-                .await;
+                self.say_pause_not_stored(session_id).await;
             }
         }
         if let Some(snap) = snapshot.as_ref() {
@@ -2250,6 +2242,36 @@ impl AppState {
         if let Some(refusal) = Self::oversized_message_refusal(text.len()) {
             anyhow::bail!(refusal);
         }
+        // Every broadcast releases the Pause, and the Pause's stored row goes
+        // BEFORE its latch (#199, EYES 9dd81325): begun here, before the
+        // sessions lock, so the wait for the database's writer is this
+        // session's alone (EYES 581d89c4). A row that cannot be deleted
+        // refuses the message and the Pause stands; a release that ends
+        // without lowering the latch puts the row back.
+        let mut release = self.pause_records.begin_release(&self.storage, session_id).await?;
+        let result = self.broadcast_as_released(session_id, text, send, authored, claim, &mut release).await;
+        if release.finish(&self.pause_records, &self.storage).await {
+            self.say_pause_not_stored(session_id).await;
+        }
+        result
+    }
+
+    /// A Pause whose row could not be written or put back holds in memory
+    /// only: said, so nobody believes a relaunch will keep it.
+    async fn say_pause_not_stored(&self, session_id: &str) {
+        crate::core::post_system_notice(
+            &self.storage,
+            Some(&self.bridge),
+            session_id,
+            MessageKind::SystemNotice,
+            crate::core::pause_record::PAUSE_NOT_STORED_NOTICE,
+            None,
+        )
+        .await;
+    }
+
+    async fn broadcast_as_released(&self, session_id: &str, text: &str, send: UserSend, authored: Authored,
+        claim: Option<&crate::signaling::ControlClaim>, release: &mut crate::core::pause_record::PauseRelease) -> Result<()> {
         // Auto-heal: if the session went stale (e.g. an agent's stdin pump died,
         // closing the public input channel — a now-deaf agent that would silently
         // drop this message), evict + respawn it before delivering so the user's
@@ -2328,9 +2350,9 @@ impl AppState {
         // below runs the session normally (a Send while Paused = clarify/steer; the
         // Resume button routes here too, as a resume-notice broadcast).
         handle.activity.set_paused(false);
-        // And its database record (#199): marked released under this same
-        // hold, with no await; the delete runs once the hold is dropped.
-        let pause_delete_owed = self.pause_records.release_now(session_id);
+        // Its stored row is already gone (`broadcast_as_inner`); from here on
+        // a late write of the Pause just released is dropped (#199).
+        release.lower(&self.pause_records);
         let phase = handle.ipav.lock().await.current_phase;
         // Consume any queued post-cancel reconciliation directive for this
         // session (set by cancel_session_turn) — prepended wire-only so the
@@ -2402,28 +2424,7 @@ impl AppState {
         // always cleared; `broadcast_marks_nobody_busy` pins this loop deleted.
         self.bridge
             .notify_message_persisted(Arc::from(session_id), id);
-        drop(sessions);
-        if pause_delete_owed {
-            self.settle_pause_release(session_id).await;
-        }
         Ok(())
-    }
-
-    /// The delete a release left owed (#199), with the sessions lock no
-    /// longer held (EYES 581d89c4). One that fails stays owed, and is said.
-    async fn settle_pause_release(&self, session_id: &str) {
-        if let Err(e) = self.pause_records.settle(&self.storage, session_id).await {
-            tracing::warn!(session_id, error = %e, "pause: the released Pause's record could not be deleted");
-            crate::core::post_system_notice(
-                &self.storage,
-                Some(&self.bridge),
-                session_id,
-                MessageKind::SystemNotice,
-                crate::core::pause_record::PAUSE_NOT_CLEARED_NOTICE,
-                None,
-            )
-            .await;
-        }
     }
 
     /// **One Send, one event: the typed message plus every staged tray answer
@@ -2509,7 +2510,10 @@ impl AppState {
         // engagement bump (the idle watchdog re-arms on user input) and the
         // pause latch down (a Send while paused is the steer). Nothing to drop
         // — the rows are persisted and the ring replays them off cursors.
-        let pause_delete_owed = {
+        // The Pause's stored row goes before its latch, as in
+        // `broadcast_as_inner` (#199).
+        let mut release = self.pause_records.begin_release(&self.storage, session_id).await?;
+        {
             let sessions = self.sessions.lock().await;
             if let Some(handle) = sessions.get(session_id) {
                 handle
@@ -2519,13 +2523,11 @@ impl AppState {
                     self.pending_reconcile.lock().await.insert(session_id.to_string());
                 }
                 handle.activity.set_paused(false);
-                self.pause_records.release_now(session_id)
-            } else {
-                false
+                release.lower(&self.pause_records);
             }
-        };
-        if pause_delete_owed {
-            self.settle_pause_release(session_id).await;
+        }
+        if release.finish(&self.pause_records, &self.storage).await {
+            self.say_pause_not_stored(session_id).await;
         }
         self.user_responded(session_id, Vec::new(), true, true, None).await;
         Ok(())
@@ -4517,11 +4519,11 @@ mod tests {
         activity.set_paused(false);
     }
 
-    /// #199 (EYES 581d89c4): a released Pause's delete waiting for a held
-    /// writer in one session holds no lock another session's Pause needs —
-    /// that Pause's interrupt goes out at once.
+    /// #199 (EYES 581d89c4): a release whose delete waits for a held writer
+    /// in one session holds no lock another session's Pause needs — that
+    /// Pause's interrupt goes out at once.
     #[tokio::test]
-    async fn an_owed_delete_waiting_for_the_writer_does_not_delay_another_sessions_pause() {
+    async fn a_release_waiting_for_the_writer_does_not_delay_another_sessions_pause() {
         let a = format!("s-pause-owed-a-{}", std::process::id());
         let b = format!("s-pause-owed-b-{}", std::process::id());
         let dir = tempfile::tempdir().unwrap();
@@ -4538,8 +4540,6 @@ mod tests {
         state.sessions.lock().await.insert(a.clone(), handle_a);
         let stamp = state.pause_records.stamp(&a, activity_a.latch_pause(), &activity_a);
         state.pause_records.record(&storage, &a, &stamp, &crate::storage::PausedBy::User).await;
-        activity_a.set_paused(false);
-        assert!(state.pause_records.release_now(&a));
         // Session B: live, mid-turn, about to be paused.
         let (mut handle_b, _stdin_b) = crate::core::session::stub_session_for_tests(&b, &bridge).await;
         let (ctx, mut crx) = tokio::sync::mpsc::channel(4);
@@ -4552,10 +4552,11 @@ mod tests {
         activity_b.set_busy_slug("hands", true);
         let mut writer = storage.pool().acquire().await.unwrap();
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+        // A's Resume: its release waits for the writer before any lock is taken.
         let settle = tokio::spawn({
             let state = Arc::clone(&state);
             let a = a.clone();
-            async move { state.settle_pause_release(&a).await }
+            async move { state.resume_session(&a).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!settle.is_finished(), "A's delete waits for the writer");
@@ -4569,9 +4570,10 @@ mod tests {
         activity_b.set_busy_slug("hands", false);
         sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
         drop(writer);
-        tokio::time::timeout(std::time::Duration::from_secs(10), settle).await.expect("bounded").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), settle).await.expect("bounded").unwrap().unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), press).await.expect("bounded").unwrap().unwrap();
         assert_eq!(storage.pause_of(&a).await.unwrap(), None, "A's released Pause is deleted");
+        assert!(!activity_a.is_paused(), "and A is resumed");
         assert!(storage.pause_of(&b).await.unwrap().is_some(), "B's Pause is stored");
         activity_b.set_paused(false);
     }

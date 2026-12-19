@@ -109,6 +109,31 @@ impl Storage {
         Ok(row)
     }
 
+    /// Put back a row a release deleted and then gave up (the latch was
+    /// never lowered). Only while the session is open.
+    pub async fn restore_pause(&self, row: &SessionPause) -> Result<()> {
+        let res = sqlx::query(
+            "INSERT OR REPLACE INTO session_pauses \
+                 (session_id, paused_at, paused_by, controller_session, controller_slug, \
+                  state, state_at, turn_participant_id, carried) \
+             SELECT id, ?, ?, ?, ?, ?, ?, ?, ? FROM sessions WHERE id = ? AND closed_at IS NULL",
+        )
+        .bind(&row.paused_at)
+        .bind(&row.paused_by)
+        .bind(&row.controller_session)
+        .bind(&row.controller_slug)
+        .bind(&row.state)
+        .bind(&row.state_at)
+        .bind(row.turn_participant_id)
+        .bind(row.carried)
+        .bind(&row.session_id)
+        .execute(&self.pool)
+        .await
+        .with_context(|| format!("restoring the Pause of session {}", row.session_id))?;
+        anyhow::ensure!(res.rows_affected() == 1, "session {} is not open; its Pause was not restored", row.session_id);
+        Ok(())
+    }
+
     pub async fn pause_of(&self, session_id: &str) -> Result<Option<SessionPause>> {
         let row = sqlx::query_as::<_, SessionPause>(&format!(
             "SELECT {PAUSE_COLUMNS} FROM session_pauses WHERE session_id = ?"

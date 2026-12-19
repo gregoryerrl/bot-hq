@@ -66,3 +66,34 @@ async fn a_pause_that_cannot_be_stored_holds_and_says_so() {
     activity.set_paused(false);
     f.end().await;
 }
+
+/// A Resume whose stored Pause cannot be deleted is refused and the Pause
+/// stands (EYES, 4th review of C2): nothing is dealt, the row stays, and a
+/// relaunch would find exactly the Pause the session is still in. Once the
+/// database accepts the delete, Resume works.
+#[tokio::test]
+async fn a_resume_whose_stored_pause_cannot_be_deleted_keeps_the_pause() {
+    let f = driver_fixture(true).await;
+    f.state.cancel_and_escalate("s1", crate::storage::now_utc()).await.unwrap();
+    let activity = f.state.sessions.lock().await["s1"].activity.clone();
+    assert!(f.state.storage.pause_of("s1").await.unwrap().is_some());
+    sqlx::query("CREATE TRIGGER refuse_delete BEFORE DELETE ON session_pauses BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        .execute(f.state.storage.pool())
+        .await
+        .unwrap();
+    for attempt in ["resume", "send"] {
+        let refused = match attempt {
+            "resume" => f.state.resume_session("s1").await,
+            _ => f.state.broadcast("s1", "steer", Authored::ByUser).await,
+        };
+        assert!(refused.unwrap_err().to_string().contains("stays paused"), "{attempt}");
+        assert!(activity.is_paused(), "{attempt}: the Pause stands");
+        assert!(f.state.storage.pause_of("s1").await.unwrap().is_some(), "{attempt}: the row stays");
+        assert!(!channel_says(&f, "steer").await, "{attempt}: nothing was posted");
+    }
+    sqlx::query("DROP TRIGGER refuse_delete").execute(f.state.storage.pool()).await.unwrap();
+    f.state.resume_session("s1").await.unwrap();
+    assert!(!activity.is_paused());
+    assert_eq!(f.state.storage.pause_of("s1").await.unwrap(), None);
+    f.end().await;
+}
