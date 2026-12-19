@@ -361,23 +361,24 @@ fn the_strict_path_refuses_without_the_app_or_a_trusted_answer() {
     std::fs::create_dir_all(data.path().join(".local")).unwrap();
     let repo = staged_repo("clean\n");
     let msg = message(data.path(), "fine\n");
-    let refused = |why_part: &str| {
+    // Refused, with one of the reasons `why_parts` names.
+    let refused = |why_parts: &[&str]| {
         let err = hook_strict::block_on(ask(data.path(), FINDINGS_ENDPOINT, &valid(), SHORT)).unwrap_err();
-        assert!(err.contains(why_part), "{why_part}: {err}");
+        assert!(why_parts.iter().any(|why| err.contains(why)), "{why_parts:?}: {err}");
         assert_eq!(strict_commit_msg("test", data.path(), None, &msg, &valid(), SHORT), 1);
     };
     // No public key yet.
-    refused("public key");
+    refused(&["public key"]);
     let key = ensure_signing_key(data.path()).unwrap();
     // No address: the app is closed.
-    refused("not running");
-    // An address nobody listens on.
+    refused(&["not running"]);
+    // An address nobody listens on. The connection fails at once, or (as on
+    // Windows, which retries a refused loopback connection for about a
+    // second) the short wait ends first: refused either way. The wait's own
+    // reason is pinned by the silent app below.
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     std::fs::write(data.path().join(".local/signaling-addr"), closed.to_string()).unwrap();
-    // Windows retries a refused loopback connection for about a second
-    // before it reports it, so there the short wait ends first: refused
-    // either way, with the wait's own reason.
-    refused(if cfg!(windows) { "did not answer" } else { "could not be reached" });
+    refused(&["could not be reached", "did not answer"]);
     // The fake itself is right: signed as the app signs, it is accepted.
     let server = fake_app(data.path(), Fake::Valid, &key);
     assert_eq!(strict_commit_msg("test", data.path(), None, &msg, &valid(), SHORT), 0);
