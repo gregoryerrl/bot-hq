@@ -2328,9 +2328,9 @@ impl AppState {
         // below runs the session normally (a Send while Paused = clarify/steer; the
         // Resume button routes here too, as a resume-notice broadcast).
         handle.activity.set_paused(false);
-        // And its database record, under this same hold — a Pause latched
-        // after this release cannot have its record deleted by it (#199).
-        self.pause_records.release(&self.storage, session_id).await;
+        // And its database record (#199): marked released under this same
+        // hold, with no await; the delete runs once the hold is dropped.
+        let pause_delete_owed = self.pause_records.release_now(session_id);
         let phase = handle.ipav.lock().await.current_phase;
         // Consume any queued post-cancel reconciliation directive for this
         // session (set by cancel_session_turn) — prepended wire-only so the
@@ -2402,7 +2402,28 @@ impl AppState {
         // always cleared; `broadcast_marks_nobody_busy` pins this loop deleted.
         self.bridge
             .notify_message_persisted(Arc::from(session_id), id);
+        drop(sessions);
+        if pause_delete_owed {
+            self.settle_pause_release(session_id).await;
+        }
         Ok(())
+    }
+
+    /// The delete a release left owed (#199), with the sessions lock no
+    /// longer held (EYES 581d89c4). One that fails stays owed, and is said.
+    async fn settle_pause_release(&self, session_id: &str) {
+        if let Err(e) = self.pause_records.settle(&self.storage, session_id).await {
+            tracing::warn!(session_id, error = %e, "pause: the released Pause's record could not be deleted");
+            crate::core::post_system_notice(
+                &self.storage,
+                Some(&self.bridge),
+                session_id,
+                MessageKind::SystemNotice,
+                crate::core::pause_record::PAUSE_NOT_CLEARED_NOTICE,
+                None,
+            )
+            .await;
+        }
     }
 
     /// **One Send, one event: the typed message plus every staged tray answer
@@ -2488,7 +2509,7 @@ impl AppState {
         // engagement bump (the idle watchdog re-arms on user input) and the
         // pause latch down (a Send while paused is the steer). Nothing to drop
         // — the rows are persisted and the ring replays them off cursors.
-        {
+        let pause_delete_owed = {
             let sessions = self.sessions.lock().await;
             if let Some(handle) = sessions.get(session_id) {
                 handle
@@ -2498,8 +2519,13 @@ impl AppState {
                     self.pending_reconcile.lock().await.insert(session_id.to_string());
                 }
                 handle.activity.set_paused(false);
-                self.pause_records.release(&self.storage, session_id).await;
+                self.pause_records.release_now(session_id)
+            } else {
+                false
             }
+        };
+        if pause_delete_owed {
+            self.settle_pause_release(session_id).await;
         }
         self.user_responded(session_id, Vec::new(), true, true, None).await;
         Ok(())
@@ -4489,6 +4515,65 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), press).await.expect("bounded").unwrap().unwrap();
         assert!(storage.pause_of(&sid).await.unwrap().is_some(), "stored once the writer was free");
         activity.set_paused(false);
+    }
+
+    /// #199 (EYES 581d89c4): a released Pause's delete waiting for a held
+    /// writer in one session holds no lock another session's Pause needs —
+    /// that Pause's interrupt goes out at once.
+    #[tokio::test]
+    async fn an_owed_delete_waiting_for_the_writer_does_not_delay_another_sessions_pause() {
+        let a = format!("s-pause-owed-a-{}", std::process::id());
+        let b = format!("s-pause-owed-b-{}", std::process::id());
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(&dir.path().join("t.db")).await.unwrap();
+        storage.create_session(&a, "t", None).await.unwrap();
+        storage.create_session(&b, "t", None).await.unwrap();
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let server = crate::signaling::start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+        let state = Arc::new(AppState::new(crate::paths::Paths::for_data_dir(dir.path().to_path_buf()), storage.clone(), server).await);
+        // Session A: a stored Pause, released, its delete owed.
+        let (handle_a, _stdin_a) = crate::core::session::stub_session_for_tests(&a, &bridge).await;
+        let activity_a = Arc::clone(&handle_a.activity);
+        state.sessions.lock().await.insert(a.clone(), handle_a);
+        let stamp = state.pause_records.stamp(&a, activity_a.latch_pause(), &activity_a);
+        state.pause_records.record(&storage, &a, &stamp, &crate::storage::PausedBy::User).await;
+        activity_a.set_paused(false);
+        assert!(state.pause_records.release_now(&a));
+        // Session B: live, mid-turn, about to be paused.
+        let (mut handle_b, _stdin_b) = crate::core::session::stub_session_for_tests(&b, &bridge).await;
+        let (ctx, mut crx) = tokio::sync::mpsc::channel(4);
+        let (ktx, _krx) = tokio::sync::oneshot::channel();
+        let (itx, _irx) = tokio::sync::mpsc::channel(4);
+        let (_etx, erx) = tokio::sync::mpsc::channel(1);
+        handle_b.participants[0].handle = crate::agents::AgentHandle::from_parts("hands".into(), b.as_str(), erx, itx, ctx, ktx);
+        let activity_b = Arc::clone(&handle_b.activity);
+        state.sessions.lock().await.insert(b.clone(), handle_b);
+        activity_b.set_busy_slug("hands", true);
+        let mut writer = storage.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+        let settle = tokio::spawn({
+            let state = Arc::clone(&state);
+            let a = a.clone();
+            async move { state.settle_pause_release(&a).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!settle.is_finished(), "A's delete waits for the writer");
+        let press = tokio::spawn({
+            let state = Arc::clone(&state);
+            let b = b.clone();
+            async move { state.cancel_and_escalate(&b, "2026-12-19T15:30:00Z".into()).await }
+        });
+        let interrupt = tokio::time::timeout(std::time::Duration::from_secs(1), crx.recv()).await;
+        assert!(matches!(interrupt, Ok(Some(_))), "B is interrupted while A's delete waits");
+        activity_b.set_busy_slug("hands", false);
+        sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+        drop(writer);
+        tokio::time::timeout(std::time::Duration::from_secs(10), settle).await.expect("bounded").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), press).await.expect("bounded").unwrap().unwrap();
+        assert_eq!(storage.pause_of(&a).await.unwrap(), None, "A's released Pause is deleted");
+        assert!(storage.pause_of(&b).await.unwrap().is_some(), "B's Pause is stored");
+        activity_b.set_paused(false);
     }
 
     /// #216 (EYES 39573ed7): a stale session whose runtime a Pause ended is
