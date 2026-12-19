@@ -163,6 +163,13 @@ fn only_a_readable_probe_is_lenient_and_only_a_valid_signed_answer_passes_strict
             // Running as root: a mode-000 file is still readable. Not this case.
             continue;
         }
+        // An unreadable probe is what a sandbox's read deny makes, and Claude
+        // Code has no sandbox on Windows; nor can mode bits make the file
+        // unreadable there, so this fixture has no such case on Windows.
+        #[cfg(not(unix))]
+        if matches!(probe, ProbeState::Unreadable) {
+            continue;
+        }
         assert_eq!(matches!(place, HookPlace::Lenient), matches!(probe, ProbeState::Readable), "{probe:?}");
         for (label, cx) in &tickets {
             let sid = cx.session_id.as_deref();
@@ -367,7 +374,10 @@ fn the_strict_path_refuses_without_the_app_or_a_trusted_answer() {
     // An address nobody listens on.
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     std::fs::write(data.path().join(".local/signaling-addr"), closed.to_string()).unwrap();
-    refused("could not be reached");
+    // Windows retries a refused loopback connection for about a second
+    // before it reports it, so there the short wait ends first: refused
+    // either way, with the wait's own reason.
+    refused(if cfg!(windows) { "did not answer" } else { "could not be reached" });
     // The fake itself is right: signed as the app signs, it is accepted.
     let server = fake_app(data.path(), Fake::Valid, &key);
     assert_eq!(strict_commit_msg("test", data.path(), None, &msg, &valid(), SHORT), 0);

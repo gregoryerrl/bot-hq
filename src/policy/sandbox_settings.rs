@@ -734,6 +734,13 @@ pub fn apply(settings: &mut Map<String, Value>, prepared: &SandboxSettings) -> R
 mod tests {
     use super::*;
 
+    // The block's lists name POSIX paths: Claude Code's sandbox exists on
+    // macOS and Linux only, and on Windows [`prepare_with`] refuses before
+    // any list is built. The tests of the lists' contents are therefore
+    // `#[cfg(unix)]`; what the builder does with a Windows path (it refuses
+    // it, it never writes one half-converted) is
+    // `on_windows_the_lists_refuse_a_path_they_cannot_name`.
+
     fn inputs<'a>(data: &'a Path, wd: Option<&'a Path>, git: Option<GitPlaces>) -> SandboxInputs<'a> {
         SandboxInputs { data_dir: data, working_dir: wd, git, private_env: vec![] }
     }
@@ -743,6 +750,7 @@ mod tests {
     }
 
     /// The fixed part of the block, and its plain path forms.
+    #[cfg(unix)] // POSIX lists: see the note above.
     #[test]
     fn the_block_turns_the_sandbox_on_and_forbids_the_unsandboxed_retry() {
         let data = tempfile::tempdir().unwrap();
@@ -770,6 +778,7 @@ mod tests {
 
     /// Outside the data folder: the whole data folder is denied, with its
     /// anchors; the repository's hooks, config and config.worktree too.
+    #[cfg(unix)] // POSIX lists: see the note above.
     #[test]
     fn the_trust_anchors_are_denied_for_writes() {
         let data = tempfile::tempdir().unwrap();
@@ -800,6 +809,7 @@ mod tests {
     /// Inside the data folder: everything beside the path down to the working
     /// folder is denied — other sessions' worktrees, the database, the probe —
     /// and the path itself and the working folder are not.
+    #[cfg(unix)] // POSIX lists: see the note above.
     #[test]
     fn a_working_folder_inside_the_data_folder_stays_writable_and_nothing_beside_it() {
         let data = tempfile::tempdir().unwrap();
@@ -822,6 +832,7 @@ mod tests {
     }
 
     /// The Linux forms: a root before each `**`, never a leading wildcard.
+    #[cfg(unix)] // POSIX lists: see the note above.
     #[test]
     fn the_read_denies_name_a_root_before_any_wildcard() {
         let data = tempfile::tempdir().unwrap();
@@ -834,6 +845,7 @@ mod tests {
     }
 
     /// A role's or model row's own block: only what narrows is kept.
+    #[cfg(unix)] // POSIX lists: see the note above.
     #[test]
     fn a_participants_own_block_keeps_only_what_narrows() {
         let data = tempfile::tempdir().unwrap();
@@ -892,6 +904,7 @@ mod tests {
     }
 
     /// No block of theirs: ours as built.
+    #[cfg(unix)] // POSIX lists: see the note above.
     #[test]
     fn without_their_block_ours_goes_in_as_built() {
         let data = tempfile::tempdir().unwrap();
@@ -1129,6 +1142,7 @@ mod tests {
 
     /// The file tools run outside the sandbox: each protected place, and the
     /// account's settings, is denied to `Edit` too.
+    #[cfg(unix)] // POSIX lists: see the note above.
     #[test]
     fn the_file_tools_are_kept_off_the_protected_places() {
         let data = tempfile::tempdir().unwrap();
@@ -1195,7 +1209,14 @@ mod tests {
 
         // What a sandboxed command in the worktree may not write: the `.git`
         // file, each worktree's config, the project's Claude Code settings.
+        // A POSIX list (see the note above): on Windows git's places are
+        // established as everywhere, and the list refuses to name them.
         let data = tempfile::tempdir().unwrap();
+        if cfg!(windows) {
+            let err = deny_writes(&inputs(data.path(), Some(&wt), Some(places.clone()))).unwrap_err();
+            assert!(err.contains("cannot be named in the sandbox's settings"), "{err}");
+            return;
+        }
         let w = deny_writes(&inputs(data.path(), Some(&wt), Some(places.clone()))).unwrap();
         for p in [
             wt.join(".git"),
@@ -1208,5 +1229,24 @@ mod tests {
         }
         let main_w = deny_writes(&inputs(data.path(), Some(&main), git_places(&main).unwrap())).unwrap();
         assert!(!main_w.contains(&s(&main.join(".git"))), "a main checkout's .git folder stays writable: {main_w:?}");
+    }
+
+    /// Windows: a drive path is not a sandbox path. Every list that must name
+    /// one refuses, so no block is ever built with a place left out or
+    /// half-converted; the read list keeps only its home root. (Unreached in
+    /// use: [`prepare_with`] refuses first, `prepare_refuses_what_it_cannot_establish`.)
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_the_lists_refuse_a_path_they_cannot_name() {
+        let data = tempfile::tempdir().unwrap();
+        let wd = tempfile::tempdir().unwrap();
+        assert_eq!(sandbox_path(data.path()), None);
+        let named = |err: String| assert!(err.contains("cannot be named in the sandbox's settings"), "{err}");
+        named(deny_writes(&inputs(data.path(), None, None)).unwrap_err());
+        named(deny_writes(&inputs(data.path(), Some(wd.path()), None)).unwrap_err());
+        named(sandbox_block(&inputs(data.path(), Some(wd.path()), None)).unwrap_err());
+        named(edit_deny_rules(&inputs(data.path(), Some(wd.path()), None), None).unwrap_err());
+        let r = deny_reads(&inputs(data.path(), Some(wd.path()), None));
+        assert!(!r.is_empty() && r.iter().all(|p| p.starts_with("~/**/")), "{r:?}");
     }
 }

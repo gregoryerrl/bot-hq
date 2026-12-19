@@ -5072,18 +5072,21 @@ mod tests {
     /// reaches the spawn config of every participant; no policy or `off`
     /// leaves it false. A policy that cannot be resolved spawns unsandboxed
     /// only when it plainly does not turn the sandbox on; with `on` in it, or
-    /// when it is not YAML at all, no participant is started (`None`) and the
-    /// session is told why. Deleting the read in `participant_spawn_config`
-    /// must turn this red.
+    /// when it is not YAML at all, no participant is started (`Err`, with
+    /// what its notice names) and the session is told why. On Windows, where
+    /// Claude Code has no sandbox, `on` itself refuses the spawn with that
+    /// reason. Deleting the read in `participant_spawn_config` must turn this
+    /// red.
     #[tokio::test]
     async fn the_sessions_sandbox_policy_reaches_the_spawn_config() {
+        let on: Result<bool, &str> = if cfg!(windows) { Err("which Claude Code does not offer on Windows") } else { Ok(true) };
         for (yaml, expect) in [
-            (Some("sandbox: on\n"), Some(true)),
-            (Some("sandbox: off\n"), Some(false)),
-            (Some("push_gate: sometimes\n"), Some(false)),
-            (Some("sandbox: on\npush_gate: sometimes\n"), None),
-            (Some("sandbox: [\n"), None),
-            (None, Some(false)),
+            (Some("sandbox: on\n"), on),
+            (Some("sandbox: off\n"), Ok(false)),
+            (Some("push_gate: sometimes\n"), Ok(false)),
+            (Some("sandbox: on\npush_gate: sometimes\n"), Err("general-policy.yaml")),
+            (Some("sandbox: [\n"), Err("general-policy.yaml")),
+            (None, Ok(false)),
         ] {
             let s = Storage::memory().await.unwrap();
             s.create_session("s1", "t", None).await.unwrap();
@@ -5124,15 +5127,18 @@ mod tests {
                     &*no_codex_probe(),
                 )
                 .await;
-                let Some(expect) = expect else {
-                    let Err(err) = cfg else { panic!("refused: no participant is started ({slug}, {yaml:?})") };
-                    assert!(format!("{err:#}").contains("not started"), "{slug}: {err:#}");
-                    let rows = s.messages_for_session("s1", None).await.unwrap();
-                    assert!(
-                        rows.iter().any(|m| m.content.contains(&format!("{slug} was not started")) && m.content.contains("general-policy.yaml")),
-                        "a notice names the file: {rows:?}"
-                    );
-                    continue;
+                let expect = match expect {
+                    Ok(expect) => expect,
+                    Err(named) => {
+                        let Err(err) = cfg else { panic!("refused: no participant is started ({slug}, {yaml:?})") };
+                        assert!(format!("{err:#}").contains("not started"), "{slug}: {err:#}");
+                        let rows = s.messages_for_session("s1", None).await.unwrap();
+                        assert!(
+                            rows.iter().any(|m| m.content.contains(&format!("{slug} was not started")) && m.content.contains(named)),
+                            "a notice names {named:?}: {rows:?}"
+                        );
+                        continue;
+                    }
                 };
                 let cfg = cfg.expect("spawn config");
                 assert_eq!(cfg.sandbox.is_some(), expect, "{slug}, policy {yaml:?}");

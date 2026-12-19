@@ -476,7 +476,9 @@ mod tests {
         let d = data();
         ensure_signing_key(d.path()).unwrap();
         let rules = crate::policy::boundary::read_deny_rules(Some(d.path()));
-        let rule = |p: PathBuf| format!("Read(/{})", p.display());
+        // Claude Code's absolute form: `//` then the POSIX path, so
+        // `C:\Users\a` is `//c/Users/a` on Windows.
+        let rule = |p: PathBuf| format!("Read({})", crate::policy::boundary::absolute_rule_path(&p).unwrap());
         assert!(rules.contains(&rule(signing_key_dir(d.path()).join("**"))), "{rules:?}");
         assert!(rules.contains(&rule(probe_path(d.path()))), "{rules:?}");
         let public = verify_key_path(d.path()).display().to_string();

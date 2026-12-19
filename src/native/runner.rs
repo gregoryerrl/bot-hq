@@ -7882,8 +7882,9 @@ mod tests {
     /// worktree Claude Code is about to make, and a wake on the worktree it
     /// made; a policy that cannot be read to say otherwise, a local settings
     /// file that widens the sandbox, and a worktree that is gone each refuse
-    /// with `sandbox_refused`. The account is a folder of the test's own, never
-    /// the developer's `~/.claude`.
+    /// with `sandbox_refused`. Off macOS every start under `on` is refused with
+    /// that code and the platform's reason. The account is a folder of the
+    /// test's own, never the developer's `~/.claude`.
     #[tokio::test]
     async fn a_project_that_turns_the_sandbox_on_gets_it_at_the_start_and_at_each_wake() {
         let w = World::new().await;
@@ -7923,8 +7924,21 @@ mod tests {
         assert_eq!(asked.lock().unwrap().as_slice(), ["pilot"], "the registered folder was asked for the project");
         assert!(w.fake.calls().iter().all(|call| !call.starts_with("launch ")), "a refused start launched");
 
-        // A local settings file that widens the sandbox refuses by name.
         std::fs::write(registered.join("policy.yaml"), "sandbox: on\n").unwrap();
+        if !cfg!(target_os = "macos") {
+            // Off macOS a start under `sandbox: on` is refused for that
+            // reason first: the protections of the worktree Claude Code is
+            // about to make cannot be verified (Linux binds only what
+            // exists; Windows has no sandbox). Nothing is launched.
+            let report = start().await.unwrap();
+            assert_eq!(word(&report), (State::Failed, "sandbox_refused"), "{report:?}");
+            assert!(report.text.contains("cannot be verified on this system"), "{}", report.text);
+            assert!(w.fake.calls().iter().all(|call| !call.starts_with("launch ")), "a refused start launched");
+            return;
+        }
+
+        // A local settings file that widens the sandbox refuses by name (the
+        // rest of this test is macOS's).
         let local = w.path("user/.claude/settings.local.json");
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         std::fs::write(&local, r#"{"sandbox": {"excludedCommands": ["git"]}}"#).unwrap();
@@ -7935,11 +7949,6 @@ mod tests {
 
         w.fake.launches.lock().unwrap().push_back(Launch::RunsInAWorktree(Place::Own));
         let report = start().await.unwrap();
-        if !cfg!(target_os = "macos") {
-            // The first worktree's protections cannot be verified off macOS.
-            assert_eq!(word(&report), (State::Failed, "sandbox_refused"), "{report:?}");
-            return;
-        }
         assert_eq!(word(&report), (State::Succeeded, "started"), "{report:?}");
         let (run, name, file): (i64, String, String) = sqlx::query_as("SELECT id, name_tag, launch_settings_path FROM runs WHERE ended_at IS NULL").fetch_one(w.db.pool()).await.unwrap();
         let read = |file: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap() };
