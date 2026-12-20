@@ -122,6 +122,8 @@ pub struct SandboxInputs<'a> {
     pub git: Option<GitPlaces>,
     /// Private variable names (`boundary::private_env_names`).
     pub private_env: Vec<String>,
+    /// The hosts the project's policy lists (`sandbox_network`).
+    pub network: Vec<String>,
 }
 
 /// A path as a sandbox list reads it: absolute, `/`-separated. None for a
@@ -284,11 +286,19 @@ pub fn sandbox_block(inputs: &SandboxInputs<'_>) -> Result<Value, String> {
     let mut names: Vec<&str> = inputs.private_env.iter().map(String::as_str).filter(|n| env_name_ok(n)).collect();
     names.sort_unstable();
     names.dedup();
+    // The project's hosts, and with them a deterministic refusal of every
+    // other host instead of a prompt. No list: the network block is what it
+    // was before the list existed.
+    let mut network = json!({ "allowLocalBinding": true });
+    if !inputs.network.is_empty() {
+        network["allowedDomains"] = json!(inputs.network);
+        network["strictAllowlist"] = json!(true);
+    }
     Ok(json!({
         "enabled": true,
         "failIfUnavailable": true,
         "allowUnsandboxedCommands": false,
-        "network": { "allowLocalBinding": true },
+        "network": network,
         "filesystem": {
             "allowWrite": CACHE_WRITES,
             "denyWrite": deny_writes(inputs)?,
@@ -340,9 +350,11 @@ fn append_strings(block: &mut Value, a: &str, b: &str, extra: Vec<String>) {
 /// Put `ours` into `settings["sandbox"]`, merging the `sandbox` block a role
 /// override or the model row already put there. Of theirs only what narrows
 /// is kept: `filesystem.denyRead` and `denyWrite`, `credentials.files` and
-/// `envVars` entries in `deny` mode, and `network.allowedDomains` and
-/// `deniedDomains` (the network is not limited by this block). Everything
-/// else of theirs — `excludedCommands`, the `enableWeaker…` switches,
+/// `envVars` entries in `deny` mode, `network.deniedDomains`, and
+/// `network.strictAllowlist` when it is `true`. Their `allowedDomains` is
+/// dropped: the hosts a sandboxed command reaches come from the project's
+/// policy (`sandbox_network`) alone, so bot-hq never widens the network on a
+/// role's or model row's word. Everything else of theirs — `excludedCommands`, the `enableWeaker…` switches,
 /// `allowRead`, `filesystem.disabled`, Unix-socket allowances, program paths
 /// — is dropped. Returns the dropped keys, for the caller to log.
 pub fn merge_into(settings: &mut Map<String, Value>, ours: Value) -> Vec<String> {
@@ -370,11 +382,14 @@ pub fn merge_into(settings: &mut Map<String, Value>, ours: Value) -> Vec<String>
         }
     }
     block["credentials"]["envVars"] = json!(env);
-    for key in ["allowedDomains", "deniedDomains"] {
-        let list = strings_at(&theirs, "network", key);
-        if !list.is_empty() {
-            block["network"][key] = json!(list);
+    append_strings(&mut block, "network", "deniedDomains", strings_at(&theirs, "network", "deniedDomains"));
+    if strings_at(&block, "network", "deniedDomains").is_empty() {
+        if let Some(network) = block["network"].as_object_mut() {
+            network.remove("deniedDomains");
         }
+    }
+    if theirs.get("network").and_then(|n| n.get("strictAllowlist")) == Some(&Value::Bool(true)) {
+        block["network"]["strictAllowlist"] = json!(true);
     }
     // Name what was dropped.
     for (key, value) in map {
@@ -383,7 +398,7 @@ pub fn merge_into(settings: &mut Map<String, Value>, ours: Value) -> Vec<String>
                 let kept: &[&str] = match key.as_str() {
                     "filesystem" => &["denyRead", "denyWrite"],
                     "credentials" => &["files", "envVars"],
-                    _ => &["allowedDomains", "deniedDomains", "allowLocalBinding"],
+                    _ => &["deniedDomains", "allowLocalBinding", "strictAllowlist"],
                 };
                 if let Some(inner) = value.as_object() {
                     dropped.extend(inner.keys().filter(|k| !kept.contains(&k.as_str())).map(|k| format!("{key}.{k}")));
@@ -476,7 +491,7 @@ pub fn widening_keys(sandbox: &Value) -> Vec<String> {
         let inner_ok: Option<&[&str]> = match key.as_str() {
             "filesystem" => Some(&["denyRead", "denyWrite"]),
             "credentials" => Some(&["files", "envVars"]),
-            "network" => Some(&["allowedDomains", "deniedDomains", "allowLocalBinding"]),
+            "network" => Some(&["allowedDomains", "deniedDomains", "allowLocalBinding", "strictAllowlist"]),
             _ => None,
         };
         match (key.as_str(), inner_ok) {
@@ -545,6 +560,122 @@ pub fn attest_value(what: &str, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// What a sandboxed participant's commands can reach on the network, as the
+/// spawn verifies it: the hosts the project's policy lists (bot-hq writes
+/// those and nothing else), the hosts other settings layers name (Claude
+/// Code merges a layer's `sandbox.network.allowedDomains` and may honour a
+/// `WebFetch(domain:…)` grant; bot-hq does not write them, and names them),
+/// and the host of the checkout's `origin`, for a notice that asks nothing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NetworkReport {
+    pub listed: Vec<String>,
+    /// `(host, the layer that names it)`, sorted, without repeats.
+    pub elsewhere: Vec<(String, String)>,
+    pub remote_host: Option<String>,
+}
+
+impl NetworkReport {
+    /// The one notice row a spawn posts: the hosts its commands can reach.
+    pub fn notice(&self, agent: &str) -> String {
+        let quoted = |hosts: &[String]| hosts.iter().map(|h| format!("`{h}`")).collect::<Vec<_>>().join(", ");
+        let mut text = if self.listed.is_empty() {
+            let remote = self.remote_host.as_ref().map(|h| format!("; the project's remote is on `{h}`")).unwrap_or_default();
+            format!("🌐 [bot-hq] {agent} runs in Claude Code's sandbox with no host listed for its commands (the project's `sandbox_network` is empty{remote}).")
+        } else {
+            let only = if self.elsewhere.is_empty() { ", and no other host" } else { "" };
+            let mut text = format!(
+                "🌐 [bot-hq] {agent} runs in Claude Code's sandbox; its commands can reach {} (the project's `sandbox_network`){only}.",
+                quoted(&self.listed)
+            );
+            if let Some(h) = self.remote_host.as_ref().filter(|h| !self.listed.iter().any(|l| host_covers(l, h))) {
+                text.push_str(&format!(" The project's remote is on `{h}`, which the list does not name."));
+            }
+            text
+        };
+        if !self.elsewhere.is_empty() {
+            let named: Vec<String> = self.elsewhere.iter().map(|(host, layer)| format!("`{host}` ({layer})")).collect();
+            text.push_str(&format!(" Other settings also name hosts, which Claude Code may let through: {}.", named.join(", ")));
+        }
+        text
+    }
+}
+
+/// Whether a listed entry (`host`, `*.domain`, either with `:port`) covers
+/// `host` on some port.
+fn host_covers(entry: &str, host: &str) -> bool {
+    let name = entry.split(':').next().unwrap_or(entry).to_ascii_lowercase();
+    match name.strip_prefix("*.") {
+        Some(domain) => host.strip_suffix(domain).is_some_and(|rest| rest.ends_with('.') && rest.len() > 1),
+        None => name == host,
+    }
+}
+
+/// The hosts a settings layer names for the network: its
+/// `sandbox.network.allowedDomains` and its `permissions.allow` grants of
+/// the form `WebFetch(domain:<host>)`.
+pub fn network_grants(value: &Value) -> Vec<String> {
+    let mut out = strings_at(value.get("sandbox").unwrap_or(&Value::Null), "network", "allowedDomains");
+    out.extend(
+        strings_at(value, "permissions", "allow")
+            .iter()
+            .filter_map(|rule| rule.strip_prefix("WebFetch(domain:").and_then(|r| r.strip_suffix(')')))
+            .map(str::to_string),
+    );
+    out
+}
+
+/// [`network_grants`] of each settings file that exists and parses (the
+/// attestation has already refused one that cannot be read or parsed).
+fn layer_grants(files: &[PathBuf]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else { continue };
+        out.extend(network_grants(&value).into_iter().map(|host| (host, file.display().to_string())));
+    }
+    out
+}
+
+/// The host of a git remote URL — `https://[user[:pw]@]host[:port]/…`,
+/// `ssh://[user@]host[:port]/…`, `[user@]host:path` — and nothing else of
+/// it (a URL can carry a credential).
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next()?,
+        None if !url.starts_with('/') && url.contains(':') => url.split(':').next()?,
+        None => return None,
+    };
+    let host = rest.rsplit('@').next()?;
+    let host = match url.contains("://") {
+        true => host.split(':').next()?,
+        false => host,
+    };
+    crate::policy::is_sandbox_host(host).then(|| host.to_ascii_lowercase())
+}
+
+/// The host of the checkout's `origin`, asked with bot-hq's environment less
+/// every `GIT_*` variable. `None` when there is none or git does not say.
+fn remote_host(working_dir: &Path) -> Option<String> {
+    let mut cmd = crate::process::command("git");
+    cmd.env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| !name.to_string_lossy().starts_with("GIT_")))
+        .arg("-C")
+        .arg(working_dir)
+        .args(["config", "--get", "remote.origin.url"]);
+    let out = cmd.output().ok().filter(|o| o.status.success())?;
+    url_host(String::from_utf8(out.stdout).ok()?.trim())
+}
+
+/// The report for a spawn: the listed hosts, the other layers' grants, the
+/// checkout's remote host.
+fn network_report(network: &[String], elsewhere: Vec<(String, String)>, working_dir: &Path) -> NetworkReport {
+    let mut elsewhere = elsewhere;
+    elsewhere.retain(|(host, _)| !network.contains(host));
+    elsewhere.sort();
+    elsewhere.dedup();
+    NetworkReport { listed: network.to_vec(), elsewhere, remote_host: remote_host(working_dir) }
+}
+
 /// What a sandboxed Claude Code participant's `--settings` gets, prepared
 /// before the spawn (where a failure can refuse it) and applied by
 /// `agents::spawn::build_command`.
@@ -554,6 +685,8 @@ pub struct SandboxSettings {
     pub block: Value,
     /// [`edit_deny_rules`], for `permissions.deny`.
     pub edit_denies: Vec<String>,
+    /// What its commands can reach on the network, for the spawn's notice.
+    pub network: NetworkReport,
 }
 
 /// Prepare a sandboxed participant's settings, or say why it cannot start:
@@ -569,8 +702,9 @@ pub fn prepare(
     working_dir: Option<&Path>,
     account_dir: Option<&Path>,
     private_env: Vec<String>,
+    network: Vec<String>,
 ) -> Result<SandboxSettings, String> {
-    prepare_with(data_dir, working_dir, account_dir, private_env, &[])
+    prepare_with(data_dir, working_dir, account_dir, private_env, network, &[])
 }
 
 /// [`prepare`], with more folders whose `.claude/settings*.json` are
@@ -580,6 +714,7 @@ pub fn prepare_with(
     working_dir: Option<&Path>,
     account_dir: Option<&Path>,
     private_env: Vec<String>,
+    network: Vec<String>,
     more_projects: &[&Path],
 ) -> Result<SandboxSettings, String> {
     if cfg!(windows) {
@@ -597,9 +732,11 @@ pub fn prepare_with(
         projects.extend(working_dir.ancestors().skip(1).take_while(|dir| dir.starts_with(&top)));
     }
     projects.extend_from_slice(more_projects);
-    attest_layers(&settings_layers(&config_dir, &projects)?)?;
-    let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&working_dir), git, private_env };
-    Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))? })
+    let layers = settings_layers(&config_dir, &projects)?;
+    attest_layers(&layers)?;
+    let report = network_report(&network, layer_grants(&layers), &working_dir);
+    let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&working_dir), git, private_env, network };
+    Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))?, network: report })
 }
 
 fn resolved(path: &Path) -> Result<PathBuf, String> {
@@ -640,6 +777,7 @@ pub fn prepare_for_run(
     base_commit: &str,
     account_dir: Option<&Path>,
     private_env: Vec<String>,
+    network: Vec<String>,
     local: Option<&Value>,
 ) -> Result<SandboxSettings, String> {
     if !cfg!(target_os = "macos") {
@@ -653,16 +791,24 @@ pub fn prepare_for_run(
     let config_dir = config_dir_of(account_dir)?;
     let places = git_places(&checkout)?.ok_or_else(|| format!("{} is not a git checkout", checkout.display()))?;
     let wd = checkout.join(".claude").join("worktrees").join(name);
+    let mut elsewhere = Vec::new();
     if let Some(local) = local {
         attest_value("the project's .claude/settings.local.json", local)?;
+        elsewhere.extend(network_grants(local).into_iter().map(|h| (h, "the project's .claude/settings.local.json".to_string())));
     }
-    attest_layers(&settings_layers(&config_dir, &[&checkout])?)?;
+    let layers = settings_layers(&config_dir, &[&checkout])?;
+    attest_layers(&layers)?;
+    elsewhere.extend(layer_grants(&layers));
     for (path, text) in tracked_settings(&checkout, base_commit)? {
         attest_text(&format!("{path} at {base_commit}"), &text)?;
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            elsewhere.extend(network_grants(&value).into_iter().map(|h| (h, format!("{path} at {base_commit}"))));
+        }
     }
+    let report = network_report(&network, elsewhere, &checkout);
     let git = GitPlaces { top: wd.clone(), git_dir: places.common_dir.join("worktrees").join(name), ..places };
-    let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&wd), git: Some(git), private_env };
-    Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))? })
+    let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&wd), git: Some(git), private_env, network };
+    Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))?, network: report })
 }
 
 /// The Claude Code settings files a new worktree holds as tracked files.
@@ -742,7 +888,7 @@ mod tests {
     // `on_windows_the_lists_refuse_a_path_they_cannot_name`.
 
     fn inputs<'a>(data: &'a Path, wd: Option<&'a Path>, git: Option<GitPlaces>) -> SandboxInputs<'a> {
-        SandboxInputs { data_dir: data, working_dir: wd, git, private_env: vec![] }
+        SandboxInputs { data_dir: data, working_dir: wd, git, private_env: vec![], network: vec![] }
     }
 
     fn s(p: &Path) -> String {
@@ -774,6 +920,79 @@ mod tests {
                 assert!(p.starts_with('/') || p.starts_with("~/"), "{list}: {p}");
             }
         }
+    }
+
+    /// The project's hosts go in with a strict refusal of every other host;
+    /// no list leaves the network block as it was before the list existed.
+    /// A role's own hosts are dropped and named, never added.
+    #[cfg(unix)] // POSIX lists: see the note above.
+    #[test]
+    fn the_projects_hosts_go_in_with_a_strict_allowlist_and_only_then() {
+        let data = tempfile::tempdir().unwrap();
+        let mut i = inputs(data.path(), None, None);
+        i.network = vec!["github.com".into(), "*.githubusercontent.com".into()];
+        let b = sandbox_block(&i).unwrap();
+        assert_eq!(
+            b["network"],
+            json!({ "allowLocalBinding": true, "allowedDomains": ["github.com", "*.githubusercontent.com"], "strictAllowlist": true })
+        );
+        let mut settings = Map::new();
+        settings.insert("sandbox".into(), json!({ "network": { "allowedDomains": ["other.example"] } }));
+        assert_eq!(merge_into(&mut settings, b), ["network.allowedDomains"]);
+        assert_eq!(settings["sandbox"]["network"]["allowedDomains"], json!(["github.com", "*.githubusercontent.com"]));
+        // Another layer's strictness or denials narrow: accepted.
+        assert!(widening_keys(&json!({ "network": { "strictAllowlist": true, "deniedDomains": ["x.example"] } })).is_empty());
+    }
+
+    /// What a settings layer names for the network, and the host of a remote
+    /// URL (never its user or password).
+    #[test]
+    fn the_hosts_a_layer_names_and_the_host_of_a_remote() {
+        let layer = json!({
+            "sandbox": { "network": { "allowedDomains": ["a.example"] } },
+            "permissions": { "allow": ["WebFetch(domain:b.example)", "Bash(ls)", "WebFetch"] }
+        });
+        assert_eq!(network_grants(&layer), ["a.example", "b.example"]);
+        assert!(network_grants(&json!({ "permissions": {} })).is_empty());
+        for (url, host) in [
+            ("https://github.com/o/r.git", Some("github.com")),
+            ("https://user:pw@GitHub.com:443/o/r", Some("github.com")),
+            ("ssh://git@github.com:22/o/r.git", Some("github.com")),
+            ("git@github.com:o/r.git", Some("github.com")),
+            ("/srv/repos/r.git", None),
+            ("file:///srv/repos/r.git", None),
+            ("../r.git", None),
+        ] {
+            assert_eq!(url_host(url).as_deref(), host, "{url}");
+        }
+        assert!(host_covers("github.com", "github.com") && host_covers("github.com:443", "github.com"));
+        assert!(host_covers("*.github.com", "api.github.com") && !host_covers("*.github.com", "github.com"));
+        assert!(!host_covers("*.github.com", "evilgithub.com") && !host_covers("hub.com", "github.com"));
+    }
+
+    /// The one notice row: what the commands can reach, what else names hosts,
+    /// and a remote the list does not cover.
+    #[test]
+    fn the_network_notice_names_what_the_commands_can_reach() {
+        let mut r = NetworkReport { listed: vec!["github.com".into(), "api.github.com".into()], elsewhere: vec![], remote_host: Some("github.com".into()) };
+        assert_eq!(
+            r.notice("HANDS"),
+            "🌐 [bot-hq] HANDS runs in Claude Code's sandbox; its commands can reach `github.com`, `api.github.com` (the project's `sandbox_network`), and no other host."
+        );
+        r.listed = vec!["registry.npmjs.org".into()];
+        r.elsewhere = vec![("b.example".into(), "acct/settings.json".into())];
+        assert_eq!(
+            r.notice("HANDS"),
+            "🌐 [bot-hq] HANDS runs in Claude Code's sandbox; its commands can reach `registry.npmjs.org` (the project's `sandbox_network`). \
+             The project's remote is on `github.com`, which the list does not name. \
+             Other settings also name hosts, which Claude Code may let through: `b.example` (acct/settings.json)."
+        );
+        r.listed.clear();
+        r.elsewhere.clear();
+        assert_eq!(
+            r.notice("HANDS"),
+            "🌐 [bot-hq] HANDS runs in Claude Code's sandbox with no host listed for its commands (the project's `sandbox_network` is empty; the project's remote is on `github.com`)."
+        );
     }
 
     /// Outside the data folder: the whole data folder is denied, with its
@@ -862,7 +1081,7 @@ mod tests {
                 "enableWeakerNestedSandbox": true,
                 "ignoreViolations": { "*": ["/"] },
                 "filesystem": { "denyRead": ["~/.pgpass"], "allowRead": ["~/.ssh"], "allowWrite": ["/"], "disabled": true },
-                "network": { "allowedDomains": ["github.com"], "allowAllUnixSockets": true },
+                "network": { "allowedDomains": ["github.com"], "allowAllUnixSockets": true, "deniedDomains": ["ads.example"], "strictAllowlist": true },
                 "credentials": {
                     "files": [{ "path": "~/.kube", "mode": "deny" }, { "path": "~/.x", "mode": "mask" }],
                     "envVars": [{ "name": "GITHUB_TOKEN", "mode": "mask" }, { "name": "NPM_TOKEN", "mode": "deny" }],
@@ -878,7 +1097,11 @@ mod tests {
         assert!(b["filesystem"].get("allowRead").is_none() && b["filesystem"].get("disabled").is_none());
         assert_eq!(b["filesystem"]["allowWrite"], json!(CACHE_WRITES), "theirs widens no write");
         assert!(b["filesystem"]["denyRead"].as_array().unwrap().contains(&json!("~/.pgpass")));
-        assert_eq!(b["network"], json!({ "allowLocalBinding": true, "allowedDomains": ["github.com"] }));
+        assert_eq!(
+            b["network"],
+            json!({ "allowLocalBinding": true, "deniedDomains": ["ads.example"], "strictAllowlist": true }),
+            "their hosts widen nothing; their denials and strictness narrow"
+        );
         assert_eq!(b["credentials"]["files"], json!([{ "path": "~/.kube", "mode": "deny" }]));
         assert_eq!(
             b["credentials"]["envVars"],
@@ -898,7 +1121,8 @@ mod tests {
                 "filesystem.allowWrite",
                 "filesystem.disabled",
                 "ignoreViolations",
-                "network.allowAllUnixSockets"
+                "network.allowAllUnixSockets",
+                "network.allowedDomains"
             ]
         );
     }
@@ -1021,23 +1245,49 @@ mod tests {
         let wd = tempfile::tempdir().unwrap();
         let account = tempfile::tempdir().unwrap();
         if cfg!(windows) {
-            assert!(prepare(data.path(), Some(wd.path()), Some(account.path()), vec![]).unwrap_err().contains("Windows"));
+            assert!(prepare(data.path(), Some(wd.path()), Some(account.path()), vec![], vec![]).unwrap_err().contains("Windows"));
             return;
         }
-        let ok = prepare(data.path(), Some(wd.path()), Some(account.path()), vec!["CANARY_TOKEN".into()]).unwrap();
+        let ok = prepare(data.path(), Some(wd.path()), Some(account.path()), vec!["CANARY_TOKEN".into()], vec![]).unwrap();
         assert_eq!(ok.block["enabled"], true);
         assert_eq!(ok.block["credentials"]["envVars"], json!([{ "name": "CANARY_TOKEN", "mode": "deny" }]));
         let edit = crate::policy::boundary::absolute_rule_path(&account.path().canonicalize().unwrap().join("settings.json")).unwrap();
         assert!(ok.edit_denies.contains(&format!("Edit({edit})")), "{:?}", ok.edit_denies);
 
-        assert!(prepare(data.path(), None, Some(account.path()), vec![]).unwrap_err().contains("no working folder"));
+        assert!(prepare(data.path(), None, Some(account.path()), vec![], vec![]).unwrap_err().contains("no working folder"));
         std::fs::write(account.path().join("settings.json"), r#"{"sandbox":{"excludedCommands":["*"]}}"#).unwrap();
-        let err = prepare(data.path(), Some(wd.path()), Some(account.path()), vec![]).unwrap_err();
+        let err = prepare(data.path(), Some(wd.path()), Some(account.path()), vec![], vec![]).unwrap_err();
         assert!(err.contains("excludedCommands"), "{err}");
         std::fs::remove_file(account.path().join("settings.json")).unwrap();
         std::fs::create_dir_all(wd.path().join(".claude")).unwrap();
         std::fs::write(wd.path().join(".claude/settings.local.json"), r#"{"sandbox":{"filesystem":{"allowRead":["/"]}}}"#).unwrap();
-        assert!(prepare(data.path(), Some(wd.path()), Some(account.path()), vec![]).unwrap_err().contains("allowRead"));
+        assert!(prepare(data.path(), Some(wd.path()), Some(account.path()), vec![], vec![]).unwrap_err().contains("allowRead"));
+    }
+
+    /// The spawn's report: the listed hosts, the hosts another layer names
+    /// (bot-hq writes none of them), and the checkout's remote host.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_lists_the_projects_hosts_and_names_the_others() {
+        let data = tempfile::tempdir().unwrap();
+        let wd = tempfile::tempdir().unwrap();
+        let account = tempfile::tempdir().unwrap();
+        std::fs::write(
+            account.path().join("settings.json"),
+            r#"{"permissions":{"allow":["WebFetch(domain:docs.example)","WebFetch(domain:github.com)"]},"sandbox":{"network":{"allowedDomains":["pkg.example"]}}}"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(wd.path()).args(args).env_remove("GIT_DIR").status().unwrap().success());
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://user:pw@github.com/o/r.git"]);
+        let ok = prepare(data.path(), Some(wd.path()), Some(account.path()), vec![], vec!["github.com".into()]).unwrap();
+        assert_eq!(ok.block["network"]["allowedDomains"], json!(["github.com"]));
+        assert_eq!(ok.block["network"]["strictAllowlist"], true);
+        assert_eq!(ok.network.listed, ["github.com"]);
+        let hosts: Vec<&str> = ok.network.elsewhere.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(hosts, ["docs.example", "pkg.example"], "the listed host is not repeated");
+        assert!(ok.network.elsewhere.iter().all(|(_, layer)| layer.ends_with("settings.json")));
+        assert_eq!(ok.network.remote_host.as_deref(), Some("github.com"));
     }
 
     /// A native run's start (#217 C2b-4): the worktree to be made is protected
@@ -1061,11 +1311,11 @@ mod tests {
         let base = git(&["rev-parse", "HEAD"]);
         let name = "proj-t1-r1-ab12";
         if !cfg!(target_os = "macos") {
-            let err = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], None).unwrap_err();
+            let err = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], vec![], None).unwrap_err();
             assert!(err.contains("cannot be verified"), "{err}");
             return;
         }
-        let ok = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], None).unwrap();
+        let ok = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], vec![], None).unwrap();
         let c = checkout.canonicalize().unwrap();
         let wd = c.join(".claude/worktrees").join(name);
         let deny: Vec<&str> = ok.block["filesystem"]["denyWrite"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
@@ -1076,7 +1326,7 @@ mod tests {
         assert!(ok.edit_denies.iter().any(|r| r.contains(".claude/worktrees") && r.ends_with("/.git)")), "{:?}", ok.edit_denies);
 
         let widening = json!({ "sandbox": { "excludedCommands": ["*"] } });
-        let err = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], Some(&widening)).unwrap_err();
+        let err = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], vec![], Some(&widening)).unwrap_err();
         assert!(err.contains("settings.local.json") && err.contains("excludedCommands"), "{err}");
 
         // Tracked at a later base: what the new worktree will hold.
@@ -1088,9 +1338,9 @@ mod tests {
         git(&["rm", "-q", "--cached", ".claude/settings.json"]);
         git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "untrack"]);
         std::fs::remove_file(checkout.join(".claude/settings.json")).unwrap();
-        let err = prepare_for_run(&data, &checkout, name, &later, Some(&account), vec![], None).unwrap_err();
+        let err = prepare_for_run(&data, &checkout, name, &later, Some(&account), vec![], vec![], None).unwrap_err();
         assert!(err.contains(&format!("at {later}")) && err.contains("allowRead"), "{err}");
-        assert!(prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], None).is_ok(), "the earlier base tracks none");
+        assert!(prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], vec![], None).is_ok(), "the earlier base tracks none");
 
         // A tracked `settings.local.json` is a layer of the new worktree too.
         let commit_file = |rel: &str, body: &str| {
@@ -1103,17 +1353,17 @@ mod tests {
             git(&["rev-parse", "HEAD~1"])
         };
         let tracked_local = commit_file(".claude/settings.local.json", r#"{"sandbox":{"excludedCommands":["*"]}}"#);
-        let err = prepare_for_run(&data, &checkout, name, &tracked_local, Some(&account), vec![], None).unwrap_err();
+        let err = prepare_for_run(&data, &checkout, name, &tracked_local, Some(&account), vec![], vec![], None).unwrap_err();
         assert!(err.contains(&format!(".claude/settings.local.json at {tracked_local}")) && err.contains("excludedCommands"), "{err}");
 
         // A listed entry whose object cannot be read is a failure, never an absence.
         let ok_body = r#"{"model":"x"}"#;
         let unreadable = commit_file(".claude/settings.json", ok_body);
-        assert!(prepare_for_run(&data, &checkout, name, &unreadable, Some(&account), vec![], None).is_ok());
+        assert!(prepare_for_run(&data, &checkout, name, &unreadable, Some(&account), vec![], vec![], None).is_ok());
         let oid = git(&["rev-parse", &format!("{unreadable}:.claude/settings.json")]);
         let object = checkout.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
         std::fs::remove_file(&object).unwrap();
-        let err = prepare_for_run(&data, &checkout, name, &unreadable, Some(&account), vec![], None).unwrap_err();
+        let err = prepare_for_run(&data, &checkout, name, &unreadable, Some(&account), vec![], vec![], None).unwrap_err();
         assert!(err.contains("cannot be read"), "{err}");
 
         // A tracked link is refused: Claude Code would read what it points to.
@@ -1125,19 +1375,19 @@ mod tests {
             let link = git(&["rev-parse", "HEAD"]);
             git(&["rm", "-q", "--cached", ".claude/settings.json"]);
             std::fs::remove_file(checkout.join(".claude/settings.json")).unwrap();
-            let err = prepare_for_run(&data, &checkout, name, &link, Some(&account), vec![], None).unwrap_err();
+            let err = prepare_for_run(&data, &checkout, name, &link, Some(&account), vec![], vec![], None).unwrap_err();
             assert!(err.contains("not a regular file"), "{err}");
         }
 
         // The checkout's own local settings are a layer of the launch.
         std::fs::write(checkout.join(".claude/settings.local.json"), r#"{"sandbox":{"enableWeakerNestedSandbox":true}}"#).unwrap();
-        assert!(prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], None).unwrap_err().contains("enableWeakerNestedSandbox"));
+        assert!(prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], vec![], None).unwrap_err().contains("enableWeakerNestedSandbox"));
         std::fs::remove_file(checkout.join(".claude/settings.local.json")).unwrap();
 
         let missing = "0123456789abcdef0123456789abcdef01234567";
-        assert!(prepare_for_run(&data, &checkout, name, missing, Some(&account), vec![], None).unwrap_err().contains("cannot be listed"));
-        assert!(prepare_for_run(&data, &checkout, name, "HEAD", Some(&account), vec![], None).unwrap_err().contains("not a commit id"));
-        assert!(prepare_for_run(&data, &checkout, "../x", &base, Some(&account), vec![], None).unwrap_err().contains("run name"));
+        assert!(prepare_for_run(&data, &checkout, name, missing, Some(&account), vec![], vec![], None).unwrap_err().contains("cannot be listed"));
+        assert!(prepare_for_run(&data, &checkout, name, "HEAD", Some(&account), vec![], vec![], None).unwrap_err().contains("not a commit id"));
+        assert!(prepare_for_run(&data, &checkout, "../x", &base, Some(&account), vec![], vec![], None).unwrap_err().contains("run name"));
     }
 
     /// The file tools run outside the sandbox: each protected place, and the

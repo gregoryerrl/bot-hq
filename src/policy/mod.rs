@@ -94,6 +94,16 @@ pub struct Policy {
     #[serde(default)]
     pub sandbox: SandboxMode,
 
+    /// The hosts a sandboxed participant's commands may reach (#217, the
+    /// slice "make the sandbox usable"): Claude Code's
+    /// `sandbox.network.allowedDomains`, written only when `sandbox` is `on`.
+    /// Empty (the default) leaves the sandbox's network as it was. Each entry
+    /// is a host, optionally `*.`-prefixed, with an optional `:port`; any
+    /// other entry (a bare `*`, a scheme, a path) fails the policy's parse.
+    /// Like the lists above, a tier's non-empty list replaces the one below.
+    #[serde(default, deserialize_with = "sandbox_hosts")]
+    pub sandbox_network: Vec<String>,
+
     /// Bash commands that always require approval — `request_approval`
     /// kind="per_action", every invocation.
     #[serde(default)]
@@ -280,6 +290,44 @@ pub enum SandboxMode {
     Off,
     /// Participants run inside Claude Code's sandbox.
     On,
+}
+
+/// Whether `entry` is a host as `sandbox.network.allowedDomains` takes one:
+/// dot-separated labels of letters, digits and `-` (none starting or ending
+/// with `-`), the first of which may be `*` when more follow, then an
+/// optional `:port` (1–65535).
+pub fn is_sandbox_host(entry: &str) -> bool {
+    let (host, port) = match entry.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (entry, None),
+    };
+    if port.is_some_and(|p| !p.parse::<u16>().is_ok_and(|n| n > 0) || p.starts_with('+') || p.starts_with('0')) {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let label_ok = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    match labels.split_first() {
+        Some((&"*", rest)) => !rest.is_empty() && rest.iter().all(|l| label_ok(l)),
+        Some(_) => labels.iter().all(|l| label_ok(l)),
+        None => false,
+    }
+}
+
+/// `sandbox_network`'s reader: a list of hosts ([`is_sandbox_host`]), or the
+/// parse fails naming the first entry that is not one.
+fn sandbox_hosts<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<String>, D::Error> {
+    let hosts: Vec<String> = Vec::deserialize(deserializer)?;
+    if let Some(bad) = hosts.iter().find(|h| !is_sandbox_host(h)) {
+        return Err(serde::de::Error::custom(format!(
+            "sandbox_network: {bad:?} is not a host (a host, optionally `*.`-prefixed, with an optional `:port`)"
+        )));
+    }
+    Ok(hosts)
 }
 
 /// The marker a co-author trailer opens with, as the claude CLI writes it.
@@ -588,6 +636,7 @@ pub(crate) const POLICY_KNOWN_KEYS: &[&str] = &[
     "push_gate",
     "force_push",
     "sandbox",
+    "sandbox_network",
     "per_action_approval",
     "production_reads",
     "staging_reads",
@@ -606,6 +655,7 @@ pub(crate) const SESSION_POLICY_KNOWN_KEYS: &[&str] = &[
     "push_gate",
     "force_push",
     "sandbox",
+    "sandbox_network",
     "per_action_approval",
     "production_reads",
     "staging_reads",
@@ -862,6 +912,11 @@ fn merge(base: Policy, overlay: Option<Policy>) -> Policy {
         } else {
             o.sandbox
         },
+        sandbox_network: if o.sandbox_network.is_empty() {
+            base.sandbox_network
+        } else {
+            o.sandbox_network
+        },
         per_action_approval: if o.per_action_approval.is_empty() {
             base.per_action_approval
         } else {
@@ -1035,6 +1090,26 @@ mod tests {
         let p = Policy::resolve(dir.path(), Some("foo"), None).unwrap();
         // overlay replaces (not merges): only project list wins
         assert_eq!(p.forbidden_in_commits, vec!["bot-hq", "hands"]);
+    }
+
+    /// `sandbox_network`: hosts only, empty by default, a project's own list
+    /// replacing the general one; a malformed entry fails the parse.
+    #[test]
+    fn the_sandbox_network_list_takes_hosts_only() {
+        let dir = tempdir().unwrap();
+        assert!(Policy::resolve(dir.path(), Some("foo"), None).unwrap().sandbox_network.is_empty());
+        write(&general_policy_path(dir.path()), "sandbox_network: [example.org]\n");
+        write(&dir.path().join("library/projects/foo/policy.yaml"), "sandbox_network:\n  - github.com\n  - '*.github.com'\n  - db.example.com:5432\n");
+        assert_eq!(Policy::resolve(dir.path(), Some("foo"), None).unwrap().sandbox_network, vec!["github.com", "*.github.com", "db.example.com:5432"]);
+        assert_eq!(Policy::resolve(dir.path(), Some("bar"), None).unwrap().sandbox_network, vec!["example.org"]);
+        for bad in ["'*'", "https://github.com", "github.com/x", "'a b'", "github.com:0", "github.com:70000", "-a.com", "'*.'", "a..b"] {
+            write(&dir.path().join("library/projects/foo/policy.yaml"), &format!("sandbox_network: [{bad}]\n"));
+            assert!(Policy::resolve(dir.path(), Some("foo"), None).is_err(), "{bad} parsed");
+        }
+        for good in ["localhost", "127.0.0.1:3000", "*.example.com", "API.Example.com"] {
+            assert!(is_sandbox_host(good), "{good}");
+        }
+        assert!(check_unknown_policy_keys(Path::new("policy.yaml"), "sandbox_network: [github.com]\n", POLICY_KNOWN_KEYS).is_empty());
     }
 
     #[test]

@@ -2503,11 +2503,16 @@ async fn build_participant_spawn(
                 SandboxDecision::On => {
                     let account_dir = account.account_dir().map(PathBuf::from);
                     let private_env = crate::policy::boundary::private_env_names(std::env::vars_os());
+                    // The hosts the project lists; a policy that cannot be
+                    // read lists none (the choice above already refused or
+                    // turned the sandbox on without it).
+                    let network = resolved_policy.as_ref().map(|p| p.sandbox_network.clone()).unwrap_or_default();
                     crate::policy::sandbox_settings::prepare(
                         &paths.data_dir,
                         working_dir.as_deref(),
                         account_dir.as_deref(),
                         private_env,
+                        network,
                     )
                     .map(Some)
                 }
@@ -2516,7 +2521,13 @@ async fn build_participant_spawn(
         }
     };
     let sandbox = match sandbox_refusal {
-        Ok(sandbox) => sandbox,
+        Ok(sandbox) => {
+            // One row naming what its commands can reach on the network.
+            if let Some(prepared) = &sandbox {
+                spawn_notice(storage, bridge, session_id, prepared.network.notice(&agent_name), persistence, &mut notices).await;
+            }
+            sandbox
+        }
         Err(why) => {
             let text = format!("⚠ [bot-hq] {agent_name} was not started: {why}.");
             spawn_notice(storage, bridge, session_id, text, persistence, &mut notices).await;

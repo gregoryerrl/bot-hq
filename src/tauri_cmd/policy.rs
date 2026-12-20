@@ -118,9 +118,12 @@ pub async fn resolve_policy_preset_offer(
 /// whatever block it loaded — possibly one an approved `prod_read_configure`
 /// has replaced since. A form save keeps the block the file holds NOW (none
 /// stays none); an unreadable file keeps the form's, as a save always did.
+/// The same for `sandbox_network`, which the forms show and never edit: the
+/// file's list stands, so a draft loaded before a hand edit cannot undo it.
 fn keep_stored_prod_read(mut incoming: Policy, path: &std::path::Path) -> Policy {
     if let Ok(stored) = policy::read_policy_file(path) {
         incoming.prod_read = stored.prod_read;
+        incoming.sandbox_network = stored.sandbox_network;
     }
     incoming
 }
@@ -323,7 +326,14 @@ mod tests {
         assert_eq!(kept.prod_read.unwrap().host, "new");
         assert_eq!(kept.push_gate, PushGateMode::Ask);
         std::fs::write(&path, "push_gate: auto\n").unwrap();
-        assert_eq!(super::keep_stored_prod_read(stale, &path).prod_read, None);
+        assert_eq!(super::keep_stored_prod_read(stale.clone(), &path).prod_read, None);
+        // The network list is the file's too: a stale draft neither undoes a
+        // hand edit nor brings back a removed list.
+        std::fs::write(&path, "sandbox_network: [github.com]\n").unwrap();
+        let draft = Policy { sandbox_network: vec!["old.example".into()], ..stale };
+        assert_eq!(super::keep_stored_prod_read(draft.clone(), &path).sandbox_network, ["github.com"]);
+        std::fs::write(&path, "push_gate: ask\n").unwrap();
+        assert!(super::keep_stored_prod_read(draft, &path).sandbox_network.is_empty());
     }
 
     /// Stage B (a): the editor's marker reads the project's effective block
@@ -356,6 +366,7 @@ mod tests {
             force_push: ForcePushMode::Blocked,
             // Non-default, so the file round-trips below cover it.
             sandbox: crate::policy::SandboxMode::On,
+            sandbox_network: vec!["github.com".into(), "*.example.com:8443".into()],
             per_action_approval: vec!["terraform apply".into()],
             production_reads: vec!["gcloud logging read".into()],
             staging_reads: vec!["psql -h staging-".into()],

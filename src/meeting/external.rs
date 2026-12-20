@@ -284,6 +284,8 @@ pub fn native_sandbox(
     use crate::policy::sandbox_choice::{sandbox_decision, SandboxDecision};
     use crate::policy::{boundary, sandbox_settings, Policy};
     let resolved = Policy::resolve_at_root(data_dir, Some(project), policy_root, None);
+    // The hosts the project lists; a policy that cannot be read lists none.
+    let network = resolved.as_ref().map(|p| p.sandbox_network.clone()).unwrap_or_default();
     match sandbox_decision(&resolved, data_dir, Some(project), policy_root, None) {
         SandboxDecision::Off => Ok(None),
         SandboxDecision::Refuse(why) => Err(why),
@@ -291,7 +293,7 @@ pub fn native_sandbox(
             let private = boundary::private_env_names(std::env::vars_os());
             let prepared = match at {
                 NativeSandboxAt::Start { name, base_commit } => {
-                    sandbox_settings::prepare_for_run(data_dir, checkout, name, base_commit, account_dir, private, local)?
+                    sandbox_settings::prepare_for_run(data_dir, checkout, name, base_commit, account_dir, private, network, local)?
                 }
                 NativeSandboxAt::Wake { worktree } => {
                     let worktree = worktree.map_err(str::to_string)?;
@@ -304,9 +306,11 @@ pub fn native_sandbox(
                     if let Some(local) = local {
                         sandbox_settings::attest_value("the project's .claude/settings.local.json", local)?;
                     }
-                    sandbox_settings::prepare_with(data_dir, Some(worktree), account_dir, private, &[checkout])?
+                    sandbox_settings::prepare_with(data_dir, Some(worktree), account_dir, private, network, &[checkout])?
                 }
             };
+            // A native run has no channel: the hosts it can reach are logged.
+            tracing::info!(project, network = %prepared.network.notice("the run"), "native run sandbox");
             Ok(Some(NativeSandbox(prepared)))
         }
     }

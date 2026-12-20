@@ -131,6 +131,7 @@ mod tests {
                 force_push: ForcePushMode::Blocked,
                 // Non-default, so the round-trip below carries it.
                 sandbox: SandboxMode::On,
+                sandbox_network: vec!["github.com".into(), "*.example.com:8443".into()],
                 per_action_approval: vec!["terraform apply".into()],
                 production_reads: vec!["gcloud logging read".into()],
                 staging_reads: vec!["psql -h staging-".into()],

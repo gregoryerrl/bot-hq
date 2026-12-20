@@ -23,6 +23,11 @@ describe("PolicyForm", () => {
     rerender(<PolicyForm value={{ sandbox: "on" }} onChange={() => {}} />);
     expect(screen.getByTestId("policy-sandbox")).toHaveTextContent("On");
     expect(screen.getByTestId("policy-sandbox").tagName).toBe("SPAN");
+    // The network list: shown, never edited.
+    expect(screen.getByTestId("policy-sandbox-network")).toHaveTextContent("None");
+    rerender(<PolicyForm value={{ sandbox: "on", sandbox_network: ["github.com", "api.github.com"] }} onChange={() => {}} />);
+    expect(screen.getByTestId("policy-sandbox-network")).toHaveTextContent("github.com, api.github.com");
+    expect(screen.getByTestId("policy-sandbox-network").tagName).toBe("SPAN");
   });
 
   it("defaults the toggles to auto / allowed when the policy is empty", () => {

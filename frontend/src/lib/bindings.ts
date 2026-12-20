@@ -3459,6 +3459,16 @@ force_push?: ForcePushMode;
  */
 sandbox?: SandboxMode; 
 /**
+ * The hosts a sandboxed participant's commands may reach (#217, the
+ * slice "make the sandbox usable"): Claude Code's
+ * `sandbox.network.allowedDomains`, written only when `sandbox` is `on`.
+ * Empty (the default) leaves the sandbox's network as it was. Each entry
+ * is a host, optionally `*.`-prefixed, with an optional `:port`; any
+ * other entry (a bare `*`, a scheme, a path) fails the policy's parse.
+ * Like the lists above, a tier's non-empty list replaces the one below.
+ */
+sandbox_network?: string[]; 
+/**
  * Bash commands that always require approval — `request_approval`
  * kind="per_action", every invocation.
  */

@@ -70,6 +70,15 @@ export function PolicyForm({
       </Field>
 
       <Field
+        label="Sandbox network"
+        hint="Set only in the policy file (sandbox_network: [host, …]). The hosts a sandboxed participant's commands can reach; used only when the sandbox is on. None: no host."
+      >
+        <span data-testid="policy-sandbox-network" className="font-body-md text-body-md text-on-surface">
+          {value.sandbox_network?.length ? value.sandbox_network.join(", ") : "None"}
+        </span>
+      </Field>
+
+      <Field
         label="Per-action approval"
         hint="Bash command prefixes the agent is told to request_approval for on every invocation — described to the agent, not mechanically enforced (the Tool Gate is the enforced list)."
       >
