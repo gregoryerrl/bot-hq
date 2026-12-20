@@ -372,6 +372,7 @@ pub async fn spawn_existing_session(
     storage: Storage,
     bridge: Arc<SignalingBridge>,
     signaling_addr: SocketAddr,
+    start_paused: bool,
 ) -> Result<SessionHandle> {
     let session = storage
         .get_session(session_id)
@@ -386,6 +387,7 @@ pub async fn spawn_existing_session(
         storage,
         bridge,
         signaling_addr,
+        start_paused,
     )
     .await
 }
@@ -480,6 +482,7 @@ async fn spawn_session_handle(
     storage: Storage,
     bridge: Arc<SignalingBridge>,
     signaling_addr: SocketAddr,
+    start_paused: bool,
 ) -> Result<SessionHandle> {
     recover_participant_change_before_spawn(&storage, &bridge, &session.id).await?;
     let (project, _provenance) = resolve_session_project(
@@ -981,7 +984,7 @@ async fn spawn_session_handle(
     // registration: the latch is set before the tracker is reachable and
     // before the ring exists, so no turn is dealt and no prompt goes out
     // that the user has not released (EYES, C3 review).
-    let stored_pause = crate::core::pause_record::seed_stored_pause(&storage, &session.id, &activity).await;
+    let stored_pause = crate::core::pause_record::seed_stored_pause(&storage, &session.id, &activity, start_paused).await;
     // …and a session that comes up paused does not orient (#199, EYES C3
     // review): boot hands every participant its primer directly, past the
     // ring, so the latch would not fence it. The spawn is treated as a

@@ -97,3 +97,142 @@ async fn a_resume_whose_stored_pause_cannot_be_deleted_keeps_the_pause() {
     assert_eq!(f.state.storage.pause_of("s1").await.unwrap(), None);
     f.end().await;
 }
+
+/// A dormant session whose Pause a previous run stored: the fixture's live
+/// roster taken down, the row carried as a boot carries it, and an overdue
+/// temporary halt in its slot. Starts go to a stub whose ring commands land
+/// on the returned receiver; the counter says how many starts there were.
+type Inputs = Arc<std::sync::Mutex<Vec<mpsc::Receiver<crate::agents::OutgoingUserMessage>>>>;
+
+async fn carried_pause(f: &Fixture, holder: i64) -> (Arc<AtomicU64>, mpsc::Receiver<SequencerCommand>, Inputs) {
+    let s = &f.state.storage;
+    s.set_current_turn("s1", Some(holder)).await;
+    s.record_pause("s1", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_TURN_IN_FLIGHT).await.unwrap();
+    assert_eq!(s.carry_pauses_at_boot().await.unwrap(), 1);
+    // What `AppState::new` does with the rows a boot finds.
+    f.state.pause_records.note_stored("s1");
+    s.declare_session_halt("s1", "hands", "waiting on CI").await.unwrap();
+    sqlx::query("UPDATE sessions SET halt_wake_at = '2026-12-01T00:00:00Z' WHERE id = 's1'").execute(s.pool()).await.unwrap();
+    let mut live = f.state.sessions.lock().await.remove("s1").unwrap();
+    f.state.quiesce_session_handle(&mut live).await.unwrap();
+    let (ring_tx, ring_rx) = mpsc::channel(64);
+    let starts = Arc::new(AtomicU64::new(0));
+    let inputs: Inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    f.state.set_session_starter(Arc::new({
+        let (bridge, starts, inputs) = (f.state.bridge.clone(), starts.clone(), inputs.clone());
+        move |id| {
+            let (bridge, starts, ring_tx, inputs) = (bridge.clone(), starts.clone(), ring_tx.clone(), inputs.clone());
+            Box::pin(async move {
+                starts.fetch_add(1, Ordering::SeqCst);
+                let (handle, input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+                inputs.lock().unwrap().push(input);
+                bridge.register_session_activity(id.clone(), Arc::downgrade(&handle.activity)).await;
+                bridge.register_session_sequencer(id, ring_tx).await;
+                Ok(handle)
+            })
+        }
+    }));
+    (starts, ring_rx, inputs)
+}
+
+/// The mentions of the first user message the ring is told about.
+async fn dealt(ring: &mut mpsc::Receiver<SequencerCommand>) -> Vec<i64> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(SequencerCommand::UserMessage { mentions, .. }) = ring.recv().await {
+                return mentions;
+            }
+        }
+    })
+    .await
+    .expect("the release reached the ring")
+}
+
+/// #199, C4: Resume — or the user's Send, which resumes — on a session whose
+/// Pause outlived a relaunch starts it with the Pause latched, lifts it,
+/// posts ONE row saying what did not survive and naming the participant
+/// whose turn was cut, ahead of the message, and deals that participant
+/// unless the message names someone. The temporary halt is released by the
+/// same message (the Pause's own release re-arms nothing).
+#[tokio::test]
+async fn a_resume_after_a_relaunch_starts_paused_says_what_was_lost_and_deals_the_cut_turn() {
+    for release in ["resume", "send", "send-naming"] {
+        let f = driver_fixture(true).await;
+        let (holder, other) = (f.rows[1].clone(), f.rows[0].clone());
+        let (starts, mut ring, inputs) = carried_pause(&f, holder.id).await;
+        // A view's start leaves it down.
+        f.state.ensure_session_started("s1").await.unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "{release}: a start is not a release");
+        let text = match release {
+            "resume" => {
+                f.state.resume_session("s1").await.unwrap();
+                crate::core::state::RESUME_NOTICE.to_string()
+            }
+            "send" => {
+                f.state.broadcast("s1", "carry on", Authored::ByUser).await.unwrap();
+                "carry on".to_string()
+            }
+            _ => {
+                let t = format!("@{} take this", other.slug);
+                f.state.broadcast("s1", &t, Authored::ByUser).await.unwrap();
+                t
+            }
+        };
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "{release}: the release started it once");
+        let activity = f.state.sessions.lock().await["s1"].activity.clone();
+        assert_eq!(activity.pause_generation(), 1, "{release}: it came up latched");
+        assert!(!activity.is_paused(), "{release}: and the release lowered it");
+        assert_eq!(f.state.storage.pause_of("s1").await.unwrap(), None, "{release}: the row is gone");
+        let rows: Vec<String> = sqlx::query_scalar("SELECT content FROM messages WHERE session_id = 's1' ORDER BY id")
+            .fetch_all(f.state.storage.pool()).await.unwrap();
+        let notices: Vec<&String> = rows.iter().filter(|r| r.contains("paused across a relaunch")).collect();
+        assert_eq!(notices.len(), 1, "{release}: one row");
+        assert!(notices[0].contains("(paused by you at "), "{}", notices[0]);
+        assert!(notices[0].contains("did not survive; the stored rows, tray items and documents did."), "{}", notices[0]);
+        assert!(notices[0].contains(&format!("@{}, your turn was cut by the Pause; nothing of it is replayed.", holder.slug)), "{}", notices[0]);
+        assert!(rows.last().unwrap().contains(&text), "{release}: the message is the freshest row");
+        let expected = if release == "send-naming" { vec![other.id] } else { vec![holder.id] };
+        assert_eq!(dealt(&mut ring).await, expected, "{release}: who is dealt first");
+        assert!(f.state.storage.session_halt("s1").await.unwrap().is_none(), "{release}: the halt is released with the Pause");
+        // A second release in the same run says nothing more.
+        f.state.broadcast("s1", "and again", Authored::ByUser).await.unwrap();
+        let again: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id = 's1' AND content LIKE '%paused across a relaunch%'")
+            .fetch_one(f.state.storage.pool()).await.unwrap();
+        assert_eq!(again, 1, "{release}: said once");
+        // The stub's input and ring end with its runtime (the teardown asks
+        // the ring to confirm its end; this one has nobody to answer).
+        inputs.lock().unwrap().clear();
+        drop(ring);
+        f.end().await;
+    }
+}
+
+/// #199, C4 (the DRIVER's note): a controller's `send` to a session paused
+/// across a relaunch queues the row and starts nothing — no ring to summon,
+/// the Pause stays stored; only an explicit resume starts it.
+#[tokio::test]
+async fn a_controllers_send_to_a_carried_pause_starts_nothing() {
+    let f = driver_fixture(true).await;
+    let s = &f.state.storage;
+    s.create_session("target", "target", None).await.unwrap();
+    s.ensure_session_roster("target", 1).await.unwrap();
+    s.record_pause("target", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    s.carry_pauses_at_boot().await.unwrap();
+    f.state.pause_records.note_stored("target");
+    let starts = Arc::new(AtomicU64::new(0));
+    f.state.set_session_starter(Arc::new({
+        let starts = starts.clone();
+        move |_| {
+            starts.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { anyhow::bail!("nothing may start a carried Pause here") })
+        }
+    }));
+    let sent = driver_rpc(&f.state, serde_json::json!({"action":"send","session_id":"target","request_id":"r1","text":"status?"})).await.unwrap();
+    assert_eq!(sent["result"]["status"], "queued", "{sent}");
+    assert_eq!(sent["result"]["wake_requested"], false, "{sent}");
+    let refused = driver_rpc(&f.state, serde_json::json!({"action":"start","session_id":"target"})).await.unwrap_err();
+    assert!(refused.to_string().contains("explicit Resume"), "{refused}");
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert!(s.pause_of("target").await.unwrap().is_some_and(|p| p.carried));
+    f.end().await;
+}

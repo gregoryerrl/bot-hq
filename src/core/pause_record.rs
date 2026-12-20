@@ -71,6 +71,9 @@ pub(crate) enum RecordOutcome {
     Failed(String),
 }
 
+/// What a Resume across a relaunch says did not survive (#199).
+pub(crate) const PAUSE_CARRIED_NOTICE: &str = "What the session held in memory during the Pause \u{2014} a completion it was holding, a halt, a delegated message not yet stored \u{2014} did not survive; the stored rows, tray items and documents did.";
+
 /// What a session was told when its Pause could not be stored.
 pub(crate) const PAUSE_NOT_STORED_NOTICE: &str = "[System: This Pause is kept in memory only: bot-hq could \
      not store it, so it will not survive a relaunch of the app (an install, a quit or a crash would start \
@@ -119,6 +122,11 @@ impl PauseRelease {
     /// Did this release delete a stored row?
     pub(crate) fn deleted_a_row(&self) -> bool {
         self.deleted.is_some()
+    }
+
+    /// The row this release deleted, if any.
+    pub(crate) fn deleted_row(&self) -> Option<&SessionPause> {
+        self.deleted.as_ref()
     }
 
     /// The row to put back, if the release never lowered the latch; marks
@@ -174,11 +182,13 @@ impl Drop for PauseRelease {
 }
 
 /// At a session's spawn, before its tracker is registered or its ring
-/// exists: latch the tracker when a Pause is stored (#199). A row that
-/// cannot be read latches it too — a release starts the session, a doubt
-/// never does. Returns whether it latched.
-pub(crate) async fn seed_stored_pause(storage: &Storage, session_id: &str, activity: &ActivityTracker) -> bool {
-    let stored = match storage.pause_of(session_id).await {
+/// exists: latch the tracker when a Pause is stored (#199), or when the
+/// caller starts it paused (`start_paused`: a release that already deleted
+/// the row starts the session, and the latch holds until that release
+/// lowers it). A row that cannot be read latches it too — a release starts
+/// the session, a doubt never does. Returns whether it latched.
+pub(crate) async fn seed_stored_pause(storage: &Storage, session_id: &str, activity: &ActivityTracker, start_paused: bool) -> bool {
+    let stored = start_paused || match storage.pause_of(session_id).await {
         Ok(row) => row.is_some(),
         Err(e) => {
             tracing::warn!(session_id, error = %e, "the stored Pause could not be read at a spawn; the session comes up paused");

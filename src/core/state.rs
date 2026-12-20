@@ -31,7 +31,7 @@ const RECONCILE_DIRECTIVE: &str = "[System: your previous turn was force-interru
 /// row, delivered off each participant's cursor): rows posted while paused
 /// simply precede this notice in the participant's next batch, which is what
 /// the text now says instead of promising a flush that does not exist.
-const RESUME_NOTICE: &str = "▶ Resumed. Continue exactly where you left off — \
+pub(crate) const RESUME_NOTICE: &str = "▶ Resumed. Continue exactly where you left off — \
      finish your in-flight task. Anything posted while the session was paused \
      (peer messages, question answers) is in this same batch, above this line; \
      fold it in before proceeding.";
@@ -650,7 +650,7 @@ impl AppState {
     /// Idempotent — safe to call repeatedly.
     /// Logs and returns Err if spawn fails, but does NOT poison the AppState.
     pub async fn ensure_session_started(&self, session_id: &str) -> Result<()> {
-        self.ensure_session_started_inner(session_id, None, false, None).await
+        self.ensure_session_started_inner(session_id, None, false, false, None).await
     }
 
     /// [`Self::ensure_session_started`] for a start the HOST decided on
@@ -659,16 +659,21 @@ impl AppState {
     /// what made the start owed — and may have changed while it queued (an
     /// unwatch, a revoked grant) — is read again before anything spawns.
     pub(crate) async fn ensure_session_started_rechecked(&self, session_id: &str, recheck: &(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)) -> Result<()> {
-        self.ensure_session_started_inner(session_id, None, false, Some(recheck)).await
+        self.ensure_session_started_inner(session_id, None, false, false, Some(recheck)).await
     }
 
-    async fn spawn_existing_for_start(&self, session_id: &str) -> Result<SessionHandle> {
+    async fn spawn_existing_for_start(&self, session_id: &str, start_paused: bool) -> Result<SessionHandle> {
         #[cfg(test)]
         {
             let starter = self.session_starter.lock().unwrap().clone();
-            if let Some(starter) = starter { return starter(session_id.to_string()).await; }
+            if let Some(starter) = starter {
+                let handle = starter(session_id.to_string()).await?;
+                // What the real spawn's seed does with `start_paused`.
+                if start_paused { handle.activity.latch_pause(); }
+                return Ok(handle);
+            }
         }
-        spawn_existing_session(session_id, &self.paths, self.storage.clone(), self.bridge.clone(), self.signaling_addr).await
+        spawn_existing_session(session_id, &self.paths, self.storage.clone(), self.bridge.clone(), self.signaling_addr, start_paused).await
     }
 
     #[cfg(test)]
@@ -680,10 +685,14 @@ impl AppState {
     pub(crate) fn start_gate_is_held(&self) -> bool { self.spawn_gate.try_lock().is_err() }
 
     pub(crate) async fn ensure_session_started_controlled(&self, session_id: &str, claim: &crate::signaling::ControlClaim) -> Result<()> {
-        self.ensure_session_started_inner(session_id, Some(claim), false, None).await
+        self.ensure_session_started_inner(session_id, Some(claim), false, false, None).await
     }
 
-    async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool, recheck: Option<&(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)>) -> Result<()> {
+    /// `start_paused`: the new runtime comes up with its Pause latched (the
+    /// tracker and the ring, before either can act), for a release that
+    /// starts the session it is about to release (#199) — the release lowers
+    /// it. A stale handle that was paused passes its Pause on the same way.
+    async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool, start_paused: bool, recheck: Option<&(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)>) -> Result<()> {
         let _admission = self.bridge.restart_barrier.admit()?;
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
         // Fast path: already running AND healthy. A handle whose supervisor has
@@ -731,6 +740,7 @@ impl AppState {
             }
         }
         let mut retired_handle = None;
+        let mut start_paused = start_paused;
         {
             let mut sessions = self.sessions.lock().await;
             // Read under the SAME lock `teardown_session` inserts under: a
@@ -755,6 +765,7 @@ impl AppState {
                 // Evict the stale (crashed) handle before re-spawning. Killing
                 // already-dead agents is a no-op.
                 if let Some(mut stale) = sessions.remove(session_id) {
+                    start_paused |= stale.activity.is_paused();
                     if let Some(run) = &stale.change_run { run.cancel(); }
                     for agent in stale.agents_mut() {
                         agent.handle.kill();
@@ -793,7 +804,7 @@ impl AppState {
         // meanwhile put its row back) comes up paused: the spawn seeds the
         // latch before the tracker is registered or the ring exists (#199,
         // `pause_record::seed_stored_pause`).
-        let mut handle = self.spawn_existing_for_start(session_id).await?;
+        let mut handle = self.spawn_existing_for_start(session_id, start_paused).await?;
         {
             let mut sessions = self.sessions.lock().await;
             // The spawn above ran outside the map lock (it takes seconds). A
@@ -1155,7 +1166,10 @@ impl AppState {
     pub async fn resume_session(&self, session_id: &str) -> Result<()> {
         let _admission = self.bridge.restart_barrier.admit()?;
         let paused = self.sessions.lock().await.get(session_id)
-            .is_some_and(|handle| handle.activity.is_paused());
+            .is_some_and(|handle| handle.activity.is_paused())
+            // A Pause kept across a relaunch holds a dormant session (#199):
+            // Resume starts it through the broadcast.
+            || self.storage.pause_of(session_id).await?.is_some();
         if paused {
             self.broadcast(session_id, RESUME_NOTICE, Authored::ByHost).await?;
         }
@@ -2330,6 +2344,38 @@ impl AppState {
         }
     }
 
+    /// The one row a Resume across a relaunch posts (#199): who paused, when,
+    /// what did not survive, and the participant whose turn was cut. Returns
+    /// that participant when it is still enabled, to be dealt first.
+    async fn say_pause_carried(&self, session_id: &str, pause: &crate::storage::SessionPause) -> Option<i64> {
+        let by = match (pause.paused_by.as_str(), &pause.controller_slug, &pause.controller_session) {
+            (crate::storage::PAUSED_BY_CONTROLLER, Some(slug), Some(session)) => format!("the delegated controller {slug} of {session}"),
+            (crate::storage::PAUSED_BY_CONTROLLER, _, _) => "a delegated controller".to_string(),
+            _ => "you".to_string(),
+        };
+        let holder = match pause.turn_participant_id {
+            Some(id) => match self.storage.participants_for_session(session_id).await {
+                Ok(roster) => roster.into_iter().find(|p| p.id == id && p.enabled),
+                Err(e) => {
+                    tracing::warn!(session_id, ?e, "reading the roster for the cut turn failed");
+                    None
+                }
+            },
+            None => None,
+        };
+        let mut body = format!(
+            "[System: This session was paused across a relaunch (paused by {by} at {}). {}",
+            pause.paused_at,
+            crate::core::pause_record::PAUSE_CARRIED_NOTICE,
+        );
+        if let Some(p) = &holder {
+            body.push_str(&format!(" @{}, your turn was cut by the Pause; nothing of it is replayed. Continue from the stored record.", p.slug));
+        }
+        body.push(']');
+        crate::core::post_system_notice(&self.storage, Some(&self.bridge), session_id, MessageKind::SystemNotice, body, None).await;
+        holder.map(|p| p.id)
+    }
+
     /// A Pause whose row could not be written or put back holds in memory
     /// only: said, so nobody believes a relaunch will keep it.
     async fn say_pause_not_stored(&self, session_id: &str) {
@@ -2367,7 +2413,11 @@ impl AppState {
             let sessions = self.sessions.lock().await;
             let present_and_stale = match sessions.get(session_id) {
                 Some(h) => h.is_stale(),
-                None => false, // absent → don't respawn here; error after the loop
+                // Absent → don't respawn here; error after the loop — unless
+                // this release deleted a stored Pause (#199): a session paused
+                // across a relaunch is dormant, and the user's Send or Resume
+                // is what starts it.
+                None => release.deleted_a_row(),
             };
             match Self::broadcast_deliver_step(present_and_stale, attempts) {
                 // Healthy (deliver under this hold) or absent (→ ok_or err below).
@@ -2388,7 +2438,9 @@ impl AppState {
                         attempt = attempts,
                         "session stale on broadcast; respawning before delivery"
                     );
-                    self.ensure_session_started_inner(session_id, claim, true, None).await?;
+                    // Started paused when this release lifts a stored Pause:
+                    // nothing deals before the latch is lowered below.
+                    self.ensure_session_started_inner(session_id, claim, true, release.deleted_a_row(), None).await?;
                 }
             }
         };
@@ -2467,13 +2519,24 @@ impl AppState {
         // No recipient list: the row IS the delivery (rc3 D19). The ring hands
         // the turn to the front of the rotation and that participant drains the
         // row off its cursor; everyone else reads it when their turn comes.
+        // A Pause that outlived a relaunch (#199): say once what was lost, and
+        // name the participant whose turn it cut — before the message, so the
+        // message stays the freshest row of the batch.
+        let cut_holder = match release.deleted_row().filter(|p| p.carried).cloned() {
+            Some(pause) => self.say_pause_carried(session_id, &pause).await,
+            None => None,
+        };
         let id = broadcast_user_message(&self.storage, session_id, text, phase, reconcile, authored).await?;
         // **Who did the user name?** (rc3 D17.) Resolved HERE, on the one path
         // that writes an `origin = "user"` row — which is what makes "only the
         // user may mention" structural rather than a rule agents are asked to
         // follow. A participant that types `@advisor` writes text, and there is
         // no code anywhere that could act on it.
-        let mentions = self.resolve_mentions(session_id, text).await;
+        let mut mentions = self.resolve_mentions(session_id, text).await;
+        // The cut holder is dealt first unless the message names someone.
+        if let (true, Some(holder)) = (mentions.is_empty(), cut_holder) {
+            mentions.push(holder);
+        }
         // Told AFTER the row exists, so the participant it wakes has something
         // to drain. Reversing these two hands out a turn over an empty backlog
         // and the message lands a turn late. Both halves of "the user responded"
@@ -4718,7 +4781,7 @@ mod tests {
                     // As the real spawn does, before anything can deal.
                     let handle = crate::core::session::stub_session_for_tests(&sid, &bridge).await.0;
                     let storage = bridge.storage_handle().await.unwrap();
-                    crate::core::pause_record::seed_stored_pause(&storage, &sid, &handle.activity).await;
+                    crate::core::pause_record::seed_stored_pause(&storage, &sid, &handle.activity, false).await;
                     Ok(handle)
                 })
             }
@@ -4744,7 +4807,7 @@ mod tests {
         assert!(held.to_string().contains("paused (stored)"), "{held}");
         // A release's start, with the row still there (one given up put it
         // back): it comes up, and paused.
-        state.ensure_session_started_inner("s1", None, true, None).await.unwrap();
+        state.ensure_session_started_inner("s1", None, true, false, None).await.unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         let activity = Arc::clone(&state.sessions.lock().await["s1"].activity);
         assert!(activity.is_paused(), "seeded from the stored Pause");
@@ -5152,7 +5215,7 @@ mod tests {
 
         // ensure_session_started: read inside the re-check, under the sessions
         // lock taken beneath the spawn gate.
-        assert!(body_of("ensure_session_started").contains("self.ensure_session_started_inner(session_id, None, false, None)"), "the human entry must use the shared guarded body");
+        assert!(body_of("ensure_session_started").contains("self.ensure_session_started_inner(session_id, None, false, false, None)"), "the human entry must use the shared guarded body");
         let es = body_of("ensure_session_started_inner");
         let gate = es
             .find("self.spawn_gate.lock().await")
