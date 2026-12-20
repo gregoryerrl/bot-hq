@@ -531,7 +531,11 @@ a participant begins and no model call is made, whatever started the turn.
   processed as before). The planner's project Pause was already durable
   (`projects_native.paused_at`) and is untouched.
 - *Limits.* The sequencer's queue is not persisted: what it held during a
-  Pause is lost across a relaunch, as the Resume row says. A session paused
+  Pause is lost across a relaunch, as the Resume row says. A release deletes
+  the row before it lowers the latch; a cancelled release puts the row back,
+  but an app that ends (a crash, a kill) between the delete and the lowering
+  comes back unpaused — the release the user asked for, taken without its
+  "paused across a relaunch" row. A session paused
   before any participant had a conversation comes back without its
   orientation turn. Background processes a participant already started keep
   running (they are user code; their ending is itself a gated trigger); the
