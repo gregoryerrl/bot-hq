@@ -54,6 +54,10 @@ pub(crate) struct Quiet {
     /// Sessions whose stored Pause is being written, deleted or put back
     /// right now (#221): the restart waits for them to settle.
     pause_writes: usize,
+    /// Live sessions paused with no stored row (the write failed, or has not
+    /// happened yet): a relaunch would bring them back unpaused, so the
+    /// restart waits for the row or the Resume (#199, EYES on `e47c1ad`).
+    unstored_pauses: usize,
     /// The paused sessions the restart carries across (#199, #221), for the
     /// operator: a settled Pause's held turn is not counted in `held_turns`.
     paused_carried: Vec<PausedCarried>,
@@ -83,6 +87,7 @@ impl Quiet {
             && self.active_commands == 0
             && self.meetings == 0
             && self.pause_writes == 0
+            && self.unstored_pauses == 0
     }
 }
 
@@ -177,6 +182,10 @@ impl SignalingBridge {
                 a.any_busy() || (a.is_paused() && a.pause_detail() != Some(crate::core::activity::PAUSE_AT_REST))
             })
             .count();
+        let unstored_pauses = activities
+            .iter()
+            .filter(|(id, a)| a.is_paused() && !stored.contains_key(id.as_str()))
+            .count();
         let held_turns = held
             .iter()
             .filter(|id| {
@@ -215,6 +224,7 @@ impl SignalingBridge {
             active_commands,
             meetings,
             pause_writes,
+            unstored_pauses,
             paused_carried,
         })
     }

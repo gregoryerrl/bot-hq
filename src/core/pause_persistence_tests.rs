@@ -273,11 +273,12 @@ async fn a_settled_stored_pause_does_not_block_the_restart_and_is_named() {
     assert!(ready, "the fixture starts quiet: {q}");
     s.set_current_turn("s1", Some(f.rows[0].id)).await;
     let activity = f.state.sessions.lock().await["s1"].activity.clone();
-    // Paused in memory only, at rest: no row, so the held turn counts.
+    // Paused in memory only, at rest: no row, so the held turn counts and
+    // the Pause is named as unstored.
     activity.latch_pause();
     let (ready, q) = quiet(&f).await;
     assert!(!ready);
-    assert_eq!(q["held_turns"], 1, "{q}");
+    assert_eq!((q["held_turns"].as_i64(), q["unstored_pauses"].as_u64()), (Some(1), Some(1)), "{q}");
     assert_eq!(q["paused_carried"], serde_json::json!([]));
     // Stored, but a turn still in flight, then stopping: busy, and held.
     s.record_pause("s1", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_TURN_IN_FLIGHT).await.unwrap();
@@ -296,7 +297,7 @@ async fn a_settled_stored_pause_does_not_block_the_restart_and_is_named() {
     activity.end_pause_stop(activity.pause_generation());
     let (ready, q) = quiet(&f).await;
     assert!(ready, "{q}");
-    assert_eq!(q["held_turns"], 0);
+    assert_eq!((q["held_turns"].as_i64(), q["unstored_pauses"].as_u64()), (Some(0), Some(0)));
     let carried = &q["paused_carried"][0];
     assert_eq!((carried["session"].as_str(), carried["paused_by"].as_str(), carried["state"].as_str()),
         (Some("s1"), Some("user"), Some(crate::core::activity::PAUSE_AT_REST)), "{q}");
@@ -305,6 +306,27 @@ async fn a_settled_stored_pause_does_not_block_the_restart_and_is_named() {
     // (`"counts":q`), so the existing count names stand and the list rides
     // beside them. (A dry run cannot be asked from this fixture's own paused
     // controller: a paused participant's tools are refused.)
+    activity.set_paused(false);
+    f.end().await;
+}
+
+/// #199, C6 (EYES on `e47c1ad`): an idle session — no held turn, nobody
+/// busy — paused in memory only (its row was never written) blocks the
+/// restart, which would otherwise bring it back unpaused; once its row is
+/// stored it is carried.
+#[tokio::test]
+async fn an_idle_pause_held_in_memory_only_blocks_the_restart() {
+    let f = driver_fixture(true).await;
+    let activity = f.state.sessions.lock().await["s1"].activity.clone();
+    activity.latch_pause();
+    assert_eq!(activity.pause_detail(), Some(crate::core::activity::PAUSE_AT_REST));
+    let (ready, q) = quiet(&f).await;
+    assert!(!ready, "{q}");
+    assert_eq!((q["held_turns"].as_i64(), q["busy_sessions"].as_u64(), q["unstored_pauses"].as_u64()), (Some(0), Some(0), Some(1)), "{q}");
+    f.state.storage.record_pause("s1", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    let (ready, q) = quiet(&f).await;
+    assert!(ready, "{q}");
+    assert_eq!(q["paused_carried"][0]["session"], "s1");
     activity.set_paused(false);
     f.end().await;
 }
