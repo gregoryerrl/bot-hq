@@ -645,7 +645,76 @@ fn ln_targets(args: &[String]) -> Vec<String> {
     resolved
 }
 
-const ASK_TAIL: &str = "If the task needs the file's contents, ask the user. (This is a check on the command's text, not a file-access boundary.)";
+/// git's global options that take the next word as their value.
+const GIT_VALUE_OPTIONS: &[&str] = &["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path"];
+
+/// git's global options that take no value.
+const GIT_FLAGS: &[&str] = &[
+    "--bare", "--no-pager", "-p", "--paginate", "-P", "--no-replace-objects", "--literal-pathspecs",
+    "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks", "--no-advice",
+];
+
+/// `git config`'s options that take the next word as their value. `-f`'s
+/// and `--blob`'s value is a file or a blob, so it is never set aside.
+const CONFIG_VALUE_OPTIONS: &[&str] = &["-f", "--file", "--blob", "--type", "--default", "--comment", "--value"];
+
+/// `git config`'s options that take no value.
+const CONFIG_FLAGS: &[&str] = &[
+    "--global", "--system", "--local", "--worktree", "--get", "--get-all", "--get-regexp", "--replace-all",
+    "--add", "--unset", "--unset-all", "--bool", "--int", "--bool-or-int", "--path", "--expiry-date", "-z",
+    "--null", "--name-only", "--show-origin", "--show-scope", "--includes", "--no-includes", "--fixed-value", "--all",
+];
+
+/// Whether `word` has the shape of a git configuration key:
+/// `section[.subsection].name` in letters, digits and `-`, with no `/`.
+fn is_config_key(word: &str) -> bool {
+    let parts: Vec<&str> = word.split('.').collect();
+    let plain = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    parts.len() >= 2
+        && !word.contains('/')
+        && plain(parts[0])
+        && parts.last().is_some_and(|n| plain(n) && n.starts_with(|c: char| c.is_ascii_alphabetic()))
+}
+
+/// The key a `git config` command is given. It names a setting, not a file:
+/// a key such as `measure.key` matches the key-file pattern `*.key` only by
+/// its spelling (the December 19 measurement). `None` for any other command
+/// and for a form not read here (an unknown option, a subcommand without a
+/// key, a word not shaped as a key): such a word stays checked. The values,
+/// `-f`'s file and `--blob`'s blob stay checked.
+fn git_config_key(command: &SimpleCommand) -> Option<&str> {
+    if command.name != "git" {
+        return None;
+    }
+    let mut args = command.args.iter().map(String::as_str);
+    loop {
+        let a = args.next()?;
+        if GIT_VALUE_OPTIONS.contains(&a) {
+            args.next()?;
+        } else if a == "config" {
+            break;
+        } else if !(GIT_FLAGS.contains(&a) || (a.starts_with("--") && a.contains('='))) {
+            return None;
+        }
+    }
+    let mut subcommand_seen = false;
+    loop {
+        let a = args.next()?;
+        if CONFIG_VALUE_OPTIONS.contains(&a) {
+            args.next()?;
+        } else if CONFIG_FLAGS.contains(&a) || (a.starts_with("--") && a.contains('=')) {
+            continue;
+        } else if a.starts_with('-') {
+            return None;
+        } else if !subcommand_seen && matches!(a, "get" | "set" | "unset") {
+            subcommand_seen = true;
+        } else {
+            return is_config_key(a).then_some(a);
+        }
+    }
+}
+
+const ASK_TAIL: &str ="If the task needs the file's contents, ask the user. (This is a check on the command's text, not a file-access boundary.)";
 
 /// The refusal for a Bash `command`, or `None` when it passes. Refused when a
 /// reading command of [`READERS`] (or `dd if=`, or `ln -s`) is given a
@@ -670,6 +739,14 @@ pub fn private_path_refusal(command: &str, cwd: Option<&Path>, home: Option<&Pat
     // Each word, and the words inside it read as a command once more: the
     // script of `bash -c '…'` or `eval "…"`, the code of `python3 -c '…'`.
     let mut words = reading.words.clone();
+    // A `git config` key is a setting's name, not a file: one occurrence of
+    // the word is set aside per command that gives it as its key, so the
+    // same word given elsewhere in the command is still read.
+    for key in reading.commands.iter().filter_map(git_config_key) {
+        if let Some(at) = words.iter().position(|w| w == key) {
+            words.remove(at);
+        }
+    }
     words.extend(reading.words.iter().filter(|w| w.contains(|c: char| c.is_whitespace() || "();\"'|&<>".contains(c))).flat_map(|w| read_command(w).words));
     let name = words.iter().find_map(|w| name_in(w))?;
     Some(format!(
@@ -685,6 +762,41 @@ mod tests {
 
     fn refused(command: &str) -> Option<String> {
         private_path_refusal(command, Some(Path::new("/work/repo")), Some(Path::new("/home/u")), Some(Path::new("/home/u/.bot-hq")))
+    }
+
+    /// A `git config` key that only looks like a key file is not one (the
+    /// December 19 measurement refused `git config measure.key value; echo
+    /// $?`); every real key file, a file given to `-f`, a value naming a
+    /// private path and the same word read elsewhere stay refused.
+    #[test]
+    fn a_git_config_key_is_not_a_file_and_real_key_files_stay_refused() {
+        for command in [
+            "git config measure.key value; echo $?",
+            "git config --get user.key; echo $?",
+            "git config --global measure.key v; echo $?",
+            "git -c x.y=z config --global measure.key v; echo $?",
+            "git -C repo config measure.key v; echo $?",
+            "git config set measure.key v; echo $?",
+            "git config --unset measure.key; echo \"rc=$?\"",
+            "git config branch.main.key v && echo $(date)",
+        ] {
+            assert_eq!(refused(command), None, "{command}");
+        }
+        for (command, name) in [
+            ("cat server.key; echo $?", "server.key"),
+            ("git config -f my.key a.b c; echo $?", "my.key"),
+            ("git config --file my.key a.b c; echo $?", "my.key"),
+            ("git config core.sshCommand 'ssh -i ~/.ssh/id_rsa'; echo $?", "id_rsa"),
+            ("git config a.key x; cat a.key; echo $?", "a.key"),
+            ("git -C repo config a.key x && cat b.key; echo $?", "b.key"),
+            ("git config --unknown-option a.key; echo $?", "a.key"),
+            ("git config edit a.key; echo $?", "a.key"),
+            ("git log a.key; echo $?", "a.key"),
+            ("bash -c 'git config a.key v'", "a.key"),
+        ] {
+            let why = refused(command).unwrap_or_else(|| panic!("passed: {command}"));
+            assert!(why.contains(name), "{command}: {why}");
+        }
     }
 
     #[test]
