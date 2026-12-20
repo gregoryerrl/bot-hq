@@ -2054,11 +2054,15 @@ Inside the sandbox DNS is closed: a command reaches a host only through the
 runtime's authenticated proxy on loopback, which it finds in its
 environment (`http_proxy` and the like as `http://<user>:<password>@localhost:<port>`,
 `CLOUDSDK_PROXY_*`). C2a's env-file line keeps those variables
-(`boundary::private_env_names_in_command`, #235) only when `SANDBOX_RUNTIME`
-is set, the name is one the runtime writes, and the value is a bare loopback
-proxy URL whose user, password and port match the runtime's
-`CLOUDSDK_PROXY_*` (its password only beside a loopback address); without the
-runtime nothing changes, and the spawn's own stripping is unchanged. Stored
+(`boundary::private_env_names_in_command`, #235) only for a participant bot-hq
+started in the sandbox — `sandbox_settings::apply` marks its scrub step
+`--sandboxed` (`boundary::mark_scrub_sandboxed`), and every other step scrubs
+as before, whatever its environment holds — and only when `SANDBOX_RUNTIME`
+is set, the runtime's `CLOUDSDK_PROXY_USERNAME`, `_PASSWORD`, `_PORT` and a
+loopback `_ADDRESS` are all there, the name is one the runtime writes, and
+the value is a bare loopback proxy URL with that user and password (and, for
+`http`/`https`, that port); without the runtime nothing changes, and the
+spawn's own stripping is unchanged. Stored
 records redact the URL and an assignment of the password; the password
 printed bare, with neither shape, is not redacted (the runtime's
 per-command ticket to its loopback proxy).
