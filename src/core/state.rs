@@ -4507,12 +4507,19 @@ mod tests {
             let sid = sid.clone();
             async move { state.interrupt_then_escalate(&sid, "2026-12-15T10:00:00Z", 0, false, None, t).await }
         });
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // The stop settles while the writer is held: waited for, bounded,
+        // rather than assumed done after a fixed time (#233: a slow runner).
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while activity.is_cancelling() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(settled.is_ok(), "settled to Paused once stopped, the writer still held");
         let at = ticks();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(ticks(), at, "stopped while the writer is still held");
         assert!(!task.is_finished(), "the bookkeeping is what waits");
-        assert!(!activity.is_cancelling(), "settled to Paused once stopped");
         sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
         drop(writer);
         task.await.unwrap();
