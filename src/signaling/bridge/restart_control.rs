@@ -51,7 +51,29 @@ pub(crate) struct Quiet {
     stale_gate_claims: i64,
     active_commands: usize,
     meetings: usize,
+    /// Sessions whose stored Pause is being written, deleted or put back
+    /// right now (#221): the restart waits for them to settle.
+    pause_writes: usize,
+    /// The paused sessions the restart carries across (#199, #221), for the
+    /// operator: a settled Pause's held turn is not counted in `held_turns`.
+    paused_carried: Vec<PausedCarried>,
 }
+
+/// One paused session the restart carries across, as the dry run shows it.
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PausedCarried {
+    session: String,
+    /// `user` or `controller`.
+    paused_by: String,
+    /// The controller's slug and session, when a controller paused it.
+    controller: Option<String>,
+    paused_at: String,
+    /// The live reading (`at_rest`, `turn_in_flight`, `stopping`,
+    /// `exit_unconfirmed`) when the session runs; the stored one (`at_rest`)
+    /// when it is dormant.
+    state: String,
+}
+
 impl Quiet {
     pub(crate) fn ready(&self) -> bool {
         self.held_turns == 0
@@ -60,7 +82,20 @@ impl Quiet {
             && self.approved_unclaimed == 0
             && self.active_commands == 0
             && self.meetings == 0
+            && self.pause_writes == 0
     }
+}
+
+/// A held turn the restart need not wait for (#221): the session's Pause is
+/// stored, and either nothing runs (dormant: no runtime can write) or the
+/// Pause it runs under has settled at rest. An unsettled Pause, or one held
+/// in memory only, still counts.
+fn held_turn_is_carried(live_pause: Option<Option<&str>>, stored: bool) -> bool {
+    stored
+        && match live_pause {
+            None => true,
+            Some(detail) => detail == Some(crate::core::activity::PAUSE_AT_REST),
+        }
 }
 
 impl SignalingBridge {
@@ -109,28 +144,68 @@ impl SignalingBridge {
         Ok(tokio::task::spawn_blocking(move || preflight::Installation::observe(&local)).await?)
     }
     pub(crate) async fn restart_quiet(&self, storage: &Storage) -> Result<Quiet> {
-        let (held_turns, running_gates, stale_gate_claims, approved_unclaimed) =
+        let core = self
+            .app_state
+            .get()
+            .and_then(Weak::upgrade)
+            .context("meeting state unavailable")?;
+        // In flight first: a release that ends between this read and the
+        // rows below is seen settled there, and one that begins after is
+        // held out by the barrier's admission before any swap.
+        let pause_writes = core.pause_records.in_flight().len();
+        let (held, running_gates, stale_gate_claims, approved_unclaimed) =
             gate_quiet_counts(storage).await?;
-        let busy_sessions = self
+        let stored: std::collections::HashMap<String, crate::storage::SessionPause> = storage
+            .paused_sessions()
+            .await?
+            .into_iter()
+            .map(|p| (p.session_id.clone(), p))
+            .collect();
+        let activities: Vec<(String, std::sync::Arc<crate::core::ActivityTracker>)> = self
             .session_activity
             .lock()
             .await
-            .values()
-            .filter_map(Weak::upgrade)
-            .filter(|a| a.any_busy())
+            .iter()
+            .filter_map(|(id, a)| a.upgrade().map(|a| (id.clone(), a)))
+            .collect();
+        let live = |id: &str| activities.iter().find(|(s, _)| s == id).map(|(_, a)| a);
+        // A live session paused but not yet at rest is busy, whatever its
+        // busy marks say: a turn it started itself may still be running.
+        let busy_sessions = activities
+            .iter()
+            .filter(|(_, a)| {
+                a.any_busy() || (a.is_paused() && a.pause_detail() != Some(crate::core::activity::PAUSE_AT_REST))
+            })
             .count();
+        let held_turns = held
+            .iter()
+            .filter(|id| {
+                let live_pause = live(id).map(|a| if a.is_paused() { a.pause_detail() } else { Some("unpaused") });
+                !held_turn_is_carried(live_pause, stored.contains_key(id.as_str()))
+            })
+            .count() as i64;
+        let paused_carried = stored
+            .values()
+            .map(|p| PausedCarried {
+                session: p.session_id.clone(),
+                paused_by: p.paused_by.clone(),
+                controller: match (&p.controller_slug, &p.controller_session) {
+                    (Some(slug), Some(session)) => Some(format!("{slug} of {session}")),
+                    _ => None,
+                },
+                paused_at: p.paused_at.clone(),
+                state: live(&p.session_id)
+                    .and_then(|a| a.pause_detail())
+                    .unwrap_or(p.state.as_str())
+                    .to_string(),
+            })
+            .collect();
         let active_commands = self
             .running_gates
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len();
-        let meetings = self
-            .app_state
-            .get()
-            .and_then(Weak::upgrade)
-            .context("meeting state unavailable")?
-            .meetings
-            .starting_or_live();
+        let meetings = core.meetings.starting_or_live();
         Ok(Quiet {
             held_turns,
             running_gates,
@@ -139,6 +214,8 @@ impl SignalingBridge {
             busy_sessions,
             active_commands,
             meetings,
+            pause_writes,
+            paused_carried,
         })
     }
 
@@ -502,8 +579,15 @@ impl SignalingBridge {
 /// never claimed is never run later (nothing runs it at boot), so it is not
 /// counted: a push gate carried out by the hook, or a row from before run
 /// tracking.
-pub(crate) async fn gate_quiet_counts(storage: &Storage) -> Result<(i64, i64, i64, i64)> {
-    Ok(sqlx::query_as(
+pub(crate) async fn gate_quiet_counts(storage: &Storage) -> Result<(Vec<String>, i64, i64, i64)> {
+    // The sessions holding a turn record, by id: a settled Pause's is carried
+    // rather than waited for (#221, `restart_quiet`).
+    let held: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM sessions WHERE closed_at IS NULL AND current_turn_participant_id IS NOT NULL ORDER BY id",
+    )
+    .fetch_all(storage.pool())
+    .await?;
+    let (_, running, stale, approved): (i64, i64, i64, i64) = sqlx::query_as(
         "WITH gates AS (SELECT *, (julianday('now')-julianday(run_started_at))*86400 AS age FROM session_tray
                WHERE result_row_id IS NULL AND run_refusal IS NULL AND command_text IS NOT NULL),
              open_gates AS (SELECT * FROM gates WHERE EXISTS
@@ -524,7 +608,8 @@ pub(crate) async fn gate_quiet_counts(storage: &Storage) -> Result<(i64, i64, i6
                         AND command_text NOT LIKE 'git push%' AND prompt NOT LIKE 'Allow `git push`%')))"
     )
     .fetch_one(storage.pool())
-    .await?)
+    .await?;
+    Ok((held, running, stale, approved))
 }
 
 #[cfg(unix)]

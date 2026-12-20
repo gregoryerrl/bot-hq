@@ -254,3 +254,82 @@ async fn a_controllers_send_to_a_carried_pause_starts_nothing() {
     assert!(s.pause_of("target").await.unwrap().is_some_and(|p| p.carried));
     f.end().await;
 }
+
+/// The restart tool's quiet reading, as the dry run shows it.
+async fn quiet(f: &Fixture) -> (bool, serde_json::Value) {
+    let q = f.state.bridge.restart_quiet(&f.state.storage).await.unwrap();
+    (q.ready(), serde_json::to_value(&q).unwrap())
+}
+
+/// #221, C6: a session paused while it held the turn blocks the restart
+/// only until its Pause is stored and settled at rest; then its held turn
+/// is carried and the dry run names it. An unsettled Pause counts as busy
+/// and its turn as held; a Pause held in memory only (no row) still counts.
+#[tokio::test]
+async fn a_settled_stored_pause_does_not_block_the_restart_and_is_named() {
+    let f = driver_fixture(true).await;
+    let s = &f.state.storage;
+    let (ready, q) = quiet(&f).await;
+    assert!(ready, "the fixture starts quiet: {q}");
+    s.set_current_turn("s1", Some(f.rows[0].id)).await;
+    let activity = f.state.sessions.lock().await["s1"].activity.clone();
+    // Paused in memory only, at rest: no row, so the held turn counts.
+    activity.latch_pause();
+    let (ready, q) = quiet(&f).await;
+    assert!(!ready);
+    assert_eq!(q["held_turns"], 1, "{q}");
+    assert_eq!(q["paused_carried"], serde_json::json!([]));
+    // Stored, but a turn still in flight, then stopping: busy, and held.
+    s.record_pause("s1", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_TURN_IN_FLIGHT).await.unwrap();
+    activity.set_busy_slug(&f.rows[0].slug, true);
+    let (ready, q) = quiet(&f).await;
+    assert!(!ready);
+    assert_eq!((q["held_turns"].as_i64(), q["busy_sessions"].as_u64()), (Some(1), Some(1)), "{q}");
+    assert_eq!(q["paused_carried"][0]["state"], crate::core::activity::PAUSE_TURN_IN_FLIGHT);
+    activity.set_busy_slug(&f.rows[0].slug, false);
+    activity.begin_pause_stop();
+    assert_eq!(activity.pause_detail(), Some(crate::core::activity::PAUSE_STOPPING));
+    let (ready, q) = quiet(&f).await;
+    assert!(!ready);
+    assert_eq!((q["held_turns"].as_i64(), q["busy_sessions"].as_u64()), (Some(1), Some(1)), "stopping: {q}");
+    // Settled at rest and stored: carried.
+    activity.end_pause_stop(activity.pause_generation());
+    let (ready, q) = quiet(&f).await;
+    assert!(ready, "{q}");
+    assert_eq!(q["held_turns"], 0);
+    let carried = &q["paused_carried"][0];
+    assert_eq!((carried["session"].as_str(), carried["paused_by"].as_str(), carried["state"].as_str()),
+        (Some("s1"), Some("user"), Some(crate::core::activity::PAUSE_AT_REST)), "{q}");
+    assert!(carried["paused_at"].is_string() && carried["controller"].is_null());
+    // The dry run's `quiet_now.counts` is this reading serialized as is
+    // (`"counts":q`), so the existing count names stand and the list rides
+    // beside them. (A dry run cannot be asked from this fixture's own paused
+    // controller: a paused participant's tools are refused.)
+    activity.set_paused(false);
+    f.end().await;
+}
+
+/// #221, C6: a dormant session — no runtime — with a stored Pause is carried
+/// even though its turn record stands; without a row a stale turn record
+/// still blocks, as before.
+#[tokio::test]
+async fn a_dormant_stored_pause_is_carried_and_a_stale_turn_record_still_blocks() {
+    let f = driver_fixture(true).await;
+    let s = &f.state.storage;
+    let mut live = f.state.sessions.lock().await.remove("s1").unwrap();
+    f.state.quiesce_session_handle(&mut live).await.unwrap();
+    drop(live);
+    s.set_current_turn("s1", Some(f.rows[0].id)).await;
+    let (ready, q) = quiet(&f).await;
+    assert!(!ready, "a stale turn record with no Pause blocks: {q}");
+    assert_eq!(q["held_turns"], 1);
+    s.record_pause("s1", &crate::storage::PausedBy::Controller { session: "s9".into(), slug: "driver".into() }, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    let (ready, q) = quiet(&f).await;
+    assert!(ready, "{q}");
+    assert_eq!(q["paused_carried"][0]["controller"], "driver of s9", "{q}");
+    assert_eq!(q["paused_carried"][0]["paused_by"], "controller");
+    // `Fixture::end` needs a handle to take down.
+    let (stub, _input) = crate::core::session::stub_session_for_tests("s1", &f.state.bridge).await;
+    f.state.sessions.lock().await.insert("s1".into(), stub);
+    f.end().await;
+}

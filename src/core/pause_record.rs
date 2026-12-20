@@ -215,6 +215,18 @@ impl PauseRecords {
         Arc::clone(&self.book().entry(session_id.to_string()).or_default().serial)
     }
 
+    /// The sessions whose stored Pause is being written, deleted or put back
+    /// right now (their serial lock is held): the restart tool waits for them
+    /// to settle (#221, EYES on `74779a7`), so a swap never lands between a
+    /// release's delete and its latch, or during a restore.
+    pub(crate) fn in_flight(&self) -> Vec<String> {
+        self.book()
+            .iter()
+            .filter(|(_, b)| b.serial.try_lock().is_err())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// A row the database already holds (a boot found it): its release must
     /// delete it.
     pub(crate) fn note_stored(&self, session_id: &str) {
@@ -365,6 +377,20 @@ mod tests {
         activity.set_paused(false);
         r.lower(records);
         assert!(!r.finish().await);
+    }
+
+    /// #221: a write, delete or restore in flight holds the session's serial
+    /// lock, and the restart tool reads that as not yet settled.
+    #[tokio::test]
+    async fn a_pause_write_in_flight_is_seen_until_it_ends() {
+        let records = PauseRecords::default();
+        records.note_stored("s1");
+        assert!(records.in_flight().is_empty());
+        let serial = records.serial("s1");
+        let held = serial.lock().await;
+        assert_eq!(records.in_flight(), vec!["s1".to_string()]);
+        drop(held);
+        assert!(records.in_flight().is_empty());
     }
 
     #[tokio::test]
