@@ -2996,6 +2996,7 @@ mod tests {
             block: serde_json::json!({ "enabled": true, "allowUnsandboxedCommands": false, "filesystem": { "denyWrite": ["/tmp/data"] } }),
             edit_denies: vec!["Edit(//tmp/data)".into(), "Edit(//tmp/data/**)".into()],
             network: Default::default(),
+            gh_config_dir: None,
         };
         let row = r#"{"sandbox": {"excludedCommands": ["git *"], "filesystem": {"denyRead": ["~/.pgpass"]}}}"#;
         for c in [cfg(), eyes_cfg()] {

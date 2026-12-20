@@ -181,6 +181,40 @@ pub fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
+/// The folder, under the data folder's `.local`, that a sandboxed
+/// participant's `gh` reads as its configuration (`GH_CONFIG_DIR`): empty,
+/// so `gh` starts with no stored sign-in, and write-denied, so nothing can
+/// be stored there. The user's own `gh` configuration stays denied whole.
+pub const GH_CONFIG_FOLDER: &str = "sandbox-gh";
+
+/// [`GH_CONFIG_FOLDER`] made ready before a spawn: created when absent, its
+/// mode 700, and refused when it is not a plain folder or holds anything
+/// (bot-hq keeps it empty; whatever is there was put there by someone else).
+pub fn gh_config_dir(data_dir: &Path) -> Result<PathBuf, String> {
+    let dir = data_dir.join(".local").join(GH_CONFIG_FOLDER);
+    if !present(&dir)? {
+        std::fs::create_dir_all(&dir).map_err(|err| format!("{} cannot be made ({err})", dir.display()))?;
+    }
+    let meta = dir.symlink_metadata().map_err(|err| format!("{} cannot be checked ({err})", dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a folder; bot-hq gives it to a sandboxed `gh` as an empty one", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("{} cannot be made private ({err})", dir.display()))?;
+    }
+    if let Some(entry) = entries(&dir)?.first() {
+        return Err(format!(
+            "{} holds {}; bot-hq gives that folder to a sandboxed `gh` as an empty one, so remove what is in it",
+            dir.display(),
+            entry.display()
+        ));
+    }
+    Ok(dir)
+}
+
 /// The data folder's places a sandboxed command must never write, whether or
 /// not they exist yet (Linux binds only what exists; macOS matches by path).
 fn data_anchors(data_dir: &Path) -> Vec<PathBuf> {
@@ -195,6 +229,7 @@ fn data_anchors(data_dir: &Path) -> Vec<PathBuf> {
         "bot-hq.db",
         "bot-hq.db-wal",
         "bot-hq.db-shm",
+        GH_CONFIG_FOLDER,
     ]
     .iter()
     .map(|name| local.join(name))
@@ -726,6 +761,9 @@ pub struct SandboxSettings {
     pub edit_denies: Vec<String>,
     /// What its commands can reach on the network, for the spawn's notice.
     pub network: NetworkReport,
+    /// [`gh_config_dir`], given to the participant as `GH_CONFIG_DIR`
+    /// (`None` only in tests that build the settings by hand).
+    pub gh_config_dir: Option<PathBuf>,
 }
 
 /// Prepare a sandboxed participant's settings, or say why it cannot start:
@@ -774,8 +812,9 @@ pub fn prepare_with(
     let layers = settings_layers(&config_dir, &projects)?;
     attest_layers(&layers)?;
     let report = network_report(&network, layer_grants(&layers), &working_dir)?;
+    let gh = gh_config_dir(&data_dir)?;
     let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&working_dir), git, private_env, network };
-    Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))?, network: report })
+    Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))?, network: report, gh_config_dir: Some(gh) })
 }
 
 fn resolved(path: &Path) -> Result<PathBuf, String> {
@@ -845,9 +884,10 @@ pub fn prepare_for_run(
         }
     }
     let report = network_report(&network, elsewhere, &checkout)?;
+    let gh = gh_config_dir(&data_dir)?;
     let git = GitPlaces { top: wd.clone(), git_dir: places.common_dir.join("worktrees").join(name), ..places };
     let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&wd), git: Some(git), private_env, network };
-    Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))?, network: report })
+    Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))?, network: report, gh_config_dir: Some(gh) })
 }
 
 /// The Claude Code settings files a new worktree holds as tracked files.
@@ -933,6 +973,20 @@ fn drop_wider_fetch_grants(settings: &mut Map<String, Value>) -> Result<Vec<Stri
     Ok(dropped)
 }
 
+/// The variables a sandboxed `gh` reads, in the settings' `env` (Claude
+/// Code sets them for the commands it runs; a classic participant's and a
+/// native run's settings alike): its configuration folder, the empty one,
+/// and no update check (it would write a state file and reach the network).
+/// Their `env` keeps its other variables; one that is not a map is replaced.
+fn add_gh_env(settings: &mut Map<String, Value>, dir: &Path) {
+    let env = settings.entry("env").or_insert_with(|| json!({}));
+    if !env.is_object() {
+        *env = json!({});
+    }
+    env["GH_CONFIG_DIR"] = json!(dir.display().to_string());
+    env["GH_NO_UPDATE_NOTIFIER"] = json!("1");
+}
+
 /// Put prepared sandbox settings into a participant's `--settings`: the block
 /// merged with any `sandbox` already there ([`merge_into`], whose dropped keys
 /// are returned), the edit rules added to `permissions.deny`. An Err when
@@ -941,6 +995,9 @@ fn drop_wider_fetch_grants(settings: &mut Map<String, Value>) -> Result<Vec<Stri
 pub fn apply(settings: &mut Map<String, Value>, prepared: &SandboxSettings) -> Result<Vec<String>, String> {
     let mut dropped = merge_into(settings, prepared.block.clone());
     dropped.extend(drop_wider_fetch_grants(settings)?);
+    if let Some(dir) = &prepared.gh_config_dir {
+        add_gh_env(settings, dir);
+    }
     crate::policy::boundary::merge_into(settings, &prepared.edit_denies, None)?;
     Ok(dropped)
 }
@@ -1039,6 +1096,52 @@ mod tests {
         assert!(!host_covers("*.github.com", "evilgithub.com") && !host_covers("hub.com", "github.com"));
     }
 
+    /// `gh`'s folder: made private and empty, write-denied, refused when it
+    /// is not a plain empty folder; its variables reach the settings' `env`
+    /// beside the participant's own.
+    #[cfg(unix)] // POSIX lists: see the note above.
+    #[test]
+    fn a_sandboxed_gh_gets_an_empty_private_folder_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let dir = gh_config_dir(data.path()).unwrap();
+        assert_eq!(dir, data.path().join(".local").join(GH_CONFIG_FOLDER));
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(entries(&dir).unwrap().is_empty());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(gh_config_dir(data.path()).unwrap(), dir, "made again, the same folder");
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700, "and private again");
+        let deny = deny_writes(&inputs(data.path(), None, None)).unwrap();
+        assert!(deny.iter().any(|d| dir.starts_with(d)), "write-denied: {deny:?}");
+
+        std::fs::write(dir.join("hosts.yml"), "synthetic\n").unwrap();
+        let err = gh_config_dir(data.path()).unwrap_err();
+        assert!(err.contains("hosts.yml") && err.contains("remove"), "{err}");
+        std::fs::remove_file(dir.join("hosts.yml")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(data.path(), &dir).unwrap();
+        assert!(gh_config_dir(data.path()).unwrap_err().contains("not a folder"));
+        std::fs::remove_file(&dir).unwrap();
+
+        let prepared = SandboxSettings {
+            block: sandbox_block(&inputs(data.path(), None, None)).unwrap(),
+            edit_denies: vec![],
+            network: NetworkReport::default(),
+            gh_config_dir: Some(dir.clone()),
+        };
+        let mut settings = Map::new();
+        settings.insert("env".into(), json!({ "FOO": "bar", "GH_CONFIG_DIR": "/elsewhere" }));
+        apply(&mut settings, &prepared).unwrap();
+        assert_eq!(
+            settings["env"],
+            json!({ "FOO": "bar", "GH_CONFIG_DIR": dir.display().to_string(), "GH_NO_UPDATE_NOTIFIER": "1" })
+        );
+        let mut settings = Map::new();
+        settings.insert("env".into(), json!("not a map"));
+        apply(&mut settings, &prepared).unwrap();
+        assert_eq!(settings["env"]["GH_NO_UPDATE_NOTIFIER"], "1");
+    }
+
     /// A grant is covered only when the list reaches at least as far.
     #[test]
     fn a_grant_is_covered_only_by_an_entry_that_reaches_as_far() {
@@ -1069,12 +1172,12 @@ mod tests {
         };
         let mut i = inputs(data.path(), None, None);
         i.network = vec!["github.com".into()];
-        let prepared = SandboxSettings { block: sandbox_block(&i).unwrap(), edit_denies: vec![], network: NetworkReport::default() };
+        let prepared = SandboxSettings { block: sandbox_block(&i).unwrap(), edit_denies: vec![], network: NetworkReport::default(), gh_config_dir: None };
         let mut settings = with_rules();
         assert_eq!(apply(&mut settings, &prepared).unwrap(), ["permissions.allow WebFetch(domain:other.example)"]);
         assert_eq!(settings["permissions"]["allow"], json!(["Bash(ls)", "WebFetch(domain:github.com)", "WebFetch"]));
 
-        let prepared = SandboxSettings { block: sandbox_block(&inputs(data.path(), None, None)).unwrap(), edit_denies: vec![], network: NetworkReport::default() };
+        let prepared = SandboxSettings { block: sandbox_block(&inputs(data.path(), None, None)).unwrap(), edit_denies: vec![], network: NetworkReport::default(), gh_config_dir: None };
         let mut settings = with_rules();
         assert!(apply(&mut settings, &prepared).unwrap().is_empty());
         assert_eq!(settings["permissions"]["allow"].as_array().unwrap().len(), 4, "no list: nothing taken out");
@@ -1083,7 +1186,7 @@ mod tests {
         odd.insert("permissions".into(), json!({ "allow": "WebFetch(domain:x.example)" }));
         let mut i = inputs(data.path(), None, None);
         i.network = vec!["github.com".into()];
-        let prepared = SandboxSettings { block: sandbox_block(&i).unwrap(), edit_denies: vec![], network: NetworkReport::default() };
+        let prepared = SandboxSettings { block: sandbox_block(&i).unwrap(), edit_denies: vec![], network: NetworkReport::default(), gh_config_dir: None };
         assert!(apply(&mut odd, &prepared).is_err(), "a shape the check cannot read refuses");
     }
 
@@ -1370,6 +1473,13 @@ mod tests {
         assert_eq!(ok.block["credentials"]["envVars"], json!([{ "name": "CANARY_TOKEN", "mode": "deny" }]));
         let edit = crate::policy::boundary::absolute_rule_path(&account.path().canonicalize().unwrap().join("settings.json")).unwrap();
         assert!(ok.edit_denies.contains(&format!("Edit({edit})")), "{:?}", ok.edit_denies);
+        // `gh`'s folder exists before the spawn, so its lists carry it.
+        let gh = data.path().canonicalize().unwrap().join(".local").join(GH_CONFIG_FOLDER);
+        assert_eq!(ok.gh_config_dir.as_deref(), Some(gh.as_path()));
+        let deny: Vec<&str> = ok.block["filesystem"]["denyWrite"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(deny.iter().any(|d| gh.starts_with(d)), "{deny:?}");
+        let gh_rule = crate::policy::boundary::absolute_rule_path(&gh).unwrap();
+        assert!(ok.edit_denies.iter().any(|r| gh_rule.starts_with(r.trim_start_matches("Edit(").trim_end_matches(')').trim_end_matches("/**"))), "{:?}", ok.edit_denies);
 
         assert!(prepare(data.path(), None, Some(account.path()), vec![], vec![]).unwrap_err().contains("no working folder"));
         std::fs::write(account.path().join("settings.json"), r#"{"sandbox":{"excludedCommands":["*"]}}"#).unwrap();
