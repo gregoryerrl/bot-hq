@@ -34,6 +34,7 @@ impl StartedRuntime {
         Self { tracker: Arc::clone(tracker), pause_generation: tracker.pause_generation() }
     }
 
+    #[cfg(test)]
     pub(crate) fn tracker(&self) -> &Arc<ActivityTracker> {
         &self.tracker
     }
