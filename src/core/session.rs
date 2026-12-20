@@ -976,6 +976,12 @@ async fn spawn_session_handle(
     // ordered against any hold change landing meanwhile (EYES-2 f8d33987),
     // and before any turn can be dealt. Unreadable state seeds it ON — only
     // Resume work releases a hold (EYES-1 89c5ce83).
+    //
+    // A stored Pause (#199) is seeded the same way, and before the same
+    // registration: the latch is set before the tracker is reachable and
+    // before the ring exists, so no turn is dealt and no prompt goes out
+    // that the user has not released (EYES, C3 review).
+    let stored_pause = crate::core::pause_record::seed_stored_pause(&storage, &session.id, &activity).await;
     let seed_dir = paths.data_dir.clone();
     let seed_session = session.id.clone();
     bridge
@@ -1100,6 +1106,11 @@ async fn spawn_session_handle(
             orienting: Some(Arc::clone(&orienting)),
         };
         let (tx, kick) = spawn_ring(deps, &bridge, &session.id).await;
+        // The ring's own pause flag, as its FIRST command — ahead of the kick
+        // and of anything the bridge can queue (#199).
+        if stored_pause && tx.try_send(crate::core::sequencer::SequencerCommand::Pause).is_err() {
+            tracing::warn!(session = %session.id, "the stored Pause did not reach the new ring; the tracker's latch still holds it");
+        }
         tracing::info!(
             session = %session.id,
             participants = ring,

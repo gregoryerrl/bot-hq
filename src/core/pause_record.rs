@@ -173,6 +173,24 @@ impl Drop for PauseRelease {
     }
 }
 
+/// At a session's spawn, before its tracker is registered or its ring
+/// exists: latch the tracker when a Pause is stored (#199). A row that
+/// cannot be read latches it too — a release starts the session, a doubt
+/// never does. Returns whether it latched.
+pub(crate) async fn seed_stored_pause(storage: &Storage, session_id: &str, activity: &ActivityTracker) -> bool {
+    let stored = match storage.pause_of(session_id).await {
+        Ok(row) => row.is_some(),
+        Err(e) => {
+            tracing::warn!(session_id, error = %e, "the stored Pause could not be read at a spawn; the session comes up paused");
+            true
+        }
+    };
+    if stored {
+        activity.latch_pause();
+    }
+    stored
+}
+
 #[derive(Default)]
 pub(crate) struct PauseRecords {
     book: Arc<std::sync::Mutex<HashMap<String, Book>>>,

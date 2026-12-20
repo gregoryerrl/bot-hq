@@ -789,20 +789,11 @@ impl AppState {
         // The roster seed moved into `spawn_session_handle` (B4b.2) — it is the
         // choke point every creation path shares, and this one was not: the
         // external driver's `open_session` (deleted 2026-08-17) never reached here.
+        // A start that comes up while a Pause is stored (a release given up
+        // meanwhile put its row back) comes up paused: the spawn seeds the
+        // latch before the tracker is registered or the ring exists (#199,
+        // `pause_record::seed_stored_pause`).
         let mut handle = self.spawn_existing_for_start(session_id).await?;
-        // Belt and braces (#199): a start that came up while a Pause is
-        // stored — a release given up meanwhile put its row back — comes up
-        // paused, so nothing runs that the user has not released.
-        let seeded = match self.storage.pause_of(session_id).await {
-            Ok(row) => row.is_some(),
-            Err(e) => {
-                tracing::warn!(session_id, ?e, "the stored Pause could not be read at a start; the session comes up paused");
-                true
-            }
-        };
-        if seeded {
-            handle.activity.latch_pause();
-        }
         {
             let mut sessions = self.sessions.lock().await;
             // The spawn above ran outside the map lock (it takes seconds). A
@@ -817,9 +808,6 @@ impl AppState {
                 anyhow::bail!("session {session_id} closed while its agents were spawning");
             }
             sessions.insert(session_id.to_string(), handle);
-        }
-        if seeded {
-            self.bridge.notify_ring_pause(session_id).await;
         }
         // The path a RELAUNCH takes: this is where a session that was mid-stage
         // gets its message back.
@@ -4726,7 +4714,13 @@ mod tests {
             move |sid| {
                 starts.fetch_add(1, Ordering::SeqCst);
                 let bridge = Arc::clone(&bridge);
-                Box::pin(async move { Ok(crate::core::session::stub_session_for_tests(&sid, &bridge).await.0) })
+                Box::pin(async move {
+                    // As the real spawn does, before anything can deal.
+                    let handle = crate::core::session::stub_session_for_tests(&sid, &bridge).await.0;
+                    let storage = bridge.storage_handle().await.unwrap();
+                    crate::core::pause_record::seed_stored_pause(&storage, &sid, &handle.activity).await;
+                    Ok(handle)
+                })
             }
         }));
         // Dormant, with a stored Pause and an overdue temporary halt.
@@ -4755,6 +4749,23 @@ mod tests {
         let activity = Arc::clone(&state.sessions.lock().await["s1"].activity);
         assert!(activity.is_paused(), "seeded from the stored Pause");
         activity.set_paused(false);
+    }
+
+    /// #199 (EYES, C3 review): the real spawn seeds a stored Pause BEFORE
+    /// the tracker is registered with the bridge and before the ring exists,
+    /// and tells the new ring as its first command.
+    #[test]
+    fn the_spawn_seeds_a_stored_pause_before_the_tracker_and_the_ring_are_reachable() {
+        let src = include_str!("session.rs");
+        let body = &src[src.find("async fn spawn_session_handle(").unwrap()..];
+        let seed = body.find("seed_stored_pause(").expect("the spawn seeds a stored Pause");
+        let register = body.find(".register_session_activity_seeded(").unwrap();
+        let ring = body.find("spawn_ring(deps").unwrap();
+        let tracker = body.find("ActivityTracker::new(").unwrap();
+        assert!(tracker < seed && seed < register && register < ring, "seed after the tracker, before its registration and the ring");
+        let told = body.find("SequencerCommand::Pause").expect("the ring is told");
+        let kick = body.find("ring_kick.filter(").unwrap();
+        assert!(ring < told && told < kick, "the ring's first command, ahead of the kick");
     }
 
     /// #199: a Pause a previous run stored is one this run's release must
