@@ -667,13 +667,52 @@ fn remote_host(working_dir: &Path) -> Option<String> {
 }
 
 /// The report for a spawn: the listed hosts, the other layers' grants, the
-/// checkout's remote host.
-fn network_report(network: &[String], elsewhere: Vec<(String, String)>, working_dir: &Path) -> NetworkReport {
+/// checkout's remote host. With a list, Claude Code's allowlist is the list
+/// plus every honoured layer's grants, so a grant the list does not cover
+/// would widen it: the spawn is refused, naming the grant and its layer (a
+/// repository's own grants, which Claude Code ignores under
+/// `strictAllowlist`, are counted too — refusing is the safe reading). With
+/// no list the grants are named, as before.
+fn network_report(network: &[String], elsewhere: Vec<(String, String)>, working_dir: &Path) -> Result<NetworkReport, String> {
     let mut elsewhere = elsewhere;
-    elsewhere.retain(|(host, _)| !network.contains(host));
+    elsewhere.retain(|(host, _)| !grant_covered(network, host));
     elsewhere.sort();
     elsewhere.dedup();
-    NetworkReport { listed: network.to_vec(), elsewhere, remote_host: remote_host(working_dir) }
+    if !network.is_empty() {
+        if let Some((host, layer)) = elsewhere.first() {
+            return Err(format!(
+                "{layer} lets sandboxed commands reach `{host}`, which the project's `sandbox_network` does not list; \
+                 list the host there or remove that grant"
+            ));
+        }
+    }
+    Ok(NetworkReport { listed: network.to_vec(), elsewhere, remote_host: remote_host(working_dir) })
+}
+
+/// `entry` split into its host (lowercased) and its port, if any.
+fn host_and_port(entry: &str) -> (String, Option<&str>) {
+    match entry.rsplit_once(':') {
+        Some((host, port)) => (host.to_ascii_lowercase(), Some(port)),
+        None => (entry.to_ascii_lowercase(), None),
+    }
+}
+
+/// Whether a grant (a host, `*.domain`, either with `:port`, or anything
+/// else a settings file holds) reaches nothing the list does not: an entry
+/// names it exactly, or is a `*.domain` it lies under, on the same port or
+/// on every port. Anything else — a broader wildcard, another port, a string
+/// that is not a host — is not covered.
+fn grant_covered(list: &[String], grant: &str) -> bool {
+    let (host, port) = host_and_port(grant);
+    list.iter().any(|entry| {
+        let (name, entry_port) = host_and_port(entry);
+        let port_ok = entry_port.is_none() || entry_port == port;
+        let host_ok = name == host
+            || name.strip_prefix("*.").is_some_and(|domain| {
+                host.trim_start_matches("*.").strip_suffix(domain).is_some_and(|rest| rest.ends_with('.') && rest.len() > 1)
+            });
+        port_ok && host_ok
+    })
 }
 
 /// What a sandboxed Claude Code participant's `--settings` gets, prepared
@@ -734,7 +773,7 @@ pub fn prepare_with(
     projects.extend_from_slice(more_projects);
     let layers = settings_layers(&config_dir, &projects)?;
     attest_layers(&layers)?;
-    let report = network_report(&network, layer_grants(&layers), &working_dir);
+    let report = network_report(&network, layer_grants(&layers), &working_dir)?;
     let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&working_dir), git, private_env, network };
     Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))?, network: report })
 }
@@ -805,7 +844,7 @@ pub fn prepare_for_run(
             elsewhere.extend(network_grants(&value).into_iter().map(|h| (h, format!("{path} at {base_commit}"))));
         }
     }
-    let report = network_report(&network, elsewhere, &checkout);
+    let report = network_report(&network, elsewhere, &checkout)?;
     let git = GitPlaces { top: wd.clone(), git_dir: places.common_dir.join("worktrees").join(name), ..places };
     let inputs = SandboxInputs { data_dir: &data_dir, working_dir: Some(&wd), git: Some(git), private_env, network };
     Ok(SandboxSettings { block: sandbox_block(&inputs)?, edit_denies: edit_deny_rules(&inputs, Some(&config_dir))?, network: report })
@@ -865,13 +904,43 @@ fn tracked_settings(checkout: &Path, commit: &str) -> Result<Vec<(String, String
     Ok(out)
 }
 
+/// Under a strict allowlist, Claude Code adds the hosts of the settings'
+/// own `WebFetch(domain:…)` allow rules to it. A role's or model row's rule
+/// whose host the list does not cover is taken out of `permissions.allow`
+/// (and named), so the participant's own settings widen nothing. An Err when
+/// `permissions.allow` is not a list.
+fn drop_wider_fetch_grants(settings: &mut Map<String, Value>) -> Result<Vec<String>, String> {
+    let network = settings.get("sandbox").and_then(|s| s.get("network"));
+    if network.and_then(|n| n.get("strictAllowlist")) != Some(&Value::Bool(true)) {
+        return Ok(Vec::new());
+    }
+    let list = strings_at(&settings["sandbox"], "network", "allowedDomains");
+    let Some(allow) = settings.get_mut("permissions").and_then(|p| p.get_mut("allow")) else {
+        return Ok(Vec::new());
+    };
+    let rules = allow.as_array_mut().ok_or("permissions.allow is not a list")?;
+    let mut dropped = Vec::new();
+    rules.retain(|rule| {
+        let host = rule.as_str().and_then(|r| r.strip_prefix("WebFetch(domain:")).and_then(|r| r.strip_suffix(')'));
+        match host {
+            Some(host) if !grant_covered(&list, host) => {
+                dropped.push(format!("permissions.allow {}", rule.as_str().unwrap_or_default()));
+                false
+            }
+            _ => true,
+        }
+    });
+    Ok(dropped)
+}
+
 /// Put prepared sandbox settings into a participant's `--settings`: the block
 /// merged with any `sandbox` already there ([`merge_into`], whose dropped keys
 /// are returned), the edit rules added to `permissions.deny`. An Err when
 /// `permissions` has a shape the rules cannot join; the caller then does not
 /// start the participant without them.
 pub fn apply(settings: &mut Map<String, Value>, prepared: &SandboxSettings) -> Result<Vec<String>, String> {
-    let dropped = merge_into(settings, prepared.block.clone());
+    let mut dropped = merge_into(settings, prepared.block.clone());
+    dropped.extend(drop_wider_fetch_grants(settings)?);
     crate::policy::boundary::merge_into(settings, &prepared.edit_denies, None)?;
     Ok(dropped)
 }
@@ -968,6 +1037,54 @@ mod tests {
         assert!(host_covers("github.com", "github.com") && host_covers("github.com:443", "github.com"));
         assert!(host_covers("*.github.com", "api.github.com") && !host_covers("*.github.com", "github.com"));
         assert!(!host_covers("*.github.com", "evilgithub.com") && !host_covers("hub.com", "github.com"));
+    }
+
+    /// A grant is covered only when the list reaches at least as far.
+    #[test]
+    fn a_grant_is_covered_only_by_an_entry_that_reaches_as_far() {
+        let list: Vec<String> = ["github.com", "*.example.com", "db.test:5432"].map(String::from).to_vec();
+        for grant in ["github.com", "GitHub.com", "github.com:443", "api.example.com", "*.a.example.com", "db.test:5432", "*.example.com"] {
+            assert!(grant_covered(&list, grant), "{grant}");
+        }
+        for grant in ["api.github.com", "*.github.com", "example.com", "evilexample.com", "db.test", "db.test:5433", "*", "example.*", "*.com"] {
+            assert!(!grant_covered(&list, grant), "{grant}");
+        }
+        assert!(!grant_covered(&[], "github.com"));
+    }
+
+    /// Under the list, a role's or model row's own `WebFetch(domain:…)` grant
+    /// the list does not cover leaves the settings, and is named; other rules
+    /// stay. Without the list, the rules stay as they are.
+    #[cfg(unix)] // POSIX lists: see the note above.
+    #[test]
+    fn under_the_list_a_wider_fetch_grant_of_the_participants_is_dropped() {
+        let data = tempfile::tempdir().unwrap();
+        let with_rules = || {
+            let mut settings = Map::new();
+            settings.insert(
+                "permissions".into(),
+                json!({ "allow": ["Bash(ls)", "WebFetch(domain:github.com)", "WebFetch(domain:other.example)", "WebFetch"], "deny": [] }),
+            );
+            settings
+        };
+        let mut i = inputs(data.path(), None, None);
+        i.network = vec!["github.com".into()];
+        let prepared = SandboxSettings { block: sandbox_block(&i).unwrap(), edit_denies: vec![], network: NetworkReport::default() };
+        let mut settings = with_rules();
+        assert_eq!(apply(&mut settings, &prepared).unwrap(), ["permissions.allow WebFetch(domain:other.example)"]);
+        assert_eq!(settings["permissions"]["allow"], json!(["Bash(ls)", "WebFetch(domain:github.com)", "WebFetch"]));
+
+        let prepared = SandboxSettings { block: sandbox_block(&inputs(data.path(), None, None)).unwrap(), edit_denies: vec![], network: NetworkReport::default() };
+        let mut settings = with_rules();
+        assert!(apply(&mut settings, &prepared).unwrap().is_empty());
+        assert_eq!(settings["permissions"]["allow"].as_array().unwrap().len(), 4, "no list: nothing taken out");
+
+        let mut odd = Map::new();
+        odd.insert("permissions".into(), json!({ "allow": "WebFetch(domain:x.example)" }));
+        let mut i = inputs(data.path(), None, None);
+        i.network = vec!["github.com".into()];
+        let prepared = SandboxSettings { block: sandbox_block(&i).unwrap(), edit_denies: vec![], network: NetworkReport::default() };
+        assert!(apply(&mut odd, &prepared).is_err(), "a shape the check cannot read refuses");
     }
 
     /// The one notice row: what the commands can reach, what else names hosts,
@@ -1264,30 +1381,53 @@ mod tests {
         assert!(prepare(data.path(), Some(wd.path()), Some(account.path()), vec![], vec![]).unwrap_err().contains("allowRead"));
     }
 
-    /// The spawn's report: the listed hosts, the hosts another layer names
-    /// (bot-hq writes none of them), and the checkout's remote host.
+    /// The spawn's report: the listed hosts and the checkout's remote host.
+    /// With a list, another layer's grant the list does not cover refuses the
+    /// spawn (Claude Code would add it to the allowlist); one it covers
+    /// passes. With no list, the other layers' grants are named.
     #[cfg(unix)]
     #[test]
-    fn prepare_lists_the_projects_hosts_and_names_the_others() {
+    fn under_the_list_another_layers_wider_grant_refuses_the_spawn() {
         let data = tempfile::tempdir().unwrap();
         let wd = tempfile::tempdir().unwrap();
         let account = tempfile::tempdir().unwrap();
-        std::fs::write(
-            account.path().join("settings.json"),
-            r#"{"permissions":{"allow":["WebFetch(domain:docs.example)","WebFetch(domain:github.com)"]},"sandbox":{"network":{"allowedDomains":["pkg.example"]}}}"#,
-        )
-        .unwrap();
+        let account_settings = account.path().join("settings.json");
         let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(wd.path()).args(args).env_remove("GIT_DIR").status().unwrap().success());
         git(&["init", "-q"]);
         git(&["remote", "add", "origin", "https://user:pw@github.com/o/r.git"]);
-        let ok = prepare(data.path(), Some(wd.path()), Some(account.path()), vec![], vec!["github.com".into()]).unwrap();
+        let list = || vec!["github.com".to_string()];
+
+        // Covered grants pass, and the notice names no other host.
+        std::fs::write(&account_settings, r#"{"permissions":{"allow":["WebFetch(domain:github.com)"]},"sandbox":{"network":{"allowedDomains":["github.com:443"]}}}"#).unwrap();
+        let ok = prepare(data.path(), Some(wd.path()), Some(account.path()), vec![], list()).unwrap();
         assert_eq!(ok.block["network"]["allowedDomains"], json!(["github.com"]));
         assert_eq!(ok.block["network"]["strictAllowlist"], true);
-        assert_eq!(ok.network.listed, ["github.com"]);
-        let hosts: Vec<&str> = ok.network.elsewhere.iter().map(|(h, _)| h.as_str()).collect();
-        assert_eq!(hosts, ["docs.example", "pkg.example"], "the listed host is not repeated");
-        assert!(ok.network.elsewhere.iter().all(|(_, layer)| layer.ends_with("settings.json")));
+        assert_eq!((ok.network.listed.clone(), ok.network.elsewhere.clone()), (list(), vec![]));
         assert_eq!(ok.network.remote_host.as_deref(), Some("github.com"));
+        assert!(ok.network.notice("HANDS").ends_with("and no other host."));
+
+        // An account-level host beyond the list: refused, naming it and its file.
+        for body in [
+            r#"{"permissions":{"allow":["WebFetch(domain:docs.example)"]}}"#,
+            r#"{"sandbox":{"network":{"allowedDomains":["pkg.example"]}}}"#,
+            r#"{"permissions":{"allow":["WebFetch(domain:*.github.com)"]}}"#,
+        ] {
+            std::fs::write(&account_settings, body).unwrap();
+            let err = prepare(data.path(), Some(wd.path()), Some(account.path()), vec![], list()).unwrap_err();
+            assert!(err.contains("settings.json") && err.contains("does not list"), "{body}: {err}");
+        }
+        // The same in the project's own settings.
+        std::fs::remove_file(&account_settings).unwrap();
+        std::fs::create_dir_all(wd.path().join(".claude")).unwrap();
+        std::fs::write(wd.path().join(".claude/settings.local.json"), r#"{"permissions":{"allow":["WebFetch(domain:docs.example)"]}}"#).unwrap();
+        let err = prepare(data.path(), Some(wd.path()), Some(account.path()), vec![], list()).unwrap_err();
+        assert!(err.contains("settings.local.json") && err.contains("`docs.example`"), "{err}");
+
+        // No list: the spawn goes on, and the grant is named.
+        let ok = prepare(data.path(), Some(wd.path()), Some(account.path()), vec![], vec![]).unwrap();
+        assert!(ok.block["network"].get("strictAllowlist").is_none());
+        let hosts: Vec<&str> = ok.network.elsewhere.iter().map(|(h, _)| h.as_str()).collect();
+        assert_eq!(hosts, ["docs.example"]);
     }
 
     /// A native run's start (#217 C2b-4): the worktree to be made is protected
@@ -1328,6 +1468,12 @@ mod tests {
         let widening = json!({ "sandbox": { "excludedCommands": ["*"] } });
         let err = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], vec![], Some(&widening)).unwrap_err();
         assert!(err.contains("settings.local.json") && err.contains("excludedCommands"), "{err}");
+        // The run's own settings carry the user's local file: under a list, its
+        // wider grant refuses the start; a covered one passes.
+        let grant = |host: &str| json!({ "permissions": { "allow": [format!("WebFetch(domain:{host})")] } });
+        let err = prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], vec!["github.com".into()], Some(&grant("docs.example"))).unwrap_err();
+        assert!(err.contains("settings.local.json") && err.contains("`docs.example`"), "{err}");
+        assert!(prepare_for_run(&data, &checkout, name, &base, Some(&account), vec![], vec!["github.com".into()], Some(&grant("github.com"))).is_ok());
 
         // Tracked at a later base: what the new worktree will hold.
         std::fs::create_dir_all(checkout.join(".claude")).unwrap();
