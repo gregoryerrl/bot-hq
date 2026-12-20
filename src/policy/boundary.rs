@@ -159,14 +159,114 @@ where
 }
 
 /// What `policy-check private-env-names` prints: one shell-valid private name
-/// per line, from `vars` (the command's own environment).
+/// per line, from `vars` (the command's own environment), less the sandbox
+/// runtime's own proxy ([`private_env_names_in_command`]).
 pub fn private_env_names_output<I, K, V>(vars: I) -> String
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<std::ffi::OsStr>,
     V: AsRef<std::ffi::OsStr>,
 {
-    private_env_names(vars).into_iter().filter(|n| is_shell_name(n)).map(|n| n + "\n").collect()
+    private_env_names_in_command(vars).into_iter().filter(|n| is_shell_name(n)).map(|n| n + "\n").collect()
+}
+
+/// The private variables of a command's own environment, as the
+/// `$CLAUDE_ENV_FILE` line unsets them: [`private_env_names`], less the proxy
+/// Claude Code's sandbox runtime hands each command (feedback #235). Inside
+/// the sandbox DNS is closed and every connection goes through the runtime's
+/// authenticated proxy on loopback (`http://<user>:<password>@localhost:<port>`,
+/// `CLOUDSDK_PROXY_*`); unsetting those, as any password-bearing URL is,
+/// left a command no network at all, the listed hosts included. A variable
+/// is kept only by [`is_runtime_proxy`]. The spawn's own stripping
+/// ([`private_env_names`]) is not changed: the app's environment holds no
+/// runtime proxy.
+pub fn private_env_names_in_command<I, K, V>(vars: I) -> Vec<String>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let vars: Vec<(String, String)> = vars
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.as_ref().to_str()?.to_string(), value.as_ref().to_string_lossy().into_owned())))
+        .collect();
+    let env: std::collections::HashMap<&str, &str> = vars.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+    let mut names: Vec<String> = vars
+        .iter()
+        .filter(|(name, value)| is_private_env(name, value) && !is_runtime_proxy(name, value, &env))
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The proxy variables Claude Code's sandbox runtime writes into a command's
+/// environment that can carry its password (2.1.347; its own pattern is
+/// `(https?|ftp|all)_proxy`, `npm_config_(https?_)?proxy`,
+/// `(yarn|global_agent|docker)_https?_proxy`, `cloudsdk_proxy_*`), and
+/// `grpc_proxy`. Case-insensitive.
+const RUNTIME_PROXY_NAMES: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "ftp_proxy",
+    "all_proxy",
+    "grpc_proxy",
+    "npm_config_proxy",
+    "npm_config_http_proxy",
+    "npm_config_https_proxy",
+    "yarn_http_proxy",
+    "yarn_https_proxy",
+    "global_agent_http_proxy",
+    "global_agent_https_proxy",
+    "docker_http_proxy",
+    "docker_https_proxy",
+    "cloudsdk_proxy_password",
+];
+
+/// Whether `host` is loopback, exactly as the runtime writes it.
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+/// Whether a private variable of a command's environment is the sandbox
+/// runtime's own proxy, and so kept: `SANDBOX_RUNTIME` is set (the runtime
+/// sets it; bot-hq never passes it, and the env-file line runs first in each
+/// command); the name is one of [`RUNTIME_PROXY_NAMES`]; and
+/// - for `CLOUDSDK_PROXY_PASSWORD`: `CLOUDSDK_PROXY_ADDRESS` is loopback;
+/// - for a URL: it parses, its scheme is `http`, `https`, `socks5` or
+///   `socks5h`, its host is loopback, it has no path, query or fragment, and
+///   where the runtime's `CLOUDSDK_PROXY_*` say them, its user, its password
+///   and (for an `http`/`https` URL) its port are theirs.
+///
+/// These are readings of the environment, not proof of where it came from: a
+/// shell startup file that exports the same names with a matching loopback
+/// proxy would be kept too.
+fn is_runtime_proxy(name: &str, value: &str, env: &std::collections::HashMap<&str, &str>) -> bool {
+    if env.get("SANDBOX_RUNTIME").is_none_or(|v| v.is_empty()) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if !RUNTIME_PROXY_NAMES.contains(&lower.as_str()) {
+        return false;
+    }
+    let cloudsdk = |key: &str| env.get(key).copied().filter(|v| !v.is_empty());
+    if lower == "cloudsdk_proxy_password" {
+        return cloudsdk("CLOUDSDK_PROXY_ADDRESS").is_some_and(is_loopback_host);
+    }
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    let scheme_ok = matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h");
+    let shape_ok = matches!(url.path(), "" | "/") && url.query().is_none() && url.fragment().is_none();
+    let host_ok = url.host_str().is_some_and(is_loopback_host);
+    let user_ok = cloudsdk("CLOUDSDK_PROXY_USERNAME").is_none_or(|u| url.username() == u);
+    let password_ok = cloudsdk("CLOUDSDK_PROXY_PASSWORD").is_none_or(|p| url.password() == Some(p));
+    let port_ok = match (url.scheme(), cloudsdk("CLOUDSDK_PROXY_PORT")) {
+        ("http" | "https", Some(port)) => url.port_or_known_default().is_some_and(|p| p.to_string() == port),
+        _ => true,
+    };
+    scheme_ok && shape_ok && host_ok && user_ok && password_ok && port_ok
 }
 
 /// A word a POSIX shell reads back unchanged.
@@ -547,6 +647,146 @@ mod tests {
         let group = env_scrub_group(Path::new("/Apps/bot-hq"), Path::new("/Users/u/.bot-hq"));
         assert!(group.get("matcher").is_none(), "every source: startup, resume, clear, compact");
         assert_eq!(group["hooks"][0]["command"], "'/Apps/bot-hq' policy-check private-env-file --data-dir '/Users/u/.bot-hq'");
+    }
+
+    /// A synthetic environment shaped as Claude Code's sandbox runtime
+    /// writes it (2.1.347), with one credential of the user's beside it.
+    /// Every value is a canary.
+    fn runtime_env() -> Vec<(String, String)> {
+        let http = "http://srt-canary:ticket-canary-0301@localhost:53111";
+        let socks = "socks5h://srt-canary:ticket-canary-0301@localhost:53112";
+        [
+            ("SANDBOX_RUNTIME", "1"),
+            ("http_proxy", http),
+            ("HTTP_PROXY", http),
+            ("https_proxy", http),
+            ("HTTPS_PROXY", http),
+            ("all_proxy", socks),
+            ("ALL_PROXY", socks),
+            ("FTP_PROXY", socks),
+            ("grpc_proxy", socks),
+            ("DOCKER_HTTPS_PROXY", http),
+            ("NPM_CONFIG_HTTPS_PROXY", http),
+            ("GLOBAL_AGENT_HTTP_PROXY", http),
+            ("CLOUDSDK_PROXY_TYPE", "http"),
+            ("CLOUDSDK_PROXY_ADDRESS", "localhost"),
+            ("CLOUDSDK_PROXY_PORT", "53111"),
+            ("CLOUDSDK_PROXY_USERNAME", "srt-canary"),
+            ("CLOUDSDK_PROXY_PASSWORD", "ticket-canary-0301"),
+            ("no_proxy", "localhost,127.0.0.1,::1"),
+            ("GITHUB_TOKEN", "canary-value-0302"),
+        ]
+        .iter()
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect()
+    }
+
+    fn with(env: &[(String, String)], name: &str, value: Option<&str>) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = env.iter().filter(|(n, _)| n != name).cloned().collect();
+        if let Some(value) = value {
+            out.push((name.to_string(), value.to_string()));
+        }
+        out
+    }
+
+    /// #235: inside the sandbox runtime, its own loopback proxy is kept and a
+    /// credential of the user's is not; outside it, nothing changes; the
+    /// spawn's stripping is unchanged.
+    #[test]
+    fn the_sandbox_runtimes_own_proxy_is_kept_and_nothing_else() {
+        let env = runtime_env();
+        assert_eq!(private_env_names_in_command(env.clone()), ["GITHUB_TOKEN"], "the runtime's proxy stays");
+        assert_eq!(private_env_names_output(env.clone()), "GITHUB_TOKEN\n");
+        // The spawn's own stripping: unchanged, every password-bearing value.
+        assert_eq!(
+            private_env_names(env.clone()),
+            [
+                "ALL_PROXY", "CLOUDSDK_PROXY_PASSWORD", "DOCKER_HTTPS_PROXY", "FTP_PROXY", "GITHUB_TOKEN", "GLOBAL_AGENT_HTTP_PROXY",
+                "HTTPS_PROXY", "HTTP_PROXY", "NPM_CONFIG_HTTPS_PROXY", "all_proxy", "grpc_proxy", "http_proxy", "https_proxy"
+            ]
+        );
+        // No runtime: today's behaviour, byte for byte.
+        let outside = with(&env, "SANDBOX_RUNTIME", None);
+        assert_eq!(private_env_names_in_command(outside.clone()), private_env_names(outside.clone()));
+        assert_eq!(private_env_names_in_command(with(&env, "SANDBOX_RUNTIME", Some(""))), private_env_names(outside));
+
+        // Each mismatch puts the variable back on the list.
+        let removed = |env: Vec<(String, String)>, name: &str| private_env_names_in_command(env).contains(&name.to_string());
+        for (value, why) in [
+            ("http://srt-canary:ticket-canary-0301@proxy.example:53111", "another host"),
+            ("http://srt-canary:ticket-canary-0301@localhost.example:53111", "a host that only begins as loopback"),
+            ("http://srt-canary:ticket-canary-0301@127.0.0.2:53111", "another loopback address"),
+            ("http://other:ticket-canary-0301@localhost:53111", "another user"),
+            ("http://srt-canary:other-0303@localhost:53111", "another password"),
+            ("http://srt-canary:ticket-canary-0301@localhost:9999", "another port"),
+            ("http://srt-canary:ticket-canary-0301@localhost:53111/x", "a path"),
+            ("http://srt-canary:ticket-canary-0301@localhost:53111/?q=1", "a query"),
+            ("ftp://srt-canary:ticket-canary-0301@localhost:53111", "another scheme"),
+        ] {
+            assert!(removed(with(&env, "https_proxy", Some(value)), "https_proxy"), "{why}: {value}");
+        }
+        // A loopback URL under a name the runtime does not write.
+        assert!(removed(with(&env, "MY_PROXY_URL", Some("http://srt-canary:ticket-canary-0301@localhost:53111")), "MY_PROXY_URL"));
+        // The paired values: the password stays only beside a loopback address.
+        assert!(removed(with(&env, "CLOUDSDK_PROXY_ADDRESS", Some("proxy.example")), "CLOUDSDK_PROXY_PASSWORD"));
+        assert!(removed(with(&env, "CLOUDSDK_PROXY_ADDRESS", None), "CLOUDSDK_PROXY_PASSWORD"));
+        // Without the runtime's `CLOUDSDK_PROXY_*` to compare against, a
+        // loopback proxy URL of the right shape and name is kept.
+        let bare: Vec<(String, String)> =
+            [("SANDBOX_RUNTIME", "1"), ("https_proxy", "http://u:p-canary@127.0.0.1:8080"), ("all_proxy", "socks5h://u:p-canary@[::1]:1080")]
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect();
+        assert!(private_env_names_in_command(bare).is_empty());
+    }
+
+    /// #235: what bot-hq stores of a command's output — the runtime's proxy
+    /// URL and an assignment of its password are redacted; the password
+    /// printed bare, with neither shape, is not (a documented limit: the
+    /// value is the runtime's per-command ticket to its loopback proxy).
+    #[test]
+    fn a_printed_proxy_ticket_is_redacted_in_its_url_and_assigned_forms() {
+        let printed = "https_proxy=http://srt-canary:ticket-canary-0301@localhost:53111\n\
+                       ALL_PROXY=socks5h://srt-canary:ticket-canary-0301@localhost:53112\n\
+                       CLOUDSDK_PROXY_PASSWORD=ticket-canary-0301\n";
+        let stored = crate::policy::secret_scan::redact(printed);
+        assert!(!stored.contains("ticket-canary-0301"), "{stored}");
+        assert!(stored.contains("srt-canary") || stored.contains("[redacted"), "{stored}");
+        let bare = crate::policy::secret_scan::redact("ticket-canary-0301\n");
+        assert_eq!(bare, "ticket-canary-0301\n", "a bare value has no shape to find");
+    }
+
+    /// #235, in a real shell: the line keeps the runtime's proxy and still
+    /// unsets the user's credential (the names printed are the program's own
+    /// answer for this environment).
+    #[cfg(unix)]
+    #[test]
+    fn in_a_real_shell_the_runtimes_proxy_survives_the_env_file_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("bot-hq");
+        let env = runtime_env();
+        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s' '{}'\n", private_env_names_output(env.clone()))).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let line = env_file_line(&fake, dir.path());
+        for shell in ["/bin/sh", "/bin/zsh", "/bin/bash"] {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            let out = std::process::Command::new(shell)
+                .arg("-c")
+                .arg(format!("{line}printf '%s|%s|%s' \"${{https_proxy-gone}}\" \"${{CLOUDSDK_PROXY_PASSWORD-gone}}\" \"${{GITHUB_TOKEN-gone}}\""))
+                .env_clear()
+                .envs(env.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "http://srt-canary:ticket-canary-0301@localhost:53111|ticket-canary-0301|gone",
+                "{shell}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     /// The line, sourced by a real shell, unsets what the program prints and
