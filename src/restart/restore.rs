@@ -265,6 +265,13 @@ pub(super) async fn restore_with(
         Err(error) => {
             #[cfg(test)]
             if error.is::<Killed>() {
+                // A kill ends the process and its lock with it. Dropping the
+                // file is not that here: a child another test forks in the
+                // same moment holds a copy of the descriptor until it execs,
+                // and the lock with it (#226). The simulated death lets go
+                // of the lock itself.
+                // SAFETY: an advisory unlock of a descriptor this call owns.
+                unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_UN) };
                 return Err(error);
             }
             let _ = record.try_mark("restore-failed", &format!("{error:#}"));
