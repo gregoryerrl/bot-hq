@@ -1235,6 +1235,21 @@ mod chain {
             self.bridge.app_control("s1", slug, request, self.proof.as_ref()).await.map(|reply| reply["result"].clone())
         }
 
+        /// What an opened setup terminal shows once `needle` is on it: the
+        /// open's own screen, or a `setup_read` after it. The open waits a
+        /// bounded time for the program's first draw and may answer before
+        /// it, as it may for a controller (#224): a test reads on, bounded.
+        async fn setup_shows(&self, opened: &Value, needle: &str) -> String {
+            let mut shown = opened["screen"].as_str().unwrap_or_default().to_string();
+            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !shown.contains(needle) && tokio::time::Instant::now() < until {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let read = self.ask(json!({"operation": "setup_read", "project": "pilot", "attempt": opened["attempt"]})).await.unwrap();
+                shown = read["screen"].as_str().unwrap_or_default().to_string();
+            }
+            shown
+        }
+
         /// The same call, in a task of its own: for one that has to wait.
         fn asking(&self, request: Value) -> tokio::task::JoinHandle<Result<Value>> {
             let (bridge, proof) = (Arc::clone(&self.bridge), self.proof.clone());
@@ -1738,7 +1753,8 @@ sleep 30
             request["operation"] = json!("setup_open");
             request["project"] = json!("pilot");
             let opened = w.ask(request).await.unwrap();
-            assert!(opened["screen"].as_str().unwrap().contains(&format!("account={}", folder.display())), "{opened}");
+            let account = format!("account={}", folder.display());
+            assert!(w.setup_shows(&opened, &account).await.contains(&account), "{opened}");
             w.ask(json!({"operation":"setup_close", "project":"pilot", "attempt":opened["attempt"]})).await.unwrap();
             sqlx::query("DELETE FROM models WHERE id = 'builder'").execute(w.storage.pool()).await.unwrap();
         }
@@ -1764,7 +1780,7 @@ sleep 30
         sqlx::query("UPDATE ops SET payload = ? WHERE id = ?")
             .bind(json!({"selection":{"model":"opus"}}).to_string()).bind(failure).execute(&planner).await.unwrap();
         let opened = w.ask(retry).await.unwrap();
-        assert!(opened["screen"].as_str().unwrap().contains("account=unset"), "{opened}");
+        assert!(w.setup_shows(&opened, "account=unset").await.contains("account=unset"), "{opened}");
         w.ask(json!({"operation":"setup_close", "project":"pilot", "attempt":opened["attempt"]})).await.unwrap();
     }
 
@@ -1786,7 +1802,7 @@ sleep 30
         assert!(refused(w.ask(json!({"operation": "setup_open", "project": "pilot", "task": 1})).await).contains("go together"));
         let opened = w.ask(json!({"operation": "setup_open", "project": "pilot"})).await.unwrap();
         let attempt = opened["attempt"].as_str().expect("the attempt").to_string();
-        assert!(opened["screen"].as_str().unwrap().contains("Do you trust the files in this folder?"), "{opened}");
+        assert!(w.setup_shows(&opened, "Do you trust the files in this folder?").await.contains("Do you trust the files in this folder?"), "{opened}");
         assert!(w.owner.admit().unwrap().runner.setup_live("pilot"));
         assert!(refused(w.ask(json!({"operation": "setup_open", "project": "pilot"})).await).contains("already open"));
         // Of another project it is not reached.
