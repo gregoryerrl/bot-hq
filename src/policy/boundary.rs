@@ -159,15 +159,19 @@ where
 }
 
 /// What `policy-check private-env-names` prints: one shell-valid private name
-/// per line, from `vars` (the command's own environment), less the sandbox
-/// runtime's own proxy ([`private_env_names_in_command`]).
-pub fn private_env_names_output<I, K, V>(vars: I) -> String
+/// per line, from `vars` (the command's own environment). With `sandboxed`
+/// (the line of a participant bot-hq started in Claude Code's sandbox, its
+/// `--sandboxed` flag) less the sandbox runtime's own proxy
+/// ([`private_env_names_in_command`]); without it, every private name
+/// ([`private_env_names`]), whatever the environment says.
+pub fn private_env_names_output<I, K, V>(vars: I, sandboxed: bool) -> String
 where
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<std::ffi::OsStr>,
     V: AsRef<std::ffi::OsStr>,
 {
-    private_env_names_in_command(vars).into_iter().filter(|n| is_shell_name(n)).map(|n| n + "\n").collect()
+    let names = if sandboxed { private_env_names_in_command(vars) } else { private_env_names(vars) };
+    names.into_iter().filter(|n| is_shell_name(n)).map(|n| n + "\n").collect()
 }
 
 /// The private variables of a command's own environment, as the
@@ -177,9 +181,11 @@ where
 /// authenticated proxy on loopback (`http://<user>:<password>@localhost:<port>`,
 /// `CLOUDSDK_PROXY_*`); unsetting those, as any password-bearing URL is,
 /// left a command no network at all, the listed hosts included. A variable
-/// is kept only by [`is_runtime_proxy`]. The spawn's own stripping
-/// ([`private_env_names`]) is not changed: the app's environment holds no
-/// runtime proxy.
+/// is kept only by [`is_runtime_proxy`]. Used only for a participant bot-hq
+/// started in the sandbox (EYES `fa805012`: a project with the sandbox off
+/// keeps today's scrub, whatever its environment holds). The spawn's own
+/// stripping ([`private_env_names`]) is not changed: the app's environment
+/// holds no runtime proxy.
 pub fn private_env_names_in_command<I, K, V>(vars: I) -> Vec<String>
 where
     I: IntoIterator<Item = (K, V)>,
@@ -232,12 +238,13 @@ fn is_loopback_host(host: &str) -> bool {
 /// Whether a private variable of a command's environment is the sandbox
 /// runtime's own proxy, and so kept: `SANDBOX_RUNTIME` is set (the runtime
 /// sets it; bot-hq never passes it, and the env-file line runs first in each
-/// command); the name is one of [`RUNTIME_PROXY_NAMES`]; and
-/// - for `CLOUDSDK_PROXY_PASSWORD`: `CLOUDSDK_PROXY_ADDRESS` is loopback;
-/// - for a URL: it parses, its scheme is `http`, `https`, `socks5` or
-///   `socks5h`, its host is loopback, it has no path, query or fragment, and
-///   where the runtime's `CLOUDSDK_PROXY_*` say them, its user, its password
-///   and (for an `http`/`https` URL) its port are theirs.
+/// command); the runtime's identity is there — `CLOUDSDK_PROXY_USERNAME`,
+/// `CLOUDSDK_PROXY_PASSWORD` and `CLOUDSDK_PROXY_PORT` non-empty,
+/// `CLOUDSDK_PROXY_ADDRESS` loopback; the name is one of
+/// [`RUNTIME_PROXY_NAMES`]; and for a URL: it parses, its scheme is `http`,
+/// `https`, `socks5` or `socks5h`, its host is loopback, it has no path,
+/// query or fragment, its user and password are the identity's, and (for an
+/// `http`/`https` URL) its port is the identity's.
 ///
 /// These are readings of the environment, not proof of where it came from: a
 /// shell startup file that exports the same names with a matching loopback
@@ -251,8 +258,19 @@ fn is_runtime_proxy(name: &str, value: &str, env: &std::collections::HashMap<&st
         return false;
     }
     let cloudsdk = |key: &str| env.get(key).copied().filter(|v| !v.is_empty());
+    let (Some(user), Some(password), Some(port), Some(address)) = (
+        cloudsdk("CLOUDSDK_PROXY_USERNAME"),
+        cloudsdk("CLOUDSDK_PROXY_PASSWORD"),
+        cloudsdk("CLOUDSDK_PROXY_PORT"),
+        cloudsdk("CLOUDSDK_PROXY_ADDRESS"),
+    ) else {
+        return false;
+    };
+    if !is_loopback_host(address) {
+        return false;
+    }
     if lower == "cloudsdk_proxy_password" {
-        return cloudsdk("CLOUDSDK_PROXY_ADDRESS").is_some_and(is_loopback_host);
+        return true;
     }
     let Ok(url) = reqwest::Url::parse(value) else {
         return false;
@@ -260,13 +278,12 @@ fn is_runtime_proxy(name: &str, value: &str, env: &std::collections::HashMap<&st
     let scheme_ok = matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h");
     let shape_ok = matches!(url.path(), "" | "/") && url.query().is_none() && url.fragment().is_none();
     let host_ok = url.host_str().is_some_and(is_loopback_host);
-    let user_ok = cloudsdk("CLOUDSDK_PROXY_USERNAME").is_none_or(|u| url.username() == u);
-    let password_ok = cloudsdk("CLOUDSDK_PROXY_PASSWORD").is_none_or(|p| url.password() == Some(p));
-    let port_ok = match (url.scheme(), cloudsdk("CLOUDSDK_PROXY_PORT")) {
-        ("http" | "https", Some(port)) => url.port_or_known_default().is_some_and(|p| p.to_string() == port),
+    let identity_ok = url.username() == user && url.password() == Some(password);
+    let port_ok = match url.scheme() {
+        "http" | "https" => url.port_or_known_default().is_some_and(|p| p.to_string() == port),
         _ => true,
     };
-    scheme_ok && shape_ok && host_ok && user_ok && password_ok && port_ok
+    scheme_ok && shape_ok && host_ok && identity_ok && port_ok
 }
 
 /// A word a POSIX shell reads back unchanged.
@@ -279,13 +296,45 @@ fn sh_quote(text: &str) -> String {
 /// program (validated shell names, one per line), never from shell text built
 /// out of values; the loop is the same in zsh and bash. Errors are silent so
 /// that no Bash command is cluttered: with no program to ask, nothing is
-/// unset.
-pub fn env_file_line(exe: &Path, data_dir: &Path) -> String {
+/// unset. `sandboxed` adds `--sandboxed` to the question
+/// ([`private_env_names_output`]): only the step [`mark_scrub_sandboxed`]
+/// marked writes it.
+pub fn env_file_line(exe: &Path, data_dir: &Path, sandboxed: bool) -> String {
     format!(
-        "for __bhq_private in $({} policy-check private-env-names --data-dir {} 2>/dev/null); do unset \"$__bhq_private\"; done; unset __bhq_private\n",
+        "for __bhq_private in $({} policy-check private-env-names --data-dir {}{} 2>/dev/null); do unset \"$__bhq_private\"; done; unset __bhq_private\n",
         sh_quote(&exe.to_string_lossy()),
         sh_quote(&data_dir.to_string_lossy()),
+        if sandboxed { SANDBOXED_FLAG } else { "" },
     )
+}
+
+/// The flag of the scrub's two commands for a participant bot-hq started in
+/// Claude Code's sandbox (feedback #235, EYES `fa805012`).
+const SANDBOXED_FLAG: &str = " --sandboxed";
+
+/// What every scrub step's command holds (see [`env_scrub_group`]).
+const SCRUB_STEP: &str = " policy-check private-env-file --data-dir ";
+
+/// Mark the `SessionStart` scrub step of `settings` (put there by
+/// [`merge_into`] with [`env_scrub_group`]) as a sandboxed participant's: its
+/// command gains `--sandboxed`, so the line it arms keeps the sandbox
+/// runtime's own proxy ([`private_env_names_in_command`]). Called only by
+/// `sandbox_settings::apply`, for a participant bot-hq starts in the sandbox;
+/// every other participant's step stays unmarked and its scrub unchanged.
+/// Returns how many steps it marked (a step already marked is left as it is).
+pub fn mark_scrub_sandboxed(settings: &mut Map<String, Value>) -> usize {
+    let Some(groups) = settings.get_mut("hooks").and_then(|h| h.get_mut("SessionStart")).and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut marked = 0;
+    for hook in groups.iter_mut().filter_map(|g| g.get_mut("hooks")).filter_map(Value::as_array_mut).flatten() {
+        let Some(command) = hook.get("command").and_then(Value::as_str) else { continue };
+        if command.contains(SCRUB_STEP) && !command.ends_with(SANDBOXED_FLAG) {
+            hook["command"] = Value::String(format!("{command}{SANDBOXED_FLAG}"));
+            marked += 1;
+        }
+    }
+    marked
 }
 
 /// The `SessionStart` hook group (no matcher: startup, resume, clear and
@@ -295,11 +344,7 @@ pub fn env_file_line(exe: &Path, data_dir: &Path) -> String {
 /// step would run another program, or none, with nothing said. The native
 /// task's turn-end hook is quoted the same way (`native::launch`).
 pub fn env_scrub_group(exe: &Path, data_dir: &Path) -> Value {
-    let command = format!(
-        "{} policy-check private-env-file --data-dir {}",
-        sh_quote(&exe.to_string_lossy()),
-        sh_quote(&data_dir.to_string_lossy())
-    );
+    let command = format!("{}{SCRUB_STEP}{}", sh_quote(&exe.to_string_lossy()), sh_quote(&data_dir.to_string_lossy()));
     json!({ "hooks": [{ "type": "command", "command": command }] })
 }
 
@@ -606,9 +651,11 @@ mod tests {
             ("LINK", "postgres://u:canary-value-0006@h/d"),
         ];
         assert_eq!(private_env_names(vars.clone()), ["A_PASSWORD", "BAD-NAME_TOKEN", "B_TOKEN", "LINK"]);
-        assert_eq!(private_env_names_output(vars), "A_PASSWORD\nB_TOKEN\nLINK\n");
-        // A value with a newline in it is one value: the name is read from the pair, never from text.
-        assert_eq!(private_env_names_output([("NOTE", "x\nFAKE_TOKEN=y")]), "");
+        for sandboxed in [false, true] {
+            assert_eq!(private_env_names_output(vars.clone(), sandboxed), "A_PASSWORD\nB_TOKEN\nLINK\n");
+            // A value with a newline in it is one value: the name is read from the pair, never from text.
+            assert_eq!(private_env_names_output([("NOTE", "x\nFAKE_TOKEN=y")], sandboxed), "");
+        }
     }
 
     #[test]
@@ -639,10 +686,14 @@ mod tests {
 
     #[test]
     fn the_env_file_line_asks_the_program_and_unsets_only_what_it_prints() {
-        let line = env_file_line(Path::new("/Apps/it's bot-hq"), Path::new("/Users/u/.bot-hq"));
+        let line = env_file_line(Path::new("/Apps/it's bot-hq"), Path::new("/Users/u/.bot-hq"), false);
         assert_eq!(
             line,
             "for __bhq_private in $('/Apps/it'\\''s bot-hq' policy-check private-env-names --data-dir '/Users/u/.bot-hq' 2>/dev/null); do unset \"$__bhq_private\"; done; unset __bhq_private\n"
+        );
+        assert_eq!(
+            env_file_line(Path::new("/Apps/bot-hq"), Path::new("/Users/u/.bot-hq"), true),
+            "for __bhq_private in $('/Apps/bot-hq' policy-check private-env-names --data-dir '/Users/u/.bot-hq' --sandboxed 2>/dev/null); do unset \"$__bhq_private\"; done; unset __bhq_private\n"
         );
         let group = env_scrub_group(Path::new("/Apps/bot-hq"), Path::new("/Users/u/.bot-hq"));
         assert!(group.get("matcher").is_none(), "every source: startup, resume, clear, compact");
@@ -689,22 +740,25 @@ mod tests {
         out
     }
 
-    /// #235: inside the sandbox runtime, its own loopback proxy is kept and a
-    /// credential of the user's is not; outside it, nothing changes; the
-    /// spawn's stripping is unchanged.
+    /// #235: inside the sandbox runtime, a sandboxed participant's line keeps
+    /// the runtime's own loopback proxy and not a credential of the user's;
+    /// outside it, nothing changes; the spawn's stripping is unchanged; and
+    /// the line of a participant NOT started in the sandbox (no
+    /// `--sandboxed`) removes the same runtime-shaped proxy, `SANDBOX_RUNTIME`
+    /// and all (EYES `fa805012`).
     #[test]
     fn the_sandbox_runtimes_own_proxy_is_kept_and_nothing_else() {
         let env = runtime_env();
+        let every = [
+            "ALL_PROXY", "CLOUDSDK_PROXY_PASSWORD", "DOCKER_HTTPS_PROXY", "FTP_PROXY", "GITHUB_TOKEN", "GLOBAL_AGENT_HTTP_PROXY",
+            "HTTPS_PROXY", "HTTP_PROXY", "NPM_CONFIG_HTTPS_PROXY", "all_proxy", "grpc_proxy", "http_proxy", "https_proxy",
+        ];
         assert_eq!(private_env_names_in_command(env.clone()), ["GITHUB_TOKEN"], "the runtime's proxy stays");
-        assert_eq!(private_env_names_output(env.clone()), "GITHUB_TOKEN\n");
+        assert_eq!(private_env_names_output(env.clone(), true), "GITHUB_TOKEN\n");
+        // Opted out: every password-bearing value, the runtime's shape or not.
+        assert_eq!(private_env_names_output(env.clone(), false), every.map(|n| format!("{n}\n")).concat());
         // The spawn's own stripping: unchanged, every password-bearing value.
-        assert_eq!(
-            private_env_names(env.clone()),
-            [
-                "ALL_PROXY", "CLOUDSDK_PROXY_PASSWORD", "DOCKER_HTTPS_PROXY", "FTP_PROXY", "GITHUB_TOKEN", "GLOBAL_AGENT_HTTP_PROXY",
-                "HTTPS_PROXY", "HTTP_PROXY", "NPM_CONFIG_HTTPS_PROXY", "all_proxy", "grpc_proxy", "http_proxy", "https_proxy"
-            ]
-        );
+        assert_eq!(private_env_names(env.clone()), every);
         // No runtime: today's behaviour, byte for byte.
         let outside = with(&env, "SANDBOX_RUNTIME", None);
         assert_eq!(private_env_names_in_command(outside.clone()), private_env_names(outside.clone()));
@@ -727,17 +781,32 @@ mod tests {
         }
         // A loopback URL under a name the runtime does not write.
         assert!(removed(with(&env, "MY_PROXY_URL", Some("http://srt-canary:ticket-canary-0301@localhost:53111")), "MY_PROXY_URL"));
-        // The paired values: the password stays only beside a loopback address.
-        assert!(removed(with(&env, "CLOUDSDK_PROXY_ADDRESS", Some("proxy.example")), "CLOUDSDK_PROXY_PASSWORD"));
-        assert!(removed(with(&env, "CLOUDSDK_PROXY_ADDRESS", None), "CLOUDSDK_PROXY_PASSWORD"));
-        // Without the runtime's `CLOUDSDK_PROXY_*` to compare against, a
-        // loopback proxy URL of the right shape and name is kept.
+        // The runtime's identity must be whole: without any one of its four
+        // `CLOUDSDK_PROXY_*`, or with a non-loopback address, nothing is kept.
+        for (name, value) in [
+            ("CLOUDSDK_PROXY_ADDRESS", None),
+            ("CLOUDSDK_PROXY_ADDRESS", Some("proxy.example")),
+            ("CLOUDSDK_PROXY_USERNAME", None),
+            ("CLOUDSDK_PROXY_USERNAME", Some("")),
+            ("CLOUDSDK_PROXY_PASSWORD", None),
+            ("CLOUDSDK_PROXY_PORT", None),
+        ] {
+            let names = private_env_names_in_command(with(&env, name, value));
+            for proxy in ["https_proxy", "ALL_PROXY", "grpc_proxy"] {
+                assert!(names.contains(&proxy.to_string()), "{name}={value:?}: {proxy} kept: {names:?}");
+            }
+            if name != "CLOUDSDK_PROXY_PASSWORD" {
+                assert!(names.contains(&"CLOUDSDK_PROXY_PASSWORD".to_string()), "{name}={value:?}: {names:?}");
+            }
+        }
+        // A loopback proxy URL of the right shape and name, with no runtime
+        // identity beside it, is removed.
         let bare: Vec<(String, String)> =
             [("SANDBOX_RUNTIME", "1"), ("https_proxy", "http://u:p-canary@127.0.0.1:8080"), ("all_proxy", "socks5h://u:p-canary@[::1]:1080")]
                 .iter()
                 .map(|(n, v)| (n.to_string(), v.to_string()))
                 .collect();
-        assert!(private_env_names_in_command(bare).is_empty());
+        assert_eq!(private_env_names_in_command(bare), ["all_proxy", "https_proxy"]);
     }
 
     /// #235: what bot-hq stores of a command's output — the runtime's proxy
@@ -766,9 +835,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bot-hq");
         let env = runtime_env();
-        std::fs::write(&fake, format!("#!/bin/sh\nprintf '%s' '{}'\n", private_env_names_output(env.clone()))).unwrap();
+        // The stand-in answers as the program does for this environment,
+        // with the flag or without it.
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *--sandboxed*) printf '%s' '{}' ;;\n  *) printf '%s' '{}' ;;\nesac\n",
+                private_env_names_output(env.clone(), true),
+                private_env_names_output(env.clone(), false),
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let line = env_file_line(&fake, dir.path());
+        for (sandboxed, expected) in [(true, "http://srt-canary:ticket-canary-0301@localhost:53111|ticket-canary-0301|gone"), (false, "gone|gone|gone")] {
+        let line = env_file_line(&fake, dir.path(), sandboxed);
         for shell in ["/bin/sh", "/bin/zsh", "/bin/bash"] {
             if !Path::new(shell).exists() {
                 continue;
@@ -780,13 +860,28 @@ mod tests {
                 .envs(env.iter().map(|(n, v)| (n.as_str(), v.as_str())))
                 .output()
                 .unwrap();
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout),
-                "http://srt-canary:ticket-canary-0301@localhost:53111|ticket-canary-0301|gone",
-                "{shell}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{shell}, sandboxed {sandboxed}: {}", String::from_utf8_lossy(&out.stderr));
         }
+        }
+    }
+
+    /// EYES `fa805012`: the scrub step bot-hq adds is unmarked; marking it is
+    /// what a sandboxed participant's settings get, once; another hook is
+    /// left alone; settings with no step mark nothing.
+    #[test]
+    fn only_the_marked_scrub_step_asks_for_the_sandboxed_names() {
+        let mut settings = Map::new();
+        assert_eq!(mark_scrub_sandboxed(&mut settings), 0);
+        let own = json!({ "matcher": "compact", "hooks": [{ "type": "command", "command": "echo hi" }] });
+        settings.insert("hooks".into(), json!({ "SessionStart": [own.clone()] }));
+        assert_eq!(mark_scrub_sandboxed(&mut settings), 0);
+        merge_into(&mut settings, &[], Some(env_scrub_group(Path::new("/Apps/bot-hq"), Path::new("/Users/u/.bot-hq")))).unwrap();
+        let step = |s: &Map<String, Value>| s["hooks"]["SessionStart"][1]["hooks"][0]["command"].as_str().unwrap().to_string();
+        assert_eq!(step(&settings), "'/Apps/bot-hq' policy-check private-env-file --data-dir '/Users/u/.bot-hq'");
+        assert_eq!(mark_scrub_sandboxed(&mut settings), 1);
+        assert_eq!(step(&settings), "'/Apps/bot-hq' policy-check private-env-file --data-dir '/Users/u/.bot-hq' --sandboxed");
+        assert_eq!(mark_scrub_sandboxed(&mut settings), 0, "marked once");
+        assert_eq!(settings["hooks"]["SessionStart"][0], own);
     }
 
     /// The line, sourced by a real shell, unsets what the program prints and
@@ -799,7 +894,7 @@ mod tests {
         let fake = dir.path().join("fake bot-hq");
         std::fs::write(&fake, "#!/bin/sh\nprintf 'CANARY_A_TOKEN\\nCANARY_B_PASSWORD\\n'\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let line = env_file_line(&fake, dir.path());
+        let line = env_file_line(&fake, dir.path(), false);
         for shell in ["/bin/sh", "/bin/zsh", "/bin/bash"] {
             if !Path::new(shell).exists() {
                 continue;
@@ -815,7 +910,7 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&out.stdout), "gone|gone|kept|gone", "{shell}: {}", String::from_utf8_lossy(&out.stderr));
         }
         // No program to ask: nothing is unset, and nothing is printed.
-        let line = env_file_line(&dir.path().join("missing"), dir.path());
+        let line = env_file_line(&dir.path().join("missing"), dir.path(), false);
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(format!("{line}printf '%s' \"$CANARY_A_TOKEN\""))
@@ -842,7 +937,7 @@ mod tests {
         let record = root.path().join("calls");
         // The stand-in records each call's arguments, one per line; asked for
         // the names it prints one; asked to arm, it appends the real line.
-        let armed = env_file_line(&exe, &data);
+        let armed = env_file_line(&exe, &data, false);
         std::fs::write(
             &exe,
             format!(

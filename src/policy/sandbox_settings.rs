@@ -999,6 +999,10 @@ pub fn apply(settings: &mut Map<String, Value>, prepared: &SandboxSettings) -> R
     if let Some(dir) = &prepared.gh_config_dir {
         add_gh_env(settings, dir);
     }
+    // The scrub step (added before this by the boundary) keeps the sandbox
+    // runtime's own proxy: without it no command reaches the listed hosts
+    // (feedback #235). Only here, so only for a sandboxed participant.
+    crate::policy::boundary::mark_scrub_sandboxed(settings);
     dropped.extend(drop_wider_fetch_grants(settings)?);
     crate::policy::boundary::merge_into(settings, &prepared.edit_denies, None)?;
     Ok(dropped)

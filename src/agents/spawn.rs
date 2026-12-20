@@ -3018,6 +3018,9 @@ mod tests {
             assert!(deny.contains(&serde_json::json!("Read(//**/.env)")), "{who}: {s}");
             assert_eq!(s["env"]["GH_CONFIG_DIR"], "/tmp/data/.local/sandbox-gh", "{who}: {s}");
             assert_eq!(s["env"]["GH_NO_UPDATE_NOTIFIER"], "1", "{who}: {s}");
+            // The scrub step keeps the sandbox runtime's own proxy (#235).
+            let step = |s: &serde_json::Value| s["hooks"]["SessionStart"].as_array().unwrap().last().unwrap()["hooks"][0]["command"].as_str().unwrap().to_string();
+            assert!(step(&s).ends_with("policy-check private-env-file --data-dir '/tmp/data' --sandboxed"), "{who}: {s}");
 
             // An `allow` the host check cannot read: `permissions` replaced by
             // the deny rules, and gh's variables still in.
@@ -3028,6 +3031,7 @@ mod tests {
             assert!(s["permissions"]["deny"].as_array().unwrap().contains(&serde_json::json!("Edit(//tmp/data)")), "{who}: {s}");
             assert_eq!(s["env"]["GH_CONFIG_DIR"], "/tmp/data/.local/sandbox-gh", "{who}: {s}");
             assert_eq!(s["env"]["GH_NO_UPDATE_NOTIFIER"], "1", "{who}: {s}");
+            assert!(step(&s).ends_with("--data-dir '/tmp/data' --sandboxed"), "{who}: {s}");
 
             // A `permissions` the rules cannot join: replaced, the rules kept.
             let mut strange = on.clone();
@@ -3035,6 +3039,7 @@ mod tests {
             let s = settings_arg_of(&strange).unwrap();
             let deny = s["permissions"]["deny"].as_array().unwrap();
             assert!(deny.contains(&serde_json::json!("Edit(//tmp/data)")) && deny.contains(&serde_json::json!("Read(//**/.env)")), "{who}: {s}");
+            assert!(step(&s).ends_with("--data-dir '/tmp/data' --sandboxed"), "{who}: {s}");
 
             let mut off = c.clone();
             off.config.cli_settings = Some(row.into());
@@ -3042,6 +3047,7 @@ mod tests {
             assert_eq!(s["sandbox"], serde_json::from_str::<serde_json::Value>(row).unwrap()["sandbox"], "{who}: {s}");
             assert!(!s.to_string().contains("Edit(//"), "{who}: {s}");
             assert!(!s.to_string().contains("GH_CONFIG_DIR"), "{who}: {s}");
+            assert!(step(&s).ends_with("policy-check private-env-file --data-dir '/tmp/data'"), "{who}: the opted-out step is unmarked: {s}");
         }
     }
 

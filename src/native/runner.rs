@@ -7962,6 +7962,12 @@ mod tests {
         let edit = format!("Edit(/{})", account.canonicalize().unwrap().join("settings.json").display());
         assert!(settings["permissions"]["deny"].as_array().unwrap().iter().any(|rule| rule == &json!(edit)), "{settings}");
         assert_eq!(settings["env"]["SOME_SETTING"], "1", "the user's own settings are kept");
+        // The scrub step keeps the sandbox runtime's own proxy (#235).
+        let scrub = |settings: &Value| {
+            settings["hooks"]["SessionStart"].as_array().unwrap().iter().filter_map(|g| g["hooks"][0]["command"].as_str()).filter(|c| c.contains("private-env-file")).map(String::from).collect::<Vec<_>>()
+        };
+        assert_eq!(scrub(&settings).len(), 1, "{settings}");
+        assert!(scrub(&settings)[0].ends_with(" --sandboxed"), "{settings}");
 
         // At rest, listed in `cwd`, under the run's account.
         let at_rest_in = |cwd: &Path| {
@@ -7991,6 +7997,7 @@ mod tests {
         assert_eq!(wake.code, "woke", "{wake:?}");
         let settings = read(&file);
         assert!(denied(&settings, &worktree.join(".git")) && settings["sandbox"]["failIfUnavailable"] == json!(true), "{settings}");
+        assert!(scrub(&settings).len() == 1 && scrub(&settings)[0].ends_with(" --sandboxed"), "{settings}");
 
         // A worktree that is gone is not woken into, whatever the list or the record says.
         w.long_ago().await;

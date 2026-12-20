@@ -78,6 +78,9 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
     let mut session: Option<String> = None;
     let mut msg_file: Option<PathBuf> = None;
     let mut mcp_config: Option<PathBuf> = None;
+    // The scrub step of a participant bot-hq started in Claude Code's sandbox
+    // (`boundary::mark_scrub_sandboxed`).
+    let mut sandboxed = false;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -111,6 +114,10 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
                         .ok_or_else(|| anyhow!("--mcp-config needs value"))?,
                 ));
                 i += 2;
+            }
+            "--sandboxed" => {
+                sandboxed = true;
+                i += 1;
             }
             "--msg-file" => {
                 msg_file = Some(PathBuf::from(
@@ -187,13 +194,13 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
         // command: the line that asks is silent on error.
         "private-env-names" => {
             let _ = &data_dir;
-            print!("{}", crate::policy::boundary::private_env_names_output(std::env::vars_os()));
+            print!("{}", crate::policy::boundary::private_env_names_output(std::env::vars_os(), sandboxed));
             Ok(0)
         }
         // The `SessionStart` hook that arms it: append the unset line to the
         // file Claude Code sources before each Bash command. No such file (an
         // older Claude Code), nothing to do.
-        "private-env-file" => run_private_env_file(&data_dir, std::env::var_os("CLAUDE_ENV_FILE")).map(|()| 0),
+        "private-env-file" => run_private_env_file(&data_dir, std::env::var_os("CLAUDE_ENV_FILE"), sandboxed).map(|()| 0),
         // A native Claude task's Bash PreToolUse entry: only the private-path
         // check on the command's text (`policy::private_path`).
         "private-path" => Ok(run_private_path(&data_dir)),
@@ -3129,12 +3136,13 @@ fn git_output(args: &[&str]) -> Option<String> {
 
 /// `policy-check private-env-file`: append [`crate::policy::boundary::env_file_line`]
 /// to `env_file`, the path Claude Code gives a `SessionStart` hook as
-/// `CLAUDE_ENV_FILE`. Nothing when it gives none.
-fn run_private_env_file(data_dir: &Path, env_file: Option<std::ffi::OsString>) -> Result<()> {
+/// `CLAUDE_ENV_FILE`. Nothing when it gives none. `sandboxed`: the line asks
+/// with `--sandboxed` too.
+fn run_private_env_file(data_dir: &Path, env_file: Option<std::ffi::OsString>, sandboxed: bool) -> Result<()> {
     use std::io::Write;
     let Some(file) = env_file.filter(|f| !f.is_empty()) else { return Ok(()) };
     let exe = std::env::current_exe().context("the program's own path, for the private-variable step")?;
-    let line = crate::policy::boundary::env_file_line(&exe, data_dir);
+    let line = crate::policy::boundary::env_file_line(&exe, data_dir, sandboxed);
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -3163,13 +3171,23 @@ mod tests {
         let file = dir.path().join("sessionstart-hook-0.sh");
         std::fs::write(&file, "export KEPT=1\n").unwrap();
         let data = dir.path().join("data");
-        run_private_env_file(&data, Some(file.clone().into_os_string())).unwrap();
+        run_private_env_file(&data, Some(file.clone().into_os_string()), false).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(text, format!("export KEPT=1\n{}", crate::policy::boundary::env_file_line(&exe, &data)));
-        run_private_env_file(&data, None).unwrap();
-        run_private_env_file(&data, Some(std::ffi::OsString::new())).unwrap();
+        assert_eq!(text, format!("export KEPT=1\n{}", crate::policy::boundary::env_file_line(&exe, &data, false)));
+        run_private_env_file(&data, None, false).unwrap();
+        run_private_env_file(&data, Some(std::ffi::OsString::new()), true).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // A sandboxed participant's step (#235): the line asks with the flag.
+        run_private_env_file(&data, Some(file.clone().into_os_string()), true).unwrap();
+        let sandboxed = crate::policy::boundary::env_file_line(&exe, &data, true);
+        assert!(sandboxed.contains(" --sandboxed 2>/dev/null"), "{sandboxed}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{text}{sandboxed}"));
+        // The CLI takes the flag for the names step (a flag it did not know
+        // would end the command with an error, and the line would unset nothing).
+        let data_arg = data.to_string_lossy().into_owned();
+        let args: Vec<String> = ["private-env-names", "--data-dir", &data_arg, "--sandboxed"].iter().map(|a| a.to_string()).collect();
+        assert_eq!(run_cli(&args).unwrap(), 0);
     }
 
 
