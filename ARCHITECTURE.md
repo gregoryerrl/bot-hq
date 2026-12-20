@@ -1677,7 +1677,11 @@ Fields (`policy/mod.rs::Policy`): `push_gate` (scalar `auto`|`ask`),
 `branch_pattern`, `forbidden_in_commits`, `commit_style`, `round_cap`,
 `sandbox` (scalar `off`|`on`, default `off`: Claude Code's sandbox for a
 project's Claude Code participants and native Claude tasks, #217 C2b; a
-tier can turn it on, never back off; see "The OS boundary (C2b)").
+tier can turn it on, never back off; see "The OS boundary (C2b)"),
+`sandbox_network` (a list of hosts, each `host`, `*.domain`, either with
+`:port`; anything else fails the parse; default empty; a tier's non-empty
+list replaces the one below; used only when the sandbox is on; the policy
+forms show it and never write it back over the file's).
 (push_gate/force_push are per-tier toggles inherited
 general→project→session; there are no per-branch "remembered approvals"
 or agent-side grants.) `tool_blocklist` is RETIRED — superseded by the
@@ -2024,15 +2028,52 @@ working folder's Claude Code settings and `.mcp.json`, and everything of
 bot-hq's data folder beside the path down to the working folder
 (`deny_beside`); `denyRead` of C2a's file patterns in the forms Linux accepts;
 a `deny` entry for each private variable name present at spawn. A role's or
-model row's own `sandbox` keeps only what narrows it (`merge_into`). The file
+model row's own `sandbox` keeps only what narrows it (`merge_into`; its
+`allowedDomains` is dropped). The file
 tools run outside the sandbox, so `Edit(…)` deny rules keep them off the same
 places and off the account's `settings.json` (`edit_deny_rules`).
+
+**The network** (the slice "make the sandbox usable"). With a non-empty
+`sandbox_network`, the block's `network` carries `allowedDomains` = the list
+and `strictAllowlist: true`, so a host outside it is refused instead of
+prompted; with no list the network block is as before (`allowLocalBinding`
+only — measured December 19: no host resolves in bypass mode). Under a strict
+allowlist Claude Code adds every honoured layer's `allowedDomains` and
+`WebFetch(domain:…)` allow rules (its settings reference), so bot-hq never
+lets one widen the list: another layer's grant the list does not cover
+(`grant_covered`: an exact entry, or a `*.domain` it lies under, on the same
+port or every port) refuses the start (`network_report`), a repository's own
+grants counted too; a role's or model row's own uncovered `WebFetch(domain:…)`
+rule is taken out of its `--settings` (`drop_wider_fetch_grants`). Each
+classic spawn posts one row naming what its commands can reach
+(`NetworkReport::notice`; with no list, the other layers' grants and the
+remote's host are named); a native run logs it. Hosts a worker commonly
+needs: `github.com` (git over HTTPS), `api.github.com` (`gh`),
+`index.crates.io` and `static.crates.io` (cargo), `registry.npmjs.org` (npm).
+
+**`gh`.** The user's `gh` configuration stays denied whole (C2a); an
+unreadable `hosts.yml` would stop `gh` before it starts. A sandboxed
+participant's settings `env` sets `GH_CONFIG_DIR` to `<data>/.local/sandbox-gh`
+(`gh_config_dir`: made before the spawn, mode 700, write-denied, refused when
+it is not a plain empty folder) and `GH_NO_UPDATE_NOTIFIER=1`, written before
+any step that can fail so the permissions fallback keeps them. `gh` then
+starts signed out; credential variables are withheld (C2a), so a sign-in is
+the user's to give.
+
+**Temporary files.** Claude Code sets `$TMPDIR` to a folder the sandbox lets
+it write. macOS's `mktemp` with no template (`mktemp`, `-t`, `-d`) uses the
+per-user temporary folder (`confstr(_CS_DARWIN_USER_TEMP_DIR)`, before
+`$TMPDIR`), which stays closed: it holds other sessions' pasted files. The
+general rules tell participants to write `mktemp "$TMPDIR/name.XXXXXX"`;
+Python's `tempfile` and Node's `os.tmpdir()` follow `$TMPDIR` already.
 
 **What refuses a start.** Windows; no working folder; a checkout whose git
 places cannot be established; another Claude Code settings layer (managed,
 account, project, local, and for a native run its checkout's) that widens the
 sandbox (`excludedCommands`, `allowRead`, `allowWrite`, …) or cannot be read
-(`attest_layers`; only a missing file is absent); a place to protect that
+(`attest_layers`; only a missing file is absent); with a non-empty
+`sandbox_network`, another layer's host grant the list does not cover; a
+`gh` folder that is not a plain empty folder; a place to protect that
 cannot be looked at. A policy that cannot be read refuses when any tier
 involved says `on`, is unreadable or holds another value
 (`sandbox_choice::sandbox_decision`); a project that never opted in keeps
@@ -2066,8 +2107,19 @@ and when the sandbox makes the policy unreadable they refuse every commit.
 - Hooks, MCP servers, `WebFetch` and the file tools run outside the sandbox
   (Claude Code's documentation). The `Edit` deny rules cover the file tools
   for the protected places only.
-- The network is not limited beyond Claude Code's own defaults: bypass mode
-  connects unknown hosts. Network allow lists are a separate decision.
+- The network: with no `sandbox_network` no host resolved in the measured
+  bypass-mode run (December 19); the list is the way to open hosts, and its
+  proxy checks host names only (no TLS inspection: domain fronting is
+  possible, Claude Code's documentation).
+- A push to a local-path remote fails: receive-pack writes into the remote's
+  folder, outside the write scope (measured). Not changed.
+- A private remote needs credentials, which a sandboxed participant does not
+  get (credential variables are withheld, the user's `gh` configuration and
+  credential stores are denied).
+- Claude Code leaves an untracked `.claude/.cc-writes/` folder in a sandboxed
+  participant's working folder (measured); bot-hq neither writes nor removes
+  it.
+- A native run has no channel: its network notice is logged, not posted.
 - The Keychain and the SSH agent are not measured.
 - Linux is not tested live. bubblewrap binds only paths that exist, so a
   native task's first start is refused off macOS.
@@ -2076,8 +2128,8 @@ and when the sandbox makes the policy unreadable they refuse every commit.
 - Measured on macOS in bypass mode only: other permission modes, a `--bg`
   launch and a live native wake are not measured (the Rust tests cover the
   wake's settings).
-- `/tmp` is not writable inside the sandbox (measured); a build that writes
-  there fails.
+- `/tmp` itself and the per-user temporary folder are not writable inside
+  the sandbox (measured); `$TMPDIR` is (see "Temporary files").
 - The native clone's commit hooks read the project's policy at the default
   `projects/<p>` folder, not a registered one: a project whose Context
   Library folder is registered elsewhere is not screened by them (probe 3;
