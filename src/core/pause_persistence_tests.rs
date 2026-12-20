@@ -355,3 +355,38 @@ async fn a_dormant_stored_pause_is_carried_and_a_stale_turn_record_still_blocks(
     f.state.sessions.lock().await.insert("s1".into(), stub);
     f.end().await;
 }
+
+/// #199, C7 (and the DRIVER's note on `since`): the readers show a session
+/// paused across a relaunch — no runtime — as paused, at rest, carried, with
+/// who paused it; a live Pause's readings gain who paused it; the window's
+/// runtime rows include the dormant one.
+#[tokio::test]
+async fn the_readers_show_a_carried_pause_and_who_took_it() {
+    let f = driver_fixture(true).await;
+    let s = &f.state.storage;
+    s.create_session("target", "target", None).await.unwrap();
+    s.ensure_session_roster("target", 1).await.unwrap();
+    s.record_pause("target", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_TURN_IN_FLIGHT).await.unwrap();
+    s.carry_pauses_at_boot().await.unwrap();
+    let since = driver_rpc(&f.state, serde_json::json!({"action":"since","session_id":"target"})).await.unwrap();
+    let r = &since["result"];
+    assert_eq!((r["paused"].as_bool(), r["pause"].as_str(), r["carried"].as_bool(), r["paused_by"].as_str()),
+        (Some(true), Some("at_rest"), Some(true), Some("user")), "{since}");
+    assert!(r["paused_at"].is_string() && r["controller"].is_null(), "{since}");
+    let session = driver_rpc(&f.state, serde_json::json!({"action":"session","session_id":"target"})).await.unwrap();
+    let runtime = &session["result"]["runtime"];
+    assert_eq!((runtime["activity"].as_str(), runtime["paused"].as_bool(), runtime["pause"].as_str(), runtime["carried"].as_bool()),
+        (Some("paused"), Some(true), Some("at_rest"), Some(true)), "{session}");
+    let rows = crate::tauri_cmd::sessions::session_runtimes(&f.state).await.unwrap();
+    let dormant = rows.iter().find(|r| r.session_id == "target").expect("a row for the dormant Pause");
+    assert_eq!((dormant.activity.as_str(), dormant.pause_detail.as_deref()), ("paused", Some("at_rest")));
+    // A live Pause stored by a controller: its reading names the controller.
+    s.record_pause("s1", &crate::storage::PausedBy::Controller { session: "s9".into(), slug: "driver".into() }, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    let activity = f.state.sessions.lock().await["s1"].activity.clone();
+    activity.latch_pause();
+    let mut live = activity.pause_reading();
+    crate::core::pause_record::add_stored_pause(&mut live, &s.pause_of("s1").await.unwrap().unwrap(), Some(true));
+    assert_eq!((live["paused_by"].as_str(), live["controller"].as_str(), live["carried"].as_bool()), (Some("controller"), Some("driver of s9"), Some(false)), "{live}");
+    activity.set_paused(false);
+    f.end().await;
+}

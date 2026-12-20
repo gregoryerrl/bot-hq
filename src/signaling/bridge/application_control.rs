@@ -560,6 +560,21 @@ impl SignalingBridge {
                         runtime["work_held"] = json!(a.is_work_held());
                         runtime
                     });
+                // #199: who paused it and whether it outlived a relaunch; a
+                // session paused with no runtime reads as paused, at rest.
+                let runtime = match (runtime, storage.pause_of(&session_id).await?) {
+                    (Some(mut live), Some(row)) => {
+                        let paused = live["paused"] == json!(true);
+                        crate::core::pause_record::add_stored_pause(&mut live, &row, Some(paused));
+                        Some(live)
+                    }
+                    (None, Some(row)) => {
+                        let mut dormant = json!({"activity": "paused", "work_held": false});
+                        crate::core::pause_record::add_stored_pause(&mut dormant, &row, None);
+                        Some(dormant)
+                    }
+                    (live, None) => live,
+                };
                 let core = self.app_state.get().and_then(Weak::upgrade);
                 let controls = crate::tauri_cmd::participant_changes::controls_with_runtime(storage, &session_id, core.as_deref()).await?;
                 json!({"session": crate::tauri_cmd::sessions::SessionInfo::from(session), "participants": participants, "runtime":runtime,

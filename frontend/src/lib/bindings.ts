@@ -30,6 +30,18 @@ async getSessionRuntime() : Promise<Result<SessionRuntime[], AppError>> {
 }
 },
 /**
+ * The stored Pause of a session (#199), or `None`: who paused it, when, and
+ * whether it outlived a relaunch. The Paused bar reads it.
+ */
+async getSessionPause(sessionId: string) : Promise<Result<SessionPause | null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_session_pause", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Resolve a session's project + how it was derived, so the gear tab can show
  * WHY the session inherited its policy (registered repo vs path basename vs
  * no project → general). Deterministic from the session's repo paths — no
@@ -3971,6 +3983,35 @@ multi_participant: boolean;
  */
 last_message: string | null; last_author: string | null }
 export type SessionParticipantControls = { revision: number; closed: boolean; max_participants: number; selections: ParticipantSelectionView[]; latest_change: ParticipantChangeView | null }
+/**
+ * The stored Pause of one session.
+ */
+export type SessionPause = { session_id: string; 
+/**
+ * When the Pause was latched (RFC 3339 UTC).
+ */
+paused_at: string; 
+/**
+ * [`PAUSED_BY_USER`] or [`PAUSED_BY_CONTROLLER`].
+ */
+paused_by: string; 
+/**
+ * The controller's session and slug, when a controller paused it.
+ */
+controller_session: string | null; controller_slug: string | null; 
+/**
+ * The last reading taken while the session ran (`stopping`,
+ * `turn_in_flight`, `exit_unconfirmed`, `at_rest`). Display only.
+ */
+state: string; state_at: string; 
+/**
+ * The participant that held the turn when the Pause was taken.
+ */
+turn_participant_id: number | null; 
+/**
+ * The Pause outlived a relaunch.
+ */
+carried: boolean }
 export type SessionProjectInfo = { 
 /**
  * Resolved project name, or None for a repo-less session.

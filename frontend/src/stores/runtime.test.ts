@@ -207,6 +207,30 @@ describe("seedRuntimeStores", () => {
     expect(participantRuntime(busy["s1"], ROSTER, ROSTER[1])).toBe(false);
   });
 
+  it("seeds a session paused across a relaunch, with no runtime, as paused at rest (#199)", () => {
+    const setActivity = vi.fn();
+    const setHealth = vi.fn();
+    seedRuntimeStores(
+      [
+        {
+          session_id: "dormant",
+          activity: "paused",
+          slot0_busy: false,
+          slot1_busy: false,
+          busy_slots: [],
+          pause_detail: "at_rest",
+          slot0_health: null,
+          slot1_health: null,
+          attention: null,
+        },
+      ],
+      setActivity,
+      setHealth,
+    );
+    expect(setActivity).toHaveBeenCalledWith("dormant", "paused", expect.any(Object), "at_rest");
+    expect(setHealth).not.toHaveBeenCalled();
+  });
+
   it("is a no-op for an empty snapshot", () => {
     const setActivity = vi.fn();
     const setHealth = vi.fn();

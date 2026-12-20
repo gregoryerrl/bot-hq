@@ -55,7 +55,15 @@ pub(super) async fn sessions(
     caller: &str,
 ) -> Result<Sessions, sqlx::Error> {
     let at = Utc::now();
-    let live:HashMap<_,_>=bridge.session_activity.lock().await.iter().filter_map(|(id,weak)|{
+    // #199: the stored Pauses, read before the trackers.
+    let stored: HashMap<String, crate::storage::SessionPause> = db
+        .paused_sessions()
+        .await
+        .map_err(|e| sqlx::Error::Protocol(format!("{e:#}")))?
+        .into_iter()
+        .map(|p| (p.session_id.clone(), p))
+        .collect();
+    let mut live:HashMap<_,_>=bridge.session_activity.lock().await.iter().filter_map(|(id,weak)|{
         let tracker=weak.upgrade()?;
         // #216 A4: how the Pause stands beside the state.
         let mut reading = tracker.pause_reading();
@@ -63,7 +71,22 @@ pub(super) async fn sessions(
         reading["work_held"] = json!(tracker.is_work_held());
         Some((id.clone(),reading))
     }).collect();
+    // Running means a runtime: taken before a dormant Pause joins the map.
     let live_ids = json!(live.keys().collect::<Vec<_>>()).to_string();
+    for (id, row) in &stored {
+        match live.get_mut(id) {
+            Some(reading) => {
+                let paused = reading["paused"] == json!(true);
+                crate::core::pause_record::add_stored_pause(reading, row, Some(paused));
+            }
+            None => {
+                // A session paused with no runtime: the row is its state.
+                let mut reading = json!({"state": "paused", "work_held": false, "turn_in_flight": false});
+                crate::core::pause_record::add_stored_pause(&mut reading, row, None);
+                live.insert(id.clone(), reading);
+            }
+        }
+    }
     let rows=sqlx::query_as::<_,SessionRow>(
         "WITH open AS (SELECT id,working_repo_path,created_at,halt_declared_by,substr(halt_reason,1,4097) AS halt_reason,halt_declared_at,halt_wake_at,
          CASE WHEN id=? THEN 0 WHEN id IN (SELECT value FROM json_each(?)) THEN 1 ELSE 2 END AS priority
@@ -265,5 +288,32 @@ pub(super) async fn last_user(db: &Storage) -> Sample {
         },
         Ok(None) => Sample::at("classic.session_user_words", at, Value::Null),
         Err(_) => Sample::missing("classic.session_user_words", at, "unreadable"),
+    }
+}
+
+#[cfg(test)]
+mod stored_pause_tests {
+    use crate::storage::{PausedBy, Storage};
+
+    /// #199, C7: a session paused with no runtime reads as paused in the
+    /// machine state, with its stored state, who paused it and that it was
+    /// carried; it is not counted as running.
+    #[tokio::test]
+    async fn a_dormant_stored_pause_reads_as_paused() {
+        let db = Storage::memory().await.unwrap();
+        db.create_session("s1", "t", None).await.unwrap();
+        db.ensure_session_roster("s1", 1).await.unwrap();
+        db.record_pause("s1", &PausedBy::Controller { session: "s9".into(), slug: "driver".into() }, "turn_in_flight").await.unwrap();
+        db.carry_pauses_at_boot().await.unwrap();
+        let bridge = crate::signaling::SignalingBridge::new();
+        bridge.set_storage(db.clone()).await;
+        let read = super::sessions(&bridge, &db, "other").await.unwrap();
+        assert_eq!(read.totals, [0, 0, 1], "dormant, not running");
+        let v = serde_json::to_value(&read.rows[0].activity).unwrap();
+        assert_eq!(v["status"], "ok", "{v}");
+        let value = &v["value"];
+        assert_eq!((value["state"].as_str(), value["paused"].as_bool(), value["pause"].as_str()), (Some("paused"), Some(true), Some("at_rest")), "{v}");
+        assert_eq!((value["paused_by"].as_str(), value["controller"].as_str(), value["carried"].as_bool()), (Some("controller"), Some("driver of s9"), Some(true)), "{v}");
+        assert!(value["paused_at"].is_string());
     }
 }

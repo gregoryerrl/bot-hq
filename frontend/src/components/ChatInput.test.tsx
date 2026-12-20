@@ -759,6 +759,15 @@ describe("ChatInput paused bar", () => {
     expect(screen.queryByRole("button", { name: "Pause" })).toBeNull();
   });
 
+  it("says who took the Pause and when (#199)", () => {
+    const { rerender } = render(
+      <ChatInput activity="paused" onSend={() => {}} onResume={() => {}} pausedBy="by you at 01:02, kept across a relaunch" />,
+    );
+    expect(screen.getByText(/by you at 01:02, kept across a relaunch/)).toBeInTheDocument();
+    rerender(<ChatInput activity="paused" onSend={() => {}} onResume={() => {}} />);
+    expect(screen.queryByText(/by you at/)).toBeNull();
+  });
+
   it("says a turn is still stopping, or an exit unconfirmed, while paused (#216 A4)", () => {
     const { useActivityStore } = activityModule;
     const set = (detail: "at_rest" | "turn_in_flight" | "exit_unconfirmed") =>

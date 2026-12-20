@@ -32,6 +32,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         sessions::create_session,
         sessions::get_session,
         sessions::get_session_runtime,
+        sessions::get_session_pause,
         sessions::get_session_project_info,
         sessions::get_session_accepts_relay,
         sessions::set_session_accepts_relay,

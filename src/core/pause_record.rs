@@ -201,6 +201,28 @@ pub(crate) async fn seed_stored_pause(storage: &Storage, session_id: &str, activ
     stored
 }
 
+/// What a reader adds for a stored Pause (#199). `live_paused`: `None` when
+/// the session has no runtime — the row is then the whole Pause (`paused`,
+/// its stored `pause` state, `paused_at`); `Some(true)` when the runtime
+/// holds it — who paused it and whether it outlived a relaunch are added to
+/// the live reading; `Some(false)` (a release in flight) adds nothing.
+pub(crate) fn add_stored_pause(reading: &mut serde_json::Value, row: &SessionPause, live_paused: Option<bool>) {
+    if live_paused == Some(false) {
+        return;
+    }
+    reading["paused_by"] = serde_json::json!(row.paused_by);
+    reading["controller"] = match (&row.controller_slug, &row.controller_session) {
+        (Some(slug), Some(session)) => serde_json::json!(format!("{slug} of {session}")),
+        _ => serde_json::Value::Null,
+    };
+    reading["carried"] = serde_json::json!(row.carried);
+    if live_paused.is_none() {
+        reading["paused"] = serde_json::json!(true);
+        reading["pause"] = serde_json::json!(row.state);
+        reading["paused_at"] = serde_json::json!(row.paused_at);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct PauseRecords {
     book: Arc<std::sync::Mutex<HashMap<String, Book>>>,

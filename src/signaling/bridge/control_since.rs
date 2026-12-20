@@ -178,6 +178,11 @@ impl SignalingBridge {
                 reply[field] = reading[field].clone();
             }
         }
+        // #199: a stored Pause says who took it and whether it outlived a
+        // relaunch; with no runtime, the row is the Pause.
+        if let Some(row) = storage.pause_of(session_id).await? {
+            crate::core::pause_record::add_stored_pause(reply, &row, runtime.as_ref().map(|a| a.is_paused()));
+        }
         reply["halt"] = match storage.session_halt_snapshot(session_id).await? {
             None => Value::Null,
             Some(halt) => {

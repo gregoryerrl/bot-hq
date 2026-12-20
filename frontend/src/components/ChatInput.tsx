@@ -182,6 +182,9 @@ interface ChatInputProps {
   /** Resume a paused session (the paused bar's Resume button). The backend
    *  releases the latch, nudges the agents, and flushes anything held. */
   onResume?: () => Promise<void> | void;
+  /** Who took the Pause and when (#199, `pausedByLine`): "by you at …";
+   *  absent while it is unknown or held in memory only. */
+  pausedBy?: string | null;
   /** Open the force-close flow from the paused bar (the parent owns the
    *  confirm dialog — same flow as the header ✕). */
   onClose?: () => void;
@@ -274,6 +277,7 @@ export function ChatInput({
   authorHues,
   onCancel,
   onResume,
+  pausedBy = null,
   onClose,
   draftKey,
   sessionId,
@@ -719,6 +723,7 @@ export function ChatInput({
               <PauseIcon className="mr-1 inline-block size-3 align-middle" />
               Paused
             </span>
+            {pausedBy && <span> {pausedBy}</span>}
             {pausedLine}
           </span>
           {onResume && (

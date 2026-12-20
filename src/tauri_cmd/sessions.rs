@@ -1084,8 +1084,18 @@ pub struct SessionRuntime {
 pub async fn get_session_runtime(
     core: tauri::State<'_, Arc<CoreAppState>>,
 ) -> Result<Vec<SessionRuntime>, AppError> {
+    Ok(session_runtimes(&core).await?)
+}
+
+/// The runtime rows, live sessions first. A session paused with no runtime
+/// (#199: its Pause outlived a relaunch) gets a row too — `paused`, with its
+/// stored state — so the tile and the Paused bar show it before it starts.
+/// The stored Pauses are read before the sessions lock (no database wait
+/// under it).
+pub(crate) async fn session_runtimes(core: &CoreAppState) -> anyhow::Result<Vec<SessionRuntime>> {
+    let stored = core.storage.paused_sessions().await?;
     let sessions = core.sessions.lock().await;
-    let mut out = Vec::with_capacity(sessions.len());
+    let mut out = Vec::with_capacity(sessions.len() + stored.len());
     for (id, handle) in sessions.iter() {
         // Slot lookup off the LIVE handle, whose `participants` are already in
         // turn order — the slugs are role-derived now, so `"brian"` / `"rain"`
@@ -1114,7 +1124,31 @@ pub async fn get_session_runtime(
             attention: core.bridge.current_session_attention(id),
         });
     }
+    for row in stored.iter().filter(|p| !sessions.contains_key(&p.session_id)) {
+        out.push(SessionRuntime {
+            session_id: row.session_id.clone(),
+            activity: crate::core::SessionActivity::Paused.as_str().to_string(),
+            pause_detail: Some(row.state.clone()),
+            slot0_busy: false,
+            slot1_busy: false,
+            busy_slots: Vec::new(),
+            slot0_health: None,
+            slot1_health: None,
+            attention: core.bridge.current_session_attention(&row.session_id),
+        });
+    }
     Ok(out)
+}
+
+/// The stored Pause of a session (#199), or `None`: who paused it, when, and
+/// whether it outlived a relaunch. The Paused bar reads it.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_session_pause(
+    core: tauri::State<'_, Arc<CoreAppState>>,
+    session_id: String,
+) -> Result<Option<crate::storage::SessionPause>, AppError> {
+    Ok(core.storage.pause_of(&session_id).await?)
 }
 
 /// Uncommitted-work probe for the close-confirm dialog: how many entries
