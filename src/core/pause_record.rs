@@ -188,15 +188,17 @@ impl Drop for PauseRelease {
 /// lowers it). A row that cannot be read latches it too — a release starts
 /// the session, a doubt never does. Returns whether it latched.
 pub(crate) async fn seed_stored_pause(storage: &Storage, session_id: &str, activity: &ActivityTracker, start_paused: bool) -> bool {
-    let stored = start_paused || match storage.pause_of(session_id).await {
-        Ok(row) => row.is_some(),
+    // The row is read even when the caller already knows the session starts
+    // paused: its time is the Pause's own (#234).
+    let (stored, at) = match storage.pause_of(session_id).await {
+        Ok(row) => (start_paused || row.is_some(), row.map(|r| r.paused_at)),
         Err(e) => {
             tracing::warn!(session_id, error = %e, "the stored Pause could not be read at a spawn; the session comes up paused");
-            true
+            (true, None)
         }
     };
     if stored {
-        activity.latch_pause();
+        activity.latch_pause_at(at);
     }
     stored
 }

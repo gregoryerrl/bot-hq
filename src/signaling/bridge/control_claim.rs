@@ -29,6 +29,21 @@ impl ControlClaim {
         Ok(())
     }
 
+    /// The claim, expecting the target tracker a start made under it (#234):
+    /// a controller's release of a session with no runtime starts it, and
+    /// the tracker then registered is the one the claim acts on, at its
+    /// current Pause. Refused for a claim taken while the target ran — a
+    /// replaced runtime still fails [`check`](Self::check).
+    pub(crate) fn with_started_target(&self, tracker: &Arc<ActivityTracker>) -> Result<ControlClaim> {
+        anyhow::ensure!(
+            self.target.is_none(),
+            "target session was paused, cancelled or restarted; read its state before retrying"
+        );
+        let mut claim = self.clone();
+        claim.target = Some((Arc::clone(tracker), tracker.pause_generation()));
+        Ok(claim)
+    }
+
     pub(crate) fn check(&self, bridge: &SignalingBridge) -> Result<()> {
         anyhow::ensure!(
             bridge.token_proof_is_current(&self.actor.session_id, &self.actor.slug, &self.proof),

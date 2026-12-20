@@ -453,3 +453,89 @@ async fn a_settled_pause_that_cut_a_turn_passes_the_handover_drain() {
     activity.set_paused(false);
     f.end().await;
 }
+
+/// #234: a controller's `resume` of a session whose Pause outlived a
+/// relaunch works in ONE call. The release starts the dormant session (its
+/// claim was taken with no runtime to expect) and checks the claim against
+/// the runtime it started; before, the check read that new runtime as a
+/// restart and refused, leaving the session started and still paused. The
+/// started runtime keeps the Pause's own time, not the start's.
+#[tokio::test]
+async fn a_controllers_resume_of_a_carried_pause_works_in_one_call_and_keeps_its_time() {
+    let f = driver_fixture(true).await;
+    let s = &f.state.storage;
+    s.create_session("target", "target", None).await.unwrap();
+    s.ensure_session_roster("target", 1).await.unwrap();
+    s.record_pause("target", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    s.carry_pauses_at_boot().await.unwrap();
+    f.state.pause_records.note_stored("target");
+    // Started by the release through a stub runtime whose ring is kept here.
+    let (ring_tx, mut ring_rx) = mpsc::channel(64);
+    let inputs: Inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    f.state.set_session_starter(Arc::new({
+        let (bridge, inputs) = (f.state.bridge.clone(), inputs.clone());
+        move |id| {
+            let (bridge, ring_tx, inputs) = (bridge.clone(), ring_tx.clone(), inputs.clone());
+            Box::pin(async move {
+                let (handle, input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+                inputs.lock().unwrap().push(input);
+                bridge.register_session_activity(id.clone(), Arc::downgrade(&handle.activity)).await;
+                bridge.register_session_sequencer(id, ring_tx).await;
+                Ok(handle)
+            })
+        }
+    }));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let resumed = driver_rpc(&f.state, serde_json::json!({"action":"resume","session_id":"target"})).await;
+    assert!(resumed.is_ok(), "one call: {resumed:?}");
+    assert_eq!(s.pause_of("target").await.unwrap(), None, "the row is gone");
+    let activity = f.state.sessions.lock().await["target"].activity.clone();
+    assert!(!activity.is_paused(), "released");
+    let rows: Vec<String> = sqlx::query_scalar("SELECT content FROM messages WHERE session_id = 'target'")
+        .fetch_all(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows.iter().filter(|r| r.contains("paused across a relaunch")).count(), 1, "{rows:?}");
+    let told = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SequencerCommand::UserMessage { .. }) = ring_rx.recv().await {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(told.is_ok(), "the release reached the ring");
+    inputs.lock().unwrap().clear();
+    drop(ring_rx);
+    f.end().await;
+}
+
+/// #234: a spawn seeded from a stored Pause keeps the time the Pause was
+/// taken; the readers show that time, not the relaunch's.
+#[tokio::test]
+async fn a_spawn_seeded_from_a_stored_pause_keeps_its_time() {
+    let f = driver_fixture(true).await;
+    let s = &f.state.storage;
+    s.record_pause("s1", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    sqlx::query("UPDATE session_pauses SET paused_at = '2026-12-20T04:32:52.000Z' WHERE session_id = 's1'")
+        .execute(s.pool())
+        .await
+        .unwrap();
+    let activity = crate::core::ActivityTracker::new(
+        "s1".to_string(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        f.state.bridge.clone(),
+        vec![f.rows[0].slug.clone()],
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    for start_paused in [false, true] {
+        assert!(crate::core::pause_record::seed_stored_pause(s, "s1", &activity, start_paused).await);
+        assert_eq!(activity.pause_reading()["paused_at"], "2026-12-20T04:32:52.000Z", "start_paused {start_paused}");
+    }
+    // No row: a start_paused spawn latches at its own time.
+    s.clear_pause("s1").await.unwrap();
+    assert!(crate::core::pause_record::seed_stored_pause(s, "s1", &activity, true).await);
+    assert_ne!(activity.pause_reading()["paused_at"], "2026-12-20T04:32:52.000Z");
+    activity.set_paused(false);
+    f.end().await;
+}

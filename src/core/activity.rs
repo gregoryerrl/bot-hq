@@ -371,11 +371,18 @@ impl ActivityTracker {
     /// generation — read under the same lock, so it is THIS Pause's (#216,
     /// EYES 8ab2bcc6: the escalation's ticket).
     pub fn latch_pause(&self) -> u64 {
+        self.latch_pause_at(None)
+    }
+
+    /// [`latch_pause`](Self::latch_pause) for a Pause taken earlier: a spawn
+    /// seeded from a stored Pause keeps the time it was taken (#234), so the
+    /// readers do not show the relaunch's time.
+    pub fn latch_pause_at(&self, at: Option<String>) -> u64 {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let generation = self.pause_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.paused.store(true, Ordering::Release);
         // A new Pause: its own time, and nothing of the last one's evidence.
-        g.paused_at = Some(crate::storage::now_utc());
+        g.paused_at = Some(at.unwrap_or_else(crate::storage::now_utc));
         g.exit_unconfirmed = false;
         g.paused_usage = None;
         self.recompute_locked(&mut g, false);

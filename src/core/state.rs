@@ -668,8 +668,8 @@ impl AppState {
             let starter = self.session_starter.lock().unwrap().clone();
             if let Some(starter) = starter {
                 let handle = starter(session_id.to_string()).await?;
-                // What the real spawn's seed does with `start_paused`.
-                if start_paused { handle.activity.latch_pause(); }
+                // The real spawn's seed, row and time included (#234).
+                crate::core::pause_record::seed_stored_pause(&self.storage, session_id, &handle.activity, start_paused).await;
                 return Ok(handle);
             }
         }
@@ -2440,8 +2440,13 @@ impl AppState {
         // check exists to prevent (round 10 recorded the trade-off; the cost is
         // that other AppState callers wait a few DB round-trips per user send).
         let mut attempts = 0u32;
+        // Whether THIS call started a session that had no runtime (a Pause
+        // carried across a relaunch): a controller's claim was then taken
+        // with no target tracker, and is checked against the one started.
+        let mut started_dormant = false;
         let sessions = loop {
             let sessions = self.sessions.lock().await;
+            let absent = !sessions.contains_key(session_id);
             let present_and_stale = match sessions.get(session_id) {
                 Some(h) => h.is_stale(),
                 // Absent → don't respawn here; error after the loop — unless
@@ -2472,13 +2477,19 @@ impl AppState {
                     // Started paused when this release lifts a stored Pause:
                     // nothing deals before the latch is lowered below.
                     self.ensure_session_started_inner(session_id, claim, true, release.deleted_a_row(), None).await?;
+                    started_dormant |= absent;
                 }
             }
         };
         let handle = sessions
             .get(session_id)
             .ok_or_else(|| anyhow::anyhow!("no live session {session_id}"))?;
-        if let Some(claim) = claim { claim.check(&self.bridge)?; }
+        match claim {
+            // #234: the tracker this call started is the claim's target.
+            Some(claim) if started_dormant => claim.with_started_target(&handle.activity)?.check(&self.bridge)?,
+            Some(claim) => claim.check(&self.bridge)?,
+            None => {}
+        }
         // Clear the awaiting flag BEFORE posting the user's reply so the
         // activity state leaves `AwaitingUser`.
         self.clear_awaiting(handle, session_id).await;
