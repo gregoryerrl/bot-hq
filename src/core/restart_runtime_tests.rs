@@ -377,10 +377,13 @@ enum Finish {
     /// The watch runs and never acknowledges within the readiness bound.
     WatchNeverReady,
     Deadline,
+    /// A ring holds a turn at the last look: the handover is retried, and
+    /// the record says why (#232).
+    DrainBusy,
 }
 
 async fn scheduled_handover(finish: Finish) {
-    let f = driver_fixture(true).await;
+    let mut f = driver_fixture(true).await;
     let bridge = &f.state.bridge;
     let db = &f.state.storage;
     let repo = Repository::new();
@@ -519,6 +522,10 @@ async fn scheduled_handover(finish: Finish) {
     } else {
         Duration::from_secs(30)
     };
+    if finish == Finish::DrainBusy {
+        f.state.broadcast("s1", "go", crate::core::Authored::ByUser).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), f.seats[0].input.recv()).await.unwrap().unwrap();
+    }
     let result = bridge
         .restart_attempt(
             &job,
@@ -544,7 +551,14 @@ async fn scheduled_handover(finish: Finish) {
     }
     let steps = job.record.milestones().unwrap();
     let has = |name: &str| steps.iter().any(|s| s.step == name);
-    if matches!(finish, Finish::Go | Finish::Contended) || stop_failure {
+    if finish == Finish::DrainBusy {
+        assert_eq!(format!("{:?}", result.unwrap()), "Retry");
+        assert_eq!(attempt.decision().unwrap(), Some(Verdict::Abort));
+        let why = steps.iter().find(|s| s.step == "handover-retry").expect("the retry says why");
+        assert!(why.detail.contains("ring drain") && why.detail.contains("work in flight"), "{}", why.detail);
+        assert!(!has("go") && bridge.restart_barrier.admit().is_ok());
+        helpers.reap().await.unwrap();
+    } else if matches!(finish, Finish::Go | Finish::Contended) || stop_failure {
         result.unwrap();
         assert_eq!(attempt.decision().unwrap(), Some(Verdict::Go));
         assert!(has("go") && bridge.restart_barrier.deals_parked());
@@ -578,7 +592,7 @@ async fn scheduled_handover(finish: Finish) {
     }
     let moved = !matches!(
         finish,
-        Finish::Deadline | Finish::WatchExitsUnready | Finish::WatchNeverReady
+        Finish::Deadline | Finish::WatchExitsUnready | Finish::WatchNeverReady | Finish::DrainBusy
     );
     assert_eq!(has("main-moving"), moved);
     assert_eq!(has("main-moved"), moved);
@@ -678,6 +692,11 @@ async fn a_watch_that_ends_before_acknowledging_aborts_without_moving_main() {
 #[tokio::test]
 async fn a_watch_that_never_acknowledges_aborts_within_the_bound_without_moving_main() {
     scheduled_handover(Finish::WatchNeverReady).await;
+}
+
+#[tokio::test]
+async fn a_ring_busy_at_the_last_look_retries_and_the_record_says_why() {
+    scheduled_handover(Finish::DrainBusy).await;
 }
 
 #[tokio::test]

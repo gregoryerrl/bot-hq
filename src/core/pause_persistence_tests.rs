@@ -406,3 +406,50 @@ async fn the_readers_show_a_carried_pause_and_who_took_it() {
     activity.set_paused(false);
     f.end().await;
 }
+
+/// #232: the handover's ring drain carries what the quiet check carries. A
+/// live session paused while a participant held the turn keeps its holder in
+/// the ring; the drain called that "work in flight" and every handover was
+/// aborted until the restart gave up. While the Pause's stop is still
+/// settling the ring is still busy; once it rests (and its row is stored)
+/// the drain passes, and so does the quiet check that follows it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_settled_pause_that_cut_a_turn_passes_the_handover_drain() {
+    let mut f = driver_fixture(true).await;
+    let bridge = f.state.bridge.clone();
+    // A turn dealt: the ring holds it.
+    f.state.broadcast("s1", "go", Authored::ByUser).await.unwrap();
+    let dealt = tokio::time::timeout(Duration::from_secs(5), f.seats[0].input.recv()).await.unwrap().unwrap();
+    assert!(dealt.message.content.contains("go"));
+    // Paused mid-turn: the ring keeps its holder; the runtime then rests.
+    let activity = f.state.sessions.lock().await["s1"].activity.clone();
+    activity.latch_pause();
+    f.ring.send(SequencerCommand::Pause).await.unwrap();
+    activity.set_busy_slug(&f.rows[0].slug, false);
+    f.state.storage.set_current_turn("s1", Some(f.rows[0].id)).await;
+    f.state.storage.record_pause("s1", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    f.state.pause_records.note_stored("s1");
+    activity.begin_pause_stop();
+    assert!(bridge.restart_barrier.try_close("r-drain").unwrap());
+    let error = bridge.drain_for_restart("r-drain").await.unwrap_err();
+    assert!(error.to_string().contains("work in flight"), "stopping: {error:#}");
+    activity.end_pause_stop(activity.pause_generation());
+    assert_eq!(activity.pause_detail(), Some(crate::core::activity::PAUSE_AT_REST));
+    bridge.drain_for_restart("r-drain").await.expect("a settled, stored Pause is carried");
+    let (ready, q) = quiet(&f).await;
+    assert!(ready, "{q}");
+    // Retried handovers reopen the ring each time; nothing is dealt while
+    // paused, and the barrier opens cleanly.
+    bridge.reopen_restart("r-drain").await;
+    for n in 0..3 {
+        let id = format!("r-again-{n}");
+        assert!(bridge.restart_barrier.try_close(&id).unwrap());
+        bridge.drain_for_restart(&id).await.unwrap();
+        bridge.reopen_restart(&id).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(f.seats[0].input.try_recv().is_err() && f.seats[1].input.try_recv().is_err(), "nothing dealt while paused");
+    activity.set_paused(false);
+    f.end().await;
+}

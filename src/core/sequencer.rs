@@ -2134,6 +2134,15 @@ impl RingState {
 /// #20's other half — `RouterControl::drop` aborting the task outright — has no
 /// counterpart here yet, because nothing holds a sequencer handle to drop. It
 /// belongs with the control struct that wires this into a session.
+/// The ring is paused and the Pause's stop has settled at rest: a holder it
+/// kept is a cut turn the restart carries, not work in flight (#221, #232).
+fn paused_at_rest(state: &RingState, deps: &SequencerDeps) -> bool {
+    state.paused
+        && deps.activity.as_ref().is_some_and(|a| {
+            a.is_paused() && a.pause_detail() == Some(crate::core::activity::PAUSE_AT_REST)
+        })
+}
+
 pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<SequencerCommand>) {
     debug!(session = %deps.session_id, "sequencer: started");
     // The gate latch and its did-the-seed-fail flag are built TOGETHER, as one
@@ -2428,7 +2437,11 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
         if let SequencerCommand::RestartDrain(ack) = cmd {
             // A staged response handed to the app is in flight until its
             // release returns, before its worker holds an admission.
-            let busy=state.holder.is_some() || state.winding_down.is_some() || state.boundary.is_some() ||
+            // A Pause keeps its holder; once its stop has settled at rest the
+            // cut turn is carried across the restart, not in flight (#221,
+            // #232) — the rule of the quiet check's `held_turn_is_carried`,
+            // whose `unstored_pauses` the last look reads right after.
+            let busy=(state.holder.is_some() && !paused_at_rest(&state, &deps)) || state.winding_down.is_some() || state.boundary.is_some() ||
                 state.boot_hold || state.restart_pending.is_some() || !state.deferred.is_empty() ||
                 state.staged_pending.delivering();
             let _=ack.send(busy);
@@ -2476,6 +2489,14 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                     continue;
                 }
             }
+        }
+        // A `RestartOpen` under Pause opens a restart-parked deal or nothing:
+        // with none parked it is dropped, and one is held at most, so a
+        // restart that retries its handover does not pile them up (#232).
+        if state.paused && !boundary_completion && matches!(cmd, SequencerCommand::RestartOpen)
+            && (state.restart_pending.is_none() || state.held.iter().any(|c| matches!(c, SequencerCommand::RestartOpen)))
+        {
+            continue;
         }
         if state.paused && !boundary_completion
             && !matches!(cmd, SequencerCommand::Pause | SequencerCommand::Resume | SequencerCommand::HostWake { .. }) {

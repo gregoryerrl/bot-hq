@@ -359,18 +359,27 @@ impl SignalingBridge {
         end: Instant,
         helpers: &mut Helpers,
     ) -> Result<LastLook> {
+        // Each retry says why in the record (#232): the operator may not be
+        // able to read the helpers' logs.
+        let retry = |why: &str| {
+            let _ = job.record.try_mark("handover-retry", why);
+            Ok(LastLook::Retry)
+        };
         if !self.try_close_restart(&job.record.id)? {
-            return Ok(LastLook::Retry);
+            return retry("admission could not close yet: an admitted session input is still in progress");
         }
         // One clock covers both drains, every commit inspected, SQLite,
         // helper readiness and the fast-forward. Dropping a pending git
         // command cancels its owned process group. Only this task issues go.
         tokio::time::timeout_at(end, async {
             ensure!(Instant::now() < end, "handover deadline expired");
-            if self.drain_for_restart(&job.record.id).await.is_err()
-                || !self.restart_quiet(db).await?.ready()
-            {
-                return Ok(LastLook::Retry);
+            if let Err(e) = self.drain_for_restart(&job.record.id).await {
+                return retry(&format!("ring drain: {e:#}"));
+            }
+            let quiet = self.restart_quiet(db).await?;
+            if !quiet.ready() {
+                let counts = serde_json::to_string(&quiet).unwrap_or_default();
+                return retry(&format!("not quiet after the drain: {counts}"));
             }
             let data = self.data_dir().context("no restart data directory")?;
             let preview = preflight::check(
@@ -386,7 +395,7 @@ impl SignalingBridge {
                 // A hook or policy check of the installed executable was
                 // passing through: look again rather than fail the restart.
                 tracing::info!(restart=%job.record.id, "final look saw another application process; retrying");
-                return Ok(LastLook::Retry);
+                return retry("the final look saw another process of the installed executable passing through");
             }
             let now = preview.request.with_context(|| {
                 let failures = preview
