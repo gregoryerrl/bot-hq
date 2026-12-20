@@ -2376,6 +2376,34 @@ impl AppState {
         holder.map(|p| p.id)
     }
 
+    /// The temporary halt standing in the slot, when its wake fell due: claimed
+    /// and announced exactly as its timer would (`release_temporary_halt`),
+    /// returning the handoff and its declarer. A halt not yet due, a plain
+    /// halt or a lost claim fires nothing; the message then clears the slot
+    /// as any user message does.
+    async fn fire_overdue_halt_wake(&self, session_id: &str) -> Option<(u64, Vec<i64>)> {
+        let halt = match self.storage.session_halt_snapshot(session_id).await {
+            Ok(Some(halt)) => halt,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!(session_id, ?e, "reading the halt slot at a carried Resume failed");
+                return None;
+            }
+        };
+        let wake_at = halt.wake_at.as_deref()?;
+        let due = chrono::DateTime::parse_from_rfc3339(wake_at).ok()?.with_timezone(&chrono::Utc) <= chrono::Utc::now();
+        if !due {
+            return None;
+        }
+        match self.bridge.release_temporary_halt(session_id, &halt.by, wake_at, halt.halt_id.as_deref()).await {
+            Ok(fired) => Some(fired),
+            Err(outcome) => {
+                tracing::info!(session_id, ?outcome, "the overdue wake was not fired at the carried Resume");
+                None
+            }
+        }
+    }
+
     /// A Pause whose row could not be written or put back holds in memory
     /// only: said, so nobody believes a relaunch will keep it.
     async fn say_pause_not_stored(&self, session_id: &str) {
@@ -2522,8 +2550,17 @@ impl AppState {
         // A Pause that outlived a relaunch (#199): say once what was lost, and
         // name the participant whose turn it cut — before the message, so the
         // message stays the freshest row of the batch.
-        let cut_holder = match release.deleted_row().filter(|p| p.carried).cloned() {
-            Some(pause) => self.say_pause_carried(session_id, &pause).await,
+        let carried = release.deleted_row().filter(|p| p.carried).cloned();
+        let cut_holder = match &carried {
+            Some(pause) => self.say_pause_carried(session_id, pause).await,
+            None => None,
+        };
+        // …and a temporary halt whose wake fell due while the Pause was carried
+        // fires now, once (#199: "an overdue wake fires once, on Resume"): its
+        // own claim of the slot and its own row, its declarer summoned with
+        // this message's release — one ring command, so one deal each.
+        let halt_wake = match &carried {
+            Some(_) => self.fire_overdue_halt_wake(session_id).await,
             None => None,
         };
         let id = broadcast_user_message(&self.storage, session_id, text, phase, reconcile, authored).await?;
@@ -2533,15 +2570,26 @@ impl AppState {
         // follow. A participant that types `@advisor` writes text, and there is
         // no code anywhere that could act on it.
         let mut mentions = self.resolve_mentions(session_id, text).await;
-        // The cut holder is dealt first unless the message names someone.
+        // The cut holder is dealt first unless the message names someone;
+        // a fired wake's declarer is summoned after them.
         if let (true, Some(holder)) = (mentions.is_empty(), cut_holder) {
             mentions.push(holder);
+        }
+        if let Some((_, woken)) = &halt_wake {
+            for id in woken {
+                if !mentions.contains(id) {
+                    mentions.push(*id);
+                }
+            }
         }
         // Told AFTER the row exists, so the participant it wakes has something
         // to drain. Reversing these two hands out a turn over an empty backlog
         // and the message lands a turn late. Both halves of "the user responded"
         // ride this one call (rc3 D28).
         self.user_responded(session_id, mentions, true, authored != Authored::ByController, None).await;
+        if let Some((token, _)) = halt_wake {
+            self.bridge.end_halt_handoff(session_id, token);
+        }
         // A user prompt re-arms the idle-unflagged watchdog's once-per-window
         // nudge (and its >0 count marks the session as having a task at all).
         handle

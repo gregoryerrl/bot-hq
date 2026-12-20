@@ -135,6 +135,14 @@ async fn carried_pause(f: &Fixture, holder: i64) -> (Arc<AtomicU64>, mpsc::Recei
     (starts, ring_rx, inputs)
 }
 
+/// How many temporary-halt wakes the channel shows.
+async fn wakes(f: &Fixture) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id = 's1' AND content LIKE '%temporary halt ended%'")
+        .fetch_one(f.state.storage.pool())
+        .await
+        .unwrap()
+}
+
 /// The mentions of the first user message the ring is told about.
 async fn dealt(ring: &mut mpsc::Receiver<SequencerCommand>) -> Vec<i64> {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -152,17 +160,21 @@ async fn dealt(ring: &mut mpsc::Receiver<SequencerCommand>) -> Vec<i64> {
 /// Pause outlived a relaunch starts it with the Pause latched, lifts it,
 /// posts ONE row saying what did not survive and naming the participant
 /// whose turn was cut, ahead of the message, and deals that participant
-/// unless the message names someone. The temporary halt is released by the
-/// same message (the Pause's own release re-arms nothing).
+/// unless the message names someone. The temporary halt whose wake fell due
+/// while the Pause was carried fires once, on the release: never before it,
+/// its own row, its declarer summoned after the cut holder, and never again.
 #[tokio::test]
 async fn a_resume_after_a_relaunch_starts_paused_says_what_was_lost_and_deals_the_cut_turn() {
     for release in ["resume", "send", "send-naming"] {
         let f = driver_fixture(true).await;
         let (holder, other) = (f.rows[1].clone(), f.rows[0].clone());
         let (starts, mut ring, inputs) = carried_pause(&f, holder.id).await;
-        // A view's start leaves it down.
+        // A view's start and a boot pass leave it down, and its wake unfired.
         f.state.ensure_session_started("s1").await.unwrap();
+        f.state.respawn_temporarily_halted_sessions().await;
         assert_eq!(starts.load(Ordering::SeqCst), 0, "{release}: a start is not a release");
+        assert_eq!(wakes(&f).await, 0, "{release}: no wake before Resume");
+        assert!(f.state.storage.session_halt("s1").await.unwrap().is_some());
         let text = match release {
             "resume" => {
                 f.state.resume_session("s1").await.unwrap();
@@ -191,14 +203,20 @@ async fn a_resume_after_a_relaunch_starts_paused_says_what_was_lost_and_deals_th
         assert!(notices[0].contains("did not survive; the stored rows, tray items and documents did."), "{}", notices[0]);
         assert!(notices[0].contains(&format!("@{}, your turn was cut by the Pause; nothing of it is replayed.", holder.slug)), "{}", notices[0]);
         assert!(rows.last().unwrap().contains(&text), "{release}: the message is the freshest row");
-        let expected = if release == "send-naming" { vec![other.id] } else { vec![holder.id] };
-        assert_eq!(dealt(&mut ring).await, expected, "{release}: who is dealt first");
+        // The halt's declarer (the first participant) after the cut holder;
+        // a message naming it summons it once.
+        let expected = if release == "send-naming" { vec![other.id] } else { vec![holder.id, other.id] };
+        assert_eq!(dealt(&mut ring).await, expected, "{release}: who is dealt, in order");
+        assert_eq!(wakes(&f).await, 1, "{release}: the overdue wake fired once");
+        let wake_row = rows.iter().position(|r| r.contains("temporary halt ended — waiting on CI")).unwrap();
+        assert!(wake_row < rows.len() - 1, "{release}: before the message");
         assert!(f.state.storage.session_halt("s1").await.unwrap().is_none(), "{release}: the halt is released with the Pause");
         // A second release in the same run says nothing more.
         f.state.broadcast("s1", "and again", Authored::ByUser).await.unwrap();
         let again: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id = 's1' AND content LIKE '%paused across a relaunch%'")
             .fetch_one(f.state.storage.pool()).await.unwrap();
         assert_eq!(again, 1, "{release}: said once");
+        assert_eq!(wakes(&f).await, 1, "{release}: and the wake fired once");
         // The stub's input and ring end with its runtime (the teardown asks
         // the ring to confirm its end; this one has nobody to answer).
         inputs.lock().unwrap().clear();
