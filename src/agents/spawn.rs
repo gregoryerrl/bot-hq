@@ -2993,10 +2993,15 @@ mod tests {
     fn a_prepared_sandbox_reaches_the_settings_of_both_postures() {
         use crate::policy::sandbox_settings::SandboxSettings;
         let prepared = SandboxSettings {
-            block: serde_json::json!({ "enabled": true, "allowUnsandboxedCommands": false, "filesystem": { "denyWrite": ["/tmp/data"] } }),
+            block: serde_json::json!({
+                "enabled": true,
+                "allowUnsandboxedCommands": false,
+                "network": { "allowedDomains": ["github.com"], "strictAllowlist": true },
+                "filesystem": { "denyWrite": ["/tmp/data"] }
+            }),
             edit_denies: vec!["Edit(//tmp/data)".into(), "Edit(//tmp/data/**)".into()],
             network: Default::default(),
-            gh_config_dir: None,
+            gh_config_dir: Some(std::path::PathBuf::from("/tmp/data/.local/sandbox-gh")),
         };
         let row = r#"{"sandbox": {"excludedCommands": ["git *"], "filesystem": {"denyRead": ["~/.pgpass"]}}}"#;
         for c in [cfg(), eyes_cfg()] {
@@ -3011,6 +3016,18 @@ mod tests {
             let deny = s["permissions"]["deny"].as_array().unwrap();
             assert!(deny.contains(&serde_json::json!("Edit(//tmp/data/**)")), "{who}: {s}");
             assert!(deny.contains(&serde_json::json!("Read(//**/.env)")), "{who}: {s}");
+            assert_eq!(s["env"]["GH_CONFIG_DIR"], "/tmp/data/.local/sandbox-gh", "{who}: {s}");
+            assert_eq!(s["env"]["GH_NO_UPDATE_NOTIFIER"], "1", "{who}: {s}");
+
+            // An `allow` the host check cannot read: `permissions` replaced by
+            // the deny rules, and gh's variables still in.
+            let mut odd = on.clone();
+            odd.config.cli_settings = Some(r#"{"permissions": {"allow": "WebFetch(domain:x.example)"}}"#.into());
+            let s = settings_arg_of(&odd).unwrap();
+            assert!(s["permissions"].get("allow").is_none(), "{who}: {s}");
+            assert!(s["permissions"]["deny"].as_array().unwrap().contains(&serde_json::json!("Edit(//tmp/data)")), "{who}: {s}");
+            assert_eq!(s["env"]["GH_CONFIG_DIR"], "/tmp/data/.local/sandbox-gh", "{who}: {s}");
+            assert_eq!(s["env"]["GH_NO_UPDATE_NOTIFIER"], "1", "{who}: {s}");
 
             // A `permissions` the rules cannot join: replaced, the rules kept.
             let mut strange = on.clone();
@@ -3024,6 +3041,7 @@ mod tests {
             let s = settings_arg_of(&off).unwrap();
             assert_eq!(s["sandbox"], serde_json::from_str::<serde_json::Value>(row).unwrap()["sandbox"], "{who}: {s}");
             assert!(!s.to_string().contains("Edit(//"), "{who}: {s}");
+            assert!(!s.to_string().contains("GH_CONFIG_DIR"), "{who}: {s}");
         }
     }
 

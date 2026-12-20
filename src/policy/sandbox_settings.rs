@@ -994,10 +994,12 @@ fn add_gh_env(settings: &mut Map<String, Value>, dir: &Path) {
 /// start the participant without them.
 pub fn apply(settings: &mut Map<String, Value>, prepared: &SandboxSettings) -> Result<Vec<String>, String> {
     let mut dropped = merge_into(settings, prepared.block.clone());
-    dropped.extend(drop_wider_fetch_grants(settings)?);
+    // Before anything that can fail: on an Err the caller replaces only
+    // `permissions`, and the participant still starts with these.
     if let Some(dir) = &prepared.gh_config_dir {
         add_gh_env(settings, dir);
     }
+    dropped.extend(drop_wider_fetch_grants(settings)?);
     crate::policy::boundary::merge_into(settings, &prepared.edit_denies, None)?;
     Ok(dropped)
 }
@@ -1186,8 +1188,16 @@ mod tests {
         odd.insert("permissions".into(), json!({ "allow": "WebFetch(domain:x.example)" }));
         let mut i = inputs(data.path(), None, None);
         i.network = vec!["github.com".into()];
-        let prepared = SandboxSettings { block: sandbox_block(&i).unwrap(), edit_denies: vec![], network: NetworkReport::default(), gh_config_dir: None };
+        let prepared = SandboxSettings {
+            block: sandbox_block(&i).unwrap(),
+            edit_denies: vec![],
+            network: NetworkReport::default(),
+            gh_config_dir: Some(PathBuf::from("/tmp/data/.local/sandbox-gh")),
+        };
         assert!(apply(&mut odd, &prepared).is_err(), "a shape the check cannot read refuses");
+        // What the caller keeps when it replaces `permissions` is already in.
+        assert_eq!(odd["sandbox"]["network"]["strictAllowlist"], true);
+        assert_eq!(odd["env"]["GH_CONFIG_DIR"], "/tmp/data/.local/sandbox-gh");
     }
 
     /// The one notice row: what the commands can reach, what else names hosts,
