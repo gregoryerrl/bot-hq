@@ -4760,13 +4760,21 @@ mod tests {
         let body = &src[src.find("async fn spawn_session_handle(").unwrap()..];
         let seed = body.find("seed_stored_pause(").expect("the spawn seeds a stored Pause");
         let register = body.find(".register_session_activity_seeded(").unwrap();
-        let ring = body.find("spawn_ring(deps").unwrap();
+        let ring = body.find("spawn_ring(deps, &bridge, &session.id, stored_pause)").expect("the ring is told at its construction");
         let tracker = body.find("ActivityTracker::new(").unwrap();
         assert!(tracker < seed && seed < register && register < ring, "seed after the tracker, before its registration and the ring");
-        let told = body.find("SequencerCommand::Pause").expect("the ring is told");
-        let kick = body.find("ring_kick.filter(").unwrap();
-        assert!(ring < told && told < kick, "the ring's first command, ahead of the kick");
+        // A paused spawn does not boot: the primer goes past the ring.
+        let no_boot = body.find("let is_first_spawn = is_first_spawn && !stored_pause;").expect("a paused spawn does not boot");
+        for later in ["AtomicBool::new(is_first_spawn)", "seed_orienting(is_first_spawn", "boots: is_first_spawn,", "ring_kick.filter(|_| is_first_spawn)"] {
+            assert!(no_boot < body.find(later).unwrap(), "{later} reads the paused-aware flag");
+        }
+        // The ring's Pause is queued before the ring runs and before the
+        // bridge can reach its sender.
+        let ring_fn = &src[src.find("async fn spawn_ring(").unwrap()..];
+        let pause = ring_fn.find("SequencerCommand::Pause").unwrap();
+        assert!(pause < ring_fn.find("tokio::spawn").unwrap() && pause < ring_fn.find(".register_session_sequencer(").unwrap());
     }
+
 
     /// #199: a Pause a previous run stored is one this run's release must
     /// delete — `AppState::new` reads them.

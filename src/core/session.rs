@@ -982,6 +982,14 @@ async fn spawn_session_handle(
     // before the ring exists, so no turn is dealt and no prompt goes out
     // that the user has not released (EYES, C3 review).
     let stored_pause = crate::core::pause_record::seed_stored_pause(&storage, &session.id, &activity).await;
+    // …and a session that comes up paused does not orient (#199, EYES C3
+    // review): boot hands every participant its primer directly, past the
+    // ring, so the latch would not fence it. The spawn is treated as a
+    // resume — no boot, no primer, no READY — and the participants' first
+    // input is what the user's release delivers. Stated limit: a session
+    // paused before any participant reported its conversation id never
+    // orients; it starts from the user's message.
+    let is_first_spawn = is_first_spawn && !stored_pause;
     let seed_dir = paths.data_dir.clone();
     let seed_session = session.id.clone();
     bridge
@@ -1105,12 +1113,7 @@ async fn spawn_session_handle(
             activity: Some(Arc::clone(&activity)),
             orienting: Some(Arc::clone(&orienting)),
         };
-        let (tx, kick) = spawn_ring(deps, &bridge, &session.id).await;
-        // The ring's own pause flag, as its FIRST command — ahead of the kick
-        // and of anything the bridge can queue (#199).
-        if stored_pause && tx.try_send(crate::core::sequencer::SequencerCommand::Pause).is_err() {
-            tracing::warn!(session = %session.id, "the stored Pause did not reach the new ring; the tracker's latch still holds it");
-        }
+        let (tx, kick) = spawn_ring(deps, &bridge, &session.id, stored_pause).await;
         tracing::info!(
             session = %session.id,
             participants = ring,
@@ -3316,15 +3319,23 @@ async fn role_default_model(
 ///
 /// So the channel cannot be obtained without the bridge having it. A caller that
 /// wants one calls this; there is no other constructor to reach for.
-async fn spawn_ring(
+pub(crate) async fn spawn_ring(
     deps: crate::core::sequencer::SequencerDeps,
     bridge: &Arc<SignalingBridge>,
     session_id: &str,
+    paused: bool,
 ) -> (
     tokio::sync::mpsc::Sender<crate::core::sequencer::SequencerCommand>,
     RingKick,
 ) {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
+    // A session that comes up paused (#199): the ring's own Pause is its
+    // FIRST command, queued before the ring runs and before its sender is
+    // published to the bridge, so nothing anyone sends can reach it first.
+    // The channel is new and empty, so the send cannot find it full.
+    if paused && tx.try_send(crate::core::sequencer::SequencerCommand::Pause).is_err() {
+        warn!(session_id, "the stored Pause did not reach the new ring; the tracker's latch still holds it");
+    }
     tokio::spawn(crate::core::sequencer::run_sequencer(deps, rx));
     bridge
         .register_session_sequencer(session_id.to_string(), tx.clone())
@@ -7660,7 +7671,7 @@ mod tests {
             boots: false,
             orienting: None,
         };
-        let _tx = spawn_ring(deps, &bridge, "s1").await;
+        let _tx = spawn_ring(deps, &bridge, "s1", false).await;
 
         // Park a question the way an agent does, and require that the ring was
         // reachable to be halted. A ring nobody registered swallows this

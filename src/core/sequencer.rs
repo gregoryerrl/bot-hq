@@ -7794,6 +7794,31 @@ mod tests {
     /// idle, with nothing standing and the claim current, it deals the named
     /// participant its turn and reports the delivery; a duplicate of a dealt
     /// wake deals nothing more (eyes-2 `09ec1270`).
+    /// #199 (EYES, C3 review): a ring started for a session whose Pause is
+    /// stored holds from its first command — the Pause is queued before the
+    /// ring runs and before the bridge can reach its sender — so the first
+    /// thing anyone sends it deals nothing; the same ring started unpaused
+    /// deals it.
+    #[tokio::test]
+    async fn a_ring_started_paused_deals_nothing_until_resume() {
+        for paused in [true, false] {
+            let (mut deps, storage, mut seats) = ring(&[("a", "active"), ("b", "active")]).await;
+            let b = seats[1].id;
+            let bridge = crate::signaling::SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            deps.bridge = Some(Arc::clone(&bridge));
+            post(&storage, "user", None, "hello").await;
+            let (tx, _kick) = crate::core::session::spawn_ring(deps, &bridge, "s1", paused).await;
+            send(&tx, SequencerCommand::Summon { participant_id: b }).await;
+            if paused {
+                seats[1].quiet().await;
+                seats[0].quiet().await;
+            } else {
+                assert_eq!(seats[1].expect(1).await, vec!["hello"], "unpaused: the summons deals");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_host_wake_is_dropped_under_pause_withheld_by_a_standing_halt_and_deals_when_idle() {
         let (mut deps, storage, mut seats) = ring(&[("a", "active"), ("b", "active")]).await;
