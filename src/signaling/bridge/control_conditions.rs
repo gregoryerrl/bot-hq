@@ -698,6 +698,7 @@ impl SignalingBridge {
     pub(crate) async fn dormant_start_still_owed(&self, storage: &Storage, session: &str, watches: &[(i64, String)]) -> Result<()> {
         let held = self.session_activity.lock().await.get(session).and_then(Weak::upgrade).is_some_and(|t| t.holds_wakes());
         anyhow::ensure!(!held, "session {session} is paused; a condition's ending does not start it");
+        anyhow::ensure!(storage.pause_of(session).await?.is_none(), "session {session} is paused (stored); a condition's ending does not start it");
         dormant_start_owed(storage, session, watches).await
     }
 

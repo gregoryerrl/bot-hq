@@ -111,6 +111,16 @@ impl PauseRelease {
         self.lowered = true;
     }
 
+    /// Did this release lower the latch?
+    pub(crate) fn lowered(&self) -> bool {
+        self.lowered
+    }
+
+    /// Did this release delete a stored row?
+    pub(crate) fn deleted_a_row(&self) -> bool {
+        self.deleted.is_some()
+    }
+
     /// The row to put back, if the release never lowered the latch; marks
     /// it possibly stored from this moment.
     fn take_restore(&mut self) -> Option<SessionPause> {
@@ -175,6 +185,12 @@ impl PauseRecords {
 
     fn serial(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.book().entry(session_id.to_string()).or_default().serial)
+    }
+
+    /// A row the database already holds (a boot found it): its release must
+    /// delete it.
+    pub(crate) fn note_stored(&self, session_id: &str) {
+        self.book().entry(session_id.to_string()).or_default().maybe_stored = true;
     }
 
     /// Read at the latch, under the sessions lock the releases lower it under.

@@ -550,6 +550,13 @@ impl AppState {
     }
 
     pub async fn new(paths: Paths, storage: Storage, server: SignalingServer) -> Self {
+        // The Pauses a previous run stored (#199): each one's release must
+        // delete its row.
+        let pause_records = crate::core::pause_record::PauseRecords::default();
+        match storage.paused_sessions().await {
+            Ok(rows) => rows.iter().for_each(|row| pause_records.note_stored(&row.session_id)),
+            Err(e) => tracing::warn!(?e, "boot: the stored Pauses could not be read"),
+        }
         let bridge = Arc::clone(&server.bridge);
         let addr = server.local_addr;
         let meetings = Arc::new(crate::meeting::MeetingRegistry::new(paths.data_dir.clone()));
@@ -567,7 +574,7 @@ impl AppState {
             app_handle: std::sync::OnceLock::new(),
             fs_watcher: std::sync::OnceLock::new(),
             pending_reconcile: Mutex::new(HashSet::new()),
-            pause_records: Default::default(),
+            pause_records,
             staged_responses: Mutex::new(std::collections::HashMap::new()),
             staged_attempts: std::sync::Mutex::new(HashMap::new()),
             terminals: Arc::new(crate::core::TerminalRegistry::new()),
@@ -706,6 +713,23 @@ impl AppState {
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
         // So may a start the host decided on: what owed it is read again here.
         if let Some(recheck) = recheck { recheck().await?; }
+        // **A stored Pause holds a session that is not running** (#199): a
+        // view, a tray answer or a boot pass leaves it down, and a start on
+        // someone's behalf (a controller's, a condition's) is refused. Only a
+        // release — the user's Send, Resume, a controller's resume — starts
+        // it, and that release deleted the row before it came here. A row
+        // that cannot be read holds it too.
+        if !allow_paused_restart && !self.sessions.lock().await.get(session_id).is_some_and(|h| !h.is_stale()) {
+            if let Some(pause) = self.storage.pause_of(session_id).await? {
+                anyhow::ensure!(
+                    claim.is_none() && recheck.is_none(),
+                    "session {session_id} is paused (since {}); it starts on an explicit Resume, not on a start",
+                    pause.paused_at
+                );
+                tracing::info!(session_id, paused_at = %pause.paused_at, "a paused session stays down until Resume");
+                return Ok(());
+            }
+        }
         let mut retired_handle = None;
         {
             let mut sessions = self.sessions.lock().await;
@@ -766,6 +790,19 @@ impl AppState {
         // choke point every creation path shares, and this one was not: the
         // external driver's `open_session` (deleted 2026-08-17) never reached here.
         let mut handle = self.spawn_existing_for_start(session_id).await?;
+        // Belt and braces (#199): a start that came up while a Pause is
+        // stored — a release given up meanwhile put its row back — comes up
+        // paused, so nothing runs that the user has not released.
+        let seeded = match self.storage.pause_of(session_id).await {
+            Ok(row) => row.is_some(),
+            Err(e) => {
+                tracing::warn!(session_id, ?e, "the stored Pause could not be read at a start; the session comes up paused");
+                true
+            }
+        };
+        if seeded {
+            handle.activity.latch_pause();
+        }
         {
             let mut sessions = self.sessions.lock().await;
             // The spawn above ran outside the map lock (it takes seconds). A
@@ -780,6 +817,9 @@ impl AppState {
                 anyhow::bail!("session {session_id} closed while its agents were spawning");
             }
             sessions.insert(session_id.to_string(), handle);
+        }
+        if seeded {
+            self.bridge.notify_ring_pause(session_id).await;
         }
         // The path a RELAUNCH takes: this is where a session that was mid-stage
         // gets its message back.
@@ -805,9 +845,28 @@ impl AppState {
             }
         };
         for id in ids {
+            if self.stays_paused_at_boot(&id).await {
+                continue;
+            }
             match self.ensure_session_started(&id).await {
                 Ok(()) => tracing::info!(session_id = %id, "boot: respawned a session holding a temporary halt; its wake re-arms"),
                 Err(e) => tracing::warn!(session_id = %id, ?e, "boot: a session holding a temporary halt did not respawn"),
+            }
+        }
+    }
+
+    /// A boot pass leaves a session with a stored Pause down (#199): its
+    /// wake waits for Resume. A row that cannot be read leaves it down too.
+    async fn stays_paused_at_boot(&self, session_id: &str) -> bool {
+        match self.storage.pause_of(session_id).await {
+            Ok(None) => false,
+            Ok(Some(pause)) => {
+                tracing::info!(session_id, paused_at = %pause.paused_at, "boot: a paused session stays down until Resume; its wake waits");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(session_id, ?e, "boot: the stored Pause could not be read; the session stays down");
+                true
             }
         }
     }
@@ -836,6 +895,9 @@ impl AppState {
         // the recheck nothing owed, so it starts nothing.
         let conditions = if owed.iter().all(|(_, events)| *events) { Vec::new() } else { self.storage.ended_undelivered_condition_watches().await.unwrap_or_default() };
         for (id, events) in owed {
+            if self.stays_paused_at_boot(&id).await {
+                continue;
+            }
             let started = if events {
                 self.ensure_session_started(&id).await
             } else {
@@ -2250,10 +2312,34 @@ impl AppState {
         // without lowering the latch puts the row back.
         let mut release = self.pause_records.begin_release(&self.storage, session_id).await?;
         let result = self.broadcast_as_released(session_id, text, send, authored, claim, &mut release).await;
+        let given_up = !release.lowered() && release.deleted_a_row();
         if release.finish().await {
             self.say_pause_not_stored(session_id).await;
         }
+        // A release given up after a respawn left a running session with no
+        // latch while its Pause is stored again: latch it (#199).
+        if given_up {
+            self.relatch_stored_pause(session_id).await;
+        }
         result
+    }
+
+    /// Latch a live session whose Pause is stored but whose tracker does not
+    /// hold it, and tell the ring.
+    async fn relatch_stored_pause(&self, session_id: &str) {
+        let latched = {
+            let sessions = self.sessions.lock().await;
+            match sessions.get(session_id) {
+                Some(handle) if !handle.activity.is_paused() => {
+                    handle.activity.latch_pause();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if latched {
+            self.bridge.notify_ring_pause(session_id).await;
+        }
     }
 
     /// A Pause whose row could not be written or put back holds in memory
@@ -4623,6 +4709,79 @@ mod tests {
         .expect("the row is put back");
         assert_eq!(restored, before);
         assert!(activity.is_paused(), "the latch was never lowered");
+    }
+
+    /// #199: a session whose Pause is stored and that is not running (a
+    /// relaunch left it dormant) is not started by a view, a boot pass or a
+    /// temporary halt's wake; a start on someone's behalf is refused; only a
+    /// release starts it — and a start that comes up while a row is stored
+    /// comes up paused, its ring told.
+    #[tokio::test]
+    async fn a_stored_pause_keeps_a_dormant_session_down_until_a_release() {
+        let (state, storage, _tmp) = state_with_stub().await;
+        let bridge = Arc::clone(&state.bridge);
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        state.set_session_starter(Arc::new({
+            let (starts, bridge) = (Arc::clone(&starts), Arc::clone(&bridge));
+            move |sid| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                let bridge = Arc::clone(&bridge);
+                Box::pin(async move { Ok(crate::core::session::stub_session_for_tests(&sid, &bridge).await.0) })
+            }
+        }));
+        // Dormant, with a stored Pause and an overdue temporary halt.
+        state.sessions.lock().await.remove("s1");
+        storage.record_pause("s1", &crate::storage::PausedBy::User, "at_rest").await.unwrap();
+        sqlx::query("UPDATE sessions SET halt_wake_at = '2026-12-01T00:00:00Z' WHERE id = 's1'")
+            .execute(storage.pool())
+            .await
+            .unwrap();
+        state.ensure_session_started("s1").await.unwrap();
+        state.respawn_temporarily_halted_sessions().await;
+        state.respawn_watching_controllers().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "nothing started");
+        assert!(!state.sessions.lock().await.contains_key("s1"));
+        let recheck = || -> futures::future::BoxFuture<'static, Result<()>> { Box::pin(async { Ok(()) }) };
+        let refused = state.ensure_session_started_rechecked("s1", &recheck).await.unwrap_err();
+        assert!(refused.to_string().contains("explicit Resume"), "{refused}");
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        // The condition pass's own check refuses it before anything is owed.
+        let held = state.bridge.dormant_start_still_owed(&storage, "s1", &[]).await.unwrap_err();
+        assert!(held.to_string().contains("paused (stored)"), "{held}");
+        // A release's start, with the row still there (one given up put it
+        // back): it comes up, and paused.
+        state.ensure_session_started_inner("s1", None, true, None).await.unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let activity = Arc::clone(&state.sessions.lock().await["s1"].activity);
+        assert!(activity.is_paused(), "seeded from the stored Pause");
+        activity.set_paused(false);
+    }
+
+    /// #199: a Pause a previous run stored is one this run's release must
+    /// delete — `AppState::new` reads them.
+    #[tokio::test]
+    async fn a_pause_stored_by_a_previous_run_is_deleted_by_this_runs_release() {
+        let storage = Storage::memory().await.unwrap();
+        storage.create_session("s1", "t", None).await.unwrap();
+        storage.record_pause("s1", &crate::storage::PausedBy::User, "at_rest").await.unwrap();
+        assert_eq!(storage.carry_pauses_at_boot().await.unwrap(), 1);
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        let server = crate::signaling::start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState::new(crate::paths::Paths::for_data_dir(tmp.path().to_path_buf()), storage.clone(), server).await;
+        let release = state.pause_records.begin_release(&storage, "s1").await.unwrap();
+        assert!(release.deleted_a_row());
+        assert_eq!(storage.pause_of("s1").await.unwrap(), None);
+        drop(release); // never lowered: the row goes back
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while storage.pause_of("s1").await.unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("restored");
+        assert!(storage.pause_of("s1").await.unwrap().unwrap().carried, "restored as it was, carried");
     }
 
     /// #216 (EYES 39573ed7): a stale session whose runtime a Pause ended is

@@ -267,6 +267,14 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     let (core, storage_arc, bridge_arc, journal_ready): (Arc<CoreAppState>, Arc<Storage>, Arc<SignalingBridge>, tokio::sync::oneshot::Receiver<()>) =
         runtime.block_on(async {
             let storage = Storage::open(&paths.db_path).await?;
+            // A Pause the last run stored outlived it (#199): marked carried,
+            // its reading at rest, its session's turn record cleared — before
+            // anything can start a session or read who holds a turn.
+            match storage.carry_pauses_at_boot().await {
+                Ok(n) if n > 0 => tracing::info!(carried = n, "paused sessions stay paused across the relaunch"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(?e, "boot: the stored Pauses could not be carried; they still hold their sessions"),
+            }
             // Boot orphan sweep (2026-08-15): a restart over a mid-turn session
             // kills the turn without a stop — the box reopens bannerless and
             // the watchdog needs its whole grace to notice. Sessions whose
