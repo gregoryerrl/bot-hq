@@ -24,12 +24,16 @@ impl SignalingBridge {
         let mut snapshot = Vec::new();
         for to in std::iter::once(&request.requested_by).chain(request.also_wake.iter()) {
             let mut locked = wake::LockedDebt::get(record, to).await?;
-            let paused = core
+            let live = core
                 .sessions
                 .lock()
                 .await
                 .get(&to.session)
                 .is_some_and(|handle| handle.activity.is_paused());
+            // A stored Pause counts as well (#199): a dormant session the
+            // user paused before an earlier relaunch has no latch to read,
+            // and is paused after this restart all the same.
+            let paused = live || db.pause_of(&to.session).await?.is_some();
             locked.debt.paused_after = if paused {
                 Some(
                     sqlx::query_scalar(
@@ -118,6 +122,12 @@ impl SignalingBridge {
             locked.debt.notice_message_id = None;
             locked.debt.state = "owed".into();
             locked.save()?;
+        }
+        // A stored Pause holds the wake, whatever the snapshot said (#199):
+        // nothing is posted and nothing started; the Resume that deletes the
+        // row is what lets it through.
+        if db.pause_of(&to.session).await?.is_some() {
+            return Ok(false);
         }
         if let Some(after) = locked.debt.paused_after {
             let human_steer: bool = sqlx::query_scalar(

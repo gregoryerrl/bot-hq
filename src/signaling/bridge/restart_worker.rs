@@ -439,6 +439,12 @@ impl SignalingBridge {
                 "work resumed after main moved"
             );
             let pauses = self.snapshot_restart_pauses(&job.record).await?;
+            // The stored half of each recipient's Pause, read BEFORE the
+            // sessions lock: no database wait under it (#199).
+            let mut stored = std::collections::HashMap::new();
+            for (id, _) in &pauses {
+                stored.insert(id.clone(), db.pause_of(id).await?.is_some());
+            }
             self.authorize_control_effect(&job.claim).await?;
             ensure!(helpers.ready(attempt)?, "handover helpers lost before go");
             // The Pause button sets its latch under this same session lock.
@@ -450,10 +456,11 @@ impl SignalingBridge {
                 .context("restart runtime unavailable")?;
             let sessions = core.sessions.lock().await;
             ensure!(
-                pauses.iter().all(|(id, paused)| sessions
-                    .get(id)
-                    .is_some_and(|h| h.activity.is_paused())
-                    == *paused),
+                recipients_pause_unchanged(
+                    &pauses,
+                    |id| sessions.get(id).is_some_and(|h| h.activity.is_paused()),
+                    &stored,
+                ),
                 "a recipient's pause changed before go"
             );
             job.claim.check(self)?;
@@ -465,5 +472,38 @@ impl SignalingBridge {
         })
         .await
         .context("the handover deadline expired")?
+    }
+}
+
+/// The go check's comparison (#199): each recipient's Pause now — its live
+/// latch, or the stored row read just before the sessions lock — is what the
+/// snapshot recorded. A recipient whose stored reading is missing counts as
+/// unstored.
+fn recipients_pause_unchanged(
+    snapshot: &[(String, bool)],
+    latched: impl Fn(&str) -> bool,
+    stored: &std::collections::HashMap<String, bool>,
+) -> bool {
+    snapshot
+        .iter()
+        .all(|(id, paused)| (latched(id) || stored.get(id).copied().unwrap_or(false)) == *paused)
+}
+
+#[cfg(test)]
+mod pause_go_tests {
+    use super::recipients_pause_unchanged;
+
+    /// #199: a dormant recipient paused by its stored row alone reads as the
+    /// snapshot recorded it; a latch or a row that appeared or went since
+    /// does not.
+    #[test]
+    fn a_stored_pause_counts_at_the_go_check() {
+        let snapshot = vec![("dormant".to_string(), true), ("live".to_string(), false)];
+        let stored = |d: bool, l: bool| std::collections::HashMap::from([("dormant".to_string(), d), ("live".to_string(), l)]);
+        assert!(recipients_pause_unchanged(&snapshot, |_| false, &stored(true, false)));
+        assert!(!recipients_pause_unchanged(&snapshot, |_| false, &stored(false, false)), "its row went");
+        assert!(!recipients_pause_unchanged(&snapshot, |id| id == "live", &stored(true, false)), "a press on the live one");
+        assert!(!recipients_pause_unchanged(&snapshot, |_| false, &stored(true, true)), "a row for the live one");
+        assert!(recipients_pause_unchanged(&snapshot, |id| id == "dormant", &stored(false, false)), "latched instead of stored");
     }
 }

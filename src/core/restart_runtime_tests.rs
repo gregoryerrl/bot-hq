@@ -1207,3 +1207,64 @@ async fn a_temporary_halts_wake_is_dealt_by_the_ring_under_its_handoff() {
     assert_eq!(woke(&storage.messages_for_session("s1", None).await.unwrap()), 1, "once");
     f.end().await;
 }
+
+/// #199, C5: a recipient whose Pause is stored — here with no latch, as
+/// after a relaunch — gets no restart notice and no wake while the row
+/// stands, and gets the wake on Resume. The snapshot records the stored
+/// Pause; a Pause stored after the snapshot holds the wake too.
+#[tokio::test]
+async fn restart_wake_waits_for_a_stored_pause_and_comes_on_resume() {
+    for stored_first in [true, false] {
+        let mut f = driver_fixture(true).await;
+        let r = restart_wake_record(&f, f.rows[0].id).await;
+        let s = f.state.storage.clone();
+        let store = || async {
+            s.record_pause("s1", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+            s.carry_pauses_at_boot().await.unwrap();
+            f.state.pause_records.note_stored("s1");
+        };
+        if stored_first {
+            store().await;
+        }
+        let snapshot = f.state.bridge.snapshot_restart_pauses(&r).await.unwrap();
+        assert_eq!(snapshot, vec![("s1".to_string(), stored_first)], "the stored Pause counts");
+        if !stored_first {
+            store().await;
+        }
+        r.mark("window-passed", "").unwrap();
+        let mut done = std::collections::HashSet::new();
+        f.state.bridge.reconcile_restarts(&mut done).await.unwrap();
+        assert!(f.seats[0].input.try_recv().is_err(), "stored_first={stored_first}: no turn while paused");
+        let held = crate::restart::status::report(&f.state.paths.local_dir, Some(&r.id), None).unwrap();
+        assert_eq!(held["wake"][0]["state"], "owed");
+        assert!(held["wake"][0]["notice_message_id"].is_null(), "stored_first={stored_first}: nothing posted");
+        f.state.resume_session("s1").await.unwrap();
+        assert_eq!(s.pause_of("s1").await.unwrap(), None);
+        let woke = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                f.state.bridge.reconcile_restarts(&mut done).await.unwrap();
+                for seat in 0..2 {
+                    if let Ok(turn) = f.seats[seat].input.try_recv() {
+                        if seat == 0 && turn.message.content.contains(&r.id) {
+                            return;
+                        }
+                        // Any other turn (the Resume's own, the rotation's
+                        // next) ends as spoken, so the rotation reaches the
+                        // recipient, whose batch carries the notice.
+                        let epoch = {
+                            let sessions = f.state.sessions.lock().await;
+                            sessions["s1"].activity.set_busy_slug(&f.rows[seat].slug, false);
+                            sessions["s1"].participants[seat].turn_epoch.as_ref().unwrap().load(Ordering::Acquire)
+                        };
+                        let ending = crate::core::sequencer::TurnEnding::Spoke;
+                        f.ring.send(SequencerCommand::TurnComplete { participant_id: f.rows[seat].id, epoch, ending }).await.unwrap();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(woke.is_ok(), "stored_first={stored_first}: the wake came on Resume");
+        f.end().await;
+    }
+}
