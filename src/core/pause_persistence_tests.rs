@@ -510,6 +510,63 @@ async fn a_controllers_resume_of_a_carried_pause_works_in_one_call_and_keeps_its
     f.end().await;
 }
 
+/// #234 (EYES 303983d8): the release binds the controller's claim to the
+/// runtime ITS start inserted, at that runtime's Pause then. A newer Pause of
+/// that runtime, or another runtime put in its place, between the start and
+/// the claim's check is refused, and the stored Pause is put back.
+#[tokio::test]
+async fn a_controllers_resume_refuses_a_runtime_replaced_or_paused_after_its_start() {
+    for case in ["a newer Pause", "a replacement"] {
+        let f = driver_fixture(true).await;
+        let s = &f.state.storage;
+        s.create_session("target", "target", None).await.unwrap();
+        s.ensure_session_roster("target", 1).await.unwrap();
+        s.record_pause("target", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+        s.carry_pauses_at_boot().await.unwrap();
+        f.state.pause_records.note_stored("target");
+        let (ring_tx, ring_rx) = mpsc::channel(64);
+        let inputs: Inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        f.state.set_session_starter(Arc::new({
+            let (bridge, ring_tx, inputs) = (f.state.bridge.clone(), ring_tx.clone(), inputs.clone());
+            move |id| {
+                let (bridge, ring_tx, inputs) = (bridge.clone(), ring_tx.clone(), inputs.clone());
+                Box::pin(async move {
+                    let (handle, input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+                    inputs.lock().unwrap().push(input);
+                    bridge.register_session_activity(id.clone(), Arc::downgrade(&handle.activity)).await;
+                    bridge.register_session_sequencer(id, ring_tx).await;
+                    Ok(handle)
+                })
+            }
+        }));
+        let state = Arc::downgrade(&f.state);
+        let probe_inputs = inputs.clone();
+        let replace = case == "a replacement";
+        f.state.set_release_start_probe(Arc::new(move |started| {
+            let (state, inputs) = (state.clone(), probe_inputs.clone());
+            Box::pin(async move {
+                if !replace {
+                    started.latch_pause();
+                    return;
+                }
+                let state = state.upgrade().unwrap();
+                let (other, input) = crate::core::session::stub_session_for_tests("target", &state.bridge).await;
+                inputs.lock().unwrap().push(input);
+                state.bridge.register_session_activity("target".into(), Arc::downgrade(&other.activity)).await;
+                state.sessions.lock().await.insert("target".into(), other);
+            })
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let resumed = driver_rpc(&f.state, serde_json::json!({"action":"resume","session_id":"target"})).await;
+        let err = resumed.expect_err(case).to_string();
+        assert!(err.contains("target session was paused, cancelled or restarted"), "{case}: {err}");
+        assert!(s.pause_of("target").await.unwrap().is_some(), "{case}: the stored Pause is put back");
+        inputs.lock().unwrap().clear();
+        drop(ring_rx);
+        f.end().await;
+    }
+}
+
 /// #234: a spawn seeded from a stored Pause keeps the time the Pause was
 /// taken; the readers show that time, not the relaunch's.
 #[tokio::test]

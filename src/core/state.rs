@@ -333,6 +333,10 @@ pub struct AppState {
     spawn_gate: Mutex<()>,
     #[cfg(test)]
     session_starter: std::sync::Mutex<Option<Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, Result<SessionHandle>> + Send + Sync>>>,
+    /// Called with the runtime a release started, before its claim is
+    /// checked: a test's replacement or newer Pause in that window (#234).
+    #[cfg(test)]
+    release_start_probe: std::sync::Mutex<Option<Arc<dyn Fn(Arc<crate::core::ActivityTracker>) -> futures::future::BoxFuture<'static, ()> + Send + Sync>>>,
     lifecycle_locks: std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     /// Populated from Tauri's `setup()` once the AppHandle exists. The
     /// signaling MCP server starts BEFORE Tauri setup (see main.rs ordering), so
@@ -570,6 +574,8 @@ impl AppState {
             spawn_gate: Mutex::new(()),
             #[cfg(test)]
             session_starter: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            release_start_probe: std::sync::Mutex::new(None),
             lifecycle_locks: std::sync::Mutex::new(HashMap::new()),
             app_handle: std::sync::OnceLock::new(),
             fs_watcher: std::sync::OnceLock::new(),
@@ -650,7 +656,7 @@ impl AppState {
     /// Idempotent — safe to call repeatedly.
     /// Logs and returns Err if spawn fails, but does NOT poison the AppState.
     pub async fn ensure_session_started(&self, session_id: &str) -> Result<()> {
-        self.ensure_session_started_inner(session_id, None, false, false, None).await
+        self.ensure_session_started_inner(session_id, None, false, false, None).await.map(drop)
     }
 
     /// [`Self::ensure_session_started`] for a start the HOST decided on
@@ -659,7 +665,7 @@ impl AppState {
     /// what made the start owed — and may have changed while it queued (an
     /// unwatch, a revoked grant) — is read again before anything spawns.
     pub(crate) async fn ensure_session_started_rechecked(&self, session_id: &str, recheck: &(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)) -> Result<()> {
-        self.ensure_session_started_inner(session_id, None, false, false, Some(recheck)).await
+        self.ensure_session_started_inner(session_id, None, false, false, Some(recheck)).await.map(drop)
     }
 
     async fn spawn_existing_for_start(&self, session_id: &str, start_paused: bool) -> Result<SessionHandle> {
@@ -682,17 +688,22 @@ impl AppState {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_release_start_probe(&self, probe: Arc<dyn Fn(Arc<crate::core::ActivityTracker>) -> futures::future::BoxFuture<'static, ()> + Send + Sync>) {
+        *self.release_start_probe.lock().unwrap() = Some(probe);
+    }
+
+    #[cfg(test)]
     pub(crate) fn start_gate_is_held(&self) -> bool { self.spawn_gate.try_lock().is_err() }
 
     pub(crate) async fn ensure_session_started_controlled(&self, session_id: &str, claim: &crate::signaling::ControlClaim) -> Result<()> {
-        self.ensure_session_started_inner(session_id, Some(claim), false, false, None).await
+        self.ensure_session_started_inner(session_id, Some(claim), false, false, None).await.map(drop)
     }
 
     /// `start_paused`: the new runtime comes up with its Pause latched (the
     /// tracker and the ring, before either can act), for a release that
     /// starts the session it is about to release (#199) — the release lowers
     /// it. A stale handle that was paused passes its Pause on the same way.
-    async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool, start_paused: bool, recheck: Option<&(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)>) -> Result<()> {
+    async fn ensure_session_started_inner(&self, session_id: &str, claim: Option<&crate::signaling::ControlClaim>, allow_paused_restart: bool, start_paused: bool, recheck: Option<&(dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync)>) -> Result<Option<crate::signaling::StartedRuntime>> {
         let _admission = self.bridge.restart_barrier.admit()?;
         if let Some(claim) = claim { self.bridge.authorize_control_effect(claim).await?; }
         // Fast path: already running AND healthy. A handle whose supervisor has
@@ -701,14 +712,14 @@ impl AppState {
         // session recovers on the next interaction without an app restart.
         if let Some(handle) = self.sessions.lock().await.get(session_id) {
             if !handle.is_stale() {
-                return Ok(());
+                return Ok(None);
             }
             // #216 (EYES 39573ed7): a Pause ended a runtime it could not stop.
             // Nothing but Resume — or the user's Send, which resumes — starts
             // it again: a view, a tray answer or a host start leaves it down.
             if handle.activity.is_paused() && handle.activity.respawn_fenced() && !allow_paused_restart {
                 tracing::info!(session_id, "a runtime the Pause ended stays down until Resume");
-                return Ok(());
+                return Ok(None);
             }
         }
         // Slow path: take the spawn gate so concurrent callers serialize, then
@@ -736,7 +747,7 @@ impl AppState {
                     pause.paused_at
                 );
                 tracing::info!(session_id, paused_at = %pause.paused_at, "a paused session stays down until Resume");
-                return Ok(());
+                return Ok(None);
             }
         }
         let mut retired_handle = None;
@@ -754,10 +765,10 @@ impl AppState {
             }
             if let Some(handle) = sessions.get(session_id) {
                 if !handle.is_stale() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 if handle.activity.is_paused() && handle.activity.respawn_fenced() && !allow_paused_restart {
-                    return Ok(());
+                    return Ok(None);
                 }
                 // A start on someone's behalf — a controller's, or one the host decided
                 // for a condition's ending — never clears a Pause either.
@@ -805,6 +816,7 @@ impl AppState {
         // latch before the tracker is registered or the ring exists (#199,
         // `pause_record::seed_stored_pause`).
         let mut handle = self.spawn_existing_for_start(session_id, start_paused).await?;
+        let started;
         {
             let mut sessions = self.sessions.lock().await;
             // The spawn above ran outside the map lock (it takes seconds). A
@@ -818,12 +830,15 @@ impl AppState {
                 }
                 anyhow::bail!("session {session_id} closed while its agents were spawning");
             }
+            // The receipt is taken here, at the insert: only a start that put
+            // its own runtime in the map hands one back (#234).
+            started = crate::signaling::StartedRuntime::of(&handle.activity);
             sessions.insert(session_id.to_string(), handle);
         }
         // The path a RELAUNCH takes: this is where a session that was mid-stage
         // gets its message back.
         self.rehydrate_stage(session_id).await;
-        Ok(())
+        Ok(Some(started))
     }
 
     /// **A boot brings back every open session holding a TEMPORARY halt.** A
@@ -2440,13 +2455,14 @@ impl AppState {
         // check exists to prevent (round 10 recorded the trade-off; the cost is
         // that other AppState callers wait a few DB round-trips per user send).
         let mut attempts = 0u32;
-        // Whether THIS call started a session that had no runtime (a Pause
-        // carried across a relaunch): a controller's claim was then taken
-        // with no target tracker, and is checked against the one started.
-        let mut started_dormant = false;
+        // The receipt of the last start THIS call made (a Pause carried
+        // across a relaunch leaves no runtime): a controller's claim was then
+        // taken with no target tracker, and is checked against the runtime
+        // that start inserted, at its Pause then (#234) — never against one
+        // another caller started or a newer Pause.
+        let mut started = None;
         let sessions = loop {
             let sessions = self.sessions.lock().await;
-            let absent = !sessions.contains_key(session_id);
             let present_and_stale = match sessions.get(session_id) {
                 Some(h) => h.is_stale(),
                 // Absent → don't respawn here; error after the loop — unless
@@ -2476,19 +2492,25 @@ impl AppState {
                     );
                     // Started paused when this release lifts a stored Pause:
                     // nothing deals before the latch is lowered below.
-                    self.ensure_session_started_inner(session_id, claim, true, release.deleted_a_row(), None).await?;
-                    started_dormant |= absent;
+                    started = self.ensure_session_started_inner(session_id, claim, true, release.deleted_a_row(), None).await?;
+                    #[cfg(test)]
+                    {
+                        let probe = self.release_start_probe.lock().unwrap().clone();
+                        if let (Some(probe), Some(started)) = (probe, &started) {
+                            probe(Arc::clone(started.tracker())).await;
+                        }
+                    }
                 }
             }
         };
         let handle = sessions
             .get(session_id)
             .ok_or_else(|| anyhow::anyhow!("no live session {session_id}"))?;
-        match claim {
-            // #234: the tracker this call started is the claim's target.
-            Some(claim) if started_dormant => claim.with_started_target(&handle.activity)?.check(&self.bridge)?,
-            Some(claim) => claim.check(&self.bridge)?,
-            None => {}
+        match (claim, &started) {
+            // #234: the runtime this call started is the claim's target.
+            (Some(claim), Some(started)) => claim.with_started_target(started)?.check(&self.bridge)?,
+            (Some(claim), None) => claim.check(&self.bridge)?,
+            (None, _) => {}
         }
         // Clear the awaiting flag BEFORE posting the user's reply so the
         // activity state leaves `AwaitingUser`.
@@ -4834,14 +4856,17 @@ mod tests {
         let (state, storage, _tmp) = state_with_stub().await;
         let bridge = Arc::clone(&state.bridge);
         let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The stub's inputs are kept: a runtime whose input is gone is stale.
+        let inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
         state.set_session_starter(Arc::new({
-            let (starts, bridge) = (Arc::clone(&starts), Arc::clone(&bridge));
+            let (starts, bridge, inputs) = (Arc::clone(&starts), Arc::clone(&bridge), Arc::clone(&inputs));
             move |sid| {
                 starts.fetch_add(1, Ordering::SeqCst);
-                let bridge = Arc::clone(&bridge);
+                let (bridge, inputs) = (Arc::clone(&bridge), Arc::clone(&inputs));
                 Box::pin(async move {
                     // As the real spawn does, before anything can deal.
-                    let handle = crate::core::session::stub_session_for_tests(&sid, &bridge).await.0;
+                    let (handle, input) = crate::core::session::stub_session_for_tests(&sid, &bridge).await;
+                    inputs.lock().unwrap().push(input);
                     let storage = bridge.storage_handle().await.unwrap();
                     crate::core::pause_record::seed_stored_pause(&storage, &sid, &handle.activity, false).await;
                     Ok(handle)
@@ -4869,11 +4894,17 @@ mod tests {
         assert!(held.to_string().contains("paused (stored)"), "{held}");
         // A release's start, with the row still there (one given up put it
         // back): it comes up, and paused.
-        state.ensure_session_started_inner("s1", None, true, false, None).await.unwrap();
+        let started = state.ensure_session_started_inner("s1", None, true, false, None).await.unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         let activity = Arc::clone(&state.sessions.lock().await["s1"].activity);
         assert!(activity.is_paused(), "seeded from the stored Pause");
+        // Its receipt names the runtime it inserted (#234); a second start
+        // finds that runtime running and hands back none.
+        assert!(Arc::ptr_eq(started.expect("a receipt").tracker(), &activity));
+        assert!(state.ensure_session_started_inner("s1", None, true, false, None).await.unwrap().is_none());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
         activity.set_paused(false);
+        inputs.lock().unwrap().clear();
     }
 
     /// #199 (EYES, C3 review): the real spawn seeds a stored Pause BEFORE

@@ -20,6 +20,25 @@ pub(crate) struct ControlClaim {
     allow_target_paused: bool,
 }
 
+/// The receipt of a start that spawned a runtime and put it in the map
+/// (#234): the tracker inserted and its Pause generation at the insert. Only
+/// the insert makes one, so a start that found a runtime already running
+/// (another caller's) hands back none.
+pub(crate) struct StartedRuntime {
+    tracker: Arc<ActivityTracker>,
+    pause_generation: u64,
+}
+
+impl StartedRuntime {
+    pub(crate) fn of(tracker: &Arc<ActivityTracker>) -> Self {
+        Self { tracker: Arc::clone(tracker), pause_generation: tracker.pause_generation() }
+    }
+
+    pub(crate) fn tracker(&self) -> &Arc<ActivityTracker> {
+        &self.tracker
+    }
+}
+
 impl ControlClaim {
     /// The claim's own grant, rechecked on THIS connection once the writer
     /// lock is held: the role can be edited while a write waits for it.
@@ -29,18 +48,19 @@ impl ControlClaim {
         Ok(())
     }
 
-    /// The claim, expecting the target tracker a start made under it (#234):
-    /// a controller's release of a session with no runtime starts it, and
-    /// the tracker then registered is the one the claim acts on, at its
-    /// current Pause. Refused for a claim taken while the target ran — a
-    /// replaced runtime still fails [`check`](Self::check).
-    pub(crate) fn with_started_target(&self, tracker: &Arc<ActivityTracker>) -> Result<ControlClaim> {
+    /// The claim, bound to the runtime a start under it put in the map
+    /// (#234): a controller's release of a session with no runtime starts
+    /// it, and the claim then acts on THAT tracker at the Pause generation
+    /// it had when it was inserted — so a later replacement or a newer Pause
+    /// still fails [`check`](Self::check). Refused for a claim taken while
+    /// the target ran.
+    pub(crate) fn with_started_target(&self, started: &StartedRuntime) -> Result<ControlClaim> {
         anyhow::ensure!(
             self.target.is_none(),
             "target session was paused, cancelled or restarted; read its state before retrying"
         );
         let mut claim = self.clone();
-        claim.target = Some((Arc::clone(tracker), tracker.pause_generation()));
+        claim.target = Some((Arc::clone(&started.tracker), started.pause_generation));
         Ok(claim)
     }
 
