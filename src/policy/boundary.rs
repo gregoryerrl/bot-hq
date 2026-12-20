@@ -297,8 +297,8 @@ fn sh_quote(text: &str) -> String {
 /// out of values; the loop is the same in zsh and bash. Errors are silent so
 /// that no Bash command is cluttered: with no program to ask, nothing is
 /// unset. `sandboxed` adds `--sandboxed` to the question
-/// ([`private_env_names_output`]): only the step [`mark_scrub_sandboxed`]
-/// marked writes it.
+/// ([`private_env_names_output`]): only the step [`env_scrub_group`] built
+/// for a sandboxed participant writes it.
 pub fn env_file_line(exe: &Path, data_dir: &Path, sandboxed: bool) -> String {
     format!(
         "for __bhq_private in $({} policy-check private-env-names --data-dir {}{} 2>/dev/null); do unset \"$__bhq_private\"; done; unset __bhq_private\n",
@@ -312,39 +312,26 @@ pub fn env_file_line(exe: &Path, data_dir: &Path, sandboxed: bool) -> String {
 /// Claude Code's sandbox (feedback #235, EYES `fa805012`).
 const SANDBOXED_FLAG: &str = " --sandboxed";
 
-/// What every scrub step's command holds (see [`env_scrub_group`]).
-const SCRUB_STEP: &str = " policy-check private-env-file --data-dir ";
-
-/// Mark the `SessionStart` scrub step of `settings` (put there by
-/// [`merge_into`] with [`env_scrub_group`]) as a sandboxed participant's: its
-/// command gains `--sandboxed`, so the line it arms keeps the sandbox
-/// runtime's own proxy ([`private_env_names_in_command`]). Called only by
-/// `sandbox_settings::apply`, for a participant bot-hq starts in the sandbox;
-/// every other participant's step stays unmarked and its scrub unchanged.
-/// Returns how many steps it marked (a step already marked is left as it is).
-pub fn mark_scrub_sandboxed(settings: &mut Map<String, Value>) -> usize {
-    let Some(groups) = settings.get_mut("hooks").and_then(|h| h.get_mut("SessionStart")).and_then(Value::as_array_mut) else {
-        return 0;
-    };
-    let mut marked = 0;
-    for hook in groups.iter_mut().filter_map(|g| g.get_mut("hooks")).filter_map(Value::as_array_mut).flatten() {
-        let Some(command) = hook.get("command").and_then(Value::as_str) else { continue };
-        if command.contains(SCRUB_STEP) && !command.ends_with(SANDBOXED_FLAG) {
-            hook["command"] = Value::String(format!("{command}{SANDBOXED_FLAG}"));
-            marked += 1;
-        }
-    }
-    marked
-}
-
 /// The `SessionStart` hook group (no matcher: startup, resume, clear and
 /// compact) that appends [`env_file_line`] to `$CLAUDE_ENV_FILE`. Both paths
 /// are single-quoted words (EYES `ba566b12`): inside double quotes a `$`, a
 /// backquote or a `"` in a path would be expanded or end the word, and the
 /// step would run another program, or none, with nothing said. The native
 /// task's turn-end hook is quoted the same way (`native::launch`).
-pub fn env_scrub_group(exe: &Path, data_dir: &Path) -> Value {
-    let command = format!("{}{SCRUB_STEP}{}", sh_quote(&exe.to_string_lossy()), sh_quote(&data_dir.to_string_lossy()));
+///
+/// `sandboxed`: the participant is started in Claude Code's sandbox (the
+/// spawn's or the run's own prepared sandbox, decided where the settings are
+/// built), and its step carries `--sandboxed`, so the line it arms keeps the
+/// sandbox runtime's own proxy ([`private_env_names_in_command`], #235). Set
+/// here, on the step bot-hq builds, never by rewriting settings afterwards
+/// (EYES `4872bc03`: a hook of the user's is never touched).
+pub fn env_scrub_group(exe: &Path, data_dir: &Path, sandboxed: bool) -> Value {
+    let command = format!(
+        "{} policy-check private-env-file --data-dir {}{}",
+        sh_quote(&exe.to_string_lossy()),
+        sh_quote(&data_dir.to_string_lossy()),
+        if sandboxed { SANDBOXED_FLAG } else { "" },
+    );
     json!({ "hooks": [{ "type": "command", "command": command }] })
 }
 
@@ -695,7 +682,7 @@ mod tests {
             env_file_line(Path::new("/Apps/bot-hq"), Path::new("/Users/u/.bot-hq"), true),
             "for __bhq_private in $('/Apps/bot-hq' policy-check private-env-names --data-dir '/Users/u/.bot-hq' --sandboxed 2>/dev/null); do unset \"$__bhq_private\"; done; unset __bhq_private\n"
         );
-        let group = env_scrub_group(Path::new("/Apps/bot-hq"), Path::new("/Users/u/.bot-hq"));
+        let group = env_scrub_group(Path::new("/Apps/bot-hq"), Path::new("/Users/u/.bot-hq"), false);
         assert!(group.get("matcher").is_none(), "every source: startup, resume, clear, compact");
         assert_eq!(group["hooks"][0]["command"], "'/Apps/bot-hq' policy-check private-env-file --data-dir '/Users/u/.bot-hq'");
     }
@@ -865,23 +852,21 @@ mod tests {
         }
     }
 
-    /// EYES `fa805012`: the scrub step bot-hq adds is unmarked; marking it is
-    /// what a sandboxed participant's settings get, once; another hook is
-    /// left alone; settings with no step mark nothing.
+    /// EYES `fa805012`, `4872bc03`: the scrub step bot-hq builds carries
+    /// `--sandboxed` only when it is built for a sandboxed participant; a
+    /// hook of the user's that merely holds the same words is kept as it is.
     #[test]
-    fn only_the_marked_scrub_step_asks_for_the_sandboxed_names() {
+    fn only_the_step_built_for_a_sandboxed_participant_asks_for_the_sandboxed_names() {
+        let (exe, data) = (Path::new("/Apps/bot-hq"), Path::new("/Users/u/.bot-hq"));
+        let step = |g: &Value| g["hooks"][0]["command"].as_str().unwrap().to_string();
+        assert_eq!(step(&env_scrub_group(exe, data, false)), "'/Apps/bot-hq' policy-check private-env-file --data-dir '/Users/u/.bot-hq'");
+        assert_eq!(step(&env_scrub_group(exe, data, true)), "'/Apps/bot-hq' policy-check private-env-file --data-dir '/Users/u/.bot-hq' --sandboxed");
+        let own = json!({ "hooks": [{ "type": "command", "command": "'/Apps/bot-hq' policy-check private-env-file --data-dir '/Users/u/.bot-hq'; echo mine" }] });
         let mut settings = Map::new();
-        assert_eq!(mark_scrub_sandboxed(&mut settings), 0);
-        let own = json!({ "matcher": "compact", "hooks": [{ "type": "command", "command": "echo hi" }] });
         settings.insert("hooks".into(), json!({ "SessionStart": [own.clone()] }));
-        assert_eq!(mark_scrub_sandboxed(&mut settings), 0);
-        merge_into(&mut settings, &[], Some(env_scrub_group(Path::new("/Apps/bot-hq"), Path::new("/Users/u/.bot-hq")))).unwrap();
-        let step = |s: &Map<String, Value>| s["hooks"]["SessionStart"][1]["hooks"][0]["command"].as_str().unwrap().to_string();
-        assert_eq!(step(&settings), "'/Apps/bot-hq' policy-check private-env-file --data-dir '/Users/u/.bot-hq'");
-        assert_eq!(mark_scrub_sandboxed(&mut settings), 1);
-        assert_eq!(step(&settings), "'/Apps/bot-hq' policy-check private-env-file --data-dir '/Users/u/.bot-hq' --sandboxed");
-        assert_eq!(mark_scrub_sandboxed(&mut settings), 0, "marked once");
-        assert_eq!(settings["hooks"]["SessionStart"][0], own);
+        merge_into(&mut settings, &[], Some(env_scrub_group(exe, data, true))).unwrap();
+        assert_eq!(settings["hooks"]["SessionStart"][0], own, "the user's hook is untouched");
+        assert!(step(&settings["hooks"]["SessionStart"][1]).ends_with(" --sandboxed"));
     }
 
     /// The line, sourced by a real shell, unsets what the program prints and
@@ -949,7 +934,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env_file = root.path().join("env file.sh");
-        let group = env_scrub_group(&exe, &data);
+        let group = env_scrub_group(&exe, &data, false);
         let hook = group["hooks"][0]["command"].as_str().unwrap();
         let ran = std::process::Command::new("/bin/sh").arg("-c").arg(hook).env("CLAUDE_ENV_FILE", &env_file).output().unwrap();
         assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));

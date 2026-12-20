@@ -2055,9 +2055,10 @@ runtime's authenticated proxy on loopback, which it finds in its
 environment (`http_proxy` and the like as `http://<user>:<password>@localhost:<port>`,
 `CLOUDSDK_PROXY_*`). C2a's env-file line keeps those variables
 (`boundary::private_env_names_in_command`, #235) only for a participant bot-hq
-started in the sandbox — `sandbox_settings::apply` marks its scrub step
-`--sandboxed` (`boundary::mark_scrub_sandboxed`), and every other step scrubs
-as before, whatever its environment holds — and only when `SANDBOX_RUNTIME`
+started in the sandbox — its scrub step is built with `--sandboxed`
+(`boundary::env_scrub_group`, where the spawn's or the run's settings are
+built; no other hook is rewritten), and every other step scrubs as before,
+whatever its environment holds — and only when `SANDBOX_RUNTIME`
 is set, the runtime's `CLOUDSDK_PROXY_USERNAME`, `_PASSWORD`, `_PORT` and a
 loopback `_ADDRESS` are all there, the name is one the runtime writes, and
 the value is a bare loopback proxy URL with that user and password (and, for

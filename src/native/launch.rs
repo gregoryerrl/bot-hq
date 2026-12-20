@@ -86,11 +86,13 @@ pub fn write_settings(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Pa
 /// user's own deny rules, and — with bot-hq's data folder known — the step
 /// that unsets private variables before each Bash command, after the user's
 /// own `SessionStart` groups. Written at a start and again before a wake, so
-/// a task started before the boundary gets it at its next wake.
-pub fn guarded_settings(local: Option<&Value>, exe: &Path, socket: &Path, run: i64, data_dir: Option<&Path>) -> Result<Value> {
+/// a task started before the boundary gets it at its next wake. `sandboxed`:
+/// the run's settings get its prepared sandbox next, and the step keeps the
+/// sandbox runtime's own proxy (#235).
+pub fn guarded_settings(local: Option<&Value>, exe: &Path, socket: &Path, run: i64, data_dir: Option<&Path>, sandboxed: bool) -> Result<Value> {
     let mut made = settings(local, exe, socket, run)?;
     let all = made.as_object_mut().context("launch settings must be an object")?;
-    if let Err(why) = crate::meeting::external::add_boundary(all, exe, data_dir) {
+    if let Err(why) = crate::meeting::external::add_boundary(all, exe, data_dir, sandboxed) {
         bail!("the local settings' {why}");
     }
     Ok(made)
@@ -103,7 +105,7 @@ pub fn guarded_settings(local: Option<&Value>, exe: &Path, socket: &Path, run: i
 #[allow(clippy::too_many_arguments)]
 pub fn write_settings_for_start(runs_dir: &Path, run: i64, local: Option<&Value>, exe: &Path, socket: &Path, data_dir: Option<&Path>, local_main: bool, selected_effort: Option<&str>, sandbox: Option<&crate::meeting::external::NativeSandbox>) -> Result<PathBuf> {
     use std::io::Write;
-    let mut made = guarded_settings(local, exe, socket, run, data_dir)?;
+    let mut made = guarded_settings(local, exe, socket, run, data_dir, sandbox.is_some())?;
     if let Some(sandbox) = sandbox {
         let all = made.as_object_mut().context("launch settings must be an object")?;
         if let Err(why) = crate::meeting::external::add_sandbox(all, sandbox) {
@@ -176,7 +178,7 @@ mod tests {
                 "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "their-check"}]}],
             },
         });
-        let made = guarded_settings(Some(&local), exe(), socket(), 4, Some(data())).unwrap();
+        let made = guarded_settings(Some(&local), exe(), socket(), 4, Some(data()), false).unwrap();
         let deny = made["permissions"]["deny"].as_array().unwrap();
         assert_eq!(deny[0], json!("Bash(curl:*)"), "{made}");
         for rule in ["Read(//**/.env)", "Read(~/.ssh/**)"] {
@@ -197,14 +199,14 @@ mod tests {
         assert_eq!(pre[1]["matcher"], json!("Bash"));
         assert!(pre[1]["hooks"][0]["command"].as_str().unwrap().contains("policy-check private-path --data-dir "), "{made}");
         // Made again from the same file (as before a wake): the same, nothing doubled.
-        assert_eq!(guarded_settings(Some(&local), exe(), socket(), 4, Some(data())).unwrap(), made);
+        assert_eq!(guarded_settings(Some(&local), exe(), socket(), 4, Some(data()), false).unwrap(), made);
         // No data folder known: the rules, and no step (it needs the folder).
-        let bare = guarded_settings(None, exe(), socket(), 4, None).unwrap();
+        let bare = guarded_settings(None, exe(), socket(), 4, None, false).unwrap();
         assert!(bare["permissions"]["deny"].as_array().unwrap().contains(&json!("Read(//**/.env)")));
         assert!(bare["hooks"].get("SessionStart").is_none(), "{bare}");
         assert!(bare["hooks"].get("PreToolUse").is_none(), "{bare}");
         for strange in [json!({"permissions": []}), json!({"permissions": {"deny": "x"}}), json!({"hooks": {"SessionStart": {}}}), json!({"hooks": {"PreToolUse": {}}})] {
-            let refused = guarded_settings(Some(&strange), exe(), socket(), 4, Some(data())).unwrap_err();
+            let refused = guarded_settings(Some(&strange), exe(), socket(), 4, Some(data()), false).unwrap_err();
             assert!(format!("{refused:#}").contains("the local settings'"), "{strange}: {refused:#}");
         }
     }
@@ -303,7 +305,7 @@ mod tests {
         let file = write_settings(&runs, 7, Some(&local), exe(), socket(), Some(data())).unwrap();
         assert_eq!(file, runs.join("7").join("settings.json"));
         let read: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(read, guarded_settings(Some(&local), exe(), socket(), 7, Some(data())).unwrap());
+        assert_eq!(read, guarded_settings(Some(&local), exe(), socket(), 7, Some(data()), false).unwrap());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -316,7 +318,7 @@ mod tests {
         let file_again = write_settings(&runs, 7, None, exe(), socket(), Some(data())).unwrap();
         assert_eq!(file_again, file);
         let read: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(read, guarded_settings(None, exe(), socket(), 7, Some(data())).unwrap());
+        assert_eq!(read, guarded_settings(None, exe(), socket(), 7, Some(data()), false).unwrap());
         // Nothing but the file is left in the run's folder.
         let names: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, ["settings.json"]);

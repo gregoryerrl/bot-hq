@@ -2288,7 +2288,9 @@ where
 fn apply_boundary(settings: &mut serde_json::Map<String, serde_json::Value>, cfg: &SpawnConfig, exe: Option<&std::path::Path>) {
     use crate::policy::boundary;
     let rules = boundary::read_deny_rules(Some(&cfg.data_dir));
-    let group = || exe.map(|exe| boundary::env_scrub_group(exe, &cfg.data_dir));
+    // A spawn with a prepared sandbox gets the step that keeps the sandbox
+    // runtime's own proxy (#235); [`apply_sandbox`] follows.
+    let group = || exe.map(|exe| boundary::env_scrub_group(exe, &cfg.data_dir, cfg.sandbox.is_some()));
     if let Err(why) = boundary::merge_into(settings, &rules, group()) {
         warn!(agent = %cfg.agent_name, %why, "the participant's settings: replaced by the boundary's deny rules");
         settings.remove("permissions");

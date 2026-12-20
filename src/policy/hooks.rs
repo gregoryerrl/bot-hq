@@ -79,7 +79,7 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
     let mut msg_file: Option<PathBuf> = None;
     let mut mcp_config: Option<PathBuf> = None;
     // The scrub step of a participant bot-hq started in Claude Code's sandbox
-    // (`boundary::mark_scrub_sandboxed`).
+    // (`boundary::env_scrub_group`'s `sandboxed`).
     let mut sandboxed = false;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 1;
