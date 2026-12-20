@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useTauriQuery, useTauriMutation, errorMessage } from "../hooks/useInvoke";
-import { pausedByLine, type StoredPause } from "../lib/pause";
+import { pausedByLine } from "../lib/pause";
 import { useTauriEvent } from "../hooks/useTauriEvent";
+import { useStoredPause } from "../hooks/useStoredPause";
 import { useHealthStore } from "../stores/health";
 import { useActivityStore } from "../stores/activity";
 import { HealthDot } from "../components/HealthDot";
@@ -395,16 +396,8 @@ export function SessionView() {
   const attention = useHealthStore((s) => s.attentionBySession[sessionId]);
   const agentContext = useContextStore((s) => s.bySession[sessionId]);
   const activity = useActivityStore((s) => s.bySession[sessionId]);
-  // #199: who took the Pause and when, read from its stored record while
-  // the session is paused; re-read at each Pause.
-  const { data: storedPause = null, refetch: refetchPause } = useTauriQuery<StoredPause | null>(
-    "get_session_pause",
-    { sessionId },
-    { enabled: activity === "paused" },
-  );
-  useEffect(() => {
-    if (activity === "paused") void refetchPause();
-  }, [activity, refetchPause]);
+  // #199: who took the Pause and when, from its stored record.
+  const storedPause = useStoredPause(sessionId, activity);
   // Per-agent busy flags for the chat-input turn-status line. Parallel to
   // `activity`; keyed by participant slug, rendered as ROLE · Model.
   const busy = useActivityStore((s) => s.busyBySession[sessionId]);

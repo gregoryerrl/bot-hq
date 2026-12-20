@@ -358,6 +358,13 @@ pub enum SignalingEvent {
     HaltsCleared {
         session_id: String,
     },
+    /// A session's Pause was written to its durable record (#199). The UI
+    /// re-reads `get_session_pause`: the window can hear the session become
+    /// paused before the row exists, and the bar's "by … at …" line comes
+    /// from the row.
+    PauseStored {
+        session_id: String,
+    },
     /// An agent's retry-supervisor liveness changed (B2: running / retrying /
     /// dead). The UI updates the per-agent health dot. `health` is the state
     /// string from `AgentHealth::as_str` — carried as a String so the signaling
@@ -2688,6 +2695,12 @@ impl SignalingBridge {
         let _ = self
             .event_tx
             .send(SignalingEvent::HaltsCleared { session_id });
+    }
+
+    /// Fire a `PauseStored` event once a session's Pause is in its durable
+    /// record (#199), so the window re-reads who took it. Fire-and-forget.
+    pub fn notify_pause_stored(&self, session_id: String) {
+        let _ = self.event_tx.send(SignalingEvent::PauseStored { session_id });
     }
 
     /// Fire a `SessionClosed` event after a session finished closing, so the UI

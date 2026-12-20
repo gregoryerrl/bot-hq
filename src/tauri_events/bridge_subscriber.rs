@@ -20,7 +20,7 @@ use crate::signaling::{SignalingBridge, SignalingEvent};
 use crate::storage::Storage;
 use crate::tauri_events::batch_emitter::BatchEmitter;
 use crate::tauri_events::types::{
-    AgentContextEvent, AgentHealthEvent, AwaitingUser, ChoiceResolvedEvent, DocChangedEvent, ParticipantChangedEvent,
+    AgentContextEvent, AgentHealthEvent, AwaitingUser, ChoiceResolvedEvent, DocChangedEvent, ParticipantChangedEvent, PauseStoredEvent,
     FindingsChangedEvent, GateUrgentEvent, PendingChoiceEvent, PhaseChangedEvent,
     SessionActivityEvent, SessionAttentionEvent, SessionClosedEvent, SESSION_HALT_CLEARED,
     SESSION_RESYNC, SESSION_STAGE_DELIVERED,
@@ -128,6 +128,13 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
             let payload = DocChangedEvent { session_id };
             emit_event(
                 DocChangedEvent::EVENT_NAME,
+                serde_json::to_value(&payload).unwrap_or(Value::Null),
+            );
+        }
+        SignalingEvent::PauseStored { session_id } => {
+            let payload = PauseStoredEvent { session_id };
+            emit_event(
+                PauseStoredEvent::EVENT_NAME,
                 serde_json::to_value(&payload).unwrap_or(Value::Null),
             );
         }
@@ -352,6 +359,22 @@ mod tests {
         let captured = captured_events.lock().unwrap();
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].0, DocChangedEvent::EVENT_NAME);
+        assert_eq!(captured[0].1["session_id"], "s1");
+    }
+
+    #[tokio::test]
+    async fn route_pause_stored_emits_typed_event() {
+        let storage = test_storage().await;
+        let captured_events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_cap = captured_events.clone();
+        let emitter = BatchEmitter::new(|_| {}, storage);
+        let ev = SignalingEvent::PauseStored { session_id: "s1".into() };
+        route(ev, &emitter, &move |name: &str, payload: Value| {
+            ev_cap.lock().unwrap().push((name.to_string(), payload));
+        });
+        let captured = captured_events.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, "session:pause_stored");
         assert_eq!(captured[0].1["session_id"], "s1");
     }
 

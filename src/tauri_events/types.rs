@@ -143,6 +143,18 @@ impl DocChangedEvent {
     pub const EVENT_NAME: &'static str = "session:doc_changed";
 }
 
+/// Emitted when a session's Pause is written to its durable record (#199),
+/// so the Paused bar re-reads who took it and when: the window can hear the
+/// session become paused before that row exists.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+pub struct PauseStoredEvent {
+    pub session_id: String,
+}
+
+impl PauseStoredEvent {
+    pub const EVENT_NAME: &'static str = "session:pause_stored";
+}
+
 /// Emitted when a session's EYES findings change (`eyes_flag` /
 /// `disposition_finding`), so the per-session findings banner refetches and the
 /// ⚠ count / escalation state stays live without a manual refresh.

@@ -148,6 +148,8 @@ export const RESYNC_KEYS = [
   "get_session_messages",
   "get_staged_response",
   "get_session",
+  // #199: a lost `session:pause_stored` would leave the Paused bar unattributed.
+  "get_session_pause",
 ] as const;
 
 /**
@@ -171,6 +173,15 @@ function GlobalEventSync() {
   const onTray = useCallback(() => invalidate(TRAY_KEYS), [invalidate]);
   const onPhase = useCallback(() => invalidate(PHASE_KEYS), [invalidate]);
   const onDoc = useCallback(() => invalidate(DOC_KEYS), [invalidate]);
+  // #199: the session's Pause is now in its record; the bar may have read
+  // "no row" when it heard the session pause (hooks/useStoredPause.ts).
+  const onPauseStored = useCallback(
+    (p: { session_id: string }) =>
+      void queryClient.invalidateQueries({
+        queryKey: ["get_session_pause", { sessionId: p.session_id }],
+      }),
+    [queryClient],
+  );
   const onCl = useCallback(() => invalidate(CL_KEYS), [invalidate]);
   const onProject = useCallback(() => invalidate(PROJECT_KEYS), [invalidate]);
   // `session:created` also fires for a REOPENED row (`AppState::reopen_session`),
@@ -335,6 +346,7 @@ function GlobalEventSync() {
   useTauriEvent("session:halt_cleared", onTray, [onTray]);
   useTauriEvent("session:phase_changed", onPhase, [onPhase]);
   useTauriEvent("session:doc_changed", onDoc, [onDoc]);
+  useTauriEvent("session:pause_stored", onPauseStored, [onPauseStored]);
   useTauriEvent("session:findings_changed", onFindings, [onFindings]);
   useTauriEvent("cl:changed", onCl, [onCl]);
   useTauriEvent("project:changed", onProject, [onProject]);

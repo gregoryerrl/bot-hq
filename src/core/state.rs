@@ -1276,10 +1276,13 @@ impl AppState {
                 },
                 None => crate::storage::PausedBy::User,
             };
-            if let crate::core::pause_record::RecordOutcome::Failed(_) =
-                self.pause_records.record(&self.storage, session_id, &stamp, &by).await
-            {
-                self.say_pause_not_stored(session_id).await;
+            match self.pause_records.record(&self.storage, session_id, &stamp, &by).await {
+                crate::core::pause_record::RecordOutcome::Failed(_) => self.say_pause_not_stored(session_id).await,
+                // The window may already have read "no row" (#199).
+                crate::core::pause_record::RecordOutcome::Recorded => {
+                    self.bridge.notify_pause_stored(session_id.to_string())
+                }
+                crate::core::pause_record::RecordOutcome::Superseded => {}
             }
         }
         if let Some(snap) = snapshot.as_ref() {

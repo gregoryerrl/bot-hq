@@ -217,6 +217,52 @@ describe("Providers — the slot-shaped runtime wire", () => {
     useTrayStaging.setState({ staged: {} });
   });
 
+  // #199 (EYES on C7): the window hears the session become paused before the
+  // Pause's row is written, so the bar's first read finds none. The backend's
+  // `session:pause_stored` re-reads it; without it the bar stays unattributed.
+  it("re-reads a stored Pause that was written after the paused event", async () => {
+    const { useStoredPause } = await import("./hooks/useStoredPause");
+    const row = {
+      session_id: "s1",
+      paused_at: "2026-12-20T00:00:00Z",
+      paused_by: "user",
+      turn_participant_id: null,
+      state: "at_rest",
+      carried: false,
+    };
+    let stored = false;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_session_pause") return stored ? row : null;
+      if (cmd === "get_session_runtime") return [];
+      return null;
+    });
+    function Bar() {
+      const activity = useActivityStore((s) => s.bySession.s1);
+      const pause = useStoredPause("s1", activity);
+      return <span data-testid="by">{pause ? pause.paused_by : "unattributed"}</span>;
+    }
+    const view = render(
+      <Providers>
+        <Bar />
+      </Providers>,
+    );
+    await waitFor(() => expect(handlers.has("session:pause_stored")).toBe(true));
+    emit("session:activity", { session_id: "s1", state: "paused", slot0_busy: false, slot1_busy: false });
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("get_session_pause", { sessionId: "s1" }),
+    );
+    expect(view.getByTestId("by").textContent).toBe("unattributed");
+
+    stored = true;
+    // Another session's row: nothing re-read here.
+    emit("session:pause_stored", { session_id: "s2" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(view.getByTestId("by").textContent).toBe("unattributed");
+    emit("session:pause_stored", { session_id: "s1" });
+    await waitFor(() => expect(view.getByTestId("by").textContent).toBe("user"));
+    useActivityStore.getState().clearSession("s1");
+  });
+
   it("subscribes the plugin registry events once, for the tab row and the manager alike (round 8)", async () => {
     // Shell and PluginManager each carried their own copies of these three
     // listeners; the global map is the one place, invalidating the one query

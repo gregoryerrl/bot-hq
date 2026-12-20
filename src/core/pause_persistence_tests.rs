@@ -3,6 +3,17 @@
 use super::*;
 use crate::core::Authored;
 
+/// Whether the bridge told the window that `s1`'s Pause is stored (#199).
+fn told_stored(events: &mut tokio::sync::broadcast::Receiver<crate::signaling::SignalingEvent>) -> bool {
+    let mut told = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(&ev, crate::signaling::SignalingEvent::PauseStored { session_id } if session_id == "s1") {
+            told = true;
+        }
+    }
+    told
+}
+
 async fn channel_says(f: &Fixture, needle: &str) -> bool {
     let rows: Vec<String> = sqlx::query_scalar("SELECT content FROM messages WHERE session_id = 's1'")
         .fetch_all(f.state.storage.pool())
@@ -18,8 +29,11 @@ async fn a_pause_is_stored_with_its_holder_and_a_resume_or_a_send_clears_it() {
     for release in ["resume", "send"] {
         let f = driver_fixture(true).await;
         f.state.storage.set_current_turn("s1", Some(f.rows[0].id)).await;
+        let mut events = f.state.bridge.subscribe();
         f.state.cancel_and_escalate("s1", crate::storage::now_utc()).await.unwrap();
         let row = f.state.storage.pause_of("s1").await.unwrap().expect("the Pause is stored");
+        // The window may have read "no row" when it heard the session pause.
+        assert!(told_stored(&mut events), "{release}: the window is told the row exists");
         assert_eq!(row.paused_by, crate::storage::PAUSED_BY_USER);
         assert_eq!(row.turn_participant_id, Some(f.rows[0].id));
         assert!(!row.carried);
@@ -58,10 +72,12 @@ async fn a_pause_that_cannot_be_stored_holds_and_says_so() {
         .execute(f.state.storage.pool())
         .await
         .unwrap();
+    let mut events = f.state.bridge.subscribe();
     f.state.cancel_and_escalate("s1", crate::storage::now_utc()).await.unwrap();
     let activity = f.state.sessions.lock().await["s1"].activity.clone();
     assert!(activity.is_paused());
     assert_eq!(f.state.storage.pause_of("s1").await.unwrap(), None);
+    assert!(!told_stored(&mut events), "no row, no stored event");
     assert!(channel_says(&f, "kept in memory only").await);
     activity.set_paused(false);
     f.end().await;

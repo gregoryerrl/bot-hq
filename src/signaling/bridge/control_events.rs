@@ -388,6 +388,9 @@ impl ControlEventJournal {
             | SignalingEvent::StagedDeliveryDue { .. }
             | SignalingEvent::HaltAcked { .. }
             | SignalingEvent::StrayTurn { .. }
+            // The window's re-read of who took a Pause; the Pause itself is
+            // journalled by its activity change.
+            | SignalingEvent::PauseStored { .. }
             | SignalingEvent::SessionCloseRequest { .. } => return,
         };
         self.insert(&storage, row).await;
@@ -937,6 +940,7 @@ mod tests {
             SignalingEvent::AgentContext { session_id: "t".into(), agent: "hands".into(), used_tokens: 1, context_window: 2 },
             SignalingEvent::SessionAttention { session_id: "t".into(), state: None },
             SignalingEvent::StageDelivered { session_id: "t".into() },
+            SignalingEvent::PauseStored { session_id: "t".into() },
             SignalingEvent::StagedDeliveryDue { session_id: "t".into(), finished: Default::default() },
             SignalingEvent::HaltAcked { session_id: "t".into(), agent: "hands".into(), incarnation: None, temporary: false },
             SignalingEvent::SessionCloseRequest { session_id: "t".into(), agent: "hands".into(), archive: false },
