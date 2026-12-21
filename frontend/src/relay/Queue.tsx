@@ -73,15 +73,28 @@ export function Queue() {
   const after = useRef<HTMLDivElement>(null);
 
   const wanted = params.get("card");
+  const wantedNow = useRef(wanted);
+  wantedNow.current = wanted;
   const selectedId = wanted ?? cards[0]?.choice_id ?? null;
   const selected = cards.find((c) => c.choice_id === selectedId) ?? null;
   const select = (id: string) => setParams({ card: id }, { replace: true });
 
+  // Opened with no card named (the top bar's link): pin the first card the
+  // user sees, so a refetch that puts a card ahead of it cannot swap it out
+  // under a typed reason or a stale confirmation.
+  const first = cards[0]?.choice_id;
+  useEffect(() => {
+    if (!wanted && first && reads.state === "ready") setParams({ card: first }, { replace: true });
+  }, [wanted, first, reads.state, setParams]);
+
   const onAnswered = (id: string) => {
     setAnswered((a) => [...a, id]);
-    // Pin the answered card as the selection: the next card is never
-    // selected for the user, so no key can act on it unseen.
-    setParams({ card: id }, { replace: true });
+    // The answered card stays the selection (pinned above), so the next card
+    // is never selected for the user. An answer that settles after the user
+    // picked another card leaves that newer selection alone.
+    // (A ref, not `setParams`' function form: that reads the params of the
+    // render the answer started in, which still name the answered card.)
+    if (!wantedNow.current) setParams({ card: id }, { replace: true });
   };
   const justAnswered = selectedId !== null && !selected && answered.includes(selectedId);
   useEffect(() => {
