@@ -1,0 +1,204 @@
+/*
+ * Relay — the second shell's look (Relay slice 1).
+ *
+ * Ported from the design source (Astra 6.3's candidate, dark version): its
+ * palette verbatim, renamed where a name was a fixture (project and sprite
+ * colours are numbered: projects take them in their listed order). Loaded
+ * only with the lazy Relay chunk, and every rule is scoped under `.relay`
+ * with `rl-` classes: no element or universal rule, so a classic page hosted
+ * inside Relay keeps its own look. System fonts only, no url(), no @import —
+ * `relayCss.test.ts` pins both, and that every colour value sits on the
+ * palette rule below.
+ */
+
+.relay {
+  color-scheme: dark;
+  --bg: #0e101b; --bg2: #151825; --surf: #1c2031; --surf2: #25293e; --surf3: #2b2e45;
+  --line: #353950; --line2: #444a64; --stroke: #a7afca;
+  --text: #f2f3ff; --ink: #fbfaff; --mute: #ced1e6; --dim: #b8bed8; --inverse: #100f20;
+  --grape: #c7bbff; --grape-hover: #dbd2ff; --selected: #2e274f; --accent-line: #a691ff;
+  --owner: #ffbb8e; --owner-dim: #39251f; --owner-hover: #402924;
+  --driver: #68ebdf; --driver-dim: #123133; --driver-hover: #143338;
+  --ok: #85efa7; --warn: #ffda72; --bad: #ffa7b1; --halt: #edafff; --info: #92d3ff;
+  --bad-dim: #3d202f; --halt-dim: #342443;
+  --p-1: #a694ff; --p-2: #ff8246; --p-3: #c2e65a; --p-4: #b7bfca;
+  --code: #e0c3ff;
+  --vista: #191934; --focus: #fff49e; --signal: #ff8293;
+  --shade: #060711; --shadow: #03041066; --deep-shadow: #02030db3; --scrim: #030410bf;
+  --glow: #85efa738; --clear: transparent;
+  /* The lookout, the valley and the radio sprites */
+  --sky: #141940; --dusk: #6963a9; --horizon: #db83a2; --cloud: #777cbd; --wisp: #aa95d0;
+  --moon: #d7ecff; --halo: #939ee2; --birds: #131332;
+  --far: #514e97; --far-light: #877aca; --mid: #383e7e; --mid-light: #565fa2;
+  --woods: #303567; --hill: #222958; --hill-light: #38457d; --pines: #191e45;
+  --near: #121735; --near-light: #262e59; --firs: #090e21;
+  --tower: #0c0d26; --paint: #f27561; --paint-shadow: #983e5d; --window: #ffda89;
+  --rim: #98a5cd; --visor: #0a1022; --glint: #e6f4ff; --eyes: #85fff4;
+  --shell-1: #b5a6ff; --shade-1: #7963cf; --light-1: #dfd5ff;
+  --shell-2: #ff9c68; --shade-2: #ce6154; --light-2: #ffdbad;
+  --shell-3: #60dab0; --shade-3: #2f9e88; --light-3: #ceffbe;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --r: 9px;
+  --top: 66px;
+}
+
+/* ---- frame ---- */
+.relay {
+  height: 100vh;
+  display: grid;
+  grid-template-rows: var(--top) minmax(0, 1fr);
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+.relay .rl-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(365px, 28vw, 460px);
+  min-height: 0;
+}
+.relay .rl-center,
+.relay .rl-radio {
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.relay .rl-radio { background: var(--bg2); border-left: 1px solid var(--line); }
+.relay .rl-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; }
+.relay .rl-hosted { min-height: 100%; }
+.relay .rl-icon { width: 17px; height: 17px; flex: none; }
+.relay .rl-sprite { width: 32px; height: 34px; flex: none; vertical-align: middle; }
+.relay [class*="rl-"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: 4px; }
+.relay .rl-sr { position: absolute; left: -9999px; }
+.relay .rl-alert { color: var(--bad); font-size: 12px; }
+
+/* ---- buttons ---- */
+.relay .rl-solid,
+.relay .rl-soft,
+.relay .rl-tool,
+.relay .rl-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-radius: 9px;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 580;
+  padding: 9px 13px;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.relay .rl-solid { background: var(--grape); color: var(--inverse); box-shadow: 0 2px var(--shade); }
+.relay .rl-solid:hover { background: var(--grape-hover); }
+.relay .rl-soft { background: var(--surf2); color: var(--ink); border: 1px solid var(--stroke); }
+.relay .rl-soft:hover { background: var(--surf3); }
+.relay .rl-tool { padding: 9px; min-width: 34px; color: var(--mute); }
+.relay .rl-tool[aria-pressed="true"] { color: var(--grape); }
+
+/* ---- top bar ---- */
+.relay .rl-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 22px;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--line);
+  box-shadow: 0 2px 6px var(--shadow);
+  z-index: 2;
+  overflow: hidden;
+}
+.relay .rl-logo { padding: 0; margin-right: 24px; font-size: 21px; font-weight: 800; letter-spacing: -1px; gap: 10px; }
+.relay .rl-top nav { display: flex; gap: 3px; color: var(--mute); }
+.relay .rl-nav { color: var(--mute); }
+.relay .rl-nav[aria-current="page"],
+.relay .rl-nav:hover,
+.relay .rl-tool:hover {
+  background: var(--selected);
+  color: var(--grape);
+}
+.relay .rl-nav b { padding: 1px 6px; border-radius: 6px; background: var(--owner-dim); color: var(--owner); font-size: 12px; }
+.relay .rl-topsp { flex: 1; }
+@media (max-width: 1250px) {
+  .relay .rl-top { padding: 0 12px; gap: 4px; }
+  .relay .rl-nav { padding: 9px; }
+  .relay .rl-logo { margin-right: 8px; }
+}
+
+/* ---- the vista ---- */
+.relay .rl-desk { max-width: 1340px; margin: auto; padding: 22px 26px 12px; }
+.relay .rl-vista {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 17px;
+  background: var(--vista);
+  box-shadow: 0 1px 2px var(--shadow);
+  padding: 22px 29px;
+}
+.relay .rl-valley { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; }
+.relay .rl-vtime { font: 650 12px var(--mono); color: var(--grape-hover); letter-spacing: 1px; }
+.relay .rl-vista h1 {
+  font-size: clamp(28px, 2.45vw, 42px);
+  font-weight: 760;
+  letter-spacing: -1.45px;
+  color: var(--ink);
+  line-height: 1.16;
+  margin: 7px 0 17px;
+}
+.relay .rl-vsub { color: var(--mute); font-size: 13px; margin: -10px 0 14px; }
+.relay .rl-vactions { display: flex; align-items: center; gap: 10px; min-height: 38px; }
+@media (max-height: 950px) {
+  .relay .rl-desk { padding: 18px 24px 6px; }
+  .relay .rl-vista { padding: 19px 26px; }
+}
+
+/* ---- ticker ---- */
+.relay .rl-ticker {
+  flex: none;
+  border-top: 1px solid var(--line);
+  background: var(--bg2);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 20px;
+  height: 34px;
+  font-size: 12px;
+  color: var(--mute);
+  overflow: hidden;
+}
+.relay .rl-ticker .rl-k { font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: nowrap; }
+.relay .rl-ticker .rl-s { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.relay .rl-ticker .rl-s.rl-new { animation: rl-ticker-in 0.4s ease-out; }
+.relay .rl-ticker .rl-r { margin-left: auto; color: var(--dim); white-space: nowrap; }
+
+/* ---- motion ---- */
+@keyframes rl-ticker-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes rl-ride { to { translate: -30px -2px; } }
+@keyframes rl-beacon { 50% { fill: var(--signal); } }
+@keyframes rl-listening { 50% { transform: translateY(-3px); } }
+.relay:not(.rl-calm) .rl-car { animation: rl-ride 14s ease-in-out infinite alternate; }
+.relay:not(.rl-calm) .rl-lamp { animation: rl-beacon 2s infinite; }
+/* Relay's own elements only: a hosted classic page keeps its own motion rules. */
+.relay.rl-calm [class*="rl-"],
+.relay.rl-calm [class*="rl-"]::before,
+.relay.rl-calm [class*="rl-"]::after {
+  animation-duration: 0.01s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01s !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .relay [class*="rl-"],
+  .relay [class*="rl-"]::before,
+  .relay [class*="rl-"]::after {
+    animation-duration: 0.01s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01s !important;
+  }
+}

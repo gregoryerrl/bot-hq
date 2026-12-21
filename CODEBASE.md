@@ -1061,6 +1061,15 @@ hosted, unchanged, under `/relay/classic`.
 | `frontend/src/relay/RelayErrorBoundary.tsx` | rollback layer 2(b): a plain, dependency-free "Back to the classic UI" when anything in Relay throws | S |
 | `frontend/src/relay/RelayApp.tsx` | Relay's frame and its page routes (default export, the lazy chunk; the hosted classic pages under `classic`); `useBackToClassic` (rollback layer 2(a)) | M |
 | `frontend/src/relay/ShellChoice.tsx` | the classic Settings page's one Relay control (Interface: Classic / Relay) | S |
+| `frontend/src/relay/relay.css` | Relay's look, loaded only with the lazy chunk: the design's dark palette on the `.relay` rule, every rule scoped `.relay … .rl-*` (a hosted classic page keeps its own look), system fonts, no `url()` — `relayCss.test.ts` pins all of that | M |
+| `frontend/src/relay/relayCss.ts` | the small CSS rule reader `relayCss.test.ts` checks `relay.css` with (as `lib/fonts.ts` serves `fonts.test.ts`) | S |
+| `frontend/src/relay/pixelArt.ts` | the valley and the radio sprites as pure, seeded shape data (same-colour cells folded into one path; paints are `var(--…)`), `projectTone` | S |
+| `frontend/src/relay/Pixels.tsx` | draws that data: `Valley`, `Sprite`, and the design's line `Icon` set | S |
+| `frontend/src/relay/TopBar.tsx` | the top bar: name, pages, the motion switch, the hosted classic Settings, "Back to the classic UI" | S |
+| `frontend/src/relay/Vista.tsx` | the landscape over the Desk with the real count of sessions waiting on the user | S |
+| `frontend/src/relay/useRelayData.ts` | Relay's reads, on the classic query keys so `Providers`' invalidations refresh them: `useNeeds` (tray + halts through `needsYouBySession`) | S |
+| `frontend/src/relay/tickerFeed.ts` | the ticker's in-memory store: the followed backend events (`TICKER_EVENTS`) since Relay opened, the last 200 kept | S |
+| `frontend/src/relay/Ticker.tsx` | `useTickerFeed` (subscribes the store while Relay is mounted) and the ticker line | S |
 
 **Seams.** `Router.tsx` builds its router from `appRoutes(routes)`;
 `Providers.tsx`'s `RESYNC_KEYS` carries `get_app_setting` so a missed
@@ -1069,7 +1078,10 @@ classic`, `src/signaling/bridge/application_admin.rs`) still returns the window.
 
 **Gotchas → pointers.** Relay keeps its palette in its own stylesheet; the
 frontend sweeps (`colorTokens`, `typeScale`, `buttonLook`, `overflow`) run over
-its `.ts/.tsx` like every other file.
+its `.ts/.tsx` like every other file, and Relay draws with `rl-` classes, not
+Tailwind utilities. `vite.config.ts` lets `relay.css` through to vitest (like
+`index.css`) so its test reads the real file. No two files here may differ only
+in case (`Ticker.tsx` beside a `ticker.ts` resolved to the wrong one on macOS).
 
 ---
 
