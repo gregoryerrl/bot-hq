@@ -29,17 +29,20 @@ const tray = (session_id: string, kind: string) => ({
 
 let pending: unknown[] = [];
 let halts: unknown[] = [];
+let openSessions: unknown[] = [];
+let queryClient: QueryClient;
 
 beforeEach(() => {
   useTicker.getState().reset();
   handlers.clear();
   pending = [];
   halts = [];
+  openSessions = [{ id: "s-one", title: "fix the parser" }];
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string) => {
     if (command === "list_pending_tray") return pending;
     if (command === "list_session_halts") return halts;
-    if (command === "list_sessions") return [{ id: "s-one", title: "fix the parser" }];
+    if (command === "list_sessions") return openSessions;
     if (command.startsWith("list_")) return [];
     return null;
   });
@@ -62,6 +65,7 @@ function renderRelay(path = "/relay") {
     { initialEntries: [path] },
   );
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient = qc;
   render(
     <QueryClientProvider client={qc}>
       <RouterProvider router={router} />
@@ -96,9 +100,22 @@ describe("the frame", () => {
     expect(await screen.findByText("No events since Relay opened")).toBeInTheDocument();
     await waitFor(() => expect(handlers.has("session:closed")).toBe(true));
     await screen.findByRole("heading", { name: "Nothing is waiting on you" });
+    // As in the app: the session leaves the open list, and the list refreshes.
+    openSessions = [];
     act(() => handlers.get("session:closed")!({ session_id: "s-one" }));
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_sessions"] }));
+    await waitFor(() => expect(mockInvoke.mock.calls.filter(([c]) => c === "list_sessions").length).toBeGreaterThan(1));
     expect(await screen.findByText("fix the parser · session closed")).toBeInTheDocument();
     expect(screen.getByText("1 event since Relay opened")).toBeInTheDocument();
+  });
+
+  it("does not call a withdrawn or superseded card answered", async () => {
+    renderRelay();
+    await waitFor(() => expect(handlers.has("session:choice_resolved")).toBe(true));
+    // The event carries no session and no outcome a withdrawal could be told by.
+    act(() => handlers.get("session:choice_resolved")!({ choice_id: "c-1", picked: "" }));
+    expect(await screen.findByText("a card left the queue")).toBeInTheDocument();
+    expect(screen.queryByText(/answered/)).toBeNull();
   });
 
   it("calms the motion on request", async () => {
