@@ -59,6 +59,7 @@ listed. `PINNED`/`UNPINNED` verdicts are as of HEAD `f8127b0` (2026-08-15); late
 | **M** Docs + repo hygiene | canonical docs, `docs/`, examples, packaging, deps | repo root, `docs/`, `examples/`, `packaging/`, `site/` | `CLAUDE.md` read order |
 | **N** Session meeting | the per-session voice meeting (slice 1): its state on disk, the work hold, the meeting's own Codex process and research tools | `src/meeting/`, `src/tauri_cmd/meeting.rs` | ARCHITECTURE §Session meeting; plan of s-fcf14763 |
 | **O** Native tasks | the per-project planner over Claude Code's own background sessions, behind an import border, with the task tools a classic session's controller holds (the project Driver of slice 2 was removed on 2026-12-02) | `src/native/`, `src/tauri_cmd/native.rs`, FE `Projects`/`ProjectPlanner`/`TaskPage` | ARCHITECTURE §Native tasks; `docs/plans/2026-11-10-native-tasks-and-driver.md` |
+| **P** FE — Relay shell | the second interface shell (Relay, slice 1 of the UI rebuild): the `ui_shell` gate and its rollback, the desk, queue and Driver radio over the real backend | `frontend/src/relay/` | ARCHITECTURE §Tauri + React UI → "Two shells"; CL `ui-rebuild/brief.md` |
 
 Cross-cutting traces (the paths a request actually takes) are in §13; the seams
 table is §14.
@@ -1041,6 +1042,34 @@ name are the short list in the border test.
 **Tests pin.** The border: every `crate::` path under `src/native/`, and the detector itself (`tests/native_border_test.rs`). The database: created twice without change, a file at another schema version refused and left byte for byte, one whole file left by `close`, a change that reads first not turned away by a write in between (`db.rs`); no plain transaction outside the tests but the two that only read and the schema's own (`tests/native_border_test.rs`). Task files: every byte kept, a renamed file still its task, a number carried twice held by neither (`taskfile.rs`, `tests/native_tasks_test.rs`); a save over a stale copy refused, the boundaries file never written, credential and hidden files neither read nor listed (`tests/native_library_test.rs`). The `claude` commands: the prompt after `--`, the kept variables, the recorded replies, a command over its limit killed alone (`claude_cli.rs`). The list: unreadable is unknown, "no process" only for the stopped row, an entry that could contradict takes it away (`registry.rs`). The runner: one operation on a task at a time, written down first; every refusal of a start; a lost launch reply found by the run's name; a wake only on "no process"; nothing repeated while an operation is unsettled; a stop, removal, "deliver now" and release refused to an asker without the user's powers; a request that names a run held to that run, also after waiting (`runner.rs`). Follow-ups: one durable claim per offer, the oldest waiting message first, none while held, attached or unsettled; a claim back to the queue only on the hook's "not printed", once (`followups.rs`), or for a wake that was never run or was refused as not trusted (`runner.rs`); the built binary's hook arm prints a follow-up and reports it, prints nothing when there is no app, and is never the GUI (`tests/native_hook_test.rs`); a write that fails is reported as not known, never as not printed (`hook.rs`). Receipts: by the row's shape and date, never by its words (`transcript.rs`). The watcher: what cannot be read or told is written down as not known with why, and the last sighting alive is kept apart; a message called uncertain only late, from a reading begun anew, or when its record could not be read for the whole wait; copies written down and left alone (`watch.rs`). Views: only the newest closes; a client that ends by itself; a stop ends the view first (`view.rs`); a command terminal never under a session's key and without the session variable (`core/terminal.rs`). The area's life: the start counted, commands let in only while up, one ending within its deadline, the order of building and ending, a start that the app's closing overtakes (`handle.rs`, `area.rs`). The window: view logic and which buttons show (`nativeTasks.test.ts`), each screen against a stand-in backend. The task tools: the exact list, a revision only over the read it names, text made safe before it is cut, another project's task refused like one that is not there, the runner's refusals passed on (`tools.rs`, `tests/native_task_tools_test.rs`). Task files: a revision of a task's file over what was read, every other byte kept (`tests/native_tasks_test.rs`). **Not pinned:** anything through the real window, the real `claude`, the real icon or a real quit (stand-ins everywhere; checks on an isolated copy before the check-in); the `main.rs` call sites of #34 and #36.
 
 **Recipes.** *Something new the user can do to a task:* the rule in `runner.rs` (or `tasks.rs`), a method of `Native` in `area.rs`, a `native_*` command in `tauri_cmd/native.rs` (let in by `admit`, bound to `Actor::User`), its line in `collect_commands!`, then `nativeTasks.ts` (`actionsFor` decides which button shows) and the screen. *A new `claude` command or reply:* only in `claude_cli.rs` (the argv builder, the reader of what it prints, the `ClaudeCli` trait and the tests' stand-in). *A new table or column:* `db.rs`; once a build with the area has run on real data, a new `user_version` with its own step, never a change in place. *A crate path the area does not name yet:* the list in `tests/native_border_test.rs` is the decision, not a formality: a new entry is a new join, and gets a §14 row.
+
+---
+
+## P. Frontend — Relay shell — `frontend/src/relay/`
+
+**What it does.** The second shell of the same frontend package, chosen by the
+`ui_shell` application setting (`classic` | `relay`; unset, unknown or an
+unreadable read is `classic`). The classic route table is untouched; the shell
+gate wraps both shells, Relay lives under `/relay`, and the classic pages are
+hosted, unchanged, under `/relay/classic`.
+
+| path | role | size |
+|---|---|---|
+| `frontend/src/relay/shellSetting.ts` | the setting key, `parseUiShell`, `setUiShell`, and `gateTarget` — the pure classic⇄relay path mapping (search and hash kept; the `bhqPlainClassic` state marker lets a plain classic route through) | S |
+| `frontend/src/relay/ShellGate.tsx` | the one boot-time branch: reads `get_app_setting ui_shell`, redirects to the other shell's twin with the navigation state, renders nothing until the first read | S |
+| `frontend/src/relay/relayRoutes.tsx` | `appRoutes(classic)`: the gate over the classic table and the `/relay` subtree (Relay's own pages + the hosted classic pages) | S |
+| `frontend/src/relay/RelayErrorBoundary.tsx` | rollback layer 2(b): a plain, dependency-free "Back to the classic UI" when anything in Relay throws | S |
+| `frontend/src/relay/RelayApp.tsx` | Relay's frame; `useBackToClassic` (rollback layer 2(a)) | M |
+| `frontend/src/relay/ShellChoice.tsx` | the classic Settings page's one Relay control (Interface: Classic / Relay) | S |
+
+**Seams.** `Router.tsx` builds its router from `appRoutes(routes)`;
+`Providers.tsx`'s `RESYNC_KEYS` carries `get_app_setting` so a missed
+`configuration:changed` (a controller's `app_control admin set_setting ui_shell
+classic`, `src/signaling/bridge/application_admin.rs`) still returns the window.
+
+**Gotchas → pointers.** Relay keeps its palette in its own stylesheet; the
+frontend sweeps (`colorTokens`, `typeScale`, `buttonLook`, `overflow`) run over
+its `.ts/.tsx` like every other file.
 
 ---
 

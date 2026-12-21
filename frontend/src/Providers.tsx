@@ -150,6 +150,9 @@ export const RESYNC_KEYS = [
   "get_session",
   // #199: a lost `session:pause_stored` would leave the Paused bar unattributed.
   "get_session_pause",
+  // Relay slice 1: the `ui_shell` read. A lost `configuration:changed` (a
+  // controller's rollback to `classic`) must not leave the window in Relay.
+  "get_app_setting",
 ] as const;
 
 /**

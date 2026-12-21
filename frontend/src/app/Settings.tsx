@@ -37,6 +37,7 @@ import { Skeleton } from "../components/ui/Skeleton";
 import { fieldClass } from "../components/ui/field";
 import { Chip } from "../components/ui/Chip";
 import { SettingsPage } from "../components/ui/SettingsPage";
+import { ShellChoice } from "../relay/ShellChoice";
 
 type SettingsSubTab =
   | "roles"
@@ -320,6 +321,7 @@ function GlobalPolicyPanel() {
         </p>
       )}
       <SessionDefaults />
+      <ShellChoice />
     </SettingsPage>
   );
 }

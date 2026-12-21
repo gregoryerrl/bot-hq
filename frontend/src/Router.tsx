@@ -9,6 +9,7 @@ import { PluginPanel } from "./app/PluginPanel";
 import { ProjectPlanner } from "./app/ProjectPlanner";
 import { Projects } from "./app/Projects";
 import { TaskPage } from "./app/TaskPage";
+import { appRoutes } from "./relay/relayRoutes";
 
 /** The route table: the shell, and the screen each path under it leads to. */
 export const routes: RouteObject[] = [
@@ -31,7 +32,9 @@ export const routes: RouteObject[] = [
   },
 ];
 
-const router = createBrowserRouter(routes);
+// The shell gate over both shells (Relay slice 1): `routes` above is the
+// classic table, unchanged; `appRoutes` adds the `ui_shell` branch and Relay.
+const router = createBrowserRouter(appRoutes(routes));
 
 export function Router() {
   return <RouterProvider router={router} />;
