@@ -379,6 +379,71 @@
 .relay .rl-receipt small { color: var(--dim); font-size: 12px; }
 .relay .rl-receipt span { color: var(--mute); font-size: 12.5px; }
 
+/* ---- the Driver radio ---- */
+.relay .rl-standing { flex: none; max-height: 54%; overflow: auto; padding: 19px 17px 4px; }
+.relay .rl-radiotitle { display: flex; align-items: center; gap: 8px; margin: 0 3px 15px; font-size: 18px; font-weight: 700; letter-spacing: -0.55px; color: var(--ink); }
+.relay .rl-radiotitle .rl-icon { color: var(--grape); width: 20px; height: 20px; }
+.relay .rl-station { position: relative; margin-bottom: 9px; padding: 11px 12px 8px; border: 1px solid var(--line); border-radius: 13px; }
+.relay .rl-station.rl-tunedst { background: var(--selected); border-color: var(--accent-line); box-shadow: 0 0 0 1px var(--accent-line); }
+.relay .rl-station.rl-busy { box-shadow: 0 0 0 1px var(--driver); }
+.relay:not(.rl-calm) .rl-station.rl-busy .rl-sprite { animation: rl-listening 1.25s infinite; }
+.relay .rl-tune { display: flex; align-items: center; gap: 12px; width: 100%; padding: 0; text-align: left; color: inherit; background: none; border: 0; cursor: pointer; }
+.relay .rl-tune .rl-sprite { width: 36px; height: 38px; }
+.relay .rl-tune span { min-width: 0; flex: 1; }
+.relay .rl-tune strong { display: block; font-size: 14px; font-weight: 690; letter-spacing: -0.3px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.relay .rl-tune small { display: block; margin-top: 2px; font-size: 12px; color: var(--mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.relay .rl-st-halted .rl-tune small { color: var(--halt); }
+.relay .rl-st-paused .rl-tune small,
+.relay .rl-st-waking .rl-tune small { color: var(--warn); }
+.relay .rl-tune:hover strong,
+.relay .rl-counts button:hover { text-decoration: underline; }
+.relay .rl-counts { display: flex; justify-content: space-between; gap: 3px; margin: 7px 0 0 48px; }
+.relay .rl-counts button { padding: 0; font-size: 11.5px; color: var(--mute); background: none; border: 0; cursor: pointer; }
+.relay .rl-counts button:first-child { color: var(--owner); }
+.relay .rl-counts b { font-weight: 700; }
+.relay .rl-nodriver { margin: 0 3px 9px; font-size: 11.5px; color: var(--dim); }
+.relay .rl-tuned { flex: 1; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.relay .rl-tunedtitle { display: flex; align-items: baseline; gap: 8px; padding: 15px 19px 5px; min-width: 0; }
+.relay .rl-tunedtitle b { font-size: 14px; letter-spacing: -0.3px; color: var(--ink); white-space: nowrap; }
+.relay .rl-tunedtitle small { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.relay .rl-rtabs { display: flex; padding: 0 13px; border-bottom: 1px solid var(--line); }
+.relay .rl-rtabs button { flex: 1; padding: 9px 2px; font-size: 11.5px; font-weight: 550; color: var(--mute); background: none; border: 0; border-bottom: 2px solid var(--clear); cursor: pointer; }
+.relay .rl-rtabs button[aria-selected="true"],
+.relay .rl-rtabs button:hover { color: var(--grape); border-color: var(--grape); }
+.relay .rl-rscroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.relay .rl-rscroll .rl-empty { padding: 16px 19px; }
+.relay .rl-rscroll .rl-alert { padding: 12px 19px; }
+.relay .rl-airchat { padding: 4px 18px 8px; }
+.relay .rl-earlier { margin: 8px 0; font-size: 12px; color: var(--dim); }
+.relay .rl-earlier a,
+.relay .rl-outbox a,
+.relay .rl-alert a { color: var(--info); }
+.relay .rl-msg { padding: 7px 0; font-size: 13px; overflow-wrap: anywhere; }
+.relay .rl-msg small { display: block; padding: 0 4px 4px; color: var(--dim); font-size: 11.5px; }
+.relay .rl-msg small b { color: var(--driver); }
+.relay .rl-msg p { margin: 0; padding: 10px 13px; border-radius: 3px 12px 12px 12px; background: var(--driver-dim); color: var(--text); line-height: 1.48; white-space: pre-wrap; }
+.relay .rl-msg.rl-mine { margin-left: 26px; }
+.relay .rl-msg.rl-mine small b { color: var(--owner); }
+.relay .rl-msg.rl-mine p { background: var(--owner-dim); border-radius: 12px 3px 12px 12px; }
+.relay .rl-outbox { flex: none; padding: 10px 17px 14px; box-shadow: 0 -4px 13px var(--shadow); }
+.relay .rl-compose { display: flex; gap: 8px; }
+.relay .rl-outbox small { display: block; margin-top: 9px; color: var(--dim); font-size: 11.5px; }
+.relay .rl-outbox .rl-alert { margin: 8px 0 0; }
+.relay .rl-record { margin: 12px 16px 4px; padding: 11px 13px; border-radius: 10px; background: var(--halt-dim); }
+.relay .rl-record h3 { margin: 0 0 4px; font-size: 13px; font-weight: 650; color: var(--halt); }
+.relay .rl-record small { display: block; color: var(--dim); font-size: 11.5px; }
+.relay .rl-record p { margin: 6px 0 0; color: var(--text); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.relay .rl-sect { margin: 0; padding: 14px 19px 6px; font-size: 11px; font-weight: 700; letter-spacing: 0.6px; text-transform: uppercase; color: var(--dim); }
+.relay .rl-rcard { display: block; width: 100%; padding: 13px 19px; text-align: left; font-size: 14px; color: var(--ink); background: none; border: 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+.relay .rl-rcard:hover { background: var(--surf2); }
+.relay .rl-rcard small { display: block; font-size: 12px; color: var(--dim); }
+.relay .rl-rcard span { display: block; margin-top: 6px; font-size: 12px; color: var(--driver); }
+@media (max-height: 800px) {
+  .relay .rl-station { padding-block: 6px; }
+  .relay .rl-standing { padding-top: 10px; }
+  .relay .rl-radiotitle { margin-bottom: 8px; }
+}
+
 /* ---- ticker ---- */
 .relay .rl-ticker {
   flex: none;

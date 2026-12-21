@@ -5,6 +5,7 @@ import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
 import { Desk } from "./Desk";
 import { Queue } from "./Queue";
+import { Radio } from "./Radio";
 import "./relay.css";
 import { UI_SHELL_QUERY_KEY, setUiShell } from "./shellSetting";
 import { Ticker, useTickerFeed } from "./Ticker";
@@ -60,7 +61,9 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
           <div className="rl-scroll">{page}</div>
           <Ticker />
         </main>
-        <aside className="rl-radio" aria-label="Project Drivers" />
+        <aside className="rl-radio" aria-label="Project Drivers">
+          <Radio />
+        </aside>
       </div>
     </div>
   );

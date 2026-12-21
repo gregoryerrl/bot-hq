@@ -164,7 +164,8 @@ describe("the Desk", () => {
     expect(
       await screen.findByRole("heading", { name: "Could not read what waits on you" }, { timeout: 4000 }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent("No answer from the tray");
+    // The radio says it too; this is the Desk's own.
+    expect(within(screen.getByRole("main")).getByRole("alert")).toHaveTextContent("No answer from the tray");
     expect(screen.queryByRole("heading", { name: "No items blocked on you" })).toBeNull();
     expect(screen.queryAllByRole("article")).toHaveLength(0);
   });
@@ -176,7 +177,7 @@ describe("the Desk", () => {
     expect(
       await screen.findByText(/The desk is not shown while a read it needs has no answer/, {}, { timeout: 4000 }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("alert")).toHaveTextContent("the Driver sessions");
+    expect(within(screen.getByRole("main")).getByRole("alert")).toHaveTextContent("the Driver sessions");
     // Without the read the Driver would have sat on the Desk as an item.
     expect(screen.queryByRole("article", { name: "alpha driver" })).toBeNull();
     expect(screen.queryAllByRole("article")).toHaveLength(0);
