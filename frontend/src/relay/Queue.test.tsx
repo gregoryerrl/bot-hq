@@ -245,6 +245,35 @@ describe("a question", () => {
 });
 
 describe("the selection", () => {
+  it("pins the first card when opened with none named, keeping what was typed on it", async () => {
+    pending = [gate({ prompt: "First gate?\n`git push`" })];
+    const router = renderQueue();
+    const reason = await screen.findByLabelText("Rejection reason");
+    fireEvent.change(reason, { target: { value: "not yet" } });
+    await waitFor(() => expect(router.state.location.search).toBe("?card=c-1"));
+    // An urgent card arrives ahead of it.
+    pending = [gate({ choice_id: "c-u", urgent_reason: "prod is down", asked_at: "2026-12-21T09:00:00Z" }), ...pending];
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    await screen.findByRole("button", { name: /Urgent approval/ });
+    expect(screen.getByLabelText("Rejection reason")).toHaveValue("not yet");
+    expect(screen.queryByText("prod is down")).toBeNull();
+  });
+
+  it("leaves a newer selection alone when an earlier answer settles", async () => {
+    let settle: (v: unknown) => void = () => {};
+    resolveReply = () => new Promise((r) => (settle = r));
+    pending = [gate(), gate({ choice_id: "c-2", prompt: "Second gate?\n`git push`", asked_at: "2026-12-21T11:00:00Z" })];
+    const router = renderQueue("/relay/queue?card=c-1");
+    fireEvent.click(await screen.findByRole("button", { name: /^Approve/ }));
+    await waitFor(() => expect(calls("resolve_choice")).toHaveLength(1));
+    // While c-1's answer is in flight, the user picks c-2.
+    fireEvent.click(screen.getByRole("button", { name: /Second gate\?/ }));
+    await waitFor(() => expect(router.state.location.search).toBe("?card=c-2"));
+    await act(async () => settle({ kind: "resolved" }));
+    expect(router.state.location.search).toBe("?card=c-2");
+    expect(screen.getByRole("region", { name: /Approval from/ })).toHaveTextContent("Second gate?");
+  });
+
   it("stays on its card when a refetch brings a card ahead of it", async () => {
     pending = [card({ choice_id: "c-q", prompt: "Later question?" })];
     renderQueue("/relay/queue?card=c-q");
