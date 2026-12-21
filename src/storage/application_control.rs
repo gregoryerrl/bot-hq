@@ -25,6 +25,14 @@ pub struct ControlAudit {
 
 /// The application-control grant: every `app_control` action.
 pub const CONTROL_GRANT: &str = "control_bot_hq";
+
+/// The FROM/WHERE of "an enabled participant of an open, non-archived session
+/// whose invite-time snapshot grants application control" — the one
+/// eligibility rule the control-events journal and Relay's Driver read share,
+/// so the two cannot drift. Aliases: `p` (session_participants), `s` (sessions).
+pub(crate) const CONTROLLER_PARTICIPANTS: &str = "session_participants p JOIN sessions s ON s.id = p.session_id \
+     WHERE p.enabled <> 0 AND s.closed_at IS NULL AND s.archived = 0 \
+     AND p.capabilities LIKE '%\"control_bot_hq\"%'";
 /// The narrower cross-session messaging grant (Plan Batch 6): attributed peer
 /// text into another session, nothing else of the controller's reach.
 pub const RELAY_GRANT: &str = "message_sessions";

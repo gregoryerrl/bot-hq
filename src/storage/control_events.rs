@@ -6,6 +6,7 @@
 //! runs at start.
 
 use super::Storage;
+use super::application_control::CONTROLLER_PARTICIPANTS;
 use crate::storage::time::now_utc;
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -319,11 +320,7 @@ impl Storage {
     /// application-control grant in its snapshot — the journal's reason to
     /// exist; without one it journals only its own markers.
     pub async fn any_controller_present(&self) -> Result<bool> {
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM session_participants p JOIN sessions s ON s.id = p.session_id \
-             WHERE p.enabled <> 0 AND s.closed_at IS NULL AND s.archived = 0 \
-             AND p.capabilities LIKE '%\"control_bot_hq\"%')",
-        )
+        Ok(sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {CONTROLLER_PARTICIPANTS})"))
         .fetch_one(&self.pool)
         .await?)
     }
