@@ -77,6 +77,20 @@ async setSessionAcceptsRelay(sessionId: string, accepts: boolean) : Promise<Resu
 }
 },
 /**
+ * The open sessions whose roster holds the application-control grant (the
+ * participant's snapshot, enabled participants only), with their slugs. Read
+ * only: the same record the control-events journal uses to tell controllers
+ * from the sessions they watch.
+ */
+async listControllerSessions() : Promise<Result<ControllerSessionView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_controller_sessions") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * A session's roster in turn order — the read side of rc3 D10.
  * 
  * This is what replaces every `brian_*` / `rain_*` pair the session view read:
@@ -2515,6 +2529,12 @@ reported_window: number | null;
  * `usable` | `no_window` | `no_usage` | `implausible_window`.
  */
 verdict: string; created_at: string }
+/**
+ * One open session that holds application control — a project's Driver as
+ * Relay shows it — and the slugs of its participants whose invite-time
+ * snapshot grants `control_bot_hq`.
+ */
+export type ControllerSessionView = { session_id: string; slugs: string[] }
 /**
  * A session that was found beside a run's own.
  */
