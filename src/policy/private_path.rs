@@ -814,16 +814,53 @@ mod tests {
             ("grep x /work/repo/e.pem", "/etc", "e.pem"),
             ("grep x certs/f.pem", "/work/repo", "f.pem"),
             ("grep x ../repo/g.key", "/work/sub", "g.key"),
-            ("grep x /tmp/h.pem", "/etc", "h.pem"),
-            ("grep x /private/tmp/i.key", "/etc", "i.key"),
             ("grep x /etc/id_rsa", "/etc", "id_rsa"),
             ("grep x /etc/.env", "/etc", ".env"),
         ] {
             let why = check(command, cwd).unwrap_or_else(|| panic!("passed: {command} (in {cwd})"));
             assert!(why.contains(&format!("`{name}`")), "{command}: {why}");
         }
+        // The shared temporary folder is a place on Unix only.
+        for (command, name) in [("grep x /tmp/h.pem", "h.pem"), ("grep x /private/tmp/i.key", "i.key")] {
+            let got = check(command, "/etc");
+            if cfg!(unix) {
+                let why = got.unwrap_or_else(|| panic!("passed: {command}"));
+                assert!(why.contains(&format!("`{name}`")), "{command}: {why}");
+            } else {
+                assert_eq!(got, None, "{command}");
+            }
+        }
         // A relative key file whose place cannot be told is taken as private.
         assert!(private_path_refusal("grep x a.pem", None, Some(Path::new("/home/u")), None, None).is_some());
+    }
+
+    /// #236 on Windows, with drive-rooted places: the home folder, the data
+    /// folder and a checkout on another drive hold private key files; a
+    /// bundle elsewhere and a similarly named sibling of the checkout do not.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_key_file_is_private_under_its_drive_rooted_places() {
+        let check = |command: &str, cwd: &str| {
+            private_path_refusal(command, Some(Path::new(cwd)), Some(Path::new(r"C:\Users\u")), Some(Path::new(r"E:\bot-hq")), Some(Path::new(r"D:\work\repo")))
+        };
+        for (command, cwd) in [
+            ("grep x C:/ProgramData/ssl/cert.pem", r"D:\work\repo"),
+            ("grep x D:/work/repository/a.pem", r"D:\work\repo"),
+            ("grep x C:/Users/u2/a.pem", r"D:\work\repo"),
+            ("grep x cert.pem", r"C:\ProgramData\ssl"),
+        ] {
+            assert_eq!(check(command, cwd), None, "{command} (in {cwd})");
+        }
+        for (command, cwd, name) in [
+            ("grep x C:/Users/u/keys/a.pem", r"C:\ProgramData", "a.pem"),
+            ("grep x E:/bot-hq/b.key", r"C:\ProgramData", "b.key"),
+            ("grep x D:/work/repo/c.p12", r"C:\ProgramData", "c.p12"),
+            ("grep x certs/d.pfx", r"D:\work\repo", "d.pfx"),
+            ("grep x C:/ProgramData/id_rsa", r"C:\ProgramData", "id_rsa"),
+        ] {
+            let why = check(command, cwd).unwrap_or_else(|| panic!("passed: {command} (in {cwd})"));
+            assert!(why.contains(&format!("`{name}`")), "{command}: {why}");
+        }
     }
 
     /// A `git config` key that only looks like a key file is not one (the

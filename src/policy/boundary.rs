@@ -128,10 +128,27 @@ fn read_deny_rules_in(data_dir: Option<&Path>, working_dir: Option<&Path>, home:
     }
     rules.extend(PRIVATE_IN_HOME.iter().map(|p| format!("Read(~/{p})")));
     if let Some(local) = data_dir.and_then(|d| absolute_rule_path(&d.join(".local"))) {
-        let local = local.trim_end_matches('/');
+        let local = pattern_literal(local.trim_end_matches('/'));
         rules.extend(PRIVATE_IN_DATA.iter().map(|p| format!("Read({local}/{p})")));
     }
     rules
+}
+
+/// A path as literal text inside a Claude Code path pattern, which follows
+/// the gitignore rules: `*`, `?`, `[`, `]` and `\` are escaped with a
+/// backslash, so a folder named `a[b]` is that folder and not the class that
+/// matches `ab` (EYES `c9317eae`). `/` is left alone. A path in Claude Code's
+/// rule form never holds a backslash as a separator ([`absolute_rule_path`]
+/// writes `/`).
+pub(crate) fn pattern_literal(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The roots under which [`PRIVATE_KEY_FILES`] are denied, as Claude Code's
@@ -146,7 +163,7 @@ pub fn key_file_roots(data_dir: Option<&Path>, working_dir: Option<&Path>, home:
             continue;
         }
         if let Some(root) = absolute_rule_path(dir) {
-            roots.push(root.trim_end_matches('/').to_string());
+            roots.push(pattern_literal(root.trim_end_matches('/')));
         }
     }
     if cfg!(unix) {
@@ -748,6 +765,100 @@ mod tests {
         }
     }
 
+    /// #236 on Windows: a drive-rooted folder outside home is a root in its
+    /// rule form, one inside home is covered by `~`, and there is no
+    /// temporary-folder root.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_key_files_are_denied_under_drive_rooted_roots() {
+        let home = Path::new(r"C:\Users\u");
+        assert_eq!(key_file_roots(None, None, Some(home)), ["~"]);
+        assert_eq!(key_file_roots(Some(Path::new(r"C:\Users\u\.bot-hq")), Some(Path::new(r"D:\dev\app")), Some(home)), ["~", "//d/dev/app"]);
+        let rules = read_deny_rules_in(None, Some(Path::new(r"D:\dev\app")), Some(home));
+        assert!(rules.contains(&"Read(//d/dev/app/**/*.pem)".to_string()), "{rules:?}");
+        assert!(rules.contains(&"Read(~/**/*.key)".to_string()), "{rules:?}");
+        assert!(!rules.iter().any(|r| r.contains("tmp")), "{rules:?}");
+    }
+
+    /// EYES `c9317eae`: a folder name with pattern characters is written as
+    /// literal text, so the rule covers that folder and not a sibling the
+    /// unescaped class would match.
+    #[test]
+    fn pattern_characters_in_a_root_are_escaped() {
+        assert_eq!(pattern_literal("//srv/a[b]/c*d?e\\f"), "//srv/a\\[b\\]/c\\*d\\?e\\\\f");
+        assert_eq!(pattern_literal("//srv/plain.dir/x"), "//srv/plain.dir/x");
+        let home = if cfg!(windows) { PathBuf::from(r"C:\Users\u") } else { PathBuf::from("/Users/u") };
+        let (data, work) = if cfg!(windows) {
+            (PathBuf::from(r"D:\data[1]"), PathBuf::from(r"D:\work\app[x]"))
+        } else {
+            (PathBuf::from("/srv/data[1]"), PathBuf::from("/work/app[x]"))
+        };
+        let rules = read_deny_rules_in(Some(&data), Some(&work), Some(&home));
+        let (d, w) = if cfg!(windows) { ("//d/data\\[1\\]", "//d/work/app\\[x\\]") } else { ("//srv/data\\[1\\]", "//work/app\\[x\\]") };
+        assert!(rules.contains(&format!("Read({d}/**/*.pem)")), "{rules:?}");
+        assert!(rules.contains(&format!("Read({w}/**/*.key)")), "{rules:?}");
+        assert!(rules.contains(&format!("Read({d}/.local/*.db)")), "{rules:?}");
+        #[cfg(unix)]
+        {
+            assert!(test_glob::covered(&rules, "/Users/u", "/work/app[x]/certs/k.key"));
+            assert!(!test_glob::covered(&rules, "/Users/u", "/work/appx/certs/k.key"), "the sibling the class would match");
+            assert!(test_glob::covered(&rules, "/Users/u", "/srv/data[1]/a.pem"));
+            assert!(!test_glob::covered(&rules, "/Users/u", "/srv/data1/a.pem"));
+            // The matcher itself reads an unescaped class as a class.
+            assert!(test_glob::glob("/work/appx/k.key", "work/app[x]/**/*.key"));
+            assert!(!test_glob::glob("/work/app[x]/k.key", "work/app[x]/**/*.key"));
+        }
+    }
+
+    /// A reading of Claude Code's path patterns (gitignore rules: `**` any
+    /// folders, `*` and `?` within one name, `[…]` a class, `\` escapes the
+    /// next character), for the tests of what the literal rules cover.
+    #[cfg(unix)]
+    mod test_glob {
+        fn seg(t: &[char], p: &[char]) -> bool {
+            match p.split_first() {
+                None => t.is_empty(),
+                Some(('\\', rest)) => match rest.split_first() {
+                    Some((c, rest)) => t.split_first().is_some_and(|(h, tail)| h == c && seg(tail, rest)),
+                    None => false,
+                },
+                Some(('*', rest)) => (0..=t.len()).any(|k| seg(&t[k..], rest)),
+                Some(('?', rest)) => t.split_first().is_some_and(|(_, tail)| seg(tail, rest)),
+                Some(('[', rest)) => match rest.iter().position(|&c| c == ']') {
+                    Some(end) => t.split_first().is_some_and(|(h, tail)| rest[..end].contains(h) && seg(tail, &rest[end + 1..])),
+                    None => t.split_first().is_some_and(|(h, tail)| *h == '[' && seg(tail, rest)),
+                },
+                Some((c, rest)) => t.split_first().is_some_and(|(h, tail)| h == c && seg(tail, rest)),
+            }
+        }
+        fn walk(t: &[&str], p: &[&str]) -> bool {
+            match p.split_first() {
+                None => t.is_empty(),
+                Some((&"**", rest)) => (0..=t.len()).any(|k| walk(&t[k..], rest)),
+                Some((first, rest)) => t.split_first().is_some_and(|(h, tail)| {
+                    seg(&h.chars().collect::<Vec<_>>(), &first.chars().collect::<Vec<_>>()) && walk(tail, rest)
+                }),
+            }
+        }
+        /// Whether `path` matches the pattern (written without its leading `/`s).
+        pub fn glob(path: &str, pattern: &str) -> bool {
+            let t: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            let p: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+            walk(&t, &p)
+        }
+        /// Whether any of the `Read(…)` rules covers `path`, `~` being `home`.
+        pub fn covered(rules: &[String], home: &str, path: &str) -> bool {
+            rules
+                .iter()
+                .map(|r| r.trim_start_matches("Read(").trim_end_matches(')').to_string())
+                .map(|p| match p.strip_prefix("~/") {
+                    Some(rest) => format!("{home}/{rest}"),
+                    None => p.trim_start_matches('/').to_string(),
+                })
+                .any(|p| glob(path, &p))
+        }
+    }
+
     /// #236: the literal rules a participant is given, read as Claude Code
     /// reads a path pattern (gitignore-style, `**` any folders, `*` within
     /// one name), cover no public certificate bundle, macOS's or Linux's,
@@ -756,35 +867,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn no_rule_covers_a_public_certificate_bundle() {
-        fn glob(path: &str, pattern: &str) -> bool {
-            fn seg(t: &str, p: &str) -> bool {
-                match p.split_once('*') {
-                    None => t == p,
-                    Some((pre, rest)) => t.strip_prefix(pre).is_some_and(|tail| (0..=tail.len()).any(|k| tail.is_char_boundary(k) && seg(&tail[k..], rest))),
-                }
-            }
-            fn walk(t: &[&str], p: &[&str]) -> bool {
-                match p.split_first() {
-                    None => t.is_empty(),
-                    Some((&"**", rest)) => (0..=t.len()).any(|k| walk(&t[k..], rest)),
-                    Some((first, rest)) => t.split_first().is_some_and(|(h, tail)| seg(h, first) && walk(tail, rest)),
-                }
-            }
-            let t: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-            let p: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-            walk(&t, &p)
-        }
         let home = "/Users/u";
         let rules = read_deny_rules_in(Some(Path::new("/srv/bot-hq")), Some(Path::new("/Volumes/dev/app")), Some(Path::new(home)));
-        let patterns: Vec<String> = rules
-            .iter()
-            .map(|r| r.trim_start_matches("Read(").trim_end_matches(')').to_string())
-            .map(|p| match p.strip_prefix("~/") {
-                Some(rest) => format!("{home}/{rest}"),
-                None => p.trim_start_matches('/').to_string(),
-            })
-            .collect();
-        let covered = |path: &str| patterns.iter().any(|p| glob(path, p));
+        let patterns = &rules;
+        let covered = |path: &str| test_glob::covered(&rules, home, path);
         for bundle in [
             "/etc/ssl/cert.pem",
             "/private/etc/ssl/cert.pem",
