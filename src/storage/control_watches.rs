@@ -843,6 +843,20 @@ impl Storage {
         Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
+    /// The same controllers as [`Self::controller_sessions_open`], with the
+    /// slug of each enabled participant whose invite-time snapshot grants
+    /// application control — the frontend's one read of "which session is a
+    /// project's Driver" (Relay slice 1). Ordered by session, then slug.
+    pub async fn controller_participants_open(&self) -> Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT DISTINCT p.session_id, p.slug FROM session_participants p JOIN sessions s ON s.id = p.session_id \
+             WHERE p.enabled <> 0 AND s.closed_at IS NULL AND s.archived = 0 \
+             AND p.capabilities LIKE '%\"control_bot_hq\"%' ORDER BY p.session_id, p.slug",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Open, dormant-or-not sessions whose armed watch holds a pending event
     /// of an attention kind whose wake was not delivered — the controllers a
     /// boot respawns so their wake can fire, as it respawns temporary halts
@@ -965,6 +979,24 @@ mod tests {
         assert!(s.delete_control_watch(pid, "w1").await.unwrap());
         assert!(!s.delete_control_watch(pid, "w1").await.unwrap());
         assert!(s.control_watch(pid, "w1").await.unwrap().is_none());
+    }
+
+    /// Relay's read of the Drivers: the participant's own snapshot decides,
+    /// a disabled participant, a closed or an archived session drops out, and
+    /// the slugs are named.
+    #[tokio::test]
+    async fn the_controller_participants_are_read_from_the_snapshot() {
+        let (s, pid) = fixture().await;
+        assert!(s.controller_participants_open().await.unwrap().is_empty(), "the role is not the test; the snapshot is");
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"read_channel\",\"control_bot_hq\"]' WHERE id = ?").bind(pid).execute(s.pool()).await.unwrap();
+        assert_eq!(s.controller_participants_open().await.unwrap(), [("c".to_string(), "hands".to_string())]);
+        sqlx::query("UPDATE session_participants SET enabled = 0 WHERE id = ?").bind(pid).execute(s.pool()).await.unwrap();
+        assert!(s.controller_participants_open().await.unwrap().is_empty(), "a disabled participant holds nothing");
+        sqlx::query("UPDATE session_participants SET enabled = 1 WHERE id = ?").bind(pid).execute(s.pool()).await.unwrap();
+        sqlx::query("UPDATE sessions SET archived = 1 WHERE id = 'c'").execute(s.pool()).await.unwrap();
+        assert!(s.controller_participants_open().await.unwrap().is_empty(), "an archived session is no Driver");
+        sqlx::query("UPDATE sessions SET archived = 0, closed_at = '2026-12-21T00:00:00.000Z' WHERE id = 'c'").execute(s.pool()).await.unwrap();
+        assert!(s.controller_participants_open().await.unwrap().is_empty(), "a closed session is no Driver");
     }
 
     /// The boot query lists a controller session only for a pending event of

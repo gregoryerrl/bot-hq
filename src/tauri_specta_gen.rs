@@ -36,6 +36,8 @@ pub fn builder() -> Builder<tauri::Wry> {
         sessions::get_session_project_info,
         sessions::get_session_accepts_relay,
         sessions::set_session_accepts_relay,
+        // Relay slice 1: which open sessions are Drivers.
+        sessions::list_controller_sessions,
         // rc3 D10: the roster read that replaced every brian_*/rain_* pair.
         sessions::list_session_participants,
         participant_changes::get_session_participant_controls,

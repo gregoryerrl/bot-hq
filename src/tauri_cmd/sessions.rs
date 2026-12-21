@@ -96,6 +96,44 @@ pub async fn get_session_project_info(
     Ok(SessionProjectInfo { project, provenance })
 }
 
+/// One open session that holds application control — a project's Driver as
+/// Relay shows it — and the slugs of its participants whose invite-time
+/// snapshot grants `control_bot_hq`.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+pub struct ControllerSessionView {
+    pub session_id: String,
+    pub slugs: Vec<String>,
+}
+
+/// Group `(session, slug)` rows, already ordered by session, into one view
+/// per session.
+fn group_controllers(rows: Vec<(String, String)>) -> Vec<ControllerSessionView> {
+    let mut out: Vec<ControllerSessionView> = Vec::new();
+    for (session_id, slug) in rows {
+        match out.last_mut() {
+            Some(last) if last.session_id == session_id => last.slugs.push(slug),
+            _ => out.push(ControllerSessionView { session_id, slugs: vec![slug] }),
+        }
+    }
+    out
+}
+
+/// The open sessions whose roster holds the application-control grant (the
+/// participant's snapshot, enabled participants only), with their slugs. Read
+/// only: the same record the control-events journal uses to tell controllers
+/// from the sessions they watch.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_controller_sessions(
+    storage: tauri::State<'_, Arc<Storage>>,
+) -> Result<Vec<ControllerSessionView>, AppError> {
+    storage
+        .controller_participants_open()
+        .await
+        .map(group_controllers)
+        .map_err(|e| AppError::DbError(e.to_string()))
+}
+
 /// Plan Batch 6: whether this session, while it holds an application
 /// controller, accepts attributed peer relay (`send_session_message`). A
 /// session without a controller accepts by default and the flag is inert.
@@ -1460,6 +1498,18 @@ pub async fn close_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Relay's Driver read groups the ordered `(session, slug)` rows: one view
+    /// per session, every slug kept, in order.
+    #[test]
+    fn controller_rows_group_by_session() {
+        let rows = vec![("a".to_string(), "driver".to_string()), ("a".to_string(), "second".to_string()), ("b".to_string(), "hands".to_string())];
+        assert_eq!(group_controllers(rows), vec![
+            ControllerSessionView { session_id: "a".into(), slugs: vec!["driver".into(), "second".into()] },
+            ControllerSessionView { session_id: "b".into(), slugs: vec!["hands".into()] },
+        ]);
+        assert!(group_controllers(Vec::new()).is_empty());
+    }
 
     async fn setup() -> (Arc<Storage>, Arc<SignalingBridge>) {
         let s = Arc::new(Storage::memory().await.unwrap());
