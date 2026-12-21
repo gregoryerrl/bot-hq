@@ -77,7 +77,18 @@ export function Queue() {
   wantedNow.current = wanted;
   const selectedId = wanted ?? cards[0]?.choice_id ?? null;
   const selected = cards.find((c) => c.choice_id === selectedId) ?? null;
-  const select = (id: string) => setParams({ card: id }, { replace: true });
+  // Picking a card from the list (a click, or Enter on it) hands it the
+  // focus, so its keys act on the card the user just chose — and only then.
+  const focusPicked = useRef(false);
+  const select = (id: string) => {
+    focusPicked.current = true;
+    setParams({ card: id }, { replace: true });
+  };
+  useEffect(() => {
+    if (!focusPicked.current || !selected) return;
+    focusPicked.current = false;
+    document.querySelector<HTMLElement>(".rl-qcard")?.focus();
+  }, [selected]);
 
   // Opened with no card named (the top bar's link): pin the first card the
   // user sees, so a refetch that puts a card ahead of it cannot swap it out
@@ -131,6 +142,7 @@ export function Queue() {
               <button
                 key={c.choice_id}
                 type="button"
+                data-rl-item
                 aria-pressed={c.choice_id === selectedId}
                 onClick={() => select(c.choice_id)}
               >

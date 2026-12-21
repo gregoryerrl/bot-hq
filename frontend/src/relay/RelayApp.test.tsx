@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -59,7 +59,17 @@ function renderRelay(path = "/relay") {
     [
       {
         path: "relay/*",
-        element: <RelayApp classicPages={[{ path: "settings", element: <p>classic settings page</p> }]} />,
+        element: (
+          <RelayApp
+            classicPages={[
+              { index: true, element: <p>classic sessions page</p> },
+              { path: "settings", element: <p>classic settings page</p> },
+              { path: "projects", element: <p>classic planner page</p> },
+              { path: "cl", element: <p>classic library page</p> },
+              { path: "plugins", element: <p>classic plugins page</p> },
+            ]}
+          />
+        ),
       },
       { path: "/", element: <p>classic home</p> },
     ],
@@ -136,5 +146,90 @@ describe("the frame", () => {
     expect(await screen.findByText("classic settings page")).toBeInTheDocument();
     expect(router.state.location.pathname).toBe("/relay/classic/settings");
     expect(screen.getByRole("button", { name: "Back to the classic UI" })).toBeInTheDocument();
+  });
+});
+
+describe("the keyboard", () => {
+  const key = (k: string, over: Record<string, unknown> = {}) => fireEvent.keyDown(document.activeElement ?? document.body, { key: k, ...over });
+
+  it("goes to the Queue and the Desk with Q and H, and not while typing", async () => {
+    const router = renderRelay();
+    await screen.findByRole("heading", { name: "No items blocked on you" });
+    key("q");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/queue"));
+    key("h");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay"));
+    const field = document.body.appendChild(document.createElement("input"));
+    try {
+      field.focus();
+      fireEvent.keyDown(field, { key: "q" });
+      expect(router.state.location.pathname).toBe("/relay");
+    } finally {
+      field.remove();
+    }
+  });
+
+  it("opens the map with ? and closes it with Esc", async () => {
+    renderRelay();
+    await screen.findByRole("heading", { name: "No items blocked on you" });
+    key("?");
+    const map = await screen.findByRole("dialog", { name: "Keyboard map" });
+    expect(map).toHaveTextContent("Ctrl+Shift+K");
+    expect(map).toHaveTextContent("Approve / reject the focused gate");
+    key("Escape");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Keyboard map" })).toBeNull());
+  });
+
+  it("goes back to the classic UI with Ctrl+Shift+K, even on a hosted page", async () => {
+    const router = renderRelay("/relay/classic/settings");
+    await screen.findByText("classic settings page");
+    // The hosted page keeps its own keys.
+    key("q");
+    expect(router.state.location.pathname).toBe("/relay/classic/settings");
+    key("K", { ctrlKey: true, shiftKey: true });
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("set_app_setting", { key: "ui_shell", value: "classic" }),
+    );
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+  });
+
+  it("steps through the queue with J and K; Enter picks a card and hands it the focus", async () => {
+    openSessions = [{ id: "s-a", title: "session a" }];
+    pending = [
+      { ...tray("s-a", "approval"), choice_id: "g-1", prompt: "First?", asked_at: "2026-12-21T10:00:00Z" },
+      { ...tray("s-a", "approval"), choice_id: "g-2", prompt: "Second?", asked_at: "2026-12-21T11:00:00Z" },
+    ];
+    renderRelay("/relay/queue?card=g-1");
+    const list = await screen.findByRole("navigation", { name: "Open cards" });
+    const items = Array.from(list.querySelectorAll<HTMLElement>("[data-rl-item]"));
+    expect(items).toHaveLength(2);
+    key("j");
+    expect(document.activeElement).toBe(items[0]);
+    key("j");
+    expect(document.activeElement).toBe(items[1]);
+    key("k");
+    key("k");
+    expect(document.activeElement).toBe(items[1]);
+    // Enter on a list button is its click: it picks the card and focuses it.
+    fireEvent.click(items[1]);
+    await waitFor(() => expect(document.activeElement).toHaveClass("rl-qcard"));
+    expect(document.activeElement).toHaveTextContent("Second?");
+    // A page key never decides it.
+    expect(mockInvoke.mock.calls.filter(([c]) => c === "resolve_choice")).toHaveLength(0);
+  });
+
+  it("links the classic pages it hosts", async () => {
+    const router = renderRelay();
+    const nav = await screen.findByRole("navigation", { name: "Classic pages" });
+    for (const [name, path, page] of [
+      ["Sessions", "/relay/classic", "classic sessions page"],
+      ["Planner", "/relay/classic/projects", "classic planner page"],
+      ["Library", "/relay/classic/cl", "classic library page"],
+      ["Plugins", "/relay/classic/plugins", "classic plugins page"],
+    ]) {
+      fireEvent.click(within(nav).getByRole("link", { name }));
+      expect(await screen.findByText(page)).toBeInTheDocument();
+      expect(router.state.location.pathname).toBe(path);
+    }
   });
 });
