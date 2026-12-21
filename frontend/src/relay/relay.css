@@ -159,6 +159,116 @@
   .relay .rl-vista { padding: 19px 26px; }
 }
 
+/* ---- the desk ---- */
+.relay .rl-deskbar { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin: 20px 0 14px; }
+.relay .rl-deskbar h2 { font-size: 20px; letter-spacing: -0.7px; margin: 0 14px 0 0; font-weight: 700; }
+.relay .rl-deskbar button,
+.relay .rl-tmeta .rl-proj,
+.relay .rl-ajump,
+.relay .rl-next {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+}
+.relay .rl-deskbar button { border-radius: 8px; color: var(--mute); font-size: 12.5px; padding: 7px 10px; font-weight: 550; }
+.relay .rl-deskbar button:hover { background: var(--surf2); }
+.relay .rl-deskbar button[aria-pressed="true"] {
+  background: var(--selected);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+.relay .rl-deskbar i,
+.relay .rl-tmeta i { display: block; width: 8px; height: 8px; border-radius: 3px; background: var(--project); }
+.relay .rl-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 15px; }
+.relay .rl-tile {
+  background: var(--surf);
+  padding: 15px 16px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  box-shadow: 0 3px var(--shade);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  transition: transform 0.17s, box-shadow 0.17s;
+}
+.relay .rl-tile:hover,
+.relay .rl-tile:focus-within {
+  box-shadow: 0 5px 16px var(--deep-shadow);
+  border-color: var(--accent-line);
+  transform: translateY(-2px);
+}
+.relay.rl-calm .rl-tile:hover { transform: none; }
+.relay .rl-tmeta { display: flex; align-items: center; gap: 8px; font: 600 12px var(--mono); color: var(--dim); }
+.relay .rl-tmeta .rl-proj { font: 600 12px var(--sans); color: var(--mute); gap: 6px; cursor: default; }
+.relay .rl-tmeta b {
+  margin-left: auto;
+  background: var(--driver-dim);
+  color: var(--driver);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font: 620 11.5px var(--sans);
+}
+.relay .rl-yours .rl-tmeta b { background: var(--owner-dim); color: var(--owner); }
+.relay .rl-parked .rl-tmeta b { background: var(--halt-dim); color: var(--halt); }
+.relay .rl-topic {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  text-align: left;
+  font-size: 16px;
+  line-height: 1.28;
+  min-height: 41px;
+  font-weight: 660;
+  letter-spacing: -0.28px;
+  margin: 11px 0 4px;
+  background: none;
+  border: 0;
+  color: var(--text);
+  cursor: pointer;
+  padding: 0;
+}
+.relay .rl-yours .rl-topic { color: var(--ink); }
+.relay .rl-topic:hover { color: var(--grape); }
+.relay .rl-tileline {
+  font-size: 12.5px;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-bottom: 12px;
+}
+.relay .rl-tfoot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  border-top: 1px solid var(--line);
+  padding-top: 9px;
+  min-height: 36px;
+  flex-wrap: wrap;
+}
+.relay .rl-ajump { font-size: 12px; font-weight: 580; gap: 5px; color: var(--mute); padding: 3px 0; }
+.relay .rl-ajump:hover,
+.relay .rl-next:hover { text-decoration: underline; }
+.relay .rl-ajump i { display: block; width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
+.relay .rl-ajump .rl-dot-watching { background: var(--ok); box-shadow: 0 0 0 3px var(--glow); }
+.relay .rl-ajump .rl-dot-yours { background: var(--owner); }
+.relay .rl-ajump .rl-dot-parked { background: var(--halt); }
+.relay .rl-next { margin-left: auto; color: var(--grape); font-weight: 660; font-size: 12px; padding: 3px 0; gap: 5px; }
+.relay .rl-yours .rl-next { color: var(--owner); }
+.relay .rl-next .rl-icon { width: 14px; height: 14px; }
+.relay .rl-empty { color: var(--dim); padding: 24px 4px; }
+.relay .rl-deskbase { display: flex; justify-content: space-between; margin-top: 13px; color: var(--dim); font-size: 12px; }
+@media (max-width: 1270px) {
+  .relay .rl-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 /* ---- ticker ---- */
 .relay .rl-ticker {
   flex: none;

@@ -1,0 +1,129 @@
+import { describe, expect, it } from "vitest";
+import type { NeedsYou } from "../lib/attention";
+import type { TaskView } from "../lib/bindings";
+import { filterItems, onDesk, parseRef, sessionMember, taskMember, workItems, type Member } from "./model";
+
+const NOW = Date.parse("2026-12-21T12:00:00Z");
+const none: NeedsYou = { questions: 0, approvals: 0, urgent: 0, halt: null, wakesAt: null };
+const sess = (id: string, title: string, extra: Partial<{ last_message: string; last_author: string }> = {}) => ({
+  id,
+  title,
+  last_message: extra.last_message ?? null,
+  last_author: extra.last_author ?? null,
+});
+type TaskOver = Partial<Omit<TaskView, "run">> & { run?: Partial<NonNullable<TaskView["run"]>> | null };
+const task = (number: number, title: string, over: TaskOver = {}) =>
+  ({
+    number,
+    title,
+    status: "running",
+    hold: false,
+    archived_at: null,
+    ...over,
+    run: over.run === null ? null : { sight: "working", asking: null, last_line: null, ...(over.run ?? {}) },
+  }) as unknown as TaskView;
+
+describe("parseRef", () => {
+  it("reads issue and pull-request numbers in their usual forms", () => {
+    expect(parseRef("fix the parser #1578")).toEqual({ kind: "issue", n: 1578 });
+    expect(parseRef("#12 first")).toEqual({ kind: "issue", n: 12 });
+    expect(parseRef("review PR 388")).toEqual({ kind: "pr", n: 388 });
+    expect(parseRef("review PR #388")).toEqual({ kind: "pr", n: 388 });
+    expect(parseRef("land pull request 41")).toEqual({ kind: "pr", n: 41 });
+  });
+
+  it("takes the first of several, and ignores what only looks like one", () => {
+    expect(parseRef("PR 9 closes #4")).toEqual({ kind: "pr", n: 9 });
+    expect(parseRef("C# tooling")).toBeNull();
+    expect(parseRef("abc#12")).toBeNull();
+    expect(parseRef("##5")).toBeNull();
+    expect(parseRef("Printing 3 pages")).toBeNull();
+    expect(parseRef("no number here")).toBeNull();
+  });
+});
+
+describe("a session's move", () => {
+  it("is yours for a card or an ordinary halt, named by kind", () => {
+    const gate = sessionMember(sess("s-1", "t"), "p", { ...none, approvals: 1 }, false, NOW);
+    expect(gate).toMatchObject({ move: "yours", reason: "approval waiting", cards: 1 });
+    const halt = sessionMember(sess("s-1", "t"), "p", { ...none, halt: { reason: "r", declaredBy: "hands" } }, false, NOW);
+    expect(halt).toMatchObject({ move: "yours", reason: "halted — your move", halted: true });
+  });
+
+  it("is parked while paused or before a temporary halt's wake", () => {
+    expect(sessionMember(sess("s-1", "t"), "p", undefined, true, NOW)).toMatchObject({ move: "parked", reason: "paused" });
+    const wake = sessionMember(sess("s-1", "t"), "p", { ...none, wakesAt: "2026-12-21T12:30:00Z" }, false, NOW);
+    expect(wake.move).toBe("parked");
+    expect(wake.reason).toMatch(/^halted · wakes /);
+  });
+
+  it("is yours even when paused, if something waits on the user", () => {
+    expect(sessionMember(sess("s-1", "t"), "p", { ...none, questions: 2 }, true, NOW)).toMatchObject({
+      move: "yours",
+      reason: "2 questions",
+    });
+  });
+
+  it("is watched otherwise, with its latest line", () => {
+    const m = sessionMember(sess("s-1", "t", { last_message: "\n  ran the suite\nmore", last_author: "hands" }), null, undefined, false, NOW);
+    expect(m).toMatchObject({ move: "watching", reason: "hands: ran the suite", project: null });
+    expect(sessionMember(sess("s-1", "t"), null, undefined, false, NOW).reason).toBe("nothing said yet");
+  });
+});
+
+describe("a task", () => {
+  it("is on the Desk with a run while running or held, not archived", () => {
+    expect(onDesk(task(1, "a"))).toBe(true);
+    expect(onDesk(task(1, "a", { status: "done", hold: true }))).toBe(true);
+    expect(onDesk(task(1, "a", { status: "done" }))).toBe(false);
+    expect(onDesk(task(1, "a", { run: null }))).toBe(false);
+    expect(onDesk(task(1, "a", { archived_at: "2026-12-20T00:00:00Z" }))).toBe(false);
+  });
+
+  it("is yours when its run asks, parked when held, watched otherwise", () => {
+    const asking = JSON.stringify({ asked: [{ question: "Which branch?", options: ["a", "b"] }] });
+    expect(taskMember("p", task(3, "t", { run: { asking } }))).toMatchObject({ move: "yours", reason: "asks: Which branch?" });
+    expect(taskMember("p", task(3, "t", { hold: true }))).toMatchObject({ move: "parked", reason: "held" });
+    expect(taskMember("p", task(3, "t", { run: { last_line: "built it" } }))).toMatchObject({ move: "watching", reason: "built it" });
+    expect(taskMember("p", task(3, "t")).reason).toBe("session working");
+  });
+});
+
+describe("work items", () => {
+  const m = (over: Partial<Member> & { title: string; project: string | null }, kind: "session" | "task" = "session"): Member =>
+    kind === "session"
+      ? ({ kind, id: over.title, move: "watching", reason: "w", cards: 0, halted: false, ...over } as Member)
+      : ({ kind, number: 1, move: "watching", reason: "w", held: false, ...over, project: over.project ?? "p" } as Member);
+
+  it("fold a project's members by their number, keeping projects apart", () => {
+    const items = workItems([
+      m({ title: "fix #7 in parser", project: "a" }),
+      m({ title: "review PR 9", project: "a" }),
+      m({ title: "#7 follow-up", project: "a", move: "yours", reason: "1 question", cards: 1 }),
+      m({ title: "#7 elsewhere", project: "b" }),
+      m({ title: "tidy the docs", project: "a" }),
+      m({ title: "tidy the docs", project: "a", number: 2 } as Partial<Member> & { title: string; project: string }, "task"),
+    ]);
+    expect(items.map((i) => [i.key, i.move, i.members.length])).toEqual([
+      ["a|issue:7", "yours", 2],
+      ["a|pr:9", "watching", 1],
+      ["b|issue:7", "watching", 1],
+      ["s:tidy the docs", "watching", 1],
+      ["t:a:2", "watching", 1],
+    ]);
+    // The item reads as the member its move comes from.
+    expect(items[0]).toMatchObject({ title: "#7 follow-up", reason: "1 question", cards: 1 });
+  });
+
+  it("put the user's move first, then what is worked, then what is parked", () => {
+    const items = workItems([
+      m({ title: "x", project: null, move: "parked" }),
+      m({ title: "y", project: null, move: "watching" }),
+      m({ title: "z", project: null, move: "yours" }),
+    ]);
+    expect(items.map((i) => i.title)).toEqual(["z", "y", "x"]);
+    expect(filterItems(items, { kind: "yours" }).map((i) => i.title)).toEqual(["z"]);
+    expect(filterItems(items, { kind: "project", project: null })).toHaveLength(3);
+    expect(filterItems(items, { kind: "project", project: "a" })).toHaveLength(0);
+  });
+});

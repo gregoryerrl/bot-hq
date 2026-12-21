@@ -75,13 +75,14 @@ function renderRelay(path = "/relay") {
 }
 
 describe("the headline", () => {
-  it("says how many sessions wait on the user", () => {
-    expect(needsHeadline(0)).toBe("Nothing is waiting on you");
-    expect(needsHeadline(1)).toBe("1 session needs you");
-    expect(needsHeadline(3)).toBe("3 sessions need you");
+  it("says how many work items are the user's move", () => {
+    expect(needsHeadline(0)).toBe("No items blocked on you");
+    expect(needsHeadline(1)).toBe("1 item needs you");
+    expect(needsHeadline(3)).toBe("3 items need you");
   });
 
   it("counts from the tray and the halts as the classic bell does", async () => {
+    openSessions = ["s-a", "s-b", "s-c", "s-d"].map((id) => ({ id, title: `session ${id}` }));
     const future = new Date(Date.now() + 3_600_000).toISOString();
     pending = [tray("s-a", "approval"), tray("s-a", "choice"), tray("s-b", "choice")];
     halts = [
@@ -90,7 +91,7 @@ describe("the headline", () => {
       { session_id: "s-d", declared_by: "hands", reason: "CI", declared_at: "2026-12-21T10:00:00Z", wake_at: future },
     ];
     renderRelay();
-    expect(await screen.findByRole("heading", { name: "3 sessions need you" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "3 items need you" })).toBeInTheDocument();
   });
 });
 
@@ -99,7 +100,7 @@ describe("the frame", () => {
     renderRelay();
     expect(await screen.findByText("No events since Relay opened")).toBeInTheDocument();
     await waitFor(() => expect(handlers.has("session:closed")).toBe(true));
-    await screen.findByRole("heading", { name: "Nothing is waiting on you" });
+    await screen.findByRole("heading", { name: "No items blocked on you" });
     // As in the app: the session leaves the open list, and the list refreshes.
     openSessions = [];
     act(() => handlers.get("session:closed")!({ session_id: "s-one" }));

@@ -3,12 +3,11 @@ import { useState } from "react";
 import { Navigate, Outlet, useNavigate, useRoutes, type RouteObject } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
+import { Desk } from "./Desk";
 import "./relay.css";
 import { UI_SHELL_QUERY_KEY, setUiShell } from "./shellSetting";
 import { Ticker, useTickerFeed } from "./Ticker";
 import { TopBar } from "./TopBar";
-import { useNeeds } from "./useRelayData";
-import { Vista } from "./Vista";
 
 /** Rollback layer 2(a): Relay's own way back to the classic interface. */
 export function useBackToClassic() {
@@ -26,17 +25,6 @@ export function useBackToClassic() {
     }
   };
   return { back, error };
-}
-
-/** The Desk: the vista over the work (the work items come with the next
- *  commit). */
-function DeskPage() {
-  const { waiting } = useNeeds();
-  return (
-    <div className="rl-desk">
-      <Vista waiting={waiting.length} />
-    </div>
-  );
 }
 
 /** A hosted classic page sits on the classic background, as it would at home. */
@@ -58,7 +46,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   const [calm, setCalm] = useState(false);
   useTickerFeed();
   const page = useRoutes([
-    { index: true, element: <DeskPage /> },
+    { index: true, element: <Desk /> },
     { path: "classic", element: <Hosted />, children: classicPages },
     { path: "*", element: <Navigate to="/relay" replace /> },
   ]);

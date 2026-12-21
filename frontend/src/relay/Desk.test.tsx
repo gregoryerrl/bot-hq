@@ -1,0 +1,144 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
+import { Providers } from "../Providers";
+import RelayApp from "./RelayApp";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/plugin-notification", () => ({
+  isPermissionGranted: vi.fn(async () => true),
+  requestPermission: vi.fn(async () => "granted"),
+  sendNotification: vi.fn(),
+}));
+
+const mockInvoke = vi.mocked(invoke);
+const mockListen = vi.mocked(listen);
+const handlers = new Map<string, ((payload: unknown) => void)[]>();
+const fire = (event: string, payload: unknown) => handlers.get(event)?.forEach((h) => h(payload));
+
+const session = (id: string, title: string) => ({
+  id,
+  title,
+  archived: false,
+  closed_at: null,
+  created_at: "2026-12-21T10:00:00Z",
+  last_message: "working on it",
+  last_author: "hands",
+});
+const tray = (session_id: string, kind: string) => ({
+  id: 1,
+  session_id,
+  choice_id: `c-${session_id}`,
+  agent: "hands",
+  kind,
+  prompt: "p",
+  options: kind === "approval" ? ["Approve", "Reject"] : ["Yes", "No"],
+  status: "pending",
+});
+
+let controllers: unknown[];
+
+beforeEach(() => {
+  handlers.clear();
+  controllers = [{ session_id: "s-drv", slugs: ["driver"] }];
+  mockInvoke.mockReset();
+  mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
+    const a = (args ?? {}) as Record<string, unknown>;
+    switch (command) {
+      case "list_sessions":
+        return [session("s-drv", "alpha driver"), session("s-1", "fix the parser #7"), session("s-2", "#7 tests")];
+      case "list_controller_sessions":
+        return controllers;
+      case "get_session_project_info":
+        return { project: "alpha", provenance: "explicit" };
+      case "list_projects":
+        return [{ name: "alpha" }];
+      case "list_pending_tray":
+        return [tray("s-1", "approval"), tray("s-drv", "choice")];
+      case "native_projects":
+        return [{ project: "alpha" }];
+      case "native_tasks":
+        return a["project"] === "alpha"
+          ? {
+              project: { project: "alpha" },
+              tasks: [
+                { number: 3, title: "#7 in the planner", status: "running", hold: false, archived_at: null, run: { sight: "working", asking: null, last_line: null } },
+                { number: 4, title: "an idea", status: "idea", hold: false, archived_at: null, run: null },
+              ],
+            }
+          : null;
+      case "get_session_runtime":
+        return [];
+    }
+    if (command.startsWith("list_")) return [];
+    return null;
+  });
+  mockListen.mockReset();
+  mockListen.mockImplementation(async (event: string, cb: EventCallback<unknown>) => {
+    const list = handlers.get(event) ?? [];
+    list.push((payload) => cb({ event, id: 0, payload } as Event<unknown>));
+    handlers.set(event, list);
+    return () => {};
+  });
+});
+
+function renderDesk() {
+  const router = createMemoryRouter(
+    [{ path: "relay/*", element: <RelayApp classicPages={[{ path: "sessions/:id", element: <p>a hosted session</p> }]} /> }],
+    { initialEntries: ["/relay"] },
+  );
+  render(
+    <Providers>
+      <RouterProvider router={router} />
+    </Providers>,
+  );
+  return router;
+}
+
+describe("the Desk", () => {
+  it("folds a number's sessions and task into one item on the user's move", async () => {
+    renderDesk();
+    // The reads land one by one; the tile settles once the tray has.
+    await waitFor(() =>
+      expect(within(screen.getByRole("article", { name: "fix the parser #7" })).getByText("Your move")).toBeInTheDocument(),
+    );
+    const tile = screen.getByRole("article", { name: "fix the parser #7" });
+    expect(within(tile).getByText("#7")).toBeInTheDocument();
+    expect(within(tile).getByText("approval waiting")).toBeInTheDocument();
+    await waitFor(() => expect(within(tile).getByRole("button", { name: "Task 3" })).toBeInTheDocument());
+    expect(within(tile).getAllByRole("button", { name: "Session" })).toHaveLength(2);
+    // The idea without a run is not on the Desk.
+    expect(screen.queryByText("an idea")).toBeNull();
+  });
+
+  it("counts the Driver's own card beside the headline, never in it, and keeps the Driver off the Desk", async () => {
+    renderDesk();
+    expect(await screen.findByRole("heading", { name: "1 item needs you" })).toBeInTheDocument();
+    expect(screen.getByText("and 1 Driver session needs you")).toBeInTheDocument();
+    expect(screen.queryByRole("article", { name: "alpha driver" })).toBeNull();
+  });
+
+  it("puts a session back on the Desk when its controller leaves the roster", async () => {
+    renderDesk();
+    await screen.findByRole("heading", { name: "1 item needs you" });
+    await waitFor(() => expect(handlers.has("session:participant_changed")).toBe(true));
+    controllers = [];
+    act(() => fire("session:participant_changed", { session_id: "s-drv", agent: "driver" }));
+    expect(await screen.findByRole("article", { name: "alpha driver" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "2 items need you" })).toBeInTheDocument();
+    expect(screen.queryByText(/Driver session needs you/)).toBeNull();
+  });
+
+  it("filters by the user's move and opens a member hosted inside Relay", async () => {
+    const router = renderDesk();
+    await screen.findByRole("heading", { name: "1 item needs you" });
+    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Answer in the session" }));
+    expect(await screen.findByText("a hosted session")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/relay/classic/sessions/s-1");
+  });
+});

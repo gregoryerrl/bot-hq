@@ -1,0 +1,66 @@
+import { useState } from "react";
+import { filterItems, type DeskFilter } from "./model";
+import { projectTone } from "./pixelArt";
+import { Tile } from "./Tile";
+import { useDesk } from "./useRelayData";
+import { Vista } from "./Vista";
+
+/** A project's colour by its place in `list_projects`; no project is dim. */
+export function toneOf(projects: string[], project: string | null) {
+  return project === null ? "var(--dim)" : projectTone(projects.indexOf(project));
+}
+
+const same = (a: DeskFilter, b: DeskFilter) =>
+  a.kind === b.kind && (a.kind !== "project" || (b.kind === "project" && a.project === b.project));
+
+/** The Desk: the vista, and the work items under it. */
+export function Desk() {
+  const desk = useDesk();
+  const [filter, setFilter] = useState<DeskFilter>({ kind: "all" });
+  const yours = desk.items.filter((i) => i.move === "yours").length;
+  const shownProjects = [...new Set(desk.items.map((i) => i.project))];
+  const filters: [DeskFilter, string][] = [
+    [{ kind: "all" }, "All"],
+    [{ kind: "yours" }, "Your move"],
+    ...shownProjects.map((p): [DeskFilter, string] => [{ kind: "project", project: p }, p ?? "No project"]),
+  ];
+  const items = filterItems(desk.items, filter);
+  const tasks = desk.items.flatMap((i) => i.members).filter((m) => m.kind === "task").length;
+  const sessions = desk.items.flatMap((i) => i.members).length - tasks;
+  return (
+    <div className="rl-desk">
+      <Vista waiting={yours} offDesk={desk.offDesk} />
+      <div className="rl-deskbar">
+        <h2>Work items</h2>
+        {filters.map(([f, label]) => (
+          <button
+            key={label + (f.kind === "project" ? "|p" : "")}
+            type="button"
+            aria-pressed={same(f, filter)}
+            onClick={() => setFilter(f)}
+          >
+            {f.kind === "project" && <i style={{ background: toneOf(desk.projects, f.project) }} />}
+            {label}
+          </button>
+        ))}
+      </div>
+      {items.length > 0 ? (
+        <div className="rl-tiles">
+          {items.map((item) => (
+            <Tile key={item.key} item={item} tone={toneOf(desk.projects, item.project)} />
+          ))}
+        </div>
+      ) : (
+        <p className="rl-empty">
+          {desk.items.length === 0 ? "No open sessions or running tasks." : "Nothing here under this filter."}
+        </p>
+      )}
+      <div className="rl-deskbase">
+        <span>
+          {sessions} open session{sessions === 1 ? "" : "s"} · {tasks} task{tasks === 1 ? "" : "s"} running or
+          held · {desk.controllers.length} Driver session{desk.controllers.length === 1 ? "" : "s"}
+        </span>
+      </div>
+    </div>
+  );
+}
