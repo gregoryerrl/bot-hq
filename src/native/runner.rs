@@ -2867,7 +2867,7 @@ impl Runner {
                 return self.finish(op, Some(run), State::Failed, "sandbox_refused", format!("{why}.")).await;
             }
         };
-        let settings = match launch::write_settings_for_start(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket, self.places.data_dir.as_deref(), local_main, chosen.effort.as_deref(), sandbox.as_ref()) {
+        let settings = match launch::write_settings_for_start(&self.places.runs_dir(), run, local.as_ref(), &self.places.exe, &self.places.socket, self.places.data_dir.as_deref(), local_main, chosen.effort.as_deref(), sandbox.as_ref(), Some(&checkout.path)) {
             Ok(settings) => settings,
             Err(failed) => {
                 self.end_run(run).await?;
@@ -4778,7 +4778,7 @@ impl Runner {
             Ok(sandbox) => sandbox,
             Err(why) => return Ok(Some(NotNow { code: "sandbox_refused", text: format!("{why}.") })),
         };
-        if let Err(failed) = launch::write_settings_for_start(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket, self.places.data_dir.as_deref(), false, effort.as_deref(), sandbox.as_ref()) {
+        if let Err(failed) = launch::write_settings_for_start(&self.places.runs_dir(), run.id, local.as_ref(), &self.places.exe, &self.places.socket, self.places.data_dir.as_deref(), false, effort.as_deref(), sandbox.as_ref(), Some(&project.checkout_path)) {
             return Ok(Some(NotNow { code: "settings_failed", text: format!("the run's settings file could not be written: {failed:#}.") }));
         }
         Ok(None)
@@ -7967,6 +7967,9 @@ mod tests {
             settings["hooks"]["SessionStart"].as_array().unwrap().iter().filter_map(|g| g["hooks"][0]["command"].as_str()).filter(|c| c.contains("private-env-file")).map(String::from).collect::<Vec<_>>()
         };
         assert_eq!(scrub(&settings).len(), 1, "{settings}");
+        // Key files are denied under the checkout the run is started in (#236).
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        assert!(deny.iter().filter_map(Value::as_str).any(|r| r.ends_with("/checkouts/pilot/**/*.pem)")), "{settings}");
         assert!(scrub(&settings)[0].ends_with(" --sandboxed"), "{settings}");
 
         // At rest, listed in `cwd`, under the run's account.

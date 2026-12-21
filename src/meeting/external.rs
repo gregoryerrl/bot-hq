@@ -239,10 +239,12 @@ pub fn redact_json(value: &Value) -> std::borrow::Cow<'_, Value> {
 /// (`policy::private_path`) after the user's own. A shape Claude Code does not
 /// document is refused, never replaced: the caller does not start on a guess.
 /// `sandboxed`: the run gets its prepared sandbox ([`add_sandbox`]), and its
-/// step keeps the sandbox runtime's own proxy (#235).
-pub fn add_boundary(settings: &mut serde_json::Map<String, Value>, exe: &std::path::Path, data_dir: Option<&std::path::Path>, sandboxed: bool) -> std::result::Result<(), String> {
+/// step keeps the sandbox runtime's own proxy (#235). `checkout`: the
+/// project's checkout the run is started in, a place key files are denied
+/// under (#236).
+pub fn add_boundary(settings: &mut serde_json::Map<String, Value>, exe: &std::path::Path, data_dir: Option<&std::path::Path>, sandboxed: bool, checkout: Option<&std::path::Path>) -> std::result::Result<(), String> {
     use crate::policy::boundary;
-    let rules = boundary::read_deny_rules(data_dir);
+    let rules = boundary::read_deny_rules(data_dir, checkout);
     boundary::merge_into(settings, &rules, data_dir.map(|data| boundary::env_scrub_group(exe, data, sandboxed)))?;
     match data_dir {
         Some(data) => boundary::add_pre_tool_use(settings, boundary::private_path_group(exe, data)),

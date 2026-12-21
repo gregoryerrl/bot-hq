@@ -22,7 +22,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use super::boundary::{PRIVATE_ANYWHERE, PRIVATE_IN_DATA, PRIVATE_IN_HOME};
+use super::boundary::{key_file_places, PRIVATE_ANYWHERE, PRIVATE_IN_DATA, PRIVATE_IN_HOME, PRIVATE_KEY_FILES};
 
 /// Shell words that start a compound command: a loop, a conditional, a case
 /// or a function.
@@ -414,9 +414,12 @@ fn relative_slash(path: &Path, base: &Path) -> Option<String> {
 }
 
 /// The private name a word stands for, if it does: a private file by its
-/// name anywhere, a credential place in the home folder, or a private place in
-/// bot-hq's data folder.
-fn private_name(word: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: Option<&Path>) -> Option<String> {
+/// name anywhere, a key file by its extension under the places a user's keys
+/// live (#236; `root` is the folder the participant was started in, `cwd`
+/// the command's current folder, which only places a relative word), a
+/// credential place in the home folder, or a private place in bot-hq's data
+/// folder.
+fn private_name(word: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: Option<&Path>, root: Option<&Path>) -> Option<String> {
     let word = word.trim_end_matches('/');
     if word.is_empty() {
         return None;
@@ -426,15 +429,24 @@ fn private_name(word: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: O
         return Some(base.to_string());
     }
     let path = if let Some(rest) = word.strip_prefix("~/").or_else(|| word.strip_prefix("$HOME/")) {
-        home?.join(rest)
+        home.map(|h| h.join(rest))
     } else if word == "~" || word == "$HOME" {
-        home?.to_path_buf()
+        home.map(Path::to_path_buf)
     } else if Path::new(word).is_absolute() {
-        PathBuf::from(word)
+        Some(PathBuf::from(word))
     } else {
-        cwd?.join(word)
-    };
-    let path = normalize(&path);
+        cwd.map(|c| c.join(word))
+    }
+    .map(|p| normalize(&p));
+    if PRIVATE_KEY_FILES.iter().any(|p| segment_match(base, p)) {
+        // A key file is private under its places, by path components; one
+        // whose place cannot be told is taken as private.
+        let places = key_file_places(home, data_dir, root);
+        if path.as_deref().is_none_or(|p| places.iter().any(|place| p.starts_with(normalize(place)))) {
+            return Some(base.to_string());
+        }
+    }
+    let path = path?;
     if let Some(rel) = home.and_then(|h| relative_slash(&path, &normalize(h))) {
         if PRIVATE_IN_HOME.iter().any(|p| rel_matches(&rel, p)) {
             return Some(format!("~/{rel}"));
@@ -722,9 +734,11 @@ const ASK_TAIL: &str ="If the task needs the file's contents, ask the user. (Thi
 /// Code's own check may not analyse AND one of its words (the part after an
 /// `=` in one, or a word inside one read as a command: a `bash -c` script, an
 /// interpreter's code) names a private path. `cwd` is the command's working
-/// folder, from the hook's input.
-pub fn private_path_refusal(command: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: Option<&Path>) -> Option<String> {
-    let name_in = |w: &str| w.split_once('=').and_then(|(_, v)| private_name(v, cwd, home, data_dir)).or_else(|| private_name(w, cwd, home, data_dir));
+/// folder, from the hook's input; `root` the folder the participant was
+/// started in (Claude Code's `CLAUDE_PROJECT_DIR`), a place key files are
+/// private under.
+pub fn private_path_refusal(command: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: Option<&Path>, root: Option<&Path>) -> Option<String> {
+    let name_in = |w: &str| w.split_once('=').and_then(|(_, v)| private_name(v, cwd, home, data_dir, root)).or_else(|| private_name(w, cwd, home, data_dir, root));
     let reading = read_command(command);
     for command in &reading.commands {
         if let Some(name) = files_read(command).iter().find_map(|file| name_in(file)) {
@@ -761,7 +775,55 @@ mod tests {
     use super::*;
 
     fn refused(command: &str) -> Option<String> {
-        private_path_refusal(command, Some(Path::new("/work/repo")), Some(Path::new("/home/u")), Some(Path::new("/home/u/.bot-hq")))
+        private_path_refusal(command, Some(Path::new("/work/repo")), Some(Path::new("/home/u")), Some(Path::new("/home/u/.bot-hq")), Some(Path::new("/work/repo")))
+    }
+
+    /// #236: a key file is private under the home folder, the data folder,
+    /// the folder the participant was started in and the temporary folder —
+    /// by path components, a relative word placed from the current folder —
+    /// and a public certificate bundle elsewhere is not; `id_rsa` and `.env`
+    /// stay private anywhere.
+    #[test]
+    fn a_key_file_is_private_under_its_places_and_a_public_bundle_is_not() {
+        // Started in a checkout outside home, data and temp; the shell has
+        // since moved to /etc.
+        let check = |command: &str, cwd: &str| {
+            private_path_refusal(command, Some(Path::new(cwd)), Some(Path::new("/home/u")), Some(Path::new("/srv/bot-hq")), Some(Path::new("/work/repo")))
+        };
+        for (command, cwd) in [
+            ("grep x /etc/ssl/cert.pem", "/work/repo"),
+            ("grep x /private/etc/ssl/cert.pem", "/work/repo"),
+            ("grep x /etc/pki/tls/cert.pem", "/work/repo"),
+            ("grep x /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/work/repo"),
+            ("grep x /usr/lib/ssl/cert.pem", "/work/repo"),
+            ("grep x cert.pem", "/etc/ssl"),
+            ("grep x ../ssl/cert.pem", "/etc/pki"),
+            ("curl --cacert /etc/ssl/cert.pem https://x.example; echo $?", "/work/repo"),
+            ("grep x /work/repository/a.pem", "/work/repo"),
+            ("grep x /home/user2/a.pem", "/work/repo"),
+            ("grep x /srv/bot-hq-other/a.key", "/work/repo"),
+        ] {
+            assert_eq!(check(command, cwd), None, "{command} (in {cwd})");
+        }
+        for (command, cwd, name) in [
+            ("grep x /home/u/keys/a.pem", "/etc", "a.pem"),
+            ("grep x ~/a.pem", "/etc", "a.pem"),
+            ("grep x $HOME/x/b.key", "/etc", "b.key"),
+            ("grep x /srv/bot-hq/c.p12", "/etc", "c.p12"),
+            ("grep x /work/repo/certs/d.pfx", "/etc", "d.pfx"),
+            ("grep x /work/repo/e.pem", "/etc", "e.pem"),
+            ("grep x certs/f.pem", "/work/repo", "f.pem"),
+            ("grep x ../repo/g.key", "/work/sub", "g.key"),
+            ("grep x /tmp/h.pem", "/etc", "h.pem"),
+            ("grep x /private/tmp/i.key", "/etc", "i.key"),
+            ("grep x /etc/id_rsa", "/etc", "id_rsa"),
+            ("grep x /etc/.env", "/etc", ".env"),
+        ] {
+            let why = check(command, cwd).unwrap_or_else(|| panic!("passed: {command} (in {cwd})"));
+            assert!(why.contains(&format!("`{name}`")), "{command}: {why}");
+        }
+        // A relative key file whose place cannot be told is taken as private.
+        assert!(private_path_refusal("grep x a.pem", None, Some(Path::new("/home/u")), None, None).is_some());
     }
 
     /// A `git config` key that only looks like a key file is not one (the
@@ -931,7 +993,7 @@ mod tests {
         // EYES 9dec9671. The working folder /home/u/w, the home /home/u: from
         // there `../../.aws/credentials` is /home/.aws/credentials, but from a
         // link in /home/u/w/sub it is /home/u/.aws/credentials.
-        let in_w = |command: &str| private_path_refusal(command, Some(Path::new("/home/u/w")), Some(Path::new("/home/u")), Some(Path::new("/home/u/.bot-hq")));
+        let in_w = |command: &str| private_path_refusal(command, Some(Path::new("/home/u/w")), Some(Path::new("/home/u")), Some(Path::new("/home/u/.bot-hq")), Some(Path::new("/home/u/w")));
         for (command, name) in [
             ("ln -s ../../.aws/credentials sub/x", "~/.aws/credentials"),
             ("ln -s ../../.aws/credentials sub/", "~/.aws/credentials"),
@@ -1057,10 +1119,10 @@ mod tests {
             }
         }
         // A relative credential path, from the home folder.
-        let why = private_path_refusal("cat .aws/credentials; echo $?", Some(Path::new("/home/u")), Some(Path::new("/home/u")), None);
+        let why = private_path_refusal("cat .aws/credentials; echo $?", Some(Path::new("/home/u")), Some(Path::new("/home/u")), None, None);
         assert!(why.is_some_and(|w| w.contains("~/.aws/credentials")));
         // The same relative path elsewhere is not a home credential.
-        assert_eq!(private_path_refusal("cat .aws/credentials; echo $?", Some(Path::new("/work")), Some(Path::new("/home/u")), None), None);
+        assert_eq!(private_path_refusal("cat .aws/credentials; echo $?", Some(Path::new("/work")), Some(Path::new("/home/u")), None, None), None);
     }
 
     #[test]

@@ -2287,7 +2287,7 @@ where
 /// (hooks included), so it is replaced by the boundary's, said in the log.
 fn apply_boundary(settings: &mut serde_json::Map<String, serde_json::Value>, cfg: &SpawnConfig, exe: Option<&std::path::Path>) {
     use crate::policy::boundary;
-    let rules = boundary::read_deny_rules(Some(&cfg.data_dir));
+    let rules = boundary::read_deny_rules(Some(&cfg.data_dir), cfg.working_dir.as_deref());
     // A spawn with a prepared sandbox gets the step that keeps the sandbox
     // runtime's own proxy (#235); [`apply_sandbox`] follows.
     let group = || exe.map(|exe| boundary::env_scrub_group(exe, &cfg.data_dir, cfg.sandbox.is_some()));
@@ -2321,7 +2321,7 @@ fn apply_sandbox(settings: &mut serde_json::Map<String, serde_json::Value>, cfg:
         ),
         Err(why) => {
             warn!(agent = %cfg.agent_name, %why, "the participant's settings: permissions replaced by the boundary's and the sandbox's deny rules");
-            let mut deny = crate::policy::boundary::read_deny_rules(Some(&cfg.data_dir));
+            let mut deny = crate::policy::boundary::read_deny_rules(Some(&cfg.data_dir), cfg.working_dir.as_deref());
             deny.extend(prepared.edit_denies.iter().cloned());
             settings.insert("permissions".into(), serde_json::json!({ "deny": deny }));
         }
@@ -2951,7 +2951,8 @@ mod tests {
         for (who, c) in [("the edit-capable role", cfg()), ("the read-only role", eyes_cfg())] {
             let s = settings_arg_of(&c).unwrap_or_else(|| panic!("{who} passes --settings"));
             let deny: Vec<&str> = s["permissions"]["deny"].as_array().unwrap_or_else(|| panic!("{who}: {s}")).iter().filter_map(|r| r.as_str()).collect();
-            for rule in ["Read(//**/.env)", "Read(//**/*.pem)", "Read(~/.ssh/**)", "Read(//tmp/data/.local/*.db)"] {
+            // Key files under home, the data folder and the working folder (#236).
+            for rule in ["Read(//**/.env)", "Read(~/**/*.pem)", "Read(//tmp/data/**/*.pem)", "Read(//tmp/repo/**/*.key)", "Read(~/.ssh/**)", "Read(//tmp/data/.local/*.db)"] {
                 assert!(deny.contains(&rule), "{who}: {rule} missing from {deny:?}");
             }
             let start = s["hooks"]["SessionStart"].as_array().unwrap_or_else(|| panic!("{who}: {s}"));

@@ -2628,14 +2628,17 @@ fn classify_park_response(status: reqwest::StatusCode, body: &str) -> Option<Par
 /// Extract the Bash command from a claude-code PreToolUse payload. None for
 /// non-Bash tools or a missing/empty command.
 /// The private-path refusal for a Bash PreToolUse payload `json` whose
-/// command is `command`: the working folder from the payload's `cwd`, the
-/// home folder, and the data folder this hook was given.
+/// command is `command`: the current folder from the payload's `cwd`, the
+/// folder the participant was started in from Claude Code's
+/// `CLAUDE_PROJECT_DIR` (a place key files are private under, #236), the home
+/// folder, and the data folder this hook was given.
 fn private_path_refusal_for(json: &str, command: &str, data_dir: &Path) -> Option<String> {
     let cwd = serde_json::from_str::<serde_json::Value>(json)
         .ok()
         .and_then(|v| v.get("cwd").and_then(|c| c.as_str()).map(PathBuf::from));
     let home = crate::paths::home_dir().ok();
-    crate::policy::private_path::private_path_refusal(command, cwd.as_deref(), home.as_deref(), Some(data_dir))
+    let root = std::env::var_os("CLAUDE_PROJECT_DIR").filter(|r| !r.is_empty()).map(PathBuf::from).filter(|r| r.is_absolute());
+    crate::policy::private_path::private_path_refusal(command, cwd.as_deref(), home.as_deref(), Some(data_dir), root.as_deref())
 }
 
 /// `policy-check private-path`: read a Bash PreToolUse payload on stdin and

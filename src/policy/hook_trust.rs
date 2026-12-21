@@ -475,7 +475,7 @@ mod tests {
     fn the_effective_deny_rules_cover_the_keys_folder_and_the_probe_only() {
         let d = data();
         ensure_signing_key(d.path()).unwrap();
-        let rules = crate::policy::boundary::read_deny_rules(Some(d.path()));
+        let rules = crate::policy::boundary::read_deny_rules(Some(d.path()), None);
         // Claude Code's absolute form: `//` then the POSIX path, so
         // `C:\Users\a` is `//c/Users/a` on Windows.
         let rule = |p: PathBuf| format!("Read({})", crate::policy::boundary::absolute_rule_path(&p).unwrap());

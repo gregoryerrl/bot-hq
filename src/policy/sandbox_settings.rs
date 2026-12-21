@@ -300,7 +300,7 @@ pub fn deny_reads(inputs: &SandboxInputs<'_>) -> Vec<String> {
     let roots: Vec<String> =
         inputs.working_dir.and_then(sandbox_path).into_iter().chain(std::iter::once("~".to_string())).collect();
     for root in &roots {
-        for p in crate::policy::boundary::PRIVATE_ANYWHERE {
+        for p in crate::policy::boundary::PRIVATE_ANYWHERE.iter().chain(crate::policy::boundary::PRIVATE_KEY_FILES) {
             out.push(format!("{root}/**/{p}"));
         }
     }

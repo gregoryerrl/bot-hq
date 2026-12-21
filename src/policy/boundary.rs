@@ -25,9 +25,10 @@ use serde_json::{json, Map, Value};
 
 use super::assigned_secrets::{find_assigned, key_kind, KeyKind, URL_PASSWORD};
 
-/// Private files wherever they are: environment files (listed one by one —
-/// a deny rule has no exception, and `.env.example` stays readable) and key
-/// files (`*.pub` outside a denied folder stays readable).
+/// Private files wherever they are, by their name: environment files (listed
+/// one by one — a deny rule has no exception, and `.env.example` stays
+/// readable) and SSH private keys (`*.pub` outside a denied folder stays
+/// readable). Key files named by their extension are [`PRIVATE_KEY_FILES`].
 pub const PRIVATE_ANYWHERE: &[&str] = &[
     ".env",
     ".env.local",
@@ -39,15 +40,21 @@ pub const PRIVATE_ANYWHERE: &[&str] = &[
     ".env.dev",
     ".env.test",
     ".env.testing",
-    "*.pem",
-    "*.key",
-    "*.p12",
-    "*.pfx",
     "id_rsa",
     "id_dsa",
     "id_ecdsa",
     "id_ed25519",
 ];
+
+/// Key files by their extension, private under the places a user's keys
+/// live ([`key_file_roots`]: the home folder, bot-hq's data folder, the
+/// working folder and the shared temporary folder), not everywhere (feedback
+/// #236): the system's public certificate bundles carry the same names
+/// (`/etc/ssl/cert.pem` on macOS and Alpine, `/etc/pki/tls/cert.pem` and
+/// `tls-ca-bundle.pem` on Fedora, `/usr/lib/ssl/cert.pem`), and Claude Code's
+/// sandbox enforces a `Read(…)` deny rule as an OS read denial, so a
+/// `Read(//**/*.pem)` left no HTTPS certificate verifiable inside it.
+pub const PRIVATE_KEY_FILES: &[&str] = &["*.pem", "*.key", "*.p12", "*.pfx"];
 
 /// Private places in the home folder: credential stores and sign-in files.
 /// A folder is denied whole (`~/.ssh/**` includes its public keys).
@@ -105,16 +112,60 @@ pub(crate) fn absolute_rule_path(path: &Path) -> Option<String> {
     text.starts_with('/').then(|| format!("/{text}"))
 }
 
-/// The `Read(…)` deny rules for `permissions.deny`: the private set, and the
-/// data folder's private places when the folder is known and absolute.
-pub fn read_deny_rules(data_dir: Option<&Path>) -> Vec<String> {
+/// The `Read(…)` deny rules for `permissions.deny`: the private names
+/// everywhere, the key files under [`key_file_roots`] (`working_dir`: the
+/// folder the participant is started in, when the caller knows it), the home
+/// folder's credential places, and the data folder's private places when the
+/// folder is known and absolute.
+pub fn read_deny_rules(data_dir: Option<&Path>, working_dir: Option<&Path>) -> Vec<String> {
+    read_deny_rules_in(data_dir, working_dir, crate::paths::home_dir().ok().as_deref())
+}
+
+fn read_deny_rules_in(data_dir: Option<&Path>, working_dir: Option<&Path>, home: Option<&Path>) -> Vec<String> {
     let mut rules: Vec<String> = PRIVATE_ANYWHERE.iter().map(|p| format!("Read(//**/{p})")).collect();
+    for root in key_file_roots(data_dir, working_dir, home) {
+        rules.extend(PRIVATE_KEY_FILES.iter().map(|p| format!("Read({root}/**/{p})")));
+    }
     rules.extend(PRIVATE_IN_HOME.iter().map(|p| format!("Read(~/{p})")));
     if let Some(local) = data_dir.and_then(|d| absolute_rule_path(&d.join(".local"))) {
         let local = local.trim_end_matches('/');
         rules.extend(PRIVATE_IN_DATA.iter().map(|p| format!("Read({local}/{p})")));
     }
     rules
+}
+
+/// The roots under which [`PRIVATE_KEY_FILES`] are denied, as Claude Code's
+/// rules name them, each once: `~`; the data folder and the working folder
+/// when absolute and not inside the home folder (which `~` covers already)
+/// nor a filesystem's root; and, on Unix, `//tmp` and `//private/tmp` (where
+/// macOS's `/tmp` leads).
+pub fn key_file_roots(data_dir: Option<&Path>, working_dir: Option<&Path>, home: Option<&Path>) -> Vec<String> {
+    let mut roots = vec!["~".to_string()];
+    for dir in [data_dir, working_dir].into_iter().flatten() {
+        if dir.parent().is_none() || home.is_some_and(|h| dir.starts_with(h)) {
+            continue;
+        }
+        if let Some(root) = absolute_rule_path(dir) {
+            roots.push(root.trim_end_matches('/').to_string());
+        }
+    }
+    if cfg!(unix) {
+        roots.extend(["//tmp".to_string(), "//private/tmp".to_string()]);
+    }
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|r| seen.insert(r.clone()));
+    roots
+}
+
+/// The places [`PRIVATE_KEY_FILES`] are private under, as paths, for a check
+/// on a command's text (`policy::private_path`): the same places as
+/// [`key_file_roots`], with `root` the folder the participant was started in.
+pub fn key_file_places(home: Option<&Path>, data_dir: Option<&Path>, root: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut places: Vec<std::path::PathBuf> = [home, data_dir, root].into_iter().flatten().map(Path::to_path_buf).collect();
+    if cfg!(unix) {
+        places.extend([std::path::PathBuf::from("/tmp"), std::path::PathBuf::from("/private/tmp")]);
+    }
+    places
 }
 
 /// Whether a variable is private: its name is a credential's
@@ -648,10 +699,13 @@ mod tests {
     #[test]
     fn the_rules_are_absolute_for_files_anywhere_and_rooted_for_home_and_data() {
         let data = if cfg!(windows) { PathBuf::from(r"C:\Users\u\.bot-hq") } else { PathBuf::from("/Users/u/.bot-hq") };
-        let rules = read_deny_rules(Some(&data));
+        let home = if cfg!(windows) { PathBuf::from(r"C:\Users\u") } else { PathBuf::from("/Users/u") };
+        let rules = read_deny_rules_in(Some(&data), None, Some(&home));
         assert!(rules.contains(&"Read(//**/.env)".to_string()));
         assert!(rules.contains(&"Read(//**/.env.local)".to_string()));
-        assert!(rules.contains(&"Read(//**/*.pem)".to_string()));
+        assert!(rules.contains(&"Read(//**/id_rsa)".to_string()));
+        assert!(rules.contains(&"Read(~/**/*.pem)".to_string()));
+        assert!(!rules.iter().any(|r| r.starts_with("Read(//**/*.")), "no key-file rule everywhere: {rules:?}");
         assert!(rules.contains(&"Read(~/.ssh/**)".to_string()));
         assert!(rules.contains(&"Read(~/.codex*/auth.json)".to_string()));
         let local = if cfg!(windows) { "//c/Users/u/.bot-hq/.local" } else { "//Users/u/.bot-hq/.local" };
@@ -660,8 +714,102 @@ mod tests {
         // Never a rule for the readable examples, the Context Library or the worktrees.
         assert!(!rules.iter().any(|r| r.contains(".env.example") || r.contains("library") || r.contains("worktrees")), "{rules:?}");
         assert!(rules.iter().all(|r| r.starts_with("Read(//") || r.starts_with("Read(~/")), "{rules:?}");
-        // No data folder, no data rules.
-        assert_eq!(read_deny_rules(None).len(), PRIVATE_ANYWHERE.len() + PRIVATE_IN_HOME.len());
+        // No data folder, no data rules: the names, the key files under `~`
+        // (and the temporary folder on Unix), the home places.
+        let roots = if cfg!(unix) { 3 } else { 1 };
+        assert_eq!(read_deny_rules_in(None, None, Some(&home)).len(), PRIVATE_ANYWHERE.len() + roots * PRIVATE_KEY_FILES.len() + PRIVATE_IN_HOME.len());
+    }
+
+    /// #236: key files are denied under the home folder, the data folder, the
+    /// working folder and the temporary folder, each once; a folder inside
+    /// home is covered by `~`; a filesystem's root is never a root.
+    #[cfg(unix)]
+    #[test]
+    fn key_files_are_denied_under_their_roots_only() {
+        let home = Path::new("/Users/u");
+        assert_eq!(key_file_roots(None, None, Some(home)), ["~", "//tmp", "//private/tmp"]);
+        assert_eq!(
+            key_file_roots(Some(Path::new("/Users/u/.bot-hq")), Some(Path::new("/Users/u/Projects/app")), Some(home)),
+            ["~", "//tmp", "//private/tmp"],
+            "folders inside home are covered by ~"
+        );
+        assert_eq!(
+            key_file_roots(Some(Path::new("/srv/bot-hq")), Some(Path::new("/Volumes/dev/app")), Some(home)),
+            ["~", "//srv/bot-hq", "//Volumes/dev/app", "//tmp", "//private/tmp"]
+        );
+        assert_eq!(key_file_roots(Some(Path::new("/srv/x")), Some(Path::new("/srv/x/")), Some(home)), ["~", "//srv/x", "//tmp", "//private/tmp"], "once");
+        assert_eq!(key_file_roots(None, Some(Path::new("/")), Some(home)), ["~", "//tmp", "//private/tmp"], "never the root");
+        assert_eq!(key_file_roots(None, Some(Path::new("/tmp")), None), ["~", "//tmp", "//private/tmp"]);
+        let rules = read_deny_rules_in(Some(Path::new("/srv/bot-hq")), Some(Path::new("/Volumes/dev/app")), Some(home));
+        for p in PRIVATE_KEY_FILES {
+            for root in ["~", "//srv/bot-hq", "//Volumes/dev/app", "//tmp", "//private/tmp"] {
+                assert!(rules.contains(&format!("Read({root}/**/{p})")), "{root} {p}: {rules:?}");
+            }
+        }
+    }
+
+    /// #236: the literal rules a participant is given, read as Claude Code
+    /// reads a path pattern (gitignore-style, `**` any folders, `*` within
+    /// one name), cover no public certificate bundle, macOS's or Linux's,
+    /// and still cover a key in the home folder, the data folder, the working
+    /// folder and the temporary folder.
+    #[cfg(unix)]
+    #[test]
+    fn no_rule_covers_a_public_certificate_bundle() {
+        fn glob(path: &str, pattern: &str) -> bool {
+            fn seg(t: &str, p: &str) -> bool {
+                match p.split_once('*') {
+                    None => t == p,
+                    Some((pre, rest)) => t.strip_prefix(pre).is_some_and(|tail| (0..=tail.len()).any(|k| tail.is_char_boundary(k) && seg(&tail[k..], rest))),
+                }
+            }
+            fn walk(t: &[&str], p: &[&str]) -> bool {
+                match p.split_first() {
+                    None => t.is_empty(),
+                    Some((&"**", rest)) => (0..=t.len()).any(|k| walk(&t[k..], rest)),
+                    Some((first, rest)) => t.split_first().is_some_and(|(h, tail)| seg(h, first) && walk(tail, rest)),
+                }
+            }
+            let t: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            let p: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+            walk(&t, &p)
+        }
+        let home = "/Users/u";
+        let rules = read_deny_rules_in(Some(Path::new("/srv/bot-hq")), Some(Path::new("/Volumes/dev/app")), Some(Path::new(home)));
+        let patterns: Vec<String> = rules
+            .iter()
+            .map(|r| r.trim_start_matches("Read(").trim_end_matches(')').to_string())
+            .map(|p| match p.strip_prefix("~/") {
+                Some(rest) => format!("{home}/{rest}"),
+                None => p.trim_start_matches('/').to_string(),
+            })
+            .collect();
+        let covered = |path: &str| patterns.iter().any(|p| glob(path, p));
+        for bundle in [
+            "/etc/ssl/cert.pem",
+            "/private/etc/ssl/cert.pem",
+            "/etc/pki/tls/cert.pem",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/ssl/certs/ISRG_Root_X1.pem",
+            "/usr/lib/ssl/cert.pem",
+            "/opt/homebrew/etc/openssl@3/cert.pem",
+            "/usr/local/etc/openssl@3/cert.pem",
+        ] {
+            assert!(!covered(bundle), "{bundle} is denied: {patterns:?}");
+        }
+        for key in [
+            "/Users/u/x.pem",
+            "/Users/u/keys/deploy.key",
+            "/srv/bot-hq/a.p12",
+            "/Volumes/dev/app/certs/server.pfx",
+            "/tmp/k.pem",
+            "/private/tmp/sub/k.key",
+            "/anywhere/.env",
+            "/anywhere/id_rsa",
+        ] {
+            assert!(covered(key), "{key} is not denied: {patterns:?}");
+        }
     }
 
     #[test]
