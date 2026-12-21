@@ -1069,7 +1069,10 @@ hosted, unchanged, under `/relay/classic`.
 | `frontend/src/relay/Vista.tsx` | the landscape over the Desk: the real count of work items on the user's move, and a line for Driver sessions that need the user (never folded into the count) | S |
 | `frontend/src/relay/model.ts` | the Desk as a pure function of the reads: `parseRef` (`#n`, `PR n`, `pull request n`), a session's and a task's move (yours / watching / parked) with its reason, `workItems` (one per project + number, or per member without one; folded user's-move-first) | M |
 | `frontend/src/relay/Desk.tsx` | the Desk page: vista, filters (All / Your move / project), tiles, the counts line | S |
-| `frontend/src/relay/Tile.tsx` | one work item: project, number, move, reason, its members (each opens its classic page hosted in Relay) | S |
+| `frontend/src/relay/Tile.tsx` | one work item: project, number, move, reason, its members (each opens its classic page hosted in Relay); on the user's move it leads to the item's first card in the Queue | S |
+| `frontend/src/relay/cards.ts` | the Queue as pure functions of tray rows: `queueOrder` (urgent gates, gates, close cards, questions; oldest first), card kinds, `gateQuestion`/`reviewWords` (the classic gate's rules restated, so `ApprovalGate.tsx` stays unchanged), `approveLocked`, `ledger`/`ledgerWords` (who decided, from `decided_by`), and the two answer paths: `resolveGate` (`resolve_choice`) and `answerQuestion` (`send_user_response` with one pick) | M |
+| `frontend/src/relay/Queue.tsx` | the Queue page: the open cards (selection pinned by `?card=`, never moved by a refetch or an answer), the card, the Answered ledger (`list_session_tray` per open session); `useQueue` (the top bar's count) | M |
+| `frontend/src/relay/QueueCard.tsx` | one open card answered on the spot: the exact command verbatim, the reviewer's read (Approve locked while queued for it), Reject with reason, the stale-gate second ask, one answer per click, A / X / 1–9 only while the card holds the focus and never while typing | M |
 | `frontend/src/relay/useRelayData.ts` | Relay's reads, on the classic query keys so `Providers`' invalidations refresh them: `useNeeds` (tray + halts through `needsYouBySession`), `useControllers`, `useSessionProjects`, `useNativeBoards`, `useDesk` (with `readState`: the vista states a count only once every read behind it answered; `list_sessions` re-read on `agent:messages:batch`, throttled as the classic dashboard does) | M |
 | `frontend/src/relay/tickerFeed.ts` | the ticker's in-memory store: the followed backend events (`TICKER_EVENTS`) since Relay opened, the last 200 kept | S |
 | `frontend/src/relay/Ticker.tsx` | `useTickerFeed` (subscribes the store while Relay is mounted) and the ticker line | S |
@@ -1087,7 +1090,8 @@ frontend sweeps (`colorTokens`, `typeScale`, `buttonLook`, `overflow`) run over
 its `.ts/.tsx` like every other file, and Relay draws with `rl-` classes, not
 Tailwind utilities. `vite.config.ts` lets `relay.css` through to vitest (like
 `index.css`) so its test reads the real file. No two files here may differ only
-in case (`Ticker.tsx` beside a `ticker.ts` resolved to the wrong one on macOS).
+in case (`Ticker.tsx` beside a `ticker.ts` resolved to the wrong one on macOS;
+`relayRoutes.test.tsx` checks the folder).
 
 ---
 

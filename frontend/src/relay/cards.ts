@@ -1,0 +1,139 @@
+/**
+ * Relay's Queue, as pure functions of the tray rows the backend returns
+ * (`list_pending_tray`, `list_session_tray`), and the two answer paths the
+ * classic session view uses — nothing else decides a card.
+ *
+ * - A GATE (`approval`, `close`; `isApproval`) is answered with
+ *   `resolve_choice(choiceId, picked, confirmStale)`: `Approve`, `Reject` or
+ *   `Reject — <reason>`. An aged gate answers `needs_stale_confirm` first,
+ *   and only a second, explicit call with `confirmStale` decides it.
+ * - A QUESTION (`choice`, `request`; `isTrayItem`) is answered with
+ *   `send_user_response(sessionId, note, [{choice_id, picked}])` — the
+ *   classic Send with one pick. It starts a dormant session first and can
+ *   release a Pause; the card says so before the click.
+ */
+import { invoke } from "@tauri-apps/api/core";
+import { isApproval, isTrayItem } from "../components/HaltBanner";
+import type { ResolveResult, SessionTrayView } from "../lib/bindings";
+
+export type Card = SessionTrayView;
+
+/** Is the row a card the Queue shows (a gate or a question; not a legacy
+ *  halt row)? */
+export const isCard = (r: Pick<Card, "kind" | "options">) => isApproval(r) || isTrayItem(r);
+
+export type CardKind = "urgent" | "gate" | "close" | "request" | "question";
+
+export function cardKind(c: Pick<Card, "kind" | "options" | "urgent_reason">): CardKind {
+  if (c.kind === "close") return "close";
+  if (isApproval(c)) return c.urgent_reason ? "urgent" : "gate";
+  return c.kind === "request" ? "request" : "question";
+}
+
+export const KIND_LABEL: Record<CardKind, string> = {
+  urgent: "Urgent approval",
+  gate: "Approval",
+  close: "Close session?",
+  request: "Request",
+  question: "Question",
+};
+
+const KIND_RANK: Record<CardKind, number> = { urgent: 0, gate: 1, close: 2, request: 3, question: 3 };
+
+/** Open cards in the order the user should meet them: urgent gates, gates,
+ *  close cards, then requests and questions; oldest first within each. */
+export function queueOrder(rows: readonly Card[]): Card[] {
+  return rows
+    .filter((r) => r.status === "pending" && isCard(r))
+    .map((r, i) => ({ r, i }))
+    .sort(
+      (a, b) =>
+        KIND_RANK[cardKind(a.r)] - KIND_RANK[cardKind(b.r)] ||
+        a.r.asked_at.localeCompare(b.r.asked_at) ||
+        a.i - b.i,
+    )
+    .map(({ r }) => r);
+}
+
+/** The host's own gate menu: one-click Approve / Reject. Anything else on a
+ *  gate is shown as its own buttons. */
+export const isCanonicalMenu = (options: readonly string[]) =>
+  options.length === 0 || (options.length === 2 && options[0] === "Approve" && options[1] === "Reject");
+
+/** What Reject sends: the reason rides after an em dash, as the classic gate
+ *  sends it. */
+export const rejectPick = (reason: string) => (reason.trim() ? `Reject — ${reason.trim()}` : "Reject");
+
+/**
+ * A gate's question without its command (the command is shown apart,
+ * verbatim). The classic gate's own rule (`ApprovalGate.tsx` `gatePrompt`),
+ * restated here so the classic component stays unchanged.
+ */
+export function gateQuestion(c: Pick<Card, "prompt" | "command_text">): string {
+  if (!c.command_text) return c.prompt;
+  const question = c.prompt.split("\n", 1)[0]?.trim() || "Run gated command in this session's repo?";
+  const fenced = `\`${c.command_text}\``;
+  const at = c.prompt.indexOf(fenced);
+  const after = at >= 0 ? c.prompt.slice(at + fenced.length).trim() : "";
+  return after ? `${question}\n${after}` : question;
+}
+
+/** The reviewer's read, as the classic gate says it (`reviewLine`), from the
+ *  row's structured state; `null` when there is nothing to say. */
+export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "reviewed_at" | "command_text">): string | null {
+  switch (c.review_state) {
+    case "reviewed": {
+      const at = c.reviewed_at ? ` · ${c.reviewed_at.slice(11, 16)}Z` : "";
+      return c.reviewed_by ? `Reviewed by ${c.reviewed_by}${at}` : `Reviewed${at} — reader not recorded`;
+    }
+    case "skipped":
+      return "Review skipped — reached you without the reviewer's read (the request says why)";
+    case "queued_for_review":
+      return "Waiting for the reviewer's read";
+    case "not_applicable":
+      return c.command_text ? "No reviewer step (push gate) — it parks for you directly" : null;
+    default:
+      return null;
+  }
+}
+
+/** Approve stays locked until the reviewer has read the text as it stands
+ *  (the brief's truth): a gate still queued for its read is not approvable
+ *  here. */
+export const approveLocked = (c: Pick<Card, "review_state">) => c.review_state === "queued_for_review";
+
+/** How a settled row reads on the Answered ledger, and who decided it. */
+export function ledgerWords(c: Card): { what: string; who: string } {
+  switch (c.status) {
+    case "answered":
+      return {
+        what: c.picked_option ? `Answered: ${c.picked_option}` : "Answered",
+        who: c.decided_by ?? `Who answered is not recorded${c.decided_by_unknown ? ` (${c.decided_by_unknown})` : ""}`,
+      };
+    case "withdrawn":
+      return { what: "Withdrawn by the participant that asked", who: "nobody answered it" };
+    case "superseded":
+      return { what: "Replaced by a newer card", who: "nobody answered it" };
+    case "auto_running":
+    case "auto_resolved":
+      return { what: "Ran under an allow rule, without a card", who: "nobody was asked" };
+    default:
+      return { what: c.status, who: "" };
+  }
+}
+
+/** The ledger: settled rows across sessions, newest first. */
+export function ledger(rows: readonly Card[], keep = 50): Card[] {
+  return rows
+    .filter((r) => r.status !== "pending" && isCard(r))
+    .sort((a, b) => (b.answered_at ?? b.asked_at).localeCompare(a.answered_at ?? a.asked_at))
+    .slice(0, keep);
+}
+
+/** Answer a gate. */
+export const resolveGate = (choiceId: string, picked: string, confirmStale: boolean) =>
+  invoke<ResolveResult>("resolve_choice", { choiceId, picked, confirmStale });
+
+/** Answer a question with one of its options, and an optional note. */
+export const answerQuestion = (sessionId: string, choiceId: string, picked: string, note: string) =>
+  invoke<null>("send_user_response", { sessionId, text: note, picks: [{ choice_id: choiceId, picked }] });

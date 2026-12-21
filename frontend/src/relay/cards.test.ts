@@ -1,0 +1,89 @@
+import { describe, expect, it } from "vitest";
+import { cardKind, gateQuestion, isCard, ledger, ledgerWords, queueOrder, rejectPick, type Card } from "./cards";
+
+const card = (over: Partial<Card> = {}): Card => ({
+  id: 1,
+  session_id: "s-1",
+  choice_id: "c-1",
+  agent: "hands",
+  kind: "choice",
+  prompt: "Which one?",
+  options: ["Yes", "No"],
+  status: "pending",
+  picked_option: null,
+  command_text: null,
+  asked_at: "2026-12-21T10:00:00Z",
+  answered_at: null,
+  urgent_reason: null,
+  run_not_before: null,
+  run_not_after: null,
+  scheduled: false,
+  stale: false,
+  exit_code: null,
+  run_refusal: null,
+  review_state: "unrecorded",
+  reviewed_by: null,
+  reviewed_at: null,
+  decided_by: null,
+  decided_by_unknown: null,
+  ...over,
+});
+
+const gate = (over: Partial<Card> = {}) => card({ kind: "approval", options: ["Approve", "Reject"], ...over });
+
+describe("the queue's order", () => {
+  it("meets urgent gates, gates, close cards, then questions; oldest first in each", () => {
+    const rows = [
+      card({ choice_id: "q-old", asked_at: "2026-12-21T09:00:00Z" }),
+      card({ choice_id: "r", kind: "request", asked_at: "2026-12-21T08:00:00Z" }),
+      gate({ choice_id: "g-new", asked_at: "2026-12-21T11:00:00Z" }),
+      gate({ choice_id: "g-old", asked_at: "2026-12-21T10:00:00Z" }),
+      card({ choice_id: "close", kind: "close", options: ["Approve", "Reject"] }),
+      gate({ choice_id: "urgent", urgent_reason: "prod is down", asked_at: "2026-12-21T12:00:00Z" }),
+      card({ choice_id: "done", status: "answered" }),
+      card({ choice_id: "legacy-halt", kind: "halt", options: [] }),
+    ];
+    expect(queueOrder(rows).map((c) => c.choice_id)).toEqual(["urgent", "g-old", "g-new", "close", "r", "q-old"]);
+  });
+
+  it("knows a card from a legacy halt row, and each card's kind", () => {
+    expect(isCard(card({ kind: "halt", options: [] }))).toBe(false);
+    expect(cardKind(gate())).toBe("gate");
+    expect(cardKind(gate({ urgent_reason: "x" }))).toBe("urgent");
+    expect(cardKind(card({ kind: "close", options: ["Approve", "Reject"] }))).toBe("close");
+    // An agent's own request with Approve/Reject labels is a question, not a gate.
+    expect(cardKind(card({ kind: "request", options: ["Approve", "Reject"] }))).toBe("request");
+  });
+});
+
+describe("a gate's words", () => {
+  it("sends Reject with its reason after an em dash", () => {
+    expect(rejectPick("  ")).toBe("Reject");
+    expect(rejectPick(" wrong branch ")).toBe("Reject — wrong branch");
+  });
+
+  it("keeps the question and drops the fenced command it shows apart", () => {
+    const c = gate({ prompt: "Run this?\n`git push origin x`\nit publishes", command_text: "git push origin x" });
+    expect(gateQuestion(c)).toBe("Run this?\nit publishes");
+  });
+});
+
+describe("the ledger", () => {
+  it("lists settled cards newest first and says who decided each", () => {
+    const rows = [
+      card({ choice_id: "a", status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: "2026-12-21T10:00:00Z" }),
+      card({ choice_id: "b", status: "answered", picked_option: "No", decided_by: "driver of s-x (delegated controller)", answered_at: "2026-12-21T11:00:00Z" }),
+      card({ choice_id: "c", status: "withdrawn", answered_at: "2026-12-21T09:00:00Z" }),
+      card({ choice_id: "d", status: "pending" }),
+    ];
+    expect(ledger(rows).map((c) => c.choice_id)).toEqual(["b", "a", "c"]);
+    expect(ledgerWords(rows[0])).toEqual({ what: "Answered: Yes", who: "the user" });
+    expect(ledgerWords(rows[1]).who).toBe("driver of s-x (delegated controller)");
+    expect(ledgerWords(rows[2])).toEqual({ what: "Withdrawn by the participant that asked", who: "nobody answered it" });
+  });
+
+  it("never reads an unrecorded decider as the user", () => {
+    const w = ledgerWords(card({ status: "answered", decided_by: null, decided_by_unknown: "actor row unreadable" }));
+    expect(w.who).toBe("Who answered is not recorded (actor row unreadable)");
+  });
+});

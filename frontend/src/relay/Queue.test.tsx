@@ -1,0 +1,256 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import type { Card } from "./cards";
+import { Queue } from "./Queue";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+
+const mockInvoke = vi.mocked(invoke);
+
+const card = (over: Partial<Card> = {}): Card => ({
+  id: 1,
+  session_id: "s-1",
+  choice_id: "c-1",
+  agent: "hands",
+  kind: "choice",
+  prompt: "Which one?",
+  options: ["Yes", "No"],
+  status: "pending",
+  picked_option: null,
+  command_text: null,
+  asked_at: "2026-12-21T10:00:00Z",
+  answered_at: null,
+  urgent_reason: null,
+  run_not_before: null,
+  run_not_after: null,
+  scheduled: false,
+  stale: false,
+  exit_code: null,
+  run_refusal: null,
+  review_state: "unrecorded",
+  reviewed_by: null,
+  reviewed_at: null,
+  decided_by: null,
+  decided_by_unknown: null,
+  ...over,
+});
+
+const gate = (over: Partial<Card> = {}) =>
+  card({
+    kind: "approval",
+    options: ["Approve", "Reject"],
+    prompt: "Run gated command in this session's repo?\n`git push origin feature`",
+    command_text: "git push origin feature",
+    review_state: "reviewed",
+    reviewed_by: "eyes",
+    reviewed_at: "2026-12-21T10:01:00Z",
+    ...over,
+  });
+
+let pending: Card[];
+let trayFails: boolean;
+let settled: Card[];
+let resolveReply: (args: Record<string, unknown>) => unknown;
+let queryClient: QueryClient;
+
+beforeEach(() => {
+  pending = [];
+  settled = [];
+  trayFails = false;
+  resolveReply = () => ({ kind: "resolved" });
+  mockInvoke.mockReset();
+  mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
+    const a = (args ?? {}) as Record<string, unknown>;
+    switch (command) {
+      case "list_pending_tray":
+        if (trayFails) throw { kind: "DbError", message: "unreadable" };
+        return pending;
+      case "list_session_halts":
+        return [];
+      case "list_sessions":
+        return [{ id: "s-1", title: "fix the parser #7", closed_at: null, archived: false }];
+      case "list_session_tray":
+        return settled;
+      case "list_session_participants":
+        return [];
+      case "resolve_choice":
+        return resolveReply(a);
+      case "send_user_response":
+        return null;
+    }
+    if (command.startsWith("list_")) return [];
+    return null;
+  });
+});
+
+function renderQueue(entry = "/relay/queue") {
+  const router = createMemoryRouter(
+    [
+      { path: "/relay/queue", element: <Queue /> },
+      { path: "/relay/classic/sessions/:id", element: <p>a hosted session</p> },
+    ],
+    { initialEntries: [entry] },
+  );
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  return router;
+}
+
+const calls = (command: string) => mockInvoke.mock.calls.filter(([c]) => c === command);
+
+describe("a gate", () => {
+  it("shows the exact command verbatim, and one click sends exactly one answer", async () => {
+    pending = [gate()];
+    renderQueue();
+    expect(await screen.findByLabelText("The exact command")).toHaveTextContent("git push origin feature");
+    expect(screen.getByText("Reviewed by eyes · 10:01Z")).toBeInTheDocument();
+    const approve = screen.getByRole("button", { name: /Approve/ });
+    fireEvent.click(approve);
+    fireEvent.click(approve);
+    fireEvent.doubleClick(approve);
+    await waitFor(() => expect(calls("resolve_choice")).toHaveLength(1));
+    expect(calls("resolve_choice")[0][1]).toEqual({ choiceId: "c-1", picked: "Approve", confirmStale: false });
+  });
+
+  it("sends Reject with the typed reason", async () => {
+    pending = [gate()];
+    renderQueue();
+    fireEvent.change(await screen.findByLabelText("Rejection reason"), { target: { value: "wrong remote" } });
+    fireEvent.click(screen.getByRole("button", { name: /Reject/ }));
+    await waitFor(() =>
+      expect(calls("resolve_choice")[0][1]).toEqual({ choiceId: "c-1", picked: "Reject — wrong remote", confirmStale: false }),
+    );
+  });
+
+  it("asks again with the exact command before deciding an aged gate", async () => {
+    pending = [gate()];
+    resolveReply = (a) =>
+      a["confirmStale"] ? { kind: "resolved" } : { kind: "needs_stale_confirm", command: "git push origin feature", asked_at: "2026-12-20T10:00:00Z" };
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
+    const ask = await screen.findByRole("alert");
+    expect(within(ask).getByText("git push origin feature")).toBeInTheDocument();
+    expect(calls("resolve_choice")).toHaveLength(1);
+    fireEvent.click(within(ask).getByRole("button", { name: "Approve it as it stands" }));
+    await waitFor(() => expect(calls("resolve_choice")).toHaveLength(2));
+    expect(calls("resolve_choice")[1][1]).toEqual({ choiceId: "c-1", picked: "Approve", confirmStale: true });
+  });
+
+  it("keeps Approve locked while the reviewer has not read the request", async () => {
+    pending = [gate({ review_state: "queued_for_review", reviewed_by: null, reviewed_at: null })];
+    renderQueue();
+    const approve = await screen.findByRole("button", { name: /Approve/ });
+    expect(approve).toBeDisabled();
+    expect(screen.getByText("Waiting for the reviewer's read")).toBeInTheDocument();
+    const cardEl = screen.getByRole("region", { name: /Approval from/ });
+    cardEl.focus();
+    fireEvent.keyDown(cardEl, { key: "a" });
+    expect(calls("resolve_choice")).toHaveLength(0);
+  });
+});
+
+describe("the keys", () => {
+  it("act only on the card that holds the focus, never while typing, and stop after an answer", async () => {
+    pending = [gate(), gate({ choice_id: "c-2", asked_at: "2026-12-21T11:00:00Z" })];
+    renderQueue();
+    const cardEl = await screen.findByRole("region", { name: /Approval from/ });
+    // Not focused: nothing.
+    fireEvent.keyDown(document.body, { key: "a" });
+    // Typing in the reason: nothing.
+    const reason = screen.getByLabelText("Rejection reason");
+    reason.focus();
+    fireEvent.keyDown(reason, { key: "a" });
+    expect(calls("resolve_choice")).toHaveLength(0);
+    // Focused: A approves this card.
+    cardEl.focus();
+    fireEvent.keyDown(cardEl, { key: "a" });
+    await waitFor(() => expect(calls("resolve_choice")).toHaveLength(1));
+    expect(calls("resolve_choice")[0][1]).toMatchObject({ choiceId: "c-1" });
+    // The card left; the next one is not selected for the user, and A acts on nothing.
+    pending = [pending[1]];
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    expect(await screen.findByText("Sent.")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /Approval from/ })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "a" });
+    expect(calls("resolve_choice")).toHaveLength(1);
+  });
+});
+
+describe("a question", () => {
+  it("says an option submits at once, and sends the pick with its note", async () => {
+    pending = [card({ prompt: "Which branch?", options: ["main", "next"] })];
+    renderQueue();
+    expect(await screen.findByText(/Picking an option sends it at once/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Note sent with the answer"), { target: { value: "after lunch" } });
+    fireEvent.click(screen.getByRole("button", { name: /next/ }));
+    await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+    expect(calls("send_user_response")[0][1]).toEqual({
+      sessionId: "s-1",
+      text: "after lunch",
+      picks: [{ choice_id: "c-1", picked: "next" }],
+    });
+    expect(calls("resolve_choice")).toHaveLength(0);
+  });
+
+  it("picks by number on the focused card", async () => {
+    pending = [card({ options: ["main", "next"] })];
+    renderQueue();
+    const cardEl = await screen.findByRole("region", { name: /Question from/ });
+    cardEl.focus();
+    fireEvent.keyDown(cardEl, { key: "2" });
+    await waitFor(() => expect(calls("send_user_response")[0][1]).toMatchObject({ picks: [{ choice_id: "c-1", picked: "next" }] }));
+  });
+});
+
+describe("the selection", () => {
+  it("stays on its card when a refetch brings a card ahead of it", async () => {
+    pending = [card({ choice_id: "c-q", prompt: "Later question?" })];
+    renderQueue("/relay/queue?card=c-q");
+    expect(await screen.findByRole("region", { name: /Question from/ })).toBeInTheDocument();
+    pending = [gate({ choice_id: "c-g" }), ...pending];
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    await screen.findByRole("button", { name: /Approval/ });
+    expect(screen.getByRole("region", { name: /Question from/ })).toHaveTextContent("Later question?");
+  });
+
+  it("drops a stale confirmation when its card leaves the queue, instead of moving it", async () => {
+    pending = [gate(), gate({ choice_id: "c-2", asked_at: "2026-12-21T11:00:00Z" })];
+    resolveReply = () => ({ kind: "needs_stale_confirm", command: "git push origin feature", asked_at: null });
+    renderQueue("/relay/queue?card=c-1");
+    fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
+    expect(await screen.findByRole("button", { name: "Approve it as it stands" })).toBeInTheDocument();
+    pending = [pending[1]];
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    expect(await screen.findByText("This card left the queue.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approve it as it stands" })).toBeNull();
+    expect(calls("resolve_choice")).toHaveLength(1);
+  });
+});
+
+describe("the queue's reads", () => {
+  it("shows no cards from a failed tray read", async () => {
+    trayFails = true;
+    renderQueue();
+    expect(await screen.findByText(/the queue is not shown/)).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Open cards" })).toBeNull();
+  });
+
+  it("lists answered cards with who decided them", async () => {
+    settled = [
+      card({ choice_id: "a", status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: "2026-12-21T10:00:00Z" }),
+      card({ choice_id: "b", status: "answered", picked_option: "No", decided_by: null, decided_by_unknown: "actor unreadable", answered_at: "2026-12-21T11:00:00Z" }),
+    ];
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
+    expect(await screen.findByText("Answered: Yes — the user")).toBeInTheDocument();
+    expect(screen.getByText("Answered: No — Who answered is not recorded (actor unreadable)")).toBeInTheDocument();
+  });
+});

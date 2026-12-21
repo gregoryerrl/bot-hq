@@ -1,0 +1,161 @@
+import { useQueries } from "@tanstack/react-query";
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { useTauriQuery } from "../hooks/useInvoke";
+import type { SessionInfo, SessionTrayView } from "../lib/bindings";
+import { formatRelative } from "../lib/time";
+import { KIND_LABEL, cardKind, gateQuestion, ledger, ledgerWords, queueOrder } from "./cards";
+import { QueueCard } from "./QueueCard";
+import { readState, useNeeds } from "./useRelayData";
+
+/** The open cards, in queue order, and whether the reads behind them answered. */
+export function useQueue() {
+  const needs = useNeeds();
+  return { cards: queueOrder(needs.pending), reads: readState(needs.reads) };
+}
+
+/** Settled rows of every open session (`list_session_tray`, one read each). */
+function useLedger(sessions: SessionInfo[]) {
+  const results = useQueries({
+    queries: sessions.map((s) => ({
+      queryKey: ["list_session_tray", { sessionId: s.id }],
+      queryFn: () => invoke<SessionTrayView[]>("list_session_tray", { sessionId: s.id }),
+    })),
+  });
+  const reads = readState(results.map((r, i) => [`the cards of ${sessions[i]?.title ?? "a session"}`, r]));
+  return { rows: ledger(results.flatMap((r) => r.data ?? [])), reads };
+}
+
+function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: string) => string }) {
+  const { rows, reads } = useLedger(sessions);
+  if (reads.state === "loading") return <p className="rl-empty">Reading the answered cards…</p>;
+  return (
+    <div className="rl-ledger">
+      {reads.state === "failed" && (
+        <p className="rl-alert" role="alert">
+          No answer from {reads.what.join(", ")}; their cards are not listed.
+        </p>
+      )}
+      {rows.length === 0 && <p className="rl-empty">No answered cards in the open sessions.</p>}
+      {rows.map((r) => {
+        const { what, who } = ledgerWords(r);
+        return (
+          <article key={r.choice_id} className="rl-receipt" aria-label={gateQuestion(r).split("\n")[0]}>
+            <strong>{gateQuestion(r).split("\n")[0]}</strong>
+            <small>
+              {KIND_LABEL[cardKind(r)]} · {titleOf(r.session_id)} · {r.answered_at ? formatRelative(r.answered_at) : ""}
+            </small>
+            <span>
+              {what} — {who}
+            </span>
+          </article>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * The Queue: every open card, one at a time, answered on the spot; and the
+ * Answered ledger with who decided each. A card stays selected by its id —
+ * a refetch never moves the selection to another card, and after an answer
+ * nothing else is focused or acts until the user picks the next card.
+ */
+export function Queue() {
+  const { cards, reads } = useQueue();
+  const { data: sessions } = useTauriQuery<SessionInfo[]>("list_sessions");
+  const open = (sessions ?? []).filter((s) => !s.closed_at && !s.archived);
+  const titleOf = (id: string) => open.find((s) => s.id === id)?.title ?? id;
+  const [params, setParams] = useSearchParams();
+  const [tab, setTab] = useState<"open" | "answered">("open");
+  const [answered, setAnswered] = useState<string[]>([]);
+  const after = useRef<HTMLDivElement>(null);
+
+  const wanted = params.get("card");
+  const selectedId = wanted ?? cards[0]?.choice_id ?? null;
+  const selected = cards.find((c) => c.choice_id === selectedId) ?? null;
+  const select = (id: string) => setParams({ card: id }, { replace: true });
+
+  const onAnswered = (id: string) => {
+    setAnswered((a) => [...a, id]);
+    // Pin the answered card as the selection: the next card is never
+    // selected for the user, so no key can act on it unseen.
+    setParams({ card: id }, { replace: true });
+  };
+  const justAnswered = selectedId !== null && !selected && answered.includes(selectedId);
+  useEffect(() => {
+    if (justAnswered) after.current?.focus();
+  }, [justAnswered]);
+
+  return (
+    <div className="rl-queue">
+      <div className="rl-inbar">
+        <h1>Queue</h1>
+        <button type="button" aria-pressed={tab === "open"} onClick={() => setTab("open")}>
+          Open · {reads.state === "ready" ? cards.length : "…"}
+        </button>
+        <button type="button" aria-pressed={tab === "answered"} onClick={() => setTab("answered")}>
+          Answered
+        </button>
+        <span>A and X act on a focused gate; 1–9 pick a focused question's option.</span>
+      </div>
+      {tab === "answered" ? (
+        <div className="rl-scroll rl-qscroll">
+          <Ledger sessions={open} titleOf={titleOf} />
+        </div>
+      ) : reads.state !== "ready" ? (
+        <p className="rl-empty" role={reads.state === "failed" ? "alert" : undefined}>
+          {reads.state === "loading"
+            ? "Reading the queue…"
+            : `No answer from ${reads.what.join(", ")}: the queue is not shown. The classic UI reads the same records.`}
+        </p>
+      ) : (
+        <div className="rl-inbox">
+          <nav className="rl-inlist" aria-label="Open cards">
+            {cards.length === 0 && <p className="rl-empty">Nothing waits on you.</p>}
+            {cards.map((c) => (
+              <button
+                key={c.choice_id}
+                type="button"
+                aria-pressed={c.choice_id === selectedId}
+                onClick={() => select(c.choice_id)}
+              >
+                <small>
+                  {KIND_LABEL[cardKind(c)]} · {formatRelative(c.asked_at)}
+                </small>
+                <strong>{gateQuestion(c).split("\n")[0]}</strong>
+                <small>{titleOf(c.session_id)}</small>
+              </button>
+            ))}
+          </nav>
+          <div className="rl-scroll rl-qscroll">
+            {selected ? (
+              <QueueCard
+                key={selected.choice_id}
+                card={selected}
+                sessionTitle={titleOf(selected.session_id)}
+                onAnswered={onAnswered}
+              />
+            ) : justAnswered ? (
+              <div className="rl-after" ref={after} tabIndex={-1}>
+                <strong>Sent.</strong>
+                <span>Nothing else acts until you pick the next card.</span>
+              </div>
+            ) : selectedId ? (
+              <div className="rl-after">
+                <strong>This card left the queue.</strong>
+                <span>It was answered elsewhere, withdrawn or replaced; the Answered tab says which.</span>
+              </div>
+            ) : (
+              <div className="rl-after">
+                <strong>Nothing waits on you.</strong>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+

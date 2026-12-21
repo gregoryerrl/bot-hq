@@ -1,5 +1,6 @@
 import { NavLink, useNavigate } from "react-router-dom";
 import { Icon, Sprite } from "./Pixels";
+import { useQueue } from "./Queue";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 
 /**
@@ -19,6 +20,7 @@ export function TopBar({
   backError: string | null;
 }) {
   const navigate = useNavigate();
+  const { cards, reads } = useQueue();
   return (
     <header className="rl-top">
       <button type="button" className="rl-nav rl-logo" onClick={() => navigate(RELAY_BASE)}>
@@ -29,6 +31,15 @@ export function TopBar({
         <NavLink to={RELAY_BASE} end className="rl-nav">
           <Icon name="desk" />
           Desk
+        </NavLink>
+        <NavLink to={`${RELAY_BASE}/queue`} className="rl-nav">
+          <Icon name="queue" />
+          Queue
+          {reads.state === "ready" ? (
+            cards.length > 0 && <b aria-label={`${cards.length} open`}>{cards.length}</b>
+          ) : (
+            <b aria-label={reads.state === "failed" ? "the queue could not be read" : "reading the queue"}>?</b>
+          )}
         </NavLink>
       </nav>
       <span className="rl-topsp" />
