@@ -41,12 +41,14 @@ const tray = (session_id: string, kind: string) => ({
 
 let controllers: unknown[];
 let trayFails = false;
+let controllersFail = false;
 let lastLine = "working on it";
 
 beforeEach(() => {
   handlers.clear();
   controllers = [{ session_id: "s-drv", slugs: ["driver"] }];
   trayFails = false;
+  controllersFail = false;
   lastLine = "working on it";
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
@@ -55,6 +57,7 @@ beforeEach(() => {
       case "list_sessions":
         return [session("s-drv", "alpha driver"), session("s-1", "fix the parser #7"), session("s-2", "#7 tests")];
       case "list_controller_sessions":
+        if (controllersFail) throw { kind: "DbError", message: "unreadable" };
         return controllers;
       case "get_session_project_info":
         return { project: "alpha", provenance: "explicit" };
@@ -157,6 +160,22 @@ describe("the Desk", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent("No answer from the tray");
     expect(screen.queryByRole("heading", { name: "No items blocked on you" })).toBeNull();
+    expect(screen.queryAllByRole("article")).toHaveLength(0);
+  });
+
+  it("draws no tiles or counts from a failed Driver read", async () => {
+    controllersFail = true;
+    renderDesk();
+    expect(screen.getByText("Reading the desk…")).toBeInTheDocument();
+    expect(
+      await screen.findByText(/The desk is not shown while a read it needs has no answer/, {}, { timeout: 4000 }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("the Driver sessions");
+    // Without the read the Driver would have sat on the Desk as an item.
+    expect(screen.queryByRole("article", { name: "alpha driver" })).toBeNull();
+    expect(screen.queryAllByRole("article")).toHaveLength(0);
+    expect(screen.queryByText(/Driver sessions?$/)).toBeNull();
+    expect(screen.queryByText(/0 Driver session/)).toBeNull();
   });
 
   it("re-reads the sessions' latest lines as messages arrive", async () => {

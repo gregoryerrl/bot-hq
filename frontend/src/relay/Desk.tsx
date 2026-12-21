@@ -31,37 +31,50 @@ export function Desk() {
   return (
     <div className="rl-desk">
       <Vista waiting={yours} offDesk={desk.offDesk} reads={desk.reads} />
-      <div className="rl-deskbar">
-        <h2>Work items</h2>
-        {filters.map(([f, label]) => (
-          <button
-            key={label + (f.kind === "project" ? "|p" : "")}
-            type="button"
-            aria-pressed={same(f, filter)}
-            onClick={() => setFilter(f)}
-          >
-            {f.kind === "project" && <i style={{ background: toneOf(desk.projects, f.project) }} />}
-            {label}
-          </button>
-        ))}
-      </div>
-      {items.length > 0 ? (
-        <div className="rl-tiles">
-          {items.map((item) => (
-            <Tile key={item.key} item={item} tone={toneOf(desk.projects, item.project)} />
-          ))}
-        </div>
+      {desk.reads.state === "ready" ? (
+        <>
+          <div className="rl-deskbar">
+            <h2>Work items</h2>
+            {filters.map(([f, label]) => (
+              <button
+                key={label + (f.kind === "project" ? "|p" : "")}
+                type="button"
+                aria-pressed={same(f, filter)}
+                onClick={() => setFilter(f)}
+              >
+                {f.kind === "project" && <i style={{ background: toneOf(desk.projects, f.project) }} />}
+                {label}
+              </button>
+            ))}
+          </div>
+          {items.length > 0 ? (
+            <div className="rl-tiles">
+              {items.map((item) => (
+                <Tile key={item.key} item={item} tone={toneOf(desk.projects, item.project)} />
+              ))}
+            </div>
+          ) : (
+            <p className="rl-empty">
+              {desk.items.length === 0 ? "No open sessions or running tasks." : "Nothing here under this filter."}
+            </p>
+          )}
+          <div className="rl-deskbase">
+            <span>
+              {sessions} open session{sessions === 1 ? "" : "s"} · {tasks} task{tasks === 1 ? "" : "s"} running or
+              held · {desk.controllers.length} Driver session{desk.controllers.length === 1 ? "" : "s"}
+            </span>
+          </div>
+        </>
       ) : (
+        // A missing read is not an empty one: without the Driver read a Driver
+        // would sit on the Desk, without the tray every tile would read as
+        // watched. Nothing is drawn from partial reads.
         <p className="rl-empty">
-          {desk.items.length === 0 ? "No open sessions or running tasks." : "Nothing here under this filter."}
+          {desk.reads.state === "loading"
+            ? "Reading the desk…"
+            : "The desk is not shown while a read it needs has no answer. The classic UI reads the same records."}
         </p>
       )}
-      <div className="rl-deskbase">
-        <span>
-          {sessions} open session{sessions === 1 ? "" : "s"} · {tasks} task{tasks === 1 ? "" : "s"} running or
-          held · {desk.controllers.length} Driver session{desk.controllers.length === 1 ? "" : "s"}
-        </span>
-      </div>
     </div>
   );
 }
