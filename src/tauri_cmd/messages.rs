@@ -31,6 +31,37 @@ pub async fn get_session_messages(
     Ok(msgs.into_iter().map(AgentMessage::from).collect())
 }
 
+/// One record of the user's own words: the channel row it is tied to, when
+/// it was recorded, and the words themselves.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type, PartialEq)]
+pub struct UserWordsView {
+    pub message_id: i64,
+    pub created_at: String,
+    pub text: String,
+}
+
+/// The newest `limit` (at most 1,000) records of the user's own words in a
+/// session, oldest first — the backend's record of what the user said, which
+/// a `user`-origin channel row is not (host notices, plugin sends and a gate's
+/// output post as `user` too). Read only.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_session_user_words(
+    storage: tauri::State<'_, Arc<Storage>>,
+    session_id: String,
+    limit: i64,
+) -> Result<Vec<UserWordsView>, AppError> {
+    storage
+        .user_words_rows(&session_id, limit)
+        .await
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(message_id, created_at, text)| UserWordsView { message_id, created_at, text })
+                .collect()
+        })
+        .map_err(|e| AppError::DbError(e.to_string()))
+}
+
 /// The command's dispatch, as a plain function so a test can reach it: which
 /// storage read each `(since_id, before_id, limit)` shape becomes. Extracted in
 /// round 9 — the command had NO test caller (its two tests were named after it
