@@ -95,6 +95,19 @@ describe("the ledger", () => {
     expect(ledgerWords(card({ status: "withdrawn" })).what).not.toMatch(/participant|asked/);
   });
 
+  it("says what an allowed run did: refused, ran with its exit, or not known", () => {
+    const auto = (over: Partial<Card>) => ledgerWords(card({ kind: "approval", options: ["Approve", "Reject"], status: "auto_resolved", ...over }));
+    expect(auto({ run_refusal: "the repository moved" }).what).toBe(
+      "Allowed by a rule, refused before it ran: the repository moved",
+    );
+    expect(auto({ exit_code: 0 }).what).toBe("Ran under an allow rule, without a card (exit 0)");
+    expect(auto({}).what).toBe("Settled under an allow rule, without a card; its result is not recorded");
+    expect(auto({ run_refusal: "x" }).what).not.toMatch(/^Ran/);
+    expect(
+      ledgerWords(card({ status: "answered", picked_option: "Approve", decided_by: "the user", run_refusal: "outside its window" })).what,
+    ).toBe("Answered: Approve · not run: outside its window");
+  });
+
   it("never reads an unrecorded decider as the user", () => {
     const w = ledgerWords(card({ status: "answered", decided_by: null, decided_by_unknown: "actor row unreadable" }));
     expect(w.who).toBe("Who answered is not recorded (actor row unreadable)");

@@ -107,7 +107,9 @@ export function ledgerWords(c: Card): { what: string; who: string } {
   switch (c.status) {
     case "answered":
       return {
-        what: c.picked_option ? `Answered: ${c.picked_option}` : "Answered",
+        what:
+          (c.picked_option ? `Answered: ${c.picked_option}` : "Answered") +
+          (c.run_refusal ? ` · not run: ${c.run_refusal}` : ""),
         who: c.decided_by ?? `Who answered is not recorded${c.decided_by_unknown ? ` (${c.decided_by_unknown})` : ""}`,
       };
     case "withdrawn":
@@ -122,7 +124,16 @@ export function ledgerWords(c: Card): { what: string; who: string } {
     case "superseded":
       return { what: "Replaced by a newer card", who: "nobody answered it" };
     case "auto_resolved":
-      return { what: "Ran under an allow rule, without a card", who: "nobody was asked" };
+      // Settled under an allow rule: refused before it ran (`run_refusal`),
+      // or run with its exit code recorded — or neither known.
+      return {
+        what: c.run_refusal
+          ? `Allowed by a rule, refused before it ran: ${c.run_refusal}`
+          : c.exit_code !== null
+            ? `Ran under an allow rule, without a card (exit ${c.exit_code})`
+            : "Settled under an allow rule, without a card; its result is not recorded",
+        who: "nobody was asked",
+      };
     default:
       return { what: c.status, who: "" };
   }
