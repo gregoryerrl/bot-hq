@@ -1859,8 +1859,18 @@ around (limits below). It applies from each participant's next spawn.
   folder (measured): environment files anywhere (`.env`, `.env.local`,
   `.env.*.local`, `.env.production` and the other named stages — listed one
   by one, since a deny rule has no exception, so `.env.example`, `.sample`,
-  `.template` and `.dist` stay readable); key files (`*.pem`, `*.key`,
-  `*.p12`, `*.pfx`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`); in the home
+  `.template` and `.dist` stay readable); SSH private keys anywhere
+  (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`); key files by their
+  extension (`PRIVATE_KEY_FILES`: `*.pem`, `*.key`, `*.p12`, `*.pfx`) under
+  `key_file_roots` only — `~`, the data folder, the folder the participant is
+  started in (a classic spawn's working folder, a native run's checkout) and
+  `/tmp`, `/private/tmp` — never `//**`, because the system's public
+  certificate bundles carry the same names (`/etc/ssl/cert.pem`,
+  `/etc/pki/tls/cert.pem`, `/usr/lib/ssl/cert.pem`) and Claude Code's sandbox
+  merges `Read(…)` deny rules into its `filesystem.denyRead`, so an
+  everywhere rule left no HTTPS certificate verifiable inside it (#236; a
+  public bundle under the home folder, such as a virtual environment's
+  `certifi/cacert.pem`, stays denied — a known limit); in the home
   folder `~/.ssh/**` (its `.pub` files too), `~/.aws/**`, `~/.azure/**`,
   `~/.config/gcloud/**`, `~/.kube/**`, `~/.docker/config.json`, `~/.npmrc`,
   `~/.netrc`, `~/.git-credentials`, `~/.config/gh/**`, `~/.pgpass`,
