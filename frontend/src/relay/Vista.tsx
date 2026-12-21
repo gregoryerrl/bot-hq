@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { useSharedNow } from "../hooks/useNow";
 import { Valley } from "./Pixels";
+import type { ReadState } from "./useRelayData";
 
 /** `MONDAY, DECEMBER 21` in the user's own clock and language. */
 function dayLabel(ms: number) {
@@ -35,13 +36,23 @@ export function offDeskLine(n: number) {
 export function Vista({
   waiting,
   offDesk = 0,
+  reads = { state: "ready" },
   children,
 }: {
   waiting: number;
   offDesk?: number;
+  /** A count is said only when every read it rests on has answered. */
+  reads?: ReadState;
   children?: ReactNode;
 }) {
-  const off = offDeskLine(offDesk);
+  const ready = reads.state === "ready";
+  const headline =
+    reads.state === "loading"
+      ? "Reading what waits on you…"
+      : reads.state === "failed"
+        ? "Could not read what waits on you"
+        : needsHeadline(waiting);
+  const off = ready ? offDeskLine(offDesk) : null;
   const now = useSharedNow();
   return (
     <section className="rl-vista" aria-label="What needs you">
@@ -49,7 +60,12 @@ export function Vista({
       <div className="rl-vtime">
         {dayLabel(now)} &nbsp;/&nbsp; {hm(now)}
       </div>
-      <h1>{needsHeadline(waiting)}</h1>
+      <h1>{headline}</h1>
+      {reads.state === "failed" && (
+        <p className="rl-vsub" role="alert">
+          No answer from {reads.what.join(", ")}. The classic UI reads the same records.
+        </p>
+      )}
       {off && <p className="rl-vsub">{off}</p>}
       <div className="rl-vactions">{children}</div>
     </section>

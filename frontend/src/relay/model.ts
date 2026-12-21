@@ -54,7 +54,8 @@ export type Member =
       kind: "session";
       id: string;
       title: string;
-      project: string | null;
+      /** `undefined` while its project read has not answered. */
+      project: string | null | undefined;
       move: Move;
       reason: string;
       /** Its open cards (gates, close cards, questions, requests). */
@@ -74,7 +75,7 @@ export type Member =
 export interface WorkItem {
   key: string;
   ref: Ref | null;
-  project: string | null;
+  project: string | null | undefined;
   title: string;
   move: Move;
   reason: string;
@@ -88,8 +89,8 @@ const firstLine = (s: string) => s.split("\n").find((l) => l.trim())?.trim() ?? 
 /** A session's move: what the tray and halt say, then a Pause, then its
  *  latest line. */
 export function sessionMember(
-  s: Pick<SessionInfo, "id" | "title" | "last_message" | "last_author">,
-  project: string | null,
+  s: Pick<SessionInfo, "id" | "title" | "last_message">,
+  project: string | null | undefined,
   needs: NeedsYou | undefined,
   paused: boolean,
   now: number,
@@ -100,8 +101,10 @@ export function sessionMember(
   if (needsYou(needs)) return { ...base, cards, halted, move: "yours", reason: needsYouParts(needs!).join(" · ") };
   if (paused) return { ...base, cards, halted, move: "parked", reason: "paused" };
   if (needs?.wakesAt) return { ...base, cards, halted, move: "parked", reason: `halted · ${wakesLabel(needs.wakesAt, now)}` };
+  // The line alone: `last_author` is a participant slug, which rc3 D10 keeps
+  // off the screen (the classic tile maps it through the roster).
   const said = s.last_message ? firstLine(s.last_message) : "";
-  const reason = said ? (s.last_author ? `${s.last_author}: ${said}` : said) : "nothing said yet";
+  const reason = said || "nothing said yet";
   return { ...base, cards, halted, move: "watching", reason };
 }
 
@@ -121,15 +124,16 @@ export function taskMember(project: string, t: TaskView): Member {
 const memberKey = (m: Member) => (m.kind === "session" ? `s:${m.id}` : `t:${m.project}:${m.number}`);
 
 /**
- * Members folded into work items: one per (project, ref), or one per member
- * that names no ref. Items come in move order (yours, watching, parked),
+ * Members folded into work items: one per (project, ref) — only when the
+ * backend has named the project, so two projects' `#7` never merge while a
+ * read is pending or for sessions with no project — or one per member. Items come in move order (yours, watching, parked),
  * then in the order their first member was given.
  */
 export function workItems(members: Member[]): WorkItem[] {
   const byKey = new Map<string, WorkItem>();
   for (const m of members) {
     const ref = parseRef(m.title);
-    const key = ref ? `${m.project ?? ""}|${ref.kind}:${ref.n}` : memberKey(m);
+    const key = ref && typeof m.project === "string" ? `${m.project}|${ref.kind}:${ref.n}` : memberKey(m);
     const item = byKey.get(key);
     if (!item) {
       byKey.set(key, {
@@ -159,7 +163,7 @@ export function workItems(members: Member[]): WorkItem[] {
 }
 
 /** The Desk's filter: everything, the user's move, or one project. */
-export type DeskFilter = { kind: "all" } | { kind: "yours" } | { kind: "project"; project: string | null };
+export type DeskFilter = { kind: "all" } | { kind: "yours" } | { kind: "project"; project: string | null | undefined };
 
 export function filterItems(items: WorkItem[], f: DeskFilter): WorkItem[] {
   if (f.kind === "all") return items;

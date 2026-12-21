@@ -66,7 +66,8 @@ describe("a session's move", () => {
 
   it("is watched otherwise, with its latest line", () => {
     const m = sessionMember(sess("s-1", "t", { last_message: "\n  ran the suite\nmore", last_author: "hands" }), null, undefined, false, NOW);
-    expect(m).toMatchObject({ move: "watching", reason: "hands: ran the suite", project: null });
+    // The line alone: the author is a slug, which stays off the screen.
+    expect(m).toMatchObject({ move: "watching", reason: "ran the suite", project: null });
     expect(sessionMember(sess("s-1", "t"), null, undefined, false, NOW).reason).toBe("nothing said yet");
   });
 });
@@ -90,7 +91,7 @@ describe("a task", () => {
 });
 
 describe("work items", () => {
-  const m = (over: Partial<Member> & { title: string; project: string | null }, kind: "session" | "task" = "session"): Member =>
+  const m = (over: Partial<Member> & { title: string; project: string | null | undefined }, kind: "session" | "task" = "session"): Member =>
     kind === "session"
       ? ({ kind, id: over.title, move: "watching", reason: "w", cards: 0, halted: false, ...over } as Member)
       : ({ kind, number: 1, move: "watching", reason: "w", held: false, ...over, project: over.project ?? "p" } as Member);
@@ -113,6 +114,22 @@ describe("work items", () => {
     ]);
     // The item reads as the member its move comes from.
     expect(items[0]).toMatchObject({ title: "#7 follow-up", reason: "1 question", cards: 1 });
+  });
+
+  it("merge a number only once the backend has named the project", () => {
+    const items = workItems([
+      m({ title: "fix #7", project: undefined }),
+      m({ title: "#7 tests", project: undefined, id: "b" } as Partial<Member> & { title: string; project: undefined }),
+      m({ title: "fix #8", project: null }),
+      m({ title: "#8 tests", project: null, id: "d" } as Partial<Member> & { title: string; project: null }),
+    ]);
+    expect(items.map((i) => i.members.length)).toEqual([1, 1, 1, 1]);
+    expect(items.map((i) => i.ref)).toEqual([
+      { kind: "issue", n: 7 },
+      { kind: "issue", n: 7 },
+      { kind: "issue", n: 8 },
+      { kind: "issue", n: 8 },
+    ]);
   });
 
   it("put the user's move first, then what is worked, then what is parked", () => {

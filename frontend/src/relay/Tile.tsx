@@ -31,7 +31,7 @@ export function Tile({ item, tone }: { item: WorkItem; tone: string }) {
       <div className="rl-tmeta">
         <span className="rl-proj">
           <i />
-          {item.project ?? "No project"}
+          {item.project === undefined ? "Reading the project…" : (item.project ?? "No project")}
         </span>
         {item.ref && <span>{refLabel(item.ref)}</span>}
         <b>{MOVE_LABEL[item.move]}</b>

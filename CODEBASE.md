@@ -1070,7 +1070,7 @@ hosted, unchanged, under `/relay/classic`.
 | `frontend/src/relay/model.ts` | the Desk as a pure function of the reads: `parseRef` (`#n`, `PR n`, `pull request n`), a session's and a task's move (yours / watching / parked) with its reason, `workItems` (one per project + number, or per member without one; folded user's-move-first) | M |
 | `frontend/src/relay/Desk.tsx` | the Desk page: vista, filters (All / Your move / project), tiles, the counts line | S |
 | `frontend/src/relay/Tile.tsx` | one work item: project, number, move, reason, its members (each opens its classic page hosted in Relay) | S |
-| `frontend/src/relay/useRelayData.ts` | Relay's reads, on the classic query keys so `Providers`' invalidations refresh them: `useNeeds` (tray + halts through `needsYouBySession`), `useControllers`, `useSessionProjects`, `useNativeBoards`, `useDesk` | M |
+| `frontend/src/relay/useRelayData.ts` | Relay's reads, on the classic query keys so `Providers`' invalidations refresh them: `useNeeds` (tray + halts through `needsYouBySession`), `useControllers`, `useSessionProjects`, `useNativeBoards`, `useDesk` (with `readState`: the vista states a count only once every read behind it answered; `list_sessions` re-read on `agent:messages:batch`, throttled as the classic dashboard does) | M |
 | `frontend/src/relay/tickerFeed.ts` | the ticker's in-memory store: the followed backend events (`TICKER_EVENTS`) since Relay opened, the last 200 kept | S |
 | `frontend/src/relay/Ticker.tsx` | `useTickerFeed` (subscribes the store while Relay is mounted) and the ticker line | S |
 
