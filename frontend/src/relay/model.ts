@@ -1,0 +1,168 @@
+/**
+ * Relay's Desk, as a pure function of the backend's reads: work items, whose
+ * move each is, and why. No fixture shapes — every input is a real read
+ * (`list_sessions`, `get_session_project_info`, `list_controller_sessions`,
+ * the tray and halts through `needsYouBySession`, the activity store,
+ * `native_tasks`).
+ *
+ * bot-hq has no work-item index (the brief, §3): an item is derived from the
+ * issue or pull-request number in its members' titles, within one project. A
+ * session or task with no number is an item of its own. Driver sessions (the
+ * open sessions that hold application control) are not Desk items: they are
+ * the radio's stations.
+ */
+import { askingWords } from "../lib/nativeTasks";
+import { needsYou, needsYouParts, wakesLabel, type NeedsYou } from "../lib/attention";
+import type { SessionInfo, TaskView } from "../lib/bindings";
+
+/** Whose move an item is. */
+export type Move = "yours" | "watching" | "parked";
+
+/** How the moves fold into an item's: the user's move first, then anything
+ *  still being worked, then what waits on something else. */
+export const MOVE_RANK: Record<Move, number> = { yours: 0, watching: 1, parked: 2 };
+
+export const MOVE_LABEL: Record<Move, string> = {
+  yours: "Your move",
+  watching: "Watching",
+  parked: "Parked",
+};
+
+export interface Ref {
+  kind: "issue" | "pr";
+  n: number;
+}
+
+/**
+ * The first issue or pull-request number a title names: `#1578`, `PR 388`,
+ * `PR #388`, `pull request 388`. A `#` must not follow a word character, so
+ * `C#` or `abc#12` is not an issue. (No lookbehind: older WebKit webviews
+ * refuse it at parse time, which would fail the whole Relay chunk.)
+ */
+export function parseRef(title: string): Ref | null {
+  const re = /\b(?:PR|pull request)\s*#?(\d+)\b|(?:^|[^\w#])#(\d+)\b/gi;
+  const m = re.exec(title);
+  if (!m) return null;
+  return m[1] ? { kind: "pr", n: Number(m[1]) } : { kind: "issue", n: Number(m[2]) };
+}
+
+export const refLabel = (r: Ref) => (r.kind === "pr" ? `PR ${r.n}` : `#${r.n}`);
+
+/** One session or task on the Desk. */
+export type Member =
+  | {
+      kind: "session";
+      id: string;
+      title: string;
+      project: string | null;
+      move: Move;
+      reason: string;
+      /** Its open cards (gates, close cards, questions, requests). */
+      cards: number;
+      halted: boolean;
+    }
+  | {
+      kind: "task";
+      project: string;
+      number: number;
+      title: string;
+      move: Move;
+      reason: string;
+      held: boolean;
+    };
+
+export interface WorkItem {
+  key: string;
+  ref: Ref | null;
+  project: string | null;
+  title: string;
+  move: Move;
+  reason: string;
+  members: Member[];
+  /** Open cards across its sessions. */
+  cards: number;
+}
+
+const firstLine = (s: string) => s.split("\n").find((l) => l.trim())?.trim() ?? "";
+
+/** A session's move: what the tray and halt say, then a Pause, then its
+ *  latest line. */
+export function sessionMember(
+  s: Pick<SessionInfo, "id" | "title" | "last_message" | "last_author">,
+  project: string | null,
+  needs: NeedsYou | undefined,
+  paused: boolean,
+  now: number,
+): Member {
+  const base = { kind: "session" as const, id: s.id, title: s.title, project };
+  const cards = needs ? needs.approvals + needs.questions : 0;
+  const halted = !!needs?.halt || !!needs?.wakesAt;
+  if (needsYou(needs)) return { ...base, cards, halted, move: "yours", reason: needsYouParts(needs!).join(" · ") };
+  if (paused) return { ...base, cards, halted, move: "parked", reason: "paused" };
+  if (needs?.wakesAt) return { ...base, cards, halted, move: "parked", reason: `halted · ${wakesLabel(needs.wakesAt, now)}` };
+  const said = s.last_message ? firstLine(s.last_message) : "";
+  const reason = said ? (s.last_author ? `${s.last_author}: ${said}` : said) : "nothing said yet";
+  return { ...base, cards, halted, move: "watching", reason };
+}
+
+/** Is a task on the Desk: it has a run and is running or held. */
+export const onDesk = (t: TaskView) => !t.archived_at && !!t.run && (t.status === "running" || t.hold);
+
+/** A task's move: its run asking its user, then a hold, then its last line. */
+export function taskMember(project: string, t: TaskView): Member {
+  const base = { kind: "task" as const, project, number: t.number, title: t.title, held: t.hold };
+  const asked = askingWords(t.run?.asking ?? null);
+  if (asked.length > 0) return { ...base, move: "yours", reason: `asks: ${asked[0].question}` };
+  if (t.hold) return { ...base, move: "parked", reason: "held" };
+  const line = t.run?.last_line ? firstLine(t.run.last_line) : "";
+  return { ...base, move: "watching", reason: line || `session ${t.run?.sight ?? "unknown"}` };
+}
+
+const memberKey = (m: Member) => (m.kind === "session" ? `s:${m.id}` : `t:${m.project}:${m.number}`);
+
+/**
+ * Members folded into work items: one per (project, ref), or one per member
+ * that names no ref. Items come in move order (yours, watching, parked),
+ * then in the order their first member was given.
+ */
+export function workItems(members: Member[]): WorkItem[] {
+  const byKey = new Map<string, WorkItem>();
+  for (const m of members) {
+    const ref = parseRef(m.title);
+    const key = ref ? `${m.project ?? ""}|${ref.kind}:${ref.n}` : memberKey(m);
+    const item = byKey.get(key);
+    if (!item) {
+      byKey.set(key, {
+        key,
+        ref,
+        project: m.project,
+        title: m.title,
+        move: m.move,
+        reason: m.reason,
+        members: [m],
+        cards: m.kind === "session" ? m.cards : 0,
+      });
+      continue;
+    }
+    item.members.push(m);
+    if (m.kind === "session") item.cards += m.cards;
+    if (MOVE_RANK[m.move] < MOVE_RANK[item.move]) {
+      item.move = m.move;
+      item.reason = m.reason;
+      item.title = m.title;
+    }
+  }
+  return [...byKey.values()]
+    .map((item, order) => ({ item, order }))
+    .sort((a, b) => MOVE_RANK[a.item.move] - MOVE_RANK[b.item.move] || a.order - b.order)
+    .map(({ item }) => item);
+}
+
+/** The Desk's filter: everything, the user's move, or one project. */
+export type DeskFilter = { kind: "all" } | { kind: "yours" } | { kind: "project"; project: string | null };
+
+export function filterItems(items: WorkItem[], f: DeskFilter): WorkItem[] {
+  if (f.kind === "all") return items;
+  if (f.kind === "yours") return items.filter((i) => i.move === "yours");
+  return items.filter((i) => i.project === f.project);
+}

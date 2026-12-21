@@ -1066,15 +1066,21 @@ hosted, unchanged, under `/relay/classic`.
 | `frontend/src/relay/pixelArt.ts` | the valley and the radio sprites as pure, seeded shape data (same-colour cells folded into one path; paints are `var(--…)`), `projectTone` | S |
 | `frontend/src/relay/Pixels.tsx` | draws that data: `Valley`, `Sprite`, and the design's line `Icon` set | S |
 | `frontend/src/relay/TopBar.tsx` | the top bar: name, pages, the motion switch, the hosted classic Settings, "Back to the classic UI" | S |
-| `frontend/src/relay/Vista.tsx` | the landscape over the Desk with the real count of sessions waiting on the user | S |
-| `frontend/src/relay/useRelayData.ts` | Relay's reads, on the classic query keys so `Providers`' invalidations refresh them: `useNeeds` (tray + halts through `needsYouBySession`) | S |
+| `frontend/src/relay/Vista.tsx` | the landscape over the Desk: the real count of work items on the user's move, and a line for Driver sessions that need the user (never folded into the count) | S |
+| `frontend/src/relay/model.ts` | the Desk as a pure function of the reads: `parseRef` (`#n`, `PR n`, `pull request n`), a session's and a task's move (yours / watching / parked) with its reason, `workItems` (one per project + number, or per member without one; folded user's-move-first) | M |
+| `frontend/src/relay/Desk.tsx` | the Desk page: vista, filters (All / Your move / project), tiles, the counts line | S |
+| `frontend/src/relay/Tile.tsx` | one work item: project, number, move, reason, its members (each opens its classic page hosted in Relay) | S |
+| `frontend/src/relay/useRelayData.ts` | Relay's reads, on the classic query keys so `Providers`' invalidations refresh them: `useNeeds` (tray + halts through `needsYouBySession`), `useControllers`, `useSessionProjects`, `useNativeBoards`, `useDesk` | M |
 | `frontend/src/relay/tickerFeed.ts` | the ticker's in-memory store: the followed backend events (`TICKER_EVENTS`) since Relay opened, the last 200 kept | S |
 | `frontend/src/relay/Ticker.tsx` | `useTickerFeed` (subscribes the store while Relay is mounted) and the ticker line | S |
 
 **Seams.** `Router.tsx` builds its router from `appRoutes(routes)`;
 `Providers.tsx`'s `RESYNC_KEYS` carries `get_app_setting` so a missed
 `configuration:changed` (a controller's `app_control admin set_setting ui_shell
-classic`, `src/signaling/bridge/application_admin.rs`) still returns the window.
+classic`, `src/signaling/bridge/application_admin.rs`) still returns the window;
+`list_controller_sessions` (the Drivers) refreshes on session creation, close,
+any roster change and resync, so a session that loses its controller returns to
+the Desk without a reload.
 
 **Gotchas → pointers.** Relay keeps its palette in its own stylesheet; the
 frontend sweeps (`colorTokens`, `typeScale`, `buttonLook`, `overflow`) run over
