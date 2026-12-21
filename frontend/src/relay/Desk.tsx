@@ -6,8 +6,8 @@ import { useDesk } from "./useRelayData";
 import { Vista } from "./Vista";
 
 /** A project's colour by its place in `list_projects`; no project is dim. */
-export function toneOf(projects: string[], project: string | null) {
-  return project === null ? "var(--dim)" : projectTone(projects.indexOf(project));
+export function toneOf(projects: string[], project: string | null | undefined) {
+  return typeof project === "string" ? projectTone(projects.indexOf(project)) : "var(--dim)";
 }
 
 const same = (a: DeskFilter, b: DeskFilter) =>
@@ -18,7 +18,8 @@ export function Desk() {
   const desk = useDesk();
   const [filter, setFilter] = useState<DeskFilter>({ kind: "all" });
   const yours = desk.items.filter((i) => i.move === "yours").length;
-  const shownProjects = [...new Set(desk.items.map((i) => i.project))];
+  // A project still being read is no filter yet.
+  const shownProjects = [...new Set(desk.items.map((i) => i.project))].filter((p) => p !== undefined);
   const filters: [DeskFilter, string][] = [
     [{ kind: "all" }, "All"],
     [{ kind: "yours" }, "Your move"],
@@ -29,7 +30,7 @@ export function Desk() {
   const sessions = desk.items.flatMap((i) => i.members).length - tasks;
   return (
     <div className="rl-desk">
-      <Vista waiting={yours} offDesk={desk.offDesk} />
+      <Vista waiting={yours} offDesk={desk.offDesk} reads={desk.reads} />
       <div className="rl-deskbar">
         <h2>Work items</h2>
         {filters.map(([f, label]) => (

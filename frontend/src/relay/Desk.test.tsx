@@ -25,7 +25,7 @@ const session = (id: string, title: string) => ({
   archived: false,
   closed_at: null,
   created_at: "2026-12-21T10:00:00Z",
-  last_message: "working on it",
+  last_message: lastLine,
   last_author: "hands",
 });
 const tray = (session_id: string, kind: string) => ({
@@ -40,10 +40,14 @@ const tray = (session_id: string, kind: string) => ({
 });
 
 let controllers: unknown[];
+let trayFails = false;
+let lastLine = "working on it";
 
 beforeEach(() => {
   handlers.clear();
   controllers = [{ session_id: "s-drv", slugs: ["driver"] }];
+  trayFails = false;
+  lastLine = "working on it";
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -57,6 +61,7 @@ beforeEach(() => {
       case "list_projects":
         return [{ name: "alpha" }];
       case "list_pending_tray":
+        if (trayFails) throw { kind: "DbError", message: "unreadable" };
         return [tray("s-1", "approval"), tray("s-drv", "choice")];
       case "native_projects":
         return [{ project: "alpha" }];
@@ -140,5 +145,27 @@ describe("the Desk", () => {
     fireEvent.click(screen.getByRole("button", { name: "Answer in the session" }));
     expect(await screen.findByText("a hosted session")).toBeInTheDocument();
     expect(router.state.location.pathname).toBe("/relay/classic/sessions/s-1");
+  });
+
+  it("says nothing is blocked only after the reads behind the count answer", async () => {
+    trayFails = true;
+    renderDesk();
+    expect(screen.getByRole("heading", { name: "Reading what waits on you…" })).toBeInTheDocument();
+    // Providers retries a failed read once (about a second) before it fails.
+    expect(
+      await screen.findByRole("heading", { name: "Could not read what waits on you" }, { timeout: 4000 }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("No answer from the tray");
+    expect(screen.queryByRole("heading", { name: "No items blocked on you" })).toBeNull();
+  });
+
+  it("re-reads the sessions' latest lines as messages arrive", async () => {
+    renderDesk();
+    await screen.findByRole("heading", { name: "1 item needs you" });
+    expect(screen.getByTitle("#7 tests — working on it")).toBeInTheDocument();
+    await waitFor(() => expect(handlers.has("agent:messages:batch")).toBe(true));
+    lastLine = "suite is green";
+    act(() => fire("agent:messages:batch", [{ session_id: "s-2" }]));
+    expect(await screen.findByTitle("#7 tests — suite is green")).toBeInTheDocument();
   });
 });
