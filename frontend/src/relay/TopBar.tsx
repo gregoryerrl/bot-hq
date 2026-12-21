@@ -1,0 +1,65 @@
+import { NavLink, useNavigate } from "react-router-dom";
+import { Icon, Sprite } from "./Pixels";
+import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
+
+/**
+ * Relay's top bar: the name, the pages, the settings (the classic Settings
+ * page, hosted), the motion switch and the way back to the classic UI
+ * (rollback layer 2(a)).
+ */
+export function TopBar({
+  calm,
+  onCalm,
+  onBack,
+  backError,
+}: {
+  calm: boolean;
+  onCalm: () => void;
+  onBack: () => void;
+  backError: string | null;
+}) {
+  const navigate = useNavigate();
+  return (
+    <header className="rl-top">
+      <button type="button" className="rl-nav rl-logo" onClick={() => navigate(RELAY_BASE)}>
+        <Sprite shell={0} />
+        bot-hq
+      </button>
+      <nav aria-label="Relay pages">
+        <NavLink to={RELAY_BASE} end className="rl-nav">
+          <Icon name="desk" />
+          Desk
+        </NavLink>
+      </nav>
+      <span className="rl-topsp" />
+      {backError && (
+        <span role="alert" className="rl-alert">
+          Could not switch: {backError}
+        </span>
+      )}
+      <button
+        type="button"
+        className="rl-tool"
+        aria-pressed={calm}
+        aria-label="Calm motion"
+        title={calm ? "Motion is calm" : "Calm the motion"}
+        onClick={onCalm}
+      >
+        <Icon name="calm" />
+      </button>
+      <button
+        type="button"
+        className="rl-tool"
+        aria-label="Settings"
+        title="Settings"
+        onClick={() => navigate(`${HOSTED_BASE}/settings`)}
+      >
+        <Icon name="tune" />
+      </button>
+      <button type="button" className="rl-soft" onClick={onBack}>
+        <Icon name="back" />
+        Back to the classic UI
+      </button>
+    </header>
+  );
+}

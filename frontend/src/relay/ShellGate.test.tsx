@@ -20,7 +20,9 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 
 const mockInvoke = vi.mocked(invoke);
 const mockListen = vi.mocked(listen);
-const handlers = new Map<string, (payload: unknown) => void>();
+/** Every listener of each event: Providers and Relay's ticker both follow some. */
+const handlers = new Map<string, ((payload: unknown) => void)[]>();
+const fire = (event: string, payload: unknown) => handlers.get(event)?.forEach((h) => h(payload));
 
 /** The setting as the backend holds it; `undefined` = the read fails. */
 let setting: string | null | undefined;
@@ -107,7 +109,9 @@ beforeEach(() => {
   );
   mockListen.mockReset();
   mockListen.mockImplementation(async (event: string, cb: EventCallback<unknown>) => {
-    handlers.set(event, (payload) => cb({ event, id: 0, payload } as Event<unknown>));
+    const list = handlers.get(event) ?? [];
+    list.push((payload) => cb({ event, id: 0, payload } as Event<unknown>));
+    handlers.set(event, list);
     return () => {};
   });
 });
@@ -255,7 +259,7 @@ describe("rollback layer 2", () => {
       await waitFor(() => expect(router.state.location.pathname).toBe("/relay"));
       setting = "classic"; // what `app_control admin set_setting ui_shell classic` wrote
       await waitFor(() => expect(handlers.has(event)).toBe(true));
-      act(() => handlers.get(event)!(null));
+      act(() => fire(event, null));
       await waitFor(() => expect(router.state.location.pathname).toBe("/"));
       expect(await screen.findByText("classic home")).toBeInTheDocument();
     });
