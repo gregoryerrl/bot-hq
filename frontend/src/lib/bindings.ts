@@ -443,6 +443,20 @@ async broadcastMessage(sessionId: string, text: string) : Promise<Result<null, A
 }
 },
 /**
+ * The newest `limit` (at most 1,000) records of the user's own words in a
+ * session, oldest first — the backend's record of what the user said, which
+ * a `user`-origin channel row is not (host notices, plugin sends and a gate's
+ * output post as `user` too). Read only.
+ */
+async getSessionUserWords(sessionId: string, limit: number) : Promise<Result<UserWordsView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_session_user_words", { sessionId, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * The session's work hold, with what is still in flight.
  */
 async meetingHoldGet(sessionId: string) : Promise<Result<MeetingHoldView, AppError>> {
@@ -4495,6 +4509,11 @@ settles_retired: boolean }
  * `SessionInfo` return-type convention) — the React side reads these names.
  */
 export type UpdateInfo = { current_version: string; latest_version: string; update_available: boolean; release_url: string; release_notes: string | null; published_at: string | null }
+/**
+ * One record of the user's own words: the channel row it is tied to, when
+ * it was recorded, and the words themselves.
+ */
+export type UserWordsView = { message_id: number; created_at: string; text: string }
 /**
  * Outcome of a pre-flight model probe (B5).
  */

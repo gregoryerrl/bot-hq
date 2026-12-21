@@ -66,6 +66,24 @@ impl Storage {
         Ok(kept)
     }
 
+    /// The newest `limit` records of the user's own words in a session, OLDEST
+    /// first, each with the channel row it is tied to — what Relay's Driver
+    /// chat shows as the user's (a `user`-origin channel row is not always the
+    /// user, and a gate answer's row can also carry the command's output; the
+    /// recorded text is the user's words alone).
+    pub async fn user_words_rows(&self, session_id: &str, limit: i64) -> Result<Vec<(i64, String, String)>> {
+        let mut rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT message_id, created_at, text FROM session_user_words WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+        )
+        .bind(session_id)
+        .bind(limit.clamp(1, 1000))
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| format!("read session_user_words session={session_id}"))?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     /// Re-render the session's user-words file (`agents::handoff::USER_WORDS_FILE`)
     /// from the table as it now is. Called by [`Self::record_user_words`] and
     /// at spawn beside `sync_handoff_file`, so the file exists before the
@@ -106,6 +124,24 @@ mod tests {
         let one = s.user_words("s1", 40).await.unwrap();
         assert_eq!(one.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["second"]);
         assert!(s.user_words("s3", 1_000).await.unwrap().is_empty());
+    }
+
+    /// Relay's read: the newest records, oldest first, tied to their rows;
+    /// another session's words never mix in; the bound is clamped.
+    #[tokio::test]
+    async fn the_users_words_rows_carry_their_message_and_keep_the_newest() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s1", "test", None).await.unwrap();
+        s.create_session("s2", "other", None).await.unwrap();
+        s.record_user_words("s1", 11, "first").await.unwrap();
+        s.record_user_words("s2", 12, "elsewhere").await.unwrap();
+        s.record_user_words("s1", 13, "Approve").await.unwrap();
+        let rows = s.user_words_rows("s1", 10).await.unwrap();
+        assert_eq!(rows.iter().map(|r| (r.0, r.2.as_str())).collect::<Vec<_>>(), [(11, "first"), (13, "Approve")]);
+        assert!(rows[0].1.ends_with('Z'));
+        assert_eq!(s.user_words_rows("s1", 1).await.unwrap().iter().map(|r| r.0).collect::<Vec<_>>(), [13]);
+        assert_eq!(s.user_words_rows("s1", 0).await.unwrap().len(), 1, "a zero bound is clamped to one");
+        assert!(s.user_words_rows("s3", 10).await.unwrap().is_empty());
     }
 
     /// The wire for the mirror: a record re-renders the file the hook prints,

@@ -66,6 +66,8 @@ pub fn builder() -> Builder<tauri::Wry> {
         // Messages
         messages::get_session_messages,
         messages::broadcast_message,
+        // Relay slice 1: the user's own words of a session.
+        messages::get_session_user_words,
         // Terminal subtab (per-session PTY)
         // The session meeting (voice meeting slice 1): the work hold.
         meeting::meeting_hold_get,
