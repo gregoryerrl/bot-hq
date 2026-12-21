@@ -241,6 +241,17 @@ describe("the Driver radio", () => {
     expect(await radio().findByText("CI is green.")).toBeInTheDocument();
   });
 
+  it("catches the user's own words up on a resync, with no message batch after it", async () => {
+    renderRelay();
+    await radio().findByLabelText("Chat with this Driver");
+    await waitFor(() => expect(handlers.has("session:resync")).toBe(true));
+    // The batch carrying the user's message was lost; only the resync arrives.
+    words = [{ message_id: 12, created_at: "2026-12-21T10:00:00Z", text: "Hold the push." }];
+    messages = [msg(12, "user", "text", "Hold the push.")];
+    act(() => fire("session:resync", {}));
+    expect(await radio().findByText("Hold the push.")).toBeInTheDocument();
+  });
+
   it("lists the project's open cards and opens one in the Queue", async () => {
     const router = renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });
