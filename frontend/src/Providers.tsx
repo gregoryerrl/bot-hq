@@ -149,6 +149,9 @@ export const RESYNC_KEYS = [
   ...PLUGIN_KEYS,
   ...ROSTER_KEYS,
   "get_session_messages",
+  // Relay's Driver chat: the record of the user's own words, read beside the
+  // channel — a lost batch must not leave the user's last line out of it.
+  "get_session_user_words",
   "get_staged_response",
   "get_session",
   // #199: a lost `session:pause_stored` would leave the Paused bar unattributed.
