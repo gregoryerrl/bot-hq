@@ -1,13 +1,15 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { Navigate, Outlet, useNavigate, useRoutes, type RouteObject } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { Navigate, Outlet, useLocation, useNavigate, useRoutes, type RouteObject } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
 import { Desk } from "./Desk";
+import { KeyHelp } from "./KeyHelp";
+import { keyAction, step } from "./keys";
 import { Queue } from "./Queue";
 import { Radio } from "./Radio";
 import "./relay.css";
-import { UI_SHELL_QUERY_KEY, setUiShell } from "./shellSetting";
+import { HOSTED_BASE, RELAY_BASE, UI_SHELL_QUERY_KEY, setUiShell } from "./shellSetting";
 import { Ticker, useTickerFeed } from "./Ticker";
 import { TopBar } from "./TopBar";
 
@@ -46,7 +48,42 @@ function Hosted() {
 export default function RelayApp({ classicPages }: { classicPages: RouteObject[] }) {
   const { back, error } = useBackToClassic();
   const [calm, setCalm] = useState(false);
+  const [help, setHelp] = useState(false);
+  const navigate = useNavigate();
+  const hosted = useLocation().pathname.startsWith(HOSTED_BASE);
+  const backNow = useRef(back);
+  backNow.current = back;
   useTickerFeed();
+
+  // The keyboard map (`keys.ts`). Page-wide keys never decide a card: A/X and
+  // 1–9 are the focused Queue card's own.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const action = keyAction(e, hosted);
+      if (!action) return;
+      if (action === "escape") {
+        if (help) {
+          e.preventDefault();
+          setHelp(false);
+        }
+        return;
+      }
+      e.preventDefault();
+      if (action === "classic") void backNow.current();
+      else if (action === "desk") navigate(RELAY_BASE);
+      else if (action === "queue") navigate(`${RELAY_BASE}/queue`);
+      else if (action === "help") setHelp((h) => !h);
+      else {
+        const items = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")];
+        const now = document.activeElement;
+        const current = now instanceof HTMLElement && items.includes(now) ? now : null;
+        step(items, current, action === "next" ? 1 : -1)?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [hosted, help, navigate]);
   const page = useRoutes([
     { index: true, element: <Desk /> },
     { path: "queue", element: <Queue /> },
@@ -55,7 +92,11 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   ]);
   return (
     <div className={cn("relay", calm && "rl-calm")}>
-      <TopBar calm={calm} onCalm={() => setCalm((c) => !c)} onBack={() => void back()} backError={error} />
+      <TopBar
+        calm={calm}
+        onCalm={() => setCalm((c) => !c)}
+        onHelp={() => setHelp((h) => !h)}
+        onBack={() => void back()} backError={error} />
       <div className="rl-main">
         <main className="rl-center">
           <div className="rl-scroll">{page}</div>
@@ -65,6 +106,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
           <Radio />
         </aside>
       </div>
+      {help && <KeyHelp onClose={() => setHelp(false)} />}
     </div>
   );
 }

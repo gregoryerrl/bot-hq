@@ -4,18 +4,21 @@ import { useQueue } from "./Queue";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 
 /**
- * Relay's top bar: the name, the pages, the settings (the classic Settings
- * page, hosted), the motion switch and the way back to the classic UI
- * (rollback layer 2(a)).
+ * Relay's top bar: the name, Relay's pages, the classic pages it hosts
+ * unchanged (sessions, planner, library, plugins), the motion switch, the
+ * keyboard map, the settings (the classic Settings page, hosted) and the way
+ * back to the classic UI (rollback layer 2(a)).
  */
 export function TopBar({
   calm,
   onCalm,
+  onHelp,
   onBack,
   backError,
 }: {
   calm: boolean;
   onCalm: () => void;
+  onHelp: () => void;
   onBack: () => void;
   backError: string | null;
 }) {
@@ -42,6 +45,22 @@ export function TopBar({
           )}
         </NavLink>
       </nav>
+      {/* The classic pages Relay does not redraw yet, hosted unchanged. */}
+      <nav aria-label="Classic pages" className="rl-hostednav">
+        {(
+          [
+            ["", "Sessions", "list"],
+            ["/projects", "Planner", "plan"],
+            ["/cl", "Library", "book"],
+            ["/plugins", "Plugins", "plug"],
+          ] as const
+        ).map(([path, label, icon]) => (
+          <NavLink key={label} to={`${HOSTED_BASE}${path}`} end={path === ""} className="rl-nav" title={label}>
+            <Icon name={icon} />
+            <span>{label}</span>
+          </NavLink>
+        ))}
+      </nav>
       <span className="rl-topsp" />
       {backError && (
         <span role="alert" className="rl-alert">
@@ -57,6 +76,9 @@ export function TopBar({
         onClick={onCalm}
       >
         <Icon name="calm" />
+      </button>
+      <button type="button" className="rl-tool" aria-label="Keyboard map" title="Keyboard map (?)" onClick={onHelp}>
+        <Icon name="keys" />
       </button>
       <button
         type="button"

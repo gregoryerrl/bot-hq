@@ -36,7 +36,13 @@ export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; 
         {item.ref && <span>{refLabel(item.ref)}</span>}
         <b>{MOVE_LABEL[item.move]}</b>
       </div>
-      <button type="button" className="rl-topic" title={item.title} onClick={() => navigate(memberPath(lead))}>
+      <button
+        type="button"
+        className="rl-topic"
+        data-rl-item
+        title={item.title}
+        onClick={() => navigate(memberPath(lead))}
+      >
         {item.title}
       </button>
       <div className="rl-tileline" title={item.reason}>

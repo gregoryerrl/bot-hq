@@ -92,6 +92,11 @@ const ICON_PATHS = {
   talk: "M4 4h16v13H9l-5 4z M8 9h8m-8 4h5",
   back: "M20 12H5m6-6-6 6 6 6",
   calm: "M3 12h4l2-4 3 8 2-4h7",
+  list: "M8 6h12M8 12h12M8 18h12M4 6h.5M4 12h.5M4 18h.5",
+  plan: "M4 4h16v16H4z M4 9h16 M9 9v11",
+  book: "M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z M5 17a3 3 0 0 1 3-3h11",
+  plug: "M9 3v5m6-5v5M6 8h12v4a6 6 0 0 1-12 0z M12 18v3",
+  keys: "M3 6h18v12H3z M7 10h1m3 0h1m3 0h1m-9 4h8",
 } as const;
 
 export type IconName = keyof typeof ICON_PATHS;
