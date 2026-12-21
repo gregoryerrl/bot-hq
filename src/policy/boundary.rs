@@ -102,8 +102,16 @@ pub const PRIVATE_IN_DATA: &[&str] = &[
 
 /// A path as Claude Code's rules read an absolute one: `//` then the path in
 /// POSIX form (`C:\Users\a` is `//c/Users/a`, per its documentation).
+///
+/// A backslash is a separator only in a Windows path (on Windows, or a path
+/// written with a drive letter); in a Unix path it is part of a name and is
+/// kept, for [`pattern_literal`] to escape (EYES `081bda7f`: turned into `/`
+/// it named another folder).
 pub(crate) fn absolute_rule_path(path: &Path) -> Option<String> {
-    let text = path.to_str()?.replace('\\', "/");
+    let raw = path.to_str()?;
+    let raw_bytes = raw.as_bytes();
+    let drive = raw_bytes.len() >= 2 && raw_bytes[1] == b':' && raw_bytes[0].is_ascii_alphabetic();
+    let text = if cfg!(windows) || drive { raw.replace('\\', "/") } else { raw.to_string() };
     let bytes = text.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         let rest = text[2..].trim_start_matches('/');
@@ -807,6 +815,32 @@ mod tests {
             // The matcher itself reads an unescaped class as a class.
             assert!(test_glob::glob("/work/appx/k.key", "work/app[x]/**/*.key"));
             assert!(!test_glob::glob("/work/app[x]/k.key", "work/app[x]/**/*.key"));
+        }
+    }
+
+    /// EYES `081bda7f`: the whole renderer, both spellings. A Unix folder
+    /// whose name holds a backslash keeps it, escaped, and the rule covers
+    /// that folder, not the one the backslash read as a separator would
+    /// name; a Windows path's backslashes are separators.
+    #[test]
+    fn a_backslash_is_a_separator_only_in_a_windows_path() {
+        assert_eq!(absolute_rule_path(Path::new(r"D:\data\bot-hq")).as_deref(), Some("//d/data/bot-hq"));
+        let home = if cfg!(windows) { PathBuf::from(r"C:\Users\u") } else { PathBuf::from("/Users/u") };
+        let rules = read_deny_rules_in(Some(Path::new(r"D:\data\x")), None, Some(&home));
+        assert!(rules.contains(&"Read(//d/data/x/**/*.pem)".to_string()), "{rules:?}");
+        assert!(rules.contains(&"Read(//d/data/x/.local/*.db)".to_string()), "{rules:?}");
+        #[cfg(unix)]
+        {
+            assert_eq!(absolute_rule_path(Path::new(r"/srv/a\b")).as_deref(), Some(r"//srv/a\b"));
+            let rules = read_deny_rules_in(Some(Path::new(r"/srv/a\b")), Some(Path::new(r"/work/c\d")), Some(&home));
+            assert!(rules.contains(&r"Read(//srv/a\\b/**/*.pem)".to_string()), "{rules:?}");
+            assert!(rules.contains(&r"Read(//work/c\\d/**/*.key)".to_string()), "{rules:?}");
+            assert!(rules.contains(&r"Read(//srv/a\\b/.local/*.db)".to_string()), "{rules:?}");
+            assert!(!rules.iter().any(|r| r.contains("//srv/a/b") || r.contains("//work/c/d")), "{rules:?}");
+            assert!(test_glob::covered(&rules, "/Users/u", r"/srv/a\b/k.pem"));
+            assert!(test_glob::covered(&rules, "/Users/u", r"/work/c\d/x/k.key"));
+            assert!(!test_glob::covered(&rules, "/Users/u", "/srv/a/b/k.pem"));
+            assert!(!test_glob::covered(&rules, "/Users/u", "/srv/ab/k.pem"));
         }
     }
 

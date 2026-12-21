@@ -466,7 +466,8 @@ pub fn edit_deny_rules(inputs: &SandboxInputs<'_>, config_dir: Option<&Path>) ->
     for path in paths {
         let rule = crate::policy::boundary::absolute_rule_path(&path)
             .ok_or_else(|| format!("{} cannot be named in a permission rule", path.display()))?;
-        let rule = rule.trim_end_matches('/').to_string();
+        // Literal pattern text, as the boundary's rules are (EYES `c9317eae`).
+        let rule = crate::policy::boundary::pattern_literal(rule.trim_end_matches('/'));
         rules.push(format!("Edit({rule})"));
         rules.push(format!("Edit({rule}/**)"));
     }
