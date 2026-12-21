@@ -851,6 +851,36 @@ churn under a watched dir is filtered by an ignore-list (`target`/`node_modules`
 dotdirs). (Shipped 2026-06-15. Session repos were watched too, for the Apply tab's
 live diff, until that diff was removed 2026-12.)
 
+**Two shells: classic and Relay (2026-12, Relay slice 1).** The frontend
+carries a second interface shell, Relay (`frontend/src/relay/`; CODEBASE area
+P), drawn from the owner's chosen design and stitched onto the backend as it
+is: every count, card, line and send in it is an existing read or command, and
+what the design asks for that the backend does not have is left out, never
+simulated (the not-wired list is in the slice's Apply record and CL
+`ui-rebuild/brief.md`). The application setting `ui_shell` (`classic` |
+`relay`; unset, unknown or unreadable = classic) picks the shell at boot:
+`ShellGate` redirects between the classic table and `/relay/*`, carrying
+search, hash and navigation state. Relay is one lazy chunk with its own
+stylesheet (`relay.css`, every rule scoped `.relay … .rl-*`, system fonts, no
+network). It has a Desk (work items folded from issue and pull-request numbers
+in session and task titles; whose move each is from the same tray and halt
+reads as the classic bell), a Queue (one card at a time, answered with the
+classic answer paths: `resolve_choice` for gates and close cards,
+`send_user_response` with one pick and no text for questions; keys act only on
+the focused card), a Driver radio (one station per open session that holds
+`control_bot_hq`, read by `list_controller_sessions`; its Pause and halt as
+recorded; a chat of the user's recorded words, `get_session_user_words`, and
+the Driver's prose, sending with `broadcast_message` and never while a turn
+runs) and a ticker of backend events. The classic pages Relay does not redraw
+are hosted unchanged under `/relay/classic/*`; the webview tools read a
+session page there as `/sessions/<id>`. Rollback has three layers: the classic
+shell is untouched behind `ui_shell = classic`; the way back does not need
+Relay to render (Relay's own "Back to the classic UI" and Ctrl+Shift+K, an
+error boundary around the lazy chunk with a plain button, and
+`app_control admin set_setting ui_shell classic`, which flips an open window
+through `configuration:changed`); and the slice adds no migration, so the
+previous build reinstalls as it was.
+
 **Topbar:** `Dashboard | Context Library | Plugins | Settings`.
 
 **Dashboard:** grid of session tiles in the USER'S order — `sort_key`, seeded
