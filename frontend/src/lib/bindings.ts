@@ -4149,7 +4149,15 @@ exit_code: number | null; run_refusal: string | null;
  * renders a line from it; `unrecorded` renders nothing (an unrecorded
  * read is not an unreviewed card).
  */
-review_state: string; reviewed_by: string | null; reviewed_at: string | null }
+review_state: string; reviewed_by: string | null; reviewed_at: string | null; 
+/**
+ * Who answered an ANSWERED row — "the user", or "<slug> of <session>
+ * (delegated controller)" — from the same derivation the controller's
+ * `choice` read uses (`storage::tray_decider`). Null on a row nobody
+ * answered, and when the decider is unknown (then
+ * `decided_by_unknown` says why — never read as the user).
+ */
+decided_by: string | null; decided_by_unknown: string | null }
 /**
  * One scalar/env setting with provenance + inheritance.
  */

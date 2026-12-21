@@ -261,6 +261,13 @@ pub struct SessionTrayView {
     pub review_state: String,
     pub reviewed_by: Option<String>,
     pub reviewed_at: Option<String>,
+    /// Who answered an ANSWERED row — "the user", or "<slug> of <session>
+    /// (delegated controller)" — from the same derivation the controller's
+    /// `choice` read uses (`storage::tray_decider`). Null on a row nobody
+    /// answered, and when the decider is unknown (then
+    /// `decided_by_unknown` says why — never read as the user).
+    pub decided_by: Option<String>,
+    pub decided_by_unknown: Option<String>,
 }
 
 impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
@@ -268,6 +275,12 @@ impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
         let options = e.options().unwrap_or_default();
         let scheduled = crate::signaling::is_scheduled(&e);
         let review_state = crate::storage::review_state(&e).as_str().to_string();
+        let (decided_by, decided_by_unknown) =
+            match crate::storage::tray_decider(&e.status, Ok(Some(e.decision_actor_json.clone()))) {
+                None => (None, None),
+                Some(Ok(by)) => (Some(by), None),
+                Some(Err(why)) => (None, Some(why)),
+            };
         Self {
             id: e.id,
             session_id: e.session_id,
@@ -291,6 +304,8 @@ impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
             review_state,
             reviewed_by: e.reviewed_by,
             reviewed_at: e.reviewed_at,
+            decided_by,
+            decided_by_unknown,
         }
     }
 }
@@ -414,6 +429,8 @@ mod tests {
             review_state: "unrecorded".into(),
             reviewed_by: None,
             reviewed_at: None,
+            decided_by: None,
+            decided_by_unknown: None,
         }
     }
 
@@ -545,6 +562,7 @@ mod tests {
             approval_required: true,
             reviewed_at: None,
             reviewed_by: None,
+            decision_actor_json: None,
         };
         let view: SessionTrayView = entry.into();
         assert_eq!(view.urgent_reason.as_deref(), Some("prod budget overrun"));
@@ -554,5 +572,27 @@ mod tests {
         assert_eq!(view.command_text.as_deref(), Some("gh api user"));
         assert_eq!(view.status, "pending");
         assert_eq!(view.kind, "choice");
+        assert_eq!((view.decided_by, view.decided_by_unknown), (None, None), "nobody decided a pending row");
+    }
+
+    /// Relay's Answered ledger: the view names the decider exactly as the
+    /// controller's `choice` read does, and an unknown decider stays unknown.
+    #[tokio::test]
+    async fn tray_view_names_who_answered() {
+        let s = crate::storage::Storage::memory().await.unwrap();
+        s.create_session("s", "who", None).await.unwrap();
+        let gate = ["Approve".to_string(), "Reject".to_string()];
+        for id in ["user", "ctl", "bad"] {
+            s.insert_tray_entry("s", id, "hands", crate::storage::QuestionKind::Approval, "Run?", Some(&gate), None, Some("true")).await.unwrap();
+            s.answer_tray_entry(id, "Reject — not now").await.unwrap();
+        }
+        sqlx::query("UPDATE session_tray SET decision_actor_json = ? WHERE choice_id = 'ctl'")
+            .bind(r#"{"slug":"driver","session_id":"s-ctl"}"#).execute(s.pool()).await.unwrap();
+        sqlx::query("UPDATE session_tray SET decision_actor_json = '{}' WHERE choice_id = 'bad'").execute(s.pool()).await.unwrap();
+        let views: Vec<SessionTrayView> = s.tray_entries_for_session("s").await.unwrap().into_iter().map(SessionTrayView::from).collect();
+        let by = |id: &str| views.iter().find(|v| v.choice_id == id).map(|v| (v.decided_by.clone(), v.decided_by_unknown.is_some())).unwrap();
+        assert_eq!(by("user"), (Some("the user".into()), false));
+        assert_eq!(by("ctl"), (Some("driver of s-ctl (delegated controller)".into()), false));
+        assert_eq!(by("bad"), (None, true), "an unreadable actor is unknown, never the user");
     }
 }

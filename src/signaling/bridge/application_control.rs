@@ -834,15 +834,9 @@ fn decision_explained(status: &str, picked: Option<&str>, answered_at: Option<&s
     let note = "only the exact text `Approve` approves an Approve/Reject gate; `Reject — <reason>` carries the reason to the executor";
     match status {
         "answered" => {
-            let decider: Result<String, String> = match actor {
-                Ok(Some(None)) => Ok("the user".to_string()),
-                Ok(Some(Some(record))) => serde_json::from_str::<Value>(&record)
-                    .ok()
-                    .and_then(|a| Some(format!("{} of {} (delegated controller)", a.get("slug")?.as_str()?, a.get("session_id")?.as_str()?)))
-                    .ok_or_else(|| "the answer's actor record could not be read (malformed); who answered is unknown".to_string()),
-                Ok(None) => Err("the row could not be read again; who answered is unknown".to_string()),
-                Err(e) => Err(format!("the answer's actor record could not be read ({e}); who answered is unknown")),
-            };
+            // The shared derivation (`storage::tray_decider`): the UI's tray
+            // rows name the decider through the same function.
+            let decider = crate::storage::tray_decider(status, actor).expect("an answered row has a decider or a reason");
             match decider {
                 Ok(by) => json!({"status": status, "picked": picked, "decided_by": by, "answered_at": answered_at, "note": note}),
                 Err(why) => json!({"status": status, "picked": picked, "decided_by": null, "decided_by_unknown": why, "answered_at": answered_at, "note": note}),
