@@ -6,6 +6,7 @@ import { useNow } from "../hooks/useNow";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { needsYou, needsYouBySession, type NeedsYou } from "../lib/attention";
 import type {
+  AgentMessage,
   Board,
   ControllerSessionView,
   NativeProjectView,
@@ -49,7 +50,7 @@ export function useNeeds() {
     const rows = pending ?? [];
     const bySession: Record<string, NeedsYou> = needsYouBySession(rows, halts ?? [], now);
     const waiting = Object.keys(bySession).filter((sid) => needsYou(bySession[sid]));
-    return { pending: rows, bySession, waiting, now };
+    return { pending: rows, halts: halts ?? [], bySession, waiting, now };
   }, [pending, halts, now]);
   return {
     ...derived,
@@ -106,17 +107,19 @@ export function useNativeBoards(): { boards: Board[]; reads: [string, Q][] } {
   };
 }
 
-/** How often the Desk re-reads the sessions while messages arrive (the
- *  classic dashboard's Quickview throttle). */
+/** How often Relay re-reads while messages arrive (the classic dashboard's
+ *  Quickview throttle). */
 export const PREVIEW_REFRESH_MS = 2500;
 
-/** Re-reads `list_sessions` on `agent:messages:batch`, at most once per
- *  `PREVIEW_REFRESH_MS` with a trailing read for the tail of a burst — the
- *  Desk's latest lines stay current, as the classic dashboard's do. */
-function usePreviewRefresh(refetch: () => unknown) {
+/** Re-reads on `agent:messages:batch` — every batch, or those `matches`
+ *  accepts — at most once per `PREVIEW_REFRESH_MS`, with a trailing read for
+ *  the tail of a burst: the Desk's latest lines and a Driver's chat stay
+ *  current, as the classic dashboard's do. */
+export function useBatchRefresh(refetch: () => unknown, matches?: (batch: AgentMessage[]) => boolean) {
   const last = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const onBatch = useCallback(() => {
+  const onBatch = useCallback((batch: AgentMessage[]) => {
+    if (matches && !matches(batch)) return;
     const now = Date.now();
     const since = now - last.current;
     if (since >= PREVIEW_REFRESH_MS) {
@@ -129,8 +132,8 @@ function usePreviewRefresh(refetch: () => unknown) {
         void refetch();
       }, PREVIEW_REFRESH_MS - since);
     }
-  }, [refetch]);
-  useTauriEvent("agent:messages:batch", onBatch, [onBatch]);
+  }, [refetch, matches]);
+  useTauriEvent<AgentMessage[]>("agent:messages:batch", onBatch, [onBatch]);
   useEffect(
     () => () => {
       if (timer.current !== null) clearTimeout(timer.current);
@@ -149,6 +152,8 @@ export interface Desk {
   controllers: ControllerSessionView[];
   /** Every open card, in queue order. */
   cards: Card[];
+  /** Every open session's halt, as the backend records it. */
+  halts: OpenSessionHalt[];
   /** Whether the reads the count rests on have all answered. */
   reads: ReadState;
 }
@@ -163,7 +168,7 @@ export function useDesk(): Desk {
   const { bySession, waiting, now } = needs;
   const activity = useActivityStore((s) => s.bySession);
   const native = useNativeBoards();
-  usePreviewRefresh(sessionRead.refetch);
+  useBatchRefresh(sessionRead.refetch);
 
   // Cheap to derive on each render: a few dozen rows at most.
   const sessions = (sessionRead.data ?? []).filter((s) => !s.archived && !s.closed_at);
@@ -182,6 +187,7 @@ export function useDesk(): Desk {
     sessions,
     controllers,
     cards: queueOrder(needs.pending),
+    halts: needs.halts,
     reads: readState([
       ["the sessions", sessionRead],
       ["the Driver sessions", controllerRead],

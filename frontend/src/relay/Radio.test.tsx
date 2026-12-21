@@ -1,0 +1,271 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
+import { Providers } from "../Providers";
+import RelayApp from "./RelayApp";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/plugin-notification", () => ({
+  isPermissionGranted: vi.fn(async () => true),
+  requestPermission: vi.fn(async () => "granted"),
+  sendNotification: vi.fn(),
+}));
+
+const mockInvoke = vi.mocked(invoke);
+const mockListen = vi.mocked(listen);
+const handlers = new Map<string, ((payload: unknown) => void)[]>();
+const fire = (event: string, payload: unknown) => handlers.get(event)?.forEach((h) => h(payload));
+
+const session = (id: string, title: string, last: string) => ({
+  id,
+  title,
+  archived: false,
+  closed_at: null,
+  created_at: "2026-12-21T10:00:00Z",
+  last_message: last,
+  last_author: "driver",
+});
+const tray = (session_id: string, kind: string, prompt: string) => ({
+  id: 1,
+  session_id,
+  choice_id: `c-${session_id}`,
+  agent: "hands",
+  kind,
+  prompt,
+  options: kind === "approval" ? ["Approve", "Reject"] : ["Yes", "No"],
+  status: "pending",
+  asked_at: "2026-12-21T10:00:00Z",
+  review_state: "not_applicable",
+});
+const msg = (id: number, author: string, kind: string, content: string) => ({
+  id,
+  session_id: "s-drv",
+  author,
+  kind,
+  content,
+  created_at: "2026-12-21T10:00:00Z",
+});
+
+const LIMIT =
+  'Provider limit: "You\'ve hit your 5-hour limit" — the limit names a reset; bot-hq resumes the Driver by itself.\nA message from you releases it sooner.';
+
+let controllers: unknown[];
+let halts: unknown[];
+let runtime: unknown[];
+let words: unknown[];
+let messages: unknown[];
+let controllersFail = false;
+
+beforeEach(() => {
+  handlers.clear();
+  controllers = [{ session_id: "s-drv", slugs: ["driver"] }];
+  halts = [];
+  runtime = [];
+  words = [];
+  messages = [];
+  controllersFail = false;
+  mockInvoke.mockReset();
+  mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
+    const a = (args ?? {}) as Record<string, unknown>;
+    switch (command) {
+      case "list_sessions":
+        return [
+          session("s-drv", "alpha driver", "watching the queue"),
+          session("s-1", "fix the parser #7", "working"),
+          session("s-b", "beta chore", "working"),
+        ];
+      case "list_controller_sessions":
+        if (controllersFail) throw { kind: "DbError", message: "unreadable" };
+        return controllers;
+      case "get_session_project_info":
+        return { project: a["sessionId"] === "s-b" ? "beta" : "alpha", provenance: "explicit" };
+      case "list_projects":
+        return [{ name: "alpha" }, { name: "beta" }];
+      case "list_pending_tray":
+        return [tray("s-1", "approval", "Push the branch?"), tray("s-drv", "choice", "Which slice next?")];
+      case "list_session_halts":
+        return halts;
+      case "get_session_runtime":
+        return runtime;
+      case "get_session_pause":
+        return {
+          session_id: "s-drv",
+          paused_at: "2026-12-21T09:00:00Z",
+          paused_by: "user",
+          controller_session: null,
+          controller_slug: null,
+          state: "at_rest",
+          state_at: "2026-12-21T09:00:00Z",
+          turn_participant_id: null,
+          carried: false,
+        };
+      case "get_session_user_words":
+        return words;
+      case "get_session_messages":
+        return messages;
+      case "native_projects":
+        return [];
+    }
+    if (command.startsWith("list_")) return [];
+    return null;
+  });
+  mockListen.mockReset();
+  mockListen.mockImplementation(async (event: string, cb: EventCallback<unknown>) => {
+    const list = handlers.get(event) ?? [];
+    list.push((payload) => cb({ event, id: 0, payload } as Event<unknown>));
+    handlers.set(event, list);
+    return () => {};
+  });
+});
+
+function renderRelay() {
+  const router = createMemoryRouter(
+    [{ path: "relay/*", element: <RelayApp classicPages={[{ path: "sessions/:id", element: <p>a hosted session</p> }]} /> }],
+    { initialEntries: ["/relay"] },
+  );
+  render(
+    <Providers>
+      <RouterProvider router={router} />
+    </Providers>,
+  );
+  return router;
+}
+
+const radio = () => within(screen.getByRole("complementary", { name: "Project Drivers" }));
+const calls = (command: string) => mockInvoke.mock.calls.filter(([c]) => c === command);
+
+describe("the Driver radio", () => {
+  it("tunes a station per Driver session with its project's counts, and names a project with no Driver", async () => {
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    expect(within(station).getByText("watching the queue")).toBeInTheDocument();
+    // alpha's Desk: s-1 waits on an approval; the Driver's own card is not a Desk item.
+    expect(within(station).getByRole("button", { name: "Yours 1" })).toBeInTheDocument();
+    expect(within(station).getByRole("button", { name: "Watching 0" })).toBeInTheDocument();
+    expect(radio().getByText("beta · No Driver session open")).toBeInTheDocument();
+  });
+
+  it("shows a provider-limit halt as recorded, with its wake time, on the station and in Standing", async () => {
+    const wake = new Date(Date.now() + 2 * 3600_000).toISOString();
+    halts = [{ session_id: "s-drv", declared_by: "driver", reason: LIMIT, declared_at: "2026-12-21T10:00:00Z", wake_at: wake }];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    expect(
+      within(station).getByText(/^Halted · wakes .+ — Provider limit: "You've hit your 5-hour limit"/),
+    ).toBeInTheDocument();
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    expect(await radio().findByRole("heading", { name: /^Temporary halt · wakes / })).toBeInTheDocument();
+    // The reason as declared, whole.
+    expect(radio().getByText((_, el) => el?.tagName === "P" && el.textContent === LIMIT)).toBeInTheDocument();
+    expect(radio().getByText(/^Declared by /)).toBeInTheDocument();
+  });
+
+  it("says an ordinary halt is the user's move once its wake has passed", async () => {
+    halts = [
+      {
+        session_id: "s-drv",
+        declared_by: "driver",
+        reason: "Waiting on your card.",
+        declared_at: "2026-12-21T10:00:00Z",
+        wake_at: "2026-12-21T10:05:00Z",
+      },
+    ];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    expect(within(station).getByText("Halted — Waiting on your card.")).toBeInTheDocument();
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    expect(await radio().findByRole("heading", { name: "Halted — your move" })).toBeInTheDocument();
+    expect(radio().getByText(/its wake time .+ has passed/)).toBeInTheDocument();
+  });
+
+  it("shows a paused Driver as paused, by whom, and says a message releases the Pause", async () => {
+    runtime = [
+      { session_id: "s-drv", activity: "paused", pause_detail: "at_rest", slot0_busy: false, slot1_busy: false, busy_slots: [], slot0_health: null, slot1_health: null, attention: null },
+    ];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    await waitFor(() => expect(within(station).getByText("Paused")).toBeInTheDocument());
+    expect(radio().getByText(/a message releases the Pause/)).toBeInTheDocument();
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    expect(await radio().findByRole("heading", { name: /^Paused by you at / })).toBeInTheDocument();
+  });
+
+  it("shows the user's recorded words and the Driver's prose, and nothing else of the channel", async () => {
+    words = [{ message_id: 5, created_at: "2026-12-21T10:00:00Z", text: "Approve" }];
+    messages = [
+      // A gate answer's channel row can carry the command's output under the words.
+      msg(5, "user", "text", "Approve\n\nexit 0 — the command's output"),
+      msg(6, "user", "system_notice", "a host notice"),
+      msg(7, "user", "text", "a plugin's message"),
+      msg(8, "driver", "text", "On it."),
+      msg(9, "hands", "text", "a peer's line"),
+      msg(10, "driver", "tool_use", '{"name":"Bash"}'),
+    ];
+    renderRelay();
+    const chat = await radio().findByLabelText("Chat with this Driver");
+    expect(await within(chat).findByText("On it.")).toBeInTheDocument();
+    expect(within(chat).getByText("Approve")).toBeInTheDocument();
+    expect(within(chat).queryByText(/the command's output/)).toBeNull();
+    expect(within(chat).queryByText("a host notice")).toBeNull();
+    expect(within(chat).queryByText("a plugin's message")).toBeNull();
+    expect(within(chat).queryByText("a peer's line")).toBeNull();
+    expect(within(chat).queryByText(/Bash/)).toBeNull();
+    // rc3 D10: the slug is never shown as a byline.
+    expect(within(chat).queryByText("driver")).toBeNull();
+  });
+
+  it("sends one message with broadcast_message and never answers a card with it", async () => {
+    renderRelay();
+    const box = await radio().findByRole("textbox", { name: "Message this Driver" });
+    fireEvent.change(box, { target: { value: "Where are we?" } });
+    const send = radio().getByRole("button", { name: "Send" });
+    fireEvent.click(send);
+    fireEvent.click(send);
+    await waitFor(() => expect(calls("broadcast_message")).toHaveLength(1));
+    expect(calls("broadcast_message")[0][1]).toEqual({ sessionId: "s-drv", text: "Where are we?" });
+    expect(calls("send_user_response")).toHaveLength(0);
+    expect(calls("resolve_choice")).toHaveLength(0);
+    await waitFor(() => expect(box).toHaveValue(""));
+  });
+
+  it("re-reads the chat when the Driver's session posts", async () => {
+    renderRelay();
+    await radio().findByLabelText("Chat with this Driver");
+    await waitFor(() => expect(calls("get_session_user_words").length).toBeGreaterThan(0));
+    messages = [msg(11, "driver", "text", "CI is green.")];
+    act(() => fire("agent:messages:batch", [{ session_id: "s-other" }]));
+    act(() => fire("agent:messages:batch", [{ session_id: "s-drv" }]));
+    expect(await radio().findByText("CI is green.")).toBeInTheDocument();
+  });
+
+  it("lists the project's open cards and opens one in the Queue", async () => {
+    const router = renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Cards 2" }));
+    fireEvent.click(await radio().findByRole("button", { name: /Push the branch\?/ }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/queue"));
+    expect(router.state.location.search).toBe("?card=c-s-1");
+  });
+
+  it("drops a station when its session leaves the Drivers, without a reload", async () => {
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    await waitFor(() => expect(handlers.has("session:participant_changed")).toBe(true));
+    controllers = [];
+    act(() => fire("session:participant_changed", { session_id: "s-drv", agent: "driver" }));
+    expect(await radio().findByText("No Driver session open.")).toBeInTheDocument();
+    expect(radio().queryByRole("region", { name: "Driver of alpha" })).toBeNull();
+  });
+
+  it("shows no station from a failed Driver read", async () => {
+    controllersFail = true;
+    renderRelay();
+    expect(
+      await radio().findByText(/the stations are not shown/, {}, { timeout: 4000 }),
+    ).toBeInTheDocument();
+    expect(radio().queryByRole("region")).toBeNull();
+  });
+});

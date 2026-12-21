@@ -1,0 +1,262 @@
+import { useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { useNow } from "../hooks/useNow";
+import { useTauriQuery } from "../hooks/useInvoke";
+import { wakesLabel } from "../lib/attention";
+import type { SessionPause } from "../lib/bindings";
+import { cn } from "../lib/cn";
+import { authorLabel, useParticipantLabels } from "../lib/participants";
+import { pausedByLine } from "../lib/pause";
+import { formatTimestamp } from "../lib/time";
+import { useActivityStore } from "../stores/activity";
+import { KIND_LABEL, cardKind, gateQuestion, type Card } from "./cards";
+import { MOVE_LABEL, refLabel, type Move, type WorkItem } from "./model";
+import { Icon, Sprite } from "./Pixels";
+import { RadioChat } from "./RadioChat";
+import { RELAY_BASE } from "./shellSetting";
+import { stationCards, stationSessions, stations, uncovered, wakesLater, type Station } from "./stations";
+import { memberPath } from "./Tile";
+import { readState, useDesk, useSessionProjects } from "./useRelayData";
+
+type Pane = "chat" | "standing" | "cards";
+const MOVES: Move[] = ["yours", "watching", "parked"];
+const COUNT_LABEL: Record<Move, string> = { yours: "Yours", watching: "Watching", parked: "Parked" };
+
+const projectName = (p: string | null | undefined) =>
+  typeof p === "string" ? p : p === null ? "No project" : "Reading its project…";
+
+/**
+ * The Driver radio: one station per open Driver session (the sessions that
+ * hold application control), and the tuned one's Chat, Standing and Cards.
+ * A station says what its session's record says — a Pause, its halt as
+ * declared (a provider limit's included, with its wake time), or its latest
+ * line — so the user sees why a Driver is silent without opening it.
+ */
+export function Radio() {
+  const desk = useDesk();
+  const { projectOf, reads: projectReads } = useSessionProjects(desk.controllers.map((c) => c.session_id));
+  const activity = useActivityStore((s) => s.bySession);
+  const now = useNow(30_000);
+  const [tuned, setTuned] = useState<string | null>(null);
+  const [pane, setPane] = useState<Pane>("chat");
+
+  // Nothing is drawn from partial reads: a station's counts rest on the
+  // Desk's reads, its name on its project's.
+  const state = desk.reads.state !== "ready" ? desk.reads : readState(projectReads);
+  const list =
+    state.state === "ready"
+      ? stations({
+          controllers: desk.controllers,
+          sessions: desk.sessions,
+          projectOf,
+          halts: desk.halts,
+          paused: (id) => activity[id] === "paused",
+          items: desk.items,
+          now,
+        })
+      : [];
+  const station = list.find((s) => s.sessionId === tuned) ?? list[0];
+  const tune = (id: string, to: Pane) => {
+    setTuned(id);
+    setPane(to);
+  };
+
+  return (
+    <>
+      <div className="rl-standing" aria-label="Standing lines">
+        <h2 className="rl-radiotitle">
+          <Icon name="signal" /> Driver radio
+        </h2>
+        {state.state === "loading" && <p className="rl-empty">Tuning in…</p>}
+        {state.state === "failed" && (
+          <p className="rl-alert" role="alert">
+            No answer from {state.what.join(", ")}: the stations are not shown.
+          </p>
+        )}
+        {state.state === "ready" && list.length === 0 && <p className="rl-empty">No Driver session open.</p>}
+        {list.map((s, i) => (
+          <section
+            key={s.sessionId}
+            className={cn(
+              "rl-station",
+              s === station && "rl-tunedst",
+              `rl-st-${s.state}`,
+              activity[s.sessionId] === "busy" && "rl-busy",
+            )}
+            aria-label={`Driver of ${projectName(s.project)}`}
+          >
+            <button
+              type="button"
+              className="rl-tune"
+              aria-pressed={s === station}
+              title={`${s.title} — ${s.line}`}
+              onClick={() => tune(s.sessionId, "chat")}
+            >
+              <Sprite shell={i} />
+              <span>
+                <strong>{projectName(s.project)}</strong>
+                <small>{s.line}</small>
+              </span>
+            </button>
+            <div className="rl-counts">
+              {MOVES.map((m) => (
+                <button key={m} type="button" onClick={() => tune(s.sessionId, "standing")}>
+                  {COUNT_LABEL[m]} <b>{s.counts[m]}</b>
+                </button>
+              ))}
+            </div>
+          </section>
+        ))}
+        {state.state === "ready" &&
+          uncovered(desk.items, list).map((p) => (
+            <p key={p} className="rl-nodriver">
+              {p} · No Driver session open
+            </p>
+          ))}
+      </div>
+      {station && (
+        <Tuned
+          key={station.sessionId}
+          station={station}
+          pane={pane}
+          onPane={setPane}
+          items={desk.items}
+          cards={desk.cards}
+          now={now}
+        />
+      )}
+    </>
+  );
+}
+
+function Tuned({
+  station,
+  pane,
+  onPane,
+  items,
+  cards,
+  now,
+}: {
+  station: Station;
+  pane: Pane;
+  onPane: (p: Pane) => void;
+  items: WorkItem[];
+  cards: Card[];
+  now: number;
+}) {
+  const open = stationCards(cards, stationSessions(station, items));
+  const tabs: [Pane, string][] = [
+    ["chat", "Chat"],
+    ["standing", "Standing"],
+    ["cards", `Cards ${open.length}`],
+  ];
+  return (
+    <div className="rl-tuned">
+      <div className="rl-tunedtitle">
+        <b>{projectName(station.project)}</b>
+        <small>{station.title}</small>
+      </div>
+      <div className="rl-rtabs" role="tablist" aria-label="Driver panes">
+        {tabs.map(([p, label]) => (
+          <button key={p} type="button" role="tab" aria-selected={p === pane} onClick={() => onPane(p)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {pane === "chat" && <RadioChat station={station} />}
+      {pane === "standing" && <Standing station={station} items={items} cards={cards} now={now} />}
+      {pane === "cards" && <Cards cards={open} />}
+    </div>
+  );
+}
+
+/** The tuned Driver's record — its Pause and its halt, as stored — and its
+ *  project's work items by move. */
+function Standing({ station, items, cards, now }: { station: Station; items: WorkItem[]; cards: Card[]; now: number }) {
+  const navigate = useNavigate();
+  const { labels } = useParticipantLabels(station.sessionId);
+  const paused = station.state === "paused";
+  const pause = useTauriQuery<SessionPause | null>(
+    "get_session_pause",
+    { sessionId: station.sessionId },
+    { enabled: paused },
+  );
+  const h = station.halt;
+  const open = (item: WorkItem) => {
+    const lead = item.members.find((m) => m.move === item.move) ?? item.members[0];
+    const card =
+      item.move === "yours"
+        ? cards.find((c) => item.members.some((m) => m.kind === "session" && m.id === c.session_id))
+        : undefined;
+    navigate(card ? `${RELAY_BASE}/queue?card=${encodeURIComponent(card.choice_id)}` : memberPath(lead));
+  };
+  return (
+    <div className="rl-rscroll">
+      {paused && (
+        <section className="rl-record">
+          <h3>Paused{pause.data ? ` ${pausedByLine(pause.data)}` : ""}</h3>
+          <p>Nothing of it runs until it is resumed or sent a message.</p>
+        </section>
+      )}
+      {h && (
+        <section className="rl-record">
+          <h3>
+            {wakesLater(h, now) ? `Temporary halt · ${wakesLabel(h.wake_at!, now)}` : "Halted — your move"}
+          </h3>
+          <small>
+            Declared by {authorLabel(h.declared_by, labels) || "a participant"} at {formatTimestamp(h.declared_at)}
+            {h.wake_at && !wakesLater(h, now) ? ` · its wake time ${formatTimestamp(h.wake_at)} has passed` : ""}
+          </small>
+          <p>{h.reason}</p>
+        </section>
+      )}
+      {typeof station.project !== "string" ? (
+        <p className="rl-empty">
+          {station.project === null
+            ? "This Driver's session has no project, so no work items stand under it."
+            : "Reading its project…"}
+        </p>
+      ) : (
+        MOVES.map((m) => {
+          const rows = items.filter((i) => i.project === station.project && i.move === m);
+          return (
+            <section key={m} aria-label={MOVE_LABEL[m]}>
+              <h3 className="rl-sect">
+                {MOVE_LABEL[m]} · {rows.length}
+              </h3>
+              {rows.length === 0 && <p className="rl-empty">Nothing here.</p>}
+              {rows.map((i) => (
+                <button key={i.key} type="button" className="rl-rcard" onClick={() => open(i)}>
+                  {i.ref && <b>{refLabel(i.ref)} </b>}
+                  {i.title}
+                  <span>{i.reason}</span>
+                </button>
+              ))}
+            </section>
+          );
+        })
+      )}
+    </div>
+  );
+}
+
+/** The tuned Driver's project's open cards; each opens in the Queue. */
+function Cards({ cards }: { cards: Card[] }) {
+  const navigate = useNavigate();
+  return (
+    <div className="rl-rscroll">
+      {cards.length === 0 && <p className="rl-empty">No open cards.</p>}
+      {cards.map((c) => (
+        <button
+          key={c.choice_id}
+          type="button"
+          className="rl-rcard"
+          onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(c.choice_id)}`)}
+        >
+          <small>{KIND_LABEL[cardKind(c)]}</small>
+          {gateQuestion(c).split("\n")[0]}
+        </button>
+      ))}
+    </div>
+  );
+}
