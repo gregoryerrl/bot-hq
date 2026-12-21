@@ -872,8 +872,9 @@ the focused card), a Driver radio (one station per open session that holds
 recorded; a chat of the user's recorded words, `get_session_user_words`, and
 the Driver's prose, sending with `broadcast_message` and never while a turn
 runs) and a ticker of backend events. The classic pages Relay does not redraw
-are hosted unchanged under `/relay/classic/*`; the webview tools read a
-session page there as `/sessions/<id>`. Rollback has three layers: the classic
+are hosted unchanged under `/relay/classic/*`; the webview tools report the
+same session id for a hosted session page as for `/sessions/<id>`, while
+`expected_route` still compares the literal path. Rollback has three layers: the classic
 shell is untouched behind `ui_shell = classic`; the way back does not need
 Relay to render (Relay's own "Back to the classic UI" and Ctrl+Shift+K, an
 error boundary around the lazy chunk with a plain button, and
