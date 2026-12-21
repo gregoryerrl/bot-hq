@@ -7,6 +7,7 @@ import type { AgentMessage, UserWordsView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { formatRelative } from "../lib/time";
+import { isLocked, useActivityStore } from "../stores/activity";
 import { HOSTED_BASE } from "./shellSetting";
 import { chatRows, type Station } from "./stations";
 import { readState, useBatchRefresh } from "./useRelayData";
@@ -44,11 +45,18 @@ export function RadioChat({ station }: { station: Station }) {
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  // The classic composer's lock (`isLocked`): while a turn runs, a typed Send
+  // would cut it — the classic box stages instead, delivering at the turn's
+  // end, and Pause stays the only interrupt. Relay has no Stage in slice 1, so
+  // it sends nothing while locked and points to the session that has one.
+  const activity = useActivityStore((s) => s.bySession[sessionId]);
+  const busyFlags = useActivityStore((s) => s.busyBySession[sessionId]);
+  const working = isLocked(activity, busyFlags);
 
   const send = async (e: FormEvent) => {
     e.preventDefault();
     const body = text.trim();
-    if (!body || inFlight.current) return;
+    if (!body || working || inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
     setError(null);
@@ -114,13 +122,19 @@ export function RadioChat({ station }: { station: Station }) {
             aria-label="Message this Driver"
             disabled={busy}
           />
-          <button type="submit" className="rl-solid" disabled={busy || !text.trim()}>
+          <button type="submit" className="rl-solid" disabled={busy || working || !text.trim()}>
             {busy ? "Sending…" : "Send"}
           </button>
         </div>
         {error && (
           <p className="rl-alert" role="alert">
             Not sent: {error}
+          </p>
+        )}
+        {working && (
+          <p className="rl-claim" role="status">
+            This Driver is working: a message now would cut its turn. <Link to={sessionPath}>Stage it in the session</Link>{" "}
+            to deliver it when the turn ends, or send it here once the turn stops.
           </p>
         )}
         <small>

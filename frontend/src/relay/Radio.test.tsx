@@ -231,6 +231,21 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(box).toHaveValue(""));
   });
 
+  it("sends nothing while the Driver is working, and points to Stage in the session", async () => {
+    runtime = [
+      { session_id: "s-drv", activity: "busy", pause_detail: null, slot0_busy: true, slot1_busy: false, busy_slots: [0], slot0_health: null, slot1_health: null, attention: null },
+    ];
+    renderRelay();
+    const box = await radio().findByRole("textbox", { name: "Message this Driver" });
+    await waitFor(() => expect(radio().getByRole("status")).toHaveTextContent(/This Driver is working/));
+    fireEvent.change(box, { target: { value: "Stop that." } });
+    expect(radio().getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.submit(box.closest("form")!);
+    expect(radio().getByRole("link", { name: "Stage it in the session" })).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls("broadcast_message")).toHaveLength(0);
+  });
+
   it("re-reads the chat when the Driver's session posts", async () => {
     renderRelay();
     await radio().findByLabelText("Chat with this Driver");
