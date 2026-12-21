@@ -56,6 +56,24 @@ describe("route and session guards", () => {
     go("/settings");
     expect(run("click", { selector: "#b", expected_session_id: "s-abc" })).toMatchObject({ reason: "session", session_id: null, route: "/settings" });
   });
+
+  it("reads the session of a classic session page the Relay shell hosts, keeping the route literal", () => {
+    document.body.innerHTML = `<button id="b">go</button>`;
+    const clicks = vi.fn();
+    document.getElementById("b")!.addEventListener("click", clicks);
+    go("/relay/classic/sessions/s-abc/docs");
+    expect(run("click", { selector: "#b", expected_session_id: "s-ab" })).toMatchObject({ reason: "session", session_id: "s-abc" });
+    expect(run("click", { selector: "#b", expected_session_id: "s-abc" })).toMatchObject({ outcome: "done", session_id: "s-abc" });
+    // The route check is literal: the classic path does not match the hosted one.
+    expect(run("click", { selector: "#b", expected_route: "/sessions/s-abc" })).toMatchObject({ reason: "route", session_id: "s-abc" });
+    expect(run("click", { selector: "#b", expected_route: "/relay/classic/sessions/s-abc" })).toMatchObject({ outcome: "done" });
+    expect(clicks).toHaveBeenCalledTimes(2);
+    // Only that exact prefix: no other Relay path names a session.
+    go("/relay/sessions/s-abc");
+    expect(run("click", { selector: "#b", expected_session_id: "s-abc" })).toMatchObject({ reason: "session", session_id: null });
+    go("/x/relay/classic/sessions/s-abc");
+    expect(run("context", {})).toMatchObject({ session_id: null });
+  });
 });
 
 describe("selectors", () => {
@@ -228,5 +246,7 @@ describe("context", () => {
   it("reads the route, the session segment and the mirrored generation without effects", () => {
     go("/sessions/s-xyz/docs");
     expect(run("context", {})).toEqual({ outcome: "done", ok: true, matched: true, route: "/sessions/s-xyz/docs", session_id: "s-xyz", lease_gen: 0 });
+    go("/relay/classic/sessions/s-xyz");
+    expect(run("context", {})).toMatchObject({ route: "/relay/classic/sessions/s-xyz", session_id: "s-xyz" });
   });
 });

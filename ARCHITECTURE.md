@@ -1434,7 +1434,7 @@ and executed byte-identical by the frontend's jsdom fixture
 action is an arrow function that validates EVERYTHING before any effect — the
 lease generation and deadline it was admitted under, `expected_route` (a
 path-segment prefix of `location.pathname`: `/sessions/s1` never matches
-`/sessions/s10`), `expected_session_id` (the exact `/sessions/<id>` segment),
+`/sessions/s10`), `expected_session_id` (the exact `/sessions/<id>` segment, also under the Relay shell's `/relay/classic` prefix; the route check stays literal),
 then the selector (`invalid_selector`, `no_match`; `webview_press_key` with a
 selector that misses no longer falls back to the focused element), and the
 element's state before touching it (`disabled`, `readonly`, `not_clickable`,
