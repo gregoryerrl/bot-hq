@@ -5,6 +5,7 @@ import { errorMessage } from "../hooks/useInvoke";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { formatRelative } from "../lib/time";
 import { cn } from "../lib/cn";
+import { isLocked, useActivityStore } from "../stores/activity";
 import {
   KIND_LABEL,
   answerQuestion,
@@ -18,8 +19,6 @@ import {
   type Card,
 } from "./cards";
 import { HOSTED_BASE } from "./shellSetting";
-
-const typing = (t: EventTarget) => t instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName);
 
 /**
  * One open card, answered on the spot. Keyed by its `choice_id` by the
@@ -56,7 +55,12 @@ export function QueueCard({
   const [error, setError] = useState<string | null>(null);
   const [stale, setStale] = useState<{ picked: string; command: string; askedAt: string | null } | null>(null);
   const [reason, setReason] = useState("");
-  const [note, setNote] = useState("");
+  // The classic composer's lock: while a turn runs nothing the user sends
+  // lands mid-turn (it is staged for the boundary in the session). An answer
+  // to a question is a send; a gate's answer is not (the gate holds the turn).
+  const activity = useActivityStore((s) => s.bySession[card.session_id]);
+  const busyFlags = useActivityStore((s) => s.busyBySession[card.session_id]);
+  const working = !gate && isLocked(activity, busyFlags);
 
   const settle = async (send: () => Promise<boolean>, label: string) => {
     if (inFlight.current) return;
@@ -91,12 +95,14 @@ export function QueueCard({
 
   const pick = (option: string) =>
     settle(async () => {
-      await answerQuestion(card.session_id, card.choice_id, option, note.trim());
+      await answerQuestion(card.session_id, card.choice_id, option);
       return true;
     }, option);
 
   const onKey = (e: KeyboardEvent<HTMLElement>) => {
-    if (typing(e.target) || e.metaKey || e.ctrlKey || e.altKey || busy || stale) return;
+    // Only the card itself: a key pressed on one of its controls (Reject,
+    // the reason field, the session link) is that control's, never a decision.
+    if (e.target !== e.currentTarget || e.metaKey || e.ctrlKey || e.altKey || busy || stale) return;
     const k = e.key.toLowerCase();
     if (gate && canonical) {
       if (k === "a" && !locked) {
@@ -106,7 +112,7 @@ export function QueueCard({
         e.preventDefault();
         void resolve(rejectPick(reason));
       }
-    } else if (!gate && /^[1-9]$/.test(k)) {
+    } else if (!gate && !working && /^[1-9]$/.test(k)) {
       const option = card.options[Number(k) - 1];
       if (option !== undefined) {
         e.preventDefault();
@@ -191,19 +197,25 @@ export function QueueCard({
         </>
       ) : card.options.length > 0 ? (
         <>
-          {!gate && (
-            <p className="rl-claim">
-              Picking an option sends it at once. A session that is not running is started to read it, and a paused
-              session can be released by it.
-            </p>
-          )}
+          {!gate &&
+            (working ? (
+              <p className="rl-claim" role="status">
+                The session is working: an answer would land mid-turn. Stage it in the session to deliver it when the
+                turn ends, or answer here once it stops.
+              </p>
+            ) : (
+              <p className="rl-claim">
+                Picking an option sends it at once. A session that is not running is started to read it, and a paused
+                session can be released by it.
+              </p>
+            ))}
           <div className="rl-opts">
             {card.options.map((option, i) => (
               <button
                 key={option}
                 type="button"
                 className="rl-opt"
-                disabled={!!busy}
+                disabled={!!busy || working}
                 onClick={() => void (gate ? resolve(option) : pick(option))}
               >
                 {i < 9 && <kbd>{i + 1}</kbd>}
@@ -211,16 +223,6 @@ export function QueueCard({
               </button>
             ))}
           </div>
-          {!gate && (
-            <input
-              className="rl-input"
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              disabled={!!busy}
-              aria-label="Note sent with the answer"
-              placeholder="a note sent with the answer (optional)"
-            />
-          )}
         </>
       ) : (
         <p className="rl-claim">This card has no options to pick; answer it in the session.</p>
