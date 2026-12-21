@@ -25,6 +25,7 @@ const tray = (session_id: string, kind: string) => ({
   options: kind === "approval" ? ["Approve", "Reject"] : ["Yes", "No"],
   status: "pending",
   picked_option: null,
+  asked_at: "2026-12-21T10:00:00Z",
 });
 
 let pending: unknown[] = [];

@@ -31,6 +31,14 @@ describe("relay.css", () => {
     expect(loose).toEqual([]);
   });
 
+  it("styles only Relay's own rl- elements, never a bare element a hosted classic page also has", () => {
+    const bare = rules
+      .filter((r) => !r.prelude.startsWith("@"))
+      .flatMap((r) => selectorsOf(r.prelude))
+      .filter((s) => s !== ".relay" && !s.startsWith(".relay.rl-calm") && !/\.rl-|\[class\*="rl-"\]/.test(s));
+    expect(bare).toEqual([]);
+  });
+
   it("spells colour values only as the palette's custom properties", () => {
     const palette = rules[0];
     expect(palette.prelude).toBe(".relay");

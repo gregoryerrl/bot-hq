@@ -16,6 +16,7 @@ import type {
   SessionTrayView,
 } from "../lib/bindings";
 import { useActivityStore } from "../stores/activity";
+import { queueOrder, type Card } from "./cards";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
 
 /** Whether the reads a count rests on have answered. */
@@ -146,6 +147,8 @@ export interface Desk {
   offDesk: number;
   sessions: SessionInfo[];
   controllers: ControllerSessionView[];
+  /** Every open card, in queue order. */
+  cards: Card[];
   /** Whether the reads the count rests on have all answered. */
   reads: ReadState;
 }
@@ -178,6 +181,7 @@ export function useDesk(): Desk {
     offDesk: waiting.filter((sid) => drivers.has(sid)).length,
     sessions,
     controllers,
+    cards: queueOrder(needs.pending),
     reads: readState([
       ["the sessions", sessionRead],
       ["the Driver sessions", controllerRead],

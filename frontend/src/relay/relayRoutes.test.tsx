@@ -53,3 +53,16 @@ describe("a Relay that cannot even load", () => {
     }
   });
 });
+
+describe("the Relay folder", () => {
+  it("has no two modules whose import paths differ only in case", () => {
+    // `./Ticker` resolved to `ticker.ts` on macOS's case-insensitive disk; an
+    // import path is the file name without its extension.
+    const stems = Object.keys(import.meta.glob("./*.{ts,tsx}"))
+      .filter((p) => !/\.test\.tsx?$/.test(p))
+      .map((p) => p.replace(/\.tsx?$/, ""));
+    const lower = stems.map((s) => s.toLowerCase());
+    expect(stems.filter((s, i) => lower.indexOf(s.toLowerCase()) !== i)).toEqual([]);
+    expect(stems.length).toBeGreaterThan(10);
+  });
+});

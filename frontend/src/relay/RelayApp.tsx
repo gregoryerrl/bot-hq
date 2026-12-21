@@ -4,6 +4,7 @@ import { Navigate, Outlet, useNavigate, useRoutes, type RouteObject } from "reac
 import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
 import { Desk } from "./Desk";
+import { Queue } from "./Queue";
 import "./relay.css";
 import { UI_SHELL_QUERY_KEY, setUiShell } from "./shellSetting";
 import { Ticker, useTickerFeed } from "./Ticker";
@@ -47,6 +48,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   useTickerFeed();
   const page = useRoutes([
     { index: true, element: <Desk /> },
+    { path: "queue", element: <Queue /> },
     { path: "classic", element: <Hosted />, children: classicPages },
     { path: "*", element: <Navigate to="/relay" replace /> },
   ]);

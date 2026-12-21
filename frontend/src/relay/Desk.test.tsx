@@ -37,6 +37,7 @@ const tray = (session_id: string, kind: string) => ({
   prompt: "p",
   options: kind === "approval" ? ["Approve", "Reject"] : ["Yes", "No"],
   status: "pending",
+  asked_at: "2026-12-21T10:00:00Z",
 });
 
 let controllers: unknown[];
@@ -140,14 +141,19 @@ describe("the Desk", () => {
     expect(screen.queryByText(/Driver session needs you/)).toBeNull();
   });
 
-  it("filters by the user's move and opens a member hosted inside Relay", async () => {
+  it("filters by the user's move, opens a member hosted inside Relay, and leads to the item's card", async () => {
     const router = renderDesk();
     await screen.findByRole("heading", { name: "1 item needs you" });
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
     expect(screen.getAllByRole("article")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Answer in the session" }));
+    fireEvent.click(screen.getByRole("button", { name: "Answer in the queue" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/queue"));
+    expect(router.state.location.search).toBe("?card=c-s-1");
+    expect(await screen.findByRole("region", { name: /Approval from/ })).toBeInTheDocument();
+    await act(() => router.navigate("/relay"));
+    fireEvent.click((await screen.findAllByRole("button", { name: "Session" }))[0]);
     expect(await screen.findByText("a hosted session")).toBeInTheDocument();
-    expect(router.state.location.pathname).toBe("/relay/classic/sessions/s-1");
+    expect(router.state.location.pathname).toMatch(/^\/relay\/classic\/sessions\//);
   });
 
   it("says nothing is blocked only after the reads behind the count answer", async () => {

@@ -1,6 +1,9 @@
 import { useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { filterItems, type DeskFilter } from "./model";
 import { projectTone } from "./pixelArt";
+import { RELAY_BASE } from "./shellSetting";
+import { Icon } from "./Pixels";
 import { Tile } from "./Tile";
 import { useDesk } from "./useRelayData";
 import { Vista } from "./Vista";
@@ -16,6 +19,9 @@ const same = (a: DeskFilter, b: DeskFilter) =>
 /** The Desk: the vista, and the work items under it. */
 export function Desk() {
   const desk = useDesk();
+  const navigate = useNavigate();
+  /** An item's first open card in queue order, if any of its sessions has one. */
+  const firstCard = (sessionIds: string[]) => desk.cards.find((c) => sessionIds.includes(c.session_id))?.choice_id;
   const [filter, setFilter] = useState<DeskFilter>({ kind: "all" });
   const yours = desk.items.filter((i) => i.move === "yours").length;
   // A project still being read is no filter yet.
@@ -30,7 +36,13 @@ export function Desk() {
   const sessions = desk.items.flatMap((i) => i.members).length - tasks;
   return (
     <div className="rl-desk">
-      <Vista waiting={yours} offDesk={desk.offDesk} reads={desk.reads} />
+      <Vista waiting={yours} offDesk={desk.offDesk} reads={desk.reads}>
+        {desk.reads.state === "ready" && (
+          <button type="button" className="rl-solid" onClick={() => navigate(`${RELAY_BASE}/queue`)}>
+            Review queue · {desk.cards.length} <Icon name="arrow" />
+          </button>
+        )}
+      </Vista>
       {desk.reads.state === "ready" ? (
         <>
           <div className="rl-deskbar">
@@ -50,7 +62,12 @@ export function Desk() {
           {items.length > 0 ? (
             <div className="rl-tiles">
               {items.map((item) => (
-                <Tile key={item.key} item={item} tone={toneOf(desk.projects, item.project)} />
+                <Tile
+                  key={item.key}
+                  item={item}
+                  tone={toneOf(desk.projects, item.project)}
+                  firstCard={firstCard(item.members.flatMap((m) => (m.kind === "session" ? [m.id] : [])))}
+                />
               ))}
             </div>
           ) : (

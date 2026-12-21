@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { cn } from "../lib/cn";
 import { MOVE_LABEL, refLabel, type Member, type WorkItem } from "./model";
 import { Icon } from "./Pixels";
-import { HOSTED_BASE } from "./shellSetting";
+import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 
 /** Where a member opens: its classic page, hosted inside Relay. */
 export function memberPath(m: Member): string {
@@ -18,7 +18,7 @@ const memberName = (m: Member) =>
     : `Task ${m.number}${m.held ? " · held" : ""}`;
 
 /** One work item on the Desk. `tone` is its project's colour. */
-export function Tile({ item, tone }: { item: WorkItem; tone: string }) {
+export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; firstCard?: string }) {
   const navigate = useNavigate();
   // The member the item's move comes from opens first.
   const lead = item.members.find((m) => m.move === item.move) ?? item.members[0];
@@ -55,11 +55,20 @@ export function Tile({ item, tone }: { item: WorkItem; tone: string }) {
             {memberName(m)}
           </button>
         ))}
-        {item.move === "yours" && (
-          <button type="button" className="rl-next" onClick={() => navigate(memberPath(lead))}>
-            {item.cards > 0 ? "Answer in the session" : "Open"} <Icon name="arrow" />
-          </button>
-        )}
+        {item.move === "yours" &&
+          (firstCard ? (
+            <button
+              type="button"
+              className="rl-next"
+              onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(firstCard)}`)}
+            >
+              Answer in the queue <Icon name="arrow" />
+            </button>
+          ) : (
+            <button type="button" className="rl-next" onClick={() => navigate(memberPath(lead))}>
+              Open <Icon name="arrow" />
+            </button>
+          ))}
       </div>
     </article>
   );
