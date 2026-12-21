@@ -89,8 +89,8 @@ fn cli_settings_value(raw: Option<&str>) -> Result<Value> {
 }
 
 fn generic_setting(key: &str) -> Result<()> {
-    anyhow::ensure!(matches!(key, "worktree_default" | "adherence_nudges" | "promptcodes" | "restart_alarm_env"),
-        "this setting requires its dedicated application control; generic settings are worktree_default, adherence_nudges, promptcodes and restart_alarm_env");
+    anyhow::ensure!(matches!(key, "worktree_default" | "adherence_nudges" | "promptcodes" | "restart_alarm_env" | "ui_shell"),
+        "this setting requires its dedicated application control; generic settings are worktree_default, adherence_nudges, promptcodes, restart_alarm_env and ui_shell");
     Ok(())
 }
 
@@ -226,6 +226,10 @@ impl SignalingBridge {
                     anyhow::ensure!(value.is_empty() || (value.len() <= 4096 && !value.chars().any(char::is_control) &&
                         crate::paths::expand_tilde(&value)?.is_absolute()), "restart_alarm_env takes a local absolute path or an empty string");
                 }
+                // The interface shell the window boots into (Relay slice 1). A
+                // controller can set it back to `classic` without the window —
+                // the rollback path that does not depend on Relay rendering.
+                else if key == "ui_shell" { anyhow::ensure!(matches!(value.as_str(), "classic" | "relay"), "ui_shell must be classic or relay"); }
                 else { anyhow::ensure!(matches!(value.as_str(), "0" | "1"), "this boolean setting must be 0 or 1"); }
                 Storage::set_setting_on(&mut tx, &key, &value).await?;
                 (json!({"key":key,"saved":true}), json!({"resource":"setting","key":key}))

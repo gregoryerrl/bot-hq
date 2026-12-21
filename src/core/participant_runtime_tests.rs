@@ -946,6 +946,38 @@ async fn driver_admin_validates_edits_preserves_credentials_and_can_revoke_itsel
     f.end().await;
 }
 
+/// Relay slice 1, rollback layer 2(c): a controller can set the interface
+/// shell without the window. Only `classic` and `relay` are accepted, the value
+/// reads back, the write is audited with its key, and the frontend is told
+/// (`ConfigurationChanged` → `configuration:changed` → `get_app_setting`).
+#[tokio::test]
+async fn driver_admin_sets_the_interface_shell_and_says_so() {
+    let f = driver_fixture(false).await;
+    let mut events = f.state.bridge.subscribe();
+    for value in ["relay", "classic"] {
+        let result = driver_rpc(&f.state, serde_json::json!({"action":"admin","request":{"operation":"set_setting","key":"ui_shell","value":value}})).await.unwrap();
+        assert_eq!(result["result"]["saved"], true, "{result}");
+        assert_eq!(f.state.storage.get_setting("ui_shell").await.unwrap().as_deref(), Some(value));
+        assert_eq!(admin_rpc(&f.state, serde_json::json!({"operation":"setting","key":"ui_shell"})).await.unwrap()["value"], value);
+        let detail: String = sqlx::query_scalar("SELECT detail FROM application_control_audit WHERE id = ?")
+            .bind(result["audit_id"].as_i64().unwrap()).fetch_one(f.state.storage.pool()).await.unwrap();
+        let target: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!((target["resource"].as_str(), target["key"].as_str()), (Some("setting"), Some("ui_shell")));
+        let told = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(crate::signaling::SignalingEvent::ConfigurationChanged) = events.recv().await { break; }
+            }
+        }).await;
+        assert!(told.is_ok(), "a shell change must reach the window as ConfigurationChanged");
+    }
+    for bad in ["", "Relay", "dark", "1"] {
+        let error = admin_rpc(&f.state, serde_json::json!({"operation":"set_setting","key":"ui_shell","value":bad})).await.unwrap_err();
+        assert!(error.to_string().contains("ui_shell must be classic or relay"), "{bad:?}: {error}");
+        assert_eq!(f.state.storage.get_setting("ui_shell").await.unwrap().as_deref(), Some("classic"), "a refused value changes nothing");
+    }
+    f.end().await;
+}
+
 async fn admin_rpc(state: &Arc<AppState>, request: serde_json::Value) -> anyhow::Result<serde_json::Value> {
     driver_rpc(state, serde_json::json!({"action":"admin","request":request})).await.map(|r|r["result"].clone())
 }
