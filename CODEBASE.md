@@ -1057,9 +1057,9 @@ hosted, unchanged, under `/relay/classic`.
 |---|---|---|
 | `frontend/src/relay/shellSetting.ts` | the setting key, `parseUiShell`, `setUiShell`, and `gateTarget` — the pure classic⇄relay path mapping (search and hash kept; the `bhqPlainClassic` state marker lets a plain classic route through) | S |
 | `frontend/src/relay/ShellGate.tsx` | the one boot-time branch: reads `get_app_setting ui_shell`, redirects to the other shell's twin with the navigation state, renders nothing until the first read | S |
-| `frontend/src/relay/relayRoutes.tsx` | `appRoutes(classic)`: the gate over the classic table and the `/relay` subtree (Relay's own pages + the hosted classic pages) | S |
+| `frontend/src/relay/relayRoutes.tsx` | `appRoutes(classic)`: the gate over the classic table and `/relay/*`, where `RelayApp` is loaded LAZILY inside the error boundary (a Relay module that fails to load cannot stop the classic shell) | S |
 | `frontend/src/relay/RelayErrorBoundary.tsx` | rollback layer 2(b): a plain, dependency-free "Back to the classic UI" when anything in Relay throws | S |
-| `frontend/src/relay/RelayApp.tsx` | Relay's frame; `useBackToClassic` (rollback layer 2(a)) | M |
+| `frontend/src/relay/RelayApp.tsx` | Relay's frame and its page routes (default export, the lazy chunk; the hosted classic pages under `classic`); `useBackToClassic` (rollback layer 2(a)) | M |
 | `frontend/src/relay/ShellChoice.tsx` | the classic Settings page's one Relay control (Interface: Classic / Relay) | S |
 
 **Seams.** `Router.tsx` builds its router from `appRoutes(routes)`;

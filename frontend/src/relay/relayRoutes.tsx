@@ -1,7 +1,15 @@
-import { Navigate, type RouteObject } from "react-router-dom";
+import { lazy, Suspense } from "react";
+import type { RouteObject } from "react-router-dom";
 import { ShellGate } from "./ShellGate";
 import { RelayErrorBoundary } from "./RelayErrorBoundary";
-import { RelayApp } from "./RelayApp";
+
+/**
+ * Relay itself loads lazily, INSIDE its error boundary: nothing of Relay is
+ * evaluated while the classic shell boots, so a Relay module that fails to
+ * load or to initialise can only reach the boundary's plain "Back to the
+ * classic UI" — never the classic shell (EYES, review of `48383e8`).
+ */
+const RelayApp = lazy(() => import("./RelayApp"));
 
 /**
  * The application's route table: the shell gate over both shells. `classic`
@@ -18,23 +26,16 @@ export function appRoutes(classic: RouteObject[]): RouteObject[] {
       children: [
         ...classic,
         {
-          path: "relay",
+          path: "relay/*",
           element: (
             <RelayErrorBoundary>
-              <RelayApp />
+              <Suspense fallback={null}>
+                <RelayApp classicPages={classicPages} />
+              </Suspense>
             </RelayErrorBoundary>
           ),
-          children: [
-            { index: true, element: <RelayHome /> },
-            { path: "classic", children: classicPages },
-            { path: "*", element: <Navigate to="/relay" replace /> },
-          ],
         },
       ],
     },
   ];
-}
-
-function RelayHome() {
-  return null;
 }

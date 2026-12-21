@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Outlet, useNavigate } from "react-router-dom";
+import { Navigate, useNavigate, useRoutes, type RouteObject } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { UI_SHELL_QUERY_KEY, setUiShell } from "./shellSetting";
 
@@ -22,9 +22,17 @@ export function useBackToClassic() {
   return { back, error };
 }
 
-/** The Relay shell's frame. */
-export function RelayApp() {
+/**
+ * The Relay shell's frame and its pages (relative to `/relay`). The hosted
+ * classic pages are the classic route table's own children, under `classic`.
+ */
+export default function RelayApp({ classicPages }: { classicPages: RouteObject[] }) {
   const { back, error } = useBackToClassic();
+  const page = useRoutes([
+    { index: true, element: null },
+    { path: "classic", children: classicPages },
+    { path: "*", element: <Navigate to="/relay" replace /> },
+  ]);
   return (
     <div className="relay">
       <header>
@@ -33,9 +41,7 @@ export function RelayApp() {
         </button>
         {error && <span role="alert">Could not switch: {error}</span>}
       </header>
-      <main>
-        <Outlet />
-      </main>
+      <main>{page}</main>
     </div>
   );
 }
