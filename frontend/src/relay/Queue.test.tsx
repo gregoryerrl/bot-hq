@@ -4,6 +4,7 @@ import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import type { Card } from "./cards";
+import { useActivityStore } from "../stores/activity";
 import { Queue } from "./Queue";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -58,6 +59,7 @@ let resolveReply: (args: Record<string, unknown>) => unknown;
 let queryClient: QueryClient;
 
 beforeEach(() => {
+  useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
   pending = [];
   settled = [];
   trayFails = false;
@@ -182,22 +184,54 @@ describe("the keys", () => {
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "a" });
     expect(calls("resolve_choice")).toHaveLength(1);
   });
+
+  it("are the card's own: a key on one of its controls decides nothing", async () => {
+    pending = [gate()];
+    renderQueue();
+    const cardEl = await screen.findByRole("region", { name: /Approval from/ });
+    const reject = within(cardEl).getByRole("button", { name: /Reject/ });
+    reject.focus();
+    fireEvent.keyDown(reject, { key: "a" });
+    const link = within(cardEl).getByRole("link", { name: "Open the session" });
+    link.focus();
+    fireEvent.keyDown(link, { key: "a" });
+    fireEvent.keyDown(link, { key: "x" });
+    expect(calls("resolve_choice")).toHaveLength(0);
+  });
 });
 
 describe("a question", () => {
-  it("says an option submits at once, and sends the pick with its note", async () => {
+  it("says an option submits at once, and sends the pick alone, with no message", async () => {
     pending = [card({ prompt: "Which branch?", options: ["main", "next"] })];
     renderQueue();
     expect(await screen.findByText(/Picking an option sends it at once/)).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Note sent with the answer"), { target: { value: "after lunch" } });
+    // No note field: text beside a pick would be sent even if the pick failed.
+    expect(screen.queryByRole("textbox")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /next/ }));
     await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
     expect(calls("send_user_response")[0][1]).toEqual({
       sessionId: "s-1",
-      text: "after lunch",
+      text: "",
       picks: [{ choice_id: "c-1", picked: "next" }],
     });
     expect(calls("resolve_choice")).toHaveLength(0);
+  });
+
+  it("sends no answer while the session is working, by click or key", async () => {
+    useActivityStore.setState({ bySession: { "s-1": "busy" }, busyBySession: {}, pauseDetailBySession: {} });
+    pending = [card({ options: ["main", "next"] })];
+    renderQueue();
+    const cardEl = await screen.findByRole("region", { name: /Question from/ });
+    expect(within(cardEl).getByRole("status")).toHaveTextContent(/The session is working/);
+    const next = within(cardEl).getByRole("button", { name: /next/ });
+    expect(next).toBeDisabled();
+    fireEvent.click(next);
+    cardEl.focus();
+    fireEvent.keyDown(cardEl, { key: "2" });
+    expect(calls("send_user_response")).toHaveLength(0);
+    // Once the turn stops, the card answers.
+    act(() => useActivityStore.setState({ bySession: { "s-1": "idle" } }));
+    await waitFor(() => expect(next).toBeEnabled());
   });
 
   it("picks by number on the focused card", async () => {
@@ -245,6 +279,8 @@ describe("the queue's reads", () => {
 
   it("lists answered cards with who decided them", async () => {
     settled = [
+      card({ choice_id: "w", status: "withdrawn", answered_at: "2026-12-21T09:00:00Z" }),
+      card({ choice_id: "r", kind: "approval", options: ["Approve", "Reject"], prompt: "still running", status: "auto_running" }),
       card({ choice_id: "a", status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: "2026-12-21T10:00:00Z" }),
       card({ choice_id: "b", status: "answered", picked_option: "No", decided_by: null, decided_by_unknown: "actor unreadable", answered_at: "2026-12-21T11:00:00Z" }),
     ];
@@ -252,5 +288,7 @@ describe("the queue's reads", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
     expect(await screen.findByText("Answered: Yes — the user")).toBeInTheDocument();
     expect(screen.getByText("Answered: No — Who answered is not recorded (actor unreadable)")).toBeInTheDocument();
+    expect(screen.getByText("Withdrawn — nobody answered it; who withdrew it is not recorded")).toBeInTheDocument();
+    expect(screen.queryByText("still running")).toBeNull();
   });
 });

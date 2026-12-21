@@ -111,10 +111,16 @@ export function ledgerWords(c: Card): { what: string; who: string } {
         who: c.decided_by ?? `Who answered is not recorded${c.decided_by_unknown ? ` (${c.decided_by_unknown})` : ""}`,
       };
     case "withdrawn":
-      return { what: "Withdrawn by the participant that asked", who: "nobody answered it" };
+      // The asker, the user's Discard, the session's close and a reviewer's
+      // finding all withdraw a card; the row names none of them, so neither
+      // does the ledger. A queued gate's withdrawal keeps its reason in
+      // `picked_option` (as `gate_status` reads it).
+      return {
+        what: c.picked_option ? `Withdrawn: ${c.picked_option}` : "Withdrawn",
+        who: "nobody answered it; who withdrew it is not recorded",
+      };
     case "superseded":
       return { what: "Replaced by a newer card", who: "nobody answered it" };
-    case "auto_running":
     case "auto_resolved":
       return { what: "Ran under an allow rule, without a card", who: "nobody was asked" };
     default:
@@ -122,10 +128,15 @@ export function ledgerWords(c: Card): { what: string; who: string } {
   }
 }
 
+/** Settled for the ledger: answered, withdrawn, replaced or finished under
+ *  an allow rule — not a pending card, and not an allowed command still
+ *  running (`auto_running`). */
+const SETTLED = new Set(["answered", "withdrawn", "superseded", "auto_resolved"]);
+
 /** The ledger: settled rows across sessions, newest first. */
 export function ledger(rows: readonly Card[], keep = 50): Card[] {
   return rows
-    .filter((r) => r.status !== "pending" && isCard(r))
+    .filter((r) => SETTLED.has(r.status) && isCard(r))
     .sort((a, b) => (b.answered_at ?? b.asked_at).localeCompare(a.answered_at ?? a.asked_at))
     .slice(0, keep);
 }
@@ -134,6 +145,9 @@ export function ledger(rows: readonly Card[], keep = 50): Card[] {
 export const resolveGate = (choiceId: string, picked: string, confirmStale: boolean) =>
   invoke<ResolveResult>("resolve_choice", { choiceId, picked, confirmStale });
 
-/** Answer a question with one of its options, and an optional note. */
-export const answerQuestion = (sessionId: string, choiceId: string, picked: string, note: string) =>
-  invoke<null>("send_user_response", { sessionId, text: note, picks: [{ choice_id: choiceId, picked }] });
+/** Answer a question with one of its options, and nothing else: with empty
+ *  text `send_user_response` records the answer and releases the session
+ *  without a message, so nothing can arrive as a standalone instruction if
+ *  the pick does not resolve (the backend sends text even then). */
+export const answerQuestion = (sessionId: string, choiceId: string, picked: string) =>
+  invoke<null>("send_user_response", { sessionId, text: "", picks: [{ choice_id: choiceId, picked }] });

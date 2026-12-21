@@ -75,11 +75,24 @@ describe("the ledger", () => {
       card({ choice_id: "b", status: "answered", picked_option: "No", decided_by: "driver of s-x (delegated controller)", answered_at: "2026-12-21T11:00:00Z" }),
       card({ choice_id: "c", status: "withdrawn", answered_at: "2026-12-21T09:00:00Z" }),
       card({ choice_id: "d", status: "pending" }),
+      // An allowed command still running has not settled.
+      card({ choice_id: "e", kind: "approval", options: ["Approve", "Reject"], status: "auto_running", asked_at: "2026-12-21T12:00:00Z" }),
     ];
     expect(ledger(rows).map((c) => c.choice_id)).toEqual(["b", "a", "c"]);
     expect(ledgerWords(rows[0])).toEqual({ what: "Answered: Yes", who: "the user" });
     expect(ledgerWords(rows[1]).who).toBe("driver of s-x (delegated controller)");
-    expect(ledgerWords(rows[2])).toEqual({ what: "Withdrawn by the participant that asked", who: "nobody answered it" });
+  });
+
+  it("names no withdrawer the row does not record, and keeps a recorded reason", () => {
+    // The asker, the user's Discard, a close and a reviewer's finding all withdraw.
+    expect(ledgerWords(card({ status: "withdrawn" }))).toEqual({
+      what: "Withdrawn",
+      who: "nobody answered it; who withdrew it is not recorded",
+    });
+    expect(ledgerWords(card({ status: "withdrawn", picked_option: "withdrawn: blocking finding" })).what).toBe(
+      "Withdrawn: withdrawn: blocking finding",
+    );
+    expect(ledgerWords(card({ status: "withdrawn" })).what).not.toMatch(/participant|asked/);
   });
 
   it("never reads an unrecorded decider as the user", () => {
