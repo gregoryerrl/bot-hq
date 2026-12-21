@@ -12,7 +12,9 @@ export const TICKER_EVENTS: Readonly<Record<string, string>> = {
   "session:created": "session opened",
   "session:closed": "session closed",
   "session:pending_choice": "a card is waiting",
-  "session:choice_resolved": "a card was answered",
+  // Answered, withdrawn and superseded cards all emit this event, and its
+  // payload does not say which: the line says only that the card left.
+  "session:choice_resolved": "a card left the queue",
   "session:awaiting_user": "halted",
   "session:halt_cleared": "halt cleared",
   "session:phase_changed": "phase moved",

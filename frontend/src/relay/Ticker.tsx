@@ -1,5 +1,5 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo } from "../lib/bindings";
 import { TICKER_EVENTS, useTicker } from "./tickerFeed";
@@ -36,9 +36,12 @@ export function Ticker() {
   const total = useTicker((s) => s.total);
   const { data: sessions } = useTauriQuery<SessionInfo[]>("list_sessions");
   const last = events[events.length - 1];
-  const title = last?.sessionId
-    ? (sessions?.find((s) => s.id === last.sessionId)?.title ?? last.sessionId)
-    : null;
+  // Titles seen while Relay is open, kept: `list_sessions` lists only open
+  // sessions, so a closed session's title would otherwise fall back to its id
+  // the moment the list refreshes after `session:closed`.
+  const titles = useRef(new Map<string, string>());
+  for (const s of sessions ?? []) titles.current.set(s.id, s.title);
+  const title = last?.sessionId ? (titles.current.get(last.sessionId) ?? last.sessionId) : null;
   return (
     <div className="rl-ticker" aria-label="Latest event">
       {last ? (
