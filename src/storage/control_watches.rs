@@ -5,6 +5,7 @@
 //! `signaling::bridge::control_events`; this module never decides a match.
 
 use super::Storage;
+use super::application_control::CONTROLLER_PARTICIPANTS;
 use crate::storage::time::now_utc;
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -833,11 +834,9 @@ impl Storage {
     /// The open sessions holding an enabled participant whose snapshot grants
     /// application control — excluded from "every other session".
     pub async fn controller_sessions_open(&self) -> Result<Vec<String>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT DISTINCT p.session_id FROM session_participants p JOIN sessions s ON s.id = p.session_id \
-             WHERE p.enabled <> 0 AND s.closed_at IS NULL AND s.archived = 0 \
-             AND p.capabilities LIKE '%\"control_bot_hq\"%' ORDER BY p.session_id",
-        )
+        let rows: Vec<(String,)> = sqlx::query_as(&format!(
+            "SELECT DISTINCT p.session_id FROM {CONTROLLER_PARTICIPANTS} ORDER BY p.session_id"
+        ))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(|(id,)| id).collect())
@@ -848,11 +847,9 @@ impl Storage {
     /// application control — the frontend's one read of "which session is a
     /// project's Driver" (Relay slice 1). Ordered by session, then slug.
     pub async fn controller_participants_open(&self) -> Result<Vec<(String, String)>> {
-        Ok(sqlx::query_as(
-            "SELECT DISTINCT p.session_id, p.slug FROM session_participants p JOIN sessions s ON s.id = p.session_id \
-             WHERE p.enabled <> 0 AND s.closed_at IS NULL AND s.archived = 0 \
-             AND p.capabilities LIKE '%\"control_bot_hq\"%' ORDER BY p.session_id, p.slug",
-        )
+        Ok(sqlx::query_as(&format!(
+            "SELECT DISTINCT p.session_id, p.slug FROM {CONTROLLER_PARTICIPANTS} ORDER BY p.session_id, p.slug"
+        ))
         .fetch_all(&self.pool)
         .await?)
     }
