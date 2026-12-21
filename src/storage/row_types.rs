@@ -428,6 +428,13 @@ pub struct SessionTrayEntry {
     #[serde(default)]
     #[sqlx(default)]
     pub close_archive: bool,
+    /// A delegated controller's answer (0109): the actor record the claim
+    /// wrote, as JSON; NULL when the user answered through the UI (or the row
+    /// is unanswered). Read by [`super::tray::tray_decider`]; kept off the
+    /// serialized row so events and replies carry what they carried before.
+    #[serde(default, skip_serializing)]
+    #[sqlx(default)]
+    pub decision_actor_json: Option<String>,
 }
 
 fn approval_required_by_default() -> bool { true }

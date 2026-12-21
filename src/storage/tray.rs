@@ -11,7 +11,7 @@ const TRAY_COLUMNS: &str = "id, session_id, choice_id, agent, kind, prompt, \
      options_json, status, picked_option, asked_at, answered_at, supersedes_id, command_text, \
      body_row_id, body_sha256, run_refusal, result_row_id, exit_code, ran_ms, live_body_sha256, exec_kind, \
      run_timeout_secs, pinned_scripts, urgent_reason, run_not_before, run_not_after, run_started_at, \
-     approval_required, reviewed_at, reviewed_by, close_archive";
+     approval_required, reviewed_at, reviewed_by, close_archive, decision_actor_json";
 
 /// The statuses a tray row passes through. `queued` (0080) is the one that is
 /// NOT a user-facing item: an outward publish waiting for the reviewer to read
@@ -130,6 +130,30 @@ impl ReviewState {
             ReviewState::Unrecorded => "unrecorded",
         }
     }
+}
+
+/// Who answered a tray row, as the record shows it (feedback #143, EYES
+/// `36985429`) — the ONE derivation both the controller's `choice` read and
+/// the UI's tray rows use. `None`: the row was not answered, so nobody
+/// decided it. `Some(Ok(name))`: the user, or the delegated controller the
+/// actor record names. `Some(Err(why))`: answered, but the decider is
+/// UNKNOWN — never "the user". `actor` is the read of the row's
+/// `decision_actor_json`: `Ok(Some(None))` a NULL actor (the human UI's
+/// resolve writes none), `Ok(Some(Some(json)))` a controller's claim,
+/// `Ok(None)` a row that vanished, `Err` a failed read.
+pub fn tray_decider(status: &str, actor: std::result::Result<Option<Option<String>>, String>) -> Option<std::result::Result<String, String>> {
+    if status != "answered" {
+        return None;
+    }
+    Some(match actor {
+        Ok(Some(None)) => Ok("the user".to_string()),
+        Ok(Some(Some(record))) => serde_json::from_str::<serde_json::Value>(&record)
+            .ok()
+            .and_then(|a| Some(format!("{} of {} (delegated controller)", a.get("slug")?.as_str()?, a.get("session_id")?.as_str()?)))
+            .ok_or_else(|| "the answer's actor record could not be read (malformed); who answered is unknown".to_string()),
+        Ok(None) => Err("the row could not be read again; who answered is unknown".to_string()),
+        Err(e) => Err(format!("the answer's actor record could not be read ({e}); who answered is unknown")),
+    })
 }
 
 /// The review state of a tray row. A push gate is recognised by its rebuilt
@@ -1232,6 +1256,37 @@ mod tests {
         s.close_session("s1", false).await.unwrap();
         assert!(s.insert_close_card("s1", "too-late", "hands", "Close?", true, false).await.is_err());
         assert!(s.get_tray_entry("too-late").await.unwrap().is_none());
+    }
+
+    /// Relay slice 1: the tray read carries the decider's record, and the one
+    /// shared derivation names the user, a controller, or nobody — an
+    /// unreadable actor is unknown, never the user, and an unanswered row has
+    /// no decider. The record stays off the serialized row.
+    #[tokio::test]
+    async fn the_tray_read_names_who_answered_through_the_shared_derivation() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s1", "who", None).await.unwrap();
+        let gate = ["Approve".to_string(), "Reject".to_string()];
+        for id in ["mine", "theirs", "garbled", "open"] {
+            s.insert_tray_entry("s1", id, "hands", QuestionKind::Approval, "Run?", Some(&gate), None, Some("true")).await.unwrap();
+        }
+        for id in ["mine", "theirs", "garbled"] {
+            assert_eq!(s.answer_tray_entry(id, "Approve").await.unwrap(), 1);
+        }
+        sqlx::query("UPDATE session_tray SET decision_actor_json = ? WHERE choice_id = 'theirs'")
+            .bind(r#"{"slug":"driver","session_id":"s-ctl","participant_id":7}"#).execute(s.pool()).await.unwrap();
+        sqlx::query(r#"UPDATE session_tray SET decision_actor_json = '{"session_id":"s-ctl"}' WHERE choice_id = 'garbled'"#).execute(s.pool()).await.unwrap();
+        let rows = s.tray_entries_for_session("s1").await.unwrap();
+        let decider = |id: &str| {
+            let row = rows.iter().find(|r| r.choice_id == id).unwrap();
+            tray_decider(&row.status, Ok(Some(row.decision_actor_json.clone())))
+        };
+        assert_eq!(decider("mine"), Some(Ok("the user".to_string())));
+        assert_eq!(decider("theirs"), Some(Ok("driver of s-ctl (delegated controller)".to_string())));
+        assert!(matches!(decider("garbled"), Some(Err(why)) if why.contains("malformed")));
+        assert_eq!(decider("open"), None);
+        let theirs = rows.iter().find(|r| r.choice_id == "theirs").unwrap();
+        assert!(serde_json::to_value(theirs).unwrap().get("decision_actor_json").is_none(), "events and replies carry the row as before");
     }
 
     async fn automatic_gate(s: &Storage, id: &str) -> i64 {
