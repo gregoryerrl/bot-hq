@@ -14,18 +14,15 @@ import { useContextStore } from "../stores/context";
 import { useDragResize } from "../hooks/useDragResize";
 import { useChatStore } from "../stores/chat";
 import { formatTimestamp } from "../lib/time";
-import { ChatInput, draftKeyFor } from "../components/ChatInput";
+import { ChatInput } from "../components/ChatInput";
+import { useSessionComposer } from "../hooks/useSessionComposer";
 import { ClosedSessionBar } from "../components/ClosedSessionBar";
 import { ErrorBanner } from "../components/ErrorBanner";
 import {
   HaltBanner,
-  isApproval,
-  isTrayItem,
   type SessionHalt,
   type TrayRow,
 } from "../components/HaltBanner";
-import { useTrayStaging, stagedFor } from "../stores/trayStaging";
-import { picksDiffer, stagedKey } from "../lib/staging";
 import { ApprovalGate } from "../components/ApprovalGate";
 import { WorkHoldBanner } from "../components/WorkHoldBanner";
 import { MeetingDialog } from "../components/MeetingDialog";
@@ -184,89 +181,13 @@ export function SessionView() {
     "get_session_halt",
     { sessionId },
   );
-  // ideas.md 2026-08-24: the composer's `#` picker references internal
-  // documents — THIS session's IPAV/custom docs (never another session's) and
-  // the Context Library's agent-visible files. Picking inserts the reference
-  // at pick time: a `(session doc: slug)` the agent resolves with
-  // `session_doc_read`, or a CL file's absolute path the agent Reads verbatim.
-  const { data: sessionDocs = [] } = useTauriQuery<
-    { slug: string; phase: string | null }[]
-  >("session_doc_search", { sessionId });
-  const { data: clRows = [] } = useTauriQuery<
-    {
-      project_id: string;
-      file_path: string;
-      agent_visible: boolean;
-      abs_path: string | null;
-    }[]
-  >("cl_index_search", {});
-  // Keys are the TOKENS the box shows (round 13): always project-namespaced
-  // for CL files (`#bot-hq/conventions.md`), `doc/<slug>` for this session's
-  // docs — same-named files across projects stay tell-apart-able, and the
-  // token round-trips to its expansion at Send.
-  const docMentionables = useMemo(
-    () => [
-      ...sessionDocs.map((d) => ({
-        key: `doc/${d.slug}`,
-        label: d.phase ? `doc/${d.slug} (${d.phase})` : `doc/${d.slug}`,
-        insert: `(session doc: ${d.slug})`,
-      })),
-      ...clRows
-        .filter((r) => r.agent_visible && r.abs_path)
-        .map((r) => ({
-          key: `${r.project_id}/${r.file_path}`,
-          label: `${r.project_id}/${r.file_path}`,
-          insert: r.abs_path!,
-        })),
-    ],
-    [sessionDocs, clRows],
-  );
-  // ideas.md 2026-08-24: `/` promptcodes — user-configured code → prompt pairs
-  // (Settings → Promptcodes, `app_settings` key "promptcodes"). Parsed
-  // defensively: a malformed value reads as "none configured".
-  const { data: promptcodesRaw = null } = useTauriQuery<string | null>(
-    "get_app_setting",
-    { key: "promptcodes" },
-  );
-  const promptcodes = useMemo(() => {
-    if (!promptcodesRaw) return [];
-    try {
-      const parsed = JSON.parse(promptcodesRaw) as unknown;
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(
-        (c): c is { code: string; prompt: string } =>
-          typeof c === "object" &&
-          c !== null &&
-          typeof (c as { code?: unknown }).code === "string" &&
-          typeof (c as { prompt?: unknown }).prompt === "string" &&
-          (c as { code: string }).code.trim() !== "",
-      );
-    } catch {
-      return [];
-    }
-  }, [promptcodesRaw]);
-  // rc3 D33: approvals are not parkable — they take the input slot. The gate
-  // shows rows[0], and `tray_entries_for_session` is already `ORDER BY id ASC`,
-  // so the row that has been blocking longest is the one asked first.
-  const pendingApprovals = useMemo(
-    () => trayRows.filter((r) => r.status === "pending" && isApproval(r)),
-    [trayRows],
+  // The composer's wiring — pickers, Stage, send/stage/unstage/cancel/resume —
+  // shared with Relay's session page so the two pages never send differently.
+  const { pendingApprovals, inputProps: composerProps } = useSessionComposer(
+    sessionId,
+    trayRows,
   );
   const gateChips = useMemo(() => gateChipsOf(trayRows), [trayRows]);
-  // rc3 D34: tray picks staged to travel with the next Send. Pruned against
-  // the pending rows at Send time — a row answered or superseded elsewhere
-  // must not be re-answered by a stale stage.
-  const stagedMap = useTrayStaging((s) => stagedFor(s.staged, sessionId));
-  const clearStaged = useTrayStaging((s) => s.clear);
-  const stagedCount = useMemo(
-    () =>
-      trayRows.filter(
-        (r) =>
-          r.status === "pending" && isTrayItem(r) && stagedMap[r.choice_id],
-      ).length,
-    [trayRows, stagedMap],
-  );
-
   // Respawn agents on mount. Idempotent — `ensure_session_started` is a no-op
   // if the session's agents are already running. Reads each agent's stored
   // claude session id from the session row + passes `--resume <uuid>` so they
@@ -498,92 +419,6 @@ export function SessionView() {
     },
     [sessionId, navigate, clearChat],
   );
-  // The Stage toggle (2026-08-15): the backend holds the staged response;
-  // this query is the toggle's source of truth (reload-safe). Delivery fires
-  // `session:stage_delivered` — bump the tick (clears the composer draft),
-  // drop the consumed tray picks, and refetch everything the delivery moved.
-  const { data: stagedResp = null, refetch: refetchStaged } = useTauriQuery<{
-    text: string;
-    picks: { choice_id: string; picked: string }[];
-  } | null>("get_staged_response", { sessionId });
-  const [deliveredTick, setDeliveredTick] = useState(0);
-  useTauriEvent<{ session_id: string }>(
-    "session:stage_delivered",
-    (payload) => {
-      if (payload.session_id !== sessionId) return;
-      setDeliveredTick((t) => t + 1);
-      // **Clear the PERSISTED draft too, not just the live box.**
-      //
-      // `deliveredTick` is a transient edge, and only a MOUNTED ChatInput can
-      // observe it. ChatInput is unmounted whenever an approval gate holds the
-      // input slot (`pendingApprovals.length > 0` below), so a staged message
-      // delivered during a gate bumps the tick with nobody watching: on
-      // remount `prevTickRef` seeds to the current tick, sees no change, and
-      // the box re-seeds itself from this key — the delivered message, back in
-      // the box, needing a manual clear.
-      //
-      // Removing the key here makes the clear survive that, because it is
-      // durable state rather than an event nobody heard. The tick still does
-      // the in-memory clear for the common mounted case; this is the half that
-      // cannot be missed.
-      localStorage.removeItem(draftKeyFor(sessionId));
-      clearStaged(sessionId);
-      // Drop the delivered content NOW rather than waiting for the refetch.
-      // The refetch is async, so until it lands `stagedResp` still describes a
-      // message the backend has already sent — and a stale non-null staged
-      // response beside a freshly cleared box is what refilled the composer.
-      // ChatInput guards this too; closing the window here means the guard is
-      // a backstop rather than the only thing standing between the user and
-      // clearing the box by hand.
-      queryClient.setQueryData(["get_staged_response", { sessionId }], null);
-      void refetchStaged();
-      void queryClient.invalidateQueries({
-        queryKey: ["list_session_tray", { sessionId }],
-      });
-    },
-    [sessionId, clearStaged, refetchStaged, queryClient],
-  );
-  // Picks staged AFTER the message was staged must ride too: re-stage with
-  // the same text whenever the pick set changes while staged, so the backend
-  // snapshot always equals what the tray shows as staged.
-  //
-  // **A DELIVERY also changes the pick set, and must not re-stage.** Delivery
-  // calls `clearStaged`, which empties `stagedMap` and moves the key — so
-  // this effect ran, saw the pick set shrink to zero beside a `stagedResp` the
-  // refetch had not yet nulled, and re-staged the message that had just been
-  // sent. That is why the composer would not stay clear: the box was not
-  // refilling itself, the message was genuinely being put back. Guarded on the
-  // tick rather than on `stagedResp` alone, so it does not depend on the
-  // delivery handler's cache write winning a race with this render.
-  //
-  // **Keyed on the picks' VALUES, not their count** (round 12). The key used
-  // to be `Object.keys(stagedMap).length`, so changing an already-staged
-  // answer (option A, then B on the same row) never re-ran this — the backend
-  // kept A and delivered A. `stagedKey` moves on add, remove AND change;
-  // `picksDiffer` is the comparison (`lib/staging.ts`, tested).
-  const stagedPicksKey = stagedKey(stagedMap);
-  const deliveredAtRef = useRef(deliveredTick);
-  useEffect(() => {
-    const justDelivered = deliveredAtRef.current !== deliveredTick;
-    deliveredAtRef.current = deliveredTick;
-    if (justDelivered) return;
-    if (!stagedResp) return;
-    const current = trayRows
-      .filter(
-        (r) =>
-          r.status === "pending" && isTrayItem(r) && stagedMap[r.choice_id],
-      )
-      .map((r) => ({ choice_id: r.choice_id, picked: stagedMap[r.choice_id]! }));
-    if (picksDiffer(current, stagedResp.picks)) {
-      void invoke("stage_user_response", {
-        sessionId,
-        text: stagedResp.text,
-        picks: current,
-      }).then(() => refetchStaged());
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stagedPicksKey, deliveredTick]);
-
   if (!session) {
     // `data` is undefined for the whole first fetch (and its retry), so a cold
     // open used to flash "Session not found" before the row arrived. Only a
@@ -1010,8 +845,7 @@ export function SessionView() {
                 carry session A's text into session B. */
             <ChatInput
               key={sessionId}
-              draftKey={draftKeyFor(sessionId)}
-              sessionId={sessionId}
+              {...composerProps}
               placeholder="Broadcast to every participant…"
               activity={activity}
               busy={busy}
@@ -1029,76 +863,6 @@ export function SessionView() {
               mentionables={participants
                 .filter((p) => p.enabled)
                 .map((p) => ({ slug: p.slug, label: participantLabel(p) }))}
-              docMentionables={docMentionables}
-              promptcodes={promptcodes}
-              savePastedImage={async (bytes, ext) => {
-                // Vec<u8> crosses the IPC as a plain number array.
-                return await invoke<string>("save_pasted_file", {
-                  sessionId,
-                  bytes: Array.from(bytes),
-                  ext,
-                });
-              }}
-              stagedAnswers={stagedCount}
-              staged={!!stagedResp}
-              stagedText={stagedResp?.text ?? null}
-              deliveredTick={deliveredTick}
-              onStage={async (text) => {
-                // Snapshot the currently staged tray picks with the message —
-                // the same set a Send would carry (rc3 D34); the effect above
-                // re-stages if the set changes while staged.
-                const picks = trayRows
-                  .filter(
-                    (r) =>
-                      r.status === "pending" &&
-                      isTrayItem(r) &&
-                      stagedMap[r.choice_id],
-                  )
-                  .map((r) => ({
-                    choice_id: r.choice_id,
-                    picked: stagedMap[r.choice_id]!,
-                  }));
-                await invoke("stage_user_response", {
-                  sessionId,
-                  text,
-                  picks,
-                });
-                await refetchStaged();
-              }}
-              onUnstage={async () => {
-                await invoke("unstage_user_response", { sessionId });
-                await refetchStaged();
-              }}
-              onSend={async (text) => {
-                // rc3 D34: staged answers travel WITH the message as one user
-                // response — answers recorded first, message last, one release.
-                const picks = trayRows
-                  .filter(
-                    (r) =>
-                      r.status === "pending" &&
-                      isTrayItem(r) &&
-                      stagedMap[r.choice_id],
-                  )
-                  .map((r) => ({
-                    choice_id: r.choice_id,
-                    picked: stagedMap[r.choice_id]!,
-                  }));
-                if (picks.length > 0) {
-                  await invoke("send_user_response", { sessionId, text, picks });
-                  clearStaged(sessionId);
-                  await queryClient.invalidateQueries({
-                    queryKey: ["list_session_tray", { sessionId }],
-                  });
-                } else {
-                  await invoke("broadcast_message", { sessionId, text });
-                }
-              }}
-              onCancel={async () => {
-                await invoke("cancel_session_turn", { sessionId });
-              }}
-              onResume={async () => {
-                await invoke("resume_session", { sessionId });
-              }}
               pausedBy={pausedByLine(storedPause)}
               onClose={onCloseClick}
             />
