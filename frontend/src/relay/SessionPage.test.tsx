@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -51,10 +51,10 @@ beforeEach(() => {
     const a = (args ?? {}) as Record<string, unknown>;
     switch (command) {
       case "get_session":
-        return a["sessionId"] === "s-1"
+        return a["sessionId"] === "s-1" || a["sessionId"] === "s-2"
           ? {
-              id: "s-1",
-              title: "fix the parser #7",
+              id: a["sessionId"],
+              title: a["sessionId"] === "s-1" ? "fix the parser #7" : "fix the lexer #8",
               working_repo_path: null,
               base_repo_path: null,
               archived: closedAt !== null,
@@ -204,6 +204,18 @@ describe("Relay's session page", () => {
     await waitFor(() =>
       expect(calls("rename_session")[0]?.[1]).toEqual({ sessionId: "s-1", title: "fix the lexer #7" }),
     );
+  });
+
+  it("drops an open Close confirmation and a rename when it moves to another session", async () => {
+    const router = renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Rename" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close…" }));
+    await screen.findByRole("alertdialog", { name: "Close this session" });
+    await act(() => router.navigate("/relay/sessions/s-2"));
+    expect(await screen.findByRole("heading", { name: "fix the lexer #8" })).toBeInTheDocument();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Session title" })).not.toBeInTheDocument();
+    expect(calls("close_session")).toHaveLength(0);
   });
 
   it("opens the session's settings and the meeting as the classic dialogs", async () => {

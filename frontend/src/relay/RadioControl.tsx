@@ -85,7 +85,9 @@ export function RadioControl({ station }: { station: Station }) {
 
   return (
     <div className="rl-rscroll">
-      <SessionControls sessionId={sessionId} noun="Driver session" />
+      {/* Keyed: a Close confirmation opened on one station must not carry
+          over to the next station's session. */}
+      <SessionControls key={sessionId} sessionId={sessionId} noun="Driver session" />
       <section className="rl-record" aria-label="Context">
         <h3>Context</h3>
         {drivers.length === 0 && <p className="rl-empty">Reading its roster…</p>}

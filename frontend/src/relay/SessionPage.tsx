@@ -59,6 +59,13 @@ const asPhase = (raw: string | null | undefined): Phase | null => {
  */
 export function SessionPage() {
   const { sessionId = "" } = useParams<{ sessionId: string }>();
+  // One page instance per session: a confirmation, a rename in progress or an
+  // open dialog belongs to the session it was opened on, and must not survive
+  // a move to another session — a Close confirmed there would close this one.
+  return <SessionPageOf key={sessionId} sessionId={sessionId} />;
+}
+
+function SessionPageOf({ sessionId }: { sessionId: string }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const session = useTauriQuery<SessionInfo | null>("get_session", { sessionId }, { enabled: !!sessionId });
