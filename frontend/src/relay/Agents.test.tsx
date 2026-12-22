@@ -141,7 +141,7 @@ describe("Agents", () => {
     renderAgents();
     const tasks = within(await main().findByRole("region", { name: "Tasks of alpha" }));
     const link = tasks.getByRole("link", { name: /the planner task/ });
-    expect(link).toHaveAttribute("href", "/relay/classic/projects/alpha/tasks/31");
+    expect(link).toHaveAttribute("href", "/relay/tasks/alpha/31");
     expect(within(link).getByText("Held")).toBeInTheDocument();
     expect(within(link).getByText(/^Working/)).toBeInTheDocument();
     expect(tasks.queryByText("an archived one")).not.toBeInTheDocument();

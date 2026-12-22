@@ -8,7 +8,7 @@ import { useActivityStore } from "../stores/activity";
 import { useHealthStore } from "../stores/health";
 import type { SessionRuntime } from "../stores/runtime";
 import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
-import { HOSTED_BASE, relaySessionPath } from "./shellSetting";
+import { relaySessionPath, relayTaskPath } from "./shellSetting";
 import { readState, useBatchRefresh, useControllers, useNativeBoards, useNeeds } from "./useRelayData";
 
 /** How often Relay re-reads the runtime snapshot besides on every live
@@ -17,8 +17,7 @@ import { readState, useBatchRefresh, useControllers, useNativeBoards, useNeeds }
 export const RUNTIME_REFRESH_MS = 15_000;
 
 const sessionPath = relaySessionPath;
-const taskPath = (project: string, task: TaskView) =>
-  `${HOSTED_BASE}/projects/${encodeURIComponent(project)}/tasks/${task.id}`;
+const taskPath = (project: string, task: TaskView) => relayTaskPath(project, task.id);
 
 /**
  * Agents: every open session by state, and every planner task by status with

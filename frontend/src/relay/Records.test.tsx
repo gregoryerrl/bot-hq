@@ -145,9 +145,9 @@ describe("Records", () => {
     renderRecords();
     const tasks = within(await main().findByRole("region", { name: "Tasks of alpha" }));
     const archived = tasks.getByRole("link", { name: /an archived task/ });
-    expect(archived).toHaveAttribute("href", "/relay/classic/projects/alpha/tasks/41");
+    expect(archived).toHaveAttribute("href", "/relay/tasks/alpha/41");
     expect(within(archived).getByText("Archived")).toBeInTheDocument();
-    expect(tasks.getByRole("link", { name: /an idea/ })).toHaveAttribute("href", "/relay/classic/projects/alpha/tasks/42");
+    expect(tasks.getByRole("link", { name: /an idea/ })).toHaveAttribute("href", "/relay/tasks/alpha/42");
   });
 
   it("reads the whole journal from its start", async () => {

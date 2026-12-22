@@ -3,13 +3,11 @@ import { useNavigate } from "react-router-dom";
 import { cn } from "../lib/cn";
 import { MOVE_LABEL, refLabel, type Member, type WorkItem } from "./model";
 import { Icon } from "./Pixels";
-import { HOSTED_BASE, RELAY_BASE, relaySessionPath } from "./shellSetting";
+import { RELAY_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
 
-/** Where a member opens: a session its Relay page, a task its classic page hosted inside Relay. */
+/** Where a member opens: its Relay page (a session's, or a planner task's). */
 export function memberPath(m: Member): string {
-  return m.kind === "session"
-    ? relaySessionPath(m.id)
-    : `${HOSTED_BASE}/projects/${encodeURIComponent(m.project)}/tasks/${m.id}`;
+  return m.kind === "session" ? relaySessionPath(m.id) : relayTaskPath(m.project, m.id);
 }
 
 const memberName = (m: Member) =>

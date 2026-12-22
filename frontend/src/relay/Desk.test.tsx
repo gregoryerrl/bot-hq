@@ -139,7 +139,7 @@ describe("the Desk", () => {
     const router = renderDesk();
     const tile = await screen.findByRole("article", { name: "fix the parser #7" });
     fireEvent.click(await within(tile).findByRole("button", { name: "Task 3" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/classic/projects/alpha/tasks/30"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/tasks/alpha/30"));
   });
 
   it("counts the Driver's own card beside the headline, never in it, and keeps the Driver off the Desk", async () => {
