@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import { dayStart } from "./Day";
-import { kindCounts } from "./Journal";
+import { journalTarget, kindCounts } from "./Journal";
 import RelayApp from "./RelayApp";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -78,7 +78,12 @@ beforeEach(() => {
         // The first page scanned a whole page but shows one row: the rest
         // were watch rows, withheld. More may follow all the same.
         if (a["sinceId"] === 140)
-          return page({ mark: 140, events: [event(141, "turn_end", null)], scanned: 2, next_since_id: 142 });
+          return page({
+            mark: 140,
+            events: [event(141, "native_turn_end", "run 3", "native:alpha"), event(142, "journal_gap", "12 dropped", "*")],
+            scanned: 2,
+            next_since_id: 142,
+          });
         return page({
           mark: 90,
           events: [event(91, "gate_parked", "push the branch\nsecond line kept"), event(92, "turn_end", null)],
@@ -164,6 +169,15 @@ describe("kindCounts", () => {
   });
 });
 
+describe("journalTarget", () => {
+  const titleOf = (id: string) => (id === "s-1" ? "fix the parser" : undefined);
+  it("links a session, a native project's planner, and nothing for the journal's markers", () => {
+    expect(journalTarget("s-1", titleOf)).toEqual({ to: "/relay/classic/sessions/s-1", text: "fix the parser" });
+    expect(journalTarget("native:alpha", titleOf)).toEqual({ to: "/relay/classic/projects/alpha", text: "planner · alpha" });
+    expect(journalTarget("*", titleOf)).toEqual({ to: null, text: "the journal" });
+  });
+});
+
 describe("Day", () => {
   it("reads the journal since the last words and shows its rows whole", async () => {
     renderDay();
@@ -182,7 +196,11 @@ describe("Day", () => {
     fireEvent.click(await main().findByRole("button", { name: "Load more" }));
     await waitFor(() => expect(journalCalls).toContainEqual({ sinceId: 140, sinceAt: null, limit: 50 }));
     expect(await main().findByRole("button", { name: "Read newer rows" })).toBeInTheDocument();
-    expect(main().getByText(/over the 3 rows read so far/)).toBeInTheDocument();
+    expect(main().getByText(/over the 4 rows read so far/)).toBeInTheDocument();
+    const rows = within(main().getByRole("list", { name: "Journal rows" }));
+    expect(rows.getAllByRole("link", { name: "fix the parser" })[0]).toHaveAttribute("href", "/relay/classic/sessions/s-1");
+    expect(rows.getByRole("link", { name: "planner · alpha" })).toHaveAttribute("href", "/relay/classic/projects/alpha");
+    expect(rows.getByText("the journal").closest("a")).toBeNull();
   });
 
   it("reads a fixed span back from the moment it is picked, and says so", async () => {
@@ -221,6 +239,24 @@ describe("Day", () => {
     const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
     await waitFor(() => expect(radio.getByRole("tab", { name: "Log" })).toHaveAttribute("aria-selected", "true"));
     expect(router.state.location.search).toBe("?radio=s-drv&pane=log");
+  });
+
+  it("says a Log asked for is unavailable rather than tune another Driver", async () => {
+    const router = createMemoryRouter(
+      [{ path: "relay/*", element: <RelayApp classicPages={[]} /> }],
+      { initialEntries: ["/relay?radio=s-gone&pane=log"] },
+    );
+    render(
+      <Providers>
+        <RouterProvider router={router} />
+      </Providers>,
+    );
+    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
+    expect(await radio.findByRole("alert")).toHaveTextContent("The Driver session asked for (s-gone) is not open");
+    expect(radio.queryByRole("tab", { name: "Log" })).not.toBeInTheDocument();
+    // Picking a station by hand tunes it as before.
+    fireEvent.click(radio.getByRole("button", { name: /alpha/ }));
+    expect(await radio.findByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("opens a Driver's card in the Queue", async () => {

@@ -54,7 +54,27 @@ export function kindCounts(events: ControlEventView[]): [string, number][] {
   return [...by].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 }
 
-const sessionPath = (id: string) => `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`;
+/** The journal's own session id for its markers (`JOURNAL_SESSION`). */
+const JOURNAL_SESSION = "*";
+const NATIVE_PREFIX = "native:";
+
+/**
+ * Where a journal row's `session_id` leads. Not every one is a session: the
+ * journal's markers stand under `*`, and a native task's events under
+ * `native:<project>` — those open the project's planner page, the markers
+ * nothing.
+ */
+export function journalTarget(
+  id: string,
+  titleOf: (id: string) => string | undefined,
+): { to: string | null; text: string } {
+  if (id === JOURNAL_SESSION) return { to: null, text: "the journal" };
+  if (id.startsWith(NATIVE_PREFIX)) {
+    const project = id.slice(NATIVE_PREFIX.length);
+    return { to: `${HOSTED_BASE}/projects/${encodeURIComponent(project)}`, text: `planner · ${project}` };
+  }
+  return { to: `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`, text: titleOf(id) ?? id };
+}
 
 /**
  * A journal read on the page: counts by kind over the rows read so far, then
@@ -118,7 +138,7 @@ export function JournalView({
           <li key={e.id} className="rl-event">
             <span className="rl-evtime">{formatTimestamp(e.at)}</span>
             <b className="rl-evkind">{e.kind}</b>
-            <Link to={sessionPath(e.session_id)}>{titleOf(e.session_id) ?? e.session_id}</Link>
+            <Target target={journalTarget(e.session_id, titleOf)} />
             {e.agent && <span className="rl-evagent">{e.agent}</span>}
             {e.ref_id && <span className="rl-evref">{e.ref_id}</span>}
             {e.source_slug && (
@@ -147,4 +167,8 @@ export function JournalView({
       )}
     </div>
   );
+}
+
+function Target({ target }: { target: { to: string | null; text: string } }) {
+  return target.to ? <Link to={target.to}>{target.text}</Link> : <span className="rl-evsrc">{target.text}</span>;
 }

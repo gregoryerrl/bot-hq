@@ -42,6 +42,9 @@ export function Radio() {
   const now = useNow(30_000);
   const [tuned, setTuned] = useState<string | null>(null);
   const [pane, setPane] = useState<Pane>("chat");
+  // A station asked for by a link: while it is set, the radio shows that
+  // station or says it is not there — never another Driver in its place.
+  const [requested, setRequested] = useState<string | null>(null);
 
   // Nothing is drawn from partial reads: a station's counts rest on the
   // Desk's reads, its name on its project's.
@@ -58,8 +61,9 @@ export function Radio() {
           now,
         })
       : [];
-  const station = list.find((s) => s.sessionId === tuned) ?? list[0];
+  const station = list.find((s) => s.sessionId === tuned) ?? (requested ? undefined : list[0]);
   const tune = (id: string, to: Pane) => {
+    setRequested(null);
     setTuned(id);
     setPane(to);
   };
@@ -71,6 +75,7 @@ export function Radio() {
     const id = params.get("radio");
     if (!id) return;
     const to = params.get("pane") as Pane | null;
+    setRequested(id);
     setTuned(id);
     setPane(to && PANES.includes(to) ? to : "chat");
   }, [location.key, location.search]);
@@ -128,6 +133,11 @@ export function Radio() {
             </p>
           ))}
       </div>
+      {!station && requested && state.state === "ready" && (
+        <p className="rl-alert" role="alert">
+          The Driver session asked for ({requested}) is not open: its panes are not shown. Pick a station above.
+        </p>
+      )}
       {station && (
         <Tuned
           key={station.sessionId}
