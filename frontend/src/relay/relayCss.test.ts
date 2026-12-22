@@ -70,6 +70,34 @@ describe("relay.css", () => {
       .filter((name) => !defined.has(name));
     expect(missing).toEqual([]);
   });
+
+  it("maps every colour and type utility the task page's classic body uses in rl-skin", () => {
+    // The files whose markup the task page draws inside `rl-skin`. A utility
+    // added there without a mapping would draw in the classic palette (and a
+    // base mapping would outrank an unmapped hover variant), so it fails here.
+    const sources = import.meta.glob(
+      [
+        "../app/TaskPage.tsx",
+        "../components/CheckoutTrust.tsx",
+        "../components/ConfirmDialog.tsx",
+        "../components/Markdown.tsx",
+        "../components/PlannerParts.tsx",
+        "../components/RelativeTime.tsx",
+        "../components/ui/Dialog.tsx",
+        "../components/ui/Button.tsx",
+        "../components/ui/Chip.tsx",
+        "../components/ui/Textarea.tsx",
+      ],
+      { query: "?raw", import: "default", eager: true },
+    ) as Record<string, string>;
+    expect(Object.keys(sources)).toHaveLength(10);
+    const utility =
+      /(?<![\w-])(?:[a-z-]+:)*(?:bg|text|border|ring|divide|placeholder|decoration|fill|stroke)-(?:surface[a-z-]*|on-[a-z-]+|primary[a-z-]*|secondary[a-z-]*|tertiary[a-z-]*|outline[a-z-]*|error[a-z-]*|warning[a-z-]*|success[a-z-]*|muted|background|scrim)(?:\/\d+)?(?![\w/-])|(?<![\w-])font-(?:headline-lg|headline-md|body-md|code-sm|label-caps)(?![\w-])/g;
+    const used = new Set(Object.values(sources).flatMap((src) => src.match(utility) ?? []));
+    expect(used.size).toBeGreaterThan(20);
+    const unmapped = [...used].filter((cls) => !css.includes(`.rl-skin .${cls.replace(/[:/]/g, (c) => `\\${c}`)}`));
+    expect(unmapped).toEqual([]);
+  });
 });
 
 describe("cssRules", () => {

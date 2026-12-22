@@ -898,7 +898,9 @@ documents and Reopen bar; the composer's wiring, `useSessionComposer`, is the
 classic page's own; opening it respawns nothing), a planner task page
 (`/relay/tasks/<project>/<task>`: Relay's header over the classic `TaskPage`'s
 own body, through its `header` prop — one implementation of the task's reads,
-controls and guards), a Settings page (`/relay/settings`: Relay's tab rail over
+controls and guards — drawn in Relay's palette by `relay.css`'s `rl-skin`, a
+mapping of the classic colour and type utilities that body uses), a Settings
+page (`/relay/settings`: Relay's tab rail over
 the classic Settings panels, `Settings rail="relay"`) and a ticker of backend
 events. The
 classic pages Relay does not redraw

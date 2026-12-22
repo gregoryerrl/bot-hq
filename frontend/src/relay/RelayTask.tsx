@@ -38,14 +38,15 @@ function RelayTaskHeader({ row, project, task }: { row: TaskView | null; project
 /**
  * Relay's page for one planner task (`/relay/tasks/:project/:task`): Relay's
  * header over the classic task page's own body — its reads, controls, guards
- * and confirmations are that page's, one implementation, drawn on the classic
- * background. The task's terminal and everything else the classic page offers
+ * and confirmations are that page's, one implementation, drawn in Relay's
+ * palette by the `rl-skin` mapping in relay.css (colours and type only). The
+ * task's terminal and everything else the classic page offers
  * are there; "Open the classic page" shows it whole.
  */
 export function RelayTask() {
   const { task = "" } = useParams<{ project: string; task: string }>();
   return (
-    <div className="rl-task rl-hosted bg-background text-on-surface">
+    <div className="rl-task rl-hosted rl-skin">
       <TaskPage header={(row, project) => <RelayTaskHeader row={row} project={project} task={task} />} />
     </div>
   );
