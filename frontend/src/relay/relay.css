@@ -600,3 +600,13 @@
 .relay .rl-task { height: 100%; }
 .relay .rl-taskhead { display: grid; gap: 6px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
 .relay .rl-taskhead .rl-sessline a { color: var(--info); }
+
+/* ---- Settings (RelaySettings.tsx): Relay's rail over the classic panels ---- */
+.relay .rl-settings { height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.relay .rl-setthead { display: flex; align-items: baseline; gap: 10px; padding: 14px 22px 8px; }
+.relay .rl-setthead h2 { font-size: 20px; letter-spacing: -0.7px; margin: 0; font-weight: 700; color: var(--ink); }
+.relay .rl-settbody { flex: 1; min-height: 0; }
+.relay .rl-stabs { display: flex; flex-wrap: wrap; gap: 2px; padding: 0 16px; background: var(--bg2); border-bottom: 1px solid var(--line); }
+.relay .rl-stabs button { padding: 9px 10px; font-size: 12.5px; font-weight: 550; color: var(--mute); background: none; border: 0; border-bottom: 2px solid var(--clear); cursor: pointer; }
+.relay .rl-stabs button[aria-selected="true"],
+.relay .rl-stabs button:hover { color: var(--grape); border-color: var(--grape); }

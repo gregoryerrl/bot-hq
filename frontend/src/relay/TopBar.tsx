@@ -7,7 +7,8 @@ import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
  * Relay's top bar: the name, Relay's pages, the classic pages it hosts
  * unchanged (sessions, planner, library, plugins), "+ Session" (the classic
  * new-session dialog, hosted), the motion switch, the
- * keyboard map, the settings (the classic Settings page, hosted) and the way
+ * keyboard map, the settings (Relay's Settings page: its rail over the classic
+ * panels) and the way
  * back to the classic UI (rollback layer 2(a)).
  */
 export function TopBar({
@@ -102,7 +103,7 @@ export function TopBar({
         className="rl-tool"
         aria-label="Settings"
         title="Settings"
-        onClick={() => navigate(`${HOSTED_BASE}/settings`)}
+        onClick={() => navigate(`${RELAY_BASE}/settings`)}
       >
         <Icon name="tune" />
       </button>

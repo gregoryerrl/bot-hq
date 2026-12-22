@@ -140,12 +140,39 @@ describe("the frame", () => {
     expect(root).toHaveClass("rl-calm");
   });
 
-  it("opens the classic Settings page inside Relay", async () => {
+  it("opens Relay's Settings page, with the classic one a link away", async () => {
     const router = renderRelay();
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/settings"));
+    const rail = await screen.findByRole("tablist", { name: "Settings tabs" });
+    expect(rail).toHaveClass("rl-stabs");
+    expect(within(rail).getByRole("tab", { name: "Roles" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByRole("link", { name: "Open the classic page" }));
     expect(await screen.findByText("classic settings page")).toBeInTheDocument();
     expect(router.state.location.pathname).toBe("/relay/classic/settings");
     expect(screen.getByRole("button", { name: "Back to the classic UI" })).toBeInTheDocument();
+  });
+});
+
+describe("Relay's Settings page", () => {
+  it("draws the classic panels under Relay's rail, deep links included", async () => {
+    const router = createMemoryRouter(
+      [{ path: "relay/*", element: <RelayApp classicPages={[]} /> }],
+      { initialEntries: ["/relay/settings?tab=interface"] },
+    );
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+    const tab = await screen.findByRole("tab", { name: "Interface" });
+    expect(tab).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(await screen.findByRole("radio", { name: /^Relay/ }));
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("set_app_setting", { key: "ui_shell", value: "relay" }),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Tool Gate" }));
+    expect(screen.getByRole("tab", { name: "Tool Gate" })).toHaveAttribute("aria-selected", "true");
   });
 });
 

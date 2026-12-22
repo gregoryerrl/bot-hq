@@ -76,7 +76,25 @@ const SUBTABS: readonly SettingsSubTab[] = [
   "diagnostics",
 ];
 
-export function Settings() {
+const SUBTAB_LABEL: Record<SettingsSubTab, string> = {
+  roles: "Roles",
+  models: "Models",
+  claude: "Claude Config",
+  toolgate: "Tool Gate",
+  policy: "Policy",
+  interface: "Interface",
+  promptcodes: "Promptcodes",
+  archive: "Archive",
+  updates: "Updates",
+  notifications: "Notifications",
+  diagnostics: "Diagnostics",
+};
+
+/**
+ * `rail`: whose tab rail heads the panels — the classic one, or Relay's (its
+ * Settings page draws the same panels, one implementation, under its own rail).
+ */
+export function Settings({ rail = "classic" }: { rail?: "classic" | "relay" } = {}) {
   // `?tab=toolgate` deep-links a subtab (the Dashboard's preset-offer banner
   // uses it — landing a first-run user on Roles when the offer card is on
   // Tool Gate would be a dead end). Unknown values fall back to the landing
@@ -99,89 +117,40 @@ export function Settings() {
   };
   return (
     <div className="flex h-full flex-col bg-background">
-      <div
-        role="tablist"
-        aria-label="Settings tabs"
-        className="flex shrink-0 flex-wrap items-center gap-1 border-b border-outline-variant px-4"
-      >
-        <SubTabButton
-          active={tab === "roles"}
-          controls="settings-tab-roles"
-          onClick={() => select("roles")}
+      {rail === "relay" ? (
+        // Relay's tab rail over the same panels (Relay's Settings page).
+        <div role="tablist" aria-label="Settings tabs" className="rl-stabs">
+          {SUBTABS.map((t) => (
+            <button
+              key={t}
+              type="button"
+              role="tab"
+              aria-selected={tab === t}
+              aria-controls={`settings-tab-${t}`}
+              onClick={() => select(t)}
+            >
+              {SUBTAB_LABEL[t]}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div
+          role="tablist"
+          aria-label="Settings tabs"
+          className="flex shrink-0 flex-wrap items-center gap-1 border-b border-outline-variant px-4"
         >
-          Roles
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "models"}
-          controls="settings-tab-models"
-          onClick={() => select("models")}
-        >
-          Models
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "claude"}
-          controls="settings-tab-claude"
-          onClick={() => select("claude")}
-        >
-          Claude Config
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "toolgate"}
-          controls="settings-tab-toolgate"
-          onClick={() => select("toolgate")}
-        >
-          Tool Gate
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "policy"}
-          controls="settings-tab-policy"
-          onClick={() => select("policy")}
-        >
-          Policy
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "interface"}
-          controls="settings-tab-interface"
-          onClick={() => select("interface")}
-        >
-          Interface
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "promptcodes"}
-          controls="settings-tab-promptcodes"
-          onClick={() => select("promptcodes")}
-        >
-          Promptcodes
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "archive"}
-          controls="settings-tab-archive"
-          onClick={() => select("archive")}
-        >
-          Archive
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "updates"}
-          controls="settings-tab-updates"
-          onClick={() => select("updates")}
-        >
-          Updates
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "notifications"}
-          controls="settings-tab-notifications"
-          onClick={() => select("notifications")}
-        >
-          Notifications
-        </SubTabButton>
-        <SubTabButton
-          active={tab === "diagnostics"}
-          controls="settings-tab-diagnostics"
-          onClick={() => select("diagnostics")}
-        >
-          Diagnostics
-        </SubTabButton>
-      </div>
+          {SUBTABS.map((t) => (
+            <SubTabButton
+              key={t}
+              active={tab === t}
+              controls={`settings-tab-${t}`}
+              onClick={() => select(t)}
+            >
+              {SUBTAB_LABEL[t]}
+            </SubTabButton>
+          ))}
+        </div>
+      )}
       <div className="min-h-0 flex-1">
         <div
           id="settings-tab-roles"
