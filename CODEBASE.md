@@ -1065,7 +1065,7 @@ hosted, unchanged, under `/relay/classic`.
 | `frontend/src/relay/relayCss.ts` | the small CSS rule reader `relayCss.test.ts` checks `relay.css` with (as `lib/fonts.ts` serves `fonts.test.ts`) | S |
 | `frontend/src/relay/pixelArt.ts` | the valley and the radio sprites as pure, seeded shape data (same-colour cells folded into one path; paints are `var(--…)`), `projectTone` | S |
 | `frontend/src/relay/Pixels.tsx` | draws that data: `Valley`, `Sprite`, and the design's line `Icon` set | S |
-| `frontend/src/relay/TopBar.tsx` | the top bar: name, Relay's pages, the classic pages it hosts unchanged (Sessions, Planner, Library, Plugins), the motion switch, the keyboard map, the hosted classic Settings, "Back to the classic UI" | S |
+| `frontend/src/relay/TopBar.tsx` | the top bar: name, Relay's pages (Desk, Queue, Agents), the classic pages it hosts unchanged (Sessions, Planner, Library, Plugins), "+ Session" (the hosted Dashboard's own `?new=1` dialog), the motion switch, the keyboard map, the hosted classic Settings, "Back to the classic UI" | S |
 | `frontend/src/relay/keys.ts` | the keyboard map as a pure function: H, Q, J/K, `?`, Esc, Ctrl+Shift+K (back to classic, from anywhere); nothing in a field, with a modifier, or on a hosted classic page (which keeps its own keys); A/X/1–9 are never here — they are the focused Queue card's | S |
 | `frontend/src/relay/KeyHelp.tsx` | the keyboard map's dialog (`?`) | S |
 | `frontend/src/relay/Vista.tsx` | the landscape over the Desk: the real count of work items on the user's move, and a line for Driver sessions that need the user (never folded into the count) | S |

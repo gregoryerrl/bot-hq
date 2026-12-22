@@ -5,7 +5,8 @@ import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 
 /**
  * Relay's top bar: the name, Relay's pages, the classic pages it hosts
- * unchanged (sessions, planner, library, plugins), the motion switch, the
+ * unchanged (sessions, planner, library, plugins), "+ Session" (the classic
+ * new-session dialog, hosted), the motion switch, the
  * keyboard map, the settings (the classic Settings page, hosted) and the way
  * back to the classic UI (rollback layer 2(a)).
  */
@@ -65,6 +66,10 @@ export function TopBar({
           </NavLink>
         ))}
       </nav>
+      {/* The classic "New session" dialog, on the hosted Dashboard (its own `?new=1`). */}
+      <button type="button" className="rl-soft rl-newsession" onClick={() => navigate(`${HOSTED_BASE}?new=1`)}>
+        + Session
+      </button>
       <span className="rl-topsp" />
       {backError && (
         <span role="alert" className="rl-alert">

@@ -1,5 +1,5 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
-import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { createMemoryRouter, RouterProvider, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -79,6 +79,10 @@ beforeEach(() => {
   vi.mocked(listen).mockImplementation(async () => () => {});
 });
 
+function HostedHome() {
+  return <p>the hosted dashboard {useLocation().search}</p>;
+}
+
 function renderAgents() {
   const router = createMemoryRouter(
     [
@@ -87,6 +91,7 @@ function renderAgents() {
         element: (
           <RelayApp
             classicPages={[
+              { index: true, element: <HostedHome /> },
               { path: "sessions/:id", element: <p>a hosted session</p> },
               { path: "projects/:project/tasks/:task", element: <p>a hosted task</p> },
             ]}
@@ -144,5 +149,13 @@ describe("Agents", () => {
     // Providers retries a failed read once (about a second) before it fails.
     expect(await main().findByRole("alert", {}, { timeout: 4000 })).toHaveTextContent("Could not read the runtimes");
     expect(main().queryByText("a dormant one")).not.toBeInTheDocument();
+  });
+
+  it("opens the classic new-session dialog from \"+ Session\", on the hosted dashboard", async () => {
+    const router = renderAgents();
+    screen.getByRole("button", { name: "+ Session" }).click();
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/classic"));
+    expect(router.state.location.search).toBe("?new=1");
+    expect(await screen.findByText("the hosted dashboard ?new=1")).toBeInTheDocument();
   });
 });
