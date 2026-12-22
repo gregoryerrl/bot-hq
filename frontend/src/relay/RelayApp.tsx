@@ -11,6 +11,7 @@ import { Agents } from "./Agents";
 import { Day } from "./Day";
 import { Radio } from "./Radio";
 import { Records } from "./Records";
+import { SessionPage } from "./SessionPage";
 import "./relay.css";
 import { HOSTED_BASE, RELAY_BASE, UI_SHELL_QUERY_KEY, setUiShell } from "./shellSetting";
 import { Ticker, useTickerFeed } from "./Ticker";
@@ -94,6 +95,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
     { path: "agents", element: <Agents /> },
     { path: "day", element: <Day /> },
     { path: "records", element: <Records /> },
+    { path: "sessions/:sessionId", element: <SessionPage /> },
     { path: "classic", element: <Hosted />, children: classicPages },
     { path: "*", element: <Navigate to="/relay" replace /> },
   ]);

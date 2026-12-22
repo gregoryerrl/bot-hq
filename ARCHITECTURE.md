@@ -890,7 +890,10 @@ three new commands in `src/tauri_cmd/day.rs` wrap the storage reads
 —, since slice 4, a Watches pane on the radio (`list_session_watches`, the
 `control_watches_for` read of each controller participant of the session, as
 `app_control watches` returns it; read on open and on resync, no watch event)
-and a ticker of backend events. The
+and a session page (`/relay/sessions/<id>`: Relay's header over the classic
+chat, composer and documents; the composer's wiring, `useSessionComposer`, is
+the classic page's own; opening it respawns nothing) and a ticker of backend
+events. The
 classic pages Relay does not redraw
 are hosted unchanged under `/relay/classic/*`; the webview tools report the
 same session id for a hosted session page as for `/sessions/<id>`, while

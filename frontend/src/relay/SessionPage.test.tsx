@@ -1,0 +1,161 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { Providers } from "../Providers";
+import RelayApp from "./RelayApp";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/plugin-notification", () => ({
+  isPermissionGranted: vi.fn(async () => true),
+  requestPermission: vi.fn(async () => "granted"),
+  sendNotification: vi.fn(),
+}));
+
+const mockInvoke = vi.mocked(invoke);
+const mockListen = vi.mocked(listen);
+const calls = (command: string) => mockInvoke.mock.calls.filter(([c]) => c === command);
+
+const tray = (choice_id: string, kind: string, prompt: string, extra: Record<string, unknown> = {}) => ({
+  id: 1,
+  session_id: "s-1",
+  choice_id,
+  agent: "hands",
+  kind,
+  prompt,
+  options: kind === "approval" ? ["Approve", "Reject"] : ["Yes", "No"],
+  status: "pending",
+  asked_at: new Date().toISOString(),
+  command_text: kind === "approval" ? "git push" : null,
+  review_state: "not_applicable",
+  ...extra,
+});
+
+let closedAt: string | null;
+let rows: unknown[];
+
+beforeEach(() => {
+  closedAt = null;
+  rows = [];
+  mockInvoke.mockReset();
+  mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
+    const a = (args ?? {}) as Record<string, unknown>;
+    switch (command) {
+      case "get_session":
+        return a["sessionId"] === "s-1"
+          ? {
+              id: "s-1",
+              title: "fix the parser #7",
+              working_repo_path: null,
+              base_repo_path: null,
+              archived: closedAt !== null,
+              created_at: "2026-12-21T10:00:00Z",
+              closed_at: closedAt,
+            }
+          : null;
+      case "get_session_project_info":
+        return { project: "alpha", provenance: "explicit" };
+      case "get_session_phase":
+        return "apply";
+      case "list_session_tray":
+        return rows;
+      case "list_pending_tray":
+        return rows;
+      case "list_session_participants":
+        return [
+          { id: 1, slug: "hands", role_display_name: "HANDS", model_display_name: "Model A", turn_position: 0, participation_mode: "active", enabled: true, color: null, label: null },
+          { id: 2, slug: "eyes", role_display_name: "EYES", model_display_name: "Model B", turn_position: 1, participation_mode: "on_mention", enabled: true, color: null, label: null },
+        ];
+      case "session_doc_search":
+      case "cl_index_search":
+      case "get_session_messages":
+        return [];
+      case "resolve_choice":
+        return { kind: "resolved" };
+    }
+    if (command.startsWith("list_")) return [];
+    return null;
+  });
+  mockListen.mockReset();
+  mockListen.mockImplementation(async () => () => {});
+});
+
+function renderPage(path = "/relay/sessions/s-1") {
+  const router = createMemoryRouter(
+    [{ path: "relay/*", element: <RelayApp classicPages={[{ path: "sessions/:id", element: <p>a hosted session</p> }]} /> }],
+    { initialEntries: [path] },
+  );
+  render(
+    <Providers>
+      <RouterProvider router={router} />
+    </Providers>,
+  );
+  return router;
+}
+
+describe("Relay's session page", () => {
+  it("draws the session's title, project, phase and roster, and links the classic page", async () => {
+    renderPage();
+    expect(await screen.findByRole("heading", { name: "fix the parser #7" })).toBeInTheDocument();
+    expect(await screen.findByText("alpha")).toBeInTheDocument();
+    expect(await screen.findByText("Phase: apply")).toBeInTheDocument();
+    const roster = await screen.findByRole("list", { name: "Who is in this session" });
+    await waitFor(() => expect(within(roster).getByText("HANDS · Model A")).toBeInTheDocument());
+    expect(within(roster).getByText("on mention")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open the classic page" })).toHaveAttribute(
+      "href",
+      "/relay/classic/sessions/s-1",
+    );
+    expect(screen.getByRole("region", { name: "Control" })).toBeInTheDocument();
+  });
+
+  it("opening it starts nothing: no respawn of the session", async () => {
+    renderPage();
+    await screen.findByRole("heading", { name: "fix the parser #7" });
+    expect(calls("respawn_session")).toHaveLength(0);
+  });
+
+  it("sends the composer's message through broadcast_message", async () => {
+    renderPage();
+    const box = await screen.findByRole("textbox");
+    fireEvent.change(box, { target: { value: "ship it" } });
+    fireEvent.submit(box.closest("form")!);
+    await waitFor(() =>
+      expect(calls("broadcast_message")[0]?.[1]).toEqual({ sessionId: "s-1", text: "ship it" }),
+    );
+  });
+
+  it("puts an approval in the composer's slot and answers it there", async () => {
+    rows = [tray("c-a", "approval", "Push the branch?")];
+    renderPage();
+    const slot = await screen.findByLabelText("Approval");
+    expect(screen.queryByRole("textbox", { name: /broadcast/i })).not.toBeInTheDocument();
+    fireEvent.click(within(slot).getByRole("button", { name: /Approve/ }));
+    await waitFor(() =>
+      expect(calls("resolve_choice")[0]?.[1]).toEqual({ choiceId: "c-a", picked: "Approve", confirmStale: false }),
+    );
+  });
+
+  it("shows a question as an open card beside the composer", async () => {
+    rows = [tray("c-q", "choice", "Which slice next?")];
+    renderPage();
+    const cards = await screen.findByLabelText("Open cards");
+    expect(within(cards).getByText("Which slice next?")).toBeInTheDocument();
+    expect(await screen.findByRole("textbox")).toBeInTheDocument();
+  });
+
+  it("a closed session keeps its record and offers no composer or controls", async () => {
+    closedAt = "2026-12-21T12:00:00Z";
+    renderPage();
+    expect(await screen.findByText("Closed; its record stays readable here.")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Control" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  it("says when the session cannot be found", async () => {
+    renderPage("/relay/sessions/s-none");
+    expect(await screen.findByText("No session s-none.")).toBeInTheDocument();
+  });
+});
