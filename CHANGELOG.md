@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: the Driver radio's chat opens at its newest line.** Fixed: the Chat pane opened at the top of the lines it had read, hours back, with the newest below the fold. It now opens at the end and follows new lines; scroll up to read and it stays where you are until you return to the end.
+
 **Relay: a Settings page.** Relay's Settings button opens `/relay/settings`: Relay's own tab rail over the very same Settings panels (Roles, Models, Claude Config, Tool Gate, Policy, Interface, Promptcodes, Archive, Updates, Notifications, Diagnostics), `?tab=` links included. The panels' forms are unchanged and keep the classic look; the classic Settings page is one link away.
 
 **Relay: a planner task page.** A planner task opens in Relay at `/relay/tasks/<project>/<task>`: Relay's header — its number and title, project, status, a hold or an archive, what its session was last seen doing — over the classic task page's own body, so its file, runs, messages, controls and their confirmations are exactly the classic page's. That body is drawn in Relay's dark palette and type (colours and fonts only, its confirmations included). "Open the classic page" and "The project's planner" lead to the classic pages inside Relay. Relay's links to a task — the Desk, Agents and Records — now open this page.

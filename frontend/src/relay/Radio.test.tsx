@@ -310,6 +310,47 @@ describe("the Driver radio", () => {
     expect(await radio().findByText("Hold the push.")).toBeInTheDocument();
   });
 
+  it("opens the chat at its newest line, follows new ones, and leaves a reader who scrolled up where they are", async () => {
+    let height = 5000;
+    const full = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => height);
+    const seen = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+    try {
+      messages = [msg(8, "driver", "text", "An hours-old line."), msg(9, "driver", "text", "The newest line.")];
+      renderRelay();
+      expect(await radio().findByText("The newest line.")).toBeInTheDocument();
+      const chat = radio().getByLabelText("Chat with this Driver");
+      expect(chat.scrollTop).toBe(5000);
+
+      // At the end, a new line is followed.
+      height = 5200;
+      messages = [...messages, msg(10, "driver", "text", "One more.")];
+      act(() => fire("session:resync", {}));
+      expect(await radio().findByText("One more.")).toBeInTheDocument();
+      expect(chat.scrollTop).toBe(5200);
+
+      // Reading earlier lines, the user is not pulled back down.
+      chat.scrollTop = 120;
+      fireEvent.scroll(chat);
+      height = 5400;
+      messages = [...messages, msg(11, "driver", "text", "And another.")];
+      act(() => fire("session:resync", {}));
+      expect(await radio().findByText("And another.")).toBeInTheDocument();
+      expect(chat.scrollTop).toBe(120);
+
+      // Back at the end, it follows again.
+      chat.scrollTop = 5000;
+      fireEvent.scroll(chat);
+      height = 5600;
+      messages = [...messages, msg(12, "driver", "text", "The last one.")];
+      act(() => fire("session:resync", {}));
+      expect(await radio().findByText("The last one.")).toBeInTheDocument();
+      expect(chat.scrollTop).toBe(5600);
+    } finally {
+      full.mockRestore();
+      seen.mockRestore();
+    }
+  });
+
   it("lists the project's open cards and opens one in the Queue", async () => {
     const router = renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });

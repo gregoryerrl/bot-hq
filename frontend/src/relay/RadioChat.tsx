@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useRef, useState, type FormEvent } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { AgentMessage, UserWordsView } from "../lib/bindings";
@@ -16,6 +16,9 @@ import { readState, useBatchRefresh } from "./useRelayData";
  *  the newest channel rows (the Driver's prose is picked from those). */
 export const CHAT_WORDS = 100;
 export const CHAT_MESSAGES = 200;
+
+/** How near its end the chat counts as at its end (the classic ChatPane's). */
+const AT_END_PX = 80;
 
 /**
  * The tuned Driver's chat: the user's own recorded words and the Driver's
@@ -80,6 +83,20 @@ export function RadioChat({ station }: { station: Station }) {
     ["the session's messages", messages],
   ]);
   const chat = reads.state === "ready" ? chatRows(words.data ?? [], CHAT_WORDS, messages.data ?? [], CHAT_MESSAGES, station.slugs) : null;
+  // The chat opens at its newest line and follows new ones, as the classic
+  // chat does, until the user scrolls up to read; back at the end, it follows
+  // again. The composer's own notes shrink the pane, so they re-place it too.
+  const pane = useRef<HTMLDivElement>(null);
+  const atEnd = useRef(true);
+  const newest = chat?.rows[chat.rows.length - 1]?.id;
+  useLayoutEffect(() => {
+    const el = pane.current;
+    if (el && atEnd.current) el.scrollTop = el.scrollHeight;
+  }, [newest, working, error]);
+  const onScroll = () => {
+    const el = pane.current;
+    if (el) atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX;
+  };
   const sessionPath = relaySessionPath(sessionId);
   const effect =
     station.state === "paused"
@@ -90,7 +107,7 @@ export function RadioChat({ station }: { station: Station }) {
 
   return (
     <>
-      <div className="rl-rscroll rl-airchat" aria-label="Chat with this Driver">
+      <div className="rl-rscroll rl-airchat" aria-label="Chat with this Driver" ref={pane} onScroll={onScroll}>
         {chat?.cut && (
           <p className="rl-earlier">
             Earlier lines are in <Link to={sessionPath}>the whole session</Link>.
