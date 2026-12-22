@@ -97,6 +97,7 @@ const ICON_PATHS = {
   book: "M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z M5 17a3 3 0 0 1 3-3h11",
   plug: "M9 3v5m6-5v5M6 8h12v4a6 6 0 0 1-12 0z M12 18v3",
   keys: "M3 6h18v12H3z M7 10h1m3 0h1m3 0h1m-9 4h8",
+  agents: "M8 4h8v7H8z M4 20v-3a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v3 M10 7h.5m3 0h.5",
 } as const;
 
 export type IconName = keyof typeof ICON_PATHS;

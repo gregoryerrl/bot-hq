@@ -1,0 +1,135 @@
+import { Link } from "react-router-dom";
+import { useTauriQuery } from "../hooks/useInvoke";
+import { wakesLabel } from "../lib/attention";
+import type { SessionInfo, TaskView } from "../lib/bindings";
+import { sightWords, statusWord, tasksByStatus } from "../lib/nativeTasks";
+import { useActivityStore } from "../stores/activity";
+import { useHealthStore } from "../stores/health";
+import type { SessionRuntime } from "../stores/runtime";
+import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
+import { HOSTED_BASE } from "./shellSetting";
+import { readState, useBatchRefresh, useControllers, useNativeBoards, useNeeds } from "./useRelayData";
+
+/** How often Relay re-reads which sessions have a runtime: a runtime that
+ *  stops sends no event Relay listens for. */
+export const RUNTIME_REFRESH_MS = 15_000;
+
+const sessionPath = (id: string) => `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`;
+const taskPath = (project: string, task: TaskView) =>
+  `${HOSTED_BASE}/projects/${encodeURIComponent(project)}/tasks/${task.id}`;
+
+/**
+ * Agents: every open session by state, and every planner task by status with
+ * its run as last seen. Each row opens the classic page for it, hosted.
+ */
+export function Agents() {
+  const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
+  const runtimeRead = useTauriQuery<SessionRuntime[]>("get_session_runtime", {}, { refetchInterval: RUNTIME_REFRESH_MS });
+  const activity = useActivityStore((s) => s.bySession);
+  const pauseDetail = useActivityStore((s) => s.pauseDetailBySession);
+  const health = useHealthStore((s) => s.bySession);
+  const needs = useNeeds();
+  const { controllers, read: controllerRead } = useControllers();
+  const native = useNativeBoards();
+  useBatchRefresh(sessionRead.refetch);
+
+  const sessionReads = readState([
+    ["the sessions", sessionRead],
+    ["the runtimes", runtimeRead],
+    ["the Driver sessions", controllerRead],
+    ...needs.reads,
+  ]);
+  const taskReads = readState(native.reads);
+  const groups =
+    sessionReads.state === "ready"
+      ? agentGroups({
+          sessions: sessionRead.data ?? [],
+          runtime: runtimeRead.data ?? [],
+          activity,
+          pauseDetail,
+          health,
+          halts: needs.halts,
+          drivers: new Set(controllers.map((c) => c.session_id)),
+          wakes: (iso) => wakesLabel(iso, needs.now),
+        })
+      : [];
+  const boards = native.boards
+    .map((b) => ({ project: b.project.project, groups: tasksByStatus(b.tasks.filter((t) => !t.archived_at)) }))
+    .filter((b) => b.groups.length > 0);
+
+  return (
+    <div className="rl-agents">
+      <section aria-labelledby="rl-agents-sessions">
+        <h2 id="rl-agents-sessions">Sessions</h2>
+        {sessionReads.state === "failed" && (
+          <p role="alert" className="rl-alert">
+            Could not read {sessionReads.what.join(", ")}; no state is shown from a missing read.
+          </p>
+        )}
+        {sessionReads.state === "loading" && <p className="rl-empty">Reading the sessions…</p>}
+        {sessionReads.state === "ready" && groups.length === 0 && <p className="rl-empty">No open sessions.</p>}
+        {groups.map((g) => (
+          <section key={g.state} className="rl-agroup" data-state={g.state} aria-label={AGENT_STATE_LABEL[g.state]}>
+            <h3>
+              {AGENT_STATE_LABEL[g.state]} <b>{g.rows.length}</b>
+            </h3>
+            <ul>
+              {g.rows.map((r) => (
+                <li key={r.session.id}>
+                  <Link to={sessionPath(r.session.id)} className="rl-arow" data-rl-item>
+                    <span className="rl-atitle">{r.session.title || "Untitled session"}</span>
+                    {r.driver && <span className="rl-achip">Driver</span>}
+                    {r.note && <span className="rl-anote">{r.note}</span>}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ))}
+      </section>
+      <section aria-labelledby="rl-agents-tasks">
+        <h2 id="rl-agents-tasks">Planner tasks</h2>
+        {taskReads.state === "failed" && (
+          <p role="alert" className="rl-alert">
+            Could not read {taskReads.what.join(", ")}; those tasks are not shown.
+          </p>
+        )}
+        {taskReads.state === "loading" && <p className="rl-empty">Reading the planner…</p>}
+        {taskReads.state === "ready" && boards.length === 0 && <p className="rl-empty">No planner tasks.</p>}
+        {boards.map((b) => (
+          <section key={b.project} className="rl-aproject" aria-label={`Tasks of ${b.project}`}>
+            <h3>{b.project}</h3>
+            {b.groups.map((g) => (
+              <div key={g.status} className="rl-agroup" data-state={g.status}>
+                <h4>
+                  {g.heading} <b>{g.tasks.length}</b>
+                </h4>
+                <ul>
+                  {g.tasks.map((t) => {
+                    const sight = t.run ? sightWords(t.run) : null;
+                    return (
+                      <li key={t.id}>
+                        <Link to={taskPath(b.project, t)} className="rl-arow" data-rl-item>
+                          <span className="rl-anum">#{t.number}</span>
+                          <span className="rl-atitle">{t.title}</span>
+                          <span className="rl-achip">{statusWord(t.status).label}</span>
+                          {t.hold && <span className="rl-achip">Held</span>}
+                          {sight && (
+                            <span className="rl-anote">
+                              {sight.label}
+                              {sight.detail ? ` — ${sight.detail}` : ""}
+                            </span>
+                          )}
+                        </Link>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+          </section>
+        ))}
+      </section>
+    </div>
+  );
+}

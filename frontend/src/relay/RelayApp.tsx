@@ -7,6 +7,7 @@ import { Desk } from "./Desk";
 import { KeyHelp } from "./KeyHelp";
 import { keyAction, step } from "./keys";
 import { Queue } from "./Queue";
+import { Agents } from "./Agents";
 import { Radio } from "./Radio";
 import "./relay.css";
 import { HOSTED_BASE, RELAY_BASE, UI_SHELL_QUERY_KEY, setUiShell } from "./shellSetting";
@@ -87,6 +88,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   const page = useRoutes([
     { index: true, element: <Desk /> },
     { path: "queue", element: <Queue /> },
+    { path: "agents", element: <Agents /> },
     { path: "classic", element: <Hosted />, children: classicPages },
     { path: "*", element: <Navigate to="/relay" replace /> },
   ]);

@@ -44,6 +44,10 @@ export function TopBar({
             <b aria-label={reads.state === "failed" ? "the queue could not be read" : "reading the queue"}>?</b>
           )}
         </NavLink>
+        <NavLink to={`${RELAY_BASE}/agents`} className="rl-nav">
+          <Icon name="agents" />
+          Agents
+        </NavLink>
       </nav>
       {/* The classic pages Relay does not redraw yet, hosted unchanged. */}
       <nav aria-label="Classic pages" className="rl-hostednav">
