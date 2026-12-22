@@ -878,7 +878,16 @@ Driver participant's context meter and handoff document), an Agents page
 (every open session in one state — runtime stopped, paused, busy, awaiting the
 user, dormant when `get_session_runtime` does not list it, idle — and the
 planner's tasks by status with their run), "+ Session" (the hosted
-Dashboard's own new-session dialog) and a ticker of backend events. The
+Dashboard's own new-session dialog), since slice 3 a Day page (the
+control-events journal since the user's last recorded words or a fixed span,
+`list_control_events` with `since_at`; the FOR YOU documents,
+`list_action_items`; each Driver's open cards and a link that tunes the radio
+to its Log with `?radio=<session>&pane=log`) and a Records page (each
+project's focus.md scope headings and ⛔ lines verbatim through `cl_read_file`,
+`list_closed_sessions`, every planner task, the journal from its start) — the
+three new commands in `src/tauri_cmd/day.rs` wrap the storage reads
+`app_control` uses, and a condition watch's journal rows are withheld from them
+— and a ticker of backend events. The
 classic pages Relay does not redraw
 are hosted unchanged under `/relay/classic/*`; the webview tools report the
 same session id for a hosted session page as for `/sessions/<id>`, while
