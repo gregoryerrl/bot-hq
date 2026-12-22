@@ -109,6 +109,16 @@ function renderQueue(entry = "/relay/queue") {
 const calls = (command: string) => mockInvoke.mock.calls.filter(([c]) => c === command);
 
 describe("a gate", () => {
+  it("opens the body file its command names, to be read before Approve", async () => {
+    pending = [gate({ command_text: "gh pr create --body-file /tmp/pr-body.md" })];
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: "View pr-body.md" }));
+    await waitFor(() =>
+      expect(calls("read_workspace_file")[0]?.[1]).toEqual({ sessionId: "s-1", path: "/tmp/pr-body.md" }),
+    );
+    expect(calls("resolve_choice")).toHaveLength(0);
+  });
+
   it("shows the exact command verbatim, and one click sends exactly one answer", async () => {
     pending = [gate()];
     renderQueue();

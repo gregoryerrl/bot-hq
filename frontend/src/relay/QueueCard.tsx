@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
+import { fileArgsInCommand } from "../components/FileViewerDialog";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { formatRelative } from "../lib/time";
 import { cn } from "../lib/cn";
@@ -35,6 +36,7 @@ export function QueueCard({
   sessionTitle,
   onAnswered,
   linkSession = true,
+  onViewFile,
 }: {
   card: Card;
   sessionTitle: string;
@@ -42,6 +44,9 @@ export function QueueCard({
   onAnswered: (choiceId: string) => void;
   /** False on the session's own page, where the link would lead back to it. */
   linkSession?: boolean;
+  /** Opens a file the command names (`--body-file …`) so its body is read
+   *  before Approve — the classic gate's viewer (`ApprovalGate`). */
+  onViewFile?: (path: string) => void;
 }) {
   const queryClient = useQueryClient();
   const { labels } = useParticipantLabels(card.session_id);
@@ -147,6 +152,7 @@ export function QueueCard({
           {card.command_text}
         </pre>
       )}
+      <ViewFiles command={card.command_text} onViewFile={onViewFile} />
       {(card.run_not_before || card.run_not_after) && (
         <p className="rl-rr">
           Runs only {card.run_not_before ? `from ${card.run_not_before} ` : ""}
@@ -162,6 +168,7 @@ export function QueueCard({
             moved since. It will run exactly:
           </p>
           <pre className="rl-cmd">{stale.command}</pre>
+          <ViewFiles command={stale.command} onViewFile={onViewFile} />
           <div className="rl-acts">
             <button type="button" className="rl-solid" disabled={!!busy} onClick={() => void resolve(stale.picked, true)}>
               {stale.picked === "Approve" ? "Approve it as it stands" : "Send it as it stands"}
@@ -241,5 +248,35 @@ export function QueueCard({
         </p>
       )}
     </section>
+  );
+}
+
+/** At most this many "View" buttons; the rest are counted, never dropped silently. */
+const VIEW_FILES_CAP = 3;
+
+/**
+ * "View <file>" for each file a gated command names, as the classic gate
+ * offers: a gate that shows only a path is a body approved unseen. Nothing
+ * when the command names no file or no viewer is wired.
+ */
+function ViewFiles({ command, onViewFile }: { command: string | null | undefined; onViewFile?: (path: string) => void }) {
+  if (!command || !onViewFile) return null;
+  const files = fileArgsInCommand(command);
+  if (files.length === 0) return null;
+  const shown = files.slice(0, VIEW_FILES_CAP);
+  const dropped = files.length - shown.length;
+  return (
+    <div className="rl-acts rl-files">
+      {shown.map((file) => (
+        <button key={file} type="button" className="rl-soft" onClick={() => onViewFile(file)}>
+          View {file.split("/").pop()}
+        </button>
+      ))}
+      {dropped > 0 && (
+        <small>
+          +{dropped} more file{dropped > 1 ? "s" : ""} in the command
+        </small>
+      )}
+    </div>
   );
 }

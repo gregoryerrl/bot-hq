@@ -7,6 +7,7 @@ import type { SessionInfo, SessionTrayView } from "../lib/bindings";
 import { formatRelative } from "../lib/time";
 import { KIND_LABEL, cardKind, gateQuestion, ledger, ledgerWords, queueOrder } from "./cards";
 import { QueueCard } from "./QueueCard";
+import { FileViewerDialog } from "../components/FileViewerDialog";
 import { readState, useNeeds } from "./useRelayData";
 
 /** The open cards, in queue order, and whether the reads behind them answered. */
@@ -71,6 +72,8 @@ export function Queue() {
   const [tab, setTab] = useState<"open" | "answered">("open");
   const [answered, setAnswered] = useState<string[]>([]);
   const after = useRef<HTMLDivElement>(null);
+  // The file a gate's command names, read before Approve (as the classic gate).
+  const [viewFile, setViewFile] = useState<{ sessionId: string; path: string } | null>(null);
 
   const wanted = params.get("card");
   const wantedNow = useRef(wanted);
@@ -161,6 +164,7 @@ export function Queue() {
                 card={selected}
                 sessionTitle={titleOf(selected.session_id)}
                 onAnswered={onAnswered}
+                onViewFile={(path) => setViewFile({ sessionId: selected.session_id, path })}
               />
             ) : justAnswered ? (
               <div className="rl-after" ref={after} tabIndex={-1}>
@@ -180,6 +184,7 @@ export function Queue() {
           </div>
         </div>
       )}
+      <FileViewerDialog target={viewFile} onClose={() => setViewFile(null)} />
     </div>
   );
 }
