@@ -1,5 +1,5 @@
 import { CheckoutTrust } from "../components/CheckoutTrust";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { errorMessage } from "../hooks/useInvoke";
@@ -140,12 +140,16 @@ type Asking =
  * another page, which starts with nothing. What the task that was left still
  * waits for is answered to a page that is gone, and changes nothing here.
  */
-export function TaskPage() {
+/** What another frame draws in place of the page's own header (Relay's task
+ *  page): the task as read, or null before it is; and its project. */
+export type TaskPageHeader = (row: TaskView | null, project: string) => ReactNode;
+
+export function TaskPage({ header }: { header?: TaskPageHeader } = {}) {
   const { project = "", task = "" } = useParams<{ project: string; task: string }>();
-  return <TaskPageOf key={`${project}/${task}`} />;
+  return <TaskPageOf key={`${project}/${task}`} header={header} />;
 }
 
-function TaskPageOf() {
+function TaskPageOf({ header }: { header?: TaskPageHeader }) {
   const { project = "", task: taskParam = "" } = useParams<{ project: string; task: string }>();
   const task = Number(taskParam);
   const location = useLocation();
@@ -400,6 +404,9 @@ function TaskPageOf() {
 
   return (
     <div className="mx-auto h-full max-w-4xl overflow-y-auto overflow-x-hidden px-6 py-6">
+      {header ? (
+        header(row, itsProject)
+      ) : (
       <header className="mb-4">
         <p className="font-code-sm text-code-sm text-on-surface-variant">
           <Link to="/projects" className="hover:underline">
@@ -431,6 +438,7 @@ function TaskPageOf() {
           </div>
         )}
       </header>
+      )}
 
       {!Number.isInteger(task) && (
         <p className="mb-4 font-body-md text-body-md text-muted">This address names no task.</p>

@@ -1,0 +1,52 @@
+import { Link, useParams } from "react-router-dom";
+import { TaskPage } from "../app/TaskPage";
+import type { TaskView } from "../lib/bindings";
+import { sightWords, statusWord } from "../lib/nativeTasks";
+import { HOSTED_BASE } from "./shellSetting";
+
+const classicTaskPath = (project: string, task: string) =>
+  `${HOSTED_BASE}/projects/${encodeURIComponent(project)}/tasks/${encodeURIComponent(task)}`;
+
+/** The task in Relay's look: what it is, where it stands, and the ways to the classic pages. */
+function RelayTaskHeader({ row, project, task }: { row: TaskView | null; project: string; task: string }) {
+  const sight = row?.run ? sightWords(row.run) : null;
+  return (
+    <header className="rl-taskhead">
+      <div className="rl-sesstitle">
+        <h2>{row ? `#${row.number} ${row.title}` : `Task ${task}`}</h2>
+        <span className="rl-achip">{project}</span>
+        {row && <span className="rl-achip">{statusWord(row.status).label}</span>}
+        {row?.hold && <span className="rl-achip">On hold</span>}
+        {row?.archived_at && <span className="rl-achip">Archived</span>}
+        <Link className="rl-sessclassic" to={classicTaskPath(project, task)}>
+          Open the classic page
+        </Link>
+      </div>
+      {sight && (
+        <p className="rl-sessline">
+          Its session: {sight.label}
+          {sight.detail ? ` — ${sight.detail}` : ""}
+        </p>
+      )}
+      <p className="rl-sessline">
+        <Link to={`${HOSTED_BASE}/projects/${encodeURIComponent(project)}`}>The project&apos;s planner</Link>
+      </p>
+    </header>
+  );
+}
+
+/**
+ * Relay's page for one planner task (`/relay/tasks/:project/:task`): Relay's
+ * header over the classic task page's own body — its reads, controls, guards
+ * and confirmations are that page's, one implementation, drawn on the classic
+ * background. The task's terminal and everything else the classic page offers
+ * are there; "Open the classic page" shows it whole.
+ */
+export function RelayTask() {
+  const { task = "" } = useParams<{ project: string; task: string }>();
+  return (
+    <div className="rl-task rl-hosted bg-background text-on-surface">
+      <TaskPage header={(row, project) => <RelayTaskHeader row={row} project={project} task={task} />} />
+    </div>
+  );
+}

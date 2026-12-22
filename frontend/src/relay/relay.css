@@ -595,3 +595,8 @@
 .relay .rl-sesshead .rl-record small { flex-basis: 100%; }
 .relay .rl-sesshead .rl-controls { margin: 0; }
 .relay .rl-sesstray p { margin: 0 0 6px; }
+
+/* ---- a planner task (RelayTask.tsx): Relay's header over the classic task page's body ---- */
+.relay .rl-task { height: 100%; }
+.relay .rl-taskhead { display: grid; gap: 6px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
+.relay .rl-taskhead .rl-sessline a { color: var(--info); }

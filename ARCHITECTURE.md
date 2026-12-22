@@ -892,8 +892,10 @@ three new commands in `src/tauri_cmd/day.rs` wrap the storage reads
 `app_control watches` returns it; read on open and on resync, no watch event)
 and a session page (`/relay/sessions/<id>`: Relay's header over the classic
 chat, composer and documents; the composer's wiring, `useSessionComposer`, is
-the classic page's own; opening it respawns nothing) and a ticker of backend
-events. The
+the classic page's own; opening it respawns nothing), a planner task page
+(`/relay/tasks/<project>/<task>`: Relay's header over the classic `TaskPage`'s
+own body, through its `header` prop — one implementation of the task's reads,
+controls and guards) and a ticker of backend events. The
 classic pages Relay does not redraw
 are hosted unchanged under `/relay/classic/*`; the webview tools report the
 same session id for a hosted session page and for Relay's own session page as
