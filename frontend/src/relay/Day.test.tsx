@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import { dayStart } from "./Day";
 import { journalTarget, kindCounts } from "./Journal";
@@ -17,6 +17,8 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 }));
 
 const mockInvoke = vi.mocked(invoke);
+const handlers = new Map<string, ((payload: unknown) => void)[]>();
+const fire = (event: string, payload: unknown) => handlers.get(event)?.forEach((h) => h(payload));
 const session = (id: string, title: string) => ({
   id,
   title,
@@ -125,8 +127,14 @@ beforeEach(() => {
     if (command.startsWith("list_")) return [];
     return null;
   });
+  handlers.clear();
   vi.mocked(listen).mockReset();
-  vi.mocked(listen).mockImplementation(async () => () => {});
+  vi.mocked(listen).mockImplementation(async (name: string, cb: EventCallback<unknown>) => {
+    const list = handlers.get(name) ?? [];
+    list.push((payload) => cb({ event: name, id: 0, payload } as Event<unknown>));
+    handlers.set(name, list);
+    return () => {};
+  });
 });
 
 function renderDay() {
@@ -229,6 +237,16 @@ describe("Day", () => {
     expect(await main().findByText("older-doc")).toBeInTheDocument();
     expect(itemCalls).toEqual([{ beforeId: null }, { beforeId: 7 }]);
     expect(main().queryByRole("button", { name: "Older documents" })).not.toBeInTheDocument();
+  });
+
+  it("re-reads the FOR YOU documents when a document changes or a session closes", async () => {
+    renderDay();
+    expect(await main().findByText("deploy-command")).toBeInTheDocument();
+    expect(itemCalls).toHaveLength(1);
+    fire("session:doc_changed", { session_id: "s-1", slug: "deploy-command" });
+    await waitFor(() => expect(itemCalls).toHaveLength(2));
+    fire("session:closed", { session_id: "s-1" });
+    await waitFor(() => expect(itemCalls).toHaveLength(3));
   });
 
   it("lists a Driver's open cards and tunes the radio to its Log", async () => {

@@ -65,7 +65,10 @@ const TRAY_KEYS = [
 // A phase advance changes only the chip, not doc data (docs refresh via DOC_KEYS
 // on a `doc_changed` event) — so `session_doc_search` belongs only in DOC_KEYS.
 const PHASE_KEYS = ["get_session_phase"] as const;
-const DOC_KEYS = ["session_doc_search"] as const;
+// Relay's Day: the FOR YOU documents across the open sessions
+// (`list_action_items`) change when a document is written, and with a session
+// that closes or reopens (CLOSE_KEYS, SESSION_LIST_KEYS).
+const DOC_KEYS = ["session_doc_search", "list_action_items"] as const;
 const CLOSE_KEYS = [
   "list_sessions",
   "list_closed_sessions",
@@ -73,6 +76,7 @@ const CLOSE_KEYS = [
   "list_session_halts",
   // Relay: a closed Driver session leaves the radio (and so `RESYNC_KEYS`).
   "list_controller_sessions",
+  "list_action_items",
 ] as const;
 // Filesystem-watcher CL freshness. `cl:changed` fires AFTER the watcher re-syncs
 // the SQLite index for the changed scope, so refetching here reads fresh rows.
@@ -95,7 +99,7 @@ const CL_KEYS = [
 // else refetches, so explicit `app.emit` events drive them.
 const PROJECT_KEYS = ["list_projects"] as const;
 // Relay's Driver read rides session creation: a new session may hold control.
-const SESSION_LIST_KEYS = ["list_sessions", "list_controller_sessions"] as const;
+const SESSION_LIST_KEYS = ["list_sessions", "list_controller_sessions", "list_action_items"] as const;
 // Saved-model registry (upsert/delete) — DB-only, watcher-invisible; the Dashboard
 // picker is a cross-view consumer so it needs an explicit event.
 // `list_account_marks` rides the same event: a mark is set by the pump (no
