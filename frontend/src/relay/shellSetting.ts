@@ -31,6 +31,8 @@ export async function setUiShell(shell: UiShell): Promise<void> {
 export const RELAY_BASE = "/relay";
 /** Where the classic pages are hosted, unchanged, inside the Relay frame. */
 export const HOSTED_BASE = "/relay/classic";
+/** Relay's own page for one session (`SessionPage.tsx`). */
+export const relaySessionPath = (id: string) => `${RELAY_BASE}/sessions/${encodeURIComponent(id)}`;
 /**
  * Navigation state that tells the gate to leave a classic path alone while
  * `ui_shell = relay`: the plain classic route of a page that cannot be hosted.

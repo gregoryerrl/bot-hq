@@ -180,7 +180,7 @@ describe("kindCounts", () => {
 describe("journalTarget", () => {
   const titleOf = (id: string) => (id === "s-1" ? "fix the parser" : undefined);
   it("links a session, a native project's planner, and nothing for the journal's markers", () => {
-    expect(journalTarget("s-1", titleOf)).toEqual({ to: "/relay/classic/sessions/s-1", text: "fix the parser" });
+    expect(journalTarget("s-1", titleOf)).toEqual({ to: "/relay/sessions/s-1", text: "fix the parser" });
     expect(journalTarget("native:alpha", titleOf)).toEqual({ to: "/relay/classic/projects/alpha", text: "planner · alpha" });
     expect(journalTarget("*", titleOf)).toEqual({ to: null, text: "the journal" });
   });
@@ -206,7 +206,7 @@ describe("Day", () => {
     expect(await main().findByRole("button", { name: "Read newer rows" })).toBeInTheDocument();
     expect(main().getByText(/over the 4 rows read so far/)).toBeInTheDocument();
     const rows = within(main().getByRole("list", { name: "Journal rows" }));
-    expect(rows.getAllByRole("link", { name: "fix the parser" })[0]).toHaveAttribute("href", "/relay/classic/sessions/s-1");
+    expect(rows.getAllByRole("link", { name: "fix the parser" })[0]).toHaveAttribute("href", "/relay/sessions/s-1");
     expect(rows.getByRole("link", { name: "planner · alpha" })).toHaveAttribute("href", "/relay/classic/projects/alpha");
     expect(rows.getByText("the journal").closest("a")).toBeNull();
   });

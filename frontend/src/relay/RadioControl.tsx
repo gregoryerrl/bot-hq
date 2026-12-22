@@ -7,13 +7,13 @@ import { participantRuntime, useParticipantLabels } from "../lib/participants";
 import { formatTimestamp } from "../lib/time";
 import { useContextStore } from "../stores/context";
 import { SessionControls } from "./SessionControls";
-import { HOSTED_BASE } from "./shellSetting";
+import { relaySessionPath } from "./shellSetting";
 import type { Station } from "./stations";
 
 /** The slug of the document a Driver keeps its log in. */
 export const DRIVER_LOG_SLUG = "driver-log";
 
-const sessionPath = (id: string) => `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`;
+const sessionPath = relaySessionPath;
 
 /** The session's documents, on the classic document pane's own query key (so
  *  `doc_changed` refreshes both). */

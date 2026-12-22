@@ -7,14 +7,14 @@ import type { ActionItemsPageView, LastUserActivityView, SessionInfo } from "../
 import { formatTimestamp } from "../lib/time";
 import { KIND_LABEL, cardKind, gateQuestion } from "./cards";
 import { JournalView, useJournal, type JournalStart } from "./Journal";
-import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
+import { RELAY_BASE, relaySessionPath } from "./shellSetting";
 import { useControllers, useNeeds } from "./useRelayData";
 
 /** The spans Day offers beside "since your last words", in hours. */
 export const DAY_SPANS = [1, 4, 12, 24] as const;
 type Span = "words" | (typeof DAY_SPANS)[number];
 
-const sessionPath = (id: string) => `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`;
+const sessionPath = relaySessionPath;
 
 /**
  * Where Day's journal starts. "Since your last words" is the instant of the

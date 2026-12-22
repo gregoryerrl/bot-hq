@@ -18,7 +18,7 @@ import {
   reviewWords,
   type Card,
 } from "./cards";
-import { HOSTED_BASE } from "./shellSetting";
+import { relaySessionPath } from "./shellSetting";
 
 /**
  * One open card, answered on the spot. Keyed by its `choice_id` by the
@@ -233,7 +233,7 @@ export function QueueCard({
         </p>
       )}
       <p className="rl-ctx">
-        <Link to={`${HOSTED_BASE}/sessions/${encodeURIComponent(card.session_id)}`}>Open the session</Link>
+        <Link to={relaySessionPath(card.session_id)}>Open the session</Link>
       </p>
     </section>
   );

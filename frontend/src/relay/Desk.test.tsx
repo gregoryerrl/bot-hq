@@ -171,8 +171,7 @@ describe("the Desk", () => {
     expect(await screen.findByRole("region", { name: /Approval from/ })).toBeInTheDocument();
     await act(() => router.navigate("/relay"));
     fireEvent.click((await screen.findAllByRole("button", { name: "Session" }))[0]);
-    expect(await screen.findByText("a hosted session")).toBeInTheDocument();
-    expect(router.state.location.pathname).toMatch(/^\/relay\/classic\/sessions\//);
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/relay\/sessions\//));
   });
 
   it("says nothing is blocked only after the reads behind the count answer", async () => {

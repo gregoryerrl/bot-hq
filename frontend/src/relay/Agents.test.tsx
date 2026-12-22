@@ -132,9 +132,9 @@ describe("Agents", () => {
   it("opens a session's classic page, hosted", async () => {
     const router = renderAgents();
     const link = await main().findByRole("link", { name: /fix the parser/ });
-    expect(link).toHaveAttribute("href", "/relay/classic/sessions/s-busy");
+    expect(link).toHaveAttribute("href", "/relay/sessions/s-busy");
     link.click();
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/classic/sessions/s-busy"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/sessions/s-busy"));
   });
 
   it("lists the planner's tasks by status with their run, archived ones left out", async () => {

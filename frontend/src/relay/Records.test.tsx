@@ -134,7 +134,7 @@ describe("Records", () => {
     closedCount = CLOSED_STEP + 3;
     renderRecords();
     expect(await main().findByText("closed 0")).toBeInTheDocument();
-    expect(main().getByRole("link", { name: /closed 0/ })).toHaveAttribute("href", "/relay/classic/sessions/s-c0");
+    expect(main().getByRole("link", { name: /closed 0/ })).toHaveAttribute("href", "/relay/sessions/s-c0");
     expect(within(main().getByRole("link", { name: /closed 0/ })).getByText("Archived")).toBeInTheDocument();
     expect(main().queryByText(`closed ${CLOSED_STEP}`)).not.toBeInTheDocument();
     fireEvent.click(main().getByRole("button", { name: "3 more" }));

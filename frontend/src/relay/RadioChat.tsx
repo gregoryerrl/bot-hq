@@ -8,7 +8,7 @@ import { cn } from "../lib/cn";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { formatRelative } from "../lib/time";
 import { isLocked, useActivityStore } from "../stores/activity";
-import { HOSTED_BASE } from "./shellSetting";
+import { relaySessionPath } from "./shellSetting";
 import { chatRows, type Station } from "./stations";
 import { readState, useBatchRefresh } from "./useRelayData";
 
@@ -80,7 +80,7 @@ export function RadioChat({ station }: { station: Station }) {
     ["the session's messages", messages],
   ]);
   const chat = reads.state === "ready" ? chatRows(words.data ?? [], CHAT_WORDS, messages.data ?? [], CHAT_MESSAGES, station.slugs) : null;
-  const sessionPath = `${HOSTED_BASE}/sessions/${encodeURIComponent(sessionId)}`;
+  const sessionPath = relaySessionPath(sessionId);
   const effect =
     station.state === "paused"
       ? "This Driver is paused: a message releases the Pause."

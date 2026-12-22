@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import type { ControlEventView, ControlEventsPageView } from "../lib/bindings";
 import { formatTimestamp } from "../lib/time";
-import { HOSTED_BASE } from "./shellSetting";
+import { HOSTED_BASE, relaySessionPath } from "./shellSetting";
 
 /** Rows asked for per journal page (the backend's cap is 100). */
 export const JOURNAL_PAGE = 50;
@@ -73,7 +73,7 @@ export function journalTarget(
     const project = id.slice(NATIVE_PREFIX.length);
     return { to: `${HOSTED_BASE}/projects/${encodeURIComponent(project)}`, text: `planner · ${project}` };
   }
-  return { to: `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`, text: titleOf(id) ?? id };
+  return { to: relaySessionPath(id), text: titleOf(id) ?? id };
 }
 
 /**

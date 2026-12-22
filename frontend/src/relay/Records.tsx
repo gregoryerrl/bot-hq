@@ -7,7 +7,7 @@ import type { ClFileContentView, ProjectView, SessionInfo, TaskView } from "../l
 import { sightWords, statusWord, tasksByStatus } from "../lib/nativeTasks";
 import { formatTimestamp } from "../lib/time";
 import { JournalView, useJournal } from "./Journal";
-import { HOSTED_BASE } from "./shellSetting";
+import { HOSTED_BASE, relaySessionPath } from "./shellSetting";
 import { readState, useNativeBoards } from "./useRelayData";
 
 /** Closed sessions drawn at a time (the read itself is whole). */
@@ -15,7 +15,7 @@ export const CLOSED_STEP = 50;
 const FOCUS_FILE = "focus.md";
 const JOURNAL_START = { sinceId: 0 };
 
-const sessionPath = (id: string) => `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`;
+const sessionPath = relaySessionPath;
 const taskPath = (project: string, task: TaskView) =>
   `${HOSTED_BASE}/projects/${encodeURIComponent(project)}/tasks/${task.id}`;
 

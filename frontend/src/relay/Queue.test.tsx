@@ -93,7 +93,7 @@ function renderQueue(entry = "/relay/queue") {
   const router = createMemoryRouter(
     [
       { path: "/relay/queue", element: <Queue /> },
-      { path: "/relay/classic/sessions/:id", element: <p>a hosted session</p> },
+      { path: "/relay/sessions/:id", element: <p>a session page</p> },
     ],
     { initialEntries: [entry] },
   );

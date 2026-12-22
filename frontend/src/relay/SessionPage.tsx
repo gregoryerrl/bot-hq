@@ -22,8 +22,6 @@ import { SessionControls, useSessionStateLine } from "./SessionControls";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 import { useSessionProjects } from "./useRelayData";
 
-/** Relay's own page for one session. */
-export const relaySessionPath = (id: string) => `${RELAY_BASE}/sessions/${encodeURIComponent(id)}`;
 /** The classic session page, hosted unchanged inside Relay. */
 export const classicSessionPath = (id: string) => `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`;
 

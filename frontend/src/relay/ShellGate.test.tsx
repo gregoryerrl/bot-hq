@@ -172,7 +172,9 @@ describe("under relay", () => {
   it("hosts a classic page inside Relay with its search, hash and navigation state", async () => {
     setting = "relay";
     const router = renderAt({ pathname: "/settings", search: "?tab=models", hash: "#top", state: { from: "x" } });
-    expect(await screen.findByText("classic settings")).toBeInTheDocument();
+    // The first test to draw inside Relay waits for its lazy chunk; under a
+    // whole parallel run that can pass the default second.
+    expect(await screen.findByText("classic settings", {}, { timeout: 4000 })).toBeInTheDocument();
     expect(router.state.location.pathname).toBe("/relay/classic/settings");
     expect(screen.getByTestId("where")).toHaveTextContent('/relay/classic/settings?tab=models#top|{"from":"x"}');
     expect(screen.queryByText("CLASSIC SHELL")).toBeNull();
