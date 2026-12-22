@@ -31,6 +31,7 @@
 pub mod claude_config;
 pub mod cl;
 pub mod day;
+pub mod watches;
 pub mod docs;
 pub mod error;
 pub mod files;

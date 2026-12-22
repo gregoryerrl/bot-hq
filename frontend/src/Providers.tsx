@@ -156,6 +156,9 @@ export const RESYNC_KEYS = [
   // Relay's Driver chat: the record of the user's own words, read beside the
   // channel — a lost batch must not leave the user's last line out of it.
   "get_session_user_words",
+  // Relay's radio Watches pane: no event says a watch changed; a resync
+  // re-reads it with the rest.
+  "list_session_watches",
   "get_staged_response",
   "get_session",
   // #199: a lost `session:pause_stored` would leave the Paused bar unattributed.

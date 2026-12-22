@@ -21,7 +21,7 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 }
 
 use crate::tauri_cmd::{
-    claude_config, cl, day, docs, files, findings, meeting, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate,
+    claude_config, cl, day, docs, files, findings, meeting, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate, watches,
     tray, updates,
 };
 use tauri_specta::{collect_commands, Builder};
@@ -73,6 +73,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         day::list_action_items,
         day::get_last_user_activity,
         day::list_control_events,
+        watches::list_session_watches,
         // Terminal subtab (per-session PTY)
         // The session meeting (voice meeting slice 1): the work hold.
         meeting::meeting_hold_get,

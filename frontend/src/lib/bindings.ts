@@ -495,6 +495,18 @@ async listControlEvents(sinceId: number | null, sinceAt: string | null, limit: n
 }
 },
 /**
+ * The watches of a Driver session's controllers (Relay's radio). Read only;
+ * at most eight per controller, the cap `watch` enforces.
+ */
+async listSessionWatches(sessionId: string) : Promise<Result<WatchView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_session_watches", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * The session's work hold, with what is still in flight.
  */
 async meetingHoldGet(sessionId: string) : Promise<Result<MeetingHoldView, AppError>> {
@@ -4623,6 +4635,41 @@ export type ViewOpenView = { outcome: "opened"; key: string; run: number; view: 
  * be made.
  */
 { outcome: "refused"; report: ReportView }
+/**
+ * One watch as stored. A condition watch carries its condition and what
+ * the host read at registration as the stored JSON text; an event watch
+ * carries its targets and kinds.
+ */
+export type WatchView = { request_id: string; 
+/**
+ * The controller participant that holds it.
+ */
+slug: string; 
+/**
+ * Sessions it names (`None`: every other non-controller session).
+ */
+targets: string[] | null; 
+/**
+ * Kinds it names (`None`: the attention kinds).
+ */
+kinds: string[] | null; wake: boolean; cursor: number; 
+/**
+ * The first unacknowledged matching event, and its kind.
+ */
+pending_since: number | null; pending_kind: string | null; woke_at: string | null; created_at: string; updated_at: string; 
+/**
+ * A condition watch's condition, as stored (JSON text); `None` for an
+ * event watch.
+ */
+condition: string | null; 
+/**
+ * What the host read at registration (JSON text).
+ */
+condition_base: string | null; every_secs: number | null; deadline: string | null; next_check_at: string | null; probe_errors: number; 
+/**
+ * `met`, `expired` or `failed` once the condition's one event is written.
+ */
+ended: string | null }
 /**
  * How the watcher is doing.
  */

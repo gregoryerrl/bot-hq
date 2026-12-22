@@ -887,7 +887,10 @@ project's focus.md scope headings and ⛔ lines verbatim through `cl_read_file`,
 `list_closed_sessions`, every planner task, the journal from its start) — the
 three new commands in `src/tauri_cmd/day.rs` wrap the storage reads
 `app_control` uses, and a condition watch's journal rows are withheld from them
-— and a ticker of backend events. The
+—, since slice 4, a Watches pane on the radio (`list_session_watches`, the
+`control_watches_for` read of each controller participant of the session, as
+`app_control watches` returns it; read on open and on resync, no watch event)
+and a ticker of backend events. The
 classic pages Relay does not redraw
 are hosted unchanged under `/relay/classic/*`; the webview tools report the
 same session id for a hosted session page as for `/sessions/<id>`, while

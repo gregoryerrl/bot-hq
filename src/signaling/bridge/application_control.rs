@@ -167,8 +167,6 @@ impl AppControlRequest {
     }
 }
 
-/// Whether a journal row may be shown to `actor`: every row but a
-/// condition's end, which only its owner sees.
 /// One FOR YOU row as `action_items` shows it (Relay's Day shows the same
 /// fields through `tauri_cmd::day`).
 fn action_item_json(r: &crate::storage::UserActionDoc) -> Value {
@@ -176,6 +174,8 @@ fn action_item_json(r: &crate::storage::UserActionDoc) -> Value {
         "updated_at": r.updated_at, "done": r.done, "first_line": r.first_line()})
 }
 
+/// Whether a journal row may be shown to `actor`: every row but a
+/// condition's end, which only its owner sees.
 pub(crate) fn condition_row_visible(event: &crate::storage::ControlEvent, actor: &ControlActor) -> bool {
     !event.session_id.starts_with(crate::storage::CONDITION_EVENT_PREFIX)
         || (crate::storage::condition_event_owner(event.ref_id.as_deref()) == Some(actor.participant_id)

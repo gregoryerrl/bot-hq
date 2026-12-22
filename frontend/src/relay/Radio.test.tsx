@@ -60,6 +60,29 @@ let messages: unknown[];
 let controllersFail = false;
 let docs: unknown[] = [];
 let dirty = 0;
+let watches: unknown[] = [];
+let watchesFail = false;
+const watch = (over: Record<string, unknown>) => ({
+  request_id: "w",
+  slug: "driver",
+  targets: null,
+  kinds: null,
+  wake: true,
+  cursor: 10,
+  pending_since: null,
+  pending_kind: null,
+  woke_at: null,
+  created_at: "2026-12-21T10:00:00Z",
+  updated_at: "2026-12-21T10:00:00Z",
+  condition: null,
+  condition_base: null,
+  every_secs: null,
+  deadline: null,
+  next_check_at: null,
+  probe_errors: 0,
+  ended: null,
+  ...over,
+});
 
 beforeEach(() => {
   handlers.clear();
@@ -71,6 +94,8 @@ beforeEach(() => {
   controllersFail = false;
   docs = [];
   dirty = 0;
+  watches = [];
+  watchesFail = false;
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -123,6 +148,9 @@ beforeEach(() => {
           : [];
       case "check_session_dirty":
         return { dirty_count: dirty };
+      case "list_session_watches":
+        if (watchesFail) throw { kind: "DbError", message: "unreadable" };
+        return a["sessionId"] === "s-drv" ? watches : [];
     }
     if (command.startsWith("list_")) return [];
     return null;
@@ -408,5 +436,55 @@ describe("the radio's Log and Control", () => {
     } finally {
       height.mockRestore();
     }
+  });
+});
+
+describe("the radio's Watches", () => {
+  const openWatches = async () => {
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Watches" }));
+  };
+
+  it("shows an event watch and a condition watch as stored", async () => {
+    watches = [
+      watch({ request_id: "cards", targets: ["s-1", "native:alpha"], kinds: ["decision_pending"], pending_since: 42, pending_kind: "decision_pending" }),
+      watch({
+        request_id: "ci",
+        condition: '{"kind":"ci_run","run_id":7}',
+        every_secs: 60,
+        deadline: "2026-12-22T06:00:00Z",
+        next_check_at: "2026-12-22T05:01:00Z",
+        probe_errors: 2,
+      }),
+    ];
+    await openWatches();
+    const events = within(await radio().findByRole("region", { name: "Watch cards" }));
+    expect(events.getByText(/Sessions: fix the parser #7, planner · alpha/)).toBeInTheDocument();
+    expect(events.getByText(/Kinds: decision_pending/)).toBeInTheDocument();
+    expect(events.getByText(/Pending since journal row 42 \(decision_pending\)/)).toBeInTheDocument();
+    const ci = within(radio().getByRole("region", { name: "Watch ci" }));
+    expect(ci.getByText(/Condition · ci_run · ci/)).toBeInTheDocument();
+    expect(ci.getByText('{"kind":"ci_run","run_id":7}')).toBeInTheDocument();
+    expect(ci.getByText(/Checked every 60 s/)).toBeInTheDocument();
+    expect(ci.getByText(/2 probe errors in a row/)).toBeInTheDocument();
+    expect(calls("list_session_watches")[0]).toEqual(["list_session_watches", { sessionId: "s-drv" }]);
+  });
+
+  it("says a Driver holds no watch", async () => {
+    await openWatches();
+    expect(await radio().findByText("This Driver holds no watch.")).toBeInTheDocument();
+  });
+
+  it("names a failed read rather than drawing no watches", async () => {
+    watchesFail = true;
+    await openWatches();
+    expect(await radio().findByRole("alert", {}, { timeout: 4000 })).toHaveTextContent("Could not read its watches");
+  });
+
+  it("shows an ended condition as ended", async () => {
+    watches = [watch({ request_id: "done", condition: '{"kind":"time","at":"x"}', ended: "met" })];
+    await openWatches();
+    expect(await radio().findByText(/Ended: met/)).toBeInTheDocument();
   });
 });

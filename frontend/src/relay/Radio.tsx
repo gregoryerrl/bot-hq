@@ -14,13 +14,14 @@ import { MOVE_LABEL, refLabel, type Move, type WorkItem } from "./model";
 import { Icon, Sprite } from "./Pixels";
 import { RadioChat } from "./RadioChat";
 import { RadioControl, RadioLog } from "./RadioControl";
+import { RadioWatches } from "./RadioWatches";
 import { RELAY_BASE } from "./shellSetting";
 import { stationCards, stationSessions, stations, uncovered, wakesLater, type Station } from "./stations";
 import { memberPath } from "./Tile";
 import { readState, useDesk, useSessionProjects } from "./useRelayData";
 
-type Pane = "chat" | "standing" | "cards" | "log" | "control";
-const PANES: Pane[] = ["chat", "standing", "cards", "log", "control"];
+type Pane = "chat" | "standing" | "cards" | "log" | "watches" | "control";
+const PANES: Pane[] = ["chat", "standing", "cards", "log", "watches", "control"];
 const MOVES: Move[] = ["yours", "watching", "parked"];
 const COUNT_LABEL: Record<Move, string> = { yours: "Yours", watching: "Watching", parked: "Parked" };
 
@@ -29,8 +30,8 @@ const projectName = (p: string | null | undefined) =>
 
 /**
  * The Driver radio: one station per open Driver session (the sessions that
- * hold application control), and the tuned one's Chat, Standing, Cards, Log
- * and Control.
+ * hold application control), and the tuned one's Chat, Standing, Cards, Log,
+ * Watches and Control.
  * A station says what its session's record says — a Pause, its halt as
  * declared (a provider limit's included, with its wake time), or its latest
  * line — so the user sees why a Driver is silent without opening it.
@@ -174,6 +175,7 @@ function Tuned({
     ["standing", "Standing"],
     ["cards", `Cards ${open.length}`],
     ["log", "Log"],
+    ["watches", "Watches"],
     ["control", "Control"],
   ];
   return (
@@ -193,6 +195,7 @@ function Tuned({
       {pane === "standing" && <Standing station={station} items={items} cards={cards} now={now} />}
       {pane === "cards" && <Cards cards={open} />}
       {pane === "log" && <RadioLog station={station} />}
+      {pane === "watches" && <RadioWatches station={station} />}
       {pane === "control" && <RadioControl station={station} />}
     </div>
   );

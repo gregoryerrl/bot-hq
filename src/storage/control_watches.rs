@@ -854,6 +854,19 @@ impl Storage {
         .await?)
     }
 
+    /// The participants of ONE open session that hold application control,
+    /// by the same snapshot rule as [`Self::controller_participants_open`]:
+    /// `(participant_id, slug)`, ordered by slug — whose watches Relay's
+    /// radio lists (slice 4).
+    pub async fn controller_participants_of(&self, session_id: &str) -> Result<Vec<(i64, String)>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT DISTINCT p.id, p.slug FROM {CONTROLLER_PARTICIPANTS} AND p.session_id = ? ORDER BY p.slug"
+        ))
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Open, dormant-or-not sessions whose armed watch holds a pending event
     /// of an attention kind whose wake was not delivered — the controllers a
     /// boot respawns so their wake can fire, as it respawns temporary halts
