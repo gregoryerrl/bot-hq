@@ -35,11 +35,11 @@ function mockBackend(settings: Record<string, string | null> = {}) {
   });
 }
 
-function renderSettings() {
+function renderSettings(entry = "/") {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[entry]}>
         <Settings />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -176,5 +176,25 @@ describe("Settings", () => {
         value: "1",
       }),
     );
+  });
+  it("has an Interface tab with the classic / Relay choice, and Policy no longer carries it", async () => {
+    mockBackend({ ui_shell: "classic" });
+    renderSettings();
+    fireEvent.click(screen.getByRole("tab", { name: /^interface$/i }));
+    const relay = await screen.findByRole("radio", { name: /^Relay/ });
+    expect(screen.getByRole("radio", { name: /^Classic/ })).toBeChecked();
+    fireEvent.click(relay);
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("set_app_setting", { key: "ui_shell", value: "relay" }),
+    );
+    await openPolicy();
+    expect(screen.getAllByRole("radio", { name: /^Relay/ })).toHaveLength(1);
+  });
+
+  it("opens the Interface tab from ?tab=interface", async () => {
+    mockBackend({ ui_shell: "relay" });
+    renderSettings("/?tab=interface");
+    expect(subtab(/^interface$/i)).toHaveAttribute("aria-selected", "true");
+    await waitFor(() => expect(screen.getByRole("radio", { name: /^Relay/ })).toBeChecked());
   });
 });

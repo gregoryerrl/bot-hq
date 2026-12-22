@@ -233,3 +233,24 @@ describe("the keyboard", () => {
     }
   });
 });
+
+describe("the hosted classic Settings", () => {
+  it("shows the same Interface tab inside Relay", async () => {
+    const { Settings } = await import("../app/Settings");
+    const router = createMemoryRouter(
+      [{ path: "relay/*", element: <RelayApp classicPages={[{ path: "settings", element: <Settings /> }]} /> }],
+      { initialEntries: ["/relay/classic/settings?tab=interface"] },
+    );
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+    const tab = await screen.findByRole("tab", { name: /^interface$/i });
+    expect(tab).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(await screen.findByRole("radio", { name: /^Relay/ }));
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("set_app_setting", { key: "ui_shell", value: "relay" }),
+    );
+  });
+});

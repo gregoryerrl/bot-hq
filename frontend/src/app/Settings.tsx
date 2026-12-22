@@ -45,6 +45,7 @@ type SettingsSubTab =
   | "claude"
   | "toolgate"
   | "policy"
+  | "interface"
   | "promptcodes"
   | "archive"
   | "updates"
@@ -67,6 +68,7 @@ const SUBTABS: readonly SettingsSubTab[] = [
   "claude",
   "toolgate",
   "policy",
+  "interface",
   "promptcodes",
   "archive",
   "updates",
@@ -136,6 +138,13 @@ export function Settings() {
           onClick={() => select("policy")}
         >
           Policy
+        </SubTabButton>
+        <SubTabButton
+          active={tab === "interface"}
+          controls="settings-tab-interface"
+          onClick={() => select("interface")}
+        >
+          Interface
         </SubTabButton>
         <SubTabButton
           active={tab === "promptcodes"}
@@ -210,6 +219,13 @@ export function Settings() {
           {visited.has("policy") && <GlobalPolicyPanel />}
         </div>
         <div
+          id="settings-tab-interface"
+          role="tabpanel"
+          className={cn("h-full", tab !== "interface" && "hidden")}
+        >
+          {visited.has("interface") && <InterfacePanel />}
+        </div>
+        <div
           id="settings-tab-promptcodes"
           role="tabpanel"
           className={cn("h-full", tab !== "promptcodes" && "hidden")}
@@ -246,6 +262,16 @@ export function Settings() {
         </div>
       </div>
     </div>
+  );
+}
+
+/** Which interface the window shows — classic or Relay — on a tab of its own
+ *  (it sat at the foot of Policy, where it was not found). */
+function InterfacePanel() {
+  return (
+    <SettingsPage>
+      <ShellChoice />
+    </SettingsPage>
   );
 }
 
@@ -321,7 +347,6 @@ function GlobalPolicyPanel() {
         </p>
       )}
       <SessionDefaults />
-      <ShellChoice />
     </SettingsPage>
   );
 }

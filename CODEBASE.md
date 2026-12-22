@@ -1061,7 +1061,7 @@ hosted, unchanged, under `/relay/classic`.
 | `frontend/src/relay/relayRoutes.tsx` | `appRoutes(classic)`: the gate over the classic table and `/relay/*`, where `RelayApp` is loaded LAZILY inside the error boundary (a Relay module that fails to load cannot stop the classic shell) | S |
 | `frontend/src/relay/RelayErrorBoundary.tsx` | rollback layer 2(b): a plain, dependency-free "Back to the classic UI" when anything in Relay throws | S |
 | `frontend/src/relay/RelayApp.tsx` | Relay's frame and its page routes (default export, the lazy chunk; the hosted classic pages under `classic`); `useBackToClassic` (rollback layer 2(a)); the page-wide key listener (`keys.ts`; J/K step focus through `[data-rl-item]`) | M |
-| `frontend/src/relay/ShellChoice.tsx` | the classic Settings page's one Relay control (Interface: Classic / Relay) | S |
+| `frontend/src/relay/ShellChoice.tsx` | the classic Settings page's one Relay control (Interface: Classic / Relay), on Settings' own Interface tab (`?tab=interface`; hosted under Relay the same) | S |
 | `frontend/src/relay/relay.css` | Relay's look, loaded only with the lazy chunk: the design's dark palette on the `.relay` rule, every rule scoped `.relay … .rl-*` (a hosted classic page keeps its own look), system fonts, no `url()` — `relayCss.test.ts` pins all of that | M |
 | `frontend/src/relay/relayCss.ts` | the small CSS rule reader `relayCss.test.ts` checks `relay.css` with (as `lib/fonts.ts` serves `fonts.test.ts`) | S |
 | `frontend/src/relay/pixelArt.ts` | the valley and the radio sprites as pure, seeded shape data (same-colour cells folded into one path; paints are `var(--…)`), `projectTone` | S |
