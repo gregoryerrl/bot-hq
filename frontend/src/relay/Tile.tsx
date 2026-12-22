@@ -9,7 +9,7 @@ import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 export function memberPath(m: Member): string {
   return m.kind === "session"
     ? `${HOSTED_BASE}/sessions/${encodeURIComponent(m.id)}`
-    : `${HOSTED_BASE}/projects/${encodeURIComponent(m.project)}/tasks/${m.number}`;
+    : `${HOSTED_BASE}/projects/${encodeURIComponent(m.project)}/tasks/${m.id}`;
 }
 
 const memberName = (m: Member) =>

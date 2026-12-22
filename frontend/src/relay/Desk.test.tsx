@@ -74,8 +74,8 @@ beforeEach(() => {
           ? {
               project: { project: "alpha" },
               tasks: [
-                { number: 3, title: "#7 in the planner", status: "running", hold: false, archived_at: null, run: { sight: "working", asking: null, last_line: null } },
-                { number: 4, title: "an idea", status: "idea", hold: false, archived_at: null, run: null },
+                { id: 30, number: 3, title: "#7 in the planner", status: "running", hold: false, archived_at: null, run: { sight: "working", asking: null, last_line: null } },
+                { id: 40, number: 4, title: "an idea", status: "idea", hold: false, archived_at: null, run: null },
               ],
             }
           : null;
@@ -96,7 +96,19 @@ beforeEach(() => {
 
 function renderDesk() {
   const router = createMemoryRouter(
-    [{ path: "relay/*", element: <RelayApp classicPages={[{ path: "sessions/:id", element: <p>a hosted session</p> }]} /> }],
+    [
+      {
+        path: "relay/*",
+        element: (
+          <RelayApp
+            classicPages={[
+              { path: "sessions/:id", element: <p>a hosted session</p> },
+              { path: "projects/:project/tasks/:task", element: <p>a hosted task</p> },
+            ]}
+          />
+        ),
+      },
+    ],
     { initialEntries: ["/relay"] },
   );
   render(
@@ -121,6 +133,13 @@ describe("the Desk", () => {
     expect(within(tile).getAllByRole("button", { name: "Session" })).toHaveLength(2);
     // The idea without a run is not on the Desk.
     expect(screen.queryByText("an idea")).toBeNull();
+  });
+
+  it("opens a task's classic page by the task's id, which the route takes, not its number", async () => {
+    const router = renderDesk();
+    const tile = await screen.findByRole("article", { name: "fix the parser #7" });
+    fireEvent.click(await within(tile).findByRole("button", { name: "Task 3" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/classic/projects/alpha/tasks/30"));
   });
 
   it("counts the Driver's own card beside the headline, never in it, and keeps the Driver off the Desk", async () => {

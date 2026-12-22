@@ -65,6 +65,8 @@ export type Member =
   | {
       kind: "task";
       project: string;
+      /** The task's id — what the classic task page's route takes. */
+      id: number;
       number: number;
       title: string;
       move: Move;
@@ -113,7 +115,7 @@ export const onDesk = (t: TaskView) => !t.archived_at && !!t.run && (t.status ==
 
 /** A task's move: its run asking its user, then a hold, then its last line. */
 export function taskMember(project: string, t: TaskView): Member {
-  const base = { kind: "task" as const, project, number: t.number, title: t.title, held: t.hold };
+  const base = { kind: "task" as const, project, id: t.id, number: t.number, title: t.title, held: t.hold };
   const asked = askingWords(t.run?.asking ?? null);
   if (asked.length > 0) return { ...base, move: "yours", reason: `asks: ${asked[0].question}` };
   if (t.hold) return { ...base, move: "parked", reason: "held" };
