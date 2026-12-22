@@ -564,3 +564,8 @@
 .relay .rl-evdetail { flex-basis: 100%; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 var(--mono); color: var(--text); margin: 2px 0 0; }
 .relay .rl-drivers > li { padding: 9px 12px; border-radius: 9px; background: var(--surf); border: 1px solid var(--line); }
 .relay .rl-drivers a { color: var(--grape); }
+
+/* Records: focus.md scopes and their ⛔ lines, as written. */
+.relay .rl-scopes > li { padding: 7px 12px; border-radius: 9px; background: var(--surf); border: 1px solid var(--line); }
+.relay .rl-scopes b { color: var(--ink); }
+.relay .rl-records .rl-note a { color: var(--grape); }

@@ -53,6 +53,10 @@ export function TopBar({
           <Icon name="day" />
           Day
         </NavLink>
+        <NavLink to={`${RELAY_BASE}/records`} className="rl-nav">
+          <Icon name="records" />
+          Records
+        </NavLink>
       </nav>
       {/* The classic pages Relay does not redraw yet, hosted unchanged. */}
       <nav aria-label="Classic pages" className="rl-hostednav">
