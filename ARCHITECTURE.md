@@ -896,7 +896,8 @@ the classic page's own; opening it respawns nothing) and a ticker of backend
 events. The
 classic pages Relay does not redraw
 are hosted unchanged under `/relay/classic/*`; the webview tools report the
-same session id for a hosted session page as for `/sessions/<id>`, while
+same session id for a hosted session page and for Relay's own session page as
+for `/sessions/<id>`, while
 `expected_route` still compares the literal path. Rollback has three layers: the classic
 shell is untouched behind `ui_shell = classic`; the way back does not need
 Relay to render (Relay's own "Back to the classic UI" and Ctrl+Shift+K, an
@@ -1488,7 +1489,7 @@ and executed byte-identical by the frontend's jsdom fixture
 action is an arrow function that validates EVERYTHING before any effect — the
 lease generation and deadline it was admitted under, `expected_route` (a
 path-segment prefix of `location.pathname`: `/sessions/s1` never matches
-`/sessions/s10`), `expected_session_id` (the exact `/sessions/<id>` segment, also under the Relay shell's `/relay/classic` prefix; the route check stays literal),
+`/sessions/s10`), `expected_session_id` (the exact `/sessions/<id>` segment, also under the Relay shell's `/relay/classic` prefix and on Relay's own `/relay/sessions/<id>`; the route check stays literal),
 then the selector (`invalid_selector`, `no_match`; `webview_press_key` with a
 selector that misses no longer falls back to the focused element), and the
 element's state before touching it (`disabled`, `readonly`, `not_clickable`,

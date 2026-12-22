@@ -7,8 +7,9 @@
 //   (`/sessions/s1` matches `/sessions/s1` and `/sessions/s1/x`, never
 //   `/sessions/s10`). `args.expected_session_id`: the exact `/sessions/<id>`
 //   segment — also under the Relay shell's hosting prefix `/relay/classic`,
-//   where the same classic session page is shown (the route check stays
-//   literal: an expected route names the prefix it expects). `args.lease`: `{gen, until_ms}` as admitted by the host — `gen`
+//   where the same classic session page is shown, and on Relay's own session
+//   page `/relay/sessions/<id>` (the route check stays literal: an expected
+//   route names the prefix it expects). `args.lease`: `{gen, until_ms}` as admitted by the host — `gen`
 //   must still equal the generation the host mirrored into
 //   `window.__bhq_lease_gen` (0 when nothing was ever mirrored), and, for a
 //   lease HOLDER (`until_ms` non-null), the wall clock (`Date.now()`, Unix
@@ -16,7 +17,7 @@
 //   the deadline at the moment of actuation.
 ((args) => {
   const route = location.pathname;
-  const m = /^(?:\/relay\/classic)?\/sessions\/([^/]+)/.exec(route);
+  const m = /^(?:\/relay(?:\/classic)?)?\/sessions\/([^/]+)/.exec(route);
   const session_id = m ? decodeURIComponent(m[1]) : null;
   const base = { route, session_id };
   const refuse = (reason, detail) =>

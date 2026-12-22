@@ -57,7 +57,7 @@ describe("route and session guards", () => {
     expect(run("click", { selector: "#b", expected_session_id: "s-abc" })).toMatchObject({ reason: "session", session_id: null, route: "/settings" });
   });
 
-  it("reads the session of a classic session page the Relay shell hosts, keeping the route literal", () => {
+  it("reads the session of a session page in Relay, hosted or its own, keeping the route literal", () => {
     document.body.innerHTML = `<button id="b">go</button>`;
     const clicks = vi.fn();
     document.getElementById("b")!.addEventListener("click", clicks);
@@ -68,10 +68,19 @@ describe("route and session guards", () => {
     expect(run("click", { selector: "#b", expected_route: "/sessions/s-abc" })).toMatchObject({ reason: "route", session_id: "s-abc" });
     expect(run("click", { selector: "#b", expected_route: "/relay/classic/sessions/s-abc" })).toMatchObject({ outcome: "done" });
     expect(clicks).toHaveBeenCalledTimes(2);
-    // Only that exact prefix: no other Relay path names a session.
+    // Relay's own session page names its session too; the route stays literal.
     go("/relay/sessions/s-abc");
-    expect(run("click", { selector: "#b", expected_session_id: "s-abc" })).toMatchObject({ reason: "session", session_id: null });
+    expect(run("click", { selector: "#b", expected_session_id: "s-abc" })).toMatchObject({ outcome: "done", session_id: "s-abc" });
+    expect(run("click", { selector: "#b", expected_session_id: "s-ab" })).toMatchObject({ reason: "session", session_id: "s-abc" });
+    expect(run("click", { selector: "#b", expected_route: "/relay/classic/sessions/s-abc" })).toMatchObject({ reason: "route" });
+    expect(run("click", { selector: "#b", expected_route: "/relay/sessions/s-abc" })).toMatchObject({ outcome: "done" });
+    expect(clicks).toHaveBeenCalledTimes(4);
+    // Only those exact prefixes: no other path names a session.
+    go("/relay/queue/sessions/s-abc");
+    expect(run("context", {})).toMatchObject({ session_id: null });
     go("/x/relay/classic/sessions/s-abc");
+    expect(run("context", {})).toMatchObject({ session_id: null });
+    go("/x/relay/sessions/s-abc");
     expect(run("context", {})).toMatchObject({ session_id: null });
   });
 });
@@ -248,5 +257,7 @@ describe("context", () => {
     expect(run("context", {})).toEqual({ outcome: "done", ok: true, matched: true, route: "/sessions/s-xyz/docs", session_id: "s-xyz", lease_gen: 0 });
     go("/relay/classic/sessions/s-xyz");
     expect(run("context", {})).toMatchObject({ route: "/relay/classic/sessions/s-xyz", session_id: "s-xyz" });
+    go("/relay/sessions/s-xyz");
+    expect(run("context", {})).toMatchObject({ route: "/relay/sessions/s-xyz", session_id: "s-xyz" });
   });
 });

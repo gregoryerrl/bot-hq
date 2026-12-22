@@ -1134,13 +1134,13 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "webview_click",
-            description: "Click the first DOM element matching the CSS selector in the bot-hq webview, after every guard passed INSIDE the window: the lease generation and deadline you were admitted under, `expected_route` (a path-segment prefix of `location.pathname` — `/sessions/s1` matches `/sessions/s1` and `/sessions/s1/x`, never `/sessions/s10`), `expected_session_id` (the exact `/sessions/<id>` segment, also under the Relay shell's `/relay/classic` prefix), then the selector. Returns `{outcome: done|refused|unknown, ok, matched, route, session_id, reason?, detail?}`: `refused` with reason `route` / `session` / `no_match` / `invalid_selector` / `disabled` / `not_clickable` (no click() — an SVG) / `leased` / `lease_lost` / `lease_expired` / `stale_credential` / `unauthenticated` / `no_webview` means NOTHING ran (a `lease_lost` whose `detail.recovery` says the window had been reloaded is retried after the host republished the generation); `unknown` with reason `timeout` (no answer in 3 s), `exception` (the script threw) or `malformed_result` (the window answered with no outcome) means the click MAY HAVE RUN or may still run — read the state (webview_screenshot) before repeating it. `done` means the click was dispatched, not that the app did what you expect. Always pass `expected_route` or `expected_session_id` when the action belongs to one session: the window is shared with the user and other agents and may show something else by the time you act. Examples: `a[href=\"/sessions/abc\"]`, `button[title^=\"Capture\"]`, `[data-testid=foo]`.",
+            description: "Click the first DOM element matching the CSS selector in the bot-hq webview, after every guard passed INSIDE the window: the lease generation and deadline you were admitted under, `expected_route` (a path-segment prefix of `location.pathname` — `/sessions/s1` matches `/sessions/s1` and `/sessions/s1/x`, never `/sessions/s10`), `expected_session_id` (the exact `/sessions/<id>` segment, also under the Relay shell's `/relay/classic` prefix and on Relay's own `/relay/sessions/<id>`), then the selector. Returns `{outcome: done|refused|unknown, ok, matched, route, session_id, reason?, detail?}`: `refused` with reason `route` / `session` / `no_match` / `invalid_selector` / `disabled` / `not_clickable` (no click() — an SVG) / `leased` / `lease_lost` / `lease_expired` / `stale_credential` / `unauthenticated` / `no_webview` means NOTHING ran (a `lease_lost` whose `detail.recovery` says the window had been reloaded is retried after the host republished the generation); `unknown` with reason `timeout` (no answer in 3 s), `exception` (the script threw) or `malformed_result` (the window answered with no outcome) means the click MAY HAVE RUN or may still run — read the state (webview_screenshot) before repeating it. `done` means the click was dispatched, not that the app did what you expect. Always pass `expected_route` or `expected_session_id` when the action belongs to one session: the window is shared with the user and other agents and may show something else by the time you act. Examples: `a[href=\"/sessions/abc\"]`, `button[title^=\"Capture\"]`, `[data-testid=foo]`.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "selector": { "type": "string", "description": "CSS selector for the target element." },
                     "expected_route": { "type": "string", "description": "Refuse unless location.pathname is this path or below it (segment boundary)." },
-                    "expected_session_id": { "type": "string", "description": "Refuse unless the window shows /sessions/<this id> (or /relay/classic/sessions/<this id>, the Relay shell hosting it)." }
+                    "expected_session_id": { "type": "string", "description": "Refuse unless the window shows /sessions/<this id> (or /relay/classic/sessions/<this id>, the Relay shell hosting it, or /relay/sessions/<this id>, Relay's own session page)." }
                 },
                 "required": ["selector"]
             }),
@@ -1154,7 +1154,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     "selector": { "type": "string", "description": "CSS selector for an input, textarea, select or checkbox." },
                     "text": { "type": "string", "description": "Text to set; an option's value or label for a select; true/false for a checkbox." },
                     "expected_route": { "type": "string", "description": "Refuse unless location.pathname is this path or below it (segment boundary)." },
-                    "expected_session_id": { "type": "string", "description": "Refuse unless the window shows /sessions/<this id> (or /relay/classic/sessions/<this id>, the Relay shell hosting it)." }
+                    "expected_session_id": { "type": "string", "description": "Refuse unless the window shows /sessions/<this id> (or /relay/classic/sessions/<this id>, the Relay shell hosting it, or /relay/sessions/<this id>, Relay's own session page)." }
                 },
                 "required": ["selector", "text"]
             }),
@@ -1168,7 +1168,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     "selector": { "type": "string", "description": "Optional CSS selector. Omit for window scroll." },
                     "y": { "type": "integer", "description": "Destination in pixels." },
                     "expected_route": { "type": "string", "description": "Refuse unless location.pathname is this path or below it (segment boundary)." },
-                    "expected_session_id": { "type": "string", "description": "Refuse unless the window shows /sessions/<this id> (or /relay/classic/sessions/<this id>, the Relay shell hosting it)." }
+                    "expected_session_id": { "type": "string", "description": "Refuse unless the window shows /sessions/<this id> (or /relay/classic/sessions/<this id>, the Relay shell hosting it, or /relay/sessions/<this id>, Relay's own session page)." }
                 },
                 "required": ["y"]
             }),
@@ -1182,7 +1182,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     "key": { "type": "string", "description": "DOM key name." },
                     "selector": { "type": "string", "description": "Optional CSS selector for the target element; without it the active element is the target." },
                     "expected_route": { "type": "string", "description": "Refuse unless location.pathname is this path or below it (segment boundary)." },
-                    "expected_session_id": { "type": "string", "description": "Refuse unless the window shows /sessions/<this id> (or /relay/classic/sessions/<this id>, the Relay shell hosting it)." }
+                    "expected_session_id": { "type": "string", "description": "Refuse unless the window shows /sessions/<this id> (or /relay/classic/sessions/<this id>, the Relay shell hosting it, or /relay/sessions/<this id>, Relay's own session page)." }
                 },
                 "required": ["key"]
             }),
