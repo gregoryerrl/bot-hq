@@ -476,10 +476,14 @@ describe("the radio's Watches", () => {
     expect(await radio().findByText("This Driver holds no watch.")).toBeInTheDocument();
   });
 
-  it("names a failed read rather than drawing no watches", async () => {
+  it("names a failed read and reads again on request", async () => {
     watchesFail = true;
     await openWatches();
     expect(await radio().findByRole("alert", {}, { timeout: 4000 })).toHaveTextContent("Could not read its watches");
+    watchesFail = false;
+    watches = [watch({ request_id: "back" })];
+    fireEvent.click(radio().getByRole("button", { name: "Read again" }));
+    expect(await radio().findByRole("region", { name: "Watch back" })).toBeInTheDocument();
   });
 
   it("shows an ended condition as ended", async () => {

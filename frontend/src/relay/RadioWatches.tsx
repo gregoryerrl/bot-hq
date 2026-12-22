@@ -37,9 +37,14 @@ export function RadioWatches({ station }: { station: Station }) {
   if (read.isPending) return <p className="rl-empty">Reading its watches…</p>;
   if (read.isError)
     return (
-      <p className="rl-alert" role="alert">
-        Could not read its watches: {errorMessage(read.error)}
-      </p>
+      <div className="rl-rscroll">
+        <p className="rl-alert" role="alert">
+          Could not read its watches: {errorMessage(read.error)}
+        </p>
+        <button type="button" className="rl-soft" onClick={() => void refetch()} disabled={read.isFetching}>
+          {read.isFetching ? "Reading…" : "Read again"}
+        </button>
+      </div>
     );
   const watches = read.data ?? [];
   return (
