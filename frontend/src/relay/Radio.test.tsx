@@ -389,4 +389,24 @@ describe("the radio's Log and Control", () => {
     await waitFor(() => expect(within(ctx).getByText(/no reading yet/)).toBeInTheDocument());
     expect(within(ctx).queryByText(/EYES/)).not.toBeInTheDocument();
   });
+
+  it("opens a long log at its newest end, and leaves the user's scroll be on a refresh", async () => {
+    docs = [doc("driver-log", "oldest\n…\nnewest")];
+    const height = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(5000);
+    try {
+      renderRelay();
+      await radio().findByRole("region", { name: "Driver of alpha" });
+      fireEvent.click(radio().getByRole("tab", { name: "Log" }));
+      await radio().findByRole("region", { name: "driver-log" });
+      const pane = radio().getByTestId("radio-log");
+      expect(pane.scrollTop).toBe(5000);
+      pane.scrollTop = 120;
+      docs = [doc("driver-log", "oldest\n…\nnewest\nnewer still")];
+      act(() => fire("session:doc_changed", { session_id: "s-drv" }));
+      await waitFor(() => expect(radio().getByRole("region", { name: "driver-log" })).toHaveTextContent("newer still"));
+      expect(pane.scrollTop).toBe(120);
+    } finally {
+      height.mockRestore();
+    }
+  });
 });

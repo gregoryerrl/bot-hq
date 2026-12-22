@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ContextMeter } from "../components/ContextMeter";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
@@ -36,12 +36,23 @@ function DocBody({ doc }: { doc: SessionDocumentView }) {
   );
 }
 
-/** The tuned Driver's log: its `driver-log` document, as it stands. */
+/** The tuned Driver's log: its `driver-log` document, as it stands, opened
+ *  at its newest end — Drivers write newest last, and a log runs to megabytes.
+ *  Only the opening is placed: a later refresh leaves the user's scroll be. */
 export function RadioLog({ station }: { station: Station }) {
   const docs = useDocs(station.sessionId);
   const log = docs.data?.find((d) => d.slug === DRIVER_LOG_SLUG);
+  const pane = useRef<HTMLDivElement>(null);
+  const placed = useRef<string | null>(null);
+  const hasLog = log !== undefined;
+  useLayoutEffect(() => {
+    const el = pane.current;
+    if (!el || !hasLog || placed.current === station.sessionId) return;
+    placed.current = station.sessionId;
+    el.scrollTop = el.scrollHeight;
+  }, [hasLog, station.sessionId]);
   return (
-    <div className="rl-rscroll">
+    <div className="rl-rscroll" ref={pane} data-testid="radio-log">
       {docs.isError && (
         <p role="alert" className="rl-alert">
           Could not read this Driver's documents.
