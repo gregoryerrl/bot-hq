@@ -1,24 +1,26 @@
 import type { OpenSessionHalt, SessionInfo } from "../lib/bindings";
 import type { SessionRuntime } from "../stores/runtime";
-import type { SessionActivity } from "../stores/activity";
-import { worstHealth } from "../stores/health";
-
-type SessionHealth = Parameters<typeof worstHealth>[0];
+import { wakesLater } from "./stations";
 
 /**
  * Relay's Agents page: every open session in one state, the first that
- * applies, from what the backend and the classic shell's live stores say —
- * nothing guessed:
+ * applies, from the backend's own records — nothing guessed. The runtime
+ * snapshot (`get_session_runtime`) is the one source for activity and
+ * health: the Agents page re-reads it on every live activity or health event
+ * and on a timer, so a missed event cannot pin an old state (EYES, ae9a49bb).
+ * A halt is the recorded one (`list_session_halts`), with or without a
+ * runtime, and its wake time is weighed as the radio weighs it (`wakesLater`).
  *
- * 1. `dead` — a participant's runtime reads dead (the live health store, or
- *    the runtime read's slot health);
+ * 1. `dead` — a participant's runtime reads dead;
  * 2. `paused` — the session is paused;
  * 3. `busy` — a turn runs (or is being cancelled);
- * 4. `awaiting` — an ordinary halt is recorded, or the backend says the
- *    session awaits the user and no temporary halt explains it;
+ * 4. `awaiting` — an ordinary halt, or a temporary one whose wake time has
+ *    passed, or the backend says the session awaits the user — with or
+ *    without a runtime;
  * 5. `dormant` — `get_session_runtime` does not list it: no runtime (the
- *    backend lists the live sessions and the ones stored paused);
- * 6. `idle` — the rest. A temporary halt is idle with its wake time.
+ *    backend lists the live sessions and the ones stored paused); a
+ *    temporary halt still ahead keeps its wake time on the row;
+ * 6. `idle` — the rest; a temporary halt still ahead shows its wake time.
  */
 export type AgentState = "dead" | "paused" | "busy" | "awaiting" | "dormant" | "idle";
 
@@ -53,12 +55,9 @@ export interface AgentInputs {
   sessions: SessionInfo[];
   /** `get_session_runtime`'s rows: the sessions that have a runtime. */
   runtime: SessionRuntime[];
-  /** The live activity store (`session:activity`), newer than the read. */
-  activity: Record<string, SessionActivity | undefined>;
-  pauseDetail: Record<string, string | undefined>;
-  health: Record<string, SessionHealth | undefined>;
   halts: OpenSessionHalt[];
   drivers: Set<string>;
+  now: number;
   /** Words for a wake time (`wakesLabel` against now). */
   wakes: (iso: string) => string;
 }
@@ -69,19 +68,24 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   const halt = input.halts.find((h) => h.session_id === session.id);
   const driver = input.drivers.has(session.id);
   const make = (state: AgentState, note: string | null = null): AgentRow => ({ session, state, note, driver });
-  if (!row) return make("dormant", "no runtime; a message starts it");
-  const activity = input.activity[session.id] ?? (row.activity as SessionActivity);
-  const slotDead = row.slot0_health === "dead" || row.slot1_health === "dead";
-  if (worstHealth(input.health[session.id]) === "dead" || slotDead) return make("dead", "a participant's runtime is dead");
-  if (activity === "paused") {
-    const detail = input.pauseDetail[session.id] ?? row.pause_detail ?? null;
+  const ahead = halt !== undefined && wakesLater(halt, input.now);
+  const noRuntime = row ? "" : "; no runtime";
+  if (row && (row.slot0_health === "dead" || row.slot1_health === "dead")) return make("dead", "a participant's runtime is dead");
+  if (row?.activity === "paused") {
+    const detail = row.pause_detail;
     return make("paused", detail ? (PAUSE_DETAIL_WORDS[detail] ?? detail) : null);
   }
-  if (activity === "busy" || activity === "cancelling") return make("busy", activity === "cancelling" ? "its turn is being cancelled" : null);
-  if (halt && !halt.wake_at) return make("awaiting", "halted — your move");
-  if (activity === "awaiting_user" && !halt?.wake_at) return make("awaiting", null);
-  if (halt?.wake_at) return make("idle", `halted · ${input.wakes(halt.wake_at)}`);
-  return make("idle");
+  if (row?.activity === "busy" || row?.activity === "cancelling") {
+    return make("busy", row.activity === "cancelling" ? "its turn is being cancelled" : null);
+  }
+  if (halt && !ahead) {
+    const overdue = halt.wake_at ? " (its wake time has passed)" : "";
+    return make("awaiting", `halted — your move${overdue}${noRuntime}`);
+  }
+  if (row?.activity === "awaiting_user" && !ahead) return make("awaiting", null);
+  const wakes = ahead ? `halted · ${input.wakes(halt!.wake_at!)}` : null;
+  if (!row) return make("dormant", wakes ? `${wakes}; no runtime` : "no runtime; a message starts it");
+  return make("idle", wakes);
 }
 
 /** Every open session's row, grouped in {@link AGENT_STATE_ORDER}; within a

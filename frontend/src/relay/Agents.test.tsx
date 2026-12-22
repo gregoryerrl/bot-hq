@@ -1,10 +1,11 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import RelayApp from "./RelayApp";
+import { useActivityStore } from "../stores/activity";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -37,9 +38,12 @@ const live = (session_id: string, activity: string, pause_detail: string | null 
 });
 
 let runtimeFails = false;
+let busyDone = false;
 
 beforeEach(() => {
   runtimeFails = false;
+  busyDone = false;
+  useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -54,7 +58,7 @@ beforeEach(() => {
         ];
       case "get_session_runtime":
         if (runtimeFails) throw { kind: "DbError", message: "unreadable" };
-        return [live("s-drv", "idle"), live("s-busy", "busy"), live("s-halt", "idle"), live("s-rest", "paused", "at_rest")];
+        return [live("s-drv", "idle"), live("s-busy", busyDone ? "idle" : "busy"), live("s-halt", "idle"), live("s-rest", "paused", "at_rest")];
       case "list_session_halts":
         return [{ session_id: "s-halt", declared_by: "hands", reason: "pick one", declared_at: "2026-12-21T10:00:00Z", wake_at: null }];
       case "list_controller_sessions":
@@ -157,5 +161,17 @@ describe("Agents", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/relay/classic"));
     expect(router.state.location.search).toBe("?new=1");
     expect(await screen.findByText("the hosted dashboard ?new=1")).toBeInTheDocument();
+  });
+
+  it("takes the state from the runtime snapshot, re-read on a live event, never from an older store entry", async () => {
+    renderAgents();
+    const group = async (name: string) => within(await main().findByRole("region", { name }));
+    expect((await group("Busy")).getByText("fix the parser")).toBeInTheDocument();
+    // An event (here, one that says something stale) makes Agents re-read; the
+    // fresh snapshot says the turn ended, and that is what is shown.
+    busyDone = true;
+    act(() => useActivityStore.getState().setActivity("s-busy", "busy"));
+    await waitFor(() => expect(main().queryByRole("region", { name: "Busy" })).not.toBeInTheDocument());
+    expect((await group("Idle")).getByText("fix the parser")).toBeInTheDocument();
   });
 });

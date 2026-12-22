@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { wakesLabel } from "../lib/attention";
@@ -10,8 +11,9 @@ import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
 import { HOSTED_BASE } from "./shellSetting";
 import { readState, useBatchRefresh, useControllers, useNativeBoards, useNeeds } from "./useRelayData";
 
-/** How often Relay re-reads which sessions have a runtime: a runtime that
- *  stops sends no event Relay listens for. */
+/** How often Relay re-reads the runtime snapshot besides on every live
+ *  activity or health event: a runtime that stops, or an event that was
+ *  missed, sends nothing else. */
 export const RUNTIME_REFRESH_MS = 15_000;
 
 const sessionPath = (id: string) => `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`;
@@ -25,9 +27,15 @@ const taskPath = (project: string, task: TaskView) =>
 export function Agents() {
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const runtimeRead = useTauriQuery<SessionRuntime[]>("get_session_runtime", {}, { refetchInterval: RUNTIME_REFRESH_MS });
+  // The snapshot is the one source of state; a live activity, Pause or
+  // health event only says when to re-read it (EYES, ae9a49bb).
   const activity = useActivityStore((s) => s.bySession);
   const pauseDetail = useActivityStore((s) => s.pauseDetailBySession);
   const health = useHealthStore((s) => s.bySession);
+  const refetchRuntime = runtimeRead.refetch;
+  useEffect(() => {
+    void refetchRuntime();
+  }, [activity, pauseDetail, health, refetchRuntime]);
   const needs = useNeeds();
   const { controllers, read: controllerRead } = useControllers();
   const native = useNativeBoards();
@@ -45,10 +53,8 @@ export function Agents() {
       ? agentGroups({
           sessions: sessionRead.data ?? [],
           runtime: runtimeRead.data ?? [],
-          activity,
-          pauseDetail,
-          health,
           halts: needs.halts,
+          now: needs.now,
           drivers: new Set(controllers.map((c) => c.session_id)),
           wakes: (iso) => wakesLabel(iso, needs.now),
         })

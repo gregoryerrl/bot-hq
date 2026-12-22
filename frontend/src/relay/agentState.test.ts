@@ -17,14 +17,13 @@ const live = (session_id: string, activity: string, extra: Partial<SessionRuntim
   attention: null,
   ...extra,
 });
+const NOW = Date.parse("2026-12-21T12:00:00Z");
 const inputs = (over: Partial<AgentInputs> = {}): AgentInputs => ({
   sessions: [],
   runtime: [],
-  activity: {},
-  pauseDetail: {},
-  health: {},
   halts: [],
   drivers: new Set(),
+  now: NOW,
   wakes: (iso) => `wakes ${iso.slice(11, 16)}`,
   ...over,
 });
@@ -35,38 +34,53 @@ const halt = (session_id: string, wake_at: string | null = null) => ({
   declared_at: "2026-12-21T10:00:00Z",
   wake_at,
 });
+const LATER = "2026-12-21T12:30:00Z";
+const EARLIER = "2026-12-21T11:30:00Z";
 
 describe("agentRow", () => {
   it("reads a session the runtime read does not list as dormant", () => {
     expect(agentRow(session("a"), inputs()).state).toBe("dormant");
   });
 
-  it("puts a dead runtime first, from the live store or the read's slot health", () => {
-    const s = session("a");
-    expect(agentRow(s, inputs({ runtime: [live("a", "busy")], health: { a: { hands: "dead" } } })).state).toBe("dead");
-    expect(agentRow(s, inputs({ runtime: [live("a", "paused", { slot1_health: "dead" })] })).state).toBe("dead");
+  it("reads a dead runtime from the snapshot's slot health", () => {
+    expect(agentRow(session("a"), inputs({ runtime: [live("a", "paused", { slot1_health: "dead" })] })).state).toBe("dead");
   });
 
-  it("says how a Pause stands, from the live store before the read", () => {
-    const s = session("a");
-    const row = agentRow(s, inputs({ runtime: [live("a", "paused", { pause_detail: "at_rest" })], pauseDetail: { a: "turn_in_flight" } }));
+  it("says how a Pause stands", () => {
+    const row = agentRow(session("a"), inputs({ runtime: [live("a", "paused", { pause_detail: "turn_in_flight" })] }));
     expect(row).toMatchObject({ state: "paused", note: "a turn is still stopping" });
   });
 
-  it("prefers the live activity over the read", () => {
-    const s = session("a");
-    expect(agentRow(s, inputs({ runtime: [live("a", "idle")], activity: { a: "busy" } })).state).toBe("busy");
-    expect(agentRow(s, inputs({ runtime: [live("a", "idle")], activity: { a: "cancelling" } })).note).toBe("its turn is being cancelled");
+  it("takes the activity from the snapshot only, so a fresh idle read wins over any older busy", () => {
+    expect(agentRow(session("a"), inputs({ runtime: [live("a", "idle")] })).state).toBe("idle");
+    expect(agentRow(session("a"), inputs({ runtime: [live("a", "cancelling")] })).note).toBe("its turn is being cancelled");
   });
 
-  it("awaits the user on an ordinary halt, and keeps a temporary halt idle with its wake time", () => {
+  it("awaits the user on an ordinary halt and keeps a temporary halt ahead idle with its wake time", () => {
     const s = session("a");
     expect(agentRow(s, inputs({ runtime: [live("a", "idle")], halts: [halt("a")] }))).toMatchObject({ state: "awaiting", note: "halted — your move" });
-    expect(agentRow(s, inputs({ runtime: [live("a", "awaiting_user")], halts: [halt("a", "2026-12-21T12:30:00Z")] }))).toMatchObject({
+    expect(agentRow(s, inputs({ runtime: [live("a", "awaiting_user")], halts: [halt("a", LATER)] }))).toMatchObject({
       state: "idle",
       note: "halted · wakes 12:30",
     });
     expect(agentRow(s, inputs({ runtime: [live("a", "awaiting_user")] })).state).toBe("awaiting");
+  });
+
+  it("awaits the user on a live temporary halt whose wake time has passed", () => {
+    expect(agentRow(session("a"), inputs({ runtime: [live("a", "idle")], halts: [halt("a", EARLIER)] }))).toMatchObject({
+      state: "awaiting",
+      note: "halted — your move (its wake time has passed)",
+    });
+  });
+
+  it("keeps a dormant session's recorded halt: ordinary and overdue await the user, one ahead keeps its wake time", () => {
+    const s = session("a");
+    expect(agentRow(s, inputs({ halts: [halt("a")] }))).toMatchObject({ state: "awaiting", note: "halted — your move; no runtime" });
+    expect(agentRow(s, inputs({ halts: [halt("a", EARLIER)] }))).toMatchObject({
+      state: "awaiting",
+      note: "halted — your move (its wake time has passed); no runtime",
+    });
+    expect(agentRow(s, inputs({ halts: [halt("a", LATER)] }))).toMatchObject({ state: "dormant", note: "halted · wakes 12:30; no runtime" });
   });
 
   it("marks a Driver session", () => {
