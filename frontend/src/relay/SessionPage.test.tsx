@@ -35,10 +35,15 @@ const tray = (choice_id: string, kind: string, prompt: string, extra: Record<str
 
 let closedAt: string | null;
 let rows: unknown[];
+let trayRead: "ok" | "pending" | "fail";
+let staleOnce: boolean;
+const BODY_FILE_GATE = "gh issue comment 5 --body-file /tmp/x.md";
 
 beforeEach(() => {
   closedAt = null;
   rows = [];
+  trayRead = "ok";
+  staleOnce = false;
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -60,7 +65,11 @@ beforeEach(() => {
       case "get_session_phase":
         return "apply";
       case "list_session_tray":
+        if (trayRead === "pending") return new Promise(() => {});
+        if (trayRead === "fail") throw { kind: "DbError", message: "unreadable" };
         return rows;
+      case "read_workspace_file":
+        return { path: a["path"], content: "the body to publish", truncated: false, bytes: 19 };
       case "list_pending_tray":
         return rows;
       case "list_session_participants":
@@ -73,6 +82,9 @@ beforeEach(() => {
       case "get_session_messages":
         return [];
       case "resolve_choice":
+        if (staleOnce && !a["confirmStale"]) {
+          return { kind: "needs_stale_confirm", command: BODY_FILE_GATE, asked_at: null };
+        }
         return { kind: "resolved" };
     }
     if (command.startsWith("list_")) return [];
@@ -159,5 +171,42 @@ describe("Relay's session page", () => {
   it("says when the session cannot be found", async () => {
     renderPage("/relay/sessions/s-none");
     expect(await screen.findByText("No session s-none.")).toBeInTheDocument();
+  });
+
+  it("lets a gate's body file be read before Approve, also at the stale second ask", async () => {
+    staleOnce = true;
+    rows = [tray("c-a", "approval", "Post the comment?", { command_text: BODY_FILE_GATE })];
+    renderPage();
+    const slot = await screen.findByLabelText("Approval");
+    fireEvent.click(within(slot).getByRole("button", { name: "View x.md" }));
+    await waitFor(() =>
+      expect(calls("read_workspace_file")[0]?.[1]).toEqual({ sessionId: "s-1", path: "/tmp/x.md" }),
+    );
+    fireEvent.click(within(slot).getByRole("button", { name: /^Approve/ }));
+    const ask = await within(slot).findByRole("alert");
+    expect(within(ask).getByRole("button", { name: "View x.md" })).toBeInTheDocument();
+    expect(within(ask).getByRole("button", { name: "Approve it as it stands" })).toBeInTheDocument();
+  });
+
+  it("offers no composer while the tray is being read", async () => {
+    trayRead = "pending";
+    renderPage();
+    expect(await screen.findByText("Reading the session's cards…")).toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  it("offers no composer when the tray read fails, and reads again on request", async () => {
+    trayRead = "fail";
+    renderPage();
+    const text = await screen.findByText(/cards could not be read/, {}, { timeout: 4000 });
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    const box = text.closest("[role=alert]") as HTMLElement;
+    expect(within(box).getByRole("link", { name: "Open the classic page" })).toHaveAttribute(
+      "href",
+      "/relay/classic/sessions/s-1",
+    );
+    trayRead = "ok";
+    fireEvent.click(within(box).getByRole("button", { name: "Read again" }));
+    expect(await screen.findByRole("textbox")).toBeInTheDocument();
   });
 });

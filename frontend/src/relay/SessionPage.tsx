@@ -8,6 +8,7 @@ import { ChatInput } from "../components/ChatInput";
 import { DocumentPane } from "../components/DocumentPane";
 import { HaltBanner, isTrayItem, type SessionHalt, type TrayRow } from "../components/HaltBanner";
 import { FileViewerDialog } from "../components/FileViewerDialog";
+import { WorkHoldBanner } from "../components/WorkHoldBanner";
 import { type Phase } from "../components/PhasePill";
 import { PHASE_NAMES } from "../lib/phase";
 import type { SessionInfo } from "../lib/bindings";
@@ -47,7 +48,12 @@ export function SessionPage() {
   const navigate = useNavigate();
   const session = useTauriQuery<SessionInfo | null>("get_session", { sessionId }, { enabled: !!sessionId });
   const { participants, labels, hues, slugs } = useParticipantLabels(sessionId);
-  const { data: trayRows = [] } = useTauriQuery<TrayRow[]>("list_session_tray", { sessionId });
+  const tray = useTauriQuery<TrayRow[]>("list_session_tray", { sessionId });
+  const trayRows = useMemo(() => tray.data ?? [], [tray.data]);
+  // Until the tray has been read — and whenever its read fails — nobody knows
+  // whether an approval holds the session, so the composer is not offered:
+  // an unread approval must not look like "none" (rc3 D33).
+  const trayKnown = tray.data !== undefined && !tray.isError;
   const { data: halt = null } = useTauriQuery<SessionHalt | null>("get_session_halt", { sessionId });
   const { data: phaseRaw = null } = useTauriQuery<string | null>("get_session_phase", { sessionId });
   const phase = asPhase(phaseRaw);
@@ -161,11 +167,33 @@ export function SessionPage() {
                       sessionTitle={session.data!.title || "Untitled session"}
                       onAnswered={() => {}}
                       linkSession={false}
+                      onViewFile={onViewFile}
                     />
                   ))}
                 </div>
               )}
-              {approval ? (
+              <WorkHoldBanner
+                sessionId={sessionId}
+                busyLabels={Object.entries(busy ?? {})
+                  .filter(([, isBusy]) => isBusy)
+                  .map(([key]) => authorLabel(key, labels))}
+              />
+              {!trayKnown ? (
+                tray.isError ? (
+                  <div role="alert" className="rl-alert rl-sesstray">
+                    <p>
+                      The session&apos;s cards could not be read ({tray.error?.message}), so whether an approval holds it
+                      is unknown: the composer waits for that read.
+                    </p>
+                    <button type="button" className="rl-soft" onClick={() => void tray.refetch()}>
+                      Read again
+                    </button>{" "}
+                    <Link to={classicSessionPath(sessionId)}>Open the classic page</Link>
+                  </div>
+                ) : (
+                  <p className="rl-sessline">Reading the session&apos;s cards…</p>
+                )
+              ) : approval ? (
                 <div aria-label="Approval">
                   {pendingApprovals.length > 1 && (
                     <p className="rl-sessline">
@@ -178,6 +206,7 @@ export function SessionPage() {
                     sessionTitle={session.data.title || "Untitled session"}
                     onAnswered={() => {}}
                     linkSession={false}
+                    onViewFile={onViewFile}
                   />
                 </div>
               ) : (
