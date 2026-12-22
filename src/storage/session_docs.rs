@@ -776,6 +776,15 @@ pub struct UserActionDoc {
     pub body: String,
 }
 
+impl UserActionDoc {
+    /// The body's first non-blank line, cut at 200 bytes on a character
+    /// boundary — what the FOR YOU list shows of a document.
+    pub fn first_line(&self) -> &str {
+        let first = self.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        &first[..crate::text::floor_char_boundary(first, 200)]
+    }
+}
+
 impl Storage {
     /// The FOR YOU documents of open, unarchived sessions, newest first:
     /// up to `limit` rows with an id below `before_id` (when given). The one

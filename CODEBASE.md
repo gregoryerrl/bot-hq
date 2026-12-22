@@ -635,6 +635,7 @@ fs watcher (`cl:changed`, `plugin:assets_changed`).
 | `build.rs`, `tauri.conf.json`, `capabilities/` | Tauri build/config; main-window ACL (unrelated to plugin gating) | — |
 | `src/tauri_cmd/mod.rs`, `src/tauri_cmd/error.rs` | module list; `AppError` | S |
 | `src/tauri_cmd/sessions.rs` | session CRUD/lifecycle, `resolve_participant_picks`, `list_session_participants`, `get_participant_system_prompt`, `get_session_runtime` (7-field snapshot the FE seeds from), respawn/cancel/resume, `reopen_session` (round 10: clears `closed_at`/`archived`/the halt slot, then spawns — `ensure_session_started` refuses a closed row on every other path), `close_session` | XL |
+| `src/tauri_cmd/day.rs` | Relay's Day and Records reads, read only and paged: `list_action_items` (the FOR YOU documents — `Storage::user_action_docs_page`, as `app_control action_items`), `get_last_user_activity` (`Storage::last_user_words`, as `machine_state.last_user`), `list_control_events` (`control_events_page` after `since_id`, or after `Storage::control_event_mark_before` for `since_at`; condition-watch rows withheld — their controller's) | S |
 | `src/tauri_cmd/messages.rs` | `get_session_messages` / `broadcast_message` | S |
 | `src/tauri_cmd/tray.rs` | choices/approvals/halts/staged responses (`stage_user_response`, `send_user_response`, `resolve_choice`, `discard_choice`) | M |
 | `src/tauri_cmd/docs.rs` | session docs search, `compute_apply_diff_inner` (the plugin capability's git diff, in `spawn_blocking`), `validate_model` (headless `claude -p`) | L |

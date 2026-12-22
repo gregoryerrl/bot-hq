@@ -169,13 +169,11 @@ impl AppControlRequest {
 
 /// Whether a journal row may be shown to `actor`: every row but a
 /// condition's end, which only its owner sees.
-/// One FOR YOU row as `action_items` and Relay's Day show it: the body's
-/// first non-blank line, cut at 200 bytes on a character boundary.
-pub(crate) fn action_item_json(r: &crate::storage::UserActionDoc) -> Value {
-    let first = r.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    let first_line = &first[..crate::text::floor_char_boundary(first, 200)];
+/// One FOR YOU row as `action_items` shows it (Relay's Day shows the same
+/// fields through `tauri_cmd::day`).
+fn action_item_json(r: &crate::storage::UserActionDoc) -> Value {
     json!({"id": r.id, "session_id": r.session_id, "title": r.title, "slug": r.slug,
-        "updated_at": r.updated_at, "done": r.done, "first_line": first_line})
+        "updated_at": r.updated_at, "done": r.done, "first_line": r.first_line()})
 }
 
 pub(crate) fn condition_row_visible(event: &crate::storage::ControlEvent, actor: &ControlActor) -> bool {

@@ -21,7 +21,7 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 }
 
 use crate::tauri_cmd::{
-    claude_config, cl, docs, files, findings, meeting, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate,
+    claude_config, cl, day, docs, files, findings, meeting, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate,
     tray, updates,
 };
 use tauri_specta::{collect_commands, Builder};
@@ -68,6 +68,11 @@ pub fn builder() -> Builder<tauri::Wry> {
         messages::broadcast_message,
         // Relay slice 1: the user's own words of a session.
         messages::get_session_user_words,
+        // Relay slice 3: Day and Records — the FOR YOU documents, the user's
+        // last words and the control-events journal, read only.
+        day::list_action_items,
+        day::get_last_user_activity,
+        day::list_control_events,
         // Terminal subtab (per-session PTY)
         // The session meeting (voice meeting slice 1): the work hold.
         meeting::meeting_hold_get,

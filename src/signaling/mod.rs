@@ -27,6 +27,7 @@ mod bridge;
 /// bounded to 600 seconds, leaving room for cancellation and the reply.
 pub(crate) const MCP_TOOL_TIMEOUT_SECS: u64 = 660;
 pub(crate) use bridge::control_claim::{ControlClaim, StartedRuntime};
+pub(crate) use bridge::is_archive_slug;
 #[cfg(test)]
 pub(crate) use bridge::ApprovalContext;
 pub(crate) use bridge::{commands_run, gate_surface, is_gh_api_read, is_outward, GateSurface, RunCommand};

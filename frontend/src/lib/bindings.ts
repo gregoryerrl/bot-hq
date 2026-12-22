@@ -457,6 +457,44 @@ async getSessionUserWords(sessionId: string, limit: number) : Promise<Result<Use
 }
 },
 /**
+ * The FOR YOU documents of open sessions, newest first, 20 a page — the
+ * read behind `app_control action_items`. Read only.
+ */
+async listActionItems(beforeId: number | null) : Promise<Result<ActionItemsPageView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_action_items", { beforeId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The user's last recorded words across sessions (`None` when none are on
+ * record) — the read behind `machine_state.last_user`. Read only.
+ */
+async getLastUserActivity() : Promise<Result<LastUserActivityView | null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_last_user_activity") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * A forward page of the control-events journal after `since_id`, or after
+ * the last row stamped before `since_at` (neither: from the start); at most
+ * 100 rows a page (default 50). The read behind `app_control events`, with
+ * condition-watch rows withheld (they are their controller's). Read only.
+ */
+async listControlEvents(sinceId: number | null, sinceAt: string | null, limit: number | null) : Promise<Result<ControlEventsPageView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_control_events", { sinceId, sinceAt, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * The session's work hold, with what is still in flight.
  */
 async meetingHoldGet(sessionId: string) : Promise<Result<MeetingHoldView, AppError>> {
@@ -2212,6 +2250,27 @@ setup: string;
  */
 share: string }
 /**
+ * One FOR YOU document row, as `app_control action_items` shows it.
+ */
+export type ActionItemView = { id: number; session_id: string; 
+/**
+ * The session's title.
+ */
+title: string; slug: string; updated_at: string; 
+/**
+ * The user marked it done.
+ */
+done: boolean; 
+/**
+ * The body's first non-blank line, at most 200 bytes.
+ */
+first_line: string }
+export type ActionItemsPageView = { items: ActionItemView[]; 
+/**
+ * Pass as `before_id` for the next (older) page; `None` at the end.
+ */
+next_before_id: number | null }
+/**
  * One chat message in the chronological stream. Mirrors `storage::Message`
  * with `created_at` left as a string (ISO) so the frontend can parse with
  * whatever date library it picks.
@@ -2544,6 +2603,39 @@ reported_window: number | null;
  */
 verdict: string; created_at: string }
 /**
+ * One journal row, as stored.
+ */
+export type ControlEventView = { id: number; at: string; session_id: string; kind: string; agent: string | null; ref_id: string | null; detail: string | null; source_session: string | null; source_slug: string | null }
+/**
+ * A forward page of the journal.
+ */
+export type ControlEventsPageView = { 
+/**
+ * The id the page started after (a `since_at` resolved to its mark).
+ */
+mark: number; events: ControlEventView[]; 
+/**
+ * Rows scanned, condition rows included.
+ */
+scanned: number; 
+/**
+ * Pass as `since_id` for the next page; equal to `mark` at the end.
+ */
+next_since_id: number; 
+/**
+ * Rows between the mark and the oldest retained row were swept.
+ */
+truncated: boolean; 
+/**
+ * `journal_restart` / `journal_gap` rows among the scanned ones.
+ */
+markers: ControlEventView[]; 
+/**
+ * Condition-watch rows withheld from this page: they are their
+ * controller's alone, and the user's read is no controller's.
+ */
+withheld: number }
+/**
  * One open session that holds application control — a project's Driver as
  * Relay shows it — and the slugs of its participants whose invite-time
  * snapshot grants `control_bot_hq`.
@@ -2764,6 +2856,10 @@ source_path: string | null;
  */
 manifest_drifted: boolean; installed_at: string }
 export type KeptView = { number: number; why: string }
+/**
+ * The user's last recorded words: where and when.
+ */
+export type LastUserActivityView = { session_id: string; at: string }
 /**
  * What the last attempt to push the WHOLE library to its remote came to,
  * in this run of the app. It is the library's: of any project's write, and
