@@ -934,6 +934,19 @@ mod tests {
             let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
+        // A stop is a signal: poll, bounded, until the process reads as
+        // stopped (`T`) rather than sample once after a fixed wait (#237: a
+        // slow runner had not applied it 150 ms later).
+        let stopped = |pid: u32| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !state(pid).starts_with('T') {
+                if std::time::Instant::now() > deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            true
+        };
         let session = format!("s-freeze-{}", std::process::id());
         let t = ActivityTracker::new(session.clone(), Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into(), "eyes".into()]);
         t.prompt_gate.set_gated("hands", true);
@@ -950,8 +963,7 @@ mod tests {
         t.set_paused(true);
         assert_eq!(t.stop_unguarded(), vec![("hands".to_string(), GroupStop::Stopped)]);
         assert!(group_stopped(&session, "hands") && !group_stopped(&session, "eyes"));
-        settle();
-        assert!(state(hands.id()).starts_with('T'), "{}", state(hands.id()));
+        assert!(stopped(hands.id()), "{}", state(hands.id()));
         let frozen_at = ticks(&hands_out);
         let eyes_at = ticks(&eyes_out);
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -962,7 +974,7 @@ mod tests {
         let (mut retry, retry_out) = ticker("retry");
         let _reap_retry = crate::agents::spawn::ReapGroup(retry.id());
         register_group(&session, "hands", retry.id());
-        settle();
+        assert!(stopped(retry.id()), "{}", state(retry.id()));
         let retry_at = ticks(&retry_out);
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(ticks(&retry_out), retry_at, "the retry is stopped too");

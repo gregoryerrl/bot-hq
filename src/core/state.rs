@@ -4516,6 +4516,21 @@ mod tests {
         })
         .await;
         assert!(settled.is_ok(), "settled to Paused once stopped, the writer still held");
+        // The stop is a signal: wait, bounded, until the ticker really reads
+        // as stopped (`T`) before taking the first count, so a tick in flight
+        // when the signal was sent cannot land after it (#237's family: a
+        // slow runner).
+        let stat = || {
+            let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &runtime.id().to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !stat().starts_with('T') {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "the runtime reads as stopped: {}", stat());
         let at = ticks();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(ticks(), at, "stopped while the writer is still held");
