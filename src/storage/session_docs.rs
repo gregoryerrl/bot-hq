@@ -762,3 +762,38 @@ mod session_doc_tests {
         assert_eq!(doc.body, "v2");
     }
 }
+
+/// One document a participant wrote for the user to act on (`kind =
+/// user_action`), with its session's title — a row of the FOR YOU list.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct UserActionDoc {
+    pub id: i64,
+    pub session_id: String,
+    pub title: String,
+    pub slug: String,
+    pub updated_at: String,
+    pub done: bool,
+    pub body: String,
+}
+
+impl Storage {
+    /// The FOR YOU documents of open, unarchived sessions, newest first:
+    /// up to `limit` rows with an id below `before_id` (when given). The one
+    /// read behind `app_control action_items` and Relay's Day; an archived
+    /// version's slug is the caller's to drop, as it is today.
+    pub async fn user_action_docs_page(&self, before_id: Option<i64>, limit: i64) -> Result<Vec<UserActionDoc>> {
+        Ok(sqlx::query_as(
+            "SELECT d.id, d.session_id, s.title, d.slug, d.updated_at, d.dismissed_at IS NOT NULL AS done, d.body \
+             FROM session_documents d JOIN sessions s ON s.id = d.session_id \
+             WHERE d.kind = ? AND s.closed_at IS NULL AND s.archived = 0 AND (? IS NULL OR d.id < ?) \
+             ORDER BY d.id DESC LIMIT ?",
+        )
+        .bind(DOC_KIND_USER_ACTION)
+        .bind(before_id)
+        .bind(before_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("read the user_action documents")?)
+    }
+}

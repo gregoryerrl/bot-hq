@@ -84,6 +84,16 @@ impl Storage {
         Ok(rows)
     }
 
+    /// The user's most recent recorded words across every session:
+    /// `(session_id, created_at)` — the last human activity bot-hq records
+    /// (`machine_state.last_user`, Relay's Day).
+    pub async fn last_user_words(&self) -> Result<Option<(String, String)>> {
+        Ok(sqlx::query_as("SELECT session_id, created_at FROM session_user_words ORDER BY created_at DESC, id DESC LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await
+            .context("read the last session_user_words row")?)
+    }
+
     /// Re-render the session's user-words file (`agents::handoff::USER_WORDS_FILE`)
     /// from the table as it now is. Called by [`Self::record_user_words`] and
     /// at spawn beside `sync_handoff_file`, so the file exists before the

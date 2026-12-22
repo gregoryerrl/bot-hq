@@ -211,6 +211,17 @@ impl Storage {
         Ok(ControlEventPage { events, scanned, next_since_id, truncated, markers })
     }
 
+    /// The last journal id at or below `frontier` stamped before `at` (an
+    /// RFC 3339 instant in the journal's own format), or 0: the mark a
+    /// `since_at` read starts after (`app_control since`, Relay's Day).
+    pub async fn control_event_mark_before(&self, at: &str, frontier: i64) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM control_events WHERE id <= ? AND at < ?")
+            .bind(frontier)
+            .bind(at)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     /// The newest journal row's id and stamp (`None` on an empty journal).
     pub async fn last_control_event(&self) -> Result<Option<(i64, String)>> {
         Ok(sqlx::query_as("SELECT id, at FROM control_events ORDER BY id DESC LIMIT 1")

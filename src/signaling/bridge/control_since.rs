@@ -126,11 +126,7 @@ impl SignalingBridge {
                     .context("since_at must be an RFC 3339 instant such as 2026-12-06T01:30:00Z")?
                     .with_timezone(&chrono::Utc)
                     .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                let id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM control_events WHERE id <= ? AND at < ?")
-                    .bind(frontier)
-                    .bind(&at)
-                    .fetch_one(storage.pool())
-                    .await?;
+                let id = storage.control_event_mark_before(&at, frontier).await?;
                 (id, "since_at".to_string(), Some(at))
             }
             SinceFrom::Default => {

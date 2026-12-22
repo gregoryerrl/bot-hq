@@ -273,8 +273,7 @@ fn last_call(p: &Person, slot: Option<&Slot>, records: &Records, db_at: Time) ->
 }
 
 pub(super) async fn last_user(db: &Storage) -> Sample {
-    let row=sqlx::query_as::<_,(String,String)>("SELECT session_id,created_at FROM session_user_words ORDER BY created_at DESC,id DESC LIMIT 1")
-        .fetch_optional(db.pool()).await;
+    let row = db.last_user_words().await;
     let at = Utc::now();
     match row {
         Ok(Some((id, time))) => match time.parse::<Time>() {

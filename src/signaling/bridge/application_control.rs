@@ -169,6 +169,15 @@ impl AppControlRequest {
 
 /// Whether a journal row may be shown to `actor`: every row but a
 /// condition's end, which only its owner sees.
+/// One FOR YOU row as `action_items` and Relay's Day show it: the body's
+/// first non-blank line, cut at 200 bytes on a character boundary.
+pub(crate) fn action_item_json(r: &crate::storage::UserActionDoc) -> Value {
+    let first = r.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let first_line = &first[..crate::text::floor_char_boundary(first, 200)];
+    json!({"id": r.id, "session_id": r.session_id, "title": r.title, "slug": r.slug,
+        "updated_at": r.updated_at, "done": r.done, "first_line": first_line})
+}
+
 pub(crate) fn condition_row_visible(event: &crate::storage::ControlEvent, actor: &ControlActor) -> bool {
     !event.session_id.starts_with(crate::storage::CONDITION_EVENT_PREFIX)
         || (crate::storage::condition_event_owner(event.ref_id.as_deref()) == Some(actor.participant_id)
@@ -517,30 +526,14 @@ impl SignalingBridge {
             }
             ActionItems { before_id } => {
                 const PAGE: usize = 20;
-                let rows: Vec<(i64, String, String, String, String, bool, String)> = sqlx::query_as(
-                    "SELECT d.id, d.session_id, s.title, d.slug, d.updated_at, d.dismissed_at IS NOT NULL, d.body \
-                     FROM session_documents d JOIN sessions s ON s.id = d.session_id \
-                     WHERE d.kind = ? AND s.closed_at IS NULL AND s.archived = 0 AND (? IS NULL OR d.id < ?) \
-                     ORDER BY d.id DESC LIMIT ?",
-                )
-                .bind(crate::storage::DOC_KIND_USER_ACTION)
-                .bind(before_id)
-                .bind(before_id)
-                .bind(PAGE as i64 + 1)
-                .fetch_all(storage.pool())
-                .await?;
+                let rows = storage.user_action_docs_page(before_id, PAGE as i64 + 1).await?;
                 let more = rows.len() > PAGE;
                 let rows: Vec<_> = rows.into_iter().take(PAGE).collect();
-                let next = more.then(|| rows.last().map(|r| r.0)).flatten();
+                let next = more.then(|| rows.last().map(|r| r.id)).flatten();
                 let items: Vec<Value> = rows
                     .into_iter()
-                    .filter(|r| !super::session_docs::is_archive_slug(&r.3))
-                    .map(|(id, session_id, title, slug, updated_at, done, body)| {
-                        let first = body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-                        let first_line = &first[..crate::text::floor_char_boundary(first, 200)];
-                        json!({"id": id, "session_id": session_id, "title": title, "slug": slug,
-                            "updated_at": updated_at, "done": done, "first_line": first_line})
-                    })
+                    .filter(|r| !super::session_docs::is_archive_slug(&r.slug))
+                    .map(|r| action_item_json(&r))
                     .collect();
                 json!({"action_items": items, "next_before_id": next})
             }
