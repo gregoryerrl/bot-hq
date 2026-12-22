@@ -1,22 +1,33 @@
 import { useCallback, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { useTauriQuery } from "../hooks/useInvoke";
+import { useQueryClient } from "@tanstack/react-query";
+import { invoke } from "@tauri-apps/api/core";
+import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useSessionComposer } from "../hooks/useSessionComposer";
 import { ChatPane } from "../components/ChatPane";
 import { ChatInput } from "../components/ChatInput";
+import { ClosedSessionBar } from "../components/ClosedSessionBar";
+import { ContextMeter } from "../components/ContextMeter";
 import { DocumentPane } from "../components/DocumentPane";
 import { HaltBanner, isTrayItem, type SessionHalt, type TrayRow } from "../components/HaltBanner";
+import { HealthDot } from "../components/HealthDot";
 import { FileViewerDialog } from "../components/FileViewerDialog";
+import { MeetingDialog } from "../components/MeetingDialog";
+import { ScheduledRuns } from "../components/ScheduledRuns";
+import { SessionFindingsBanner } from "../components/SessionFindingsBanner";
 import { WorkHoldBanner } from "../components/WorkHoldBanner";
 import { type Phase } from "../components/PhasePill";
+import { SessionPolicyPanel } from "../app/SessionPolicyPanel";
 import { PHASE_NAMES } from "../lib/phase";
 import type { SessionInfo } from "../lib/bindings";
-import { authorLabel, participantLabel, useParticipantLabels } from "../lib/participants";
+import { authorLabel, participantLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
 import { useStoredPause } from "../hooks/useStoredPause";
 import { useActivityStore } from "../stores/activity";
 import { useChatStore } from "../stores/chat";
+import { useContextStore } from "../stores/context";
+import { useHealthStore } from "../stores/health";
 import { queueOrder, type Card } from "./cards";
 import { QueueCard } from "./QueueCard";
 import { SessionControls } from "./SessionControls";
@@ -32,13 +43,16 @@ const asPhase = (raw: string | null | undefined): Phase | null => {
 };
 
 /**
- * One session in Relay's look: who is in it and what they are doing, its
- * chat, the classic composer (one wiring with the classic page,
- * `useSessionComposer`), its open cards, its documents, and Pause / Resume /
- * Close. The chat, the composer and the documents are the classic
- * components themselves, not re-drawings; what this page does not carry —
- * roster and policy editing, the voice meeting, findings' actions, scheduled
- * runs, context history — is on the classic page it links to.
+ * One session in Relay's look: who is in it and what they are doing (each
+ * participant's health and context meter), its phase (the user's own advance,
+ * `advance_session_phase`), its title (renamed with `rename_session`), its
+ * findings, the voice meeting and the session's settings (the classic
+ * dialogs), Pause / Resume / Close, its chat, its scheduled runs, the classic
+ * composer (one wiring with the classic page, `useSessionComposer`), its open
+ * cards, its documents, and for a closed session the classic Reopen. The chat,
+ * the composer, the documents and the dialogs are the classic components
+ * themselves, not re-drawings. A participant's context history and the split
+ * resize stay on the classic page it links to.
  *
  * Opening it starts nothing: unlike the classic page, it does not respawn a
  * dormant session (a Send does, as `broadcast_message` always has).
@@ -46,6 +60,7 @@ const asPhase = (raw: string | null | undefined): Phase | null => {
 export function SessionPage() {
   const { sessionId = "" } = useParams<{ sessionId: string }>();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const session = useTauriQuery<SessionInfo | null>("get_session", { sessionId }, { enabled: !!sessionId });
   const { participants, labels, hues, slugs } = useParticipantLabels(sessionId);
   const tray = useTauriQuery<TrayRow[]>("list_session_tray", { sessionId });
@@ -61,12 +76,20 @@ export function SessionPage() {
   const project = projectOf[sessionId];
   const activity = useActivityStore((s) => s.bySession[sessionId]);
   const busy = useActivityStore((s) => s.busyBySession[sessionId]);
+  const health = useHealthStore((s) => s.bySession[sessionId]);
+  const agentContext = useContextStore((s) => s.bySession[sessionId]);
   const storedPause = useStoredPause(sessionId, activity);
   const { pendingApprovals, inputProps } = useSessionComposer(sessionId, trayRows);
   const [viewFile, setViewFile] = useState<{ sessionId: string; path: string } | null>(null);
   const onViewFile = useCallback((path: string) => setViewFile({ sessionId, path }), [sessionId]);
   const [openTraySignal, setOpenTraySignal] = useState(0);
   const openTray = useCallback(() => setOpenTraySignal((n) => n + 1), []);
+  const [meetingOpen, setMeetingOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // The title being renamed (null: not renaming) and what the last header
+  // change answered, when it failed.
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [headError, setHeadError] = useState<string | null>(null);
 
   // The other open cards — questions, requests — answered on the spot; the
   // approvals take the composer's slot below (rc3 D33).
@@ -92,6 +115,34 @@ export function SessionPage() {
     [sessionId, navigate, clearChat],
   );
 
+  /** The classic page's rename: an empty or unchanged title writes nothing. */
+  const commitRename = async () => {
+    const next = (renaming ?? "").trim();
+    setRenaming(null);
+    if (!next || next === session.data?.title) return;
+    setHeadError(null);
+    try {
+      await invoke("rename_session", { sessionId, title: next });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["get_session"] }),
+        queryClient.invalidateQueries({ queryKey: ["list_sessions"] }),
+      ]);
+    } catch (e) {
+      setHeadError(`Title not changed: ${errorMessage(e)}`);
+    }
+  };
+  /** The user's own advance of the phase — the same command the classic
+   *  page's select calls; a refusal (an open gate, findings) is said. */
+  const advance = async (target: string) => {
+    setHeadError(null);
+    try {
+      await invoke("advance_session_phase", { sessionId, target });
+      await queryClient.invalidateQueries({ queryKey: ["get_session_phase", { sessionId }] });
+    } catch (e) {
+      setHeadError(`Phase not advanced: ${errorMessage(e)}`);
+    }
+  };
+
   if (!session.data) {
     return (
       <div className="rl-sess rl-sessmsg">
@@ -109,48 +160,117 @@ export function SessionPage() {
   }
   const closed = session.data.closed_at !== null;
   const approval = pendingApprovals[0] as unknown as Card | undefined;
+  const title = session.data.title || "Untitled session";
 
   return (
     <div className="rl-sess">
       <header className="rl-sesshead">
         <div className="rl-sesstitle">
-          <h2>{session.data.title || "Untitled session"}</h2>
+          {renaming === null ? (
+            <h2>{title}</h2>
+          ) : (
+            <input
+              className="rl-rename"
+              aria-label="Session title"
+              autoFocus
+              value={renaming}
+              onChange={(e) => setRenaming(e.target.value)}
+              onBlur={() => void commitRename()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void commitRename();
+                else if (e.key === "Escape") setRenaming(null);
+              }}
+            />
+          )}
           {project !== undefined && <span className="rl-achip">{project ?? "No project"}</span>}
-          <span className="rl-achip">{phase ? `Phase: ${phase}` : "No phase recorded"}</span>
+          {closed ? (
+            <span className="rl-achip">{phase ? `Phase: ${phase}` : "No phase recorded"}</span>
+          ) : (
+            <label className="rl-phase">
+              <span>Phase</span>
+              <select aria-label="Session phase" value={phase ?? ""} onChange={(e) => void advance(e.target.value)}>
+                {phase === null && (
+                  <option value="" disabled>
+                    none recorded
+                  </option>
+                )}
+                {PHASE_NAMES.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           {closed && <span className="rl-achip">Closed</span>}
-          <Link className="rl-sessclassic" to={classicSessionPath(sessionId)}>
-            Open the classic page
-          </Link>
+          <span className="rl-sesstools">
+            {!closed && renaming === null && (
+              <button type="button" className="rl-soft" onClick={() => setRenaming(session.data!.title)}>
+                Rename
+              </button>
+            )}
+            {!closed && (
+              <button type="button" className="rl-soft" onClick={() => setMeetingOpen(true)}>
+                Meeting
+              </button>
+            )}
+            <button type="button" className="rl-soft" onClick={() => setSettingsOpen(true)}>
+              Session settings
+            </button>
+            <Link className="rl-sessclassic" to={classicSessionPath(sessionId)}>
+              Open the classic page
+            </Link>
+          </span>
         </div>
-        <ul className="rl-roster" aria-label="Who is in this session">
-          {participants.map((p) => (
-            <li key={p.slug} data-state={!p.enabled ? "off" : busySlugs.has(p.slug) ? "busy" : "idle"}>
-              <span>{participantLabel(p)}</span>
-              <small>
-                {!p.enabled
-                  ? "disabled"
-                  : busySlugs.has(p.slug)
-                    ? "working"
-                    : p.participation_mode === "on_mention"
-                      ? "on mention"
-                      : "not working"}
-              </small>
-            </li>
-          ))}
-        </ul>
-        {closed ? (
-          <p className="rl-sessline">Closed; its record stays readable here.</p>
-        ) : (
-          <SessionControls sessionId={sessionId} noun="session" />
+        {headError && (
+          <p role="alert" className="rl-alert">
+            {headError}
+          </p>
         )}
+        <ul className="rl-roster" aria-label="Who is in this session">
+          {participants.map((p) => {
+            const label = participantLabel(p);
+            return (
+              <li key={p.slug} data-state={!p.enabled ? "off" : busySlugs.has(p.slug) ? "busy" : "idle"}>
+                <HealthDot health={participantRuntime(health, participants, p)} name={label} />
+                <span>{label}</span>
+                <small>
+                  {!p.enabled
+                    ? "disabled"
+                    : busySlugs.has(p.slug)
+                      ? "working"
+                      : p.participation_mode === "on_mention"
+                        ? "on mention"
+                        : "not working"}
+                </small>
+                <ContextMeter context={participantRuntime(agentContext, participants, p)} name={label} />
+              </li>
+            );
+          })}
+        </ul>
+        <div className="rl-sessfind">
+          <SessionFindingsBanner sessionId={sessionId} />
+        </div>
+        {!closed && <SessionControls sessionId={sessionId} noun="session" />}
       </header>
       <div className="rl-sessbody rl-hosted bg-background text-on-surface">
         <section className="rl-sesschat" aria-label="Chat">
           <div className="rl-sesslog">
             <ChatPane sessionId={sessionId} onViewFile={onViewFile} />
           </div>
-          {!closed && (
+          {closed ? (
+            <ClosedSessionBar sessionId={sessionId} closedAt={session.data.closed_at!} />
+          ) : (
             <div className="rl-sessfoot">
+              <ScheduledRuns
+                rows={trayRows}
+                label={(agent) => authorLabel(agent, labels)}
+                hues={hues}
+                onCancel={async (choiceId) => {
+                  await invoke("cancel_scheduled_gate", { choiceId });
+                  await queryClient.invalidateQueries({ queryKey: ["list_session_tray", { sessionId }] });
+                }}
+              />
               <HaltBanner
                 halt={halt}
                 rows={trayRows}
@@ -164,7 +284,7 @@ export function SessionPage() {
                     <QueueCard
                       key={c.choice_id}
                       card={c}
-                      sessionTitle={session.data!.title || "Untitled session"}
+                      sessionTitle={title}
                       onAnswered={() => {}}
                       linkSession={false}
                       onViewFile={onViewFile}
@@ -203,7 +323,7 @@ export function SessionPage() {
                   <QueueCard
                     key={approval.choice_id}
                     card={approval}
-                    sessionTitle={session.data.title || "Untitled session"}
+                    sessionTitle={title}
                     onAnswered={() => {}}
                     linkSession={false}
                     onViewFile={onViewFile}
@@ -233,6 +353,10 @@ export function SessionPage() {
         </section>
       </div>
       <FileViewerDialog target={viewFile} onClose={() => setViewFile(null)} />
+      {/* One instance per session, as on the classic page: no form state
+          outlives the session it belongs to. */}
+      <MeetingDialog key={sessionId} sessionId={sessionId} open={meetingOpen} onClose={() => setMeetingOpen(false)} />
+      <SessionPolicyPanel sessionId={sessionId} open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
   );
 }

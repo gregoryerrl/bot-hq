@@ -890,9 +890,12 @@ three new commands in `src/tauri_cmd/day.rs` wrap the storage reads
 —, since slice 4, a Watches pane on the radio (`list_session_watches`, the
 `control_watches_for` read of each controller participant of the session, as
 `app_control watches` returns it; read on open and on resync, no watch event)
-and a session page (`/relay/sessions/<id>`: Relay's header over the classic
-chat, composer and documents; the composer's wiring, `useSessionComposer`, is
-the classic page's own; opening it respawns nothing), a planner task page
+and a session page (`/relay/sessions/<id>`: Relay's header — the phase select
+(`advance_session_phase`), rename (`rename_session`), each participant's health
+dot and context meter, the findings banner, the classic meeting and
+session-settings dialogs — over the classic chat, scheduled runs, composer,
+documents and Reopen bar; the composer's wiring, `useSessionComposer`, is the
+classic page's own; opening it respawns nothing), a planner task page
 (`/relay/tasks/<project>/<task>`: Relay's header over the classic `TaskPage`'s
 own body, through its `header` prop — one implementation of the task's reads,
 controls and guards), a Settings page (`/relay/settings`: Relay's tab rail over

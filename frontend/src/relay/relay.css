@@ -576,9 +576,16 @@
 .relay .rl-sesshead { padding: 14px 22px 12px; border-bottom: 1px solid var(--line); display: grid; gap: 8px; }
 .relay .rl-sesstitle { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .relay .rl-sesstitle h2 { font-size: 20px; letter-spacing: -0.7px; margin: 0; font-weight: 700; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
-.relay .rl-sessclassic { margin-left: auto; font-size: 12px; color: var(--info); }
+.relay .rl-sesstools { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.relay .rl-sesstools .rl-soft { padding: 3px 9px; font-size: 12px; }
+.relay .rl-sessclassic { font-size: 12px; color: var(--info); }
+.relay .rl-phase { display: inline-flex; align-items: center; gap: 6px; font: 11px var(--mono); color: var(--mute); }
+.relay .rl-phase select,
+.relay .rl-rename { background: var(--bg2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; font: inherit; }
+.relay .rl-rename { font-size: 18px; font-weight: 700; min-width: 16ch; }
+.relay .rl-sessfind:empty { display: none; }
 .relay .rl-roster { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
-.relay .rl-roster li { display: flex; gap: 6px; align-items: baseline; padding: 3px 9px; border-radius: 7px; background: var(--surf); border: 1px solid var(--line); }
+.relay .rl-roster li { display: flex; gap: 6px; align-items: center; padding: 3px 9px; border-radius: 7px; background: var(--surf); border: 1px solid var(--line); }
 .relay .rl-roster li span { font-weight: 600; color: var(--ink); }
 .relay .rl-roster li small { font: 11px var(--mono); color: var(--mute); }
 .relay .rl-roster li[data-state="busy"] { border-color: var(--accent-line); }

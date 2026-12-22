@@ -37,6 +37,7 @@ let closedAt: string | null;
 let rows: unknown[];
 let trayRead: "ok" | "pending" | "fail";
 let staleOnce: boolean;
+let phaseRefusal: string | null;
 const BODY_FILE_GATE = "gh issue comment 5 --body-file /tmp/x.md";
 
 beforeEach(() => {
@@ -44,6 +45,7 @@ beforeEach(() => {
   rows = [];
   trayRead = "ok";
   staleOnce = false;
+  phaseRefusal = null;
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -81,6 +83,9 @@ beforeEach(() => {
       case "cl_index_search":
       case "get_session_messages":
         return [];
+      case "advance_session_phase":
+        if (phaseRefusal) throw { kind: "Conflict", message: phaseRefusal };
+        return null;
       case "resolve_choice":
         if (staleOnce && !a["confirmStale"]) {
           return { kind: "needs_stale_confirm", command: BODY_FILE_GATE, asked_at: null };
@@ -112,7 +117,7 @@ describe("Relay's session page", () => {
     renderPage();
     expect(await screen.findByRole("heading", { name: "fix the parser #7" })).toBeInTheDocument();
     expect(await screen.findByText("alpha")).toBeInTheDocument();
-    expect(await screen.findByText("Phase: apply")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Session phase" })).toHaveValue("apply"));
     const roster = await screen.findByRole("list", { name: "Who is in this session" });
     await waitFor(() => expect(within(roster).getByText("HANDS · Model A")).toBeInTheDocument());
     expect(within(roster).getByText("on mention")).toBeInTheDocument();
@@ -160,12 +165,55 @@ describe("Relay's session page", () => {
     expect(await screen.findByRole("textbox")).toBeInTheDocument();
   });
 
-  it("a closed session keeps its record and offers no composer or controls", async () => {
+  it("a closed session keeps its record, offers the classic Reopen and no composer or controls", async () => {
     closedAt = "2026-12-21T12:00:00Z";
     renderPage();
-    expect(await screen.findByText("Closed; its record stays readable here.")).toBeInTheDocument();
+    const bar = await screen.findByRole("status", { name: "Session closed" });
+    expect(screen.getByText("Phase: apply")).toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "Session phase" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Rename" })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Control" })).not.toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    fireEvent.click(within(bar).getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(calls("reopen_session")[0]?.[1]).toEqual({ sessionId: "s-1" }));
+  });
+
+  it("advances the phase on the user's pick, and says why when it is refused", async () => {
+    renderPage();
+    const phase = await screen.findByRole("combobox", { name: "Session phase" });
+    await waitFor(() => expect(phase).toHaveValue("apply"));
+    fireEvent.change(phase, { target: { value: "verify" } });
+    await waitFor(() =>
+      expect(calls("advance_session_phase")[0]?.[1]).toEqual({ sessionId: "s-1", target: "verify" }),
+    );
+    phaseRefusal = "an approval gate is open";
+    fireEvent.change(phase, { target: { value: "verify" } });
+    expect(await screen.findByText("Phase not advanced: an approval gate is open")).toBeInTheDocument();
+  });
+
+  it("renames the session on Enter, and writes nothing for an unchanged title", async () => {
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Rename" }));
+    const box = screen.getByRole("textbox", { name: "Session title" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(calls("rename_session")).toHaveLength(0);
+    fireEvent.click(await screen.findByRole("button", { name: "Rename" }));
+    const again = screen.getByRole("textbox", { name: "Session title" });
+    fireEvent.change(again, { target: { value: "  fix the lexer #7 " } });
+    fireEvent.keyDown(again, { key: "Enter" });
+    await waitFor(() =>
+      expect(calls("rename_session")[0]?.[1]).toEqual({ sessionId: "s-1", title: "fix the lexer #7" }),
+    );
+  });
+
+  it("opens the session's settings and the meeting as the classic dialogs", async () => {
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Session settings" }));
+    expect(await screen.findByRole("dialog", { name: "Session settings" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close session settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Meeting" }));
+    expect(await screen.findByRole("dialog", { name: /Meeting/ })).toBeInTheDocument();
+    expect(calls("meeting_start")).toHaveLength(0);
   });
 
   it("says when the session cannot be found", async () => {
