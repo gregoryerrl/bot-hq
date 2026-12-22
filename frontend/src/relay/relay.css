@@ -533,3 +533,11 @@
 .relay .rl-agroup[data-state="paused"] h3 { color: var(--halt); }
 .relay .rl-agroup[data-state="busy"] h3 { color: var(--info); }
 .relay .rl-aproject h3 { color: var(--ink); text-transform: none; font: 700 15px inherit; }
+
+/* The radio's Log and Control panes. */
+.relay .rl-doc pre { white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 var(--mono); color: var(--text); margin: 8px 0 0; }
+.relay .rl-controls { display: flex; gap: 8px; margin: 8px 0; }
+.relay .rl-confirm { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--bad); border-radius: 9px; background: var(--bad-dim); }
+.relay .rl-confirm p { margin: 0 0 8px; color: var(--ink); }
+.relay .rl-confirm button { margin-right: 8px; }
+.relay .rl-meter { margin: 4px 0; color: var(--text); }

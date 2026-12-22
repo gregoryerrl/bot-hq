@@ -58,6 +58,8 @@ let runtime: unknown[];
 let words: unknown[];
 let messages: unknown[];
 let controllersFail = false;
+let docs: unknown[] = [];
+let dirty = 0;
 
 beforeEach(() => {
   handlers.clear();
@@ -67,6 +69,8 @@ beforeEach(() => {
   words = [];
   messages = [];
   controllersFail = false;
+  docs = [];
+  dirty = 0;
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -108,6 +112,17 @@ beforeEach(() => {
         return messages;
       case "native_projects":
         return [];
+      case "session_doc_search":
+        return a["sessionId"] === "s-drv" ? docs : [];
+      case "list_session_participants":
+        return a["sessionId"] === "s-drv"
+          ? [
+              { id: 1, slug: "driver", role_display_name: "DRIVER", model_display_name: "Model A", turn_position: 0, participation_mode: "active", enabled: true, color: null, label: null },
+              { id: 2, slug: "eyes", role_display_name: "EYES", model_display_name: "Model B", turn_position: 1, participation_mode: "active", enabled: true, color: null, label: null },
+            ]
+          : [];
+      case "check_session_dirty":
+        return { dirty_count: dirty };
     }
     if (command.startsWith("list_")) return [];
     return null;
@@ -293,5 +308,85 @@ describe("the Driver radio", () => {
       await radio().findByText(/the stations are not shown/, {}, { timeout: 4000 }),
     ).toBeInTheDocument();
     expect(radio().queryByRole("region")).toBeNull();
+  });
+});
+
+const doc = (slug: string, body: string) => ({
+  id: slug.length,
+  session_id: "s-drv",
+  slug,
+  body,
+  created_at: "2026-12-21T09:00:00Z",
+  updated_at: "2026-12-21T09:30:00Z",
+  phase: null,
+  kind: null,
+});
+const paused = () => [
+  { session_id: "s-drv", activity: "paused", pause_detail: "at_rest", slot0_busy: false, slot1_busy: false, busy_slots: [], slot0_health: null, slot1_health: null, attention: null },
+];
+
+describe("the radio's Log and Control", () => {
+  it("shows the Driver's driver-log document as written, and says when it keeps none", async () => {
+    docs = [doc("driver-log", "02:10 started slice 2\n02:20 plan written"), doc("plan", "not the log")];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Log" }));
+    const log = await radio().findByRole("region", { name: "driver-log" });
+    expect(log).toHaveTextContent("02:10 started slice 2");
+    expect(radio().queryByText("not the log")).not.toBeInTheDocument();
+  });
+
+  it("says a Driver keeps no log rather than drawing an empty one", async () => {
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Log" }));
+    expect(await radio().findByText(/This Driver keeps no/)).toBeInTheDocument();
+  });
+
+  it("pauses with the classic Stop and resumes with the classic Resume", async () => {
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    fireEvent.click(await radio().findByRole("button", { name: "Pause" }));
+    await waitFor(() => expect(calls("cancel_session_turn")).toEqual([["cancel_session_turn", { sessionId: "s-drv" }]]));
+    expect(calls("resume_session")).toHaveLength(0);
+  });
+
+  it("offers Resume on a paused Driver", async () => {
+    runtime = paused();
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    fireEvent.click(await radio().findByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(calls("resume_session")).toEqual([["resume_session", { sessionId: "s-drv" }]]));
+    expect(radio().queryByRole("button", { name: "Pause" })).not.toBeInTheDocument();
+  });
+
+  it("closes only after a confirmation that names the uncommitted files, as the classic Close", async () => {
+    dirty = 2;
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    fireEvent.click(await radio().findByRole("button", { name: "Close…" }));
+    const ask = await radio().findByRole("alertdialog", { name: "Close this Driver session" });
+    expect(ask).toHaveTextContent("2 uncommitted files are kept in its worktree, not committed.");
+    expect(calls("close_session")).toHaveLength(0);
+    fireEvent.click(within(ask).getByRole("button", { name: "Keep it open" }));
+    expect(calls("close_session")).toHaveLength(0);
+    fireEvent.click(radio().getByRole("button", { name: "Close…" }));
+    fireEvent.click(within(await radio().findByRole("alertdialog")).getByRole("button", { name: "Close it" }));
+    await waitFor(() => expect(calls("close_session")).toEqual([["close_session", { sessionId: "s-drv", archive: true }]]));
+  });
+
+  it("shows its Driver's handoff document and a context line per Driver participant only", async () => {
+    docs = [doc("handoff-driver", "standing: slice 2"), doc("handoff-eyes", "the reviewer's own")];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    expect(await radio().findByRole("region", { name: "handoff-driver" })).toHaveTextContent("standing: slice 2");
+    expect(radio().queryByText("the reviewer's own")).not.toBeInTheDocument();
+    const ctx = await radio().findByRole("region", { name: "Context" });
+    await waitFor(() => expect(within(ctx).getByText(/no reading yet/)).toBeInTheDocument());
+    expect(within(ctx).queryByText(/EYES/)).not.toBeInTheDocument();
   });
 });
