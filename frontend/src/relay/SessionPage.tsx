@@ -18,7 +18,7 @@ import { useActivityStore } from "../stores/activity";
 import { useChatStore } from "../stores/chat";
 import { queueOrder, type Card } from "./cards";
 import { QueueCard } from "./QueueCard";
-import { SessionControls, useSessionStateLine } from "./SessionControls";
+import { SessionControls } from "./SessionControls";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 import { useSessionProjects } from "./useRelayData";
 
@@ -53,7 +53,6 @@ export function SessionPage() {
   const phase = asPhase(phaseRaw);
   const { projectOf } = useSessionProjects(sessionId ? [sessionId] : []);
   const project = projectOf[sessionId];
-  const { line } = useSessionStateLine(sessionId);
   const activity = useActivityStore((s) => s.bySession[sessionId]);
   const busy = useActivityStore((s) => s.busyBySession[sessionId]);
   const storedPause = useStoredPause(sessionId, activity);
@@ -133,8 +132,11 @@ export function SessionPage() {
             </li>
           ))}
         </ul>
-        {closed ? <p className="rl-sessline">Closed; its record stays readable here.</p> : <p className="rl-sessline">{line}</p>}
-        {!closed && <SessionControls sessionId={sessionId} noun="session" />}
+        {closed ? (
+          <p className="rl-sessline">Closed; its record stays readable here.</p>
+        ) : (
+          <SessionControls sessionId={sessionId} noun="session" />
+        )}
       </header>
       <div className="rl-sessbody rl-hosted bg-background text-on-surface">
         <section className="rl-sesschat" aria-label="Chat">
@@ -158,6 +160,7 @@ export function SessionPage() {
                       card={c}
                       sessionTitle={session.data!.title || "Untitled session"}
                       onAnswered={() => {}}
+                      linkSession={false}
                     />
                   ))}
                 </div>
@@ -174,6 +177,7 @@ export function SessionPage() {
                     card={approval}
                     sessionTitle={session.data.title || "Untitled session"}
                     onAnswered={() => {}}
+                    linkSession={false}
                   />
                 </div>
               ) : (

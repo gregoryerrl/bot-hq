@@ -143,6 +143,8 @@ describe("Relay's session page", () => {
     renderPage();
     const cards = await screen.findByLabelText("Open cards");
     expect(within(cards).getByText("Which slice next?")).toBeInTheDocument();
+    // On its own page a card does not link back to the page.
+    expect(within(cards).queryByRole("link", { name: "Open the session" })).not.toBeInTheDocument();
     expect(await screen.findByRole("textbox")).toBeInTheDocument();
   });
 

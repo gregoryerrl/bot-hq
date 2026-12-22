@@ -34,11 +34,14 @@ export function QueueCard({
   card,
   sessionTitle,
   onAnswered,
+  linkSession = true,
 }: {
   card: Card;
   sessionTitle: string;
   /** Told once the backend took the answer. */
   onAnswered: (choiceId: string) => void;
+  /** False on the session's own page, where the link would lead back to it. */
+  linkSession?: boolean;
 }) {
   const queryClient = useQueryClient();
   const { labels } = useParticipantLabels(card.session_id);
@@ -232,9 +235,11 @@ export function QueueCard({
           Not sent: {error}
         </p>
       )}
-      <p className="rl-ctx">
-        <Link to={relaySessionPath(card.session_id)}>Open the session</Link>
-      </p>
+      {linkSession && (
+        <p className="rl-ctx">
+          <Link to={relaySessionPath(card.session_id)}>Open the session</Link>
+        </p>
+      )}
     </section>
   );
 }
