@@ -871,7 +871,15 @@ the focused card), a Driver radio (one station per open session that holds
 `control_bot_hq`, read by `list_controller_sessions`; its Pause and halt as
 recorded; a chat of the user's recorded words, `get_session_user_words`, and
 the Driver's prose, sending with `broadcast_message` and never while a turn
-runs) and a ticker of backend events. The classic pages Relay does not redraw
+runs; since slice 2 also its `driver-log` document, and a Control pane that
+pauses with `cancel_session_turn`, resumes with `resume_session` and closes
+with the classic Close's probe, confirmation and `close_session`, beside each
+Driver participant's context meter and handoff document), an Agents page
+(every open session in one state — runtime stopped, paused, busy, awaiting the
+user, dormant when `get_session_runtime` does not list it, idle — and the
+planner's tasks by status with their run), "+ Session" (the hosted
+Dashboard's own new-session dialog) and a ticker of backend events. The
+classic pages Relay does not redraw
 are hosted unchanged under `/relay/classic/*`; the webview tools report the
 same session id for a hosted session page as for `/sessions/<id>`, while
 `expected_route` still compares the literal path. Rollback has three layers: the classic
