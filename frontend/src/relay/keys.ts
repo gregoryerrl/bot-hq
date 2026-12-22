@@ -3,7 +3,7 @@
  * not here: they belong to the Queue card that holds the focus
  * (`QueueCard.tsx`), so no page-wide key can decide a card.
  */
-export type KeyAction = "desk" | "queue" | "next" | "prev" | "help" | "escape" | "classic";
+export type KeyAction = "desk" | "queue" | "day" | "next" | "prev" | "help" | "escape" | "classic";
 
 export interface KeyLike {
   key: string;
@@ -36,6 +36,9 @@ export function keyAction(e: KeyLike, hosted: boolean): KeyAction | null {
     case "q":
     case "Q":
       return "queue";
+    case "d":
+    case "D":
+      return "day";
     case "j":
     case "J":
       return "next";
@@ -55,6 +58,7 @@ export function keyAction(e: KeyLike, hosted: boolean): KeyAction | null {
 export const KEY_MAP: [string, string][] = [
   ["H", "Desk"],
   ["Q", "Queue"],
+  ["D", "Day"],
   ["J / K", "Next / previous item on the page"],
   ["Enter", "Open the focused item"],
   ["A / X", "Approve / reject the focused gate"],

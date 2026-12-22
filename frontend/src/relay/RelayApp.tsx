@@ -8,6 +8,7 @@ import { KeyHelp } from "./KeyHelp";
 import { keyAction, step } from "./keys";
 import { Queue } from "./Queue";
 import { Agents } from "./Agents";
+import { Day } from "./Day";
 import { Radio } from "./Radio";
 import "./relay.css";
 import { HOSTED_BASE, RELAY_BASE, UI_SHELL_QUERY_KEY, setUiShell } from "./shellSetting";
@@ -74,6 +75,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
       if (action === "classic") void backNow.current();
       else if (action === "desk") navigate(RELAY_BASE);
       else if (action === "queue") navigate(`${RELAY_BASE}/queue`);
+      else if (action === "day") navigate(`${RELAY_BASE}/day`);
       else if (action === "help") setHelp((h) => !h);
       else {
         const items = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")];
@@ -89,6 +91,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
     { index: true, element: <Desk /> },
     { path: "queue", element: <Queue /> },
     { path: "agents", element: <Agents /> },
+    { path: "day", element: <Day /> },
     { path: "classic", element: <Hosted />, children: classicPages },
     { path: "*", element: <Navigate to="/relay" replace /> },
   ]);

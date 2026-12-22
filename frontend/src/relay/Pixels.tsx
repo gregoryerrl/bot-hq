@@ -98,6 +98,8 @@ const ICON_PATHS = {
   plug: "M9 3v5m6-5v5M6 8h12v4a6 6 0 0 1-12 0z M12 18v3",
   keys: "M3 6h18v12H3z M7 10h1m3 0h1m3 0h1m-9 4h8",
   agents: "M8 4h8v7H8z M4 20v-3a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v3 M10 7h.5m3 0h.5",
+  day: "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8z M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5",
+  records: "M3 4h18v5H3z M5 9v11h14V9 M10 13h4",
 } as const;
 
 export type IconName = keyof typeof ICON_PATHS;

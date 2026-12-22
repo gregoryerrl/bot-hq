@@ -15,6 +15,8 @@ describe("the keyboard map", () => {
   it("maps the page keys", () => {
     expect(keyAction(ev("h"), false)).toBe("desk");
     expect(keyAction(ev("Q", { shiftKey: true }), false)).toBe("queue");
+    expect(keyAction(ev("d"), false)).toBe("day");
+    expect(keyAction(ev("D", { shiftKey: true }), false)).toBe("day");
     expect(keyAction(ev("j"), false)).toBe("next");
     expect(keyAction(ev("k"), false)).toBe("prev");
     expect(keyAction(ev("?", { shiftKey: true }), false)).toBe("help");

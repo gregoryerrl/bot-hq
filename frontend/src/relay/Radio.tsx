@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useNow } from "../hooks/useNow";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { wakesLabel } from "../lib/attention";
@@ -20,6 +20,7 @@ import { memberPath } from "./Tile";
 import { readState, useDesk, useSessionProjects } from "./useRelayData";
 
 type Pane = "chat" | "standing" | "cards" | "log" | "control";
+const PANES: Pane[] = ["chat", "standing", "cards", "log", "control"];
 const MOVES: Move[] = ["yours", "watching", "parked"];
 const COUNT_LABEL: Record<Move, string> = { yours: "Yours", watching: "Watching", parked: "Parked" };
 
@@ -62,6 +63,17 @@ export function Radio() {
     setTuned(id);
     setPane(to);
   };
+  // A link elsewhere in Relay (Day's "Open its Log") tunes the radio with
+  // `?radio=<session>&pane=<pane>`; each visit to such a link tunes afresh.
+  const location = useLocation();
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const id = params.get("radio");
+    if (!id) return;
+    const to = params.get("pane") as Pane | null;
+    setTuned(id);
+    setPane(to && PANES.includes(to) ? to : "chat");
+  }, [location.key, location.search]);
 
   return (
     <>

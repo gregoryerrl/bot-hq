@@ -1,0 +1,241 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { Providers } from "../Providers";
+import { dayStart } from "./Day";
+import { kindCounts } from "./Journal";
+import RelayApp from "./RelayApp";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/plugin-notification", () => ({
+  isPermissionGranted: vi.fn(async () => true),
+  requestPermission: vi.fn(async () => "granted"),
+  sendNotification: vi.fn(),
+}));
+
+const mockInvoke = vi.mocked(invoke);
+const session = (id: string, title: string) => ({
+  id,
+  title,
+  archived: false,
+  closed_at: null,
+  created_at: "2026-12-21T10:00:00Z",
+  last_message: null,
+  last_author: null,
+});
+const event = (id: number, kind: string, detail: string | null, session_id = "s-1") => ({
+  id,
+  at: "2026-12-21T11:00:00Z",
+  session_id,
+  kind,
+  agent: "hands",
+  ref_id: kind === "gate_parked" ? "g-1" : null,
+  detail,
+  source_session: null,
+  source_slug: null,
+});
+const page = (over: Record<string, unknown>) => ({
+  mark: 0,
+  events: [],
+  scanned: 0,
+  next_since_id: 0,
+  truncated: false,
+  markers: [],
+  withheld: 0,
+  ...over,
+});
+const doc = (id: number, slug: string) => ({
+  id,
+  session_id: "s-1",
+  title: "fix the parser",
+  slug,
+  updated_at: "2026-12-21T12:00:00Z",
+  done: false,
+  first_line: `the first line of ${slug}`,
+});
+
+let last: unknown;
+let journalCalls: Record<string, unknown>[];
+let itemCalls: Record<string, unknown>[];
+
+beforeEach(() => {
+  last = { session_id: "s-1", at: "2026-12-21T10:30:00Z" };
+  journalCalls = [];
+  itemCalls = [];
+  mockInvoke.mockReset();
+  mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
+    const a = (args ?? {}) as Record<string, unknown>;
+    switch (command) {
+      case "list_sessions":
+        return [session("s-drv", "alpha driver"), session("s-1", "fix the parser")];
+      case "get_last_user_activity":
+        return last;
+      case "list_control_events":
+        journalCalls.push(a);
+        // The first page scanned a whole page but shows one row: the rest
+        // were watch rows, withheld. More may follow all the same.
+        if (a["sinceId"] === 140)
+          return page({ mark: 140, events: [event(141, "turn_end", null)], scanned: 2, next_since_id: 142 });
+        return page({
+          mark: 90,
+          events: [event(91, "gate_parked", "push the branch\nsecond line kept"), event(92, "turn_end", null)],
+          scanned: 50,
+          next_since_id: 140,
+          withheld: 48,
+        });
+      case "list_action_items":
+        itemCalls.push(a);
+        return a["beforeId"] === 7
+          ? { items: [doc(5, "older-doc")], next_before_id: null }
+          : { items: [doc(9, "deploy-command")], next_before_id: 7 };
+      case "list_controller_sessions":
+        return [{ session_id: "s-drv", slugs: ["driver"] }];
+      case "get_session_project_info":
+        return { project: "alpha", provenance: "explicit" };
+      case "list_projects":
+        return [{ name: "alpha" }];
+      case "list_pending_tray":
+        return [
+          {
+            id: 1,
+            session_id: "s-drv",
+            choice_id: "c-drv",
+            agent: "driver",
+            kind: "choice",
+            prompt: "Which slice next?",
+            options: ["A", "B"],
+            status: "pending",
+            asked_at: "2026-12-21T10:00:00Z",
+            review_state: "not_applicable",
+          },
+        ];
+      case "native_projects":
+        return [];
+      case "session_doc_search":
+        return [];
+    }
+    if (command.startsWith("list_")) return [];
+    return null;
+  });
+  vi.mocked(listen).mockReset();
+  vi.mocked(listen).mockImplementation(async () => () => {});
+});
+
+function renderDay() {
+  const router = createMemoryRouter(
+    [
+      {
+        path: "relay/*",
+        element: <RelayApp classicPages={[{ path: "sessions/:id", element: <p>a hosted session</p> }]} />,
+      },
+    ],
+    { initialEntries: ["/relay/day"] },
+  );
+  render(
+    <Providers>
+      <RouterProvider router={router} />
+    </Providers>,
+  );
+  return router;
+}
+
+const main = () => within(screen.getByRole("main"));
+
+describe("dayStart", () => {
+  it("starts at the last words, at the journal's start when none, or hours back from the pick", () => {
+    expect(dayStart("words", { session_id: "s", at: "2026-12-21T10:30:00Z" }, 0)).toEqual({
+      sinceAt: "2026-12-21T10:30:00Z",
+    });
+    expect(dayStart("words", null, 0)).toEqual({ sinceId: 0 });
+    const at = Date.parse("2026-12-22T04:00:00Z");
+    expect(dayStart(4, null, at)).toEqual({ sinceAt: "2026-12-22T00:00:00.000Z" });
+  });
+});
+
+describe("kindCounts", () => {
+  it("counts the rows per kind, most first", () => {
+    expect(kindCounts([event(1, "b", null), event(2, "a", null), event(3, "b", null)])).toEqual([
+      ["b", 2],
+      ["a", 1],
+    ]);
+  });
+});
+
+describe("Day", () => {
+  it("reads the journal since the last words and shows its rows whole", async () => {
+    renderDay();
+    expect(await main().findByText(/Shown: Since your last words, .* in fix the parser\./)).toBeInTheDocument();
+    const rows = within(await main().findByRole("list", { name: "Journal rows" }));
+    expect(rows.getByText(/push the branch\s+second line kept/)).toBeInTheDocument();
+    expect(rows.getByText("g-1")).toBeInTheDocument();
+    expect(journalCalls[0]).toEqual({ sinceId: null, sinceAt: "2026-12-21T10:30:00Z", limit: 50 });
+    const kinds = within(main().getByRole("region", { name: "Journal rows: counts by kind" }));
+    expect(kinds.getByText(/over the 2 rows read so far/)).toBeInTheDocument();
+    expect(kinds.getByText(/48 watch rows withheld/)).toBeInTheDocument();
+  });
+
+  it("asks for more while the last page scanned a whole page, whatever it showed", async () => {
+    renderDay();
+    fireEvent.click(await main().findByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(journalCalls).toContainEqual({ sinceId: 140, sinceAt: null, limit: 50 }));
+    expect(await main().findByRole("button", { name: "Read newer rows" })).toBeInTheDocument();
+    expect(main().getByText(/over the 3 rows read so far/)).toBeInTheDocument();
+  });
+
+  it("reads a fixed span back from the moment it is picked, and says so", async () => {
+    renderDay();
+    await main().findByRole("list", { name: "Journal rows" });
+    const before = Date.now();
+    fireEvent.click(main().getByRole("button", { name: "4 h" }));
+    expect(await main().findByText(/Shown: The last 4 hours, since/)).toBeInTheDocument();
+    await waitFor(() => expect(journalCalls.length).toBeGreaterThan(1));
+    const at = Date.parse(journalCalls[journalCalls.length - 1]["sinceAt"] as string);
+    expect(at).toBeGreaterThanOrEqual(before - 4 * 3_600_000);
+    expect(at).toBeLessThanOrEqual(Date.now() - 4 * 3_600_000);
+  });
+
+  it("reads from the journal's start when no words are on record", async () => {
+    last = null;
+    renderDay();
+    expect(await main().findByText(/No words of yours on record/)).toBeInTheDocument();
+    await waitFor(() => expect(journalCalls[0]).toEqual({ sinceId: 0, sinceAt: null, limit: 50 }));
+  });
+
+  it("pages the FOR YOU documents back by id", async () => {
+    renderDay();
+    expect(await main().findByText("deploy-command")).toBeInTheDocument();
+    fireEvent.click(main().getByRole("button", { name: "Older documents" }));
+    expect(await main().findByText("older-doc")).toBeInTheDocument();
+    expect(itemCalls).toEqual([{ beforeId: null }, { beforeId: 7 }]);
+    expect(main().queryByRole("button", { name: "Older documents" })).not.toBeInTheDocument();
+  });
+
+  it("lists a Driver's open cards and tunes the radio to its Log", async () => {
+    const router = renderDay();
+    const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
+    expect(await driver.findByText("Which slice next?")).toBeInTheDocument();
+    fireEvent.click(driver.getByRole("link", { name: "Open its Log" }));
+    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
+    await waitFor(() => expect(radio.getByRole("tab", { name: "Log" })).toHaveAttribute("aria-selected", "true"));
+    expect(router.state.location.search).toBe("?radio=s-drv&pane=log");
+  });
+
+  it("opens a Driver's card in the Queue", async () => {
+    const router = createMemoryRouter(
+      [{ path: "relay/*", element: <RelayApp classicPages={[]} /> }],
+      { initialEntries: ["/relay/day"] },
+    );
+    render(
+      <Providers>
+        <RouterProvider router={router} />
+      </Providers>,
+    );
+    const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
+    fireEvent.click(await driver.findByRole("button", { name: /Which slice next\?/ }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/queue"));
+    expect(router.state.location.search).toBe("?card=c-drv");
+  });
+});

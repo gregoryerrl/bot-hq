@@ -542,3 +542,25 @@
 .relay .rl-confirm button { margin-right: 8px; }
 .relay .rl-meter { margin: 4px 0; color: var(--text); }
 .relay .rl-newsession { margin-left: 10px; }
+
+/* Day and the journal. */
+.relay .rl-span { display: flex; gap: 6px; flex-wrap: wrap; }
+.relay .rl-span button { font: 600 12.5px var(--mono); padding: 5px 10px; border-radius: 7px; background: var(--surf2); color: var(--mute); border: 1px solid var(--line2); }
+.relay .rl-span button[aria-pressed="true"] { background: var(--selected); color: var(--ink); border-color: var(--accent-line); }
+.relay .rl-shown { margin: 0; color: var(--ink); font-weight: 600; }
+.relay .rl-note { color: var(--dim); font-size: 13px; margin: 4px 0; }
+.relay .rl-kinds ul { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.relay .rl-kinds li { font: 12.5px var(--mono); color: var(--mute); }
+.relay .rl-kinds li b { color: var(--ink); margin-left: 4px; }
+.relay .rl-events { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 4px; }
+.relay .rl-event {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 7px 12px;
+  border-radius: 9px; background: var(--surf); border: 1px solid var(--line);
+}
+.relay .rl-event a { color: var(--grape); }
+.relay .rl-evtime { font: 12px var(--mono); color: var(--dim); }
+.relay .rl-evkind { font: 700 12.5px var(--mono); color: var(--ink); }
+.relay .rl-evagent, .relay .rl-evref, .relay .rl-evsrc { font: 12px var(--mono); color: var(--mute); }
+.relay .rl-evdetail { flex-basis: 100%; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 var(--mono); color: var(--text); margin: 2px 0 0; }
+.relay .rl-drivers > li { padding: 9px 12px; border-radius: 9px; background: var(--surf); border: 1px solid var(--line); }
+.relay .rl-drivers a { color: var(--grape); }
