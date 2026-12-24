@@ -194,7 +194,7 @@ and replayed on that holder's completion, its respawn, or
 `HALT_WIND_DOWN_GRACE` — `release_ring` is the one restart body. Ring in-memory
 state (deferred/held/summons/staged/laps) is lost on restart; only `open_gates`
 reseeds. Gate rows are recognised by `is_gate_options`/`GATE_OPTIONS_JSON`
-(`storage/tray.rs`; the frontend mirrors it in `HaltBanner.tsx::isApproval`) —
+(`storage/tray.rs`; the frontend mirrors it in `trayKinds.ts::isApproval`) —
 `session_tray.kind` is `'choice'` for questions AND approvals (round 7 A8, T2).
 Staged text lives in `AppState` memory AND `sessions.staged_message`
 (B1-F11). CL `notes.md` "Session runtime" for the interrupt model.
@@ -778,7 +778,7 @@ without polling.
 | `frontend/src/components/ChatMessage.tsx` | one text / phase / notice row, and `MessageHeader` (the byline) — tool rows never reach it | M |
 | `frontend/src/components/ToolBurst.tsx` | a burst as ONE line (`3 tools · Bash ×2, Read · 14s · 1 failed`, or a single call itself) with every named file's View link; opened, one line per call with its result's first line, a passed/failed/running mark, thumbnails for image results and the raw call behind "raw" | M |
 | `frontend/src/components/DocumentPane.tsx` | Tray tab + I/P/A/V doc tabs + custom-document tabs (untagged docs, round 11); `DocArticle` shared by phase and custom docs | L |
-| `frontend/src/components/HaltBanner.tsx` | HALT state + the SOLE `isApproval`/`isTrayItem` predicates; its tray pointer calls `onOpenTray` (SessionView → DocumentPane's `openTraySignal`) | M |
+| `frontend/src/components/HaltBanner.tsx` | HALT state (re-exports `isApproval`/`isTrayItem` from `lib/trayKinds.ts`); its tray pointer calls `onOpenTray` (SessionView → DocumentPane's `openTraySignal`) | M |
 | `frontend/src/components/ClosedSessionBar.tsx` | what a CLOSED session shows in place of its composer: read-only history + the **Reopen** button (`reopen_session`) — the only path that revives an archived roster (round 10) | S |
 | `frontend/src/components/ApprovalGate.tsx` | Approve/Reject gate replacing the input; an urgent gate's red frame + reason (feedback #52) | M |
 | `frontend/src/components/ScheduledRuns.tsx` | the approved gates waiting for their run window (feedback #66a): when each runs (`runsLabel`, local clock, counts down), the command, and Cancel → `cancel_scheduled_gate` | S |
@@ -850,6 +850,7 @@ every other FE area imports.
 | `frontend/src/lib/participants.ts` | `ParticipantView`, label/slug/slot-key resolution, `isSpawnable` (stale mirror), runtime keys | M |
 | `frontend/src/lib/effort.ts` | the effort model post-no-inherit: `EFFORT_LEVELS`/`ULTRACODE`/`DEFAULT_EFFORT` + choice↔stored-pair mapping shared by the dialog and the Roles tab; `DEFAULT_EFFORT` is pinned to the Rust floor by `overrides.rs::frontend_default_effort_matches_the_rust_floor` | S |
 | `frontend/src/lib/participantNames.ts` | `UNKNOWN_PARTICIPANT` leaf (breaks a cycle) | S |
+| `frontend/src/lib/trayKinds.ts` | the SOLE `isApproval` / `isTrayItem` predicates, a leaf (breaks a cycle); `HaltBanner.tsx` re-exports them | S |
 | `frontend/src/lib/time.ts`, `frontend/src/lib/phase.ts`, `frontend/src/lib/cn.ts`, `frontend/src/lib/staging.ts`, `frontend/src/lib/filePaste.ts`, `frontend/src/lib/tokenExpand.ts`, `frontend/src/lib/lineDiff.ts` | time/phase/clsx/staged-answer/file-paste/token-expansion/LCS-line-diff helpers (`stagedKey` + `picksDiffer` are the re-stage effect's pure half; `uriListToPaths`/`pathsToInsertText` are the composer's paste-drop half) | S |
 | `frontend/src/lib/telemetry.ts` | hand-mirrored `TelemetryStatus` + `shouldShowDiagnosticsAsk` + PRIVACY_URL | S |
 | `frontend/src/lib/osNotifications.ts` | OS-escalation pure policy: `planFlush` dedupe/60s-cooldown/burst-coalesce (≥3 → “N sessions need you”), the urgent gate's `urgentToast` / `nextUrgentDelay` (10 min × 6), + the on/off localStorage pref | S |

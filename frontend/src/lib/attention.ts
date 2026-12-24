@@ -1,7 +1,7 @@
-import { isApproval, isTrayItem } from "../components/HaltBanner";
 import type { HaltDriver } from "./bindings";
 import { driverMoves } from "./heldBy";
 import { parseUtcMs } from "./time";
+import { isApproval, isTrayItem } from "./trayKinds";
 
 // Single source of the idle-unflagged attention badge — the label AND the
 // tooltip. Both surfaces that render it derive from here: SessionTile (the
