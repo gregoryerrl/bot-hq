@@ -48,8 +48,11 @@ impl SignalingBridge {
         } else if unread_by(storage, id, &called).await?.is_empty() {
             Done { why: Some("the message was delivered before; nothing was done".into()), ..Done::default() }
         } else {
+            // Read before the summons: an idle ring deals that one at once,
+            // and its turn is not one the message waits for.
+            let busy = self.live_activity(session).await.is_some_and(|a| a.any_busy() || a.turn_in_flight());
             let woken = self.summon(storage, session, id, &called).await?;
-            let mut done = self.release_for(&core, storage, claim, id, &called).await;
+            let mut done = self.release_for(&core, storage, claim, id, &called, busy).await;
             done.wake |= woken;
             done
         };
@@ -59,7 +62,7 @@ impl SignalingBridge {
 
     /// Start or resume the target, as far as the caller may. A refused step
     /// ends it; what was done until then is in the answer.
-    async fn release_for(&self, core: &Arc<AppState>, storage: &Storage, claim: &ControlClaim, message: i64, called: &[i64]) -> Done {
+    async fn release_for(&self, core: &Arc<AppState>, storage: &Storage, claim: &ControlClaim, message: i64, called: &[i64], busy: bool) -> Done {
         let session = claim.target();
         let dormant = !core.has_live_runtime(session).await;
         let mut done = Done::default();
@@ -91,7 +94,7 @@ impl SignalingBridge {
                 return done;
             }
             Stands::Free { halt: None, paused_since: None } => {
-                if !done.started && self.live_activity(session).await.is_some_and(|a| a.any_busy() || a.turn_in_flight()) {
+                if busy {
                     done.why = Some("a turn is under way; the message waits for its end, and behind any halt that turn declares".into());
                 }
                 return done;
@@ -158,8 +161,11 @@ impl SignalingBridge {
             if let Some((by, slug)) = crate::storage::held_by(&halt.by).filter(|by| *by != (actor.session_id.as_str(), actor.slug.as_str())) {
                 return Ok(Stands::Kept(format!("the controller {slug} of {by} holds the session at rest")));
             }
-            if let Some(at) = halt.wake_at.as_ref().filter(|_| halt.reason.starts_with(PROVIDER_LIMIT_HALT_PREFIX)) {
-                return Ok(Stands::Kept(format!("the session rests under a provider limit's halt, which wakes it at {at}")));
+            // An instant that passed wakes nobody: the session was paused or
+            // down at it. One that cannot be read counts as still ahead.
+            let ahead = |at: &str| chrono::DateTime::parse_from_rfc3339(at).map_or(true, |at| at > chrono::Utc::now());
+            if let Some(at) = halt.wake_at.as_ref().filter(|at| halt.reason.starts_with(PROVIDER_LIMIT_HALT_PREFIX) && ahead(at)) {
+                return Ok(Stands::Kept(format!("the session rests under a provider limit's halt until {at}")));
             }
         }
         Ok(Stands::Free { halt, paused_since: pause.map(|p| p.paused_at) })

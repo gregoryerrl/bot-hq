@@ -175,7 +175,7 @@ async fn a_message_releases_nothing_that_is_not_its_senders_to_release() {
         let s = r.storage();
         let cases = [
             ("gated", "an approval gate is pending"),
-            ("limited", "a provider limit's halt, which wakes it at 2199-01-01T00:00:00Z"),
+            ("limited", "a provider limit's halt until 2199-01-01T00:00:00Z"),
             ("held", "the controller hands of second holds the session"),
             ("users", "the user paused the session"),
             ("others", "another controller paused the session"),
@@ -260,7 +260,7 @@ async fn a_message_does_not_release_a_halt_that_waits_for_a_restart() {
 #[tokio::test]
 async fn a_message_delivered_now_releases_what_its_senders_resume_does() {
     let mut r = Rooms::new().await;
-    for id in ["plain", "timed", "limited", "held", "paused", "busy", "idle"] {
+    for id in ["plain", "timed", "limited", "overdue", "held", "paused", "busy", "idle"] {
         r.h.room(id).await;
         r.h.f.state.ensure_session_started(id).await.unwrap();
     }
@@ -268,15 +268,17 @@ async fn a_message_delivered_now_releases_what_its_senders_resume_does() {
     s.declare_session_halt("plain", "hands", "done").await.unwrap();
     s.declare_temporary_session_halt("timed", "hands", "waiting on CI", "2199-01-01T00:00:00Z").await.unwrap();
     s.declare_session_halt("limited", "hands", &format!("{PROVIDER_LIMIT_HALT_PREFIX} \"a limit\"")).await.unwrap();
+    // A limit whose reset passed while nothing could wake the session.
+    s.declare_temporary_session_halt("overdue", "hands", &format!("{PROVIDER_LIMIT_HALT_PREFIX} \"a limit\""), "2026-12-01T00:00:00Z").await.unwrap();
     s.declare_session_halt("held", "controller:driver/hands", "at rest").await.unwrap();
     r.activity("paused").await.latch_pause();
     s.record_pause("paused", &mine(), crate::core::activity::PAUSE_AT_REST).await.unwrap();
     r.told();
-    for (id, by) in [("plain", "hands"), ("timed", "hands"), ("limited", "hands"), ("held", "controller:driver/hands")] {
+    for (id, by) in [("plain", "hands"), ("timed", "hands"), ("limited", "hands"), ("overdue", "hands"), ("held", "controller:driver/hands")] {
         let reply = r.deliver(id, &format!("{id}-now"), "Go on.").await.unwrap();
         assert_eq!(did(&reply), (false, true, None), "{id}: {reply}");
         let halt = &reply["released"]["halt"];
-        assert_eq!((halt["by"].as_str(), halt["provider_limit"].as_bool()), (Some(by), Some(id == "limited")), "{id}: {reply}");
+        assert_eq!((halt["by"].as_str(), halt["provider_limit"].as_bool()), (Some(by), Some(matches!(id, "limited" | "overdue"))), "{id}: {reply}");
         assert_eq!(r.told(), [r.seat_of(id, "hands").await, 0], "{id}");
         assert_eq!(r.steps(id).await.last().unwrap(), "resume ok", "{id}");
     }
@@ -327,6 +329,20 @@ async fn what_changes_during_the_start_is_seen_before_the_resume() {
         r.h.driver.set_paused(false);
         r.h.f.end().await;
     }
+}
+
+/// A real ring at rest with no halt deals the message at once, and its turn
+/// is not told as one the message waits for.
+#[tokio::test]
+async fn the_turn_that_reads_the_message_is_not_what_it_waits_for() {
+    let mut r = Rooms::new().await;
+    let reply = r.deliver("s1", "n1", "Go on.").await.unwrap();
+    assert_eq!(did(&reply), (false, false, None), "{reply}");
+    let dealt = tokio::time::timeout(Duration::from_secs(5), r.h.f.seats[0].input.recv()).await;
+    assert!(dealt.is_ok_and(|input| input.is_some()), "the idle ring deals it");
+    let reply = r.deliver("s1", "n2", "And then this.").await.unwrap();
+    assert!(did(&reply).2.unwrap().contains("a turn is under way"), "{reply}");
+    r.h.f.end().await;
 }
 
 /// A real ring: the participant the message names is dealt it, though the
