@@ -29,27 +29,40 @@ function useLedger(sessions: SessionInfo[]) {
   return { all: ledger(results.flatMap((r) => r.data ?? [])), reads };
 }
 
-/** How many answered cards are drawn: the newest of those chosen. */
-const LEDGER_ROWS = 50;
+/** How many answered cards are drawn at a time: the newest of those chosen,
+ *  then further back. The read itself is whole. */
+export const LEDGER_STEP = 50;
+/** The ledger's filters, and what one with no card says. */
 const WHOSE = [
-  ["all", "All"],
-  ["you", "Answered by you"],
-  ["driver", "Answered by a Driver"],
+  ["all", "All", "No answered cards in the open sessions."],
+  ["you", "Answered by you", "No card of the open sessions was answered by you."],
+  ["driver", "Answered by a Driver", "No card of the open sessions was answered by a Driver."],
+  ["rest", "The rest", "Every settled card of the open sessions has a name on record."],
 ] as const;
 
 function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: string) => string }) {
   const { all, reads } = useLedger(sessions);
   const [whose, setWhose] = useState<(typeof WHOSE)[number][0]>("all");
+  const [drawn, setDrawn] = useState(LEDGER_STEP);
   if (reads.state === "loading") return <p className="rl-empty">Reading the answered cards…</p>;
-  const of = (who: typeof whose) => (who === "all" ? all : all.filter((r) => decidedBy(r) === who));
+  const of = (who: typeof whose) => (who === "all" ? all : all.filter((r) => (decidedBy(r) ?? "rest") === who));
   const chosen = of(whose);
-  const rows = chosen.slice(0, LEDGER_ROWS);
+  const rows = chosen.slice(0, drawn);
+  const older = Math.min(LEDGER_STEP, chosen.length - rows.length);
   return (
     <div className="rl-ledger">
       {all.length > 0 && (
         <div className="rl-span" role="group" aria-label="Whose answers">
           {WHOSE.map(([who, words]) => (
-            <button key={who} type="button" aria-pressed={whose === who} onClick={() => setWhose(who)}>
+            <button
+              key={who}
+              type="button"
+              aria-pressed={whose === who}
+              onClick={() => {
+                setWhose(who);
+                setDrawn(LEDGER_STEP);
+              }}
+            >
               {words} · {of(who).length}
             </button>
           ))}
@@ -60,14 +73,11 @@ function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: 
           No answer from {reads.what.join(", ")}; their cards are not listed.
         </p>
       )}
-      {rows.length === 0 && (
-        <p className="rl-empty">
-          {all.length === 0
-            ? "No answered cards in the open sessions."
-            : `No card of the open sessions was answered by ${whose === "you" ? "you" : "a Driver"}.`}
-        </p>
+      {rows.length === 0 && <p className="rl-empty">{WHOSE.find(([who]) => who === whose)![2]}</p>}
+      {whose === "rest" && rows.length > 0 && (
+        <p className="rl-note">Withdrawn, replaced by a newer card, settled by a rule, or answered with no name on record.</p>
       )}
-      {chosen.length > rows.length && (
+      {older > 0 && (
         <p className="rl-note">
           The newest {rows.length} of {chosen.length}.
         </p>
@@ -94,6 +104,11 @@ function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: 
           </article>
         );
       })}
+      {older > 0 && (
+        <button type="button" className="rl-soft" onClick={() => setDrawn(rows.length + LEDGER_STEP)}>
+          Older · {older} more
+        </button>
+      )}
     </div>
   );
 }

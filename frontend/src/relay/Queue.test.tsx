@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { formatShort } from "../lib/time";
 import type { Card } from "./cards";
 import { useActivityStore } from "../stores/activity";
-import { Queue } from "./Queue";
+import { LEDGER_STEP, Queue } from "./Queue";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
@@ -326,7 +326,7 @@ describe("the queue's reads", () => {
     ];
     renderQueue();
     fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
-    expect(await screen.findByText("Answered: Yes — the user")).toBeInTheDocument();
+    expect(await screen.findByText("Answered: Yes — you")).toBeInTheDocument();
     expect(screen.getByText("Answered: No — Who answered is not recorded (actor unreadable)")).toBeInTheDocument();
     expect(screen.getByText("Withdrawn — nobody answered it; who withdrew it is not recorded")).toBeInTheDocument();
     expect(screen.queryByText("still running")).toBeNull();
@@ -346,8 +346,27 @@ describe("the queue's reads", () => {
     expect(shown()).toEqual(["Mine?"]);
     fireEvent.click(screen.getByRole("button", { name: "Answered by a Driver · 1" }));
     expect(shown()).toEqual(["Its?"]);
+    fireEvent.click(screen.getByRole("button", { name: "The rest · 1" }));
+    expect(shown()).toEqual(["Nobody's?"]);
+    expect(screen.getByText(/^Withdrawn, replaced by a newer card, settled by a rule/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "All · 3" }));
     expect(shown()).toHaveLength(3);
+    expect(screen.queryByText(/^Withdrawn, replaced by a newer card/)).toBeNull();
+  });
+
+  it("goes back a step at a time until every answered card is drawn", async () => {
+    settled = Array.from({ length: LEDGER_STEP + 3 }, (_, i) =>
+      card({ choice_id: `c${i}`, prompt: `Ask ${i}?`, status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: new Date(Date.UTC(2026, 11, 21, 10, i)).toISOString() }),
+    );
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
+    const older = await screen.findByRole("button", { name: "Older · 3 more" });
+    expect(screen.getAllByRole("article")).toHaveLength(LEDGER_STEP);
+    expect(screen.queryByText("Ask 0?")).toBeNull();
+    fireEvent.click(older);
+    expect(screen.getAllByRole("article")).toHaveLength(LEDGER_STEP + 3);
+    expect(screen.getByText("Ask 0?")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Older/ })).toBeNull();
   });
 
   it("gives an answered row its command, its session's link and a time, and no key hint", async () => {

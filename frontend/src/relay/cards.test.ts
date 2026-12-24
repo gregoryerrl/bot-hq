@@ -91,7 +91,7 @@ describe("the ledger", () => {
       card({ choice_id: "e", kind: "approval", options: ["Approve", "Reject"], status: "auto_running", asked_at: "2026-12-21T12:00:00Z" }),
     ];
     expect(ledger(rows).map((c) => c.choice_id)).toEqual(["b", "a", "c"]);
-    expect(words(rows[0])).toEqual({ what: "Answered: Yes", who: "the user" });
+    expect(words(rows[0])).toEqual({ what: "Answered: Yes", who: "you" });
     // A Driver by its session's name, its slug off the screen.
     expect(words(rows[1]).who).toBe("the Driver “alpha driver”");
     expect(ledgerWords(rows[1], (id) => id).who).toBe("the Driver “s-x”");

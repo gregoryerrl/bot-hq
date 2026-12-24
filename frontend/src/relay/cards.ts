@@ -114,16 +114,18 @@ export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "revi
  *  here. */
 export const approveLocked = (c: Pick<Card, "review_state">) => c.review_state === "queued_for_review";
 
-/** A row's recorded decider with its session by title: the backend names a
- *  controller `<slug> of <session> (delegated controller)`. */
+/** A row's recorded decider in words, a controller with its session by title:
+ *  the backend writes `the user`, or `<slug> of <session> (delegated
+ *  controller)`. */
 export function deciderWords(by: string, titleOf: (sessionId: string) => string): string {
   const controller = CONTROLLER.exec(by);
-  return controller ? `the Driver “${titleOf(controller[1])}”` : by;
+  if (controller) return `the Driver “${titleOf(controller[1])}”`;
+  return by === "the user" ? "you" : by;
 }
 const CONTROLLER = /^\S+ of (\S+) \(delegated controller\)$/;
 
 /** Who answered a settled row: the user, a Driver, or nobody on record (it was
- *  withdrawn, settled by a rule, or its decider cannot be read). */
+ *  withdrawn, replaced, settled by a rule, or its decider cannot be read). */
 export function decidedBy(c: Pick<Card, "status" | "decided_by">): "you" | "driver" | null {
   if (c.status !== "answered" || c.decided_by === null) return null;
   return CONTROLLER.test(c.decided_by) ? "driver" : c.decided_by === "the user" ? "you" : null;
