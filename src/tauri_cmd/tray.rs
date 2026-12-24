@@ -384,6 +384,17 @@ pub async fn cancel_scheduled_gate(
     Ok(bridge.cancel_scheduled_gate(&choice_id).await?)
 }
 
+/// Every session's approved gates still waiting for their window, for Relay's
+/// Control pane: a session's own page reads them out of its tray.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_scheduled_gates(
+    bridge: tauri::State<'_, Arc<SignalingBridge>>,
+) -> Result<Vec<SessionTrayView>, AppError> {
+    let rows = bridge.scheduled_gates().await?;
+    Ok(tray_views(&bridge, rows, None).await)
+}
+
 /// All tray rows for a session, oldest-first (the Tab filters/render decide
 /// what to show). Reads the durable table via the bridge, so it survives
 /// restarts and includes resolved history.

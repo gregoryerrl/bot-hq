@@ -62,6 +62,8 @@ const TRAY_KEYS = [
   // per session, and for the dashboard and bell, every open session's.
   "get_session_halt",
   "list_session_halts",
+  // Relay: an Approve before its window schedules a run, a Cancel ends it.
+  "list_scheduled_gates",
 ] as const;
 // A phase advance changes only the chip, not doc data (docs refresh via DOC_KEYS
 // on a `doc_changed` event) — so `session_doc_search` belongs only in DOC_KEYS.
@@ -79,6 +81,8 @@ const CLOSE_KEYS = [
   "list_controller_sessions",
   "list_session_drivers",
   "list_action_items",
+  // Relay: a close cancels the session's scheduled runs.
+  "list_scheduled_gates",
 ] as const;
 // Filesystem-watcher CL freshness. `cl:changed` fires AFTER the watcher re-syncs
 // the SQLite index for the changed scope, so refetching here reads fresh rows.

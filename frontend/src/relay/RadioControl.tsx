@@ -1,14 +1,19 @@
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { invoke } from "@tauri-apps/api/core";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ContextMeter } from "../components/ContextMeter";
+import { ScheduledRuns } from "../components/ScheduledRuns";
 import { useTauriQuery } from "../hooks/useInvoke";
-import type { ContextReadingView, SessionDocumentView } from "../lib/bindings";
-import { participantRuntime, useParticipantLabels } from "../lib/participants";
+import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
+import type { ContextReadingView, SessionDocumentView, SessionTrayView } from "../lib/bindings";
+import { authorLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
 import { useContextStore } from "../stores/context";
+import { once } from "./once";
 import { newestPart, RelayMarkdown } from "./RelayMarkdown";
 import { SessionControls } from "./SessionControls";
 import { relayDocPath, relaySessionPath } from "./shellSetting";
-import type { Station } from "./stations";
+import type { Station, Undriven } from "./stations";
 import { When } from "./When";
 
 /** The slug of the document a Driver keeps its log in. */
@@ -105,11 +110,85 @@ function StoredReading({ sessionId, slug, name }: { sessionId: string; slug: str
   );
 }
 
+/** One session's approved runs that wait for their window, each with its
+ *  Cancel, which asks first (the classic `ScheduledRuns`). */
+function Scheduled({ sessionId, rows }: { sessionId: string; rows: SessionTrayView[] }) {
+  const client = useQueryClient();
+  const { labels, hues } = useParticipantLabels(sessionId);
+  return (
+    <div className="rl-skin">
+      <ScheduledRuns
+        rows={rows}
+        label={(agent) => authorLabel(agent, labels)}
+        hues={hues}
+        onCancel={async (choiceId) => {
+          await invoke("cancel_scheduled_gate", { choiceId });
+          await client.invalidateQueries({ queryKey: ["list_scheduled_gates"] });
+        }}
+      />
+    </div>
+  );
+}
+
+/** The sessions of a place under their Driver's own: a row each, which opens
+ *  that session's Pause, Resume and Close, one at a time; an approved run that
+ *  waits for its window stands under its row without a click. */
+function SessionsUnder({ place, own }: { place: Pick<Station, "items">; own?: string }) {
+  const [openId, setOpenId] = useState<string | null>(null);
+  const gates = useTauriQuery<SessionTrayView[]>("list_scheduled_gates", {}, { refetchInterval: HALT_REFRESH_MS });
+  const gatesOf = (id: string) => (gates.data ?? []).filter((g) => g.session_id === id);
+  const sessions = place.items.flatMap((i) => i.members).filter((m) => m.kind === "session");
+  return (
+    <section aria-label="Sessions here">
+      {gates.isError && (
+        <p role="alert" className="rl-alert">
+          The approved runs that wait for their time could not be read.
+        </p>
+      )}
+      {own && gatesOf(own).length > 0 && <Scheduled sessionId={own} rows={gatesOf(own)} />}
+      <h3 className="rl-sect">Sessions here · {sessions.length}</h3>
+      {sessions.length === 0 && <p className="rl-empty">No session stands here.</p>}
+      {sessions.map((s) => (
+        <Fragment key={s.id}>
+          <button
+            type="button"
+            className="rl-rcard rl-opens"
+            aria-expanded={s.id === openId}
+            onClick={once(() => setOpenId(s.id === openId ? null : s.id))}
+          >
+            {s.title}
+            {s.id !== openId && <span>{s.reason}</span>}
+          </button>
+          {gatesOf(s.id).length > 0 && <Scheduled sessionId={s.id} rows={gatesOf(s.id)} />}
+          {s.id === openId && (
+            <>
+              <SessionControls sessionId={s.id} noun="session" />
+              <p className="rl-rfoot">
+                <Link to={sessionPath(s.id)}>Open the whole session</Link>
+              </p>
+            </>
+          )}
+        </Fragment>
+      ))}
+    </section>
+  );
+}
+
+/** The controls of what stands under no Driver: its sessions' alone. */
+export function UndrivenControl({ place }: { place: Undriven }) {
+  return (
+    <div className="rl-rscroll">
+      <SessionsUnder place={place} />
+    </div>
+  );
+}
+
 /**
  * The tuned Driver's controls: Pause, Resume and Close (`SessionControls`,
- * the classic session's own commands, shared with Relay's session page);
- * each Driver participant's context meter (the classic `ContextMeter`); and
- * links to its handoff documents. No card is answered here.
+ * the classic session's own commands, shared with Relay's session page); the
+ * same for each session under it; each Driver participant's context meter (the
+ * classic `ContextMeter`); and links to its handoff documents. No card is
+ * answered here.
  */
 export function RadioControl({ station }: { station: Station }) {
   const sessionId = station.sessionId;
@@ -124,6 +203,7 @@ export function RadioControl({ station }: { station: Station }) {
       {/* Keyed: a Close confirmation opened on one station must not carry
           over to the next station's session. */}
       <SessionControls key={sessionId} sessionId={sessionId} noun="Driver session" />
+      <SessionsUnder place={station} own={sessionId} />
       <section className="rl-record" aria-label="Context">
         <h3>Context</h3>
         {drivers.length === 0 && <p className="rl-empty">Reading its roster…</p>}

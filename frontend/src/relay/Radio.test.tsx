@@ -90,6 +90,8 @@ let forYouFail: boolean;
 let stuck: unknown[];
 let stuckFail: boolean;
 let dirty = 0;
+/** The approved gates that wait for their window. */
+let scheduled: unknown[] = [];
 let watches: unknown[] = [];
 let watchesFail = false;
 let readings: unknown[] = [];
@@ -137,6 +139,7 @@ beforeEach(() => {
   stuck = [];
   stuckFail = false;
   dirty = 0;
+  scheduled = [];
   watches = [];
   watchesFail = false;
   readings = [];
@@ -224,6 +227,8 @@ beforeEach(() => {
         return a["key"] === "promptcodes" ? JSON.stringify([{ code: "where", prompt: "Where are we?\nShort." }]) : null;
       case "list_participant_context_readings":
         return readings;
+      case "list_scheduled_gates":
+        return scheduled;
       case "check_session_dirty":
         return { dirty_count: dirty };
       case "list_session_watches":
@@ -810,7 +815,7 @@ describe("the Driver radio", () => {
     const none = within(await radio().findByRole("region", { name: "No Driver" }));
     expect(none.getByText("1 open card · No Driver session open for beta")).toBeInTheDocument();
     fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
-    expect(radio().getAllByRole("tab").map((t) => t.textContent)).toEqual(["Standing", "Cards 1"]);
+    expect(radio().getAllByRole("tab").map((t) => t.textContent)).toEqual(["Standing", "Cards 1", "Control"]);
     fireEvent.click(await radio().findByRole("button", { name: /Which colour\?/ }));
     fireEvent.click(within(await radio().findByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ }));
     await waitFor(() => expect(calls("send_user_response").map(([, a]) => a)).toEqual([{ sessionId: "s-b", text: "", picks: [{ choice_id: "c-s-b", picked: "Yes" }] }]));
@@ -1015,6 +1020,57 @@ describe("the radio's Log and Control", () => {
     fireEvent.click(radio().getByRole("button", { name: "Close…" }));
     fireEvent.click(within(await radio().findByRole("alertdialog")).getByRole("button", { name: "Close it" }));
     await waitFor(() => expect(calls("close_session")).toEqual([["close_session", { sessionId: "s-drv", archive: true }]]));
+  });
+
+  it("pauses a session under the station, one opened at a time, and never the Driver for it", async () => {
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    const under = within(await radio().findByRole("region", { name: "Sessions here" }));
+    expect(under.queryByRole("button", { name: "Pause" })).toBeNull();
+    expect(under.queryByText(/alpha driver|beta chore/)).toBeNull();
+    fireEvent.click(under.getByRole("button", { name: /fix the parser #7/ }));
+    fireEvent.click(await under.findByRole("button", { name: "Pause" }));
+    await waitFor(() => expect(calls("cancel_session_turn")).toEqual([["cancel_session_turn", { sessionId: "s-1" }]]));
+    fireEvent.click(under.getByRole("button", { name: "Close…" }));
+    fireEvent.click(within(await under.findByRole("alertdialog", { name: "Close this session" })).getByRole("button", { name: "Close it" }));
+    await waitFor(() => expect(calls("close_session")).toEqual([["close_session", { sessionId: "s-1", archive: true }]]));
+  });
+
+  it("controls the sessions that stand under no Driver too", async () => {
+    pending = [tray("s-b", "choice", "Which colour?")];
+    renderRelay();
+    const none = within(await radio().findByRole("region", { name: "No Driver" }));
+    fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    fireEvent.click(await radio().findByRole("button", { name: /beta chore/ }));
+    fireEvent.click(await radio().findByRole("button", { name: "Pause" }));
+    await waitFor(() => expect(calls("cancel_session_turn")).toEqual([["cancel_session_turn", { sessionId: "s-b" }]]));
+  });
+
+  it("shows an approved run that waits for its window, and takes it back only after asking", async () => {
+    const run = (session_id: string, command_text: string) => ({
+      ...tray(session_id, "approval", "Run it?"),
+      status: "answered",
+      scheduled: true,
+      command_text,
+      run_not_before: new Date(Date.now() + 30 * 60_000).toISOString(),
+      run_not_after: new Date(Date.now() + 60 * 60_000).toISOString(),
+    });
+    scheduled = [run("s-1", "deploy the worker"), run("s-drv", "deploy the driver"), run("s-b", "deploy elsewhere")];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    const row = (await radio().findByText("deploy the worker")).closest<HTMLElement>("[data-testid=scheduled-runs]")!;
+    expect(radio().getByText("deploy the driver")).toBeInTheDocument();
+    expect(radio().queryByText("deploy elsewhere")).toBeNull();
+    fireEvent.click(within(row).getByRole("button", { name: /Cancel/ }));
+    const ask = await screen.findByRole("dialog", { name: "Cancel this scheduled run?" });
+    expect(calls("cancel_scheduled_gate")).toHaveLength(0);
+    scheduled = scheduled.slice(1);
+    fireEvent.click(within(ask).getByRole("button", { name: "Cancel run" }));
+    await waitFor(() => expect(calls("cancel_scheduled_gate")).toEqual([["cancel_scheduled_gate", { choiceId: "c-s-1" }]]));
+    await waitFor(() => expect(radio().queryByText("deploy the worker")).toBeNull());
   });
 
   it("links to its Driver's handoff document and has a context line per Driver participant only", async () => {

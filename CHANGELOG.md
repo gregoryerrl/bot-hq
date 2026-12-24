@@ -15,6 +15,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a tile on the Desk says more of the work.** Beside whose move it is stands since when. Under it, where there is one, stand the last line its Driver wrote to it and the newest document for you, which opens at the Driver's station.
 
+**Relay: pause, resume or close any session from its Driver's station.** The radio's Control lists the sessions under the station. A click on one opens its Pause, Resume and Close, the same as on its page. A command you approved that waits for its time stands under its session, with its Cancel. "No Driver" has the pane too.
+
 **The journal no longer shows a restart as a row of failures.** An install's restart ends every runtime, and each of them read "stopped after errors". They now read "stopped for the restart", folded into one line, and the start after it "bot-hq restarted, as planned".
 
 **Relay: the documents for you are read at the Driver's station.** While a session under it has one open, a station counts it in "Yours", shows "Docs" with their number beside that, and lists them in a pane of their own, where a row in Standing opens them too. A row there or on Day opens the document in place, and Done stands beside it. When a document is written again while you read it, that is said and your text stays until you ask for the new one.

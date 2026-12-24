@@ -23,7 +23,7 @@ import { Icon, Sprite } from "./Pixels";
 import { once } from "./once";
 import { CardAfter, QueueCard } from "./QueueCard";
 import { RadioChat } from "./RadioChat";
-import { RadioControl, RadioLog } from "./RadioControl";
+import { RadioControl, RadioLog, UndrivenControl } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
 import { RELAY_BASE } from "./shellSetting";
 import {
@@ -43,8 +43,8 @@ import { When } from "./When";
 
 type Pane = "chat" | "standing" | "cards" | "docs" | "log" | "watches" | "control";
 const PANES: Pane[] = ["chat", "standing", "cards", "docs", "log", "watches", "control"];
-/** What stands under no open Driver has no chat, log, watches or control. */
-const UNDRIVEN_PANES: Pane[] = ["standing", "cards", "docs"];
+/** What stands under no open Driver has no chat, log or watches. */
+const UNDRIVEN_PANES: Pane[] = ["standing", "cards", "docs", "control"];
 const MOVES: Move[] = ["yours", "watching", "parked"];
 const COUNT_LABEL: Record<Move, string> = { yours: "Yours", watching: "Watching", parked: "Parked" };
 
@@ -394,7 +394,7 @@ function Tuned({
       {station && pane === "chat" && <RadioChat station={station} />}
       {station && pane === "log" && <RadioLog station={station} />}
       {station && pane === "watches" && <RadioWatches station={station} />}
-      {station && pane === "control" && <RadioControl station={station} />}
+      {pane === "control" && (station ? <RadioControl station={station} /> : <UndrivenControl place={place} />)}
     </div>
   );
 }

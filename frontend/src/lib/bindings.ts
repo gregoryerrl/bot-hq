@@ -1982,6 +1982,18 @@ async cancelScheduledGate(choiceId: string) : Promise<Result<string, AppError>> 
 }
 },
 /**
+ * Every session's approved gates still waiting for their window, for Relay's
+ * Control pane: a session's own page reads them out of its tray.
+ */
+async listScheduledGates() : Promise<Result<SessionTrayView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_scheduled_gates") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Read a file for the viewer dialog, scoped to the session's repo + temp.
  */
 async readWorkspaceFile(sessionId: string, path: string) : Promise<Result<WorkspaceFile, AppError>> {

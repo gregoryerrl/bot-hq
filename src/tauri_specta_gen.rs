@@ -213,6 +213,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         tray::list_session_tray,
         tray::list_pending_tray,
         tray::cancel_scheduled_gate,
+        tray::list_scheduled_gates,
         // Workspace file preview (full-screen viewer)
         files::read_workspace_file,
         files::save_pasted_file,

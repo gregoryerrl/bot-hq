@@ -2572,6 +2572,13 @@ impl SignalingBridge {
             .collect()
     }
 
+    /// Every session's scheduled gates, the one that runs first first. `"9999"`
+    /// is after any time stamp a window can hold.
+    pub async fn scheduled_gates(&self) -> Result<Vec<crate::storage::SessionTrayEntry>> {
+        let storage = self.storage_handle().await.ok_or_else(|| anyhow::anyhow!("storage not configured"))?;
+        Ok(storage.due_scheduled_gates("9999").await?.into_iter().filter(is_scheduled).collect())
+    }
+
     /// A close cancels the session's scheduled gates (EYES 2f046a6f): an
     /// approved command waiting for its window would otherwise run unattended
     /// after the session — with no participant left to read its output. Each

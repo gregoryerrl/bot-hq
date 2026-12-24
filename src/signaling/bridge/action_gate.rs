@@ -5833,6 +5833,7 @@ mod tests {
         assert!(body.contains("Scheduled: the run window opens at") && !body.contains("[action_gate → exit"), "nothing ran: {body}");
         let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
         assert!(super::super::tray::is_scheduled(&row));
+        assert_eq!(bridge.scheduled_gates().await.unwrap().iter().map(|r| &r.choice_id).collect::<Vec<_>>(), [&gate]);
         assert!(row.result_row_id.is_none() && row.run_refusal.is_none());
         assert!(bridge.gate_status(&gate).await.unwrap().starts_with("approved, SCHEDULED — bot-hq runs"), "{}", bridge.gate_status(&gate).await.unwrap());
         assert!(bridge.gate_history("s1", 20, None).await.unwrap().contains("approved, scheduled for"));
@@ -5944,6 +5945,7 @@ mod tests {
         assert!(recap.detail.contains(&later[..8]) && recap.detail.contains("printf 'after-close"), "{}", recap.detail);
         assert_eq!(bridge.cancel_scheduled_at_close("s1").await, 1);
         assert!(bridge.scheduled_gates_for_session("s1").await.is_empty());
+        assert!(bridge.scheduled_gates().await.unwrap().is_empty(), "neither one that ran nor a cancelled one");
         assert!(bridge.gate_status(&later).await.unwrap().contains("the session closed before the scheduled run"));
         sqlx::query("UPDATE session_tray SET run_not_before = ? WHERE choice_id = ?")
             .bind(stamp(-1)).bind(&later).execute(storage.pool()).await.unwrap();

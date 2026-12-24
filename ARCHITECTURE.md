@@ -939,7 +939,9 @@ there, with its list over the stations on a click, and which the Desk repeats;
 since slice 2 also its `driver-log` document, and a Control pane that
 pauses with `cancel_session_turn`, resumes with `resume_session` and closes
 with the classic Close's probe, confirmation and `close_session`, beside each
-Driver participant's context meter and handoff document), an Agents page
+Driver participant's context meter and handoff document, and does the same for
+each session under the station, whose approved gates that wait for their window
+(`list_scheduled_gates`) stand there with the classic Cancel), an Agents page
 (every open session in one state — the user's move, runtime stopped, paused,
 busy, its Driver's move, dormant when `get_session_runtime` does not list it,
 idle — and the planner's tasks by status with their run), "+ Session" (the hosted
