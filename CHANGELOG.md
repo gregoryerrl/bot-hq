@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a card open at a station has the radio's height.** The list of stations left it so little room that no option of a long question was in view. The list is put away while a card is open, with a button to show it.
+
 **Relay: a Driver's halt stands in its Chat.** What a Driver says when it stops was only in Standing, so its Chat ended with an older line. The halt's words now stand among the chat's lines at their time, and stay above your answer while the chat is open.
 
 **Relay: a click that opens a card can no longer answer it.** With one card open and the pane scrolled down, a click on the next card's row put one of that card's answers under the mouse, its question out of view; a second click there sent it. A card that opens is now shown from its row on, and in the Queue from its top. No card takes a click until the mouse has moved, or its wheel has turned, since the card came. The keyboard works as before. An open card's row is two lines at most.

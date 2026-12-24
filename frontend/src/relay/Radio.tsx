@@ -85,6 +85,9 @@ export function Radio() {
   // stands under is known.
   const [wanted, setWanted] = useState<string | number | null>(null);
   const [gone, setGone] = useState<"card" | "document" | null>(null);
+  // An open card has the radio's height: the stations are put away until it is
+  // closed or they are asked for.
+  const [spread, setSpread] = useState(false);
   // The card the user picked a moment ago: opened, it takes the focus, once.
   const picked = useRef<string | null>(null);
 
@@ -120,7 +123,9 @@ export function Radio() {
     setPane(to);
     setCardId(card);
     setDocId(doc);
+    setSpread(false);
   };
+  const folded = pane === "cards" && !!cardId && !!place && tuned === place.sessionId && !spread;
   useEffect(() => {
     if (wanted === null || state.state !== "ready") return;
     if (typeof wanted === "number") {
@@ -172,6 +177,11 @@ export function Radio() {
       <div className="rl-standing" aria-label="Standing lines">
         <h2 className="rl-radiotitle">
           <Icon name="signal" /> Driver radio
+          {folded && (
+            <button type="button" className="rl-soft" onClick={() => setSpread(true)}>
+              Show the {places.length === 1 ? "station" : `${places.length} stations`}
+            </button>
+          )}
         </h2>
         {state.state === "loading" && !stood.current && <p className="rl-empty">Tuning in…</p>}
         {state.state === "failed" && (
@@ -181,7 +191,7 @@ export function Radio() {
           </p>
         )}
         {state.state === "ready" && list.length === 0 && <p className="rl-empty">No Driver session open.</p>}
-        {list.map((s, i) => (
+        {!folded && list.map((s, i) => (
           <section
             key={s.sessionId}
             className={cn(
@@ -197,7 +207,8 @@ export function Radio() {
               className="rl-tune"
               aria-pressed={s === place}
               title={`${s.title} — ${s.line}`}
-              onClick={() => tune(s.sessionId, "chat")}
+              // Closing a card brings the stations back under the mouse.
+              onClick={once(() => tune(s.sessionId, "chat"))}
             >
               <Sprite shell={i} />
               <span>
@@ -220,14 +231,14 @@ export function Radio() {
             <CountButtons counts={s.counts} docs={s.yours.docs.length} onPick={(p) => tune(s.sessionId, p)} />
           </section>
         ))}
-        {rest && (
+        {!folded && rest && (
           <section className={cn("rl-station rl-undriven", rest === place && "rl-tunedst")} aria-label="No Driver">
             <button
               type="button"
               className="rl-tune"
               aria-pressed={rest === place}
               title={rest.line}
-              onClick={() => tune(NO_DRIVER, "standing")}
+              onClick={once(() => tune(NO_DRIVER, "standing"))}
             >
               <span>
                 <strong>No Driver</strong>
@@ -285,12 +296,12 @@ function CountButtons({ counts, docs, onPick }: { counts: Counts; docs: number; 
   return (
     <div className="rl-counts">
       {MOVES.map((m) => (
-        <button key={m} type="button" onClick={() => onPick("standing")}>
+        <button key={m} type="button" onClick={once(() => onPick("standing"))}>
           {COUNT_LABEL[m]} <b>{counts[m]}</b>
         </button>
       ))}
       {docs > 0 && (
-        <button type="button" title={`${docsWords(docs)}, counted in Yours`} onClick={() => onPick("docs")}>
+        <button type="button" title={`${docsWords(docs)}, counted in Yours`} onClick={once(() => onPick("docs"))}>
           Docs <b>{docs}</b>
         </button>
       )}

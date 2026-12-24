@@ -721,6 +721,7 @@ describe("the Driver radio", () => {
       expect(radio().queryByText("Tuning in…")).toBeNull();
       expect(radio().getByLabelText("Rejection reason")).toBe(reason);
       await act(async () => answer());
+      fireEvent.click(radio().getByRole("button", { name: /^Show the .* stations$/ }));
       expect(await radio().findByText(/No Driver session open for beta, gamma|gamma/)).toBeInTheDocument();
       expect(radio().getByLabelText("Rejection reason")).toBe(reason);
       expect(reason).toHaveValue("not yet");
@@ -732,6 +733,32 @@ describe("the Driver radio", () => {
     } finally {
       elsewhere.remove();
     }
+  });
+
+  it("gives an open card the stations' room, until it is closed or they are asked for", async () => {
+    renderRelay();
+    const stationsShown = () => radio().queryAllByRole("region", { name: /^Driver of/ }).length;
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Cards 2" }));
+    expect(stationsShown()).toBe(1);
+    const row = await radio().findByRole("button", { name: /Push the branch\?/ });
+    fireEvent.click(row, { detail: 1 });
+    expect(stationsShown()).toBe(0);
+    expect(radio().getByText("alpha driver")).toBeInTheDocument();
+    // Asked for, they come back and the card stays, with what is typed on it.
+    fireEvent.change(radio().getByLabelText("Rejection reason"), { target: { value: "not yet" } });
+    fireEvent.click(radio().getByRole("button", { name: /^Show the / }));
+    expect(stationsShown()).toBe(1);
+    expect(radio().getByLabelText("Rejection reason")).toHaveValue("not yet");
+    // The next card has the room again; closed, the stations are back, and
+    // the second click of a double click on its row tunes none of them.
+    const other = radio().getByRole("button", { name: /Which slice next\?/ });
+    fireEvent.click(other, { detail: 1 });
+    expect(stationsShown()).toBe(0);
+    fireEvent.click(other, { detail: 1 });
+    expect(stationsShown()).toBe(1);
+    fireEvent.click(within(radio().getByRole("region", { name: "Driver of alpha" })).getByRole("button", { pressed: true }), { detail: 2 });
+    expect(radio().getByRole("tab", { name: "Cards 2" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("takes no answer by the mouse from a card that has just opened, until the mouse has moved", async () => {
@@ -841,6 +868,8 @@ describe("the Driver radio", () => {
     fireEvent.click(await radio().findByRole("button", { name: /Which colour\?/ }));
     fireEvent.click(within(await radio().findByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ }));
     await waitFor(() => expect(calls("send_user_response").map(([, a]) => a)).toEqual([{ sessionId: "s-b", text: "", picks: [{ choice_id: "c-s-b", picked: "Yes" }] }]));
+    fireEvent.click(radio().getByRole("button", { name: "Show the 2 stations" }));
+    expect(radio().getByRole("region", { name: "No Driver" })).toBeInTheDocument();
     // A Driver instructs it: the entry goes, and the radio has a Driver tuned.
     drivers = [{ session_id: "s-b", driver: "s-drv" }];
     act(() => fire("agent:messages:batch", [msg(1, "driver", "text", "x")]));
