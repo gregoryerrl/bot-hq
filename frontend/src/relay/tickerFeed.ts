@@ -21,7 +21,7 @@ export const TICKER_EVENTS: Readonly<Record<string, string>> = {
   "session:phase_changed": "moved to another phase",
   "session:findings_changed": "a review finding was filed or settled",
   "session:doc_changed": "a document was written",
-  "session:participant_changed": "its participants changed",
+  "session:participant_changed": "participants changed",
   "native:changed": "a planner task changed",
   "project:changed": "a project changed",
   "configuration:changed": "the settings changed",
@@ -37,6 +37,9 @@ export interface TickerEvent {
   label: string;
   /** The session the payload names, when it names one. */
   sessionId: string | null;
+  /** The project a planner event names, when it names one; the event says
+   *  nothing of the task. */
+  project: string | null;
 }
 
 /** How many lines the ticker keeps. */
@@ -54,6 +57,12 @@ export function sessionOf(payload: unknown): string | null {
   return null;
 }
 
+/** The project a payload names (`native:changed`). */
+export function projectOf(payload: unknown): string | null {
+  const project = payload && typeof payload === "object" ? (payload as Record<string, unknown>)["project"] : null;
+  return typeof project === "string" && project ? project : null;
+}
+
 interface TickerStore {
   events: TickerEvent[];
   push: (kind: string, payload: unknown, at?: number) => void;
@@ -67,7 +76,7 @@ export const useTicker = create<TickerStore>((set) => ({
   push: (kind, payload, at = Date.now()) => {
     const label = TICKER_EVENTS[kind];
     if (!label) return;
-    const e: TickerEvent = { id: nextId++, at, kind, label, sessionId: sessionOf(payload) };
+    const e: TickerEvent = { id: nextId++, at, kind, label, sessionId: sessionOf(payload), project: projectOf(payload) };
     set((s) => ({ events: [...s.events, e].slice(-TICKER_KEEP) }));
   },
   reset: () => set({ events: [] }),

@@ -110,9 +110,9 @@ describe("the frame", () => {
     act(() => handlers.get("session:closed")!({ session_id: "s-one" }));
     await act(() => queryClient.invalidateQueries({ queryKey: ["list_sessions"] }));
     await waitFor(() => expect(mockInvoke.mock.calls.filter(([c]) => c === "list_sessions").length).toBeGreaterThan(1));
-    expect(await screen.findByText("fix the parser · session closed")).toBeInTheDocument();
+    expect(await screen.findByText("session closed · fix the parser")).toBeInTheDocument();
     // Plain words only: no event name, no running count.
-    expect(screen.getByLabelText("Latest event").textContent).toMatch(/^\d\d:\d\dfix the parser · session closed$/);
+    expect(screen.getByLabelText("Latest event").textContent).toMatch(/^\d\d:\d\dsession closed · fix the parser$/);
   });
 
   it("leads back from a session to the page it was opened from, and marks Settings", async () => {

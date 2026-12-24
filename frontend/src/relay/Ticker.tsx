@@ -36,7 +36,7 @@ export function Ticker() {
   // the moment the list refreshes after `session:closed`.
   const titles = useRef(new Map<string, string>());
   for (const s of sessions ?? []) titles.current.set(s.id, s.title);
-  const title = last?.sessionId ? (titles.current.get(last.sessionId) ?? last.sessionId) : null;
+  const title = last?.sessionId ? (titles.current.get(last.sessionId) ?? last.sessionId) : last?.project;
   return (
     <div className="rl-ticker" aria-label="Latest event">
       {last ? (
@@ -44,8 +44,9 @@ export function Ticker() {
           <span className="rl-k">{clockTime(last.at)}</span>
           {/* Keyed by the event, so each new line slides in once. */}
           <span key={last.id} className="rl-s rl-new">
-            {title ? `${title} · ` : ""}
+            {/* What happened stands first: a long title is what the line cuts. */}
             {last.label}
+            {title ? ` · ${title}` : ""}
           </span>
         </>
       ) : (

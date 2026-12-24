@@ -26,6 +26,16 @@ describe("the ticker store", () => {
     ]);
   });
 
+  it("keeps the project a planner event names", () => {
+    const { push } = useTicker.getState();
+    push("native:changed", { project: "alpha" });
+    push("native:changed", { project: null });
+    expect(useTicker.getState().events.map((e) => [e.label, e.project])).toEqual([
+      ["a planner task changed", "alpha"],
+      ["a planner task changed", null],
+    ]);
+  });
+
   it(`keeps the last ${TICKER_KEEP} lines`, () => {
     const { push } = useTicker.getState();
     for (let k = 0; k < TICKER_KEEP + 5; k++) push("native:changed", null, k);
