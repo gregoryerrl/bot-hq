@@ -417,10 +417,13 @@ impl Storage {
     }
 
     /// The staged message, if this session has one — read at spawn so a relaunch
-    /// mid-stage resumes with the user's words still in the slot.
+    /// mid-stage resumes with the user's words still in the slot. Only the words
+    /// are kept: answers staged with no message leave none, and a slot restored
+    /// from that would hold nothing to deliver and lock the user out. Their
+    /// cards are still open.
     pub async fn staged_message(&self, session_id: &str) -> Result<Option<String>> {
         let row: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT staged_message FROM sessions WHERE id = ?")
+            sqlx::query_as("SELECT NULLIF(staged_message, '') FROM sessions WHERE id = ?")
                 .bind(session_id)
                 .fetch_optional(&self.pool)
                 .await
@@ -1153,6 +1156,10 @@ mod tests {
 
         // Delivery / unstage empties the slot.
         s.set_staged_message("s1", None).await.unwrap();
+        assert_eq!(s.staged_message("s1").await.unwrap(), None);
+
+        // Answers staged with no message have no words to bring back.
+        s.set_staged_message("s1", Some("")).await.unwrap();
         assert_eq!(s.staged_message("s1").await.unwrap(), None);
     }
 

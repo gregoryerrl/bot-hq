@@ -15,7 +15,7 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a session's page no longer opens on an agent's handoff.** That note is the agent's to itself, and was often the newest document.
 
-**Relay: write to a session where it stands.** A halted session under a Driver's station opens in place, with its whole reason and a message box. While a session works, the box and a question's card stage what you send instead of refusing it: it is delivered when the turn ends, and until then it stands there with "Take it back". A message and the answers to several cards can wait together, and each is taken back by itself; none replaces another. Nothing is staged from there while an unsent message stands in the session's own box.
+**Relay: write to a session where it stands.** A halted session under a Driver's station opens in place, with its whole reason and a message box. While a session works, the box and a question's card stage what you send instead of refusing it: it is delivered when the turn ends, and until then it stands there with "Take it back". A message and the answers to several cards can wait together, and each is taken back by itself; none replaces another. Nothing is staged from there while an unsent message stands in the session's own box. If bot-hq restarts before the delivery, the message is kept, and a staged answer has to be given again on its card, which is still open.
 
 **Relay: a question takes your own words, and a card can be discarded.** Both needed the session's page before. Your words are sent as the answer by the button beside them. Discard asks first and sends nothing to the agent.
 
