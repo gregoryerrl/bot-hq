@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import { useActivityStore } from "../stores/activity";
+import { useHealthStore } from "../stores/health";
 import RelayApp from "./RelayApp";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -46,6 +47,7 @@ const BODY_FILE_GATE = "gh issue comment 5 --body-file /tmp/x.md";
 
 beforeEach(() => {
   useActivityStore.setState(useActivityStore.getInitialState());
+  useHealthStore.setState(useHealthStore.getInitialState());
   closedAt = null;
   rows = [];
   trayRead = "ok";
@@ -291,6 +293,24 @@ describe("Relay's session page", () => {
     await moveTo("verify");
     // The answered question does not come back with the next phase.
     await moveTo("plan");
+  });
+
+  it("says a participant's trouble in words, with since when once an event told it", async () => {
+    const heard: [string, (e: unknown) => void][] = [];
+    mockListen.mockImplementation(async (event, cb) => {
+      heard.push([event as string, cb as (e: unknown) => void]);
+      return () => {};
+    });
+    renderPage();
+    const roster = within(await screen.findByRole("list", { name: "Who is in this session" }));
+    const hands = () => roster.getAllByRole("listitem")[0]!;
+    await waitFor(() => expect(hands()).toHaveTextContent("not working"));
+    const tell = (payload: unknown) =>
+      act(() => heard.filter(([e]) => e === "session:agent_health").forEach(([event, cb]) => cb({ event, id: 0, payload })));
+    tell({ session_id: "s-1", agent: "hands", health: "stalled" });
+    expect(hands()).toHaveTextContent(/stalled, not answering since \d/);
+    tell({ session_id: "s-1", agent: "hands", health: "running" });
+    expect(hands()).toHaveTextContent("not working");
   });
 
   it("has Pause once, among the page's tools, while a turn runs", async () => {

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -69,6 +69,7 @@ let docs: unknown[] = [];
 let dirty = 0;
 let watches: unknown[] = [];
 let watchesFail = false;
+let readings: unknown[] = [];
 const watch = (over: Record<string, unknown>) => ({
   request_id: "w",
   slug: "driver",
@@ -107,6 +108,7 @@ beforeEach(() => {
   dirty = 0;
   watches = [];
   watchesFail = false;
+  readings = [];
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -162,6 +164,8 @@ beforeEach(() => {
           : [];
       case "get_app_setting":
         return a["key"] === "promptcodes" ? JSON.stringify([{ code: "where", prompt: "Where are we?\nShort." }]) : null;
+      case "list_participant_context_readings":
+        return readings;
       case "check_session_dirty":
         return { dirty_count: dirty };
       case "list_session_watches":
@@ -585,8 +589,27 @@ describe("the radio's Log and Control", () => {
     expect(radio().queryByText("standing: slice 2")).not.toBeInTheDocument();
     expect(radio().queryByRole("link", { name: "handoff-eyes" })).not.toBeInTheDocument();
     const ctx = await radio().findByRole("region", { name: "Context" });
-    await waitFor(() => expect(within(ctx).getByText(/no reading yet/)).toBeInTheDocument());
+    await waitFor(() => expect(within(ctx).getByText(/no reading yet: one is taken when a turn ends/)).toBeInTheDocument());
     expect(within(ctx).queryByText(/EYES/)).not.toBeInTheDocument();
+  });
+
+  it("shows the last context reading on record while no turn has ended since bot-hq started", async () => {
+    const reading = (used: number | null, verdict: string, created_at: string) => ({
+      model: "m", used_tokens: used, reported_window: 1_000_000, verdict, created_at,
+    });
+    readings = [reading(100_000, "usable", "2026-12-21T08:00:00Z"), reading(420_000, "usable", "2026-12-21T09:00:00Z")];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    const ctx = await radio().findByRole("region", { name: "Context" });
+    await waitFor(() => expect(ctx).toHaveTextContent(/42% at the end of its last turn, Dec 21/));
+    cleanup();
+
+    readings = [reading(null, "no_usage", "2026-12-21T09:00:00Z")];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    expect(await radio().findByText(/gave no usable reading/)).toBeInTheDocument();
   });
 
   it("opens a long log at its newest end, and leaves the user's scroll be on a refresh", async () => {

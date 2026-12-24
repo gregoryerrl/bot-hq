@@ -660,6 +660,9 @@
 .relay .rl-roster li small { font: 11px var(--mono); color: var(--mute); }
 .relay .rl-roster li[data-state="busy"] { border-color: var(--accent-line); }
 .relay .rl-roster li[data-state="off"] { opacity: 0.6; }
+.relay .rl-roster small[data-health="retrying"] { color: var(--warn); }
+.relay .rl-roster small[data-health="stalled"],
+.relay .rl-roster small[data-health="dead"] { color: var(--bad); }
 .relay .rl-sessline { margin: 0; font-size: 12px; color: var(--mute); }
 .relay .rl-sessbody { flex: 1; min-height: 0; display: flex; }
 .relay .rl-sesschat { flex: 3 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }

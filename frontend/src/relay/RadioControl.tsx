@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef } from "react";
 import { Link } from "react-router-dom";
 import { ContextMeter } from "../components/ContextMeter";
 import { useTauriQuery } from "../hooks/useInvoke";
-import type { SessionDocumentView } from "../lib/bindings";
+import type { ContextReadingView, SessionDocumentView } from "../lib/bindings";
 import { participantRuntime, useParticipantLabels } from "../lib/participants";
 import { useContextStore } from "../stores/context";
 import { newestPart, RelayMarkdown } from "./RelayMarkdown";
@@ -77,6 +77,34 @@ export function RadioLog({ station }: { station: Station }) {
   );
 }
 
+/** The live meter starts empty at each start of bot-hq and fills when a turn
+ *  ends. Until then: the last reading on record, with its time, or why there
+ *  is none. */
+function StoredReading({ sessionId, slug, name }: { sessionId: string; slug: string; name: string }) {
+  const { data, isPending, isError } = useTauriQuery<ContextReadingView[]>("list_participant_context_readings", { sessionId, slug });
+  if (isPending) return <span> — reading its record…</span>;
+  if (isError) return <span> — its record could not be read</span>;
+  const last = data.at(-1);
+  if (!last) return <span> — no reading yet: one is taken when a turn ends</span>;
+  if (last.verdict !== "usable" || last.used_tokens === null || last.reported_window === null) {
+    return (
+      <span>
+        {" — its last turn, "}
+        <When at={last.created_at} />, gave no usable reading
+      </span>
+    );
+  }
+  return (
+    <>
+      <ContextMeter context={{ usedTokens: last.used_tokens, contextWindow: last.reported_window }} name={name} />
+      <span>
+        {" at the end of its last turn, "}
+        <When at={last.created_at} />
+      </span>
+    </>
+  );
+}
+
 /**
  * The tuned Driver's controls: Pause, Resume and Close (`SessionControls`,
  * the classic session's own commands, shared with Relay's session page);
@@ -105,7 +133,11 @@ export function RadioControl({ station }: { station: Station }) {
           return (
             <p key={p.slug} className="rl-meter">
               {name}
-              {reading ? <ContextMeter context={reading} name={name} /> : <span> — no reading yet</span>}
+              {reading ? (
+                <ContextMeter context={reading} name={name} />
+              ) : (
+                <StoredReading sessionId={sessionId} slug={p.slug} name={name} />
+              )}
             </p>
           );
         })}

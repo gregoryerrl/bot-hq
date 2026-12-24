@@ -30,6 +30,7 @@ import { useActivityStore } from "../stores/activity";
 import { useChatStore } from "../stores/chat";
 import { useContextStore } from "../stores/context";
 import { useHealthStore } from "../stores/health";
+import { HEALTH_WORDS } from "./agentState";
 import { BackLink } from "./BackLink";
 import { queueOrder, type Card } from "./cards";
 import { QueueCard } from "./QueueCard";
@@ -37,6 +38,7 @@ import { ControlAsk, ControlButtons, useSessionControls } from "./SessionControl
 import { SessionFindings } from "./SessionFindings";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 import { useSessionProjects, useStanding } from "./useRelayData";
+import { When } from "./When";
 
 /** The classic session page, hosted unchanged inside Relay. */
 export const classicSessionPath = (id: string) => `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`;
@@ -90,6 +92,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   const activity = useActivityStore((s) => s.bySession[sessionId]);
   const busy = useActivityStore((s) => s.busyBySession[sessionId]);
   const health = useHealthStore((s) => s.bySession[sessionId]);
+  const healthSince = useHealthStore((s) => s.sinceBySession[sessionId]);
   const agentContext = useContextStore((s) => s.bySession[sessionId]);
   const storedPause = useStoredPause(sessionId, activity);
   const { pendingApprovals, inputProps } = useSessionComposer(sessionId, trayRows);
@@ -278,18 +281,28 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
           <ul className="rl-roster" aria-label="Who is in this session">
             {participants.map((p) => {
               const label = participantLabel(p);
+              const state = participantRuntime(health, participants, p) ?? "running";
+              const since = participantRuntime(healthSince, participants, p);
               return (
                 <li key={p.slug} data-state={!p.enabled ? "off" : busySlugs.has(p.slug) ? "busy" : "idle"}>
-                  <HealthDot health={participantRuntime(health, participants, p)} name={label} />
+                  <HealthDot health={state} name={label} />
                   <span>{label}</span>
-                  <small>
+                  <small data-health={state}>
                     {!p.enabled
                       ? "disabled"
-                      : busySlugs.has(p.slug)
-                        ? "working"
-                        : p.participation_mode === "on_mention"
-                          ? "on mention"
-                          : "not working"}
+                      : state !== "running"
+                        ? HEALTH_WORDS[state]
+                        : busySlugs.has(p.slug)
+                          ? "working"
+                          : p.participation_mode === "on_mention"
+                            ? "on mention"
+                            : "not working"}
+                    {p.enabled && state !== "running" && since !== undefined && (
+                      <>
+                        {" since "}
+                        <When at={new Date(since).toISOString()} />
+                      </>
+                    )}
                   </small>
                   <ContextMeter context={participantRuntime(agentContext, participants, p)} name={label} />
                 </li>

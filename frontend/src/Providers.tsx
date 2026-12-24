@@ -268,7 +268,7 @@ function GlobalEventSync() {
   );
   const onHealth = useCallback(
     (p: { session_id: string; agent: string; health: string }) => {
-      setHealth(p.session_id, p.agent, p.health as AgentHealth);
+      setHealth(p.session_id, p.agent, p.health as AgentHealth, Date.now());
       // A health flip is the spawn's first observable edge: re-read the roster
       // so spawn-time columns written after the mount read reach the view.
       // THIS session's roster only (round 11): the event carries the session,

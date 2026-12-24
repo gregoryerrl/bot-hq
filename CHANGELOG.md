@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay says what a participant's coloured dot means.** The session's page writes it out: "retrying after an API error", "stalled, not answering" or "stopped after errors", and since when if bot-hq saw it happen. A Driver station's Control shows the last context reading on record, with its time, until the first turn after a start of bot-hq gives a new one.
+
 **Relay: the halt banner's last line agrees with its first.** Under "its Driver's move" it still asked you to answer. It now says that the Driver goes on with the session and that a message from you resumes it too. Code in a recap is drawn as code, and an opened recap leaves the chat most of the page.
 
 **Relay: a running turn takes one line on a session's page, and Pause stands once.** The line broke into columns when it was long, and Pause was both beside it and at the top of the page. It is now at the top only.

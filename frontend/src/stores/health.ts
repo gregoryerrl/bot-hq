@@ -24,7 +24,12 @@ interface HealthStore {
    *  `session:attention` (null state deletes) and seeded on mount from
    *  `get_session_runtime`. Drives the "needs direction" chip. */
   attentionBySession: Record<string, string>;
-  setHealth: (sessionId: string, agent: string, health: AgentHealth) => void;
+  /** session_id -> when an event told of each agent's present health, in
+   *  milliseconds. No entry where only the mount snapshot told of it: that one
+   *  carries no time. */
+  sinceBySession: Record<string, Record<string, number>>;
+  /** `at`: when the event arrived; a snapshot gives none. */
+  setHealth: (sessionId: string, agent: string, health: AgentHealth, at?: number) => void;
   setAttention: (sessionId: string, state: string | null) => void;
   clearSession: (sessionId: string) => void;
 }
@@ -32,13 +37,20 @@ interface HealthStore {
 export const useHealthStore = create<HealthStore>((set) => ({
   bySession: {},
   attentionBySession: {},
-  setHealth: (sessionId, agent, health) =>
-    set((s) => ({
-      bySession: {
+  sinceBySession: {},
+  setHealth: (sessionId, agent, health, at) =>
+    set((s) => {
+      const bySession = {
         ...s.bySession,
         [sessionId]: { ...s.bySession[sessionId], [agent]: health },
-      },
-    })),
+      };
+      // The same state told again keeps its time.
+      if (s.bySession[sessionId]?.[agent] === health) return { bySession };
+      const since = { ...s.sinceBySession[sessionId] };
+      if (at === undefined) delete since[agent];
+      else since[agent] = at;
+      return { bySession, sinceBySession: { ...s.sinceBySession, [sessionId]: since } };
+    }),
   setAttention: (sessionId, state) =>
     set((s) => {
       if (state === null) {
@@ -60,7 +72,9 @@ export const useHealthStore = create<HealthStore>((set) => ({
       delete bySession[sessionId];
       const attentionBySession = { ...s.attentionBySession };
       delete attentionBySession[sessionId];
-      return { bySession, attentionBySession };
+      const sinceBySession = { ...s.sinceBySession };
+      delete sinceBySession[sessionId];
+      return { bySession, attentionBySession, sinceBySession };
     }),
 }));
 

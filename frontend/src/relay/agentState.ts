@@ -1,6 +1,7 @@
 import type { NeedsYou } from "../lib/attention";
 import type { SessionInfo } from "../lib/bindings";
 import { haltStanding, standingWords, usersMove } from "../lib/standing";
+import type { AgentHealth } from "../stores/health";
 import type { SessionRuntime } from "../stores/runtime";
 
 /**
@@ -24,6 +25,13 @@ import type { SessionRuntime } from "../stores/runtime";
  *    its wake time are said on the row of either.
  */
 export type AgentState = "yours" | "dead" | "paused" | "busy" | "held" | "dormant" | "idle";
+
+/** A participant's health where it is not running, in words beside its dot. */
+export const HEALTH_WORDS: Record<Exclude<AgentHealth, "running">, string> = {
+  retrying: "retrying after an API error",
+  stalled: "stalled, not answering",
+  dead: "stopped after errors",
+};
 
 export const AGENT_STATE_ORDER: AgentState[] = ["yours", "busy", "held", "paused", "dead", "idle", "dormant"];
 
