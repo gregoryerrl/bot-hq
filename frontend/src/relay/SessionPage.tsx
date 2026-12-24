@@ -104,6 +104,9 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   // The phase picked in the menu, waiting for the user's yes: a pick alone
   // moves nothing, since a phase change ends a halt and tells every participant.
   const [phaseAsked, setPhaseAsked] = useState<Phase | null>(null);
+  // A vote can move the phase there while the question stands: it is answered
+  // then, and a later phase must not bring it back.
+  if (phaseAsked !== null && phaseAsked === phase) setPhaseAsked(null);
 
   // The other open cards — questions, requests — answered on the spot; the
   // approvals take the composer's slot below (rc3 D33).

@@ -38,6 +38,7 @@ let rows: unknown[];
 let trayRead: "ok" | "pending" | "fail";
 let staleOnce: boolean;
 let phaseRefusal: string | null;
+let phaseNow: string;
 const BODY_FILE_GATE = "gh issue comment 5 --body-file /tmp/x.md";
 
 beforeEach(() => {
@@ -46,6 +47,7 @@ beforeEach(() => {
   trayRead = "ok";
   staleOnce = false;
   phaseRefusal = null;
+  phaseNow = "apply";
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -65,7 +67,7 @@ beforeEach(() => {
       case "get_session_project_info":
         return { project: "alpha", provenance: "explicit" };
       case "get_session_phase":
-        return "apply";
+        return phaseNow;
       case "list_session_tray":
         if (trayRead === "pending") return new Promise(() => {});
         if (trayRead === "fail") throw { kind: "DbError", message: "unreadable" };
@@ -203,6 +205,24 @@ describe("Relay's session page", () => {
     pick();
     fireEvent.click(within(ask()).getByRole("button", { name: "Move it to verify" }));
     expect(await screen.findByText("Phase not advanced: an approval gate is open")).toBeInTheDocument();
+  });
+
+  it("drops the phase question once a vote has moved the phase there", async () => {
+    renderPage();
+    const phase = await screen.findByRole("combobox", { name: "Session phase" });
+    await waitFor(() => expect(phase).toHaveValue("apply"));
+    fireEvent.change(phase, { target: { value: "verify" } });
+    expect(screen.getByRole("alertdialog", { name: "Change the phase" })).toBeInTheDocument();
+    const moveTo = async (value: string) => {
+      phaseNow = value;
+      const moved = mockListen.mock.calls.filter(([event]) => event === "session:phase_changed");
+      act(() => moved.forEach(([event, cb]) => cb({ event, id: 0, payload: { session_id: "s-1" } } as never)));
+      await waitFor(() => expect(phase).toHaveValue(value));
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    };
+    await moveTo("verify");
+    // The answered question does not come back with the next phase.
+    await moveTo("plan");
   });
 
   it("names on its Send button where the message goes, beside the Driver radio's own", async () => {

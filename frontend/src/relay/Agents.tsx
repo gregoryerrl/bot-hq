@@ -33,10 +33,18 @@ const taskPath = (project: string, task: TaskView) => relayTaskPath(project, tas
 /** The statuses of a task nobody works on any more. */
 const FINISHED = new Set(["done", "dropped"]);
 
-/** `55 tasks`, and how many of them are still held (those stay on the Desk). */
+/** `55 tasks`, and how many of them are not at rest: held, or with a session
+ *  that still works or stands at a prompt. */
 function finishedWords(tasks: TaskView[]): string {
-  const held = tasks.filter((t) => t.hold).length;
-  return `${tasks.length} task${tasks.length === 1 ? "" : "s"}${held > 0 ? ` · ${held} held` : ""}`;
+  const parts = [`${tasks.length} task${tasks.length === 1 ? "" : "s"}`];
+  const say = (words: string, is: (t: TaskView) => boolean) => {
+    const n = tasks.filter(is).length;
+    if (n > 0) parts.push(`${n} ${words}`);
+  };
+  say("still working", (t) => t.run?.sight === "working");
+  say("waiting", (t) => t.run?.sight === "waiting");
+  say("held", (t) => t.hold);
+  return parts.join(" · ");
 }
 
 function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {

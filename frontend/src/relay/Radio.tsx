@@ -214,7 +214,7 @@ function Standing({ station, items, now }: { station: Station; items: WorkItem[]
   const h = station.halt;
   const open = (item: WorkItem) => navigate(memberPath(item.members.find((m) => m.move === item.move) ?? item.members[0]));
   const rowsOf = (m: Move) =>
-    m === "yours" ? station.yours.items : items.filter((i) => i.project === station.project && i.move === m);
+    m === "yours" ? [] : items.filter((i) => i.project === station.project && i.move === m);
   // Without a named project no work items stand under the station; its own
   // cards and halt still do.
   const moves = typeof station.project === "string" ? MOVES : MOVES.slice(0, 1);
@@ -253,6 +253,13 @@ function Standing({ station, items, now }: { station: Station; items: WorkItem[]
             </button>
           )}
           {m === "yours" && <CardRows cards={station.yours.cards} />}
+          {m === "yours" &&
+            station.yours.members.map((who) => (
+              <button key={memberPath(who)} type="button" className="rl-rcard" onClick={() => navigate(memberPath(who))}>
+                {who.title}
+                <span>{who.reason}</span>
+              </button>
+            ))}
           {rowsOf(m).map((i) => (
             <button key={i.key} type="button" className="rl-rcard" onClick={() => open(i)}>
               {i.ref && <b>{refLabel(i.ref)} </b>}

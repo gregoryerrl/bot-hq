@@ -75,7 +75,7 @@ const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? on
 function outlineWords({ scopes, dated }: ReturnType<typeof focusOutline>): string {
   const named = scopes.filter((s) => s.heading !== null).length;
   const parts = [named ? count(named, "scope") : "no scope heading"];
-  if (dated > 0) parts.push(count(dated, "dated entry", "dated entries"));
+  if (dated > 0) parts.push(count(dated, "dated heading"));
   return parts.join(" · ");
 }
 
@@ -189,7 +189,12 @@ function Focus({ file, outline: { scopes, dated } }: { file: ClFileContentView; 
         <p className="rl-note">The file is larger than the read's 1 MB: only its first 1 MB is outlined here.</p>
       )}
       {scopes.length === 0 && <p className="rl-empty">Its focus.md holds no scope heading.</p>}
-      {dated > 0 && <p className="rl-note">Headings with a date are entries of a log and are not listed: {dated}.</p>}
+      {dated > 0 && (
+        <p className="rl-note">
+          {count(dated, "heading")} with a date, and any ⛔ lines under {dated === 1 ? "it" : "them"}, {dated === 1 ? "is" : "are"} not
+          listed here: such headings are mostly entries of a log.
+        </p>
+      )}
       <ul className="rl-scopes">
         {scopes.map((s, i) => (
           <li key={i}>

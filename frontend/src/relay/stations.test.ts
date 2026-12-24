@@ -94,8 +94,12 @@ describe("counts and coverage", () => {
     expect(counted(null, { needs: need({ questions: 1 }), cards: [card("d")] }).yours).toBe(1);
     expect(counted("a", { needs: need({ questions: 1 }), cards: [card("d")] }).yours).toBe(2);
     // An item that waits on a card is that card, not both.
-    const carded = [{ ...items[0], cards: 1 }, items[1]];
+    const asks = { ...items[0].members[0], cards: 1 } as WorkItem["members"][number];
+    const carded = [{ ...items[0], cards: 1, members: [asks] }, items[1]];
     expect(counted("a", { items: carded, cards: [card("s1")] })).toEqual({ yours: 1, watching: 0, parked: 1 });
+    // Beside it in the same item, a session halted for the user is one more.
+    const both = [{ ...carded[0], members: [asks, item("a", "yours", "s5").members[0], item("a", "parked", "s6").members[0]] }];
+    expect(counted("a", { items: both, cards: [card("s1")] })).toEqual({ yours: 2, watching: 0, parked: 0 });
     // Another project's card is not this station's.
     expect(counted("a", { cards: [card("s3")] }).yours).toBe(1);
   });

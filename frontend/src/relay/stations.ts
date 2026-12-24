@@ -11,7 +11,7 @@ import type { AgentMessage, ControllerSessionView, OpenSessionHalt, UserWordsVie
 import { haltStanding, haltWords, openCards } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 import type { Card } from "./cards";
-import type { Move, WorkItem } from "./model";
+import type { Member, Move, WorkItem } from "./model";
 import { plainLine } from "./plainLine";
 
 export type Counts = Record<Move, number>;
@@ -77,12 +77,13 @@ export function stationLine(
   return { state: "open", line: line(said || (cards ? null : "nothing said yet")) };
 }
 
-/** What a station's "Yours" stands for: its open cards, its project's items
- *  on the user's move that carry no card, and the Driver's own halt when that
- *  is the user's move and has no card beside it. */
+/** What a station's "Yours" stands for, counted as the headline counts it: its
+ *  open cards, its project's sessions and tasks on the user's move that carry
+ *  no card (each one, also beside another with a card in the same item), and
+ *  the Driver's own halt when that is the user's move and has no card. */
 export interface StationYours {
   cards: Card[];
-  items: WorkItem[];
+  members: Member[];
   ownHalt: boolean;
 }
 
@@ -94,10 +95,10 @@ export function stationYours(input: {
   items: WorkItem[];
 }): StationYours {
   const { sessionId, project, needs, items } = input;
-  const mine = typeof project === "string" ? items.filter((i) => i.project === project && i.move === "yours") : [];
+  const mine = typeof project === "string" ? items.filter((i) => i.project === project).flatMap((i) => i.members) : [];
   return {
     cards: stationCards(input.cards, stationSessions({ sessionId, project }, items)),
-    items: mine.filter((i) => i.cards === 0),
+    members: mine.filter((m) => m.move === "yours" && (m.kind === "task" || m.cards === 0)),
     ownHalt: openCards(needs) === 0 && haltStanding(needs, true) === "yours",
   };
 }
@@ -106,7 +107,7 @@ export function stationYours(input: {
  *  items. Without a named project there are no items, only its own cards. */
 export function countsOf(yours: StationYours, items: WorkItem[], project: string | null | undefined): Counts {
   const counts: Counts = {
-    yours: yours.cards.length + yours.items.length + (yours.ownHalt ? 1 : 0),
+    yours: yours.cards.length + yours.members.length + (yours.ownHalt ? 1 : 0),
     watching: 0,
     parked: 0,
   };
