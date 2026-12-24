@@ -2693,6 +2693,7 @@ mod tests {
             json!({"action":"start","session_id":"target"}),
             json!({"action":"resume","session_id":"target"}),
             json!({"action":"pause","session_id":"target"}),
+            json!({"action":"hold","session_id":"target","reason":"at rest until the review is in"}),
             json!({"action":"close","session_id":"target","archive":true}),
             json!({"action":"reopen","session_id":"target"}),
             json!({"action":"send","session_id":"target","request_id":"send","text":"continue"}),

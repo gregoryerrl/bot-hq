@@ -17,6 +17,8 @@ and in `docs/rebuild-archive/`.
 
 **A Pause checks that a runtime really stopped (#250).** Where a Pause stops a Claude Code process (one its guard does not cover), a stop signal could be lost while that process was just starting, and the session still read as paused and at rest. bot-hq now reads the processes' state back, sends the stop again if one still runs, and says so in the chat and in the paused bar when it cannot confirm the stop.
 
+**A controller can hold a session at rest.** `app_control hold` puts a session its Driver directs under that Driver's own halt, with a reason, without giving any agent a turn. It is refused where your words are the newest instruction, and it never replaces an approval, a Pause, a countdown or a provider limit's halt. A halt it does replace stays readable in the session's chat. Your message still releases the session; no desktop notification asks for you.
+
 **A controller is told when a provider's limit stops a participant.** When a participant is stopped by its provider's limit, and again when it works after it, a controller's watch wakes with the account's folder, the reset and the time bot-hq resumes the participant (`provider_limit`, among a watch's default kinds). A stopped Driver is told to the other Drivers the same way.
 
 **A controller is told before an account runs out.** bot-hq now keeps what Claude Code and Codex report of an account's five-hour and weekly windows, and tells a controller's watch once when one reaches 90 % and once at 100 %, with its reset. The figures survive a restart of bot-hq.

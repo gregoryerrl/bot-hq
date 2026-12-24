@@ -264,9 +264,13 @@ async fn driver_fixture(disk: bool) -> Fixture {
 }
 
 async fn driver_rpc(state: &Arc<AppState>, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    rpc_as(state, "s1", "token-hands", args).await
+}
+
+async fn rpc_as(state: &Arc<AppState>, session: &str, token: &str, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
     let response = reqwest::Client::new()
-        .post(format!("http://{}/sessions/s1/hands/mcp", state.signaling_addr))
-        .header("x-bot-hq-mcp-token", "token-hands")
+        .post(format!("http://{}/sessions/{session}/hands/mcp", state.signaling_addr))
+        .header("x-bot-hq-mcp-token", token)
         .header("content-type", "application/json")
         .body(serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"app_control","arguments":args}}).to_string())
         .send().await?.error_for_status()?.text().await?;
@@ -354,6 +358,9 @@ mod restart_runtime_tests;
 
 #[path = "pause_persistence_tests.rs"]
 mod pause_persistence_tests;
+
+#[path = "hold_tests.rs"]
+mod hold_tests;
 
 /// A fixture whose first participant holds a live turn: the user's message
 /// was handed to it, so a direct command it asks for runs inside that turn.

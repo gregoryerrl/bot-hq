@@ -1344,7 +1344,7 @@ impl SignalingBridge {
                 // long OOB run, immediately before notifying the ring.
                 if p.gate {
                     self.prepare_gate_release(&p.choice.session_id).await;
-                } else {
+                } else if !self.session_is_held(&p.choice.session_id).await {
                     self.clear_session_awaiting(&p.choice.session_id).await;
                 }
                 // The decision's own row, written BEFORE the waiter is

@@ -42,6 +42,7 @@ pub(crate) mod control_events;
 pub(crate) mod control_watches;
 pub(crate) mod control_conditions;
 pub(crate) mod control_since;
+pub mod control_hold;
 mod native_control;
 mod machine_state;
 mod restart_control;

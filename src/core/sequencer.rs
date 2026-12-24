@@ -1023,6 +1023,10 @@ pub enum SequencerCommand {
         agent: String,
         reply: tokio::sync::oneshot::Sender<crate::signaling::HaltWakeOutcome>,
     },
+    /// A controller's hold (`app_control hold`): its halt takes the slot and
+    /// the ring stays stopped, or nothing changes and `reply` says why. Never
+    /// deals a turn ([`hold_session`]).
+    Hold(Box<crate::signaling::HoldRequest>),
     RestartDrain(tokio::sync::oneshot::Sender<bool>),
     RestartOpen,
     /// Host lifecycle shutdown, acknowledged after the ring stops dealing.
@@ -2428,6 +2432,15 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
         } else {
             cmd
         };
+        if let SequencerCommand::Hold(hold) = cmd {
+            // A caller that stopped waiting was told to read the session: no
+            // hold lands after that.
+            if !hold.reply.is_closed() {
+                let held = hold_session(&deps, &mut state, &hold.claim, &hold.reason).await;
+                let _ = hold.reply.send(held);
+            }
+            continue;
+        }
         if let SequencerCommand::RestartDrain(ack) = cmd {
             // A staged response handed to the app is in flight until its
             // release returns, before its worker holds an admission.
@@ -2510,7 +2523,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             SequencerCommand::RestartDrain(_) => unreachable!("handled before holds"),
             #[cfg(unix)]
             SequencerCommand::RestartWake {..} => unreachable!("handled before holds"),
-            SequencerCommand::HaltWake { .. } => unreachable!("handled before holds"),
+            SequencerCommand::HaltWake { .. } | SequencerCommand::Hold(_) => unreachable!("handled before holds"),
             SequencerCommand::RestartOpen => {
                 if let Some((user, reset)) = state.restart_pending.take() {
                     advance_turn(&deps, &mut rx, &mut state, user, reset).await;
@@ -3498,6 +3511,42 @@ async fn halt_wake(
     halt_clear_pause::hit(&bridge, &deps.session_id).await;
     bridge.notify_halts_cleared(deps.session_id.to_string());
     Ok(mentions)
+}
+
+/// The ring's side of a controller's hold (`SequencerCommand::Hold`): refused
+/// unless the session is at rest and nothing is about to deal, else the halt is
+/// written (`SignalingBridge::set_hold`, which decides on the session itself)
+/// and the ring latches as on any declared halt. Read before the pause gate, so
+/// a paused ring answers too.
+async fn hold_session(
+    deps: &SequencerDeps,
+    state: &mut RingState,
+    claim: &crate::signaling::ControlClaim,
+    reason: &str,
+) -> anyhow::Result<crate::signaling::HoldSet> {
+    let bridge = deps.bridge.clone().ok_or_else(|| anyhow::anyhow!("the session's ring has no bridge"))?;
+    if state.paused || deps.activity.as_ref().is_some_and(|a| a.is_paused() || a.holds_wakes()) {
+        anyhow::bail!("the session is paused; a Pause already keeps it at rest");
+    }
+    if work_held(deps, state) {
+        anyhow::bail!("the session's work is held for a meeting");
+    }
+    state.reseed_gates_if_needed(deps).await;
+    if !state.open_gates.is_empty() {
+        anyhow::bail!("an approval gate is pending in the session; it is answered first");
+    }
+    if state.staged_pending.queued || state.staged_pending.delivering() {
+        anyhow::bail!("the user's staged message is about to be delivered; it is not held back");
+    }
+    if state.boot_hold || state.has_live_turn() || state.winding_down.is_some() || state.boundary.is_some()
+        || state.pause_releases_pending != 0 || bridge.restart_barrier.deals_parked()
+    {
+        anyhow::bail!("a turn is in flight or about to be dealt; hold the session once it rests");
+    }
+    let held = bridge.set_hold(claim, reason).await?;
+    state.halted_pending_user = true;
+    halt(deps, &mut state.holder, &mut state.epoch).await;
+    Ok(held)
 }
 
 /// Tests stop the ring between its clear of a halt and its deal, to run

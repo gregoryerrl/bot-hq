@@ -23,6 +23,9 @@ pub(crate) enum AppControlRequest {
     Start { session_id: String },
     Resume { session_id: String },
     Pause { session_id: String },
+    /// Keep a session the caller directs at rest under the caller's own halt
+    /// (`bridge::control_hold`).
+    Hold { session_id: String, reason: String },
     Close { session_id: String, #[serde(default)] archive: bool },
     Reopen { session_id: String },
     Send {
@@ -143,6 +146,7 @@ impl AppControlRequest {
             Self::Start { session_id } => ("start", Some(session_id)),
             Self::Resume { session_id } => ("resume", Some(session_id)),
             Self::Pause { session_id } => ("pause", Some(session_id)),
+            Self::Hold { session_id, .. } => ("hold", Some(session_id)),
             Self::Close { session_id, .. } => ("close", Some(session_id)),
             Self::Reopen { session_id } => ("reopen", Some(session_id)),
             Self::Send { session_id, .. } => ("send", Some(session_id)),
@@ -284,7 +288,7 @@ impl SignalingBridge {
             AppControlRequest::Admin { request } if request.identity().2 => Some(self.control_message_ticket(actor.clone(), proof, request.identity().1.unwrap_or(source_session).to_string()).await?),
             AppControlRequest::Pause { session_id } | AppControlRequest::Close { session_id, .. } | AppControlRequest::Reopen { session_id } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::Create { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
-            AppControlRequest::Start { session_id } | AppControlRequest::Resume { session_id } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
+            AppControlRequest::Start { session_id } | AppControlRequest::Resume { session_id } | AppControlRequest::Hold { session_id, .. } => Some(self.control_message_ticket(actor.clone(), proof, session_id.clone()).await?),
             AppControlRequest::Send { session_id, .. } => Some(
                 self.control_message_ticket(actor.clone(), proof, session_id.clone())
                     .await?,
@@ -316,7 +320,7 @@ impl SignalingBridge {
             .start_control_audit(&actor, target.as_deref(), operation)
             .await?;
         let _admission = match &request {
-            AppControlRequest::Create {..} | AppControlRequest::Reopen {..} | AppControlRequest::Start {..} | AppControlRequest::Resume {..} |
+            AppControlRequest::Create {..} | AppControlRequest::Reopen {..} | AppControlRequest::Start {..} | AppControlRequest::Resume {..} | AppControlRequest::Hold {..} |
             AppControlRequest::Answer {..} | AppControlRequest::Send {..} | AppControlRequest::ChangeParticipant {..} | AppControlRequest::CancelParticipantChange {..} => {
                 match self.restart_barrier.admit() {
                     Ok(lease) => Some(lease),
@@ -350,6 +354,7 @@ impl SignalingBridge {
                     None => Err(anyhow::anyhow!("application control is not connected to the runtime")),
                 }
             }
+            AppControlRequest::Hold { session_id, reason } => self.control_hold(&session_id, reason, claim.as_ref().unwrap()).await,
             AppControlRequest::Send {
                 session_id,
                 request_id,
@@ -506,7 +511,7 @@ impl SignalingBridge {
             ChangeParticipant { .. } | CancelParticipantChange { .. } => anyhow::bail!("participant changes are write operations"),
             Admin { .. } => anyhow::bail!("admin requests use the configuration facade"),
             Create { .. } => anyhow::bail!("creation is a write operation"),
-            Start { .. } | Resume { .. } | Pause { .. } | Close { .. } | Reopen { .. } => anyhow::bail!("lifecycle is a write operation"),
+            Start { .. } | Resume { .. } | Hold { .. } | Pause { .. } | Close { .. } | Reopen { .. } => anyhow::bail!("lifecycle is a write operation"),
             Send { .. } => anyhow::bail!("send is a write operation"),
             MessageStatus {
                 session_id,
@@ -576,8 +581,10 @@ impl SignalingBridge {
                 };
                 let core = self.app_state.get().and_then(Weak::upgrade);
                 let controls = crate::tauri_cmd::participant_changes::controls_with_runtime(storage, &session_id, core.as_deref()).await?;
+                let halt = storage.session_halt(&session_id).await?;
+                let held_by = halt.as_ref().and_then(|(by, ..)| crate::storage::held_by(by)).map(|(session, slug)| json!({"session": session, "slug": slug}));
                 json!({"session": crate::tauri_cmd::sessions::SessionInfo::from(session), "participants": participants, "runtime":runtime,
-                    "halt": storage.session_halt(&session_id).await?, "controls": controls,
+                    "halt": halt, "held_by": held_by, "controls": controls,
                     "accepts_relay": storage.session_accepts_relay(&session_id).await?})
             }
             History { session_id, query } => {

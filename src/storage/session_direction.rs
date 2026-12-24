@@ -1,0 +1,171 @@
+//! Who directs a session: whose instruction in it is the newest. The ONE
+//! derivation behind a controller's hold (`bridge::control_hold`), and the
+//! owner a held halt names.
+//!
+//! An instruction is one of: the user's recorded words
+//! (`session_user_words`), a controller's `app_control send`, an answer to a
+//! card (the user's, or the controller's its actor record names), and the
+//! session's creation by a controller. A watch's notice and a peer relay are
+//! no instruction, though both are kept in `delegated_messages`.
+
+use super::*;
+
+/// Whose instruction is the newest in a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectedBy {
+    User,
+    /// A controller of this session.
+    Controller(String),
+    /// A controller's answer whose actor record cannot be read.
+    Unknown,
+    /// No instruction is on record.
+    Nobody,
+}
+
+/// `sessions.halt_declared_by` of a halt a controller holds a session with:
+/// `controller:<session>/<slug>`. No participant's slug has a colon.
+const HOLD_OWNER_PREFIX: &str = "controller:";
+
+pub fn hold_owner(session: &str, slug: &str) -> String {
+    format!("{HOLD_OWNER_PREFIX}{session}/{slug}")
+}
+
+/// The `(session, slug)` of the controller holding a session, when the halt's
+/// declarer is one; `None` for any other halt.
+pub fn held_by(declared_by: &str) -> Option<(&str, &str)> {
+    declared_by.strip_prefix(HOLD_OWNER_PREFIX)?.rsplit_once('/')
+}
+
+impl Storage {
+    pub async fn session_directed_by(&self, session_id: &str) -> Result<DirectedBy> {
+        Self::session_directed_by_on(&mut *self.pool.acquire().await?, session_id).await
+    }
+
+    pub(crate) async fn session_is_open_on(conn: &mut sqlx::SqliteConnection, session_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ? AND closed_at IS NULL AND archived = 0)")
+            .bind(session_id)
+            .fetch_one(&mut *conn)
+            .await?)
+    }
+
+    /// By the snapshot rule of [`Self::controller_participants_open`].
+    pub(crate) async fn session_holds_controller_on(conn: &mut sqlx::SqliteConnection, session_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM {} AND p.session_id = ?)", super::application_control::CONTROLLER_PARTICIPANTS))
+            .bind(session_id)
+            .fetch_one(&mut *conn)
+            .await?)
+    }
+
+    /// Of two instructions with one time stamp the user's counts.
+    pub async fn session_directed_by_on(conn: &mut sqlx::SqliteConnection, session_id: &str) -> Result<DirectedBy> {
+        let newest: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT who, session FROM ( \
+                 SELECT created_at AS at, 'user' AS who, NULL AS session FROM session_user_words WHERE session_id = ?1 \
+                 UNION ALL \
+                 SELECT m.created_at, 'controller', d.source_session FROM delegated_messages d JOIN messages m ON m.id = d.message_id \
+                     WHERE d.target_session = ?1 AND instr(d.request_id, ':') = 0 \
+                 UNION ALL \
+                 SELECT answered_at, CASE WHEN decision_actor_json IS NULL THEN 'user' ELSE 'controller' END, \
+                     CASE WHEN json_valid(decision_actor_json) THEN json_extract(decision_actor_json, '$.session_id') END \
+                     FROM session_tray WHERE session_id = ?1 AND status = 'answered' AND answered_at IS NOT NULL \
+                 UNION ALL \
+                 SELECT started_at, 'controller', source_session FROM application_control_audit \
+                     WHERE target_session = ?1 AND operation = 'create' AND outcome = 'ok' \
+             ) ORDER BY at DESC, who DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .with_context(|| format!("reading who directs session {session_id}"))?;
+        Ok(match newest {
+            None => DirectedBy::Nobody,
+            Some((who, _)) if who == "user" => DirectedBy::User,
+            Some((_, Some(session))) => DirectedBy::Controller(session),
+            Some((_, None)) => DirectedBy::Unknown,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn delegated(s: &Storage, from: &str, request: &str, to: &str, at: &str) {
+        let id = sqlx::query("INSERT INTO messages (session_id, origin, kind, content, author, created_at) VALUES (?, 'system', 'system_notice', 'x', 'user', ?)")
+            .bind(to).bind(at).execute(s.pool()).await.unwrap().last_insert_rowid();
+        sqlx::query("INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id) VALUES (?, 1, ?, ?, 'h', ?)")
+            .bind(from).bind(request).bind(to).bind(id).execute(s.pool()).await.unwrap();
+    }
+
+    async fn asked(s: &Storage, choice: &str, session: &str) {
+        let options = ["a".to_string(), "b".to_string()];
+        s.insert_tray_entry(session, choice, "hands", QuestionKind::Choice, "which?", Some(&options), None, None).await.unwrap();
+    }
+
+    async fn answered(s: &Storage, choice: &str, session: &str, at: &str, actor: Option<&str>) {
+        asked(s, choice, session).await;
+        sqlx::query("UPDATE session_tray SET status = 'answered', answered_at = ?, decision_actor_json = ? WHERE choice_id = ?")
+            .bind(at).bind(actor).bind(choice).execute(s.pool()).await.unwrap();
+    }
+
+    fn at(minute: u32) -> String {
+        format!("2026-01-01T00:{minute:02}:00.000Z")
+    }
+
+    /// The newest instruction decides, whichever table it is in; a watch's
+    /// notice and a relay are none.
+    #[tokio::test]
+    async fn the_newest_instruction_says_who_directs_a_session() {
+        let s = Storage::memory().await.unwrap();
+        for id in ["w", "other"] {
+            s.create_session(id, "t", None).await.unwrap();
+        }
+        let by = || async { s.session_directed_by("w").await.unwrap() };
+        assert_eq!(by().await, DirectedBy::Nobody);
+        // The message its Driver created it with is the only instruction.
+        sqlx::query("INSERT INTO application_control_audit (source_session, source_participant, source_slug, target_session, operation, started_at, outcome) VALUES ('driver', 1, 'hands', 'w', 'create', ?, 'ok')")
+            .bind(at(1)).execute(s.pool()).await.unwrap();
+        assert_eq!(by().await, DirectedBy::Controller("driver".into()));
+        delegated(&s, "driver", "brief-1", "w", &at(2)).await;
+        assert_eq!(by().await, DirectedBy::Controller("driver".into()));
+        // Neither a watch's notice, a relay, nor another session's message.
+        delegated(&s, "third", "watch:4:9", "w", &at(3)).await;
+        delegated(&s, "third", "relay:r1", "w", &at(4)).await;
+        delegated(&s, "third", "brief-2", "other", &at(5)).await;
+        assert_eq!(by().await, DirectedBy::Controller("driver".into()));
+        delegated(&s, "second", "word", "w", &at(6)).await;
+        assert_eq!(by().await, DirectedBy::Controller("second".into()), "another controller");
+        s.record_user_words("w", 1, "stop").await.unwrap();
+        sqlx::query("UPDATE session_user_words SET created_at = ?").bind(at(7)).execute(s.pool()).await.unwrap();
+        assert_eq!(by().await, DirectedBy::User);
+        delegated(&s, "driver", "same-instant", "w", &at(7)).await;
+        assert_eq!(by().await, DirectedBy::User, "of two at one instant the user's counts");
+    }
+
+    /// An answer to a card directs too: the user's, and the controller's that
+    /// gave it — which is on record nowhere else.
+    #[tokio::test]
+    async fn an_answer_to_a_card_directs_a_session() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("w", "t", None).await.unwrap();
+        delegated(&s, "driver", "brief-1", "w", &at(1)).await;
+        let by = || async { s.session_directed_by("w").await.unwrap() };
+        answered(&s, "q1", "w", &at(2), Some(r#"{"session_id":"second","participant_id":3,"slug":"hands"}"#)).await;
+        assert_eq!(by().await, DirectedBy::Controller("second".into()));
+        answered(&s, "q2", "w", &at(3), None).await;
+        assert_eq!(by().await, DirectedBy::User);
+        answered(&s, "q3", "w", &at(4), Some("{}")).await;
+        assert_eq!(by().await, DirectedBy::Unknown);
+        asked(&s, "q4", "w").await;
+        delegated(&s, "driver", "brief-2", "w", &at(5)).await;
+        assert_eq!(by().await, DirectedBy::Controller("driver".into()), "a card nobody answered says nothing");
+    }
+
+    #[test]
+    fn a_held_halt_names_its_controller_and_no_other_declarer_does() {
+        assert_eq!(held_by(&hold_owner("s-1", "hands")), Some(("s-1", "hands")));
+        for plain in ["hands", "system", "eyes-2", ""] {
+            assert_eq!(held_by(plain), None);
+        }
+    }
+}

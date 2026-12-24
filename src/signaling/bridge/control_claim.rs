@@ -41,6 +41,11 @@ impl StartedRuntime {
 }
 
 impl ControlClaim {
+    /// The session the claim acts on.
+    pub(crate) fn target(&self) -> &str {
+        &self.target_session
+    }
+
     /// The claim's own grant, rechecked on THIS connection once the writer
     /// lock is held: the role can be edited while a write waits for it.
     pub(crate) async fn reverify_on(&self, conn: &mut sqlx::SqliteConnection) -> Result<()> {

@@ -6,6 +6,7 @@ import {
 } from "@tauri-apps/plugin-notification";
 import { useTauriEvent } from "./useTauriEvent";
 import { commands } from "../lib/bindings";
+import { heldBy } from "../lib/heldBy";
 import {
   BURST_WINDOW_MS,
   nextUrgentDelay,
@@ -163,7 +164,8 @@ export function useOsNotifications(): void {
     [push],
   );
   const onHalt = useCallback(
-    (p: { session_id: string; reason: string }) => {
+    (p: { session_id: string; agent: string; reason: string }) => {
+      if (heldBy(p.agent)) return; // its Driver's halt, not a call for the user
       push({ sessionId: p.session_id, kind: "halt", snippet: p.reason });
     },
     [push],

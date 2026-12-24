@@ -338,6 +338,10 @@ impl Storage {
     /// restart-bound halt, a timer's own halt) must see all of them from the
     /// same declaration, never mix two reads across a replacement.
     pub async fn session_halt_snapshot(&self, session_id: &str) -> Result<Option<HaltSnapshot>> {
+        Self::session_halt_snapshot_on(&mut *self.pool.acquire().await?, session_id).await
+    }
+
+    pub(crate) async fn session_halt_snapshot_on(conn: &mut sqlx::SqliteConnection, session_id: &str) -> Result<Option<HaltSnapshot>> {
         type Row = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
         let row: Option<Row> =
             sqlx::query_as(
@@ -345,7 +349,7 @@ impl Storage {
                  FROM sessions WHERE id = ? AND halt_reason IS NOT NULL",
             )
             .bind(session_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await?;
         Ok(row.map(|(halt_id, by, reason, at, wake_at)| HaltSnapshot {
             halt_id,

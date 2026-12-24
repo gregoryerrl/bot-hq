@@ -148,7 +148,12 @@ impl ControlEventJournal {
 
     /// Insert an attention row unless the journal already holds that
     /// identity (kind, session, `ref_id`). A row with no identity is inserted.
-    async fn insert_once(&self, storage: &Storage, row: NewControlEvent) {
+    async fn insert_once(&self, storage: &Storage, mut row: NewControlEvent) {
+        // A hold is its controller's own act: it does not wake that controller.
+        if let Some((session, slug)) = row.agent.as_deref().filter(|_| row.source_session.is_none()).and_then(crate::storage::held_by) {
+            let source = (session.to_string(), slug.to_string());
+            (row.source_session, row.source_slug) = (Some(source.0), Some(source.1));
+        }
         if let Some(ref_id) = row.ref_id.as_deref() {
             match storage.control_event_exists(&row.kind, &row.session_id, ref_id).await {
                 Ok(true) => return,

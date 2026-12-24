@@ -2738,6 +2738,12 @@ impl AppState {
                 "nothing to send: empty message and no answers resolved"
             ));
         }
+        // Under a controller's hold answers alone are recorded and release
+        // nothing (`gate_release_suppressed`); on a paused session they stay
+        // the steer that lifts the Pause.
+        if self.bridge.session_is_held(session_id).await && !self.session_is_paused(session_id).await? {
+            return Ok(());
+        }
         // Answers alone. Mirror the slice of `broadcast` a release needs: the
         // engagement bump (the idle watchdog re-arms on user input) and the
         // pause latch down (a Send while paused is the steer). Nothing to drop
@@ -2763,6 +2769,11 @@ impl AppState {
         }
         self.user_responded(session_id, Vec::new(), true, true, None).await;
         Ok(())
+    }
+
+    async fn session_is_paused(&self, session_id: &str) -> Result<bool> {
+        let live = self.sessions.lock().await.get(session_id).is_some_and(|h| h.activity.is_paused());
+        Ok(live || self.storage.pause_of(session_id).await?.is_some())
     }
 
     /// Put a session's staged message back in the slot after a relaunch, and
@@ -3177,8 +3188,12 @@ impl AppState {
     /// promises. An unreadable row counts as a gate (fail toward keeping the
     /// halt: a halt wrongly kept is one message from cleared; one wrongly
     /// released is the s-b1d2591b lying banner).
+    ///
+    /// Under a CONTROLLER's hold every answer is suppressed, a question's too:
+    /// the hold is the controller's to release, and the user's message. The
+    /// controller hears of the answer as `decision_resolved`.
     fn gate_release_suppressed(halt_declared_by: Option<&str>, is_gate_row: bool) -> bool {
-        is_gate_row && halt_declared_by.is_some_and(|by| by != "system")
+        halt_declared_by.is_some_and(|by| (is_gate_row && by != "system") || crate::storage::held_by(by).is_some())
     }
 
     /// Question/request answers notify the ring without interrupting a turn.

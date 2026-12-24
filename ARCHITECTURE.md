@@ -1262,6 +1262,22 @@ explicit, system-attributed non-preempting release; start alone does not clear
 Pause. A stale runtime replaced during resume requires a fresh state read/retry,
 so an old ticket never silently authorizes a new incarnation. Recipient guidance
 accepts authenticated delegated task directions without calling them human words.
+`hold {session_id, reason}` keeps a session at rest under the controller's own
+halt and deals no turn (`bridge/control_hold.rs`). A live ring decides whether
+the session is at rest (`SequencerCommand::Hold`, read before its pause gate); a
+dormant session's row is written directly. The checks on the session, the halt
+and the channel notice are one transaction under the claim. The slot's declarer
+is `controller:<session>/<slug>`, which no participant's slug can be. Only the
+controller that DIRECTS the session may hold it: the newest of the user's
+recorded words, the controllers' `send`s, the answers to its cards and its
+creation by a controller must be that controller's own
+(`Storage::session_directed_by`, the one derivation). There it replaces any
+plain halt, a question to the user included, whose text goes into the channel
+and the reply. Refused on a session that holds a controller, is closed or
+paused, has a gate pending or a staged user message, has a turn in flight, or
+rests under a countdown, a provider limit or a restart's halt. The user's message
+or a `resume` releases it; an answer to a question is recorded and releases
+nothing.
 `create` shares the dialog's roster/placement validation and row setup. It takes
 an explicit roster and a new caller-chosen ID, refuses duplicates, and records a
 system-attributed creation notice with the row in the same authority-checked

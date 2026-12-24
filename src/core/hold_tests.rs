@@ -1,0 +1,182 @@
+//! `app_control hold` through the real tool call: a controller (`driver`)
+//! keeps a session it directs at rest. `s1` has the fixture's live ring; a
+//! session made by [`Held::room`] is dormant.
+use super::*;
+use crate::core::Authored;
+use serde_json::{json, Value};
+
+struct Held {
+    f: Fixture,
+    _driver: Arc<crate::core::ActivityTracker>,
+}
+
+const HOLDER: &str = "controller:driver/hands";
+
+impl Held {
+    async fn new() -> Self {
+        let f = Fixture::with_database(false, false).await;
+        let (s, bridge) = (&f.state.storage, &f.state.bridge);
+        let activity = f.state.sessions.lock().await["s1"].activity.clone();
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&activity)).await;
+        s.create_session("driver", "driver", None).await.unwrap();
+        s.ensure_session_roster("driver", 2).await.unwrap();
+        sqlx::query("UPDATE roles SET capabilities = json_insert(capabilities, '$[#]', 'control_bot_hq') WHERE id = ?")
+            .bind(f.rows[0].role_id).execute(s.pool()).await.unwrap();
+        bridge.register_mcp_token("driver", "hands", "token-driver");
+        let awaiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver = crate::core::ActivityTracker::new("driver", awaiting, bridge.clone(), vec!["hands".into()]);
+        bridge.register_session_activity("driver".into(), Arc::downgrade(&driver)).await;
+        let held = Self { f, _driver: driver };
+        held.make_controller("driver").await;
+        held
+    }
+
+    async fn make_controller(&self, session: &str) {
+        sqlx::query("UPDATE session_participants SET capabilities = json_insert(capabilities, '$[#]', 'control_bot_hq') WHERE session_id = ? AND slug = 'hands'")
+            .bind(session).execute(self.f.state.storage.pool()).await.unwrap();
+    }
+
+    async fn rpc(&self, args: Value) -> anyhow::Result<Value> {
+        rpc_as(&self.f.state, "driver", "token-driver", args).await
+    }
+
+    async fn hold(&self, session: &str) -> anyhow::Result<Value> {
+        self.rpc(json!({"action": "hold", "session_id": session, "reason": "at rest until the review is in"})).await.map(|v| v["result"].clone())
+    }
+
+    /// A dormant session the driver has sent its brief to.
+    async fn room(&self, id: &str) {
+        let s = &self.f.state.storage;
+        s.create_session(id, id, None).await.unwrap();
+        s.ensure_session_roster(id, 2).await.unwrap();
+        // The fixture granted the role; this session's invitation leaves it out.
+        sqlx::query("UPDATE session_participants SET capabilities = (SELECT json_group_array(value) FROM json_each(capabilities) WHERE value <> 'control_bot_hq') WHERE session_id = ?")
+            .bind(id).execute(s.pool()).await.unwrap();
+        self.send(id, "brief").await;
+    }
+
+    async fn send(&self, session: &str, request: &str) {
+        self.rpc(json!({"action": "send", "session_id": session, "request_id": format!("{session}-{request}"), "text": "Do the next part."})).await.unwrap();
+    }
+
+    async fn halt_of(&self, session: &str) -> Option<(String, String)> {
+        self.f.state.storage.session_halt(session).await.unwrap().map(|(by, reason, _)| (by, reason))
+    }
+
+    /// The hold is refused for `why`, and the slot is as it was.
+    async fn refused(&self, session: &str, why: &str) {
+        let before = self.halt_of(session).await;
+        let error = self.hold(session).await.expect_err(why).to_string();
+        assert!(error.contains(why), "{session}: {error}");
+        assert_eq!(self.halt_of(session).await, before, "{session}: a refused hold changes nothing");
+    }
+
+    async fn ask(&self, id: &str) {
+        self.f.state.storage.insert_tray_entry("s1", id, "hands", crate::storage::QuestionKind::Choice, "Next step?",
+            Some(&["Wait".into(), "Continue".into()]), None, None).await.unwrap();
+    }
+}
+
+/// A dormant session: the hold takes the slot, and the halt it replaced, a
+/// question to the user perhaps, is in the reply and in the channel.
+#[tokio::test]
+async fn a_hold_replaces_the_halt_of_a_session_its_controller_directs() {
+    let h = Held::new().await;
+    h.room("w").await;
+    h.f.state.storage.declare_session_halt("w", "hands", "Which colour should it be?").await.unwrap();
+    let reply = h.hold("w").await.unwrap();
+    assert_eq!((reply["status"].as_str(), reply["held_by"]["session"].as_str()), (Some("held"), Some("driver")));
+    assert_eq!((reply["replaced"]["by"].as_str(), reply["replaced"]["reason"].as_str()), (Some("hands"), Some("Which colour should it be?")));
+    assert_eq!(h.halt_of("w").await, Some((HOLDER.into(), "at rest until the review is in".into())));
+    let last: (String, String) = sqlx::query_as("SELECT origin, content FROM messages WHERE session_id = 'w' ORDER BY id DESC LIMIT 1")
+        .fetch_one(h.f.state.storage.pool()).await.unwrap();
+    assert_eq!(last.0, "system");
+    assert!(last.1.starts_with("Held at rest by delegated controller hands of driver: at rest until") && last.1.ends_with("Which colour should it be?"), "{}", last.1);
+    let read = h.rpc(json!({"action": "session", "session_id": "w"})).await.unwrap();
+    assert_eq!(read["result"]["held_by"], json!({"session": "driver", "slug": "hands"}));
+    // The same controller may say it anew, and a session with no halt is held too.
+    assert_eq!(h.hold("w").await.unwrap()["replaced"]["by"], HOLDER);
+    h.room("bare").await;
+    assert!(h.hold("bare").await.unwrap()["replaced"].is_null());
+    h.f.end().await;
+}
+
+/// Whose session it is: only the newest instruction's author holds it.
+#[tokio::test]
+async fn a_hold_is_refused_on_a_session_its_controller_does_not_direct() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    s.create_session("alone", "t", None).await.unwrap();
+    h.refused("alone", "you have given the session no instruction").await;
+    h.room("w").await;
+    s.declare_session_halt("w", "hands", "Which colour should it be?").await.unwrap();
+    s.record_user_words("w", 1, "wait for me").await.unwrap();
+    h.refused("w", "the newest instruction in the session is the user's").await;
+    h.send("w", "again").await;
+    h.hold("w").await.unwrap();
+    // Another controller spoke last.
+    let id = s.post_to_channel("w", "system", None, "system_notice", "x", None).await.unwrap().message_id();
+    sqlx::query("INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id) VALUES ('second', 9, 'r', 'w', 'h', ?)")
+        .bind(id).execute(s.pool()).await.unwrap();
+    h.refused("w", "from the controller session second, not yours").await;
+    h.refused("driver", "a hold is for another session").await;
+    h.room("d").await;
+    h.make_controller("d").await;
+    h.refused("d", "holds a controller of its own").await;
+    h.f.end().await;
+}
+
+/// What a hold never takes the place of.
+#[tokio::test]
+async fn a_hold_does_not_replace_a_halt_with_a_release_of_its_own() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    for id in ["timed", "limited", "gated", "paused", "closed"] {
+        h.room(id).await;
+    }
+    s.declare_temporary_session_halt("timed", "hands", "CI", "2199-01-01T00:00:00Z").await.unwrap();
+    h.refused("timed", "has a countdown").await;
+    s.declare_session_halt("limited", "hands", &format!("{} \"a limit\"", crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX)).await.unwrap();
+    h.refused("limited", "provider limit").await;
+    s.insert_tray_entry("gated", "g1", "hands", crate::storage::QuestionKind::Choice, "Run it?", Some(&["Approve".into(), "Reject".into()]), None, Some("true")).await.unwrap();
+    h.refused("gated", "an approval gate is pending").await;
+    s.record_pause("paused", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    h.refused("paused", "is paused").await;
+    s.close_session("closed", false).await.unwrap();
+    h.refused("closed", "is closed").await;
+    let empty = h.rpc(json!({"action": "hold", "session_id": "timed", "reason": " "})).await.unwrap_err().to_string();
+    assert!(empty.contains("reason must be non-empty"), "{empty}");
+    h.f.end().await;
+}
+
+/// A live ring: the hold deals nothing, the user's answers under it deal
+/// nothing and leave it standing, and the user's message or the controller's
+/// resume releases it. No hold lands on a turn in flight.
+#[tokio::test]
+async fn a_held_session_rests_until_the_users_message_or_a_resume() {
+    for release in ["message", "resume"] {
+        let mut h = Held::new().await;
+        // The brief, as the ring's own turn would have read it already.
+        let id = h.f.state.storage.post_to_channel("s1", "system", None, "system_notice", "brief", None).await.unwrap().message_id();
+        sqlx::query("INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id) VALUES ('driver', 9, 'brief', 's1', 'h', ?)")
+            .bind(id).execute(h.f.state.storage.pool()).await.unwrap();
+        h.hold("s1").await.unwrap();
+        let dealt = async |f: &mut Fixture, wait: u64| tokio::time::timeout(Duration::from_millis(wait), f.seats[0].input.recv()).await.is_ok();
+        h.ask("q1").await;
+        h.f.state.resolve_choice("q1", "Wait".into(), false).await.unwrap();
+        h.ask("q2").await;
+        let pick = ("q2".to_string(), "Wait".to_string());
+        h.f.state.send_user_response("s1", "", vec![pick], crate::core::state::UserSend::Typed).await.unwrap();
+        h.f.ring.send(SequencerCommand::Summon { participant_id: h.f.rows[0].id }).await.unwrap();
+        assert!(!dealt(&mut h.f, 300).await, "{release}: neither an answer nor a message to it deals a turn");
+        assert_eq!(h.halt_of("s1").await.map(|(by, _)| by).as_deref(), Some(HOLDER), "{release}: the hold stands");
+        match release {
+            "message" => h.f.state.broadcast("s1", "go on", Authored::ByUser).await.unwrap(),
+            _ => { h.rpc(json!({"action": "resume", "session_id": "s1"})).await.unwrap(); }
+        }
+        assert!(dealt(&mut h.f, 3000).await, "{release}: the release deals");
+        assert_eq!(h.halt_of("s1").await, None, "{release}: the hold is gone");
+        h.refused("s1", "a turn is in flight").await;
+        h.f.end().await;
+    }
+}
