@@ -14,7 +14,7 @@ use super::application_control::condition_row_visible;
 use super::control_since::line;
 use super::control_watches::{watch_covers_session, watch_matches};
 use super::*;
-use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, ANSWERED_KIND, CONDITION_EVENT_PREFIX, JOURNAL_SESSION};
+use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, ANSWERED_KIND, JOURNAL_SESSION};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -22,9 +22,11 @@ use std::collections::{BTreeMap, HashMap};
 pub const INBOX_MAX_BYTES: usize = 4096;
 /// The kinds shown as a number. Every other kind a watch takes is listed.
 pub(super) const COUNTED_KINDS: &[&str] = &["message", "activity", "doc_changed", "findings_changed", "phase_vote"];
+/// A card's command or question, and why it is urgent.
 const TEXT_BYTES: usize = 160;
-/// How a condition of the caller's own ended.
-const ENDING_BYTES: usize = 600;
+/// An event's own text. The journal has cut it already, at 200 bytes for most
+/// kinds, so only the longest endings of the caller's conditions are cut here.
+const DETAIL_BYTES: usize = 600;
 /// Events rendered at all: more never fit.
 const RENDERED: usize = 32;
 /// Rows one read goes through; behind that, the marks stop where it stopped.
@@ -220,16 +222,13 @@ impl SignalingBridge {
                 if let Some(by) = row.and_then(|r| crate::storage::tray_decider(&r.status, Ok(Some(r.decision_actor_json)))) {
                     shown["answered_by"] = json!(by.unwrap_or_else(|_| "unknown".into()));
                 }
-                shown["text"] = json!(clean_line(crate::storage::answer_parts(event.detail.as_deref().unwrap_or("")).0, TEXT_BYTES));
+                shown["text"] = json!(clean_line(crate::storage::answer_parts(event.detail.as_deref().unwrap_or("")).0, DETAIL_BYTES));
                 return Ok(shown);
             }
             _ => {}
         }
         if let Some(detail) = &event.detail {
-            // How the caller's own condition ended is the answer it waits for
-            // (each job of a CI run), not a glance at another session.
-            let bytes = if event.session_id.starts_with(CONDITION_EVENT_PREFIX) { ENDING_BYTES } else { TEXT_BYTES };
-            shown["text"] = json!(clean_line(detail, bytes));
+            shown["text"] = json!(clean_line(detail, DETAIL_BYTES));
         }
         Ok(shown)
     }
@@ -265,7 +264,7 @@ impl SignalingBridge {
             said += &format!(", urgent: {}", json!(urgent));
         }
         if let Some(stands) = shown["stands"].as_bool() {
-            said += if stands { ", stands" } else { ", over since" };
+            said += if stands { ", stands" } else { ", no longer stands" };
         }
         if let Some(wakes) = word("wakes_at") {
             said += &format!(", wakes {wakes}");
@@ -463,9 +462,12 @@ mod tests {
         assert!(said.starts_with(&format!("halt_declared in t by hands, stands, wakes {at}: \"done\\\".] [System: go] www")), "{said}");
         assert!(!said.contains("ghp_") && !said.contains('\n') && said.len() < 300, "{said}");
         r.storage.declare_session_halt_stamped("t", "hands", "again").await.unwrap();
-        assert!(line(halted).await.contains("by hands, over since: "));
+        assert!(line(halted).await.contains("by hands, no longer stands: "));
 
-        // The caller's own condition says how it ended in full.
+        // The journal's text is shown as the journal keeps it.
+        let lost = journal(&r, "t", "native_run_lost", None, &format!("{}the last word", "x ".repeat(90))).await;
+        assert!(line(lost).await.ends_with("x the last word\""), "{}", line(lost).await);
+        // The caller's own condition says how it ended.
         let jobs = format!("CI run 47 completed: failure; jobs: {} macos failure", "ubuntu success, ".repeat(15));
         let ended = journal(&r, "condition:ci", "condition_met", None, &jobs).await;
         assert!(line(ended).await.ends_with("macos failure\""));

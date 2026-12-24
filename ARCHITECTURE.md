@@ -1560,12 +1560,13 @@ are cut oldest first (messages, documents, decisions, then the tasks'
 **`inbox`** (`signaling::bridge::control_inbox`). `app_control inbox
 {sessions?}` — the one read for a wake: nothing moved, at most 4096 bytes. One
 pass over the journal, from the caller's lowest watch cursor (a condition
-counts from the event that ended it, not before) to the newest id read first (or 20,000 rows: `more_after`), serves all its watches. `events` are
-the rows `watch_matches` gives a watch above its cursor, oldest first, each
-with `id`, `at`, `session`, `kind`, `by`, `text` (160 B, cleaned before it is
-cut); a decision adds `choice_id`, `asks`, `review` (`review_state`'s word),
-`urgent`, `window_ends`, and its `text` is the command or question; a halt adds
-`stands` and `wakes_at`. `COUNTED_KINDS`, answered cards, and what a covered
+counts from the event that ended it, not before) to the newest id read first
+(or 20,000 rows: `more_after`), serves all its watches. `events` are the rows
+`watch_matches` gives a watch above its cursor, oldest first, each with `id`,
+`at`, `session`, `kind`, `by`, `text` (as the journal keeps it, cleaned before
+it is cut); a decision adds `choice_id`, `asks`, `review` (`review_state`'s
+word), `urgent`, `window_ends`, and its `text` is the first 160 B of the command
+or question; a halt adds `stands` and `wakes_at`. `COUNTED_KINDS`, answered cards, and what a covered
 session journaled that no watch takes are numbers in `counts` (by session, or
 over all when that is too long); every other kind is listed, and a test places
 each of `WATCHABLE_KINDS`. `cards` are the other open cards of covered
@@ -1580,8 +1581,8 @@ acknowledges nothing, and either form of `ack` answers `watches [{request_id,
 cursor, removed, pending {event, kind} | null}]`, never the watch itself. The
 wake row says its own event the same way (`wake_line`): a card's id, kind and
 `review_state`, or that it is no longer open; whether a halt stands and when it
-wakes; then the text, in JSON quotes it cannot close (160 B, and 600 B for how
-the caller's own condition ended). It carries the `ack` for that one event as
+wakes; then the same text, in JSON quotes it cannot close (at most 600 B, which
+only the end of the caller's own condition can pass). It carries the `ack` for that one event as
 the call to send, and names `inbox` for the rest.
 
 `send_session_message` / `session_message_status` (`signaling::bridge::peer_relay`)
