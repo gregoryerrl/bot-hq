@@ -591,8 +591,9 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
                   <span className="font-code-sm text-code-sm text-on-surface-variant">
                     {live.name}
                     {live.short && ` · ${live.short}`}
-                    {/* The time of what the list shows now: not shown for "not known", which no look saw. */}
-                    {live.last_seen_at && live.sight !== "unknown" && (
+                    {/* The time of what the list shows now: not shown for "not known", which no look saw, nor
+                        for a session the list no longer shows ("Gone · seen just now"). */}
+                    {live.last_seen_at && live.sight !== "unknown" && live.sight !== "gone" && (
                       <>
                         {" · seen "}
                         <RelativeTime iso={live.last_seen_at} fallback="at a time that cannot be read" />
@@ -806,7 +807,11 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
                 {live && <NoteLines notes={sightNotes(live)} className="mt-1" />}
               </div>
             ) : (
-              <p className="font-body-md text-body-md text-muted">A message is for a session: this task has none to send it to.</p>
+              <p className="font-body-md text-body-md text-muted">
+                {live?.sight === "gone"
+                  ? "Its session is gone, so there is nothing to send a message to."
+                  : "A message is for a session: this task has none to send it to."}
+              </p>
             )}
             {detail.runs.map((one) => (
               <RunMessages

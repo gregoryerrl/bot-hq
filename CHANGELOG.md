@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A task whose session is gone offers no message box.** A message to a session that Claude Code no longer lists reached nobody. The page says so once, in the classic shell and in Relay, and no longer shows "seen just now" beside "Gone".
+
 **A turn's age counts from the turn's start.** The line "is working · 1h 46m · 212 tools" was worked out from the chat, and ran through a halt, a restart and a wake into the turns before. bot-hq now notes when it hands a turn to a participant, and the age and the tool calls count from there, in the classic session page and in Relay. Where no start is known the line shows no age. "212+ tools" means that older messages of the turn are not loaded.
 
 **"Passed — nothing to add this round" no longer stands as a session's last word.** An agent's pass was shown as the latest line of a session on the Desk, on the Sessions list and at the Driver radio's stations, and as whole bubbles in the radio's chat. They show the last thing somebody said.

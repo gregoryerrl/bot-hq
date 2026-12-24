@@ -719,8 +719,9 @@ const MAY_RUN = ["working", "idle", "waiting", "unknown"];
  *   (`RunView.refused`: Deliver now, Stop, a new terminal, a removal, by
  *   what the list showed at the last look). The backend decides that list,
  *   by the same rule it refuses by; a terminal whose client still runs is
- *   shown again whatever a new one would be refused. A message is always
- *   taken: it is kept until the session can be reached.
+ *   shown again whatever a new one would be refused. A message is taken for
+ *   any other session: it is kept until the session can be reached. One that
+ *   Claude Code no longer lists is not reached again, so no box is offered.
  */
 export function actionsFor(task: TaskView): TaskAction[] {
   const run = task.run;
@@ -734,7 +735,7 @@ export function actionsFor(task: TaskView): TaskAction[] {
   if (task.start_request?.state === "pending") actions.push("cancel_start");
   // A Codex worker has no terminal.
   if (run !== null && session && !run.codex && (run.attached || !refused("open"))) actions.push("open");
-  if (session) actions.push("message");
+  if (session && run.sight !== "gone") actions.push("message");
   if (run !== null && session && run.waiting > 0 && !run.attached && !task.hold && !refused("deliver_now")) actions.push("deliver_now");
   if (task.hold) actions.push("unhold");
   else if (run !== null) actions.push("hold");

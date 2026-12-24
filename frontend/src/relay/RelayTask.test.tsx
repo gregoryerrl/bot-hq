@@ -171,6 +171,16 @@ describe("Relay's task page", () => {
     expect(screen.queryByText(/^Archiving only puts/)).not.toBeInTheDocument();
   });
 
+  it("offers no message box for a session that is gone, and says so once", async () => {
+    current = task({ run: { ...run, sight: "gone", last_seen_at: new Date().toISOString() } });
+    renderTask();
+    const messages = within(await screen.findByRole("region", { name: "Messages" }));
+    expect(messages.getByText("Its session is gone, so there is nothing to send a message to.")).toBeInTheDocument();
+    expect(messages.queryByRole("textbox")).toBeNull();
+    expect(screen.getAllByText(/nothing reaches it/)).toHaveLength(1);
+    expect(screen.queryByText(/· seen/)).toBeNull();
+  });
+
   it("draws what the session last said as Markdown", async () => {
     current = task({ run: { ...run, last_line: "**Done.** Next:\n\n- read the report" } });
     renderTask();

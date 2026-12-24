@@ -338,7 +338,8 @@ describe("what a session is seen doing now, apart from what was seen before", ()
       }),
     ).toEqual(["message", "hold"]);
     // Gone: a removal ends the run.
-    expect(of({ sight: "gone", refused: ["deliver_now", "stop", "open"] })).toEqual(["message", "hold", "remove"]);
+    // Nothing reaches a session Claude Code no longer lists: no box to write to it.
+    expect(of({ sight: "gone", refused: ["deliver_now", "stop", "open"] })).toEqual(["hold", "remove"]);
     // A terminal whose client still runs is shown again, whatever a new one would be refused.
     expect(of({ sight: "unknown", attached: true, refused: ["deliver_now", "stop", "open"] })).toContain("open");
   });
