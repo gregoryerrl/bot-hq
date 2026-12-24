@@ -305,7 +305,7 @@ export function QueueCard({
                 working={working}
                 busy={!!busy}
                 own
-                onTakeBack={() => void undoStage()}
+                onTakeBack={once(() => void undoStage())}
               />
             ) : working ? (
               <p className="rl-claim" role="status">

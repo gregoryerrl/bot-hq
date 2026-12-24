@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type SyntheticEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type MouseEvent, type SyntheticEvent } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { usePromptcodes } from "../hooks/usePromptcodes";
@@ -229,7 +229,7 @@ export function StagedNote({
   working: boolean;
   busy: boolean;
   own?: boolean;
-  onTakeBack?: () => void;
+  onTakeBack?: (e: MouseEvent) => void;
 }) {
   const answers = staged.picks.map((p) => `“${p.picked}”`).join(", ");
   return (

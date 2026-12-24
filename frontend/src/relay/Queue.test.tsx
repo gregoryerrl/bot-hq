@@ -330,6 +330,9 @@ describe("a question", () => {
     fireEvent.click(within(cardEl).getByRole("button", { name: /Yes/ }));
     expect(await within(cardEl).findByText("Answer: “Yes”")).toBeInTheDocument();
     expect(slot).toEqual({ text: "after this, the docs", picks: [first, { choice_id: "c-2", picked: "Yes" }] });
+    // The second click of the double click that staged it takes nothing back.
+    fireEvent.click(within(cardEl).getByRole("button", { name: "Take it back" }), { detail: 2 });
+    expect(within(cardEl).getByRole("button", { name: "Take it back" })).toBeEnabled();
     fireEvent.click(within(cardEl).getByRole("button", { name: "Take it back" }));
     await waitFor(() => expect(within(cardEl).getByRole("button", { name: /Yes/ })).toBeEnabled());
     expect(slot).toEqual({ text: "after this, the docs", picks: [first] });
