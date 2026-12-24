@@ -23,7 +23,7 @@ import { SessionPolicyPanel } from "../app/SessionPolicyPanel";
 import { PHASE_NAMES } from "../lib/phase";
 import type { SessionInfo } from "../lib/bindings";
 import { driverMoves } from "../lib/heldBy";
-import { authorLabel, participantLabel,participantRuntime, useParticipantLabels } from "../lib/participants";
+import { authorLabel, participantLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
 import { useStoredPause } from "../hooks/useStoredPause";
 import { useActivityStore } from "../stores/activity";
