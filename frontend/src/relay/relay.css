@@ -134,13 +134,24 @@
 .relay .rl-backlink { display: inline-flex; align-items: center; gap: 5px; justify-self: start; font-size: 12px; color: var(--info); text-decoration: none; }
 .relay .rl-backlink:hover { text-decoration: underline; }
 .relay .rl-backlink .rl-icon { width: 13px; height: 13px; }
-@media (max-width: 1360px) {
+/* The window opens at 1400: the bar closes up first, so every page keeps its
+   word there; then the classic pages keep their icons only. The way back to the
+   classic UI is the last thing to give way, never the first. */
+.relay .rl-top > * { flex-shrink: 0; }
+.relay .rl-top > .rl-hostednav { flex-shrink: 1; min-width: 0; overflow: hidden; }
+.relay .rl-top > .rl-alert { flex-shrink: 1000; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 1520px) {
+  .relay .rl-top { padding: 0 12px; gap: 4px; }
+  .relay .rl-top .rl-nav { padding: 9px; }
+  .relay .rl-top .rl-logo { padding: 0; margin-right: 8px; }
+}
+@media (max-width: 1370px) {
   .relay .rl-hostednav .rl-nav span { position: absolute; left: -9999px; }
 }
-@media (max-width: 1250px) {
-  .relay .rl-top { padding: 0 12px; gap: 4px; }
-  .relay .rl-nav { padding: 9px; }
-  .relay .rl-logo { margin-right: 8px; }
+@media (max-width: 1140px) {
+  /* The word goes, the mark stays; the button keeps its name for a reader. */
+  .relay .rl-logo { font-size: 0; gap: 0; }
+  .relay .rl-top nav .rl-nav { padding: 9px 5px; }
 }
 
 /* ---- the vista ---- */
