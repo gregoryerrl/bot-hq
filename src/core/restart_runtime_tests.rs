@@ -1,6 +1,6 @@
 use super::*;
 
-async fn restart_wake_record(f: &Fixture, participant: i64) -> crate::restart::record::Record {
+pub(super) async fn restart_wake_record(f: &Fixture, participant: i64) -> crate::restart::record::Record {
     use crate::restart::{
         record::{Owner, Recipient, Request},
         repository::Revision,

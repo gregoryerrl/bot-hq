@@ -183,6 +183,33 @@ async fn a_hold_does_not_replace_a_halt_with_a_release_of_its_own() {
     h.f.end().await;
 }
 
+/// A meeting holds a session's work by the user's own hand, and a message the
+/// user staged is on its way: neither is a session at rest.
+#[tokio::test]
+async fn a_hold_is_refused_during_a_meeting_and_before_a_staged_message() {
+    let h = Held::new().await;
+    let activity = h.f.state.sessions.lock().await["s1"].activity.clone();
+    activity.set_work_hold(true);
+    h.refused("s1", "held for a meeting").await;
+    activity.set_work_hold(false);
+    // A turn in flight, and a message staged for its end.
+    h.f.state.broadcast("s1", "go on", Authored::ByUser).await.unwrap();
+    h.f.ring.send(SequencerCommand::MessageStaged).await.unwrap();
+    h.refused("s1", "the user's staged message is about to be delivered").await;
+    h.f.end().await;
+}
+
+/// A halt that waits for an install is the restart's to release.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hold_does_not_replace_a_halt_that_waits_for_a_restart() {
+    let h = Held::new().await;
+    let r = super::restart_runtime_tests::restart_wake_record(&h.f, h.f.rows[0].id).await;
+    h.f.state.bridge.halt_for_restart("s1", &h.f.rows[0].slug, "installing".into(), &r.id, None).await.unwrap();
+    h.refused("s1", "waits for a restart").await;
+    h.f.end().await;
+}
+
 /// A live ring: the hold deals nothing, the user's answers under it deal
 /// nothing and leave it standing, and the user's message or the controller's
 /// resume releases it. No hold lands on a turn in flight.

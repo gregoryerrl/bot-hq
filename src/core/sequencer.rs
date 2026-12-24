@@ -3535,11 +3535,12 @@ async fn hold_session(
     reason: &str,
 ) -> anyhow::Result<crate::signaling::HoldSet> {
     let bridge = deps.bridge.clone().ok_or_else(|| anyhow::anyhow!("the session's ring has no bridge"))?;
-    if state.paused || deps.activity.as_ref().is_some_and(|a| a.is_paused() || a.holds_wakes()) {
-        anyhow::bail!("the session is paused; a Pause already keeps it at rest");
-    }
+    // First: `holds_wakes` is true for a meeting's hold as well.
     if work_held(deps, state) {
         anyhow::bail!("the session's work is held for a meeting");
+    }
+    if state.paused || deps.activity.as_ref().is_some_and(|a| a.is_paused() || a.holds_wakes()) {
+        anyhow::bail!("the session is paused; a Pause already keeps it at rest");
     }
     state.reseed_gates_if_needed(deps).await;
     if !state.open_gates.is_empty() {
