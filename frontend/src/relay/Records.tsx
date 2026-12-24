@@ -8,6 +8,7 @@ import { sightWords } from "../lib/nativeTasks";
 import { Fold } from "./Fold";
 import { JournalView, useJournal } from "./Journal";
 import { taskGroups } from "./model";
+import { RelayMarkdown } from "./RelayMarkdown";
 import { HOSTED_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
 import { projectWords, readState, useNativeBoards, useSessionProjects } from "./useRelayData";
 import { When } from "./When";
@@ -20,7 +21,8 @@ const WHOLE_JOURNAL = { sinceAt: null };
 const sessionPath = relaySessionPath;
 const taskPath = (project: string, task: TaskView) => relayTaskPath(project, task.id);
 
-/** A focus.md scope and the ⛔ lines under it, each as the file has it. */
+/** A focus.md scope and what bounds it, each piece as the file has it: a ⛔ line
+ *  by itself, or the whole text under a "not this scope" heading. */
 export interface FocusScope {
   heading: string | null;
   bounds: string[];
@@ -44,13 +46,22 @@ export function focusOutline(content: string): { scopes: FocusScope[]; dated: nu
   let dated = 0;
   let inside: "scope" | "bounds" | "dated" = "scope";
   let fenced = false;
-  const bound = (line: string) => {
+  // The lines under a "not this scope" heading, read so far.
+  let under: string[] = [];
+  const bound = (text: string) => {
     if (scopes.length === 0) scopes.push({ heading: null, bounds: [] });
-    scopes[scopes.length - 1].bounds.push(line);
+    scopes[scopes.length - 1].bounds.push(text);
+  };
+  // Kept with their blank lines, on which their Markdown depends.
+  const endSection = () => {
+    const text = under.join("\n").replace(/^(\s*\n)+|\s+$/g, "");
+    if (text) bound(text);
+    under = [];
   };
   for (const line of content.split("\n")) {
     if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
     if (!fenced && line.startsWith("## ")) {
+      endSection();
       const heading = line.slice(3).trim();
       if (BOUNDARY.test(heading)) {
         inside = "bounds";
@@ -62,10 +73,13 @@ export function focusOutline(content: string): { scopes: FocusScope[]; dated: nu
         inside = "scope";
         scopes.push({ heading, bounds: [] });
       }
-    } else if (inside === "bounds" ? line.trim() !== "" : inside === "scope" && line.includes("⛔")) {
+    } else if (inside === "bounds") {
+      under.push(line);
+    } else if (inside === "scope" && line.includes("⛔")) {
       bound(line);
     }
   }
+  endSection();
   return { scopes, dated };
 }
 
@@ -199,10 +213,10 @@ function Focus({ file, outline: { scopes, dated } }: { file: ClFileContentView; 
         {scopes.map((s, i) => (
           <li key={i}>
             {s.heading !== null && <b>{s.heading}</b>}
-            {s.bounds.map((line, j) => (
-              <pre key={j} className="rl-evdetail">
-                {line}
-              </pre>
+            {s.bounds.map((text, j) => (
+              // A line taken from inside a list or a paragraph keeps its indent,
+              // which alone would read as code.
+              <RelayMarkdown key={j} text={text.trimStart()} />
             ))}
           </li>
         ))}

@@ -152,14 +152,14 @@ describe("focusOutline", () => {
   it("puts a 'not this scope' section under the scope it bounds, with all it says", () => {
     const file = "## Build the parser\n## ⛔ Not this scope\n\n- the lexer\n- the printer\n## Next\nplain";
     expect(focusOutline(file).scopes).toEqual([
-      { heading: "Build the parser", bounds: ["⛔ Not this scope", "- the lexer", "- the printer"] },
+      { heading: "Build the parser", bounds: ["⛔ Not this scope", "- the lexer\n- the printer"] },
       { heading: "Next", bounds: [] },
     ]);
   });
 });
 
 describe("Records", () => {
-  it("shows a project collapsed to its count, its scopes and ⛔ lines as written once opened", async () => {
+  it("shows a project collapsed to its count, its scopes and ⛔ lines, their Markdown drawn, once opened", async () => {
     renderRecords();
     const alpha = within(await main().findByRole("region", { name: "Project alpha" }));
     expect(alpha.queryByText("Build the parser")).toBeNull();
@@ -168,7 +168,8 @@ describe("Records", () => {
     fireEvent.click(head);
     expect(head).toHaveAttribute("aria-expanded", "true");
     expect(alpha.getByText("Build the parser")).toBeInTheDocument();
-    expect(alpha.getByText("**⛔ Not this scope.** No schema change; nothing in client projects.")).toBeInTheDocument();
+    expect(alpha.getByText("⛔ Not this scope.").tagName).toBe("STRONG");
+    expect(alpha.getByText(/No schema change; nothing in client projects\.$/)).toBeInTheDocument();
     expect(alpha.queryByText("Some truths, not shown.")).not.toBeInTheDocument();
     // No file is one line for all such projects; a failed read is its own alert.
     expect(await main().findByText("No focus.md, so no open scope on record: beta.")).toBeInTheDocument();

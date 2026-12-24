@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a project's scopes in Records are readable.** Their ⛔ lines stood as raw Markdown, with asterisks and links as typed. They are drawn as formatted text now, word for word.
+
 **Relay: the Queue's Answered goes back as far as it has cards.** It drew the newest 50 and stopped. "Older" now shows the next 50. A fourth filter, "The rest", holds the cards that neither you nor a Driver is named for, and says what they are. An answer of yours reads "you", as on the filter.
 
 **Relay: a long notice of bot-hq folds in the chat.** On a session's page a notice shows its first line, with "show the whole notice" under it.
