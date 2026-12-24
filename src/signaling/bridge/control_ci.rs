@@ -7,6 +7,15 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// What `gh run view --json` is asked for. A `gh` before 2.50 refuses the
+/// whole read over `attempt`, and is then asked for the rest without it.
+pub(super) const FIELDS: &str = "status,conclusion,attempt,jobs";
+pub(super) const OLD_FIELDS: &str = "status,conclusion,jobs";
+/// Did `gh` refuse a read because it does not know `attempt`?
+pub(super) fn knows_no_attempt(stderr: &str) -> bool {
+    stderr.contains("Unknown JSON field: \"attempt\"")
+}
+
 /// The longest `job` a watch takes.
 pub(super) const MAX_JOB_CHARS: usize = 100;
 /// GitHub's reason is read for at most this many jobs of an ending…
@@ -31,7 +40,8 @@ pub enum CiUntil {
 pub struct CiRun {
     pub status: String,
     pub conclusion: Option<String>,
-    pub attempt: u64,
+    /// `None` from a `gh` that does not know the field ([`FIELDS`]).
+    pub attempt: Option<u64>,
     pub jobs: Vec<CiJob>,
 }
 
@@ -109,7 +119,7 @@ pub(super) struct Ask<'a> {
     pub job: Option<&'a str>,
     pub until: CiUntil,
     /// Attempts up to this one never meet it.
-    pub after_attempt: u64,
+    pub after_attempt: Option<u64>,
 }
 
 /// The run's job names as a registration saw them.
@@ -145,7 +155,7 @@ fn listed(run: &CiRun) -> String {
 }
 
 impl CiRun {
-    /// From `gh run view --json status,conclusion,attempt,jobs`.
+    /// From `gh run view --json` with [`FIELDS`] or [`OLD_FIELDS`].
     pub(super) fn parse(value: &Value) -> Result<Self> {
         let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
         // GitHub writes the year 1 for a time that has not come.
@@ -168,7 +178,7 @@ impl CiRun {
         Ok(Self {
             status: text(&value["status"]).context("gh run view answered no status")?,
             conclusion: text(&value["conclusion"]),
-            attempt: value["attempt"].as_u64().context("gh run view answered no attempt")?,
+            attempt: value["attempt"].as_u64(),
             jobs: value["jobs"].as_array().map(|jobs| jobs.iter().map(job).collect()).unwrap_or_default(),
         })
     }
@@ -186,8 +196,18 @@ impl CiRun {
         JobNames { matching, listed }
     }
 
+    /// Is this still an attempt the watch does not count?
+    pub(super) fn too_early(&self, after_attempt: Option<u64>) -> bool {
+        after_attempt.is_some_and(|after| self.attempt.is_none_or(|attempt| attempt <= after))
+    }
+
+    /// ", attempt 3", where `gh` says it.
+    pub(super) fn numbered(&self) -> String {
+        self.attempt.map(|n| format!(", attempt {n}")).unwrap_or_default()
+    }
+
     pub(super) fn look(&self, ask: Ask<'_>, required: &[String]) -> Look {
-        if self.attempt <= ask.after_attempt {
+        if self.too_early(ask.after_attempt) {
             return Look::NotMet;
         }
         let Some(job) = ask.job else {
@@ -218,9 +238,9 @@ impl CiRun {
                 if jobs.is_empty() { format!("no job matches \"{job}\" yet") } else { jobs.join(", ") }
             }
         };
-        said.push_str(&format!(", attempt {}", self.attempt));
-        if self.attempt <= ask.after_attempt {
-            said.push_str(&format!(" (waiting for one after {})", ask.after_attempt));
+        said.push_str(&self.numbered());
+        if let Some(after) = ask.after_attempt.filter(|after| self.too_early(Some(*after))) {
+            said.push_str(&format!(" (waiting for one after {after})"));
         }
         said
     }
@@ -234,8 +254,8 @@ impl CiRun {
             .collect();
         let jobs = if jobs.is_empty() { "none".to_string() } else { jobs.join(", ") };
         match ask.job {
-            Some(_) => format!("{title}, attempt {}: {jobs}", self.attempt),
-            None => format!("{title}, attempt {}, completed: {}; jobs: {jobs}", self.attempt, self.conclusion.as_deref().unwrap_or("none")),
+            Some(_) => format!("{title}{}: {jobs}", self.numbered()),
+            None => format!("{title}{}, completed: {}; jobs: {jobs}", self.numbered(), self.conclusion.as_deref().unwrap_or("none")),
         }
     }
 }
@@ -266,11 +286,26 @@ mod tests {
     }
 
     fn run(status: &str, attempt: u64, jobs: Vec<CiJob>) -> CiRun {
-        CiRun { status: status.into(), conclusion: None, attempt, jobs }
+        CiRun { status: status.into(), conclusion: None, attempt: Some(attempt), jobs }
     }
 
-    const ENDED: Ask = Ask { job: Some("MAC"), until: CiUntil::Ended, after_attempt: 0 };
-    const STARTED: Ask = Ask { job: Some("mac"), until: CiUntil::Started, after_attempt: 0 };
+    const ENDED: Ask = Ask { job: Some("MAC"), until: CiUntil::Ended, after_attempt: None };
+    const STARTED: Ask = Ask { job: Some("mac"), until: CiUntil::Started, after_attempt: None };
+
+    /// A `gh` that does not know `attempt`: a run is judged and told without
+    /// it, as before the field was asked for.
+    #[test]
+    fn a_run_without_an_attempt_is_judged_and_told_without_one() {
+        let r = CiRun::parse(&json!({"status": "completed", "conclusion": "success", "jobs": [{"name": "macos", "status": "completed", "conclusion": "success"}]})).unwrap();
+        assert_eq!(r.attempt, None);
+        let Look::Met(jobs) = r.look(Ask::default(), &[]) else { panic!() };
+        assert_eq!(r.told("CI run 47 of o/r", Ask::default(), jobs, &[]), "CI run 47 of o/r, completed: success; jobs: macos success");
+        assert_eq!(r.standing(STARTED), "macos success");
+        assert_eq!(r.look(Ask { after_attempt: Some(1), ..ENDED }, &[]), Look::NotMet, "an unknown attempt is not a later one");
+        assert!(knows_no_attempt("Unknown JSON field: \"attempt\"\nAvailable fields:\n  conclusion"));
+        assert!(!knows_no_attempt("HTTP 404: Not Found (attempt 1)"));
+        assert_eq!(FIELDS.replace("attempt,", ""), OLD_FIELDS);
+    }
 
     /// GitHub's answer for a job no runner took: `startedAt` is the time it
     /// was queued, `steps` is empty, and only the annotation says why.
@@ -299,7 +334,7 @@ mod tests {
         // A skipped job has no steps either, and nothing went wrong with it.
         assert_eq!(job("docs", "completed", "skipped", 0).words(None), "docs skipped");
         assert_eq!(job("mac", "completed", "cancelled", 4).words(None), "mac cancelled");
-        assert!(CiRun::parse(&json!({"status": "queued", "jobs": []})).is_err(), "an attempt is needed");
+        assert!(CiRun::parse(&json!({"attempt": 1, "jobs": []})).is_err(), "a status is needed");
     }
 
     #[test]
@@ -349,16 +384,16 @@ mod tests {
     fn an_attempt_up_to_after_attempt_meets_nothing() {
         let done = vec![job("macos", "completed", "cancelled", 0)];
         for ask in [ENDED, STARTED, Ask::default()] {
-            let ask = Ask { after_attempt: 3, ..ask };
+            let ask = Ask { after_attempt: Some(3), ..ask };
             assert_eq!(run("completed", 3, done.clone()).look(ask, &[]), Look::NotMet);
             assert_eq!(run("completed", 4, done.clone()).look(ask, &[]), Look::Met(done.clone()));
         }
         // Not even a job that is not there ends it: the next attempt may have it.
-        let ask = Ask { job: Some("solaris"), after_attempt: 3, ..Ask::default() };
+        let ask = Ask { job: Some("solaris"), after_attempt: Some(3), ..Ask::default() };
         assert_eq!(run("completed", 3, done.clone()).look(ask, &[]), Look::NotMet);
         let r = run("in_progress", 3, vec![job("macos", "queued", "", 0)]);
         assert_eq!(r.standing(STARTED), "macos still queued, attempt 3");
-        assert_eq!(r.standing(Ask { after_attempt: 3, ..STARTED }), "macos still queued, attempt 3 (waiting for one after 3)");
+        assert_eq!(r.standing(Ask { after_attempt: Some(3), ..STARTED }), "macos still queued, attempt 3 (waiting for one after 3)");
         assert_eq!(r.standing(ask), "no job matches \"solaris\" yet, attempt 3 (waiting for one after 3)");
         assert_eq!(r.standing(Ask::default()), "the run is in_progress, attempt 3");
     }

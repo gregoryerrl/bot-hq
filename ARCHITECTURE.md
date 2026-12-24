@@ -1521,8 +1521,10 @@ an event watch's attention as before.
 name, any case) the other jobs do not matter: `until: ended`, the default, is
 met when it is completed, `until: started` when it has a runner or ended
 without one (only the job's `status` says so: GitHub fills `startedAt` while it
-is queued). `after_attempt: N` is met by an attempt above N only. Fields not
-given stay out of the stored JSON. A job watch reads the run once when it is
+is queued). `after_attempt: N` is met by an attempt above N only; it needs
+`gh` 2.50 or later, and an older `gh`, which refuses the field `attempt`, is
+asked again without it and its endings name no attempt. Fields not given stay
+out of the stored JSON. A job watch reads the run once when it is
 registered and answers with the names that match, or the ones there are
 (`condition_base.jobs`); a run that is over without such a job is refused. When
 several match, all have to satisfy it, and every name that matched at the

@@ -206,9 +206,15 @@ impl ConditionProbe for HostProbe {
     fn ci_run<'a>(&'a self, repo_dir: &'a Path, repo: &'a str, run_id: u64) -> BoxFuture<'a, Result<CiRun>> {
         Box::pin(async move {
             let gh = crate::meeting::github::find_gh().context("gh is not installed")?;
-            let mut cmd = crate::process::tokio_command(&gh);
-            cmd.current_dir(repo_dir).args(["run", "view", &run_id.to_string(), "--repo", repo, "--json", "status,conclusion,attempt,jobs"]);
-            let out = crate::meeting::external::run_bounded(cmd, 1024 * 1024, GH_TIMEOUT).await.context("gh run view")?;
+            let view = |fields: &str| {
+                let mut cmd = crate::process::tokio_command(&gh);
+                cmd.current_dir(repo_dir).args(["run", "view", &run_id.to_string(), "--repo", repo, "--json", fields]);
+                crate::meeting::external::run_bounded(cmd, 1024 * 1024, GH_TIMEOUT)
+            };
+            let mut out = view(control_ci::FIELDS).await.context("gh run view")?;
+            if out.code != Some(0) && control_ci::knows_no_attempt(&out.stderr) {
+                out = view(control_ci::OLD_FIELDS).await.context("gh run view")?;
+            }
             anyhow::ensure!(out.code == Some(0), "gh run view failed: {}", first_line(&out.stderr));
             CiRun::parse(&serde_json::from_slice(&out.stdout).context("gh run view answered no JSON")?)
         })
@@ -388,17 +394,23 @@ impl SignalingBridge {
                 }
                 let repo_dir = canonical_repo("repo_path", &repo_path).await?;
                 let repo = probe.github_repo(&repo_dir).await?;
-                if let Some(job) = &job {
+                if job.is_some() || after_attempt.is_some() {
                     let run = probe.ci_run(&repo_dir, &repo, run_id).await?;
-                    let names = run.names(job);
                     anyhow::ensure!(
-                        !names.matching.is_empty() || !run.over() || run.attempt <= after_attempt.unwrap_or(0),
-                        "CI run {run_id} is over and no job of it matches \"{job}\"; its jobs: {}",
-                        if names.listed.is_empty() { "none".into() } else { names.listed.join(", ") }
+                        after_attempt.is_none() || run.attempt.is_some(),
+                        "after_attempt needs gh 2.50 or later: the gh on this machine does not say which attempt a run is"
                     );
-                    base.jobs = Some(names);
+                    if let Some(job) = &job {
+                        let names = run.names(job);
+                        anyhow::ensure!(
+                            !names.matching.is_empty() || !run.over() || run.too_early(after_attempt),
+                            "CI run {run_id} is over and no job of it matches \"{job}\"; its jobs: {}",
+                            if names.listed.is_empty() { "none".into() } else { names.listed.join(", ") }
+                        );
+                        base.jobs = Some(names);
+                    }
                 }
-                base.commands.push(format!("gh run view {run_id} --repo {repo} --json status,conclusion,attempt,jobs (in {})", repo_dir.display()));
+                base.commands.push(format!("gh run view {run_id} --repo {repo} --json {} (in {})", control_ci::FIELDS, repo_dir.display()));
                 base.commands.push(format!("gh api {} (once it is met, for at most {} jobs that ran no step)", annotations_path(&repo, "<job>"), control_ci::REASONS));
                 base.repo = Some(repo);
                 (Condition::CiRun { repo_path: repo_dir.display().to_string(), run_id, job, until, after_attempt }, now)
@@ -661,11 +673,11 @@ impl SignalingBridge {
         let (Condition::CiRun { repo_path, run_id, job, until, after_attempt }, Some(repo)) = (condition, base.repo.as_deref()) else {
             return Verdict::NotMet(None);
         };
-        let ask = Ask { job: job.as_deref(), until: until.unwrap_or_default(), after_attempt: after_attempt.unwrap_or(0) };
+        let ask = Ask { job: job.as_deref(), until: until.unwrap_or_default(), after_attempt: *after_attempt };
         let title = format!("CI run {run_id} of {repo}");
         let jobs = match run.look(ask, base.jobs.as_ref().map_or(&[], |names| &names.matching)) {
             Look::NotMet => return Verdict::NotMet(Some(run.standing(ask))),
-            Look::NoJob(why) => return Verdict::Failed(format!("{title}, attempt {}, has ended and {why}", run.attempt)),
+            Look::NoJob(why) => return Verdict::Failed(format!("{title}{}, has ended and {why}", run.numbered())),
             Look::Met(jobs) => jobs,
         };
         let probe = self.condition_probe();
@@ -909,7 +921,7 @@ pub(crate) mod tests {
         fn ci_run<'a>(&'a self, _: &'a Path, _: &'a str, _: u64) -> BoxFuture<'a, Result<CiRun>> {
             Box::pin(async move {
                 self.next_error().await?;
-                Ok(self.ci.lock().unwrap().clone().unwrap_or(CiRun { status: "in_progress".into(), attempt: 1, ..CiRun::default() }))
+                Ok(self.ci.lock().unwrap().clone().unwrap_or(CiRun { status: "in_progress".into(), attempt: Some(1), ..CiRun::default() }))
             })
         }
         fn ci_reason<'a>(&'a self, _: &'a Path, _: &'a str, job_id: u64) -> BoxFuture<'a, Result<Option<String>>> {
@@ -1038,11 +1050,11 @@ pub(crate) mod tests {
 
     /// Run attempt 1, completed well, with `jobs`.
     fn ci_over(jobs: Vec<control_ci::CiJob>) -> CiRun {
-        CiRun { status: "completed".into(), conclusion: Some("success".into()), attempt: 1, jobs }
+        CiRun { status: "completed".into(), conclusion: Some("success".into()), attempt: Some(1), jobs }
     }
 
     fn ci_running(attempt: u64, jobs: Vec<control_ci::CiJob>) -> CiRun {
-        CiRun { status: "in_progress".into(), conclusion: None, attempt, jobs }
+        CiRun { status: "in_progress".into(), conclusion: None, attempt: Some(attempt), jobs }
     }
 
     /// A job watch ends on its job while the run goes on; the detail says
@@ -1207,6 +1219,16 @@ pub(crate) mod tests {
             let err = register(&r, "bad", bad, &deadline, None, true).await.unwrap_err().to_string();
             assert!(err.contains(why), "{field}: {err}");
         }
+        // An older gh does not say the attempt: only what needs it is refused.
+        *r.probe.ci.lock().unwrap() = Some(CiRun { attempt: None, ..ci_running(1, vec![ci_job(2, "macos", "", 0)]) });
+        let mut needs = old.clone();
+        needs["after_attempt"] = json!(1);
+        let err = register(&r, "bad", needs, &deadline, None, true).await.unwrap_err().to_string();
+        assert!(err.contains("needs gh 2.50 or later"), "{err}");
+        let mut job = old.clone();
+        job["job"] = json!("macos");
+        register(&r, "job", job, &deadline, None, true).await.unwrap();
+        r.storage.delete_control_watch(r.actor.participant_id, "job").await.unwrap();
         // A whole run waits for the attempt it names, too.
         *r.probe.ci.lock().unwrap() = Some(ci_over(vec![]));
         let mut second = old;
