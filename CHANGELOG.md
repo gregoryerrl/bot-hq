@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a session's page with open cards fits its window.** The message field and its button stood below the edge. One card stands whole at a time now, before the halt, and the others are rows under it; both scroll while the field stays. After an answer no other card takes its place until you pick it, and the documents beside no longer open on the same card.
+
 **Relay: a card open at a station has the radio's height.** The list of stations left it so little room that no option of a long question was in view. The list is put away while a card is open, with a button to show it.
 
 **Relay: a Driver's halt stands in its Chat.** What a Driver says when it stops was only in Standing, so its Chat ended with an older line. The halt's words now stand among the chat's lines at their time, and stay above your answer while the chat is open.
@@ -61,7 +63,7 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a long notice of bot-hq folds in the chat.** On a session's page a notice shows its first line, with "show the whole notice" under it. A Driver's message shows the first line of what the Driver wrote.
 
-**Relay: a session's page opens on what is new.** Beside the chat it opened on the document of the session's phase, however old. It now opens on the Tray when a card waits there, and else on the newest document. That choice is made once: what arrives later does not move you.
+**Relay: a session's page opens on what is new.** Beside the chat it opened on the document of the session's phase, however old. It now opens on the newest document. That choice is made once: what arrives later does not move you.
 
 **Relay says what a participant's coloured dot means.** The session's page writes it out: "retrying after an API error", "silent, possibly stuck" or "stopped after errors", and since when if bot-hq saw it happen. A Driver station's Control shows the last context reading on record, with its time, until the first turn after a start of bot-hq gives a new one.
 

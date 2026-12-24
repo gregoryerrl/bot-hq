@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
@@ -32,8 +32,9 @@ import { useContextStore } from "../stores/context";
 import { useHealthStore } from "../stores/health";
 import { HEALTH_WORDS } from "./agentState";
 import { BackLink } from "./BackLink";
-import { queueOrder, type Card } from "./cards";
-import { QueueCard } from "./QueueCard";
+import { CardRow, focusOf } from "./CardRow";
+import { queueOrder, type Card, type Outcome } from "./cards";
+import { CardAfter, QueueCard } from "./QueueCard";
 import { ControlAsk, ControlButtons, useSessionControls } from "./SessionControls";
 import { SessionFindings } from "./SessionFindings";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
@@ -47,6 +48,62 @@ const asPhase = (raw: string | null | undefined): Phase | null => {
   const lower = raw?.toLowerCase();
   return lower && PHASE_NAMES.includes(lower as Phase) ? (lower as Phase) : null;
 };
+
+/**
+ * The session's open questions and requests: one whole card, held by its id
+ * until the user picks another, and a row for each other one under it. So no
+ * card moves up into the place of one that was just answered.
+ */
+function OpenCards({ cards, title, onViewFile }: { cards: Card[]; title: string; onViewFile: (path: string) => void }) {
+  const [openId, setOpenId] = useState(cards[0]!.choice_id);
+  const [settled, setSettled] = useState<Record<string, Outcome>>({});
+  const box = useRef<HTMLDivElement>(null);
+  const after = useRef<HTMLDivElement>(null);
+  const picked = useRef(false);
+  const open = cards.find((c) => c.choice_id === openId);
+  const outcome = open ? undefined : settled[openId];
+  useEffect(() => {
+    if (picked.current) focusOf(box.current?.querySelector<HTMLElement>(".rl-qcard"), { preventScroll: true });
+    picked.current = false;
+  }, [openId]);
+  useEffect(() => {
+    if (outcome) focusOf(after.current);
+  }, [outcome]);
+  // Another card is shown from its top, not where the last one was scrolled to.
+  useLayoutEffect(() => {
+    const pane = box.current?.closest(".rl-sesswaits");
+    if (pane) pane.scrollTop = 0;
+  }, [openId]);
+  return (
+    <div ref={box} className="rl-sesscards" aria-label="Open cards">
+      {open ? (
+        <QueueCard
+          key={open.choice_id}
+          card={open}
+          sessionTitle={title}
+          onAnswered={(id, how) => setSettled((s) => ({ ...s, [id]: how }))}
+          linkSession={false}
+          onViewFile={onViewFile}
+        />
+      ) : (
+        <CardAfter ref={after} outcome={outcome} />
+      )}
+      {cards
+        .filter((c) => c !== open)
+        .map((c) => (
+          <CardRow
+            key={c.choice_id}
+            card={c}
+            expanded={false}
+            onClick={() => {
+              picked.current = true;
+              setOpenId(c.choice_id);
+            }}
+          />
+        ))}
+    </div>
+  );
+}
 
 /**
  * One session in Relay's look: who is in it and what they are doing (each
@@ -331,29 +388,19 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
                   await queryClient.invalidateQueries({ queryKey: ["list_session_tray", { sessionId }] });
                 }}
               />
-              <HaltBanner
-                halt={halt}
-                // This read can answer before the list the standing rests on.
-                standing={standing === "none" && driverMoves(halt?.driver) ? "driver" : standing}
-                rows={trayRows}
-                label={(agent) => authorLabel(agent, labels)}
-                hues={hues}
-                onOpenTray={openTray}
-              />
-              {otherCards.length > 0 && (
-                <div className="rl-sesscards" aria-label="Open cards">
-                  {otherCards.map((c) => (
-                    <QueueCard
-                      key={c.choice_id}
-                      card={c}
-                      sessionTitle={title}
-                      onAnswered={() => {}}
-                      linkSession={false}
-                      onViewFile={onViewFile}
-                    />
-                  ))}
-                </div>
-              )}
+              {/* What the user answers first: a halt that comes moves no card. */}
+              <div className="rl-sesswaits">
+                {otherCards.length > 0 && <OpenCards cards={otherCards} title={title} onViewFile={onViewFile} />}
+                <HaltBanner
+                  halt={halt}
+                  // This read can answer before the list the standing rests on.
+                  standing={standing === "none" && driverMoves(halt?.driver) ? "driver" : standing}
+                  rows={trayRows}
+                  label={(agent) => authorLabel(agent, labels)}
+                  hues={hues}
+                  onOpenTray={openTray}
+                />
+              </div>
               <WorkHoldBanner
                 sessionId={sessionId}
                 busyLabels={Object.entries(busy ?? {})
@@ -376,7 +423,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
                   <p className="rl-sessline">Reading the session&apos;s cards…</p>
                 )
               ) : approval ? (
-                <div aria-label="Approval">
+                <div aria-label="Approval" className="rl-sesswaits">
                   {pendingApprovals.length > 1 && (
                     <p className="rl-sessline">
                       {pendingApprovals.length} approvals wait; the oldest is first.

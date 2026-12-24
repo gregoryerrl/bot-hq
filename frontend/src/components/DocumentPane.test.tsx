@@ -172,9 +172,10 @@ describe("opening on the newest document (openNewest)", () => {
     expect(screen.getByText("body of plan")).toBeInTheDocument();
   });
 
-  it("shows the Tray when a card waits there", async () => {
+  it("does not open on the Tray for a card, which the page draws itself", async () => {
     open(DOCS, [trayRow()]);
-    expect(await screen.findByText("Ship it?")).toBeInTheDocument();
+    expect(await screen.findByText("body of plan")).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: /Tray.*1/ })).toHaveAttribute("aria-selected", "false");
   });
 
   it("leaves first place to a document asked for, and follows the phase when there is none", async () => {

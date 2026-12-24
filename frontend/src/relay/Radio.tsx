@@ -13,7 +13,8 @@ import { docPreview } from "../lib/plainLine";
 import { formatShort } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
 import { docsWords } from "../lib/standing";
-import { cardRow, type Card, type Outcome } from "./cards";
+import { CardRow, focusOf } from "./CardRow";
+import type { Card, Outcome } from "./cards";
 import { CriticalStrip } from "./CriticalStrip";
 import type { CriticalStep } from "./critical";
 import { StationDocs } from "./ForYouDocs";
@@ -319,11 +320,6 @@ interface OpenCard {
   onOpen: (choiceId: string | null) => void;
   /** The card the user picked and whose focus is still owed. */
   picked: MutableRefObject<string | null>;
-}
-
-/** Hands `el` the focus, unless the user is typing somewhere. */
-function focusOf(el: HTMLElement | null | undefined, how?: FocusOptions) {
-  if (!document.activeElement?.matches("input, textarea, select, [contenteditable]")) el?.focus(how);
 }
 
 function Tuned({
@@ -709,22 +705,5 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
         <FileViewerDialog target={viewFile} onClose={() => setViewFile(null)} />
       </div>
     </div>
-  );
-}
-
-/** One open card on one line; a double click opens it and no more. */
-function CardRow({ card, expanded, onClick }: { card: Card; expanded?: boolean; onClick: () => void }) {
-  const { what, line } = cardRow(card);
-  return (
-    <button
-      type="button"
-      className="rl-rcard rl-opens"
-      aria-expanded={expanded}
-      onClick={once(onClick)}
-    >
-      <small>{what}</small>
-      {/* Its card stands whole under an open row. */}
-      <strong className={expanded ? "rl-clamp2" : undefined}>{line}</strong>
-    </button>
   );
 }

@@ -57,9 +57,8 @@ interface DocumentPaneProps {
    *  one menu beside phases named in full (Relay's session page, where a dozen
    *  documents took seven rows of tabs). */
   documents?: "tabs" | "menu";
-  /** Open once, after the first read, on the Tray when a card waits there and
-   *  else on the newest document, whatever its phase (Relay's session page).
-   *  A document or the Tray asked for by the parent, or a tab the user picked
+  /** Open once, after the first read, on the newest document, whatever its
+   *  phase (Relay's session page, which draws the open cards itself). A document or the Tray asked for by the parent, or a tab the user picked
    *  meanwhile, keeps first place, and nothing that arrives later moves the
    *  user. */
   openNewest?: boolean;
@@ -202,7 +201,7 @@ export const DocumentPane = memo(function DocumentPane({
   // accumulated input is visible without opening the Tray. Shares the
   // list_session_tray cache with TrayList (same query key); GlobalEventSync
   // invalidates it event-driven, so the badge updates live.
-  const { data: trayEntries = [], isFetching: trayFetching } = useTauriQuery<SessionTrayView[]>(
+  const { data: trayEntries = [] } = useTauriQuery<SessionTrayView[]>(
     "list_session_tray",
     { sessionId },
   );
@@ -215,17 +214,12 @@ export const DocumentPane = memo(function DocumentPane({
     [trayEntries],
   );
 
-  // `openNewest`: the one choice, when both reads have answered.
+  // `openNewest`: the one choice, when the read has answered.
   const placed = useRef(false);
   useEffect(() => {
-    if (!openNewest || placed.current || docsFetching || trayFetching) return;
+    if (!openNewest || placed.current || docsFetching) return;
     placed.current = true;
     if (chosen.current) return;
-    if (pendingTrayCount > 0) {
-      chosen.current = true;
-      setShowTray(true);
-      return;
-    }
     // A participant's handoff is its note to itself, and often the newest.
     const newest = allDocs
       .filter((d) => !isArchivedVersion(d.slug) && !d.slug.startsWith("handoff-"))
@@ -234,7 +228,7 @@ export const DocumentPane = memo(function DocumentPane({
     chosen.current = true;
     if (newest.phase) setActivePhase(newest.phase as Phase);
     else setCustomSlug(newest.slug);
-  }, [openNewest, docsFetching, trayFetching, pendingTrayCount, allDocs]);
+  }, [openNewest, docsFetching, allDocs]);
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-surface-container-lowest/50">

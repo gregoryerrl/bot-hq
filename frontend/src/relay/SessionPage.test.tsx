@@ -234,8 +234,27 @@ describe("Relay's session page", () => {
     // On its own page a card does not link back to the page.
     expect(within(cards).queryByRole("link", { name: "Open the session" })).not.toBeInTheDocument();
     expect(await screen.findByPlaceholderText(/^Message/)).toBeInTheDocument();
-    // An open card is what the documents pane opens on.
-    expect(within(await screen.findByRole("region", { name: "Documents" })).getByRole("tab", { name: /Tray/ })).toHaveAttribute("aria-selected", "true");
+    // Drawn once: the documents pane does not open on the same card.
+    expect(within(await screen.findByRole("region", { name: "Documents" })).getByRole("tab", { name: /Tray/ })).toHaveAttribute("aria-selected", "false");
+  });
+
+  it("draws one of several cards whole, and puts no other in its place when it is answered", async () => {
+    rows = [tray("c-1", "choice", "Which slice next?"), tray("c-2", "choice", "Which colour?")];
+    renderPage();
+    const cards = within(await screen.findByLabelText("Open cards"));
+    const first = cards.getByRole("region", { name: /^Question from/ });
+    expect(first).toHaveTextContent("Which slice next?");
+    expect(cards.getByRole("button", { name: /Which colour\?/ })).toBeInTheDocument();
+    // What the reads after the answer say.
+    rows = rows.slice(1);
+    fireEvent.click(within(first).getByRole("button", { name: /Yes/ }));
+    expect(await screen.findByText("Sent.")).toBeInTheDocument();
+    expect(calls("send_user_response")).toHaveLength(1);
+    expect(screen.queryByRole("region", { name: /^Question from/ })).toBeNull();
+    // The next is the user's pick, and has the focus.
+    fireEvent.click(screen.getByRole("button", { name: /Which colour\?/ }));
+    expect(screen.getByRole("region", { name: /^Question from/ })).toHaveFocus();
+    expect(screen.queryByText("Sent.")).toBeNull();
   });
 
   it("a closed session keeps its record, offers the classic Reopen and no composer or controls", async () => {
