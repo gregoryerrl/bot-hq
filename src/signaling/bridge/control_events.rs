@@ -350,17 +350,26 @@ impl ControlEventJournal {
                     ..Default::default()
                 }
             }
-            SignalingEvent::UserActionWritten { session_id, slug, writer } => NewControlEvent {
-                session_id: session_id.clone(),
-                kind: "user_action".into(),
-                agent: Some(writer.clone()),
-                ref_id: Some(slug.clone()),
-                detail: Some(cut(&format!(
-                    "session {session_id}: the FOR YOU document `{slug}` was written by {writer}. app_control \
-                     document {{session_id, slug}} reads it; action_items lists every open one."
-                ))),
-                ..Default::default()
-            },
+            SignalingEvent::UserActionChanged { session_id, slug, by, change } => {
+                use super::UserActionChange::*;
+                let what = match change {
+                    Written => format!("was written by {by}"),
+                    Retired => format!("was taken off the user's list by {by}"),
+                    Done => format!("was marked done by {by}"),
+                    NotDone => format!("was marked not done by {by}"),
+                };
+                NewControlEvent {
+                    session_id: session_id.clone(),
+                    kind: "user_action".into(),
+                    agent: Some(by.clone()),
+                    ref_id: Some(slug.clone()),
+                    detail: Some(cut(&format!(
+                        "session {session_id}: the FOR YOU document `{slug}` {what}. app_control \
+                         document {{session_id, slug}} reads it; action_items lists every open one."
+                    ))),
+                    ..Default::default()
+                }
+            }
             SignalingEvent::DocChanged { session_id } => NewControlEvent {
                 session_id: session_id.clone(),
                 kind: "doc_changed".into(),
@@ -854,9 +863,23 @@ mod tests {
         let actor = storage.controller_actor("c", "hands").await.unwrap();
         let named = bridge.control_watch_upsert(&storage, &actor, "fyi", None, Some(vec!["user_action".into()]), false).await.unwrap();
         let default = bridge.control_watch_upsert(&storage, &actor, "default", None, None, false).await.unwrap();
-        journal.record(&SignalingEvent::UserActionWritten { session_id: "t".into(), slug: "rule-block".into(), writer: "hands".into() }).await;
+        use crate::signaling::bridge::UserActionChange;
+        let changed = |by: &str, change| SignalingEvent::UserActionChanged { session_id: "t".into(), slug: "rule-block".into(), by: by.into(), change };
+        journal.record(&changed("hands", UserActionChange::Written)).await;
+        journal.record(&changed("user", UserActionChange::Done)).await;
+        journal.record(&changed("user", UserActionChange::NotDone)).await;
+        journal.record(&changed("hands", UserActionChange::Retired)).await;
         let rows = rows(&storage).await;
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|r| r.kind == "user_action" && r.ref_id.as_deref() == Some("rule-block")));
+        for (row, agent, what) in [
+            (&rows[1], "user", "was marked done by user"),
+            (&rows[2], "user", "was marked not done by user"),
+            (&rows[3], "hands", "was taken off the user's list by hands"),
+        ] {
+            assert_eq!(row.agent.as_deref(), Some(agent));
+            assert!(row.detail.as_deref().unwrap().contains(what), "{:?}", row.detail);
+        }
         assert_eq!((rows[0].session_id.as_str(), rows[0].kind.as_str(), rows[0].agent.as_deref(), rows[0].ref_id.as_deref()), ("t", "user_action", Some("hands"), Some("rule-block")));
         let detail = rows[0].detail.as_deref().unwrap();
         assert!(detail.starts_with("session t: the FOR YOU document `rule-block` was written by hands."), "{detail}");

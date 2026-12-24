@@ -76,7 +76,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
         | SignalingEvent::NativeApiAnswers { .. }
         | SignalingEvent::RingRecovered { .. }
         | SignalingEvent::PausedUsage { .. }
-        | SignalingEvent::UserActionWritten { .. } => {}
+        | SignalingEvent::UserActionChanged { .. } => {}
         SignalingEvent::ConfigurationChanged => {
             emit_event(crate::tauri_events::types::MODEL_CHANGED, Value::Null);
             emit_event("configuration:changed", Value::Null);

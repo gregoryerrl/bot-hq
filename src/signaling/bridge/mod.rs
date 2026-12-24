@@ -197,13 +197,25 @@ impl std::fmt::Debug for McpTokenProof {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("McpTokenProof(..)") }
 }
 
+/// What happened to a FOR YOU document ([`SignalingEvent::UserActionChanged`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserActionChange {
+    /// Written, replaced or edited, and marked.
+    Written,
+    /// Its writer took the mark back (`kind: "none"`); the document stays.
+    Retired,
+    /// The user marked it done, or took that back.
+    Done,
+    NotDone,
+}
+
 #[derive(Debug, Clone)]
 pub enum SignalingEvent {
     RingRecovered { session_id: String, slug: String, notice_id: Option<i64>, reason: String },
-    /// A `user_action` document (FOR YOU) was written, replaced or edited —
-    /// by a participant (its slug) or by the user (`user`): journaled for
-    /// controllers as `user_action`, woken only by a watch that names it.
-    UserActionWritten { session_id: String, slug: String, writer: String },
+    /// A `user_action` document (FOR YOU) changed, by a participant (its slug)
+    /// or by the user (`user`): journaled for controllers as `user_action`,
+    /// woken only by a watch that names it.
+    UserActionChanged { session_id: String, slug: String, by: String, change: UserActionChange },
     /// A native task's session ended a turn that the planner tells of
     /// (`native::area::TurnEndSeen`): journaled for controllers as
     /// `native_turn_end` under the session id `native:<project>`, and of no

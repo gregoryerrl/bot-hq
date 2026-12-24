@@ -1,8 +1,9 @@
-//! Relay's Day and Records reads (Relay slice 3): thin, read-only, paged
-//! wrappers over the same Storage reads the controller's `app_control` uses —
-//! the FOR YOU documents (`action_items`), the user's last recorded words
+//! Relay's Day and Records reads (Relay slice 3): thin, paged wrappers over
+//! the same Storage reads the controller's `app_control` uses — the FOR YOU
+//! documents (`action_items`), the user's last recorded words
 //! (`machine_state.last_user`) and the control-events journal (`events`, with
-//! `since`'s `since_at` mark). One derivation each; nothing here writes.
+//! `since`'s `since_at` mark). One derivation each. The one write is the
+//! user's own Done on a FOR YOU document (`set_action_item_done`).
 
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use serde::Serialize;
 use specta::Type;
 
 use super::error::AppError;
+use crate::signaling::SignalingBridge;
 use crate::storage::{ControlEvent, Storage, CONDITION_EVENT_PREFIX};
 
 /// One FOR YOU document row, as `app_control action_items` shows it.
@@ -32,6 +34,8 @@ pub struct ActionItemsPageView {
     pub items: Vec<ActionItemView>,
     /// Pass as `before_id` for the next (older) page; `None` at the end.
     pub next_before_id: Option<i64>,
+    /// How many items the user has marked done, on any page.
+    pub done_count: u32,
 }
 
 /// The user's last recorded words: where and when.
@@ -92,8 +96,14 @@ pub struct ControlEventsPageView {
 
 const ACTION_PAGE: usize = 20;
 
-pub(crate) async fn action_items_page(storage: &Storage, before_id: Option<i64>) -> anyhow::Result<ActionItemsPageView> {
-    let rows = storage.user_action_docs_page(before_id, ACTION_PAGE as i64 + 1).await?;
+pub(crate) async fn action_items_page(
+    storage: &Storage,
+    before_id: Option<i64>,
+    done: Option<bool>,
+) -> anyhow::Result<ActionItemsPageView> {
+    let done_slugs = storage.done_user_action_slugs().await?;
+    let done_count = done_slugs.iter().filter(|s| !crate::signaling::is_archive_slug(s)).count() as u32;
+    let rows = storage.user_action_docs_page(before_id, done, ACTION_PAGE as i64 + 1).await?;
     let more = rows.len() > ACTION_PAGE;
     let rows: Vec<_> = rows.into_iter().take(ACTION_PAGE).collect();
     let next_before_id = more.then(|| rows.last().map(|r| r.id)).flatten();
@@ -110,7 +120,7 @@ pub(crate) async fn action_items_page(storage: &Storage, before_id: Option<i64>)
             first_line: r.first_line().to_string(),
         })
         .collect();
-    Ok(ActionItemsPageView { items, next_before_id })
+    Ok(ActionItemsPageView { items, next_before_id, done_count })
 }
 
 pub(crate) async fn control_events(
@@ -156,14 +166,30 @@ pub(crate) async fn control_events(
 }
 
 /// The FOR YOU documents of open sessions, newest first, 20 a page — the
-/// read behind `app_control action_items`. Read only.
+/// read behind `app_control action_items`; `done` narrows it to the done or
+/// the open ones. Read only.
 #[tauri::command]
 #[specta::specta]
 pub async fn list_action_items(
     storage: tauri::State<'_, Arc<Storage>>,
     before_id: Option<i64>,
+    done: Option<bool>,
 ) -> Result<ActionItemsPageView, AppError> {
-    action_items_page(&storage, before_id).await.map_err(|e| AppError::DbError(e.to_string()))
+    action_items_page(&storage, before_id, done).await.map_err(|e| AppError::DbError(e.to_string()))
+}
+
+/// The user marks a FOR YOU document done, or takes that back (feedback
+/// #249). The document stays as it is; the change is journaled for
+/// controllers. The window's alone: `app_control` has no action for it and
+/// the plugin catalog does not list it.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_action_item_done(
+    bridge: tauri::State<'_, Arc<SignalingBridge>>,
+    id: i64,
+    done: bool,
+) -> Result<(), AppError> {
+    Ok(bridge.set_user_action_done(id, done).await?)
 }
 
 /// The user's last recorded words across sessions (`None` when none are on
@@ -200,6 +226,7 @@ pub async fn list_control_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signaling::{SignalingEvent, UserActionChange};
     use crate::storage::{NewControlEvent, DOC_KIND_USER_ACTION};
 
     async fn storage() -> Storage {
@@ -217,14 +244,65 @@ mod tests {
             db.set_session_document_kind(sid, slug, Some(DOC_KIND_USER_ACTION)).await.unwrap();
         }
         db.upsert_session_document("s-a", "plain-notes", "not for the user", None).await.unwrap();
-        let page = action_items_page(&db, None).await.unwrap();
+        let page = action_items_page(&db, None, None).await.unwrap();
         let slugs: Vec<_> = page.items.iter().map(|i| (i.slug.as_str(), i.title.as_str())).collect();
         assert_eq!(slugs, vec![("rule-block", "second"), ("deploy-command", "first")]);
         assert_eq!(page.items[0].first_line, "run this");
         assert_eq!(page.next_before_id, None);
         db.close_session("s-b", false).await.unwrap();
-        let page = action_items_page(&db, None).await.unwrap();
+        let page = action_items_page(&db, None, None).await.unwrap();
         assert_eq!(page.items.iter().map(|i| i.slug.as_str()).collect::<Vec<_>>(), vec!["deploy-command"]);
+    }
+
+    /// Feedback #249: the user's Done moves an item from the open page to the
+    /// done one and back, says so once, and touches nothing but FOR YOU
+    /// documents; marking the document again asks again.
+    #[tokio::test]
+    async fn a_done_item_leaves_the_open_page_and_comes_back() {
+        let db = storage().await;
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(db.clone()).await;
+        let mut ids = Vec::new();
+        for slug in ["deploy-command", "rule-block", "plain"] {
+            ids.push(db.upsert_session_document("s-a", slug, "x", None).await.unwrap());
+        }
+        for slug in ["deploy-command", "rule-block"] {
+            db.set_session_document_kind("s-a", slug, Some(DOC_KIND_USER_ACTION)).await.unwrap();
+        }
+        let before = db.session_document_by_slug("s-a", "rule-block").await.unwrap().unwrap().updated_at;
+        let mut events = bridge.subscribe();
+        let mut told = move || {
+            let mut out = Vec::new();
+            while let Ok(e) = events.try_recv() {
+                if let SignalingEvent::UserActionChanged { slug, by, change, .. } = e {
+                    out.push((slug, by, change));
+                }
+            }
+            out
+        };
+        let slugs = |done: bool| {
+            let db = db.clone();
+            async move {
+                let page = action_items_page(&db, None, Some(done)).await.unwrap();
+                (page.items.into_iter().map(|i| i.slug).collect::<Vec<_>>(), page.done_count)
+            }
+        };
+        bridge.set_user_action_done(ids[1], true).await.unwrap();
+        assert_eq!(slugs(false).await, (vec!["deploy-command".to_string()], 1));
+        assert_eq!(slugs(true).await, (vec!["rule-block".to_string()], 1));
+        assert_eq!(told(), [("rule-block".to_string(), "user".to_string(), UserActionChange::Done)]);
+        bridge.set_user_action_done(ids[1], true).await.unwrap();
+        assert!(told().is_empty(), "already done: nothing changed, nothing is said");
+        let doc = db.session_document_by_slug("s-a", "rule-block").await.unwrap().unwrap();
+        assert_eq!((doc.updated_at, doc.body.as_str()), (before, "x"), "the document itself is untouched");
+        bridge.set_user_action_done(ids[1], false).await.unwrap();
+        assert_eq!(slugs(false).await.1, 0);
+        assert_eq!(told(), [("rule-block".to_string(), "user".to_string(), UserActionChange::NotDone)]);
+        assert!(bridge.set_user_action_done(ids[2], true).await.is_err(), "an ordinary document has no Done");
+        assert!(bridge.set_user_action_done(9_999, true).await.is_err());
+        bridge.set_user_action_done(ids[1], true).await.unwrap();
+        db.set_session_document_kind("s-a", "rule-block", Some(DOC_KIND_USER_ACTION)).await.unwrap();
+        assert_eq!(slugs(true).await, (vec![], 0));
     }
 
     #[tokio::test]
@@ -235,9 +313,9 @@ mod tests {
             db.upsert_session_document("s-a", &slug, "x", None).await.unwrap();
             db.set_session_document_kind("s-a", &slug, Some(DOC_KIND_USER_ACTION)).await.unwrap();
         }
-        let first = action_items_page(&db, None).await.unwrap();
+        let first = action_items_page(&db, None, Some(false)).await.unwrap();
         assert_eq!(first.items.len(), 20);
-        let second = action_items_page(&db, first.next_before_id).await.unwrap();
+        let second = action_items_page(&db, first.next_before_id, Some(false)).await.unwrap();
         assert_eq!(second.items.len(), 5);
         assert_eq!(second.next_before_id, None);
     }

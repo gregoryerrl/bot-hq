@@ -48,7 +48,7 @@ mod webview_js;
 
 pub use bridge::{
     gate_age_secs, is_scheduled, GateDecision, HaltWakeOutcome, temporary_halt_is, LibraryPushKind, LibraryPushSeen, PendingChoice, ResolveOutcome, SignalingBridge, SignalingEvent,
-    WorkHoldDelivery, RETIREMENT_MARKERS, STALE_GATE_MAX_AGE_SECS, WORK_HOLD_DELIVERY_TIMEOUT,
+    UserActionChange, WorkHoldDelivery, RETIREMENT_MARKERS, STALE_GATE_MAX_AGE_SECS, WORK_HOLD_DELIVERY_TIMEOUT,
 };
 
 /// The git hooks' strict path (#217 C2b-2): the ticket a participant's runtime

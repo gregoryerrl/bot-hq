@@ -612,11 +612,80 @@ impl SignalingBridge {
         if doc.kind.as_deref() != Some(crate::storage::DOC_KIND_USER_ACTION) {
             return;
         }
-        let _ = self.event_tx.send(SignalingEvent::UserActionWritten {
+        self.tell_user_action(session_id, slug, writer, UserActionChange::Written);
+    }
+
+    fn tell_user_action(&self, session_id: &str, slug: &str, by: &str, change: UserActionChange) {
+        let _ = self.event_tx.send(SignalingEvent::UserActionChanged {
             session_id: session_id.to_string(),
             slug: slug.to_string(),
-            writer: writer.to_string(),
+            by: by.to_string(),
+            change,
         });
+    }
+
+    /// Why `writer` may not take the FOR YOU mark off `slug` (feedback #249),
+    /// or `None` when it may: a phase document or an archived version carries
+    /// no mark, and a document another participant wrote last is that one's to
+    /// retire. The user's own save in between does not make it the user's.
+    async fn retire_refusal(
+        &self,
+        storage: &crate::storage::Storage,
+        session_id: &str,
+        writer: &str,
+        slug: &str,
+    ) -> Result<Option<String>> {
+        if is_archive_slug(slug) {
+            return Ok(Some(format!("`{slug}` is an archived version; it is on nobody's list")));
+        }
+        let Some(doc) = storage.session_document_by_slug(session_id, slug).await? else { return Ok(None) };
+        if let Some(phase) = doc.phase {
+            return Ok(Some(format!("`{slug}` is the {phase} phase's document, never one of the user's action items")));
+        }
+        Ok(doc.last_writer.filter(|last| last != writer && last != USER_WRITER).map(|last| {
+            format!("`{slug}` was last written by {last}, so taking it off the user's list is {last}'s — say in the channel that it is settled")
+        }))
+    }
+
+    /// [`Self::retire_refusal`] as an error, for a write that asks for
+    /// `kind: "none"`: checked before the body is stored.
+    pub(crate) async fn ensure_may_retire(&self, session_id: &str, writer: &str, slug: &str) -> Result<()> {
+        let Some(storage) = self.storage.lock().await.clone() else { anyhow::bail!("storage not configured") };
+        match self.retire_refusal(&storage, session_id, writer, slug).await? {
+            Some(why) => anyhow::bail!("{why}"),
+            None => Ok(()),
+        }
+    }
+
+    /// The writer takes its own FOR YOU mark back (`kind: "none"`, feedback
+    /// #249): the document stays as it is, the mark and any Done go. Returns
+    /// the document's id and whether it was marked.
+    pub(crate) async fn retire_user_action(&self, session_id: &str, writer: &str, slug: &str) -> Result<(i64, bool)> {
+        self.ensure_may_retire(session_id, writer, slug).await?;
+        let Some(storage) = self.storage.lock().await.clone() else { anyhow::bail!("storage not configured") };
+        let Some(doc) = storage.session_document_by_slug(session_id, slug).await? else {
+            anyhow::bail!("no session doc `{slug}`");
+        };
+        let marked = doc.kind.is_some();
+        if marked {
+            storage.set_session_document_kind(session_id, slug, None).await?;
+            self.notify_doc_changed(session_id);
+            self.tell_user_action(session_id, slug, writer, UserActionChange::Retired);
+        }
+        Ok((doc.id, marked))
+    }
+
+    /// The USER's Done, or Not done, on a FOR YOU document (Relay's Day). The
+    /// window's command is the one caller: no agent tool and no controller
+    /// action reaches it.
+    pub async fn set_user_action_done(&self, id: i64, done: bool) -> Result<()> {
+        let Some(storage) = self.storage.lock().await.clone() else { anyhow::bail!("storage not configured") };
+        if let Some((session_id, slug)) = storage.set_user_action_done(id, done).await? {
+            self.notify_doc_changed(&session_id);
+            let change = if done { UserActionChange::Done } else { UserActionChange::NotDone };
+            self.tell_user_action(&session_id, &slug, USER_WRITER, change);
+        }
+        Ok(())
     }
 
     /// Tell the UI a session's documents changed — the doc pane refetches —

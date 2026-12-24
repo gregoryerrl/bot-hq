@@ -524,7 +524,7 @@ impl SignalingBridge {
             }
             ActionItems { before_id } => {
                 const PAGE: usize = 20;
-                let rows = storage.user_action_docs_page(before_id, PAGE as i64 + 1).await?;
+                let rows = storage.user_action_docs_page(before_id, None, PAGE as i64 + 1).await?;
                 let more = rows.len() > PAGE;
                 let rows: Vec<_> = rows.into_iter().take(PAGE).collect();
                 let next = more.then(|| rows.last().map(|r| r.id)).flatten();

@@ -458,11 +458,26 @@ async getSessionUserWords(sessionId: string, limit: number) : Promise<Result<Use
 },
 /**
  * The FOR YOU documents of open sessions, newest first, 20 a page — the
- * read behind `app_control action_items`. Read only.
+ * read behind `app_control action_items`; `done` narrows it to the done or
+ * the open ones. Read only.
  */
-async listActionItems(beforeId: number | null) : Promise<Result<ActionItemsPageView, AppError>> {
+async listActionItems(beforeId: number | null, done: boolean | null) : Promise<Result<ActionItemsPageView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("list_action_items", { beforeId }) };
+    return { status: "ok", data: await TAURI_INVOKE("list_action_items", { beforeId, done }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The user marks a FOR YOU document done, or takes that back (feedback
+ * #249). The document stays as it is; the change is journaled for
+ * controllers. The window's alone: `app_control` has no action for it and
+ * the plugin catalog does not list it.
+ */
+async setActionItemDone(id: number, done: boolean) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_action_item_done", { id, done }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2281,7 +2296,11 @@ export type ActionItemsPageView = { items: ActionItemView[];
 /**
  * Pass as `before_id` for the next (older) page; `None` at the end.
  */
-next_before_id: number | null }
+next_before_id: number | null; 
+/**
+ * How many items the user has marked done, on any page.
+ */
+done_count: number }
 /**
  * One chat message in the chronological stream. Mirrors `storage::Message`
  * with `created_at` left as a string (ISO) so the frontend can parse with

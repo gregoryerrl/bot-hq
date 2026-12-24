@@ -69,8 +69,10 @@ pub fn builder() -> Builder<tauri::Wry> {
         // Relay slice 1: the user's own words of a session.
         messages::get_session_user_words,
         // Relay slice 3: Day and Records — the FOR YOU documents, the user's
-        // last words and the control-events journal, read only.
+        // last words and the control-events journal, read only but for the
+        // user's own Done on a FOR YOU document.
         day::list_action_items,
+        day::set_action_item_done,
         day::get_last_user_activity,
         day::list_control_events,
         watches::list_session_watches,

@@ -145,18 +145,46 @@ impl Storage {
     }
 
     /// Mark a document as one of the user's action items (0099, feedback
-    /// #89) — or clear the mark with `None`.
+    /// #89) — or clear the mark with `None`. Either way the user's Done goes:
+    /// a document marked again is asked again, and an unmarked one has none.
     pub async fn set_session_document_kind(&self, session_id: &str, slug: &str, kind: Option<&str>) -> Result<()> {
-        sqlx::query(
-            "UPDATE session_documents SET kind = ? WHERE session_id = ? AND slug = ?",
+        self.fenced_execute(
+            sqlx::query("UPDATE session_documents SET kind = ?, dismissed_at = NULL WHERE session_id = ? AND slug = ?")
+                .bind(kind)
+                .bind(session_id)
+                .bind(slug),
         )
-        .bind(kind)
-        .bind(session_id)
-        .bind(slug)
-        .execute(&self.pool)
         .await
         .with_context(|| format!("marking session doc {session_id}/{slug} kind {kind:?}"))?;
         Ok(())
+    }
+
+    /// The user's Done on a FOR YOU document, set or taken back, by document
+    /// id: `(session, slug)` when it changed, `None` when it already stood so.
+    /// An id that names no FOR YOU document (gone, or unmarked meanwhile) is
+    /// an error. The document itself is untouched, `updated_at` included.
+    pub async fn set_user_action_done(&self, id: i64, done: bool) -> Result<Option<(String, String)>> {
+        let changed: Option<(String, String)> = sqlx::query_as(
+            "UPDATE session_documents SET dismissed_at = CASE WHEN ? THEN ? END \
+             WHERE id = ? AND kind = ? AND (dismissed_at IS NOT NULL) <> ? RETURNING session_id, slug",
+        )
+        .bind(done)
+        .bind(now_utc())
+        .bind(id)
+        .bind(DOC_KIND_USER_ACTION)
+        .bind(done)
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("marking FOR YOU document {id} done={done}"))?;
+        if changed.is_none() {
+            let marked: Option<(i64,)> = sqlx::query_as("SELECT id FROM session_documents WHERE id = ? AND kind = ?")
+                .bind(id)
+                .bind(DOC_KIND_USER_ACTION)
+                .fetch_optional(&self.pool)
+                .await?;
+            anyhow::ensure!(marked.is_some(), "document {id} is no FOR YOU document any more");
+        }
+        Ok(changed)
     }
 
     /// Record that `slug` was promoted to the Context Library as `to`
@@ -787,22 +815,44 @@ impl UserActionDoc {
 
 impl Storage {
     /// The FOR YOU documents of open, unarchived sessions, newest first:
-    /// up to `limit` rows with an id below `before_id` (when given). The one
-    /// read behind `app_control action_items` and Relay's Day; an archived
-    /// version's slug is the caller's to drop, as it is today.
-    pub async fn user_action_docs_page(&self, before_id: Option<i64>, limit: i64) -> Result<Vec<UserActionDoc>> {
+    /// up to `limit` rows with an id below `before_id` (when given), only the
+    /// done or only the open ones when `done` says which. The one read behind
+    /// `app_control action_items` and Relay's Day; an archived version's slug
+    /// is the caller's to drop, as it is today.
+    pub async fn user_action_docs_page(
+        &self,
+        before_id: Option<i64>,
+        done: Option<bool>,
+        limit: i64,
+    ) -> Result<Vec<UserActionDoc>> {
         Ok(sqlx::query_as(
             "SELECT d.id, d.session_id, s.title, d.slug, d.updated_at, d.dismissed_at IS NOT NULL AS done, d.body \
              FROM session_documents d JOIN sessions s ON s.id = d.session_id \
              WHERE d.kind = ? AND s.closed_at IS NULL AND s.archived = 0 AND (? IS NULL OR d.id < ?) \
+               AND (? IS NULL OR (d.dismissed_at IS NOT NULL) = ?) \
              ORDER BY d.id DESC LIMIT ?",
         )
         .bind(DOC_KIND_USER_ACTION)
         .bind(before_id)
         .bind(before_id)
+        .bind(done)
+        .bind(done)
         .bind(limit)
         .fetch_all(&self.pool)
         .await
         .context("read the user_action documents")?)
+    }
+
+    /// The slugs of the done FOR YOU documents of open, unarchived sessions,
+    /// for a count (archived versions are the caller's to drop, as above).
+    pub async fn done_user_action_slugs(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT d.slug FROM session_documents d JOIN sessions s ON s.id = d.session_id \
+             WHERE d.kind = ? AND s.closed_at IS NULL AND s.archived = 0 AND d.dismissed_at IS NOT NULL",
+        )
+        .bind(DOC_KIND_USER_ACTION)
+        .fetch_all(&self.pool)
+        .await
+        .context("count the done user_action documents")?)
     }
 }

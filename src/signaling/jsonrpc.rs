@@ -764,7 +764,24 @@ fn parse_expect_occurrences(args: &Value) -> Result<usize, JsonRpcError> {
 /// The reply's note on a `kind: "user_action"` write (feedback #89).
 const USER_ACTION_NOTE: &str = "marked as one of the user's action items: its tab says FOR YOU. It archives with \
     the session like any other document, so the close card lists it with the custom documents not in the Context \
-    Library. Tell the user in chat what it is and where it is.";
+    Library. Tell the user in chat what it is and where it is. When it is settled, take it off their list with \
+    session_doc_edit {slug, kind: \"none\"}.";
+
+/// The `kind` value that takes the mark back (feedback #249).
+const DOC_KIND_NONE: &str = "none";
+const RETIRED_NOTE: &str = "taken off the user's list: its tab no longer says FOR YOU; the document stays";
+
+/// A reviewer's co-doc is never on the user's list, and the slug the caller
+/// named is not the row the write would land on.
+fn refuse_codoc_retire(target: &DocTarget) -> Result<(), JsonRpcError> {
+    match target {
+        DocTarget::Codoc(phase) => Err(JsonRpcError::new(
+            JsonRpcError::INVALID_PARAMS,
+            format!("your notes on the {phase} phase are never on the user's list — kind: \"none\" has nothing to take back"),
+        )),
+        DocTarget::Own => Ok(()),
+    }
+}
 
 fn doc_write_reply(id: i64, slug: &str, redacted: usize, extra: Option<&str>) -> String {
     let mut notes: Vec<String> = Vec::new();
@@ -1638,8 +1655,18 @@ async fn call_tool(
             // Feedback #89 (the user's first slice): `kind: "user_action"` marks
             // a doc the user must act on under their own name. Untagged only —
             // a phase doc is the work's narrative, not an item of theirs.
-            let user_action = match args.get("kind").and_then(Value::as_str) {
+            // `kind: "none"` takes the mark back (feedback #249).
+            let kind = args.get("kind").and_then(Value::as_str);
+            let retire = kind == Some(DOC_KIND_NONE);
+            let user_action = match kind {
                 None => false,
+                Some(DOC_KIND_NONE) if phase.is_none() => false,
+                Some(DOC_KIND_NONE) => {
+                    return Err(JsonRpcError::new(
+                        JsonRpcError::INVALID_PARAMS,
+                        "kind: \"none\" takes an untagged doc off the user's list — a phase document is never on it",
+                    ));
+                }
                 Some(crate::storage::DOC_KIND_USER_ACTION) => {
                     if phase.is_some() {
                         return Err(JsonRpcError::new(
@@ -1653,7 +1680,7 @@ async fn call_tool(
                 Some(other) => {
                     return Err(JsonRpcError::new(
                         JsonRpcError::INVALID_PARAMS,
-                        format!("unknown kind '{other}' — the one kind is 'user_action'"),
+                        format!("unknown kind '{other}' — the one kind is 'user_action' ('none' takes it back)"),
                     ))
                 }
             };
@@ -1688,7 +1715,15 @@ async fn call_tool(
             // marker where it wrote a secret.
             let redacted = crate::policy::secret_scan::find_redactable(&body).len();
             refuse_a_peers_handoff_doc(bridge, caller, &slug, phase.as_deref()).await?;
-            match session_doc_target(caller, &slug, phase.as_deref())? {
+            let target = session_doc_target(caller, &slug, phase.as_deref())?;
+            if retire {
+                refuse_codoc_retire(&target)?;
+                bridge
+                    .ensure_may_retire(&caller.session_id, &caller.agent, &slug)
+                    .await
+                    .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
+            }
+            match target {
                 DocTarget::Codoc(p) => {
                     let written = bridge
                         .session_doc_write_eyes(&caller.session_id, &p, &body, &caller.agent, append)
@@ -1722,6 +1757,13 @@ async fn call_tool(
                         }
                         note = Some(USER_ACTION_NOTE);
                     }
+                    if retire {
+                        let (_, marked) = bridge
+                            .retire_user_action(&caller.session_id, &caller.agent, &slug)
+                            .await
+                            .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
+                        note = marked.then_some(RETIRED_NOTE);
+                    }
                     // After the body AND the kind are stored: a write of a
                     // doc already marked counts too (Stage B (d)).
                     bridge.note_user_action_write(&caller.session_id, &slug, &caller.agent).await;
@@ -1731,14 +1773,39 @@ async fn call_tool(
         }
         "session_doc_edit" => {
             let slug = arg_required_str(&args, "slug")?;
+            // `kind: "none"` takes the doc off the user's list (feedback #249),
+            // alone or with an edit; marking one is `session_doc_write`'s.
+            let retire = match args.get("kind").and_then(Value::as_str) {
+                None => false,
+                Some(DOC_KIND_NONE) => true,
+                Some(other) => {
+                    return Err(JsonRpcError::new(
+                        JsonRpcError::INVALID_PARAMS,
+                        format!("kind '{other}' is not session_doc_edit's — it takes 'none'; session_doc_write marks a doc 'user_action'"),
+                    ))
+                }
+            };
+            let edits = args.get("old_string").is_some() || args.get("new_string").is_some();
+            refuse_a_peers_handoff_doc(bridge, caller, &slug, None).await?;
+            let where_to = session_doc_target(caller, &slug, None)?;
+            if retire {
+                refuse_codoc_retire(&where_to)?;
+                let refused = |e: anyhow::Error| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}"));
+                if !edits {
+                    let (id, marked) =
+                        bridge.retire_user_action(&caller.session_id, &caller.agent, &slug).await.map_err(refused)?;
+                    let note = if marked { RETIRED_NOTE } else { "it was not on the user's list; nothing changed" };
+                    return Ok(ToolCallResult::text(json!({"id": id, "slug": slug, "note": note}).to_string()));
+                }
+                bridge.ensure_may_retire(&caller.session_id, &caller.agent, &slug).await.map_err(refused)?;
+            }
             let old_string = arg_required_str(&args, "old_string")?;
             let new_string = arg_required_str(&args, "new_string")?;
             let expect = parse_expect_occurrences(&args)?;
-            refuse_a_peers_handoff_doc(bridge, caller, &slug, None).await?;
             // The same routing as a write: a reviewer's edit of a phase doc's
             // name is an edit of ITS co-doc, and a co-doc is not the
             // executor's to edit.
-            let (target, codoc) = match session_doc_target(caller, &slug, None)? {
+            let (target, codoc) = match where_to {
                 DocTarget::Codoc(phase) => (format!("{phase}-eyes"), true),
                 DocTarget::Own => (slug.clone(), false),
             };
@@ -1770,6 +1837,15 @@ async fn call_tool(
             }
             if vote_withdrawn {
                 notes.push(VOTE_WITHDRAWN_NOTE.to_string());
+            }
+            if retire {
+                let (_, marked) = bridge
+                    .retire_user_action(&caller.session_id, &caller.agent, &done.slug)
+                    .await
+                    .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
+                if marked {
+                    notes.push(RETIRED_NOTE.to_string());
+                }
             }
             if !notes.is_empty() {
                 reply["note"] = json!(notes.join("; "));
@@ -2758,7 +2834,7 @@ mod tests {
     /// session — newest first, 20 a page, ordinary docs, closed and archived
     /// sessions left out, the first non-empty line cut at 200 bytes — and a
     /// write of such a doc by an agent, its edit and the user's save each say
-    /// `UserActionWritten` once the kind is stored; an ordinary doc says
+    /// `UserActionChanged` once the kind is stored; an ordinary doc says
     /// nothing.
     #[tokio::test]
     async fn action_items_lists_open_for_you_docs_and_their_writes_are_announced() {
@@ -2772,8 +2848,9 @@ mod tests {
         let mut announced = move || {
             let mut out = Vec::new();
             while let Ok(e) = events.try_recv() {
-                if let SignalingEvent::UserActionWritten { session_id, slug, writer } = e {
-                    out.push((session_id, slug, writer));
+                if let SignalingEvent::UserActionChanged { session_id, slug, by, change } = e {
+                    assert_eq!(change, crate::signaling::UserActionChange::Written);
+                    out.push((session_id, slug, by));
                 }
             }
             out
@@ -6715,6 +6792,77 @@ mod tests {
         assert!(err.message.contains("untagged doc"), "{}", err.message);
         let err = write(json!({"slug": "d", "body": "x", "kind": "reviewed"})).await.unwrap_err();
         assert!(err.message.contains("the one kind is 'user_action'"), "{}", err.message);
+    }
+
+    /// Feedback #249: the writer takes its own FOR YOU document off the
+    /// user's list with `kind: "none"`, alone, with an edit or with a write;
+    /// the body stays, the event says who. A phase document, an archived
+    /// version, a co-doc and a peer's document are refused, changing nothing;
+    /// the user's save in between does not block it.
+    #[tokio::test]
+    async fn the_writer_takes_its_own_for_you_doc_off_the_users_list() {
+        use crate::signaling::UserActionChange;
+        let (bridge, storage) = two_role_session().await;
+        let mut events = bridge.subscribe();
+        let mut told = move || {
+            let mut out = Vec::new();
+            while let Ok(e) = events.try_recv() {
+                if let SignalingEvent::UserActionChanged { slug, by, change, .. } = e {
+                    out.push((slug, by, change));
+                }
+            }
+            out
+        };
+        let kind = |slug: &'static str| {
+            let storage = storage.clone();
+            async move { storage.session_document_by_slug("s1", slug).await.unwrap().unwrap().kind }
+        };
+        let retired = |slug: &str| (slug.to_string(), "hands".to_string(), UserActionChange::Retired);
+        let mark = |slug: &'static str| tool(&bridge, caller(), "session_doc_write", json!({"slug": slug, "body": "run this", "kind": "user_action"}));
+        for slug in ["alone", "edited", "rewritten", "saved"] {
+            mark(slug).await.unwrap();
+        }
+        told();
+        // Alone: no body travels, and the document keeps its own.
+        let reply = tool(&bridge, caller(), "session_doc_edit", json!({"slug": "alone", "kind": "none"})).await.unwrap();
+        assert!(reply.contains("taken off the user's list"), "{reply}");
+        assert_eq!((kind("alone").await, doc_body(&storage, "alone").await.unwrap().as_str()), (None, "run this"));
+        assert_eq!(told(), [retired("alone")]);
+        let again = tool(&bridge, caller(), "session_doc_edit", json!({"slug": "alone", "kind": "none"})).await.unwrap();
+        assert!(again.contains("was not on the user's list"), "{again}");
+        assert!(told().is_empty());
+        // With an edit, and with a rewrite.
+        tool(&bridge, caller(), "session_doc_edit", json!({"slug": "edited", "old_string": "run this", "new_string": "ran it", "kind": "none"})).await.unwrap();
+        assert_eq!((kind("edited").await, doc_body(&storage, "edited").await.unwrap().as_str()), (None, "ran it"));
+        tool(&bridge, caller(), "session_doc_write", json!({"slug": "rewritten", "body": "settled", "kind": "none"})).await.unwrap();
+        assert_eq!((kind("rewritten").await, doc_body(&storage, "rewritten").await.unwrap().as_str()), (None, "settled"));
+        assert_eq!(told().into_iter().filter(|(_, _, c)| *c == UserActionChange::Retired).collect::<Vec<_>>(), [retired("edited"), retired("rewritten")]);
+        // The user saved it in between: still the writer's to retire.
+        bridge.session_doc_save_custom("s1", "saved", "the user's note").await.unwrap();
+        tool(&bridge, caller(), "session_doc_edit", json!({"slug": "saved", "kind": "none"})).await.unwrap();
+        assert_eq!((kind("saved").await, doc_body(&storage, "saved").await.unwrap().as_str()), (None, "the user's note"));
+        // Refused, with nothing changed.
+        mark("mine").await.unwrap();
+        tool(&bridge, caller(), "session_doc_write", json!({"slug": "plan", "phase": "plan", "body": "THE PLAN"})).await.unwrap();
+        told();
+        for (who, name, args, why) in [
+            (eyes_caller(), "session_doc_edit", json!({"slug": "mine", "kind": "none"}), "last written by hands"),
+            (eyes_caller(), "session_doc_write", json!({"slug": "mine", "body": "x", "mode": "append", "kind": "none"}), "last written by hands"),
+            (eyes_caller(), "session_doc_edit", json!({"slug": "plan", "kind": "none"}), "never on the user's list"),
+            (caller(), "session_doc_edit", json!({"slug": "plan", "kind": "none"}), "phase's document"),
+            (caller(), "session_doc_write", json!({"slug": "plan", "phase": "plan", "body": "x", "kind": "none"}), "never on it"),
+            (caller(), "session_doc_edit", json!({"slug": "rewritten@1", "kind": "none"}), "archived version"),
+            (caller(), "session_doc_edit", json!({"slug": "gone", "kind": "none"}), "no session doc"),
+            (caller(), "session_doc_edit", json!({"slug": "mine", "kind": "user_action"}), "session_doc_write marks"),
+        ] {
+            let err = tool(&bridge, who, name, args.clone()).await.unwrap_err();
+            assert!(err.message.contains(why), "{args}: {}", err.message);
+        }
+        assert_eq!((kind("mine").await.as_deref(), doc_body(&storage, "mine").await.unwrap().as_str()), (Some("user_action"), "run this"));
+        assert_eq!(doc_body(&storage, "plan").await.as_deref(), Some("THE PLAN"));
+        assert!(told().is_empty());
+        // Without the kind, an edit still needs its two strings.
+        assert!(tool(&bridge, caller(), "session_doc_edit", json!({"slug": "mine"})).await.is_err());
     }
 
     /// **The phase-doc router keys on the CAPABILITY, never on a slug.**

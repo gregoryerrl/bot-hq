@@ -966,7 +966,12 @@ phase=<x>)`, followed by one tab per **custom document** — an untagged
 write-up; round 11, the user's ideas.md), named by its slug; the phase docs'
 archived versions (`<slug>@<n>`) are not tabs. A custom doc written with
 `kind: "user_action"` (feedback #89, the user's first slice — no review step)
-is one of the user's action items: its pill carries a FOR YOU badge. It
+is one of the user's action items: its pill carries a FOR YOU badge, until its
+writer takes the mark back with `kind: "none"` on `session_doc_edit` or
+`session_doc_write` (refused on a phase document and on one another
+participant wrote last). The user marks an item done, or not done, on Relay's
+Day page; the document stays either way, and writing it with
+`kind: "user_action"` again clears the Done. It
 archives with the session like any other document, and the close card names it
 with the custom documents not in the Context Library. Each IPAV tab renders matching
 `session_documents` rows; counts surface on the chips. (The A tab's live
@@ -1201,8 +1206,9 @@ The initial routes read cross-session inventory, state, history, documents, tray
 summaries/choice chunks and the audit. `action_items` lists the `user_action`
 (FOR YOU) documents of every open, unarchived session — newest document id
 first, 20 a page, `before_id` the last row's id — as `{id, session_id, title,
-slug, updated_at, done, first_line}` (`done` = the 0099 `dismissed_at`, which
-the current build never sets); `document` reads one whole. `answer` uses the existing core/bridge
+slug, updated_at, done, first_line}` (`done` = the 0099 `dismissed_at`, set
+and cleared by the user alone, on Relay's Day page: no action here does it);
+`document` reads one whole. `answer` uses the existing core/bridge
 resolution path. Its claim holds a database writer transaction, rereads current
 role/snapshot authority, verifies the choice hash and checks the authenticated
 credential plus source/target Pause generations. A Pause followed by Resume
@@ -1265,9 +1271,10 @@ names its controller as `source_session`/`source_slug`), a decision parked or
 resolved, a halt declared or cleared, a session closed, a participant's health,
 an activity transition (a repeated state once), an urgent gate, a phase vote, a
 document/findings/roster change, a `user_action` row when a FOR YOU document is
-written, rewritten or edited by an agent or saved by the user
-(`SignalingEvent::UserActionWritten`, sent once the body and the kind are
-stored: writer as `agent`, slug as `ref_id`; like `native_turn_end`, it wakes
+written, rewritten or edited by an agent or saved by the user, taken off the
+list by its writer, or marked done or not done by the user
+(`SignalingEvent::UserActionChanged`, sent once the change is
+stored: who did it as `agent`, slug as `ref_id`, which change in the detail; like `native_turn_end`, it wakes
 only a watch that names it) — and nothing for configuration, context meters,
 attention toggles or staging plumbing (`signaling::bridge::control_events`). The
 read is forward by id with `sessions`/`kinds` filters applied to the returned
@@ -2963,8 +2970,8 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   reviewer's co-located `<phase>-eyes` doc, archived versions (`<slug>@<n>`,
   untagged: what a replace or an in-place edit superseded) and custom
   documents (untagged, own tab). `kind` (0099) is `user_action` for one of
-  the user's action items (`dismissed_at`, of the dashboard list removed
-  2026-12, is no longer read or written). The MCP tools keep a long doc readable: a
+  the user's action items, `dismissed_at` when the user marked it done
+  (`Storage::set_user_action_done`). The MCP tools keep a long doc readable: a
   reply carries at most 48 KB of body (`DOC_REPLY_BUDGET_BYTES`), a doc past
   it is listed by its size and headings, and `session_doc_read` returns one
   section (`heading`), a line range (`lines`) or the matching lines (`grep`).
