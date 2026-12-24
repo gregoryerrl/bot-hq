@@ -239,13 +239,25 @@ impl ControlEventJournal {
             }
             SignalingEvent::ChoiceResolved { choice_id, picked } => {
                 let Ok(Some(row)) = storage.get_tray_entry(choice_id).await else { return };
+                // A withdrawn or replaced card was answered by nobody. For an
+                // answer the row keeps who gave it, when that is a controller,
+                // and who holds the session now: a watch looks at the row more
+                // than once, and the hold may be gone by then.
+                let answered = row.status == "answered";
+                let by: Option<serde_json::Value> =row.decision_actor_json.as_deref().filter(|_| answered).and_then(|a| serde_json::from_str(a).ok());
+                let of = |field: &str| by.as_ref().and_then(|a| a.get(field)?.as_str().map(str::to_string));
+                let halt = match answered {
+                    true => storage.session_halt(&row.session_id).await.ok().flatten(),
+                    false => None,
+                };
                 NewControlEvent {
+                    source_session: of("session_id"),
+                    source_slug: of("slug"),
                     session_id: row.session_id,
                     kind: "decision_resolved".into(),
                     agent: Some(row.agent),
                     ref_id: Some(choice_id.clone()),
-                    detail: Some(cut(picked)),
-                    ..Default::default()
+                    detail: Some(crate::storage::answer_detail(&cut(picked), halt.as_ref().map(|(by, _, _)| by.as_str()))),
                 }
             }
             SignalingEvent::AwaitingUser { session_id, agent, reason, halt_id } => {

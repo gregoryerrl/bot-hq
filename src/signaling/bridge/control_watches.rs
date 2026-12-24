@@ -54,7 +54,7 @@
 //! choice the controller made.
 
 use super::*;
-use crate::storage::{condition_event_ref, condition_event_session, default_kind_matches, ControlActor, ControlEvent, ControlWatch, NewControlEvent, CONDITION_EVENT_PREFIX, CONDITION_KINDS, WATCHABLE_KINDS};
+use crate::storage::{condition_event_ref, condition_event_session, default_kind_matches, ControlActor, ControlEvent, ControlWatch, NewControlEvent, ANSWERED_KIND, CONDITION_EVENT_PREFIX, CONDITION_KINDS, WATCHABLE_KINDS};
 use anyhow::Context;
 use serde_json::{json, Value};
 
@@ -114,6 +114,13 @@ pub fn watch_matches(watch: &ControlWatch, event: &ControlEvent, controller_sess
     }
     match &watch.kinds {
         Some(kinds) => kinds.iter().any(|k| *k == event.kind),
+        // An answer in a session this controller holds: nobody there is given
+        // a turn for it, so the move is the holder's. Any other controller's
+        // default watch lets it pass.
+        None if event.kind == ANSWERED_KIND => {
+            let holder = event.detail.as_deref().and_then(|d| crate::storage::answer_parts(d).1);
+            holder == Some((watch.session_id.as_str(), watch.slug.as_str()))
+        }
         None => default_kind_matches(&event.kind, event.detail.as_deref()),
     }
 }
@@ -1266,6 +1273,72 @@ mod tests {
             (event.session_id.as_str(), event.kind.as_str(), event.ref_id.as_deref()),
             ("late-target", "decision_pending", Some("late-choice")),
         );
+    }
+
+    /// Finding `1dbaafda`: an answer in a held session wakes the holder's
+    /// default watch, and nobody else's — not for the holder's own answer, a
+    /// withdrawn card, or a session nobody holds. The hold is the one at the
+    /// answer: its release later changes nothing.
+    #[tokio::test]
+    async fn an_answer_in_a_held_session_wakes_its_holder_alone() {
+        let mut r = rig().await;
+        r.storage.create_session("d", "another controller", None).await.unwrap();
+        r.storage.ensure_session_roster("d", 2).await.unwrap();
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = 'd' AND slug = 'hands'").execute(r.storage.pool()).await.unwrap();
+        let holder = r.storage.controller_actor("c", "hands").await.unwrap();
+        let other = r.storage.controller_actor("d", "hands").await.unwrap();
+        for actor in [&holder, &other] {
+            r.bridge.control_watch_upsert(&r.storage, actor, "w", None, None, true).await.unwrap();
+            r.bridge.control_watch_upsert(&r.storage, actor, "answers", None, Some(vec!["decision_resolved".into()]), false).await.unwrap();
+        }
+        let owner = crate::storage::hold_owner("c", "hands");
+        // What each watch holds after one more card was settled.
+        let settled = |id: &'static str, status: &'static str, actor: Option<&'static str>, held: bool| {
+            let (storage, bridge, journal, owner) = (r.storage.clone(), r.bridge.clone(), r.journal.clone(), owner.clone());
+            let ids = [holder.participant_id, other.participant_id];
+            async move {
+                let end = storage.max_control_event_id().await.unwrap();
+                for (session, participant_id) in ["c", "d"].into_iter().zip(ids) {
+                    let actor = ControlActor { session_id: session.into(), participant_id, slug: "hands".into() };
+                    for watch in ["w", "answers"] {
+                        bridge.control_watch_ack(&storage, &actor, watch, end).await.unwrap();
+                    }
+                }
+                storage.clear_session_halt("t").await.unwrap();
+                if held {
+                    storage.declare_session_halt("t", &owner, "at rest").await.unwrap();
+                }
+                park_decision(&storage, "t", id).await;
+                sqlx::query("UPDATE session_tray SET status = ?, picked_option = 'yes', answered_at = 'now', decision_actor_json = ? WHERE choice_id = ?")
+                    .bind(status).bind(actor).bind(id).execute(storage.pool()).await.unwrap();
+                journal.record(&SignalingEvent::ChoiceResolved { choice_id: id.into(), picked: "yes".into() }).await;
+                storage.clear_session_halt("t").await.unwrap();
+                bridge.retry_all_watches().await;
+                let mut holds = Vec::new();
+                for participant in ids {
+                    for watch in ["w", "answers"] {
+                        holds.push(storage.control_watch(participant, watch).await.unwrap().unwrap().pending_since.is_some());
+                    }
+                }
+                holds
+            }
+        };
+        let own = r#"{"session_id":"c","participant_id":1,"slug":"hands"}"#;
+        let theirs = r#"{"session_id":"d","participant_id":2,"slug":"hands"}"#;
+        // [holder default, holder named, other default, other named]
+        assert_eq!(settled("own", "answered", Some(own), true).await, [false, false, false, true], "never for its own answer");
+        assert_eq!(settled("gone", "withdrawn", None, true).await, [false, true, false, true], "nobody answered it");
+        assert_eq!(settled("free", "answered", None, false).await, [false, true, false, true], "nobody holds the session");
+        assert_eq!(settled("theirs", "answered", Some(theirs), true).await, [true, true, false, false]);
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1, "that one woke the holder");
+        assert_eq!(settled("users", "answered", None, true).await, [true, true, false, true]);
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);
+        let rows = r.storage.messages_for_session("c", None).await.unwrap();
+        let said = |what: &str| rows.iter().filter(|m| m.content.contains(what)).count();
+        assert_eq!(said("decision_resolved in t for hands, card users, answered by the user: \"yes\"."), 1, "{rows:#?}");
+        assert_eq!(said("card theirs, answered by hands of d (delegated controller): \"yes\"."), 1);
+        let read = r.bridge.control_inbox(&r.storage, &holder, None).await.unwrap();
+        assert_eq!((&read["events"][0]["choice_id"], &read["events"][0]["answered_by"], &read["events"][0]["text"]), (&json!("users"), &json!("the user"), &json!("yes")));
     }
 
     /// Feedback #144, the upgrade residue: a default watch left PENDING on a

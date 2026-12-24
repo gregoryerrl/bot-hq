@@ -71,7 +71,7 @@ impl SignalingBridge {
         Ok(json!({"status": "held", "session_id": session, "halt_id": set.halt_id, "reason": set.reason,
             "held_by": {"session": owner.session_id, "slug": owner.slug},
             "replaced": set.replaced.map(|h| json!({"by": h.by, "reason": h.reason, "declared_at": h.at})),
-            "note": "The session rests under your halt and no turn was dealt. The user's message or resume releases it. An answer to a parked question is recorded and releases nothing: watch decision_resolved to hear of one."}))
+            "note": "The session rests under your halt and no turn was dealt. The user's message or resume releases it. An answer to a parked question is recorded and releases nothing; a watch of yours that covers the session and names no kinds takes it as decision_resolved, one that names kinds must name that."}))
     }
 
     /// Write the hold and say it in the session's channel. The caller has made

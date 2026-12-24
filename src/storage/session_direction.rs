@@ -36,6 +36,26 @@ pub fn held_by(declared_by: &str) -> Option<(&str, &str)> {
     declared_by.strip_prefix(HOLD_OWNER_PREFIX)?.rsplit_once('/')
 }
 
+/// The detail of a journaled answer (`decision_resolved`): the pick on one
+/// line, and under it who held the session when it was answered. The pick can
+/// be text someone typed, so it never brings a line of its own.
+pub fn answer_detail(picked: &str, halted_by: Option<&str>) -> String {
+    let picked = picked.split('\n').collect::<Vec<_>>().join(" ");
+    match halted_by.filter(|by| held_by(by).is_some()) {
+        Some(holder) => format!("{picked}\n(held by {holder})"),
+        None => picked,
+    }
+}
+
+/// [`answer_detail`]'s two parts: the pick, and the holder's `(session, slug)`.
+pub fn answer_parts(detail: &str) -> (&str, Option<(&str, &str)>) {
+    let split = || {
+        let (picked, held) = detail.rsplit_once('\n')?;
+        Some((picked, held_by(held.strip_prefix("(held by ")?.strip_suffix(')')?)?))
+    };
+    split().map_or((detail, None), |(picked, holder)| (picked, Some(holder)))
+}
+
 impl Storage {
     pub async fn session_directed_by(&self, session_id: &str) -> Result<DirectedBy> {
         Self::session_directed_by_on(&mut *self.pool.acquire().await?, session_id).await
@@ -164,6 +184,13 @@ mod tests {
     #[test]
     fn a_held_halt_names_its_controller_and_no_other_declarer_does() {
         assert_eq!(held_by(&hold_owner("s-1", "hands")), Some(("s-1", "hands")));
+        // An answer keeps the holder it was given under; typed text names none.
+        let owner = hold_owner("s-1", "hands");
+        assert_eq!(answer_parts(&answer_detail("yes", Some(&owner))), ("yes", Some(("s-1", "hands"))));
+        assert_eq!(answer_parts(&answer_detail("yes", Some("hands"))), ("yes", None), "a participant's halt is no hold");
+        let forged = format!("no\n(held by {owner})");
+        assert_eq!(answer_parts(&answer_detail(&forged, None)).1, None);
+        assert_eq!(answer_parts(&answer_detail(&forged, Some("controller:s-2/eyes"))).1, Some(("s-2", "eyes")));
         for plain in ["hands", "system", "eyes-2", ""] {
             assert_eq!(held_by(plain), None);
         }

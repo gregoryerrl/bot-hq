@@ -15,6 +15,11 @@ use serde::Serialize;
 /// terminal state only — see [`default_kind_matches`].
 pub const ATTENTION_KINDS: &[&str] = &["decision_pending", "halt_declared", "gate_urgent", "health", "session_closed", "paused_usage", "provider_limit"];
 
+/// An answered card. A watch that names no kinds takes one only when its own
+/// controller held the session at the answer (`answer_parts`): in
+/// a held session an answer gives nobody a turn.
+pub const ANSWERED_KIND: &str = "decision_resolved";
+
 /// The health detail a DEFAULT watch wakes for: the runtime is gone and the
 /// supervisor is not bringing it back. `running`/`stalled` flip on the stall
 /// watchdog's 90-second rule (a reasoning model crosses it without a tool
@@ -885,12 +890,14 @@ impl Storage {
     pub async fn sessions_owed_a_boot_start(&self) -> Result<Vec<(String, bool)>> {
         let all: Vec<&str> = ATTENTION_KINDS.iter().chain(CONDITION_KINDS).copied().collect();
         let marks = |n: usize| (0..n).map(|_| "?").collect::<Vec<_>>().join(", ");
+        // An answer a default watch took is its holder's to act on.
+        let answer = format!("(w.kinds IS NULL AND w.pending_kind = '{ANSWERED_KIND}')");
         let sql = format!(
-            "SELECT w.session_id, MAX(CASE WHEN w.pending_kind IN ({}) THEN 1 ELSE 0 END) FROM control_watches w \
+            "SELECT w.session_id, MAX(CASE WHEN w.pending_kind IN ({}) OR {answer} THEN 1 ELSE 0 END) FROM control_watches w \
              JOIN sessions s ON s.id = w.session_id \
              WHERE w.wake <> 0 AND w.pending_since IS NOT NULL \
              AND (w.woke_for IS NULL OR w.woke_for <> w.pending_since OR w.wake_delivered_at IS NULL) \
-             AND s.closed_at IS NULL AND w.pending_kind IN ({}) GROUP BY w.session_id ORDER BY w.session_id",
+             AND s.closed_at IS NULL AND (w.pending_kind IN ({}) OR {answer}) GROUP BY w.session_id ORDER BY w.session_id",
             marks(ATTENTION_KINDS.len()),
             marks(all.len()),
         );
@@ -1023,7 +1030,16 @@ mod tests {
         let w = s.upsert_control_watch("c", pid, "hands", "w1", None, Some(&["message".to_string()]), true, 0).await.unwrap();
         assert!(s.arm_control_watch(w.id, msg, "message").await.unwrap());
         assert!(s.sessions_with_pending_attention_watch().await.unwrap().is_empty(), "a message-level pending event does not start sessions at boot");
-        let w2 = s.upsert_control_watch("c", pid, "hands", "w2", None, None, true, 0).await.unwrap();
+        // An answer starts the holder, whose default watch took it; not a
+        // controller that only asked to hear of answers.
+        for (id, kinds, owed) in [("named", Some(vec![ANSWERED_KIND.to_string()]), false), ("default", None, true)] {
+            let w = s.upsert_control_watch("c", pid, "hands", id, None, kinds.as_deref(), true, 0).await.unwrap();
+            let answer = event(&s, "t", ANSWERED_KIND).await;
+            assert!(s.arm_control_watch(w.id, answer, ANSWERED_KIND).await.unwrap());
+            assert_eq!(s.sessions_owed_a_boot_start().await.unwrap(), if owed { vec![("c".to_string(), true)] } else { vec![] }, "{id}");
+            assert!(s.delete_control_watch(pid, id).await.unwrap());
+        }
+        let w2= s.upsert_control_watch("c", pid, "hands", "w2", None, None, true, 0).await.unwrap();
         let decision = event(&s, "t", "decision_pending").await;
         assert!(s.arm_control_watch(w2.id, decision, "decision_pending").await.unwrap());
         assert_eq!(s.sessions_with_pending_attention_watch().await.unwrap(), ["c"]);

@@ -1297,7 +1297,11 @@ and the reply. Refused on a session that holds a controller, is closed or
 paused, has a gate pending or a staged user message, has a turn in flight, or
 rests under a countdown, a provider limit or a restart's halt. The user's message
 or a `resume` releases it; an answer to a question is recorded and releases
-nothing. The window reads whose move a halt is by the same derivation: each halt
+nothing. Its `decision_resolved` row names the controller that answered as its
+source, when one did, and under the pick who held the session then
+(`answer_detail` / `answer_parts`): the holder's watch without `kinds` takes
+that row unless the holder gave the answer, and no other controller's does. The
+window reads whose move a halt is by the same derivation: each halt
 (`list_session_halts`, `get_session_halt`) carries `driver` — the open controller
 session that holds or directs its session, and why that one cannot be woken
 (`bridge.halt_drivers`; `machine_state`'s own reasons). A hold is not the user's

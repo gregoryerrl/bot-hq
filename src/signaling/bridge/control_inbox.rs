@@ -14,7 +14,7 @@ use super::application_control::condition_row_visible;
 use super::control_since::line;
 use super::control_watches::{watch_covers_session, watch_matches};
 use super::*;
-use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, CONDITION_EVENT_PREFIX, JOURNAL_SESSION};
+use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, ANSWERED_KIND, CONDITION_EVENT_PREFIX, JOURNAL_SESSION};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -205,6 +205,18 @@ impl SignalingBridge {
                     shown["wakes_at"] = json!(wake);
                 }
             }
+            (ANSWERED_KIND, _) => {
+                let row = match event.ref_id.as_deref() {
+                    Some(id) => storage.get_tray_entry(id).await?,
+                    None => None,
+                };
+                shown["choice_id"] = json!(event.ref_id);
+                if let Some(by) = row.and_then(|r| crate::storage::tray_decider(&r.status, Ok(Some(r.decision_actor_json)))) {
+                    shown["answered_by"] = json!(by.unwrap_or_else(|_| "unknown".into()));
+                }
+                shown["text"] = json!(clean_line(crate::storage::answer_parts(event.detail.as_deref().unwrap_or("")).0, TEXT_BYTES));
+                return Ok(shown);
+            }
             _ => {}
         }
         if let Some(detail) = &event.detail {
@@ -227,8 +239,12 @@ impl SignalingBridge {
         let shown = self.inbox_event(storage, event, open).await?;
         let word = |field: &str| shown[field].as_str();
         let mut said = format!("{} in {}", event.kind, event.session_id);
+        // On an answer `agent` is who asked.
         if let Some(by) = &event.agent {
-            said += &format!(" by {by}");
+            said += &format!(" {} {by}", if event.kind == ANSWERED_KIND { "for" } else { "by" });
+        }
+        if event.kind == ANSWERED_KIND {
+            said += &format!(", card {}, answered by {}", word("choice_id").unwrap_or("unknown"), word("answered_by").unwrap_or("nobody"));
         }
         if let (Some(card), None) = (&card, open) {
             said += &format!(", card {} ({}) is no longer open", card.choice_id, card.kind);
