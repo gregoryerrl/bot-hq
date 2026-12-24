@@ -3196,24 +3196,22 @@ impl SignalingBridge {
     /// The ring's yield after a watch's wake that everyone only passed on: put
     /// back the halt that wake released, with its text, its declarer and, while
     /// it is still ahead, its wake time. A `hold_for` is not put back: the watch
-    /// it named is the one that woke, or no longer wakes. False when there is
-    /// none, or it could not be recorded; the ring then says its own halt.
-    pub(crate) async fn restore_released_halt(self: &Arc<Self>, session_id: &str) -> bool {
-        let released = self.released_halts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
-        let Some((_, halt)) = released else { return false };
+    /// it named is the one that woke, or no longer wakes. The declarer, whose halt
+    /// the ring then latches on; `None` when there is none, or it could not be
+    /// recorded, and the ring says its own halt.
+    pub(crate) async fn restore_released_halt(self: &Arc<Self>, session_id: &str) -> Option<String> {
+        let (_, halt) = self.released_halts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id)?;
         let ahead = |at: &String| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| at > chrono::Utc::now());
         let wake_at = halt.wake_at.filter(ahead);
-        let Some(id) = self.emit_halt_row(session_id.to_string(), halt.by.clone(), halt.reason, false, wake_at.clone()).await else {
-            return false;
-        };
+        let id = self.emit_halt_row(session_id.to_string(), halt.by.clone(), halt.reason, false, wake_at.clone()).await?;
         if let Some(storage) = self.storage_handle().await {
             let text = "[System: nobody had anything to add after the watch's wake; the halt it released stands again.]";
             crate::core::post_system_notice(&storage, Some(self), session_id, crate::storage::MessageKind::SystemNotice, text, None).await;
         }
         if let Some(at) = wake_at {
-            self.arm_temporary_halt(session_id.to_string(), halt.by, at, Some(id));
+            self.arm_temporary_halt(session_id.to_string(), halt.by.clone(), at, Some(id));
         }
-        true
+        Some(halt.by)
     }
 
     /// End the handoff `token` began; another owner's handoff stands.

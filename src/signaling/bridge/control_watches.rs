@@ -610,9 +610,12 @@ impl WatchEngine {
                 bridge.end_halt_handoff(&watch.session_id, token);
             }
         };
-        // Kept for the case that everyone only passes on this wake.
+        // Kept for the case that everyone only passes on this wake. Not one
+        // that says a participant cannot work: a completed turn disproves it.
         let released = storage.session_halt_snapshot(&watch.session_id).await.ok().flatten();
-        let released = released.filter(|h| DecidedHalt::of(Some(h.clone())) == halt);
+        let released = released.filter(|h| {
+            DecidedHalt::of(Some(h.clone())) == halt && !crate::core::close_learnings::says_unwell(&h.by, &h.reason)
+        });
         // The halt: by id, or by its whole observed legacy slot, so a newer
         // halt is never cleared by this decision — and when the clear finds a
         // newer one, the release does not happen.

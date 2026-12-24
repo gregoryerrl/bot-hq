@@ -67,6 +67,15 @@ pub fn writer_unwell(halt_reason: Option<&str>) -> bool {
     })
 }
 
+/// How the pump's third halt about a participant goes on after its slug: its
+/// process ended under a turn.
+pub const DIED_MID_TURN_HALT: &str = " stopped mid-turn";
+
+/// Does a halt in `by`'s name say, in the pump's words, that `by` cannot work?
+pub fn says_unwell(by: &str, reason: &str) -> bool {
+    writer_unwell(Some(reason)) || reason.strip_prefix(by).is_some_and(|rest| rest.starts_with(DIED_MID_TURN_HALT))
+}
+
 /// Whether a closing session gets a learnings turn, and if not, why not.
 ///
 /// The `Skip*` arms are distinct because they are not the same event: two of
@@ -341,6 +350,16 @@ mod tests {
         )));
         assert!(!writer_unwell(Some("All done — the tray holds your next picks.")));
         assert!(!writer_unwell(None));
+    }
+
+    #[test]
+    fn a_halt_says_its_declarer_is_unwell_only_in_the_pumps_words() {
+        for reason in ["⚠ Provider limit: \"x\"", "⚠ hands's turns are failing back-to-back", "hands stopped mid-turn (exit 1) — the turn"] {
+            assert!(says_unwell("hands", reason), "{reason}");
+        }
+        for reason in ["Which colour?", "I stopped mid-turn to ask: which colour?", "eyes stopped mid-turn, says hands"] {
+            assert!(!says_unwell("hands", reason), "{reason}");
+        }
     }
 
     #[test]

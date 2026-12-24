@@ -3202,9 +3202,10 @@ pub async fn pump_agent(
                     cfg.session_id.to_string(),
                     cfg.slug.to_string(),
                     format!(
-                        "{} stopped mid-turn{detail} — the turn it was holding cannot \
+                        "{}{}{detail} — the turn it was holding cannot \
                          end. Send a message to respawn them and deal a fresh turn.",
-                        cfg.slug
+                        cfg.slug,
+                        crate::core::close_learnings::DIED_MID_TURN_HALT
                     ),
                     &cfg.incarnation,
                 )

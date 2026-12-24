@@ -4308,7 +4308,11 @@ async fn advance_turn(
                     // a question to the user perhaps, stands again in place of
                     // the generic one.
                     if let Some(bridge) = deps.bridge.as_ref() {
-                        if bridge.restore_released_halt(&deps.session_id).await {
+                        if let Some(by) = bridge.restore_released_halt(&deps.session_id).await {
+                            // Latched as when it was declared, so a relay or a
+                            // summons deals nothing under it either. A halt of
+                            // the host's own never latched.
+                            *halted_pending_user = by != "system";
                             debug!(session = %deps.session_id, laps = *laps,
                                 "sequencer: a full lap of passes after a watch's wake; the halt it released stands again");
                             deliver_staged_if_pending(deps, staged_pending).await;
@@ -8128,6 +8132,15 @@ mod tests {
         assert!(said.iter().any(|n| n.contains("the halt it released stands again")), "{said:?}");
         assert_eq!(said.len(), 2, "the wake and the restoration, no generic yield: {said:?}");
         assert!(bridge.released_halts.lock().unwrap().is_empty(), "put back once");
+        // The ring rests under it as under any declared halt: a relay's
+        // summons deals nothing, and the user's message does.
+        post(&storage, "system", None, "a relayed line").await;
+        send(&tx, SequencerCommand::Summon { participant_id: seats[0].id }).await;
+        for seat in &mut seats { seat.quiet().await; }
+        assert_eq!(storage.session_halt_snapshot("s1").await.unwrap().unwrap().halt_id, halt.halt_id, "the same halt stands");
+        post(&storage, "user", None, "blue").await;
+        send(&tx, user_message()).await;
+        assert!(seats[0].woken().await.iter().any(|row| row == "blue"));
         drop(tx);
         assert!(exited(task).await);
     }

@@ -685,8 +685,11 @@ the round cap ends it.
    still ahead, and says so in the channel. The halt is kept in memory
    (`released_halts`, written by `deliver_wake`) until something takes its
    place: a turn of the woken participant that was not a pass, any newer halt, or
-   the user's message, answer or Resume. A peer's words do not. A `hold_for` is
-   not put back, and an app restart in between leaves the generic halt.
+   the user's message, answer or Resume. A peer's words do not. The ring latches
+   on it as on any declared halt, so a relay deals nothing under it. A `hold_for`
+   is not put back, nor a halt saying that its declarer cannot work
+   (`close_learnings::says_unwell`); an app restart in between leaves the generic
+   halt.
 
    **A user message releasing Pause owns the next deal.** The ring replays
    held state changes before that message, preserving gates, vote retractions
