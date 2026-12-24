@@ -6,6 +6,7 @@ import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ClFileContentView, ProjectView, SessionInfo, TaskView } from "../lib/bindings";
 import { sightWords } from "../lib/nativeTasks";
 import { formatTimestamp } from "../lib/time";
+import { Fold } from "./Fold";
 import { JournalView, useJournal } from "./Journal";
 import { taskGroups } from "./model";
 import { HOSTED_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
@@ -126,20 +127,6 @@ export function Records() {
         </section>
       ))}
     </div>
-  );
-}
-
-/** One project's row: its name and what it holds, drawn whole once opened (so
- *  J and K do not step through rows nobody sees). */
-function Fold({ name, holds, label, children }: { name: string; holds: string; label: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <section aria-label={label} className="rl-fold">
-      <button type="button" className="rl-foldhead" aria-expanded={open} data-rl-item onClick={() => setOpen((o) => !o)}>
-        <b>{name}</b> <span className="rl-anote">{holds}</span>
-      </button>
-      {open && <div className="rl-foldbody">{children}</div>}
-    </section>
   );
 }
 

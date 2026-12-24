@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -79,6 +79,8 @@ beforeEach(() => {
               project: { project: "alpha" },
               tasks: [
                 { id: 31, number: 3, title: "the planner task", status: "running", hold: true, archived_at: null, run: { session: "x", sight: "working", refused: [] } },
+                { id: 33, number: 5, title: "a finished one", status: "done", hold: false, archived_at: null, run: null },
+                { id: 34, number: 6, title: "a finished, held one", status: "done", hold: true, archived_at: null, run: null },
                 { id: 32, number: 4, title: "an archived one", status: "done", hold: false, archived_at: "2026-12-20T10:00:00Z", run: null },
               ],
             }
@@ -177,6 +179,15 @@ describe("Agents", () => {
     expect(within(link).getByText("Held")).toBeInTheDocument();
     expect(within(link).getByText(/^Working/)).toBeInTheDocument();
     expect(tasks.queryByText("an archived one")).not.toBeInTheDocument();
+  });
+
+  it("shows finished tasks as a count, their rows once opened", async () => {
+    renderAgents();
+    const done = within(await main().findByRole("region", { name: "Done in alpha" }));
+    const head = done.getByRole("button", { name: "Done 2 tasks · 1 held" });
+    expect(done.queryByRole("link")).toBeNull();
+    fireEvent.click(head);
+    expect(done.getByRole("link", { name: /a finished one/ })).toHaveAttribute("href", "/relay/tasks/alpha/33");
   });
 
   it("draws no state from a runtime read that failed", async () => {

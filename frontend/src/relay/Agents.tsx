@@ -9,6 +9,7 @@ import { useHealthStore } from "../stores/health";
 import type { SessionRuntime } from "../stores/runtime";
 import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
 import { queueOrder } from "./cards";
+import { Fold } from "./Fold";
 import { taskGroups } from "./model";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
 import {
@@ -29,9 +30,44 @@ export const RUNTIME_REFRESH_MS = 15_000;
 const sessionPath = relaySessionPath;
 const taskPath = (project: string, task: TaskView) => relayTaskPath(project, task.id);
 
+/** The statuses of a task nobody works on any more. */
+const FINISHED = new Set(["done", "dropped"]);
+
+/** `55 tasks`, and how many of them are still held (those stay on the Desk). */
+function finishedWords(tasks: TaskView[]): string {
+  const held = tasks.filter((t) => t.hold).length;
+  return `${tasks.length} task${tasks.length === 1 ? "" : "s"}${held > 0 ? ` · ${held} held` : ""}`;
+}
+
+function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {
+  return (
+    <ul>
+      {tasks.map((t) => {
+        const sight = t.run ? sightWords(t.run) : null;
+        return (
+          <li key={t.id}>
+            <Link to={taskPath(project, t)} className="rl-arow" data-rl-item>
+              <span className="rl-anum">#{t.number}</span>
+              <span className="rl-atitle">{t.title}</span>
+              {t.hold && <span className="rl-achip">Held</span>}
+              {sight && (
+                <span className="rl-anote">
+                  {sight.label}
+                  {sight.detail ? ` — ${sight.detail}` : ""}
+                </span>
+              )}
+            </Link>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 /**
  * Agents: every open session by state, and every planner task by status with
- * its run as last seen. Each row opens the classic page for it, hosted.
+ * its run as last seen; finished tasks are a count until opened. Each row
+ * opens Relay's page for it.
  */
 export function Agents() {
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
@@ -124,33 +160,26 @@ export function Agents() {
         {boards.map((b) => (
           <section key={b.project} className="rl-aproject" aria-label={`Tasks of ${b.project}`}>
             <h3>{b.project}</h3>
-            {b.groups.map((g) => (
-              <div key={g.status} className="rl-agroup" data-state={g.status}>
-                <h4>
-                  {g.heading} <b>{g.tasks.length}</b>
-                </h4>
-                <ul>
-                  {g.tasks.map((t) => {
-                    const sight = t.run ? sightWords(t.run) : null;
-                    return (
-                      <li key={t.id}>
-                        <Link to={taskPath(b.project, t)} className="rl-arow" data-rl-item>
-                          <span className="rl-anum">#{t.number}</span>
-                          <span className="rl-atitle">{t.title}</span>
-                          {t.hold && <span className="rl-achip">Held</span>}
-                          {sight && (
-                            <span className="rl-anote">
-                              {sight.label}
-                              {sight.detail ? ` — ${sight.detail}` : ""}
-                            </span>
-                          )}
-                        </Link>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            ))}
+            {b.groups.map((g) =>
+              FINISHED.has(g.status) ? (
+                // Finished work is a count here, its rows one click away.
+                <Fold
+                  key={g.status}
+                  name={g.heading}
+                  holds={finishedWords(g.tasks)}
+                  label={`${g.heading} in ${b.project}`}
+                >
+                  <TaskRows project={b.project} tasks={g.tasks} />
+                </Fold>
+              ) : (
+                <div key={g.status} className="rl-agroup" data-state={g.status}>
+                  <h4>
+                    {g.heading} <b>{g.tasks.length}</b>
+                  </h4>
+                  <TaskRows project={b.project} tasks={g.tasks} />
+                </div>
+              ),
+            )}
           </section>
         ))}
       </section>

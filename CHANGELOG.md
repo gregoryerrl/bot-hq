@@ -15,6 +15,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a tile says what is needed, and an answered card says what it was.** On the Desk a tile shows the card's question or the first line of the halt's reason instead of "halted — your move", and long titles stop at two lines. The Queue's list shows two lines of each question. On its Answered side every row shows the command that was asked about, links to its session, names the Driver that answered by its session's title, and always has a time; the key hint shows only where a card can be answered.
 
+**Relay: Agents no longer lists every finished task.** A project's done and dropped tasks are one row with their count; click it to see them.
+
 **Relay: the Driver radio draws lists, tables and code.** The Driver's chat, its log and its handoff showed Markdown's stars and pipes; they are now drawn as they are on a session's page. A very long log shows its newest part, with a link to the whole document.
 
 **Relay: pages open at their top and stay in place.** A page used to open wherever the last one was scrolled to; it now starts at its top. The Library, Sessions, Planner and Plugins pages fill the window and scroll inside it, so the Library's tabs and search box no longer leave the screen. The Queue's heading and its Open / Answered switch stay in sight above a long list. The landscape's clock and the "… ago" labels are right the moment you come back to a page. Settings opens at the tab you had open last.
