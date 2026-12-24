@@ -187,6 +187,19 @@ impl Storage {
         Ok(changed)
     }
 
+    /// Does `slug` stand as a FOR YOU document the user marked Done?
+    pub async fn user_action_is_done(&self, session_id: &str, slug: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM session_documents WHERE session_id = ? AND slug = ? AND kind = ? AND dismissed_at IS NOT NULL",
+        )
+        .bind(session_id)
+        .bind(slug)
+        .bind(DOC_KIND_USER_ACTION)
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some())
+    }
+
     /// Record that `slug` was promoted to the Context Library as `to`
     /// (`<project>/<file path>`; 0095, feedback #73). Set by
     /// `cl_write_file(session_doc:)` after its write; the close recap lists the

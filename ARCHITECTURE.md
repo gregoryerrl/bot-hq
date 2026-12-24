@@ -986,7 +986,8 @@ writer takes the mark back with `kind: "none"` on `session_doc_edit` or
 `session_doc_write` (refused on a phase document and on one another
 participant wrote last). The user marks an item done, or not done, on Relay's
 Day page; the document stays either way, and writing it with
-`kind: "user_action"` again clears the Done. It
+`kind: "user_action"` again clears the Done. Any other write or edit keeps the
+Done, and its reply says so. It
 archives with the session like any other document, and the close card names it
 with the custom documents not in the Context Library. Each IPAV tab renders matching
 `session_documents` rows; counts surface on the chips. (The A tab's live

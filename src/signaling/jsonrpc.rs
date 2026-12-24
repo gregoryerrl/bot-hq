@@ -770,6 +770,17 @@ const USER_ACTION_NOTE: &str = "marked as one of the user's action items: its ta
 /// The `kind` value that takes the mark back (feedback #249).
 const DOC_KIND_NONE: &str = "none";
 const RETIRED_NOTE: &str = "taken off the user's list: its tab no longer says FOR YOU; the document stays";
+/// A change to a FOR YOU document the user marked Done leaves it Done: the
+/// reply says so, or a new ask in it would go unseen.
+const DONE_NOTE: &str = "the user marked this done, so it stays off their open list. If it asks something new, \
+    session_doc_write it with kind: \"user_action\" to put it back";
+
+/// [`DONE_NOTE`] when `slug` stands done. An unreadable row says nothing: the
+/// write itself has landed.
+async fn done_note(bridge: &SignalingBridge, session_id: &str, slug: &str) -> Option<&'static str> {
+    let storage = bridge.storage_handle().await?;
+    storage.user_action_is_done(session_id, slug).await.unwrap_or(false).then_some(DONE_NOTE)
+}
 
 /// A reviewer's co-doc is never on the user's list, and the slug the caller
 /// named is not the row the write would land on.
@@ -1764,6 +1775,9 @@ async fn call_tool(
                             .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
                         note = marked.then_some(RETIRED_NOTE);
                     }
+                    if note.is_none() {
+                        note = done_note(bridge, &caller.session_id, &slug).await;
+                    }
                     // After the body AND the kind are stored: a write of a
                     // doc already marked counts too (Stage B (d)).
                     bridge.note_user_action_write(&caller.session_id, &slug, &caller.agent).await;
@@ -1847,6 +1861,7 @@ async fn call_tool(
                     notes.push(RETIRED_NOTE.to_string());
                 }
             }
+            notes.extend(done_note(bridge, &caller.session_id, &done.slug).await.map(String::from));
             if !notes.is_empty() {
                 reply["note"] = json!(notes.join("; "));
             }
@@ -6792,6 +6807,36 @@ mod tests {
         assert!(err.message.contains("untagged doc"), "{}", err.message);
         let err = write(json!({"slug": "d", "body": "x", "kind": "reviewed"})).await.unwrap_err();
         assert!(err.message.contains("the one kind is 'user_action'"), "{}", err.message);
+    }
+
+    /// A change to a document the user marked Done keeps the Done and says so;
+    /// asking again puts it back and says that instead.
+    #[tokio::test]
+    async fn a_change_to_a_done_for_you_doc_says_it_stays_done() {
+        let (bridge, storage) = two_role_session().await;
+        let change = |name: &'static str, args: serde_json::Value| tool(&bridge, caller(), name, args);
+        for slug in ["ask", "open"] {
+            change("session_doc_write", json!({"slug": slug, "body": "run this", "kind": "user_action"})).await.unwrap();
+        }
+        let id = storage.session_document_by_slug("s1", "ask").await.unwrap().unwrap().id;
+        bridge.set_user_action_done(id, true).await.unwrap();
+        for (name, args) in [
+            ("session_doc_edit", json!({"slug": "ask", "old_string": "run this", "new_string": "run that"})),
+            ("session_doc_write", json!({"slug": "ask", "body": "and this", "mode": "append"})),
+            ("session_doc_write", json!({"slug": "ask", "body": "a new ask"})),
+        ] {
+            let reply = change(name, args.clone()).await.unwrap();
+            assert!(reply.contains("the user marked this done"), "{args}: {reply}");
+            assert!(storage.user_action_is_done("s1", "ask").await.unwrap(), "{args}");
+        }
+        let open = change("session_doc_edit", json!({"slug": "open", "old_string": "run this", "new_string": "x"})).await.unwrap();
+        assert!(!open.contains("marked this done"), "{open}");
+        let again = change("session_doc_write", json!({"slug": "ask", "body": "do it", "kind": "user_action"})).await.unwrap();
+        assert!(again.contains("marked as one of") && !again.contains("marked this done"), "{again}");
+        assert!(!storage.user_action_is_done("s1", "ask").await.unwrap());
+        bridge.set_user_action_done(id, true).await.unwrap();
+        let off = change("session_doc_edit", json!({"slug": "ask", "old_string": "do it", "new_string": "did", "kind": "none"})).await.unwrap();
+        assert!(off.contains("taken off") && !off.contains("marked this done"), "{off}");
     }
 
     /// Feedback #249: the writer takes its own FOR YOU document off the
