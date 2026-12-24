@@ -123,6 +123,8 @@ pub struct SessionWithPreview {
     /// (`'hands'`, `'eyes'`, `'eyes-2'`, …). Was `'user' | 'brian' | 'rain'`
     /// when a two-party `Author` enum bounded it.
     pub last_author: Option<String>,
+    /// When that message was posted.
+    pub last_message_at: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

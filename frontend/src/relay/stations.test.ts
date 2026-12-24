@@ -152,9 +152,9 @@ describe("counts and coverage", () => {
         { session_id: "da", slugs: ["driver"] },
       ],
       sessions: [
-        { id: "dn", title: "n", last_message: null },
-        { id: "db", title: "b", last_message: null },
-        { id: "da", title: "a", last_message: null },
+        { id: "dn", title: "n", last_message: null, last_message_at: null },
+        { id: "db", title: "b", last_message: null, last_message_at: null },
+        { id: "da", title: "a", last_message: "hi", last_message_at: "2026-12-21T11:40:00Z" },
       ],
       projectOf: { dn: null, db: "b", da: "a" },
       halts: [],
@@ -167,6 +167,7 @@ describe("counts and coverage", () => {
     });
     expect(list.map((s) => s.sessionId)).toEqual(["da", "db", "dn"]);
     expect(list.map((s) => s.items.length)).toEqual([2, 1, 0]);
+    expect(list.map((s) => s.saidAt)).toEqual(["2026-12-21T11:40:00Z", null, null]);
     expect(uncovered(items, list.slice(1), {})).toEqual(["a"]);
     expect(uncovered(items, list, {})).toEqual([]);
     // While a station's project is unread it may cover anything: say nothing.

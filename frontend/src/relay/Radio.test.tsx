@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import type { WatchView } from "../lib/bindings";
+import { useActivityStore } from "../stores/activity";
 import { watchSentence } from "./RadioWatches";
 import RelayApp from "./RelayApp";
 
@@ -29,6 +30,7 @@ const session = (id: string, title: string, last: string) => ({
   created_at: "2026-12-21T10:00:00Z",
   last_message: last,
   last_author: "driver",
+  last_message_at: new Date(Date.now() - 20 * 60_000).toISOString(),
 });
 const tray = (session_id: string, kind: string, prompt: string) => ({
   id: 1,
@@ -91,7 +93,8 @@ const watch = (over: Record<string, unknown>) => ({
 
 beforeEach(() => {
   handlers.clear();
-  controllers = [{ session_id: "s-drv", slugs: ["driver"] }];
+  useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
+  controllers =[{ session_id: "s-drv", slugs: ["driver"] }];
   drivers = [];
   halts = [];
   runtime = [];
@@ -209,6 +212,15 @@ describe("the Driver radio", () => {
     expect(mine.getAllByRole("button")).toHaveLength(2);
     expect(mine.getByRole("button", { name: /Which slice next\?/ })).toBeInTheDocument();
     expect(radio().getByRole("tab", { name: "Cards 2" })).toBeInTheDocument();
+  });
+
+  it("says in words what the rings mean, and how old its line is", async () => {
+    runtime = [
+      { session_id: "s-drv", activity: "busy", slot0_busy: true, slot1_busy: false, busy_slots: ["driver"], slot0_health: null, slot1_health: null, attention: null },
+    ];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    await waitFor(() => expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent("working now · tuned in · last message 20m ago"));
   });
 
   it("stands another project's session under the Driver that instructed it, and says which project", async () => {

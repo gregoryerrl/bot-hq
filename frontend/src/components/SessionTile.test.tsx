@@ -17,6 +17,7 @@ const session: SessionInfo = {
   multi_participant: true,
   last_message: null,
   last_author: null,
+  last_message_at: null,
 };
 
 const NONE = { questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null };

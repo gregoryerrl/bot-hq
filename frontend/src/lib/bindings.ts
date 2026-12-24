@@ -4194,12 +4194,13 @@ base_repo_path: string | null; archived: boolean; created_at: string; closed_at:
  */
 multi_participant: boolean; 
 /**
- * First line preview of the latest text message + its author, for the
- * dashboard Quickview. Both None on the closed-session and plugin-API
- * paths — only the dashboard `list_sessions` command populates them
- * (via `list_active_sessions_with_preview`).
+ * First line preview of the latest text message + its author and when it
+ * was posted, for the dashboard Quickview and Relay. None on the
+ * closed-session and plugin-API paths — only the dashboard
+ * `list_sessions` command populates them (via
+ * `list_active_sessions_with_preview`).
  */
-last_message: string | null; last_author: string | null }
+last_message: string | null; last_author: string | null; last_message_at: string | null }
 export type SessionParticipantControls = { revision: number; closed: boolean; max_participants: number; selections: ParticipantSelectionView[]; latest_change: ParticipantChangeView | null }
 /**
  * The stored Pause of one session.

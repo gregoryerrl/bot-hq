@@ -55,7 +55,7 @@ fn list_active_sessions_with_preview_sql() -> String {
     use crate::core::pump::PASS_NOTICE;
     let order = session_order_by("s.");
     format!(
-        "SELECT s.*, substr(m.content, 1, 200) AS last_message, m.author AS last_author \
+        "SELECT s.*, substr(m.content, 1, 200) AS last_message, m.author AS last_author, m.created_at AS last_message_at \
          FROM (SELECT {SESSION_COLUMNS}, sort_key FROM sessions \
                WHERE archived = 0 AND closed_at IS NULL) AS s \
          LEFT JOIN messages m ON m.id = \
@@ -1372,10 +1372,12 @@ mod tests {
         let msg = rows.iter().find(|r| r.session.id == "s-msg").unwrap();
         assert_eq!(msg.last_message.as_deref(), Some("hands reply"));
         assert_eq!(msg.last_author.as_deref(), Some("hands"));
+        let said_at: String = sqlx::query_scalar("SELECT created_at FROM messages WHERE content = 'hands reply'").fetch_one(s.pool()).await.unwrap();
+        assert_eq!(msg.last_message_at.as_deref(), Some(said_at.as_str()));
 
         // A session with no text messages → None preview, not an error.
         let empty = rows.iter().find(|r| r.session.id == "s-empty").unwrap();
-        assert!(empty.last_message.is_none());
+        assert!(empty.last_message.is_none() && empty.last_message_at.is_none());
         assert!(empty.last_author.is_none());
     }
 

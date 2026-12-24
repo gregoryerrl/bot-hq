@@ -124,6 +124,18 @@ export function Radio() {
               <span>
                 <strong>{projectName(s.project)}</strong>
                 <small>{s.line}</small>
+                {/* What the two rings mean, in words. */}
+                <small className="rl-ringwords">
+                  {activity[s.sessionId] === "busy" && <b>working now · </b>}
+                  {s === station && "tuned in · "}
+                  {s.saidAt ? (
+                    <>
+                      last message <When at={s.saidAt} age />
+                    </>
+                  ) : (
+                    "no message yet"
+                  )}
+                </small>
               </span>
             </button>
             <div className="rl-counts">

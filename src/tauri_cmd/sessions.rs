@@ -28,12 +28,14 @@ pub struct SessionInfo {
     /// roster**, not read from a column — `sessions.rain_enabled` was a cached
     /// count of `session_participants` and went with the D10 retirement (0060).
     pub multi_participant: bool,
-    /// First line preview of the latest text message + its author, for the
-    /// dashboard Quickview. Both None on the closed-session and plugin-API
-    /// paths — only the dashboard `list_sessions` command populates them
-    /// (via `list_active_sessions_with_preview`).
+    /// First line preview of the latest text message + its author and when it
+    /// was posted, for the dashboard Quickview and Relay. None on the
+    /// closed-session and plugin-API paths — only the dashboard
+    /// `list_sessions` command populates them (via
+    /// `list_active_sessions_with_preview`).
     pub last_message: Option<String>,
     pub last_author: Option<String>,
+    pub last_message_at: Option<String>,
 }
 
 impl From<Session> for SessionInfo {
@@ -51,6 +53,7 @@ impl From<Session> for SessionInfo {
             multi_participant: s.multi_participant,
             last_message: None,
             last_author: None,
+            last_message_at: None,
         }
     }
 }
@@ -60,6 +63,7 @@ impl From<SessionWithPreview> for SessionInfo {
         let mut info = SessionInfo::from(s.session);
         info.last_message = s.last_message;
         info.last_author = s.last_author;
+        info.last_message_at = s.last_message_at;
         info
     }
 }

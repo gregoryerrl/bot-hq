@@ -7,7 +7,7 @@
  * cards and the Desk's moves over what stands under it ({@link stationItems}).
  */
 import { wakesLabel, type NeedsYou } from "../lib/attention";
-import type { AgentMessage, ControllerSessionView, OpenSessionHalt, UserWordsView } from "../lib/bindings";
+import type { AgentMessage, ControllerSessionView, OpenSessionHalt, SessionInfo, UserWordsView } from "../lib/bindings";
 import { isPassNotice } from "../lib/chatRows";
 import { haltStanding, haltWords, openCards } from "../lib/standing";
 import { formatShort, parseUtcMs } from "../lib/time";
@@ -31,6 +31,8 @@ export interface Station {
   state: StationState;
   /** One line: the Pause, the halt as declared, or the latest line. */
   line: string;
+  /** When its latest message was posted. */
+  saidAt: string | null;
   /** The halt the backend records for it, if any. */
   halt: OpenSessionHalt | null;
   /** That halt as every Relay surface says it (`lib/standing.ts`). */
@@ -139,7 +141,7 @@ export function countsOf(yours: StationYours, items: WorkItem[]): Counts {
  *  then those still being read), then by title. */
 export function stations(input: {
   controllers: ControllerSessionView[];
-  sessions: { id: string; title: string; last_message: string | null }[];
+  sessions: Pick<SessionInfo, "id" | "title" | "last_message" | "last_message_at">[];
   projectOf: Record<string, string | null | undefined>;
   halts: OpenSessionHalt[];
   /** What waits, per session (`needsYouBySession`). */
@@ -171,6 +173,7 @@ export function stations(input: {
           project,
           slugs: c.slugs,
           ...stationLine(halt, paused(c.session_id), s.last_message, now, yours.cards.length),
+          saidAt: s.last_message_at,
           halt,
           haltWords: haltWords(needs[c.session_id], true, now),
           items,

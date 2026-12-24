@@ -238,7 +238,8 @@
   font: 620 11.5px var(--sans);
 }
 .relay .rl-yours .rl-tmeta b { background: var(--owner-dim); color: var(--owner); }
-.relay .rl-parked .rl-tmeta b { background: var(--halt-dim); color: var(--halt); }
+/* Parked and a Driver's move need nobody: no colour of a halt. */
+.relay .rl-parked .rl-tmeta b { background: var(--surf3); color: var(--mute); }
 .relay .rl-clamp2,
 .relay .rl-inlist strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .relay .rl-topic {
@@ -282,7 +283,6 @@
 .relay .rl-ajump i { display: block; width: 7px; height: 7px; border-radius: 50%; background: var(--dim); }
 .relay .rl-ajump .rl-dot-watching { background: var(--ok); box-shadow: 0 0 0 3px var(--glow); }
 .relay .rl-ajump .rl-dot-yours { background: var(--owner); }
-.relay .rl-ajump .rl-dot-parked { background: var(--halt); }
 .relay .rl-next { margin-left: auto; color: var(--grape); font-weight: 660; font-size: 12px; padding: 3px 0; gap: 5px; }
 .relay .rl-yours .rl-next { color: var(--owner); }
 .relay .rl-next .rl-icon { width: 14px; height: 14px; }
@@ -422,6 +422,8 @@
 .relay .rl-st-waking .rl-tune small { color: var(--warn); }
 .relay .rl-tune:hover strong,
 .relay .rl-counts button:hover { text-decoration: underline; }
+.relay .rl-tune small.rl-ringwords { color: var(--dim); font-size: 11.5px; }
+.relay .rl-tune .rl-ringwords b { color: var(--driver); font-weight: 650; }
 .relay .rl-counts { display: flex; justify-content: space-between; gap: 3px; margin: 7px 0 0 48px; }
 .relay .rl-counts button { padding: 0; font-size: 11.5px; color: var(--mute); background: none; border: 0; cursor: pointer; }
 .relay .rl-counts button:first-child { color: var(--owner); }
@@ -569,8 +571,6 @@
 .relay .rl-achip { flex-shrink: 0; white-space: nowrap; font: 600 11px var(--mono); color: var(--grape); border: 1px solid var(--line2); border-radius: 5px; padding: 1px 6px; }
 .relay .rl-agroup[data-state="awaiting"] h3 { color: var(--warn); }
 .relay .rl-agroup[data-state="dead"] h3 { color: var(--bad); }
-.relay .rl-agroup[data-state="paused"] h3,
-.relay .rl-agroup[data-state="held"] h3 { color: var(--halt); }
 .relay .rl-agroup[data-state="busy"] h3 { color: var(--info); }
 .relay .rl-aproject h3 { color: var(--ink); text-transform: none; font: 700 15px inherit; }
 
