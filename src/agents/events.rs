@@ -313,6 +313,7 @@ pub fn translate(
                 .collect(),
             UserContent::Text(_) => Vec::new(),
         },
+        StreamEvent::Result(r) if r.ran_no_turn() => vec![AgentEvent::NoTurnRan],
         StreamEvent::Result(r) => {
             // A turn failed if claude-code set the explicit error flag OR an
             // upstream API status is populated (e.g. the DeepSeek 400). Both
@@ -695,6 +696,31 @@ mod tests {
                 assert!(*is_error, "error result must mark TurnComplete.is_error")
             }
             other => panic!("expected one errored TurnComplete, got {other:?}"),
+        }
+    }
+
+    /// Only the result that ran nothing is no turn's end: a background task's
+    /// turn that did run, an interrupted page (no model turn either), a prompt
+    /// a hook blocked and an error all still complete one.
+    #[test]
+    fn a_result_that_ran_no_turn_is_told_apart_from_every_turns_end() {
+        let lost = serde_json::json!({"type": "result", "subtype": "success", "is_error": false, "num_turns": 0, "result": "", "origin": {"kind": "task-notification"}});
+        let read = |change: serde_json::Value| {
+            let mut line = lost.clone();
+            line.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            translate(serde_json::from_value(line).unwrap(), &mut None)
+        };
+        assert!(matches!(read(serde_json::json!({})).as_slice(), [AgentEvent::NoTurnRan]));
+        for turn in [
+            serde_json::json!({"num_turns": 1, "result": "done"}),
+            serde_json::json!({"num_turns": null}),
+            serde_json::json!({"origin": null}),
+            serde_json::json!({"origin": null, "subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_streaming"}),
+            serde_json::json!({"is_error": true}),
+            serde_json::json!({"api_error_status": 529}),
+            serde_json::json!({"result": "UserPromptSubmit operation blocked by hook:\n[/x/a-hook]: no"}),
+        ] {
+            assert!(matches!(read(turn.clone()).as_slice(), [AgentEvent::TurnComplete { .. }]), "{turn}");
         }
     }
 

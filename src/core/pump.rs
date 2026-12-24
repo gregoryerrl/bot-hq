@@ -1576,6 +1576,16 @@ pub async fn pump_agent(
             storage.add_unposted(&cfg.session_id, &cfg.slug, chars);
             continue;
         }
+        // A turn that never ran ends none. Taken for the dealt page's, it would
+        // complete that deal before the page was read, and read as a dealt turn
+        // whose hook never asked: this runtime's Pause guard given up for good.
+        // Its `Init` may have opened the page's turn a moment early; that turn
+        // stays open for the page.
+        if matches!(event, AgentEvent::NoTurnRan) {
+            tracing::info!(agent = %cfg.slug, epoch = ?turn_epoch, "a resumed runtime reported a lost background command; no turn ran");
+            stray_stop_asked = false;
+            continue;
+        }
         // The account's meter, not this participant's: kept app-wide, and only
         // for a subscription, which is what has windows.
         if let AgentEvent::Meters(readings) = event {
@@ -2001,6 +2011,7 @@ pub async fn pump_agent(
             | AgentEvent::BackgroundTasks { .. }
             | AgentEvent::AssistantUsage { .. }
             | AgentEvent::Unposted { .. }
+            | AgentEvent::NoTurnRan
             | AgentEvent::Meters(_)
             | AgentEvent::Compacted { .. }
             | AgentEvent::HandoffInjected { .. }
@@ -6099,6 +6110,56 @@ mod tests {
             drop(ev_tx);
             task.await.unwrap();
         }
+    }
+
+    /// A controller dealt to at boot: the resumed runtime first reports the
+    /// background command its killed predecessor left (an `init` and a result
+    /// that ran no turn), then runs the page's turn, whose hook asks. The page
+    /// completes once, at its own end, and the runtime stays guarded.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lost_background_command_neither_ends_a_dealt_turn_nor_disarms_the_gate() {
+        let (storage, state) = setup().await;
+        let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        cfg.bridge = Some(Arc::clone(&bridge));
+        cfg.prompt_gated = true;
+        cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+        let activity = crate::core::ActivityTracker::new(
+            "s1", Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into()],
+        );
+        cfg.activity = Some(Arc::clone(&activity));
+        let page = "[bot-hq page p1]\npage one";
+        activity.prompt_gate.record_dealt("hands", 1, "p1", page);
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+        // The stream claude-code 2.1.354 prints, through the real translation.
+        let printed = |line: &str| crate::agents::events::translate(serde_json::from_str(line).unwrap(), &mut None);
+        let init = r#"{"type":"system","subtype":"init","session_id":"c"}"#;
+        let lost = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":0,"stop_reason":null,"result":"","usage":{"output_tokens":0},"modelUsage":{},"origin":{"kind":"task-notification"}}"#;
+        for event in printed(init).into_iter().chain(printed(lost)) {
+            ev_tx.send(event).await.unwrap();
+        }
+        // Read before the hook of the page asks, as in the app.
+        while ev_tx.capacity() < 8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(activity.prompt_gate.decide("hands", page, false), crate::core::prompt_gate::Decision::Allow { .. }));
+        for event in printed(init) {
+            ev_tx.send(event).await.unwrap();
+        }
+        ev_tx.send(AgentEvent::PromptEchoed("p1".into())).await.unwrap();
+        ev_tx.send(AgentEvent::Text("work".into())).await.unwrap();
+        ev_tx.send(turn_end()).await.unwrap();
+        assert_eq!(next_epoch(&mut ring_rx).await, 1);
+        drop(ev_tx);
+        task.await.unwrap();
+        while let Ok(more) = ring_rx.try_recv() {
+            assert!(!matches!(more, crate::core::sequencer::SequencerCommand::TurnComplete { .. }), "one deal, one completion: {more:?}");
+        }
+        assert!(activity.prompt_gate.armed("hands"), "a Pause still finds it guarded");
+        let rows = storage.messages_for_session("s1", None).await.unwrap();
+        assert!(!rows.iter().any(|m| m.content.contains("Pause guard did not run")), "nothing to report");
     }
 
     /// EYES 5b805da8: a runtime found unguarded AFTER the Pause settled (a

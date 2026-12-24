@@ -246,6 +246,28 @@ pub struct ResultEvent {
     /// available live, off this event. Capture it here or lose it.
     #[serde(default, rename = "modelUsage")]
     pub model_usage: Option<Value>,
+    /// Model turns behind this result; `0` when nothing was asked of a model.
+    #[serde(default)]
+    pub num_turns: Option<u64>,
+    /// What started the turn when it was not a message on stdin, e.g.
+    /// `{"kind": "task-notification"}`; absent for one that was.
+    #[serde(default)]
+    pub origin: Option<Value>,
+}
+
+impl ResultEvent {
+    /// The result of a turn that never ran. A CLI resumed after its process was
+    /// killed reports each background command it lost with an `init` and this,
+    /// and asks neither a hook nor a model (probed on 2.1.354: 14 to 16 ms
+    /// after the notification, with a page already written still waiting behind
+    /// it). An error, or a prompt a hook blocked, is not one of these.
+    pub fn ran_no_turn(&self) -> bool {
+        self.num_turns == Some(0)
+            && !self.is_error
+            && self.api_error_status.is_none()
+            && self.result.as_ref().is_none_or(|text| text.as_str() == Some(""))
+            && self.origin.as_ref().is_some_and(|o| o["kind"] == "task-notification")
+    }
 }
 
 // ---- outbound (stdin) -----------------------------------------------------

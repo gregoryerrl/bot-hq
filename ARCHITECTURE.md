@@ -461,6 +461,10 @@ a participant begins and no model call is made, whatever started the turn.
   `additionalContext` with the first dealt page after Resume, released only when
   that page's own id is echoed. A runtime whose hook never armed (a missing hook
   setup, `disableAllHooks`) is unguarded: the Pause stops its process instead.
+  One result names no turn: a CLI resumed after its process was killed reports
+  the background commands it lost with an `init` and a zero-turn
+  `task-notification` result, and asks no hook (2.1.354). That is
+  `AgentEvent::NoTurnRan`: a page dealt meanwhile stays open for its own turn.
 - *A Pause during a running turn.* The Pause interrupts every participant. A
   turn the runtime started by itself (a stray, including one that only thinks:
   a model call with no text yet) is asked to stop at once, whoever holds the

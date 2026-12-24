@@ -536,6 +536,9 @@ pub enum AgentEvent {
     /// so are not posted (`events::UnpostedLines`, feedback #244). The count
     /// alone: the pump keeps it until the participant is told.
     Unposted { chars: u64 },
+    /// claude-code closed a turn that never ran (`ResultEvent::ran_no_turn`).
+    /// It ends nothing: a page dealt meanwhile still waits for its own turn.
+    NoTurnRan,
     /// What the provider reported of the account's limit windows, by itself
     /// in this participant's stream. The pump keeps it; no turn reads it.
     Meters(Vec<crate::core::provider_limits::MeterReading>),
