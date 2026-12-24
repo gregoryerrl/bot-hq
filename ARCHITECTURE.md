@@ -1572,7 +1572,12 @@ acknowledging them and reading again always gets further. `truncated` and
 `markers` are `since`'s. `ack {marks}` takes them whole (`control_ack`): every
 watch is looked up before the first cursor moves, so an unknown id
 acknowledges nothing, and either form of `ack` answers `watches [{request_id,
-cursor, removed, pending {event, kind} | null}]`, never the watch itself.
+cursor, removed, pending {event, kind} | null}]`, never the watch itself. The
+wake row says its own event the same way (`wake_line`): a card's id, kind and
+`review_state`, or that it is no longer open; whether a halt stands and when it
+wakes; then the text, in JSON quotes it cannot close (160 B, and 600 B for how
+the caller's own condition ended). It carries the `ack` for that one event as
+the call to send, and names `inbox` for the rest.
 
 `send_session_message` / `session_message_status` (`signaling::bridge::peer_relay`)
 are the narrow sibling of the controller's `send`: attributed PEER text into
