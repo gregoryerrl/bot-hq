@@ -275,6 +275,33 @@ describe("the Desk", () => {
     expect(screen.getByRole("heading", { name: "2 cards to answer" })).toBeInTheDocument();
   });
 
+  it("names what a Driver itself asks under the user's move, where the headline counts it", async () => {
+    cards = [tray("s-drv", "choice")];
+    renderDesk();
+    await screen.findByRole("heading", { name: "1 card to answer" });
+    expect(screen.queryByRole("list", { name: "Asked by your Drivers" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
+    const asked = within(screen.getByRole("list", { name: "Asked by your Drivers" })).getByRole("link", { name: /^alpha driver · Question/ });
+    expect(screen.queryByText("Nothing here under this filter.")).toBeNull();
+    fireEvent.click(asked);
+    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
+    expect(await radio.findByRole("region", { name: /Question from/ })).toBeInTheDocument();
+    cleanup();
+    // Its halt, when no card stands; not a stop of its own ring.
+    cards = [];
+    halts = [halt("s-drv", "driver")];
+    renderDesk();
+    await screen.findByRole("heading", { name: "1 halted" });
+    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
+    expect(screen.getByRole("link", { name: /^alpha driver · Halted/ })).toHaveAttribute("href", "/relay?radio=s-drv&pane=chat");
+    cleanup();
+    halts = [{ ...halt("s-drv", "system"), at_rest: true }];
+    renderDesk();
+    await screen.findByRole("heading", { name: "No session or task waits on you" });
+    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
+    expect(screen.getByText("Nothing here under this filter.")).toBeInTheDocument();
+  });
+
   it("filters by the user's move, opens a member hosted inside Relay, and leads to the item's card", async () => {
     const router = renderDesk();
     await screen.findByRole("heading", { name: "2 cards to answer" });

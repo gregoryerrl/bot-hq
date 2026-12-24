@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: "Your move" on the Desk names what a Driver itself asks.** Under the headline "2 cards to answer" that filter could say "Nothing here", because a Driver has no tile. Its cards, or its halt, now stand there and open at its station.
+
 **Relay: a session's page with open cards fits its window.** The message field and its button stood below the edge. One card stands whole at a time now, before the halt, and the others are rows under it; both scroll while the field stays. After an answer no other card takes its place until you pick it, and the documents beside no longer open on the same card.
 
 **Relay: a card open at a station has the radio's height.** The list of stations left it so little room that no option of a long question was in view. The list is put away while a card is open, with a button to show it.

@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { cardsWords, docsWords } from "../lib/standing";
+import { cardsWords, docsWords, haltStanding } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
+import { cardRow } from "./cards";
 import { CriticalLine } from "./CriticalStrip";
 import { filterItems, type DeskFilter } from "./model";
 import { projectTones } from "./pixelArt";
-import { RELAY_BASE } from "./shellSetting";
+import { RELAY_BASE, relayCardPath, relayChatPath } from "./shellSetting";
 import { Icon } from "./Pixels";
 import { Tile } from "./Tile";
 import { useCritical, useDesk, useOpenDocs, useStationDocs } from "./useRelayData";
@@ -36,6 +37,16 @@ export function Desk() {
     ...shownProjects.map((p): [DeskFilter, string] => [{ kind: "project", project: p }, p ?? "No project"]),
   ];
   const items = filterItems(desk.items, filter);
+  // A Driver is a station, not a tile: what itself waits on the user is counted
+  // in the headline and named here, by its cards or else its halt.
+  const ofDrivers = desk.controllers.flatMap(({ session_id: id }) => {
+    const title = desk.sessions.find((s) => s.id === id)?.title ?? id;
+    const own = desk.cards.filter((c) => c.session_id === id);
+    if (own.length > 0) return own.map((c) => ({ key: c.choice_id, title, ...cardRow(c), to: relayCardPath(c.choice_id) }));
+    if (haltStanding(desk.needs[id], true) !== "yours") return [];
+    return [{ key: id, title, what: "Halted", line: "Your move, in its chat", to: relayChatPath(id) }];
+  });
+  const owed = filter.kind === "yours" ? ofDrivers : [];
   const tasks = desk.items.flatMap((i) => i.members).filter((m) => m.kind === "task").length;
   const sessions = desk.items.flatMap((i) => i.members).length - tasks;
   return (
@@ -69,6 +80,20 @@ export function Desk() {
               </button>
             ))}
           </div>
+          {owed.length > 0 && (
+            <ul className="rl-deskowed" aria-label="Asked by your Drivers">
+              {owed.map((o) => (
+                <li key={o.key}>
+                  <Link to={o.to}>
+                    <small>
+                      {o.title} · {o.what}
+                    </small>
+                    <span className="rl-clamp2">{o.line}</span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
           {items.length > 0 ? (
             <div className="rl-tiles">
               {items.map((item) => {
@@ -86,7 +111,7 @@ export function Desk() {
                 );
               })}
             </div>
-          ) : (
+          ) : owed.length > 0 ? null : (
             <p className="rl-empty">
               {desk.items.length === 0 ? "No open sessions or running tasks." : "Nothing here under this filter."}
             </p>
