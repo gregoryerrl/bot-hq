@@ -916,17 +916,10 @@ mod tests {
     #[test]
     fn a_pause_stops_an_unguarded_runtime_at_the_process_until_resume() {
         use crate::agents::spawn::{group_stopped, groups_of, register_group, unregister_group, GroupStop};
-        use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let ticker = |name: &str| {
             let out = dir.path().join(name);
-            let child = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("while :; do echo t >> '{}'; sleep 0.02; done", out.display()))
-                .process_group(0)
-                .spawn()
-                .unwrap();
-            (child, out)
+            (crate::agents::spawn::spawn_ticker(&out), out)
         };
         let ticks = |path: &std::path::Path| std::fs::read_to_string(path).map(|s| s.lines().count()).unwrap_or(0);
         let settle = || std::thread::sleep(std::time::Duration::from_millis(150));

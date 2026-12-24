@@ -3764,7 +3764,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_pause_stops_a_runtime_whose_gate_never_asked() {
-        use std::os::unix::process::CommandExt;
         let sid = format!("s-pause-stop-{}", std::process::id());
         let storage = Storage::memory().await.unwrap();
         storage.create_session(&sid, "t", None).await.unwrap();
@@ -3778,12 +3777,7 @@ mod tests {
         state.sessions.lock().await.insert(sid.clone(), handle);
         activity.prompt_gate.set_gated("hands", true);
         let out = tmp.path().join("ticks");
-        let mut runtime = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("while :; do echo t >> '{}'; sleep 0.02; done", out.display()))
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut runtime = crate::agents::spawn::spawn_ticker(&out);
         crate::agents::spawn::register_group(&sid, "hands", runtime.id());
         let _reap = crate::agents::spawn::ReapGroup(runtime.id());
         let ticks = || std::fs::read_to_string(&out).map(|s| s.lines().count()).unwrap_or(0);
@@ -4471,7 +4465,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_pause_stops_an_unguarded_runtime_before_its_bookkeeping() {
-        use std::os::unix::process::CommandExt;
         let sid = format!("s-pause-writer-{}", std::process::id());
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(&dir.path().join("t.db")).await.unwrap();
@@ -4485,12 +4478,7 @@ mod tests {
         state.sessions.lock().await.insert(sid.clone(), handle);
         activity.prompt_gate.set_gated("hands", true);
         let out = dir.path().join("ticks");
-        let mut runtime = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("while :; do echo t >> '{}'; sleep 0.02; done", out.display()))
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut runtime = crate::agents::spawn::spawn_ticker(&out);
         crate::agents::spawn::register_group(&sid, "hands", runtime.id());
         let _reap = crate::agents::spawn::ReapGroup(runtime.id());
         let ticks = || std::fs::read_to_string(&out).map(|s| s.lines().count()).unwrap_or(0);

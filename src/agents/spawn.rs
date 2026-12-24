@@ -271,6 +271,30 @@ impl Drop for ReapGroup {
     }
 }
 
+/// A test's stand-in runtime in a group of its own: it writes a line to `out`
+/// every 20 ms, and it has written one when this returns. macOS's `/bin/sh`
+/// starts by executing itself again as bash, and a stop that lands in that
+/// moment is lost though `kill` reports success (#237, #240): a test that
+/// stops the process must not send its signal before the loop runs.
+#[cfg(all(test, unix))]
+pub(crate) fn spawn_ticker(out: &std::path::Path) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let child = crate::process::command("sh")
+        .arg("-c")
+        .arg(format!("while :; do echo t >> '{}'; sleep 0.02; done", out.display()))
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let reap = ReapGroup(child.id());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !std::fs::metadata(out).is_ok_and(|m| m.len() > 0) {
+        assert!(std::time::Instant::now() < deadline, "the stand-in runtime wrote nothing in 10 s");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::mem::forget(reap); // the caller's from here
+    child
+}
+
 /// The processes `agent` of `session` owns.
 #[cfg(test)]
 pub(crate) fn groups_of(session: &str, agent: &str) -> Vec<u32> {
