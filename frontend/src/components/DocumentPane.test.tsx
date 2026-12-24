@@ -95,6 +95,44 @@ describe("tray card attribution (rc3 D10)", () => {
   });
 });
 
+describe("a document asked for by its slug (Relay's FOR YOU links)", () => {
+  const doc = (slug: string, body: string, phase: string | null = null) => ({
+    id: slug.length,
+    session_id: "s1",
+    slug,
+    body,
+    phase,
+    created_at: "2026-07-29T00:00:00Z",
+    updated_at: "2026-07-29T00:00:00Z",
+  });
+  const renderPane = (openDoc?: string | null) => {
+    mockInvoke.mockImplementation((cmd: string) =>
+      Promise.resolve(
+        cmd === "session_doc_search" ? [doc("apply", "the changelog", "apply"), doc("deploy-command", "run this")] : [],
+      ),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <DocumentPane sessionId="s1" sessionPhase="apply" openDoc={openDoc} />
+      </QueryClientProvider>,
+    );
+  };
+
+  it("shows that document first, and another tab on a click", async () => {
+    renderPane("deploy-command");
+    expect(await screen.findByText("run this")).toBeInTheDocument();
+    expect(screen.queryByText("the changelog")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "A" }));
+    expect(await screen.findByText("the changelog")).toBeInTheDocument();
+  });
+
+  it("follows the phase as before when none is asked for, or it is gone", async () => {
+    renderPane("deleted-since");
+    expect(await screen.findByText("the changelog")).toBeInTheDocument();
+  });
+});
+
 describe("tray discard", () => {
   beforeEach(() => {
     mockInvoke.mockReset();

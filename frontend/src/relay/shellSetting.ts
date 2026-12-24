@@ -33,6 +33,8 @@ export const RELAY_BASE = "/relay";
 export const HOSTED_BASE = "/relay/classic";
 /** Relay's own page for one session (`SessionPage.tsx`). */
 export const relaySessionPath = (id: string) => `${RELAY_BASE}/sessions/${encodeURIComponent(id)}`;
+/** That page with one of the session's custom documents open. */
+export const relayDocPath = (id: string, slug: string) => `${relaySessionPath(id)}?doc=${encodeURIComponent(slug)}`;
 /** Relay's own page for one planner task (`RelayTask.tsx`), by the task's id. */
 export const relayTaskPath = (project: string, task: number | string) =>
   `${RELAY_BASE}/tasks/${encodeURIComponent(project)}/${encodeURIComponent(String(task))}`;

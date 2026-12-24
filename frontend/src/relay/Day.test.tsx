@@ -251,6 +251,15 @@ describe("Day", () => {
     await waitFor(() => expect(journalCalls[0]).toEqual({ sinceAt: null, beforeId: null, limit: 50 }));
   });
 
+  it("opens the document itself, on its session's page", async () => {
+    const router = renderDay();
+    const row = await main().findByRole("link", { name: /^deploy-command/ });
+    expect(row).toHaveTextContent("the first line of deploy-command");
+    fireEvent.click(row);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/sessions/s-1"));
+    expect(router.state.location.search).toBe("?doc=deploy-command");
+  });
+
   it("pages the FOR YOU documents back by id", async () => {
     renderDay();
     expect(await main().findByText("deploy-command")).toBeInTheDocument();

@@ -49,12 +49,16 @@ interface DocumentPaneProps {
    * back to a phase as before.
    */
   openTraySignal?: number;
+  /** The slug of the custom document to show first: Relay's link to a FOR YOU
+   *  document names it. The user can click to any other tab as before. */
+  openDoc?: string | null;
 }
 
 export const DocumentPane = memo(function DocumentPane({
   sessionId,
   sessionPhase,
   openTraySignal,
+  openDoc = null,
 }: DocumentPaneProps) {
   const [activePhase, setActivePhase] = useState<Phase>(
     sessionPhase ?? "investigate",
@@ -70,7 +74,13 @@ export const DocumentPane = memo(function DocumentPane({
   // IPAV set does not cover (a task checklist, an issue write-up), and it gets
   // its own tab beside I/P/A/V, named by its slug. Null = a phase (or the
   // Tray) is showing.
-  const [customSlug, setCustomSlug] = useState<string | null>(null);
+  const [customSlug, setCustomSlug] = useState<string | null>(openDoc);
+  useEffect(() => {
+    if (openDoc) {
+      setCustomSlug(openDoc);
+      setShowTray(false);
+    }
+  }, [openDoc]);
   // The parent's "open the tray" signal (the HaltBanner pointer).
   useEffect(() => {
     if (openTraySignal) {

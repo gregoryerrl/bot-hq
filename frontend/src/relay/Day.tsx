@@ -7,14 +7,13 @@ import type { ActionItemView, ActionItemsPageView, LastUserActivityView, Session
 import { formatTimestamp } from "../lib/time";
 import { KIND_LABEL, cardKind, gateQuestion } from "./cards";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
-import { RELAY_BASE, relaySessionPath } from "./shellSetting";
+import { docPreview } from "./plainLine";
+import { RELAY_BASE, relayDocPath } from "./shellSetting";
 import { useControllers, useNeeds } from "./useRelayData";
 
 /** The spans Day offers beside "since your last words", in hours. */
 export const DAY_SPANS = [1, 4, 12, 24] as const;
 type Span = "words" | (typeof DAY_SPANS)[number];
-
-const sessionPath = relaySessionPath;
 
 /**
  * How far back Day's journal goes. "Since your last words" is the instant of
@@ -156,12 +155,12 @@ function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) =>
       <ul className="rl-foryou">
         {items.map((d) => (
           <li key={d.id}>
-            <Link to={sessionPath(d.session_id)} className="rl-arow" data-rl-item>
+            <Link to={relayDocPath(d.session_id, d.slug)} className="rl-arow" data-rl-item>
               <span className="rl-atitle">{d.slug}</span>
-              <span className="rl-anote">
+              <span className="rl-preview">{docPreview(d.first_line)}</span>
+              <small>
                 {d.title} · {formatTimestamp(d.updated_at)}
-              </span>
-              {d.first_line && <span className="rl-anote">{d.first_line}</span>}
+              </small>
             </Link>
             <button
               type="button"

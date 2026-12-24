@@ -12,6 +12,7 @@ import { haltStanding, haltWords, openCards } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 import type { Card } from "./cards";
 import type { Move, WorkItem } from "./model";
+import { plainLine } from "./plainLine";
 
 export type Counts = Record<Move, number>;
 
@@ -37,8 +38,6 @@ export interface Station {
   counts: Counts;
 }
 
-const firstLine = (s: string) => s.split("\n").find((l) => l.trim())?.trim() ?? "";
-
 /** Is a temporary halt still ahead of its wake? */
 export const wakesLater = (h: Pick<OpenSessionHalt, "wake_at">, now: number) =>
   !!h.wake_at && parseUtcMs(h.wake_at) > now;
@@ -62,17 +61,17 @@ export function stationLine(
   now: number,
   openCards = 0,
 ): { state: StationState; line: string } {
-  const said = lastMessage ? firstLine(lastMessage) : "";
+  const said = lastMessage ? plainLine(lastMessage) : "";
   const cards = openCards > 0 ? `${openCards} open card${openCards === 1 ? "" : "s"}` : null;
   const line = (...parts: (string | null)[]) => [cards, ...parts].filter(Boolean).join(" · ");
   const waking = !!halt && wakesLater(halt, now);
   const halted = !halt
     ? null
     : waking
-      ? `Halted · ${wakesLabel(halt.wake_at!, now)} — ${firstLine(halt.reason)}`
+      ? `Halted · ${wakesLabel(halt.wake_at!, now)} — ${plainLine(halt.reason)}`
       : halt.at_rest
         ? `At rest since ${clockLabel(halt.declared_at, now)}${said ? ` — ${said}` : ""}`
-        : `Halted — ${firstLine(halt.reason)}`;
+        : `Halted — ${plainLine(halt.reason)}`;
   if (paused) return { state: "paused", line: line("Paused", halted) };
   if (halt) return { state: waking ? "waking" : halt.at_rest ? "resting" : "halted", line: line(halted) };
   return { state: "open", line: line(said || (cards ? null : "nothing said yet")) };

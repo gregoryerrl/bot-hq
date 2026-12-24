@@ -15,6 +15,7 @@ import type { NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
 import { askingWords, hasSession, sightWords, tasksByStatus, type TaskGroup } from "../lib/nativeTasks";
 import { haltStanding, openCards, standingWords, usersMove } from "../lib/standing";
+import { plainLine } from "./plainLine";
 
 /** Whose move an item is. */
 export type Move = "yours" | "watching" | "parked";
@@ -87,8 +88,6 @@ export interface WorkItem {
   cards: number;
 }
 
-const firstLine = (s: string) => s.split("\n").find((l) => l.trim())?.trim() ?? "";
-
 /** A session's move: what waits on the user (`lib/standing.ts`: a card
  *  wherever it is, or a halt that is theirs), then a Pause, then a halt that
  *  is its Driver's or wakes by itself, then its latest line. */
@@ -111,7 +110,7 @@ export function sessionMember(
   if (halted) return { ...base, cards, halted, move: "parked", reason: standingWords(needs, false, now) };
   // The line alone: `last_author` is a participant slug, which rc3 D10 keeps
   // off the screen (the classic tile maps it through the roster).
-  const said = s.last_message ? firstLine(s.last_message) : "";
+  const said = s.last_message ? plainLine(s.last_message) : "";
   const reason = said || "nothing said yet";
   return { ...base, cards, halted, move: "watching", reason };
 }
@@ -139,7 +138,7 @@ export function taskMember(project: string, t: TaskView): Member {
   }
   if (t.hold) return { ...base, move: "parked", reason: "held" };
   const seen = t.run ? sightWords(t.run).label : "Not known";
-  const line = t.run?.last_line ? firstLine(t.run.last_line) : "";
+  const line = t.run?.last_line ? plainLine(t.run.last_line) : "";
   if (!runIsLive(t.run)) return { ...base, move: "parked", reason: line ? `${seen} · ${line}` : seen };
   return { ...base, move: "watching", reason: line || seen };
 }
