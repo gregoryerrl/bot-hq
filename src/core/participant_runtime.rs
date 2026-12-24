@@ -460,6 +460,9 @@ impl AppState {
                 retired = true;
                 old.control.retire_and_wait(Duration::from_secs(30)).await.map_err(anyhow::Error::msg)?;
                 context.activity.set_busy_slug(&old.participant.slug, false);
+                // The retired pump stops at its lease, before the line that
+                // clears what its process ran in the background.
+                context.activity.set_background(&old.participant.slug, None);
             }
             self.check_change_owner(&row.session_id, run, context).await?;
             let prepared = self.storage.prepare_participant_change(&row.session_id, &row.id).await?;

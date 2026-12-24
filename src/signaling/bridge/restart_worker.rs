@@ -49,7 +49,12 @@ impl QuietWait {
         if go || self.next_line.is_none_or(|at| Instant::now() >= at) {
             let line = bridge.restart_wait_line(db, actor, &quiet, awaited.ok().as_deref()).await;
             if line != self.said {
-                let _ = record.try_mark("waiting-for-quiet", &line);
+                // Said only once it is in the record: a line the record's lock
+                // refused is tried again at the next look.
+                if let Err(e) = record.try_mark("waiting-for-quiet", &line) {
+                    tracing::warn!(?e, restart = %record.id, "what a restart waits for was not recorded");
+                    return Ok(go);
+                }
                 self.said = line;
             }
             self.next_line = Some(Instant::now() + WAIT_LINE_EVERY);

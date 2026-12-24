@@ -405,6 +405,15 @@ pub(super) fn file_hash(path: &Path) -> Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+/// Holds the milestone lock of `record` until dropped, as another process
+/// would: a `try_mark` fails meanwhile.
+#[cfg(test)]
+pub(crate) fn hold_state_lock(record: &Record) -> File {
+    let guard = private_file(&record.dir.join("state.lock"), true).unwrap();
+    assert!(exclusive(&guard, false).unwrap());
+    guard
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;

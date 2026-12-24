@@ -20,11 +20,20 @@ pub(super) struct Unread {
     pub session: String,
     pub message_id: i64,
     pub sent_at: String,
-    /// What it waits behind, when that is more than the turn in flight.
-    pub behind: Option<String>,
-    /// The restart releases nothing: without a `resume` it stays unread.
-    pub resume_needed: bool,
+    behind: Behind,
     mine: bool,
+}
+
+/// What an unread message waits behind, when that is more than the turn in
+/// flight, and what its sender must do: the restart releases nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Behind {
+    /// Everything that applies, not only what is met first.
+    on: Vec<String>,
+    /// Without a `resume` it stays unread.
+    resume_needed: bool,
+    /// Nothing runs there until a `start`, and a `resume` before it fails.
+    start_needed: bool,
 }
 
 /// A message a restart waits for (`after_delivered`).
@@ -71,16 +80,21 @@ impl Awaited {
 
 impl Unread {
     fn behind_line(&self) -> String {
-        match (&self.behind, self.resume_needed) {
-            (Some(behind), true) => format!(", behind {behind}; it needs a resume"),
-            (Some(behind), false) => format!(", behind {behind}"),
-            (None, _) => String::new(),
+        if self.behind.on.is_empty() {
+            return String::new();
         }
+        let needs = match (self.behind.start_needed, self.behind.resume_needed) {
+            (true, true) => " (it needs a start, then a resume)",
+            (true, false) => " (it needs a start)",
+            (false, true) => " (it needs a resume)",
+            (false, false) => "",
+        };
+        format!(", behind {}{needs}", self.behind.on.join(" and "))
     }
 
     fn shown(&self) -> Value {
         json!({"request_id": self.request_id, "session": self.session, "message_id": self.message_id, "sent_at": self.sent_at,
-            "waits_behind": self.behind, "resume_needed": self.resume_needed})
+            "waits_behind": self.behind.on, "resume_needed": self.behind.resume_needed, "start_needed": self.behind.start_needed})
     }
 }
 
@@ -141,8 +155,8 @@ impl SignalingBridge {
             if !self.called_and_not_dealt(storage, &session, message_id, &text).await? {
                 continue;
             }
-            let (behind, resume_needed) = self.message_waits_behind(storage, &session).await?;
-            unread.push(Unread { request_id, session, message_id, sent_at, behind, resume_needed, mine: source == actor.participant_id });
+            let behind = self.message_waits_behind(storage, &session).await?;
+            unread.push(Unread { request_id, session, message_id, sent_at, behind, mine: source == actor.participant_id });
         }
         Ok(unread)
     }
@@ -172,10 +186,8 @@ impl SignalingBridge {
                 (false, None) => AwaitedState::Delivered,
                 (false, Some((sent_at, text))) => {
                     if self.called_and_not_dealt(storage, &session, message_id, &text).await? {
-                        let (behind, resume_needed) = self.message_waits_behind(storage, &session).await?;
-                        AwaitedState::Unread(Unread {
-                            request_id: request_id.clone(), session: session.clone(), message_id, sent_at, behind, resume_needed, mine: true,
-                        })
+                        let behind = self.message_waits_behind(storage, &session).await?;
+                        AwaitedState::Unread(Unread { request_id: request_id.clone(), session: session.clone(), message_id, sent_at, behind, mine: true })
                     } else {
                         AwaitedState::Delivered
                     }
@@ -195,20 +207,46 @@ impl SignalingBridge {
         Ok(false)
     }
 
-    /// What keeps a new message from being dealt in `session`, and whether
-    /// only a `resume` lifts it.
-    async fn message_waits_behind(&self, storage: &Storage, session: &str) -> Result<(Option<String>, bool)> {
+    /// Everything that keeps a new message from being dealt in `session`,
+    /// whose Pause or halt it is, and what lifts it. A `resume` ends a Pause
+    /// and a halt, but no approval and no meeting. A dormant session wants a
+    /// `start` first, which a stored Pause refuses: there the `resume` starts
+    /// it. A halt with a countdown ends by itself once the session runs.
+    async fn message_waits_behind(&self, storage: &Storage, session: &str) -> Result<Behind> {
         let runtime = self.session_activity.lock().await.get(session).and_then(Weak::upgrade);
-        if runtime.as_ref().is_some_and(|a| a.is_paused()) || storage.pause_of(session).await?.is_some() {
-            return Ok((Some("a Pause".into()), true));
+        let dormant = runtime.is_none();
+        let mut on = Vec::new();
+        let recorded = storage.pause_of(session).await?;
+        let paused = recorded.is_some() || runtime.as_ref().is_some_and(|a| a.is_paused());
+        if paused {
+            on.push(match recorded {
+                Some(p) if p.paused_by == crate::storage::PAUSED_BY_USER => "the user's Pause".into(),
+                Some(p) => match (p.controller_slug, p.controller_session) {
+                    (Some(slug), Some(from)) => format!("the Pause of {slug} of {from}"),
+                    _ => "a controller's Pause".into(),
+                },
+                // Latched, and its record not written yet.
+                None => "a Pause".into(),
+            });
         }
         let halt = storage.session_halt_snapshot(session).await?;
-        Ok(match (halt.map(|h| h.wake_at), runtime) {
-            (Some(Some(wake)), _) => (Some(format!("a halt until {wake}")), false),
-            (Some(None), _) => (Some("a halt".into()), true),
-            (None, None) => (Some("no runtime: the session is dormant".into()), true),
-            (None, Some(_)) => (None, false),
-        })
+        let (halted, timed) = (halt.is_some(), halt.as_ref().is_some_and(|h| h.wake_at.is_some()));
+        if let Some(halt) = halt {
+            let until = halt.wake_at.map(|at| format!(" until {at}")).unwrap_or_default();
+            on.push(format!("a halt declared by {}{until}", halt.by));
+        }
+        match storage.pending_gate_ids(session).await?.len() {
+            0 => {}
+            1 => on.push("an approval that waits for the user".into()),
+            n => on.push(format!("{n} approvals that wait for the user")),
+        }
+        if runtime.is_some_and(|a| a.is_work_held()) {
+            on.push("a meeting".into());
+        }
+        if dormant {
+            on.push("no runtime: the session is dormant".into());
+        }
+        Ok(Behind { on, resume_needed: paused || (halted || dormant) && !timed, start_needed: dormant && !paused })
     }
 
     /// The names beside `quiet_now`'s counts.
@@ -279,7 +317,7 @@ pub(super) fn add_awaited(answer: &mut Value, awaited: &[Awaited]) {
     answer["after_delivered"] = json!(awaited.iter().map(Awaited::shown).collect::<Vec<_>>());
     if awaited.iter().any(Awaited::unread) {
         answer["after_delivered_note"] = json!(
-            "The restart waits until these are read and gives up when max_wait_secs ends first. It releases no halt and no Pause and starts no session: where resume_needed is true, resume the session (start it first when dormant)."
+            "The restart waits until these are read and gives up when max_wait_secs ends first. It releases no halt and no Pause and starts no session: where start_needed is true, start the session; where resume_needed is true, resume it after that. An approval waits for its answer and a meeting for its end; no resume lifts them."
         );
     }
 }

@@ -1885,8 +1885,15 @@ async fn worker_switches_both_connectors_without_restarting_peers_and_receives_n
             .incarnation()
             .id()
             .to_string();
+        // What the replaced process ran in the background ends with it; a
+        // peer's stays.
+        let activity = f.state.sessions.lock().await["s1"].activity.clone();
+        for row in &f.rows[..2] {
+            activity.set_background(&row.slug, Some(crate::core::activity::BackgroundWork::Reported(1)));
+        }
         f.start("switch", f.switch(), services).await;
         assert_eq!(f.done("switch").await.status, "applied");
+        assert_eq!(activity.background().into_iter().map(|(slug, _)| slug).collect::<Vec<_>>(), [f.rows[1].slug.clone()]);
         let mut changed = vec![];
         while let Ok(event) = changes.try_recv() {
             if let crate::signaling::SignalingEvent::ParticipantChanged { session_id, agent, .. } = event {

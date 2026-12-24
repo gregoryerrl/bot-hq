@@ -50,7 +50,7 @@ async fn the_dry_run_names_messages_nobody_they_call_has_read() {
     assert_eq!((quiet["undelivered"]["total"].as_i64(), quiet["undelivered"]["of_other_controllers"].as_i64()), (Some(2), Some(0)));
     let entry = &quiet["undelivered"]["newest"][1];
     assert_eq!((entry["session"].as_str(), entry["resume_needed"].as_bool()), (Some("w"), Some(true)), "{entry}");
-    assert!(entry["waits_behind"].as_str().unwrap().contains("dormant"), "{entry}");
+    assert_eq!((&entry["waits_behind"], entry["start_needed"].as_bool()), (&json!(["no runtime: the session is dormant"]), Some(true)));
 
     // A closed session is never dealt anything.
     h.sql("UPDATE sessions SET closed_at = '2026-12-01T00:00:00Z' WHERE id = 'gone'").await;
@@ -76,19 +76,52 @@ async fn the_dry_run_names_messages_nobody_they_call_has_read() {
     assert_eq!(ids(&quiet), ["w-brief"]);
     assert_eq!(quiet["undelivered"]["of_other_controllers"], 1, "{quiet}");
 
-    // What it waits behind: a halt with a countdown ends by itself, a plain
-    // halt and a Pause do not.
-    let s = &h.f.state.storage;
-    s.declare_session_halt("w", "hands", "waiting for CI").await.unwrap();
-    let behind = |quiet: Value| {
-        let entry = &quiet["undelivered"]["newest"][0];
-        (entry["waits_behind"].as_str().unwrap().to_string(), entry["resume_needed"].as_bool().unwrap())
+    h.f.end().await;
+}
+
+/// What an unread message waits behind is listed whole, says whose Pause or
+/// halt it is, and names the start and the resume it needs.
+#[tokio::test]
+async fn an_unread_message_names_everything_it_waits_behind() {
+    use crate::storage::{PausedBy, QuestionKind};
+    let h = Held::new().await;
+    let (s, bridge) = (&h.f.state.storage, &h.f.state.bridge);
+    h.room("w").await;
+    // (behind, start needed, resume needed)
+    let behind = || async {
+        let entry = h.quiet_now().await["undelivered"]["newest"][0].clone();
+        let on: Vec<String> = serde_json::from_value(entry["waits_behind"].clone()).unwrap();
+        (on, entry["start_needed"].as_bool().unwrap(), entry["resume_needed"].as_bool().unwrap())
     };
-    assert_eq!(behind(h.quiet_now().await), ("a halt".into(), true));
+    let is = |on: &[&str], start: bool, resume: bool| (on.iter().map(|s| s.to_string()).collect::<Vec<_>>(), start, resume);
+    let dormant = "no runtime: the session is dormant";
+
+    // Dormant: a halt's countdown wakes only a session that runs, and a
+    // stored Pause refuses a start, so its resume is what starts it.
+    s.declare_session_halt("w", "hands", "waiting for CI").await.unwrap();
+    assert_eq!(behind().await, is(&["a halt declared by hands", dormant], true, true));
     h.sql("UPDATE sessions SET halt_wake_at = '2026-12-24T09:00:00Z' WHERE id = 'w'").await;
-    assert_eq!(behind(h.quiet_now().await), ("a halt until 2026-12-24T09:00:00Z".into(), false));
-    s.record_pause("w", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
-    assert_eq!(behind(h.quiet_now().await), ("a Pause".into(), true));
+    let timed = "a halt declared by hands until 2026-12-24T09:00:00Z";
+    assert_eq!(behind().await, is(&[timed, dormant], true, false));
+    s.record_pause("w", &PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    assert_eq!(behind().await, is(&["the user's Pause", timed, dormant], false, true));
+    s.clear_pause("w").await.unwrap();
+    s.record_pause("w", &PausedBy::Controller { session: "driver".into(), slug: "hands".into() }, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    assert_eq!(behind().await.0[0], "the Pause of hands of driver");
+    s.clear_pause("w").await.unwrap();
+
+    // Running: an approval and a meeting hold a message as well, and neither
+    // a start nor a resume lifts them.
+    let awaiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let runtime = crate::core::ActivityTracker::new("w", awaiting, bridge.clone(), vec!["hands".into(), "eyes".into()]);
+    bridge.register_session_activity("w".into(), Arc::downgrade(&runtime)).await;
+    assert_eq!(behind().await, is(&[timed], false, false));
+    s.clear_session_halt("w").await.unwrap();
+    assert_eq!(behind().await, is(&[], false, false), "only the next turn");
+    let options = ["Approve".to_string(), "Reject".to_string()];
+    s.insert_tray_entry("w", "gate-w", "hands", QuestionKind::Approval, "Run it?", Some(&options), None, Some("gh pr view")).await.unwrap();
+    runtime.set_work_hold(true);
+    assert_eq!(behind().await, is(&["an approval that waits for the user", "a meeting"], false, false));
     h.f.end().await;
 }
 
@@ -128,7 +161,7 @@ async fn the_record_says_what_the_restart_waits_on_and_cuts() {
     assert_eq!(
         line().await,
         "quiet; the stop cuts what hands of s1 runs in the background (1); \
-         your message w-brief to w is unread, behind no runtime: the session is dormant; it needs a resume"
+         your message w-brief to w is unread, behind no runtime: the session is dormant (it needs a start, then a resume)"
     );
     activity.set_busy_slug("hands", true);
     assert!(line().await.starts_with("waits on s1: a participant is working; the stop cuts"));
@@ -173,6 +206,11 @@ async fn a_restart_waits_for_the_messages_it_names() {
     let after = ["w-brief".to_string(), "gone-brief".to_string()];
     let mut wait = QuietWait::default();
     h.sql("UPDATE sessions SET closed_at = '2026-12-01T00:00:00Z' WHERE id = 'gone'").await;
+    // A line the record could not take is not said yet: the next look, below,
+    // writes it.
+    let lock = crate::restart::record::hold_state_lock(&record);
+    assert!(!wait.look(bridge, s, &actor, &after, &record).await.unwrap());
+    drop(lock);
     for _ in 0..3 {
         assert!(!wait.look(bridge, s, &actor, &after, &record).await.unwrap());
     }
@@ -182,7 +220,7 @@ async fn a_restart_waits_for_the_messages_it_names() {
     };
     let steps = waiting();
     assert_eq!(steps.len(), 1, "one line, not one per look: {steps:?}");
-    for said in ["waits for your message w-brief to be read in w", "it needs a resume", "gone was closed before your message gone-brief was read"] {
+    for said in ["waits for your message w-brief to be read in w", "it needs a start, then a resume", "gone was closed before your message gone-brief was read"] {
         assert!(steps[0].detail.contains(said), "{steps:?}");
     }
     assert!(wait.line_now(bridge, s, &actor, &after).await.contains("w-brief"), "giving up names it");
