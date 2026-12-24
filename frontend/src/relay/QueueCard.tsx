@@ -35,9 +35,17 @@ const AIMED_PX = 10;
  * turned. A click that opens a card leaves the mouse over it, often on an
  * answer nobody aimed at. (A browser also reports a move when only the page
  * under the mouse changed, so the distance counts, not the event.)
+ *
+ * `beside` names what stands around the card: when it changes, the card can
+ * have moved under a mouse that has not, and the wait starts again.
  */
-function useUnaimed(): boolean {
+function useUnaimed(beside: string): boolean {
   const [unaimed, setUnaimed] = useState(true);
+  const [stood, setStood] = useState(beside);
+  if (stood !== beside) {
+    setStood(beside);
+    setUnaimed(true);
+  }
   useEffect(() => {
     if (!unaimed) return;
     let from: { x: number; y: number } | null = null;
@@ -58,7 +66,7 @@ function useUnaimed(): boolean {
       window.removeEventListener("mousemove", moved);
       window.removeEventListener("wheel", turned);
     };
-  }, [unaimed]);
+  }, [unaimed, beside]);
   return unaimed;
 }
 
@@ -81,6 +89,7 @@ export function QueueCard({
   onAnswered,
   linkSession = true,
   onViewFile,
+  beside = "",
 }: {
   card: Card;
   sessionTitle: string;
@@ -91,6 +100,8 @@ export function QueueCard({
   /** Opens a file the command names (`--body-file …`) so its body is read
    *  before Approve — the classic gate's viewer (`ApprovalGate`). */
   onViewFile?: (path: string) => void;
+  /** What stands around the card and can move it when it changes. */
+  beside?: string;
 }) {
   const queryClient = useQueryClient();
   const { labels } = useParticipantLabels(card.session_id);
@@ -102,7 +113,7 @@ export function QueueCard({
   const locked = gate && approveLocked(card);
   const review = gate ? reviewWords(card) : null;
 
-  const unaimed = useUnaimed();
+  const unaimed = useUnaimed(beside);
   const [busy, setBusy] = useState<string | null>(null);
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);

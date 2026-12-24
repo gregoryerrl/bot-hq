@@ -16,7 +16,7 @@ import { HealthDot } from "../components/HealthDot";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { MeetingDialog } from "../components/MeetingDialog";
 import { ScheduledRuns } from "../components/ScheduledRuns";
-import { WorkHoldBanner } from "../components/WorkHoldBanner";
+import { WorkHoldBanner, type MeetingHoldView } from "../components/WorkHoldBanner";
 import { type Phase } from "../components/PhasePill";
 import { SessionPolicyPanel } from "../app/SessionPolicyPanel";
 import { PHASE_NAMES } from "../lib/phase";
@@ -54,7 +54,20 @@ const asPhase = (raw: string | null | undefined): Phase | null => {
  * until the user picks another, and a row for each other one under it. So no
  * card moves up into the place of one that was just answered.
  */
-function OpenCards({ cards, title, onViewFile }: { cards: Card[]; title: string; onViewFile: (path: string) => void }) {
+function OpenCards({
+  cards,
+  title,
+  onViewFile,
+  beside,
+  onPick,
+}: {
+  cards: Card[];
+  title: string;
+  onViewFile: (path: string) => void;
+  beside: string;
+  /** Told which card the user opened: the approval under it can move. */
+  onPick: (choiceId: string) => void;
+}) {
   const [openId, setOpenId] = useState(cards[0]!.choice_id);
   const [settled, setSettled] = useState<Record<string, Outcome>>({});
   const box = useRef<HTMLDivElement>(null);
@@ -84,6 +97,7 @@ function OpenCards({ cards, title, onViewFile }: { cards: Card[]; title: string;
           onAnswered={(id, how) => setSettled((s) => ({ ...s, [id]: how }))}
           linkSession={false}
           onViewFile={onViewFile}
+          beside={beside}
         />
       ) : (
         <CardAfter ref={after} outcome={outcome} />
@@ -98,6 +112,7 @@ function OpenCards({ cards, title, onViewFile }: { cards: Card[]; title: string;
             onClick={() => {
               picked.current = true;
               setOpenId(c.choice_id);
+              onPick(c.choice_id);
             }}
           />
         ))}
@@ -177,6 +192,17 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
     () => queueOrder((trayRows as unknown as Card[]).filter((r) => r.status === "pending" && isTrayItem(r))),
     [trayRows],
   );
+  // What stands under the chat grows upward, so whatever comes or goes there
+  // moves the open cards: rows of the tray, the halt, a work hold's banner, or
+  // another card opened. Each makes them wait for the mouse again.
+  const [pickedCard, setPickedCard] = useState("");
+  const { data: hold } = useTauriQuery<MeetingHoldView>("meeting_hold_get", { sessionId });
+  const beside = [
+    pickedCard,
+    halt?.declared_at,
+    hold?.hold?.active,
+    ...trayRows.filter((r) => r.status === "pending" || r.scheduled).map((r) => r.choice_id),
+  ].join(" ");
   const slugOf = (key: string) => (Object.hasOwn(slugs, key) ? slugs[key]! : key);
   const busySlugs = new Set(
     Object.entries(busy ?? {})
@@ -388,9 +414,11 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
                   await queryClient.invalidateQueries({ queryKey: ["list_session_tray", { sessionId }] });
                 }}
               />
-              {/* What the user answers first: a halt that comes moves no card. */}
+              {/* What the user answers stands first, the halt under it. */}
               <div className="rl-sesswaits">
-                {otherCards.length > 0 && <OpenCards cards={otherCards} title={title} onViewFile={onViewFile} />}
+                {otherCards.length > 0 && (
+                  <OpenCards cards={otherCards} title={title} onViewFile={onViewFile} beside={beside} onPick={setPickedCard} />
+                )}
                 <HaltBanner
                   halt={halt}
                   // This read can answer before the list the standing rests on.
@@ -436,6 +464,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
                     onAnswered={() => {}}
                     linkSession={false}
                     onViewFile={onViewFile}
+                    beside={beside}
                   />
                 </div>
               ) : (

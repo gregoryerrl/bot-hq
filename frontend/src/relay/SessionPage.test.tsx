@@ -257,6 +257,28 @@ describe("Relay's session page", () => {
     expect(screen.queryByText("Sent.")).toBeNull();
   });
 
+  it("takes no click of a mouse that has not moved since what stands beside the card changed", async () => {
+    rows = [tray("c-q", "choice", "Which slice next?"), tray("c-a", "approval", "Push the branch?")];
+    renderPage();
+    const question = await screen.findByRole("region", { name: /^Question from/ });
+    const approval = await screen.findByRole("region", { name: /^Approval from/ });
+    fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 700 });
+    // The approval goes; the question comes down to where Approve was.
+    rows = rows.slice(0, 1);
+    fireEvent.click(within(approval).getByRole("button", { name: /^Approve/ }), { detail: 1 });
+    await waitFor(() => expect(screen.queryByRole("region", { name: /^Approval from/ })).toBeNull());
+    expect(calls("resolve_choice")).toHaveLength(1);
+    const yes = within(question).getByRole("button", { name: /Yes/ });
+    fireEvent.click(yes, { detail: 1 });
+    fireEvent.mouseMove(window, { clientX: 303, clientY: 702 });
+    fireEvent.click(yes, { detail: 1 });
+    expect(calls("send_user_response")).toHaveLength(0);
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 730 });
+    fireEvent.click(yes, { detail: 1 });
+    await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+  });
+
   it("a closed session keeps its record, offers the classic Reopen and no composer or controls", async () => {
     closedAt = "2026-12-21T12:00:00Z";
     renderPage();
