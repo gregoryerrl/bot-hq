@@ -279,6 +279,8 @@ fn error_notice(err: &Value, login_command: &str) -> Option<String> {
     let info = err["codexErrorInfo"].as_str().unwrap_or("");
     Some(match info {
         "usageLimitExceeded" => {
+            // Codex writes a typographic apostrophe; the detector a plain one.
+            let message = message.replacen('\u{2019}', "'", 1);
             if message.starts_with("You've hit your") {
                 message
             } else {
@@ -564,6 +566,8 @@ mod tests {
         let mut t = Translator::new("gpt-6-astra", "CODEX_HOME='/Users/me/.codex-bot-hq' codex login");
         let limit = t.translate(&note("turn/completed", json!({"turn": {"id": "y", "status": "failed", "error": {"message": "You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Oct 9th, 2026 11:19 PM.", "codexErrorInfo": "usageLimitExceeded"}}})));
         assert!(matches!(&limit[..], [AgentEvent::Notice(n), AgentEvent::TurnComplete { is_error: true, api_error_status: None, .. }] if n.starts_with("You've hit your usage limit")));
+        let curly = t.translate(&note("turn/completed", json!({"turn": {"status": "failed", "error": {"message": "You\u{2019}ve hit your usage limit. Try again at 11:19 PM.", "codexErrorInfo": "usageLimitExceeded"}}})));
+        assert!(matches!(&curly[..], [AgentEvent::Notice(n), ..] if n == "You've hit your usage limit. Try again at 11:19 PM."), "said once: {curly:?}");
         let limit2 = t.translate(&note("turn/completed", json!({"turn": {"status": "failed", "error": {"message": "Usage exhausted", "codexErrorInfo": "usageLimitExceeded"}}})));
         assert!(matches!(&limit2[..], [AgentEvent::Notice(n), ..] if n.starts_with("You've hit your usage limit. Usage exhausted")));
         let rate = t.translate(&note("turn/completed", json!({"turn": {"status": "failed", "error": {"message": "slow down", "codexErrorInfo": "rateLimitExceeded"}}})));

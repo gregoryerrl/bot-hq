@@ -1019,10 +1019,11 @@ fn limit_fallback(line: &str) -> Option<chrono::Duration> {
     }
 }
 
-/// The reset instant a claude.ai limit line names, or `None` when it names
-/// none or the line is not readable.
+/// The reset instant a provider's limit line names, or `None` when it names
+/// none or the line is not readable: Claude Code's `resets …`, else Codex's
+/// `try again at …` ([`codex_reset`]).
 ///
-/// The CLI prints the reset as a WALL-CLOCK time in the machine's own zone —
+/// Claude Code prints the reset as a WALL-CLOCK time in the machine's own zone —
 /// `resets 8pm (Asia/Manila)`, `resets 6:10am (Asia/Manila)`, `resets Oct 5 at
 /// 2pm (Asia/Manila)` (all four shapes measured 2026-10-01..05) — with no
 /// year and no date for the 5-hour window. It is read against `host_zone`,
@@ -1037,7 +1038,8 @@ pub(crate) fn parse_reset_time(
 ) -> Option<chrono::DateTime<chrono::Utc>> {
     use chrono::{Datelike, TimeZone};
     let lower = line.to_lowercase();
-    let rest = &lower[lower.find("resets ")? + "resets ".len()..];
+    let Some(at) = lower.find("resets ") else { return codex_reset(&lower, now_local) };
+    let rest = &lower[at + "resets ".len()..];
     let (body, zone) = match rest.find('(') {
         Some(open) => {
             let close = rest[open..].find(')')? + open;
@@ -1061,21 +1063,7 @@ pub(crate) fn parse_reset_time(
     let local = match date {
         Some(date) => {
             let (mon, day) = date.split_once(' ')?;
-            let month = match &mon[..mon.len().min(3)] {
-                "jan" => 1,
-                "feb" => 2,
-                "mar" => 3,
-                "apr" => 4,
-                "may" => 5,
-                "jun" => 6,
-                "jul" => 7,
-                "aug" => 8,
-                "sep" => 9,
-                "oct" => 10,
-                "nov" => 11,
-                "dec" => 12,
-                _ => return None,
-            };
+            let month = month_number(mon)?;
             let day: u32 = day.trim().parse().ok()?;
             let this_year = candidate(now_local.year(), month, day)?;
             if this_year >= now_local {
@@ -1095,6 +1083,36 @@ pub(crate) fn parse_reset_time(
         }
     };
     Some(local.with_timezone(&chrono::Utc))
+}
+
+/// Codex's form, lower-cased: `… try again at 11:19 pm.` for a reset today,
+/// `… try again at oct 9th, 2026 11:19 pm.` for any other day (the two formats
+/// its CLI carries, 2026-12), in the machine's own zone. Its day is certain, so
+/// nothing is rolled forward: a time already past today has passed.
+fn codex_reset(lower: &str, now_local: chrono::DateTime<chrono::Local>) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::TimeZone;
+    const SAYS: &str = "try again at ";
+    let rest = &lower[lower.find(SAYS)? + SAYS.len()..];
+    let end = [" am", " pm"].iter().filter_map(|half| rest.find(half)).min()? + " am".len();
+    let words: Vec<&str> = rest[..end].split_whitespace().collect();
+    let (date, clock) = match words[..] {
+        [time, half] => (now_local.date_naive(), format!("{time}{half}")),
+        [month, day, year, time, half] => {
+            let day = day.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+            let date = chrono::NaiveDate::from_ymd_opt(year.parse().ok()?, month_number(month)?, day)?;
+            (date, format!("{time}{half}"))
+        }
+        _ => return None,
+    };
+    let (hour, minute) = parse_clock(&clock)?;
+    let local = chrono::Local.from_local_datetime(&date.and_hms_opt(hour, minute, 0)?).single()?;
+    Some(local.with_timezone(&chrono::Utc))
+}
+
+/// `oct` or `october` → 10.
+fn month_number(name: &str) -> Option<u32> {
+    const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    MONTHS.iter().position(|m| name.starts_with(m)).map(|i| i as u32 + 1)
 }
 
 /// `8pm` → (20, 0); `6:10am` → (6, 10); `12am` → (0, 0); `12pm` → (12, 0).
@@ -1162,8 +1180,8 @@ pub(crate) enum LimitResume {
 }
 
 /// The decision, pure: only the CLI's own line (`from_notice`) whose reset
-/// [`parse_reset_time`] reads in the host zone, at a plausible distance for
-/// its shape; never a guessed window.
+/// [`parse_reset_time`] reads in the host zone, still ahead and at a plausible
+/// distance for its shape; never a guessed window.
 pub(crate) fn limit_resume(
     line: &str,
     from_notice: bool,
@@ -1178,13 +1196,17 @@ pub(crate) fn limit_resume(
     let Some(reset) = parse_reset_time(line, now_local, zone) else {
         return LimitResume::Unknown;
     };
+    // A clock-only `resets …` is the one shape whose day was guessed; Codex's
+    // names its day, either way it prints it.
     let lower = line.to_lowercase();
-    let dated = lower.find("resets ").is_some_and(|at| {
+    let clock_only = lower.find("resets ").is_some_and(|at| {
         let rest = &lower[at..];
-        rest[..rest.find('(').unwrap_or(rest.len())].contains(" at ")
+        !rest[..rest.find('(').unwrap_or(rest.len())].contains(" at ")
     });
-    let horizon = if dated { DATED_RESET_HORIZON } else { CLOCK_RESET_HORIZON };
-    if reset - now_local.with_timezone(&chrono::Utc) > horizon {
+    let horizon = if clock_only { CLOCK_RESET_HORIZON } else { DATED_RESET_HORIZON };
+    let ahead = reset - now_local.with_timezone(&chrono::Utc);
+    // The line drops the seconds: a reset within its own minute is still ahead.
+    if ahead > horizon || ahead <= -chrono::Duration::minutes(1) {
         return LimitResume::Unknown;
     }
     if resumes_so_far >= LIMIT_RESUMES_MAX {
@@ -7766,6 +7788,47 @@ mod tests {
         );
         assert_eq!(limit_resume(&weekly("Dec 4 at 2pm"), true, now, &zone, 0, margin), LimitResume::Unknown);
         assert_eq!(limit_resume(&weekly("Dec 5 at 9am"), true, now, &zone, 0, margin), LimitResume::Unknown);
+    }
+
+    /// Codex's limit line names its reset as `try again at …`: today's as a
+    /// clock time, any other day's with its date and year.
+    #[test]
+    fn a_codex_limit_line_names_its_reset() {
+        use chrono::TimeZone;
+        let zone = host_zone();
+        let margin = chrono::Duration::seconds(60);
+        let local = |y: i32, mo: u32, d: u32, h: u32, mi: u32| {
+            chrono::Local.with_ymd_and_hms(y, mo, d, h, mi, 0).single().unwrap().with_timezone(&chrono::Utc)
+        };
+        let now = local(2026, 12, 30, 10, 0).with_timezone(&chrono::Local);
+        let line = |tail: &str| format!("You've hit your usage limit. Visit https://example.com/usage to purchase more credits or {tail}");
+        let resumes = |reset| LimitResume::Resume { reset, wake_at: reset + margin, n: 1 };
+        for (tail, reset) in [
+            ("try again at 11:19 PM.", local(2026, 12, 30, 23, 19)),
+            ("try again at 10:05 AM.", local(2026, 12, 30, 10, 5)),
+            ("try again at Dec 31st, 2026 12:07 AM.", local(2026, 12, 31, 0, 7)),
+            ("try again at Jan 2nd, 2027 2:00 PM.", local(2027, 1, 2, 14, 0)),
+        ] {
+            assert_eq!(detect_cli_limit_notice(&line(tail)).as_deref(), Some(line(tail).as_str()));
+            assert_eq!(parse_reset_time(&line(tail), now, &zone), Some(reset), "{tail}");
+            assert_eq!(limit_resume(&line(tail), true, now, &zone, 0, margin), resumes(reset), "{tail}");
+            assert_eq!(limit_resume(&line(tail), false, now, &zone, 0, margin), LimitResume::Unknown, "prose: {tail}");
+        }
+        assert_eq!(
+            parse_reset_time("You've hit your usage limit. Try again at 11:19 PM.", now, &zone),
+            Some(local(2026, 12, 30, 23, 19)),
+            "the other wording"
+        );
+        // Within the minute it names, a reset is still ahead; after it, or
+        // further than a week's window, nothing is armed.
+        let seconds_in = now + chrono::Duration::seconds(40);
+        assert_eq!(limit_resume(&line("try again at 10:00 AM."), true, seconds_in, &zone, 0, margin), resumes(local(2026, 12, 30, 10, 0)));
+        for tail in ["try again at 9:58 AM.", "try again at Dec 29th, 2026 11:00 AM.", "try again at Jan 20th, 2027 2:00 PM."] {
+            assert_eq!(limit_resume(&line(tail), true, now, &zone, 0, margin), LimitResume::Unknown, "{tail}");
+        }
+        for unreadable in ["try again later.", "try again at noon.", "try again at 25:00 PM.", "try again at Foo 3rd, 2026 1:00 PM.", "try again at Feb 31st, 2027 1:00 PM."] {
+            assert_eq!(parse_reset_time(&line(unreadable), now, &zone), None, "{unreadable}");
+        }
     }
 
     /// B4: the CLI's `apiKeySource` on `init` is the billing proof. A

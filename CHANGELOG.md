@@ -15,6 +15,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a tile says what is needed, and an answered card says what it was.** On the Desk a tile shows the card's question or the first line of the halt's reason instead of "halted — your move", and long titles stop at two lines. The Queue's list shows two lines of each question. On its Answered side every row shows the command that was asked about, links to its session, names the Driver that answered by its session's title, and always has a time; the key hint shows only where a card can be answered.
 
+**A Codex agent stopped by its usage limit comes back by itself.** bot-hq now reads the reset time in Codex's message ("try again at …"), as it already did in Claude Code's. The agent is resumed a minute after that time, at most three times in a row, and the session's halt says when; before, it waited for your message, and Settings showed a limit "until" five hours later whatever the real time was. A message without a time, or with one more than eight days ahead, still waits for you.
+
 **Settings and the session lists say what holds now.** The Interface tab marks the interface in use, in either one. A usage limit whose reset has passed is no longer listed under Models. A session's id is shown whole, so two sessions no longer look the same in Archive. The New session dialog names both the claude and the codex CLI, and Notifications says where the window shows what waits on you, and that your system can still block a notification bot-hq sends.
 
 **Relay: Agents no longer lists every finished task.** A project's done and dropped tasks are one row with their count; click it to see them.
