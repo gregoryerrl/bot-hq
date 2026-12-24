@@ -1106,6 +1106,30 @@ async fn call_tool(
                  nothing further is needed from you, and the user was not interrupted."
             )))
         }
+        "read_feedback" => {
+            // Scoped as `resolve_feedback` is: to a session on bot-hq itself.
+            let number = |key: &str| match args.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v.as_i64().filter(|n| *n >= 0).map(Some).ok_or_else(|| {
+                    JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{key} must be a whole number, 0 or more (got {v})"))
+                }),
+            };
+            let (before_id, offset) = (number("before_id")?, number("offset_bytes")?);
+            let status = arg_opt_str(&args, "status");
+            let one = args.get("id").is_some_and(|id| !id.is_null());
+            if (one && (status.is_some() || before_id.is_some())) || (!one && offset.is_some()) {
+                return Err(JsonRpcError::new(
+                    JsonRpcError::INVALID_PARAMS,
+                    "read one row with id and offset_bytes, or list rows with status and before_id",
+                ));
+            }
+            let read = if one {
+                bridge.read_feedback_row(&caller.session_id, arg_feedback_id(&args)?, offset.unwrap_or(0) as usize).await
+            } else {
+                bridge.read_feedback_list(&caller.session_id, status.as_deref(), before_id).await
+            };
+            Ok(result_json(&read.map_err(internal_err_no_prefix)?, "{}"))
+        }
         "resolve_feedback" => {
             // Not capability-gated, like `file_feedback` — the bridge scopes
             // it to a session on the bot-hq project instead, and records who
@@ -3770,6 +3794,31 @@ mod tests {
         assert_eq!(row.status, "done");
         assert_eq!(row.resolution.as_deref(), Some("shipped in abc1234"));
         assert_eq!(row.resolved_by.as_deref(), Some("eyes \u{b7} s1"));
+    }
+
+    /// `read_feedback` through `dispatch`: the reviewer's call too; the list
+    /// and one row are two forms that do not mix.
+    #[tokio::test]
+    async fn read_feedback_lists_or_reads_one_row_through_dispatch() {
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", None).await.unwrap();
+        bridge.register_session("s1".into(), Some("bot-hq".into())).await;
+        let id = storage.insert_feedback("s1", None, "eyes", "issue", "a title", "the body").await.unwrap();
+        let read = |args: Value| {
+            let bridge = bridge.clone();
+            async move {
+                let reply = dispatch(req("tools/call", json!({"name": "read_feedback", "arguments": args}), 1), &eyes_caller(), &bridge).await?;
+                let reply = serde_json::to_value(reply.unwrap()).unwrap();
+                Ok::<Value, JsonRpcError>(serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap())
+            }
+        };
+        assert_eq!(read(json!({})).await.unwrap()["rows"][0]["title"], "a title");
+        assert_eq!(read(json!({"id": format!("#{id}")})).await.unwrap()["body"], "a title\n\nthe body");
+        for mixed in [json!({"id": id, "status": "open"}), json!({"id": id, "before_id": 9}), json!({"offset_bytes": 0}), json!({"before_id": -1}), json!({"before_id": "x"})] {
+            assert_eq!(read(mixed.clone()).await.unwrap_err().code, JsonRpcError::INVALID_PARAMS, "{mixed}");
+        }
     }
 
     #[tokio::test]

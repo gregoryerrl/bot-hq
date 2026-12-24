@@ -46,33 +46,42 @@ impl Storage {
         Ok(res.last_insert_rowid())
     }
 
-    /// Feedback rows, newest first. `status = None` returns every row. No
-    /// window reads it since the Settings Feedback tab was removed (2026-12);
-    /// the tests read the queue through it.
+    /// Feedback rows below `before_id`, newest first, at most `limit`.
+    /// `status = None` takes every row. As stored: `read_feedback` cleans what
+    /// it shows.
+    pub async fn feedback_page(&self, status: Option<&str>, before_id: Option<i64>, limit: i64) -> Result<Vec<AgentFeedback>> {
+        sqlx::query_as::<_, AgentFeedback>(
+            "SELECT id, session_id, project, agent, kind, title, body, status, \
+                    created_at, updated_at, resolution, resolved_by \
+             FROM agent_feedback WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR id < ?2) \
+             ORDER BY id DESC LIMIT ?3",
+        )
+        .bind(status)
+        .bind(before_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .context("listing agent feedback")
+    }
+
+    pub async fn feedback_row(&self, id: i64) -> Result<Option<AgentFeedback>> {
+        let row = self.feedback_page(None, id.checked_add(1), 1).await?.pop();
+        Ok(row.filter(|row| row.id == id))
+    }
+
+    /// How many rows there are, of `status` or in all.
+    pub async fn feedback_count(&self, status: Option<&str>) -> Result<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM agent_feedback WHERE ?1 IS NULL OR status = ?1")
+            .bind(status)
+            .fetch_one(&self.pool)
+            .await
+            .context("counting agent feedback")
+    }
+
+    /// Every row of `status` (all when `None`), newest first: the tests' read.
+    #[cfg(test)]
     pub async fn list_feedback(&self, status: Option<&str>) -> Result<Vec<AgentFeedback>> {
-        let rows = match status {
-            Some(s) => {
-                sqlx::query_as::<_, AgentFeedback>(
-                    "SELECT id, session_id, project, agent, kind, title, body, status, \
-                            created_at, updated_at, resolution, resolved_by \
-                     FROM agent_feedback WHERE status = ? ORDER BY id DESC",
-                )
-                .bind(s)
-                .fetch_all(&self.pool)
-                .await
-            }
-            None => {
-                sqlx::query_as::<_, AgentFeedback>(
-                    "SELECT id, session_id, project, agent, kind, title, body, status, \
-                            created_at, updated_at, resolution, resolved_by \
-                     FROM agent_feedback ORDER BY id DESC",
-                )
-                .fetch_all(&self.pool)
-                .await
-            }
-        }
-        .context("listing agent feedback")?;
-        Ok(rows)
+        self.feedback_page(status, None, -1).await
     }
 
     /// Close a row with the reason in words — the commit that fixed it, or the
@@ -101,18 +110,6 @@ impl Storage {
         .await
         .with_context(|| format!("resolving feedback {id} as {status}"))?;
         Ok(res.rows_affected())
-    }
-
-    /// How many rows are still open. Test-only since round 7 (2026-08-17): no
-    /// production caller (no badge reads it) — kept as a test seam, not shipped.
-    #[cfg(test)]
-    pub async fn open_feedback_count(&self) -> Result<i64> {
-        let (n,): (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM agent_feedback WHERE status = 'open'")
-                .fetch_one(&self.pool)
-                .await
-                .context("counting open feedback")?;
-        Ok(n)
     }
 }
 
@@ -171,10 +168,10 @@ mod tests {
             .insert_feedback("s1", None, "eyes", "idea", "batch approvals", "…")
             .await
             .unwrap();
-        assert_eq!(s.open_feedback_count().await.unwrap(), 1);
+        assert_eq!(s.feedback_count(Some("open")).await.unwrap(), 1);
 
         assert_eq!(s.resolve_feedback(id, "done", "shipped in abc1234", "hands · s1").await.unwrap(), 1);
-        assert_eq!(s.open_feedback_count().await.unwrap(), 0);
+        assert_eq!(s.feedback_count(Some("open")).await.unwrap(), 0);
         assert!(s.list_feedback(Some("open")).await.unwrap().is_empty());
         assert_eq!(s.list_feedback(Some("done")).await.unwrap().len(), 1);
     }

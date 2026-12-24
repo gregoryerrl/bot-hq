@@ -623,6 +623,7 @@ mod tests {
             ("signaling/bridge/control_hold.rs", 1),
             ("signaling/bridge/control_inbox.rs", 1),
             ("signaling/bridge/direct_commands.rs", 1),
+            ("signaling/bridge/feedback.rs", 2),
             ("signaling/bridge/machine_state/mod.rs", 1),
             ("signaling/bridge/mod.rs", 3),
             ("signaling/bridge/peer_relay.rs", 1),

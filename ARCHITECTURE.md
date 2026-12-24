@@ -1179,11 +1179,11 @@ submodule tree). Surface:
   tools.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`.
 
-**Internal tools (52)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
+**Internal tools (53)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
 for the documented list with descriptions): `ask_user_choice`,
 `mark_awaiting_user`, `peer_ack`, `pass_turn`, `halt`, `advance_phase` (a VOTE
 since D37 — see "The phase-advance vote"),
-`web_search`, `request_phase_advance`, `file_feedback`, `resolve_feedback`, `request_approval`,
+`web_search`, `request_phase_advance`, `file_feedback`, `read_feedback`, `resolve_feedback`, `request_approval`,
 `action_gate`, `read_gate` (group K: the reviewer's own path to a listed read), `prod_read` (group K: read-only Postgres SQL on the project's production database, parked with its SQL), `prod_read_configure` (Stage B: an agent proposes the `prod_read:` block's values, one approval card writes them), `gate_status`, `gate_history`, `check_commit_message`, `flag_finding` (alias `eyes_flag`),
 `disposition_finding`, `check_open_findings`, `get_finding`, `override_reviewer_block`,
 `approve_finding`, `close_session`, `list_my_pending_questions`, `withdraw_question`,
@@ -3057,8 +3057,9 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
 - `activity_events` (session, recorded_at, state, slot0/slot1_busy; purged
   at 90 days), `cancel_events` (write-only telemetry), `context_readings`
   (per-turn context-window readings behind the meter, 0051),
-  `agent_feedback` (the queue `file_feedback` writes and `resolve_feedback`
-  closes; no window reads it since the Feedback tab was removed, 2026-12).
+  `agent_feedback` (the queue `file_feedback` writes, `read_feedback` pages and
+  `resolve_feedback` closes, the last two only in a session on the bot-hq
+  project; no window reads it since the Feedback tab was removed, 2026-12).
 - `agent_configs` (agent_name PK, provider, model_name, base_url,
   auth_token, `native` — unread, `context_window` — unread). **Seeds nothing,
   and any key is legal.** Until migration 0060 it carried
