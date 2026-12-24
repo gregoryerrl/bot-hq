@@ -1552,6 +1552,25 @@ detail), each read through the planner's `task_read` as the controller;
 are cut oldest first (messages, documents, decisions, then the tasks'
 `last_said` and the tasks) until the result fits; `cut: true` says so.
 
+**`inbox`** (`signaling::bridge::control_inbox`). `app_control inbox
+{sessions?}` — the one read for a wake: nothing moved, at most 4096 bytes. One
+pass over the journal, from the caller's lowest watch cursor to the newest id
+read first (or 20,000 rows: `more_after`), serves all its watches. `events` are
+the rows `watch_matches` gives a watch above its cursor, oldest first, each
+with `id`, `at`, `session`, `kind`, `by`, `text` (160 B, cleaned before it is
+cut); a decision adds `choice_id`, `asks`, `review` (`review_state`'s word),
+`urgent`, `window_ends`, and its `text` is the command or question; a halt adds
+`stands` and `wakes_at`. `COUNTED_KINDS`, answered cards, and what a covered
+session journaled that no watch takes are numbers in `counts` (by session, or
+over all when that is too long); every other kind is listed, and a test places
+each of `WATCHABLE_KINDS`. `cards` are the other open cards of covered
+sessions, acknowledged or not, urgent first, in the room that is left
+(`cards_left_out`); they hold nothing back. `marks {request_id: up_to}` stop
+before the first event a watch takes that is not in the reply
+(`events_left_out`; `events_elsewhere` when `sessions` narrows the read), so
+acknowledging them and reading again always gets further. `truncated` and
+`markers` are `since`'s.
+
 `send_session_message` / `session_message_status` (`signaling::bridge::peer_relay`)
 are the narrow sibling of the controller's `send`: attributed PEER text into
 another open session under the opt-in `message_sessions` grant (snapshot AND

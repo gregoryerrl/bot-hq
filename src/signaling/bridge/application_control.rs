@@ -123,6 +123,11 @@ pub(crate) enum AppControlRequest {
         since_id: Option<i64>,
         since_at: Option<String>,
     },
+    /// What the caller's watches hold unacknowledged and the cards still
+    /// open, in one read of at most 4096 bytes (`bridge::control_inbox`).
+    Inbox {
+        sessions: Option<Vec<String>>,
+    },
     /// `brief`: at most 4096 bytes (`bridge::machine_state::brief`).
     MachineState {
         #[serde(default)]
@@ -166,6 +171,7 @@ impl AppControlRequest {
             Self::Unwatch { .. } => ("unwatch", None),
             Self::Watches => ("watches", None),
             Self::Since { session_id, .. } => ("since", Some(session_id)),
+            Self::Inbox { .. } => ("inbox", None),
             Self::MachineState { .. } => ("machine_state", None),
             Self::Native { request } => (super::native_control::audit_name(request), None),
             Self::Restart(_) => ("restart",None),
@@ -684,6 +690,7 @@ impl SignalingBridge {
                 };
                 self.control_since(storage, actor, &session_id, from).await?
             }
+            Inbox { sessions } => self.control_inbox(storage, actor, sessions.as_deref()).await?,
             Native { .. } => anyhow::bail!("native operations are routed by the facade"),
             Events { since_id, sessions, kinds, limit } => {
                 anyhow::ensure!(since_id >= 0, "since_id must be 0 or a journal id");

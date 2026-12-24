@@ -37,7 +37,7 @@ pub(crate) enum SinceFrom {
 }
 
 /// `text` on one line, cut to `bytes` at a character boundary (`…` when cut).
-fn line(text: &str, bytes: usize) -> String {
+pub(super) fn line(text: &str, bytes: usize) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.len() <= bytes {
         return flat;
