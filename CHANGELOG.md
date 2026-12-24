@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: the message box stands still when a turn ends.** Its field and button moved, and the button changed its width. What the button does now is said in one place, of one height. A Driver without a project goes by its own name in the radio instead of "No project", which stood right above "No Driver".
+
 **Relay: "Your move" on the Desk names what a Driver itself asks.** Under the headline "2 cards to answer" that filter could say "Nothing here", because a Driver has no tile. Its cards, or its halt, now stand there and open at its station.
 
 **Relay: a session's page with open cards fits its window.** The message field and its button stood below the edge. One card stands whole at a time now, before the halt, and the others are rows under it; both scroll while the field stays. After an answer no other card takes its place until you pick it, and the documents beside no longer open on the same card.

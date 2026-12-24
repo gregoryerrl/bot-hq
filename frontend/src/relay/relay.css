@@ -480,6 +480,11 @@
 .relay .rl-compose .rl-solid { flex: none; }
 .relay .rl-outbox small { display: block; margin-top: 9px; color: var(--dim); font-size: 11.5px; }
 .relay .rl-outbox small.rl-help { margin: 0 0 9px; }
+.relay .rl-outbox small.rl-boxline { min-height: 3em; line-height: 1.5; }
+.relay .rl-boxline .rl-claim { font-size: inherit; }
+.relay .rl-onewide { display: inline-grid; justify-items: center; }
+.relay .rl-onewide > span { grid-area: 1 / 1; }
+.relay .rl-onewide > span[aria-hidden] { visibility: hidden; }
 /* What waits in a session's one slot for its turn to end. */
 .relay .rl-staged { display: grid; justify-items: start; gap: 6px; margin-bottom: 9px; padding: 9px 12px; border-radius: 9px; border: 1px dashed var(--line2); font-size: 13px; }
 .relay .rl-staged small { margin: 0; color: var(--driver); font-size: 12px; }

@@ -54,6 +54,10 @@ const capitalized = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const projectName = (p: string | null | undefined) =>
   typeof p === "string" ? p : p === null ? "No project" : "Reading its project…";
 
+/** A station by its project, or by its Driver's own title when it has none:
+ *  "No project" over "No Driver" read as two of a kind. */
+const stationName = (s: Station) => (s.project === null ? s.title : projectName(s.project));
+
 /**
  * The Driver radio: one station per open Driver session (the sessions that
  * hold application control), and the tuned one's Chat, Standing, Cards, Docs,
@@ -201,7 +205,7 @@ export function Radio() {
               `rl-st-${s.state}`,
               activity[s.sessionId] === "busy" && "rl-busy",
             )}
-            aria-label={`Driver of ${projectName(s.project)}`}
+            aria-label={s.project === null ? `${s.title}, a Driver without a project` : `Driver of ${projectName(s.project)}`}
           >
             <button
               type="button"
@@ -213,12 +217,13 @@ export function Radio() {
             >
               <Sprite shell={i} />
               <span>
-                <strong>{projectName(s.project)}</strong>
+                <strong>{stationName(s)}</strong>
                 <small>{s.line}</small>
                 {/* What the two rings mean, in words. */}
                 <small className="rl-ringwords">
                   {activity[s.sessionId] === "busy" && <b>working now · </b>}
                   {s === place && "tuned in · "}
+                  {s.project === null && "no project · "}
                   {s.saidAt ? (
                     <>
                       last message <When at={s.saidAt} age />
@@ -367,8 +372,8 @@ function Tuned({
   return (
     <div className="rl-tuned">
       <div className="rl-tunedtitle">
-        <b>{station ? projectName(station.project) : "No Driver"}</b>
-        <small>{place.title}</small>
+        <b>{station ? stationName(station) : "No Driver"}</b>
+        <small>{station?.project === null ? "No project" : place.title}</small>
       </div>
       <div className="rl-rtabs" role="tablist" aria-label="Driver panes">
         {tabs.filter(([p]) => drawn(p)).map(([p, label]) => (

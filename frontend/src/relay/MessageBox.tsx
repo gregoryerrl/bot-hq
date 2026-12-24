@@ -192,10 +192,12 @@ export function MessageBox({
         />
         <button
           type="submit"
-          className="rl-solid"
+          className="rl-solid rl-onewide"
           disabled={busy || !text.trim() || held}
         >
-          {working ? (busy ? "Staging…" : "Stage") : busy ? "Sending…" : sendLabel}
+          <span>{working ? (busy ? "Staging…" : "Stage") : busy ? "Sending…" : sendLabel}</span>
+          {/* As wide as its longest word, so a turn's end moves nothing. */}
+          <span aria-hidden="true">{sendLabel}</span>
         </button>
       </div>
       {error && (
@@ -203,13 +205,18 @@ export function MessageBox({
           {error}
         </p>
       )}
-      {working && !staged && (
-        <p className="rl-claim" role="status">
-          {whose} is working: Stage holds your message until its turn ends, so it cuts nothing.
-        </p>
-      )}
-      <small>
-        {effect ? `${effect} ` : ""}
+      {/* One place for what the button does now, two lines high either way:
+          the field and the button stay where they are when a turn ends. */}
+      <small className="rl-boxline">
+        <span role="status">
+          {working ? (
+            <span className="rl-claim">
+              {whose} is working: Stage holds your message until its turn ends, so it cuts nothing.
+            </span>
+          ) : (
+            effect
+          )}
+        </span>{" "}
         <Link to={relaySessionPath(sessionId)}>Open the whole session</Link>
       </small>
     </form>

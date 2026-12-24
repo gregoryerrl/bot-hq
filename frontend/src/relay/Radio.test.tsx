@@ -307,7 +307,9 @@ describe("the Driver radio", () => {
       { session_id: "s-drv", declared_by: "system", reason: "a full lap", declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: true },
     ];
     renderRelay();
-    const station = await radio().findByRole("region", { name: "Driver of No project" });
+    // By its own name: "No project" beside "No Driver" read as two of a kind.
+    const station = await radio().findByRole("region", { name: "alpha driver, a Driver without a project" });
+    expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent(/^alpha driver.*no project/);
     expect(within(station).getByText(/^1 open card · At rest since .+ — watching the queue$/)).toBeInTheDocument();
     fireEvent.click(within(station).getByRole("button", { name: "Yours 1" }));
     expect(await radio().findByRole("button", { name: /Which slice next\?/ })).toBeInTheDocument();
