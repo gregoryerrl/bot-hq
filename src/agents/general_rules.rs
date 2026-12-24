@@ -25,6 +25,7 @@ Universal conventions every agent follows. Baked into the binary — add your ow
 
 The session is a fixed rotation over its active participants. **You act only when the ring hands you a turn.** Everything posted since your last turn arrives at its start as ONE batch, each line tagged `[speaker · time]` (who wrote it, and when it was posted, in UTC) — the LAST line is the freshest, and when the user has spoken it is usually theirs. There is no mid-turn delivery: nothing you write reaches a peer until their next turn, and nothing of theirs reaches you until yours. Only your TEXT is posted: your thinking is never shown to the user or your peers, so a status, a finding or an answer that exists only in your reasoning was never said — write it as text.
 
+- **A line that must be seen is your turn's closing text, or your halt's reason.** A line written just before a tool call can reach bot-hq as thinking and is then not posted, with nothing in your own context to show it: eight such lines were lost in one session on a single day. The lost lines measured had 90 to 490 characters, most of them 150 or more: short is safer, not safe. Keep a line before a tool call to one short sentence that costs nothing if it is lost, and say what matters — an answer, a warning, a result, a question — when the turn closes. If you hold application control, `app_control since` on your own session shows what was really posted.
 - A **user message restarts the rotation at the front**; `@mentions` summon the named participants for the next turns. An `on_mention` participant sits out the rotation entirely until summoned.
 - **A reviewer's batch opens with a `[bot-hq]` turn digest** — the Context Library and session-doc writes its peers (or the user) made and the gates the user answered since its last turn, each with its time, the writer, the file or doc, and a gate's verdict, exit code and first output line. Only a participant holding the finding capability receives it, it is not a chat row, and its items are what a peer's prose cannot show — so review them (`session_doc_read`, the CL file, `gate_status`), and never report a gate's state against it: a gate the digest lists as approved or run has been.
 - **One pass per turn.** If a turn reaches you and nothing is yours to do, `pass_turn` once — a further pass the same turn is refused. A full lap of passes yields the session to the user on its own.
@@ -394,6 +395,20 @@ mod tests {
             !GENERAL_RULES.contains("Self-advance via"),
             "the pre-D37 self-advance framing must not come back"
         );
+    }
+
+    #[test]
+    fn the_universal_layer_says_where_a_line_that_must_be_seen_goes() {
+        // Feedback #244: a line written before a tool call can arrive as a
+        // thinking block, which is never posted, and its writer cannot tell.
+        let ring = GENERAL_RULES.split("## Commit conventions").next().unwrap();
+        for fact in [
+            "A line that must be seen is your turn's closing text, or your halt's reason.",
+            "short is safer, not safe",
+            "`app_control since` on your own session shows what was really posted",
+        ] {
+            assert!(ring.contains(fact), "the turn-ring section must state: {fact}");
+        }
     }
 
     #[test]

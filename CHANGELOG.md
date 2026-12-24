@@ -11,6 +11,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a Driver that stopped with nothing to ask reads "at rest".** When a Driver session's turns ended by themselves — everyone passed a full lap, everyone voted done, or the round cap was reached — its station, its Standing pane and the Agents page say "At rest", and it is left out of "N Driver sessions need you". A halt the Driver declared itself, a fault bot-hq reports, and its open cards count as before.
 
+**The general rules say where a line that must be seen goes (#244).** A line an agent writes just before a tool call can arrive as thinking, which bot-hq never posts, and nothing tells its writer. The rules every classic participant starts with now say to put what matters in the turn's closing text or the halt's reason.
+
 **Relay: the Driver radio's chat opens at its newest line.** Fixed: the Chat pane opened at the top of the lines it had read, hours back, with the newest below the fold. It now opens at the end and follows new lines; scroll up to read and it stays where you are until you return to the end.
 
 **Relay: a Settings page.** Relay's Settings button opens `/relay/settings`: Relay's own tab rail over the very same Settings panels (Roles, Models, Claude Config, Tool Gate, Policy, Interface, Promptcodes, Archive, Updates, Notifications, Diagnostics), `?tab=` links included. The panels' forms are unchanged and keep the classic look; the classic Settings page is one link away.
