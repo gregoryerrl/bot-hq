@@ -4,6 +4,7 @@ import { Navigate, Outlet, useLocation, useNavigate, useRoutes, type RouteObject
 import { HostedInRelay } from "../hooks/useHostedInRelay";
 import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
+import { DESK, OriginContext, originOf } from "./BackLink";
 import { Desk } from "./Desk";
 import { KeyHelp } from "./KeyHelp";
 import { keyAction, step } from "./keys";
@@ -76,6 +77,11 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
     if (scroller.current) scroller.current.scrollTop = 0;
   }, [pathname]);
 
+  // The page a session or a task was opened from: its way back. Set while
+  // drawing, so the page that opens reads it at once.
+  const origin = useRef(DESK);
+  origin.current = originOf(pathname) ?? origin.current;
+
   // The top bar's Settings opens the tab last open there (`?tab=`).
   const [settingsPath, setSettingsPath] = useState(SETTINGS_PATH);
   useEffect(() => {
@@ -101,7 +107,9 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
       if (action === "classic") void backNow.current();
       else if (action === "desk") navigate(RELAY_BASE);
       else if (action === "queue") navigate(`${RELAY_BASE}/queue`);
+      else if (action === "agents") navigate(`${RELAY_BASE}/agents`);
       else if (action === "day") navigate(`${RELAY_BASE}/day`);
+      else if (action === "records") navigate(`${RELAY_BASE}/records`);
       else if (action === "help") setHelp((h) => !h);
       else {
         const items = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")];
@@ -132,10 +140,13 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
         onCalm={() => setCalm((c) => !c)}
         onHelp={() => setHelp((h) => !h)}
         onBack={() => void back()} backError={error}
-        settingsPath={settingsPath} />
+        settingsPath={settingsPath}
+        settingsOpen={pathname === SETTINGS_PATH} />
       <div className="rl-main">
         <main className="rl-center">
-          <div className="rl-scroll" ref={scroller}>{page}</div>
+          <div className="rl-scroll" ref={scroller}>
+            <OriginContext.Provider value={origin.current}>{page}</OriginContext.Provider>
+          </div>
           <Ticker />
         </main>
         <aside className="rl-radio" aria-label="Project Drivers">

@@ -120,6 +120,7 @@
 .relay .rl-top nav { display: flex; gap: 3px; color: var(--mute); }
 .relay .rl-nav { color: var(--mute); }
 .relay .rl-nav[aria-current="page"],
+.relay .rl-tool[aria-current="page"],
 .relay .rl-nav:hover,
 .relay .rl-tool:hover {
   background: var(--selected);
@@ -128,7 +129,10 @@
 .relay .rl-nav b { padding: 1px 6px; border-radius: 6px; background: var(--owner-dim); color: var(--owner); font-size: 12px; }
 .relay .rl-topsp { flex: 1; }
 .relay .rl-hostednav { margin-left: 10px; padding-left: 10px; border-left: 1px solid var(--line); }
-@media (max-width: 1440px) {
+.relay .rl-backlink { display: inline-flex; align-items: center; gap: 5px; justify-self: start; font-size: 12px; color: var(--info); text-decoration: none; }
+.relay .rl-backlink:hover { text-decoration: underline; }
+.relay .rl-backlink .rl-icon { width: 13px; height: 13px; }
+@media (max-width: 1360px) {
   .relay .rl-hostednav .rl-nav span { position: absolute; left: -9999px; }
 }
 @media (max-width: 1250px) {
@@ -455,8 +459,9 @@
 /* ---- the keyboard map ---- */
 .relay .rl-keyhelp {
   position: fixed;
-  top: 84px;
-  right: 24px;
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
   z-index: 5;
   width: 340px;
   padding: 18px 20px;
@@ -489,7 +494,6 @@
 .relay .rl-ticker .rl-k { font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: nowrap; }
 .relay .rl-ticker .rl-s { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
 .relay .rl-ticker .rl-s.rl-new { animation: rl-ticker-in 0.4s ease-out; }
-.relay .rl-ticker .rl-r { margin-left: auto; color: var(--dim); white-space: nowrap; }
 
 /* ---- motion ---- */
 @keyframes rl-ticker-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }

@@ -16,14 +16,14 @@ export const TICKER_EVENTS: Readonly<Record<string, string>> = {
   // payload does not say which: the line says only that the card left.
   "session:choice_resolved": "a card left the queue",
   "session:awaiting_user": "halted",
-  "session:halt_cleared": "halt cleared",
-  "session:phase_changed": "phase moved",
-  "session:findings_changed": "findings changed",
-  "session:doc_changed": "document written",
-  "session:participant_changed": "roster changed",
-  "native:changed": "planner changed",
-  "project:changed": "project changed",
-  "configuration:changed": "settings changed",
+  "session:halt_cleared": "went on after its halt",
+  "session:phase_changed": "moved to another phase",
+  "session:findings_changed": "a review finding was filed or settled",
+  "session:doc_changed": "a document was written",
+  "session:participant_changed": "its participants changed",
+  "native:changed": "a planner task changed",
+  "project:changed": "a project changed",
+  "configuration:changed": "the settings changed",
 };
 
 export interface TickerEvent {
@@ -55,8 +55,6 @@ export function sessionOf(payload: unknown): string | null {
 
 interface TickerStore {
   events: TickerEvent[];
-  /** Every event seen, including those no longer kept. */
-  total: number;
   push: (kind: string, payload: unknown, at?: number) => void;
   reset: () => void;
 }
@@ -65,12 +63,11 @@ let nextId = 1;
 
 export const useTicker = create<TickerStore>((set) => ({
   events: [],
-  total: 0,
   push: (kind, payload, at = Date.now()) => {
     const label = TICKER_EVENTS[kind];
     if (!label) return;
     const e: TickerEvent = { id: nextId++, at, kind, label, sessionId: sessionOf(payload) };
-    set((s) => ({ events: [...s.events, e].slice(-TICKER_KEEP), total: s.total + 1 }));
+    set((s) => ({ events: [...s.events, e].slice(-TICKER_KEEP) }));
   },
-  reset: () => set({ events: [], total: 0 }),
+  reset: () => set({ events: [] }),
 }));

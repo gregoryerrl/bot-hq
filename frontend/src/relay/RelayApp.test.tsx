@@ -102,7 +102,7 @@ describe("the headline", () => {
 describe("the frame", () => {
   it("names the latest event, with the session's title, since Relay opened", async () => {
     renderRelay();
-    expect(await screen.findByText("No events since Relay opened")).toBeInTheDocument();
+    expect(await screen.findByText("Nothing has happened since Relay opened")).toBeInTheDocument();
     await waitFor(() => expect(handlers.has("session:closed")).toBe(true));
     await screen.findByRole("heading", { name: "Nothing waits on you" });
     // As in the app: the session leaves the open list, and the list refreshes.
@@ -111,7 +111,23 @@ describe("the frame", () => {
     await act(() => queryClient.invalidateQueries({ queryKey: ["list_sessions"] }));
     await waitFor(() => expect(mockInvoke.mock.calls.filter(([c]) => c === "list_sessions").length).toBeGreaterThan(1));
     expect(await screen.findByText("fix the parser · session closed")).toBeInTheDocument();
-    expect(screen.getByText("1 event since Relay opened")).toBeInTheDocument();
+    // Plain words only: no event name, no running count.
+    expect(screen.getByLabelText("Latest event").textContent).toMatch(/^\d\d:\d\dfix the parser · session closed$/);
+  });
+
+  it("leads back from a session to the page it was opened from, and marks Settings", async () => {
+    const router = renderRelay("/relay/agents");
+    await screen.findByRole("navigation", { name: "Relay pages" });
+    await act(() => router.navigate("/relay/tasks/sample/3"));
+    fireEvent.click(await screen.findByRole("link", { name: "Back to Agents" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/agents"));
+    const settings = screen.getByRole("button", { name: "Settings" });
+    expect(settings).not.toHaveAttribute("aria-current");
+    fireEvent.click(settings);
+    await waitFor(() => expect(settings).toHaveAttribute("aria-current", "page"));
+    // Settings is not a page to come back to.
+    await act(() => router.navigate("/relay/tasks/sample/3"));
+    expect(await screen.findByRole("link", { name: "Back to Agents" })).toBeInTheDocument();
   });
 
   it("does not call a withdrawn or superseded card answered", async () => {

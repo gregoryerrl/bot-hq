@@ -1,0 +1,29 @@
+import { describe, expect, it } from "vitest";
+import { originOf } from "./BackLink";
+
+describe("originOf", () => {
+  it("names the top bar's pages, and none for what is opened from them", () => {
+    const labels = (paths: string[]) => paths.map((p) => originOf(p)?.label ?? null);
+    expect(labels(["/relay", "/relay/queue", "/relay/agents", "/relay/day", "/relay/records"])).toEqual([
+      "Desk",
+      "Queue",
+      "Agents",
+      "Day",
+      "Records",
+    ]);
+    expect(labels(["/relay/classic", "/relay/classic/projects", "/relay/classic/cl", "/relay/classic/plugins"])).toEqual([
+      "Sessions",
+      "Planner",
+      "Library",
+      "Plugins",
+    ]);
+    expect(labels(["/relay/sessions/s-a", "/relay/tasks/p/1", "/relay/settings", "/relay/classic/settings"])).toEqual([
+      null,
+      null,
+      null,
+      null,
+    ]);
+    // A project's planner is the page itself, not the list of projects.
+    expect(originOf("/relay/classic/projects/sample")).toEqual({ path: "/relay/classic/projects/sample", label: "Planner" });
+  });
+});

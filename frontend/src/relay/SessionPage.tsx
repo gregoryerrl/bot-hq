@@ -30,6 +30,7 @@ import { useActivityStore } from "../stores/activity";
 import { useChatStore } from "../stores/chat";
 import { useContextStore } from "../stores/context";
 import { useHealthStore } from "../stores/health";
+import { BackLink } from "./BackLink";
 import { queueOrder, type Card } from "./cards";
 import { QueueCard } from "./QueueCard";
 import { SessionControls } from "./SessionControls";
@@ -183,6 +184,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   return (
     <div className="rl-sess">
       <header className="rl-sesshead">
+        <BackLink />
         <div className="rl-sesstitle">
           {renaming === null ? (
             <h2>{title}</h2>

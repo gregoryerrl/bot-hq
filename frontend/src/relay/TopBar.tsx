@@ -19,7 +19,9 @@ export function TopBar({
   onBack,
   backError,
   settingsPath,
+  settingsOpen,
 }: {
+  settingsOpen: boolean;
   /** Relay's Settings page, at the tab last open there. */
   settingsPath: string;
   calm: boolean;
@@ -111,13 +113,20 @@ export function TopBar({
         className="rl-tool"
         aria-label="Settings"
         title="Settings"
+        aria-current={settingsOpen ? "page" : undefined}
         onClick={() => navigate(settingsPath)}
       >
         <Icon name="tune" />
       </button>
-      <button type="button" className="rl-soft" onClick={onBack}>
+      <button
+        type="button"
+        className="rl-soft"
+        aria-label="Back to the classic UI"
+        title="Back to the classic UI (Ctrl+Shift+K)"
+        onClick={onBack}
+      >
         <Icon name="back" />
-        Back to the classic UI
+        Classic UI
       </button>
     </header>
   );

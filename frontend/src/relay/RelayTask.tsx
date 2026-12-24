@@ -2,6 +2,7 @@ import { Link, useParams } from "react-router-dom";
 import { TaskPage } from "../app/TaskPage";
 import type { TaskView } from "../lib/bindings";
 import { sightWords, statusWord } from "../lib/nativeTasks";
+import { BackLink } from "./BackLink";
 import { HOSTED_BASE } from "./shellSetting";
 
 const classicTaskPath = (project: string, task: string) =>
@@ -12,6 +13,7 @@ function RelayTaskHeader({ row, project, task }: { row: TaskView | null; project
   const sight = row?.run ? sightWords(row.run) : null;
   return (
     <header className="rl-taskhead">
+      <BackLink />
       <div className="rl-sesstitle">
         <h2>{row ? `#${row.number} ${row.title}` : `Task ${task}`}</h2>
         <span className="rl-achip">{project}</span>

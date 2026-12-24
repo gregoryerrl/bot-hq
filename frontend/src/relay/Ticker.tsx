@@ -33,7 +33,6 @@ const hm = (ms: number) => {
 /** The line under the Desk: the latest event since Relay opened. */
 export function Ticker() {
   const events = useTicker((s) => s.events);
-  const total = useTicker((s) => s.total);
   const { data: sessions } = useTauriQuery<SessionInfo[]>("list_sessions");
   const last = events[events.length - 1];
   // Titles seen while Relay is open, kept: `list_sessions` lists only open
@@ -46,9 +45,7 @@ export function Ticker() {
     <div className="rl-ticker" aria-label="Latest event">
       {last ? (
         <>
-          <span className="rl-k">
-            {hm(last.at)} · {last.kind}
-          </span>
+          <span className="rl-k">{hm(last.at)}</span>
           {/* Keyed by the event, so each new line slides in once. */}
           <span key={last.id} className="rl-s rl-new">
             {title ? `${title} · ` : ""}
@@ -56,11 +53,8 @@ export function Ticker() {
           </span>
         </>
       ) : (
-        <span className="rl-s">No events since Relay opened</span>
+        <span className="rl-s">Nothing has happened since Relay opened</span>
       )}
-      <span className="rl-r">
-        {total} event{total === 1 ? "" : "s"} since Relay opened
-      </span>
     </div>
   );
 }

@@ -20,19 +20,17 @@ describe("the ticker store", () => {
     const { push } = useTicker.getState();
     push("session:closed", { session_id: "s-a" }, 1000);
     push("agent:messages:batch", { session_id: "s-a" }, 1001);
-    const { events, total } = useTicker.getState();
-    expect(total).toBe(1);
+    const { events } = useTicker.getState();
     expect(events).toEqual([
       expect.objectContaining({ kind: "session:closed", label: "session closed", sessionId: "s-a", at: 1000 }),
     ]);
   });
 
-  it(`keeps the last ${TICKER_KEEP} lines and counts them all`, () => {
+  it(`keeps the last ${TICKER_KEEP} lines`, () => {
     const { push } = useTicker.getState();
     for (let k = 0; k < TICKER_KEEP + 5; k++) push("native:changed", null, k);
-    const { events, total } = useTicker.getState();
+    const { events } = useTicker.getState();
     expect(events).toHaveLength(TICKER_KEEP);
-    expect(total).toBe(TICKER_KEEP + 5);
     expect(events[0].at).toBe(5);
   });
 });

@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: the frame says where you are and how to go back.** A session and a task have a link back to the page you opened them from. The Sessions, Planner, Library and Plugins buttons keep their names on a smaller window, because the way back is now a short "Classic UI" button. The Settings button is marked while Settings is open. The line at the bottom says the latest event in plain words. The keyboard map stands in the middle, and has G for Agents and R for Records.
+
 **Relay: every page says the same thing about whose move it is.** The Desk, the Driver radio, Agents, a session's page and the Sessions list could each say something else about one session. They now follow one rule: an open card is yours wherever it is; a halt is yours unless a Driver directs that session and can act; a Driver that stopped with nothing to ask is at rest. The counts name what they count ("1 card to answer · 2 halted · 1 task asks") on the Desk and on Agents, and the Queue's badge counts cards only. A station names an open card before anything else and counts it under Yours; at rest, it says since when and shows the Driver's last message. Projects without a Driver share one line.
 
 **Relay: a task with nothing running no longer looks watched.** A planner task whose session is asleep, retired or gone is parked on the Desk, and stands under "Started, nothing running now" on Agents and Records. A task whose session asks you something is your move.
