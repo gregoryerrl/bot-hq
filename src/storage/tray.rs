@@ -132,6 +132,22 @@ impl ReviewState {
     }
 }
 
+/// A read recorded on an earlier, identical gate ([`Storage::earlier_read`]).
+/// It is that gate's read: the card that names it stays `unrecorded`.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct EarlierRead {
+    pub gate_id: String,
+    /// Null when the reader was not recorded (a read from before 0117).
+    pub by: Option<String>,
+    pub at: String,
+    /// The command is the same and what it publishes is not: a body file, or
+    /// the live text it edits, changed since that read.
+    pub changed: bool,
+    /// The text an edit replaces was recorded for one of the two gates only,
+    /// so whether it changed since that read is not known.
+    pub live_uncompared: bool,
+}
+
 /// Who answered a tray row, as the record shows it (feedback #143, EYES
 /// `36985429`) — the ONE derivation both the controller's `choice` read and
 /// the UI's tray rows use. `None`: the row was not answered, so nobody
@@ -695,6 +711,57 @@ impl Storage {
             .await
             .with_context(|| format!("recording the body hash of gate {choice_id}"))?;
         Ok(())
+    }
+
+    /// Whether a queue notice delivered up to message `upto` showed this exact
+    /// edit against this exact live text (feedback #260). Only a gate that was
+    /// QUEUED has a body row, and only one whose live text could be read has a
+    /// live hash, so a row without either proves nothing.
+    pub async fn edit_diff_delivered(
+        &self,
+        session_id: &str,
+        command: &str,
+        body_sha: Option<&str>,
+        live_sha: &str,
+        upto: i64,
+    ) -> Result<bool> {
+        let row: (i64,) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM session_tray \
+             WHERE session_id = ? AND command_text = ? AND body_sha256 IS ? \
+               AND live_body_sha256 = ? AND body_row_id <= ?)",
+        )
+        .bind(session_id)
+        .bind(command)
+        .bind(body_sha)
+        .bind(live_sha)
+        .bind(upto)
+        .fetch_one(&self.pool)
+        .await
+        .context("reading whether an edit's diff was delivered")?;
+        Ok(row.0 != 0)
+    }
+
+    /// The newest earlier gate of the same session with this gate's exact
+    /// command and a recorded read (feedback #256): what a re-issued gate with
+    /// no read of its own can truthfully say. A gate whose content was hashed
+    /// where the other's was not tells nothing, and is passed over. A live
+    /// text only one of the two recorded is said to be uncompared.
+    pub async fn earlier_read(&self, choice_id: &str) -> Result<Option<EarlierRead>> {
+        sqlx::query_as(
+            "SELECT e.choice_id AS gate_id, e.reviewed_by AS by, e.reviewed_at AS at, \
+                    (e.body_sha256 IS NOT t.body_sha256 \
+                     OR COALESCE(e.live_body_sha256 <> t.live_body_sha256, 0)) AS changed, \
+                    (e.live_body_sha256 IS NULL) <> (t.live_body_sha256 IS NULL) AS live_uncompared \
+             FROM session_tray t \
+             JOIN session_tray e ON e.session_id = t.session_id AND e.command_text = t.command_text AND e.id < t.id \
+             WHERE t.choice_id = ? AND e.reviewed_at IS NOT NULL \
+               AND (e.body_sha256 IS NULL) = (t.body_sha256 IS NULL) \
+             ORDER BY e.id DESC LIMIT 1",
+        )
+        .bind(choice_id)
+        .fetch_optional(&self.pool)
+        .await
+        .with_context(|| format!("reading what was read before gate {choice_id}"))
     }
 
     /// Mark how an approved gate runs (0089): `prod_read` is the one value,
@@ -1416,6 +1483,62 @@ mod tests {
         assert_eq!(s.set_tray_body_row("auto", again).await.unwrap(), 1);
         let row = s.get_tray_entry("auto").await.unwrap().unwrap();
         assert!(row.reviewed_at.is_none() && row.reviewed_by.is_none());
+    }
+
+    /// Feedback #256: a re-issued gate names the newest read an identical
+    /// gate of its own session had, says when what it publishes changed since,
+    /// and stays `unrecorded` itself.
+    #[tokio::test]
+    async fn a_reissued_gate_names_the_read_of_its_twin_and_no_other() {
+        let s = Storage::memory().await.unwrap();
+        for id in ["s-1", "s-2"] {
+            s.create_session(id, "S", None).await.unwrap();
+        }
+        let gate = ["Approve".to_string(), "Reject".to_string()];
+        let park = |session: &'static str, id: &'static str, command: &'static str, sha: Option<&'static str>, read: Option<&'static str>| {
+            let (s, gate) = (s.clone(), gate.clone());
+            async move {
+                s.insert_tray_entry(session, id, "hands", QuestionKind::Approval, "Run gated command?", Some(&gate), None, Some(command)).await.unwrap();
+                sqlx::query("UPDATE session_tray SET body_sha256 = ?, reviewed_at = ?, reviewed_by = CASE WHEN ? IS NULL THEN NULL ELSE 'eyes' END WHERE choice_id = ?")
+                    .bind(sha).bind(read).bind(read).bind(id).execute(s.pool()).await.unwrap();
+            }
+        };
+        let cmd = "gh issue comment 1 --body-file a.md";
+        park("s-1", "old", cmd, Some("one"), Some("2026-12-24T10:00:00.000Z")).await;
+        park("s-1", "read", cmd, Some("one"), Some("2026-12-24T11:00:00.000Z")).await;
+        park("s-1", "unread", cmd, Some("one"), None).await;
+        park("s-1", "same", cmd, Some("one"), None).await;
+        let found = s.earlier_read("same").await.unwrap().unwrap();
+        assert_eq!((found.gate_id.as_str(), found.by.as_deref(), found.at.as_str(), found.changed), ("read", Some("eyes"), "2026-12-24T11:00:00.000Z", false));
+        assert_eq!(review_state(&s.get_tray_entry("same").await.unwrap().unwrap()), ReviewState::Unrecorded);
+        // The files changed since; a hash on one side only tells nothing.
+        park("s-1", "changed", cmd, Some("two"), None).await;
+        assert!(s.earlier_read("changed").await.unwrap().unwrap().changed);
+        park("s-1", "unhashed", cmd, None, None).await;
+        assert_eq!(s.earlier_read("unhashed").await.unwrap(), None);
+        // An edit's live text: compared only when both gates recorded it.
+        let edit = "gh issue edit 1 --body-file a.md";
+        let live = |id: &'static str, sha: &'static str| {
+            let s = s.clone();
+            async move { s.set_tray_live_body_sha(id, sha).await.unwrap() }
+        };
+        park("s-1", "edit", edit, Some("one"), Some("2026-12-24T11:30:00.000Z")).await;
+        live("edit", "then").await;
+        park("s-1", "edit-unknown", edit, Some("one"), None).await;
+        let found = s.earlier_read("edit-unknown").await.unwrap().unwrap();
+        assert_eq!((found.changed, found.live_uncompared), (false, true));
+        live("edit-unknown", "then").await;
+        let found = s.earlier_read("edit-unknown").await.unwrap().unwrap();
+        assert_eq!((found.changed, found.live_uncompared), (false, false));
+        live("edit-unknown", "now").await;
+        let found = s.earlier_read("edit-unknown").await.unwrap().unwrap();
+        assert_eq!((found.changed, found.live_uncompared), (true, false));
+        // One byte more in the command; another session; the first of its kind.
+        park("s-1", "other", "gh issue comment 1 --body-file a.md ", Some("one"), None).await;
+        assert_eq!(s.earlier_read("other").await.unwrap(), None);
+        park("s-2", "elsewhere", cmd, Some("one"), None).await;
+        assert_eq!(s.earlier_read("elsewhere").await.unwrap(), None);
+        assert_eq!(s.earlier_read("old").await.unwrap(), None);
     }
 
     /// The one derivation every card reader shares (feedback #143), case by

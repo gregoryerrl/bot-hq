@@ -24,6 +24,7 @@ const card = (over: Partial<Card> = {}): Card => ({
   review_state: "unrecorded",
   reviewed_by: null,
   reviewed_at: null,
+  earlier_read: null,
   decided_by: null,
   decided_by_unknown: null,
   notes: [],

@@ -2793,6 +2793,25 @@ at_ms: number }
  * window.
  */
 export type DiagMarkKind = "user_turn_started" | "user_turn_done" | "assistant_turn_started" | "assistant_turn_done" | "local_speech_started" | "stop_pressed"
+/**
+ * A read recorded on an earlier, identical gate ([`Storage::earlier_read`]).
+ * It is that gate's read: the card that names it stays `unrecorded`.
+ */
+export type EarlierRead = { gate_id: string; 
+/**
+ * Null when the reader was not recorded (a read from before 0117).
+ */
+by: string | null; at: string; 
+/**
+ * The command is the same and what it publishes is not: a body file, or
+ * the live text it edits, changed since that read.
+ */
+changed: boolean; 
+/**
+ * The text an edit replaces was recorded for one of the two gates only,
+ * so whether it changed since that read is not known.
+ */
+live_uncompared: boolean }
 export type EffortPair = { effort: string; ultracode: boolean }
 export type EffortStatus = { available: boolean; reason: string | null; current: EffortPair | null; ultracode_available: boolean }
 /**
@@ -4431,6 +4450,12 @@ exit_code: number | null; run_refusal: string | null;
  * read is not an unreviewed card).
  */
 review_state: string; reviewed_by: string | null; reviewed_at: string | null; 
+/**
+ * On a PENDING gate with no read of its own: the read an earlier,
+ * identical gate of the session had (feedback #256). Set by the list
+ * commands; the row stays `unrecorded`.
+ */
+earlier_read: EarlierRead | null; 
 /**
  * Who answered an ANSWERED row — "the user", or "<slug> of <session>
  * (delegated controller)" — from the same derivation the controller's

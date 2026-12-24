@@ -274,6 +274,10 @@ pub struct SessionTrayView {
     pub review_state: String,
     pub reviewed_by: Option<String>,
     pub reviewed_at: Option<String>,
+    /// On a PENDING gate with no read of its own: the read an earlier,
+    /// identical gate of the session had (feedback #256). Set by the list
+    /// commands; the row stays `unrecorded`.
+    pub earlier_read: Option<crate::storage::EarlierRead>,
     /// Who answered an ANSWERED row — "the user", or "<slug> of <session>
     /// (delegated controller)" — from the same derivation the controller's
     /// `choice` read uses (`storage::tray_decider`). Null on a row nobody
@@ -295,7 +299,8 @@ async fn tray_views(
     rows: Vec<crate::storage::SessionTrayEntry>,
     session_id: Option<&str>,
 ) -> Vec<SessionTrayView> {
-    let mut notes = match bridge.storage_handle().await {
+    let storage = bridge.storage_handle().await;
+    let mut notes = match &storage {
         Some(storage) if rows.iter().any(|r| r.status == "pending") => {
             storage.card_notes_pending(session_id).await.unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "the notes on open cards could not be read");
@@ -304,13 +309,20 @@ async fn tray_views(
         }
         _ => Vec::new(),
     };
-    rows.into_iter()
-        .map(|e| {
-            let mut view = SessionTrayView::from(e).with_staleness();
-            view.notes = notes.extract_if(.., |n| n.choice_id == view.choice_id).collect();
-            view
-        })
-        .collect()
+    let mut views = Vec::with_capacity(rows.len());
+    for e in rows {
+        let reads = e.status == "pending" && crate::storage::review_state(&e) == crate::storage::ReviewState::Unrecorded;
+        let mut view = SessionTrayView::from(e).with_staleness();
+        view.notes = notes.extract_if(.., |n| n.choice_id == view.choice_id).collect();
+        if let (true, Some(storage)) = (reads, &storage) {
+            view.earlier_read = storage.earlier_read(&view.choice_id).await.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "what was read before an open gate could not be read");
+                None
+            });
+        }
+        views.push(view);
+    }
+    views
 }
 
 impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
@@ -347,6 +359,7 @@ impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
             review_state,
             reviewed_by: e.reviewed_by,
             reviewed_at: e.reviewed_at,
+            earlier_read: None,
             decided_by,
             decided_by_unknown,
             notes: Vec::new(),
@@ -478,6 +491,7 @@ mod tests {
             review_state: "unrecorded".into(),
             reviewed_by: None,
             reviewed_at: None,
+            earlier_read: None,
             decided_by: None,
             decided_by_unknown: None,
             notes: Vec::new(),

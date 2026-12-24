@@ -1,4 +1,4 @@
-import type { CardNote } from "./bindings";
+import type { CardNote, EarlierRead } from "./bindings";
 import { formatShort } from "./time";
 
 /** A Driver's read on an open card (`app_control note`), as every surface says
@@ -9,4 +9,17 @@ export function noteWords(n: CardNote, now = Date.now()): { who: string; says: s
     who: `${n.session_title || "A Driver"}’s read, ${formatShort(n.at, now)}${n.outdated ? ", before this card changed" : ""}:`,
     says: n.pick === null ? n.text : `would pick “${n.pick}” — ${n.text}`,
   };
+}
+
+/** What a gate with no read of its own says of an earlier, identical one
+ *  (feedback #256): that gate's read, and whether what it publishes has
+ *  changed since. `null` when there was none. */
+export function earlierReadWords(r: EarlierRead | null | undefined, now = Date.now()): string | null {
+  if (!r) return null;
+  const read = `${r.by ? `read by ${r.by}` : "which was read (by whom is not recorded)"}, ${formatShort(r.at, now)}`;
+  const gate = r.gate_id.slice(0, 8);
+  if (r.changed) return `Same command as gate ${gate}, ${read}. What it publishes, or the text it replaces, has changed since`;
+  return r.live_uncompared
+    ? `Same command and body as gate ${gate}, ${read}. Whether the text it replaces has changed since is not known`
+    : `Identical to gate ${gate}, ${read}`;
 }

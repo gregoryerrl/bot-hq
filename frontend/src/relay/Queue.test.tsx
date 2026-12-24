@@ -40,6 +40,7 @@ const card = (over: Partial<Card> = {}): Card => ({
   reviewed_at: null,
   decided_by: null,
   decided_by_unknown: null,
+  earlier_read: null,
   notes: [],
   ...over,
 });

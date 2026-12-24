@@ -92,6 +92,14 @@ describe("ApprovalGate", () => {
     expect(screen.getByTestId("gate-review")).toHaveTextContent("No reviewer step (push gate)");
     rerender(<ApprovalGate rows={[approval({ review_state: "unrecorded" })]} onResolve={resolved()} />);
     expect(screen.queryByTestId("gate-review")).not.toBeInTheDocument();
+    // Feedback #256: a re-issued gate names the read its twin had.
+    const earlier_read = { gate_id: "1a2b3c4d-rest", by: "eyes" as string | null, at: "2026-10-27T10:00:00.000Z", changed: false, live_uncompared: false };
+    rerender(<ApprovalGate rows={[approval({ review_state: "unrecorded", earlier_read })]} onResolve={resolved()} />);
+    expect(screen.getByTestId("gate-review")).toHaveTextContent(/^Identical to gate 1a2b3c4d, read by eyes, /);
+    rerender(<ApprovalGate rows={[approval({ review_state: "unrecorded", earlier_read: { ...earlier_read, by: null, changed: true } })]} onResolve={resolved()} />);
+    expect(screen.getByTestId("gate-review")).toHaveTextContent(/^Same command as gate 1a2b3c4d, which was read \(by whom is not recorded\), .*What it publishes, or the text it replaces, has changed since$/);
+    rerender(<ApprovalGate rows={[approval({ review_state: "unrecorded", earlier_read: { ...earlier_read, live_uncompared: true } })]} onResolve={resolved()} />);
+    expect(screen.getByTestId("gate-review")).toHaveTextContent(/^Same command and body as gate 1a2b3c4d, read by eyes, .*Whether the text it replaces has changed since is not known$/);
     rerender(<ApprovalGate rows={[approval()]} onResolve={resolved()} />);
     expect(screen.queryByTestId("gate-review")).not.toBeInTheDocument();
   });

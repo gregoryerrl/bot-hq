@@ -2315,6 +2315,23 @@ pub(crate) fn gh_publish(command: &str) -> Result<GhPublish, String> {
     Ok(GhPublish { kind, target: targets.first().cloned(), repo, body, edit_last })
 }
 
+/// Whether `command` replaces the body of an issue or a pull request
+/// (feedback #260): any `gh issue|pr edit` on the line that carries a body,
+/// also in the forms [`gh_publish`] cannot read back. For those the live text
+/// is not known, and the edit goes to the reviewer.
+pub(crate) fn replaces_a_body(command: &str) -> bool {
+    const BODY: [&str; 4] = ["--body", "--body-file", "-b", "-F"];
+    simple_commands(command, 0).iter().filter(|cmd| cmd.tool == "gh").any(|cmd| {
+        let words: Vec<&str> = cmd.args.iter().filter(|w| !w.op).map(|w| w.text.as_str()).collect();
+        let named: Vec<&str> = words.iter().copied().filter(|w| !w.starts_with('-')).collect();
+        named.windows(2).any(|w| matches!(w, ["issue" | "pr", "edit"]))
+            && words.iter().any(|w| {
+                let flag = if w.starts_with("--") { w.split('=').next().unwrap_or(w) } else { w.get(..2).unwrap_or(w) };
+                BODY.contains(&flag)
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2325,6 +2342,31 @@ mod tests {
             .map(|s| s.words.into_iter().map(|w| w.text).collect::<Vec<_>>())
             .filter(|s| !s.is_empty())
             .collect()
+    }
+
+    /// Feedback #260: every edit that carries a body, whatever stands around
+    /// it, and nothing that adds text or changes something else.
+    #[test]
+    fn an_edit_that_replaces_a_body_is_known_in_every_form() {
+        for yes in [
+            "gh issue edit 5 --body-file b.md",
+            "gh pr edit https://github.com/o/r/pull/9 -F b.md -R o/r",
+            "gh pr edit my-branch --body=text",
+            "gh issue edit 5 -btext",
+            "cd sub && gh issue edit 5 --body-file b.md",
+            "GH_HOST=ghe.example.com gh issue edit 5 -b text",
+        ] {
+            assert!(replaces_a_body(yes), "{yes}");
+        }
+        for no in [
+            "gh issue edit 5 --add-label bug",
+            "gh issue edit 5 --title 'a title'",
+            "gh issue create --title t --body-file b.md",
+            "gh issue comment 5 --body 'pr edit'",
+            "gh pr view 5",
+        ] {
+            assert!(!replaces_a_body(no), "{no}");
+        }
     }
 
     /// Feedback #83: gh's own rule decides whether a `gh api` call is a GET,

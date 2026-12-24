@@ -947,6 +947,12 @@ impl SignalingBridge {
                     tracing::warn!(?e, choice_id, "could not record the gate's body hash");
                 }
             }
+            // An edit's live text (0088), as the coverage check read it (#260).
+            if let Some(sha) = super::action_gate::park_live_sha() {
+                if let Err(e) = storage.set_tray_live_body_sha(choice_id, &sha).await {
+                    tracing::warn!(?e, choice_id, "could not record the live body's hash");
+                }
+            }
             // …and the scripts it runs that are readable now (0096, feedback #55).
             self.record_script_pins(session_id, choice_id, command).await;
         }
@@ -2188,7 +2194,7 @@ impl SignalingBridge {
             }
         }
         // An approved EDIT replaces a live body. If that body changed after the
-        // reviewer saw this edit's diff against it, running the edit would
+        // edit was queued or parked against it, running the edit would
         // overwrite the change with a body whose diff nobody saw — refused,
         // the same shape as the body-file check (EYES, s-3158eb35; 0088). A
         // re-read that FAILS is not evidence of a change: the edit runs and
@@ -2202,11 +2208,11 @@ impl SignalingBridge {
                         command,
                         row.as_ref(),
                         body,
-                        "NOT RUN: the live body this edit replaces changed after the reviewer saw \
-                         the diff against it, so the edit was not made — it would overwrite that \
-                         change. Re-issue the command; the reviewer reads the new diff first.",
-                        "the live body changed after the review",
-                        "approved but NOT RUN: the live body changed after review",
+                        "NOT RUN: the live body this edit replaces changed after the edit was asked \
+                         for, so the edit was not made — it would overwrite that change. Re-issue \
+                         the command; a reviewer in this session reads the new diff first.",
+                        "the live body changed after the edit was asked for",
+                        "approved but NOT RUN: the live body changed after the edit was asked for",
                     )
                     .await;
                     return GateRunOutcome::Refused;

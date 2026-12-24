@@ -2555,6 +2555,11 @@ hold a reviewer more strictly belonged to the native loop and went with it (D9).
   carries the diff against the issue's or PR's live body. That body's hash is
   stored on the gate (0088), and approval refuses the edit if the live body
   changed in between, the same shape as the body-file hash check (0084).
+  Since feedback #260 an edit parks on an earlier read only while the live
+  text is the one a delivered diff of the same edit was made against
+  (`Storage::edit_diff_delivered`). Otherwise, also when the live text cannot
+  be read, it is queued for the reviewer again. Every parked edit stores the
+  live hash where it could be read, so approval re-checks a re-issue too.
 
 The global list defaults EMPTY (no gating until configured in Settings).
 
@@ -2791,7 +2796,13 @@ re-arm and roster reconciliation are unchanged. What the user sees is stated on
 the card: `promote_queued_row` appends `✅ Review completed by <reviewer> at
 <time>` to the prompt (`promote_queued_gate_for_body`'s `review_note`), and a
 request that reaches them without a read says `⚠ Review SKIPPED — <why>` (no
-other reviewer, a user-approved reviewer-down override, a roster change). An
+other reviewer, a user-approved reviewer-down override, a roster change).
+Since feedback #256 a publish says it too, and one that parks because the
+reviewer had already received its exact body says `No new read: …`; a gate
+with no read of its own names the newest read an identical earlier gate of the
+session had, and whether what it publishes changed since
+(`Storage::earlier_read`: on both cards and in `choice`; its own state stays
+`unrecorded`). An
 urgent forced request fires `GateUrgent` at the queue (`under_review: true` —
 the toast reads "URGENT, under review", never "approval") AND at promotion
 (`under_review: false`, fresh repeats), so the user is alerted at once while

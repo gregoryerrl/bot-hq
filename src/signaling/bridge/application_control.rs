@@ -823,7 +823,8 @@ impl SignalingBridge {
     pub(crate) async fn explain_tray_row(&self, row: &crate::storage::SessionTrayEntry) -> Value {
         use crate::storage::{review_state, ReviewState};
         let command = row.command_text.as_deref();
-        let (status, note) = match review_state(row) {
+        let state = review_state(row);
+        let (status, note) = match state {
             ReviewState::Reviewed if row.reviewed_by.is_none() => ("reviewed", "the queued body was read and nothing blocking was filed, at `at`; who read it was not recorded (a read from before readers were recorded) — the session's current reviewer is not assumed"),
             ReviewState::Reviewed => ("reviewed", "the reviewer read the queued body and filed nothing blocking; the card was parked for the user after that read"),
             ReviewState::Skipped => ("skipped", "the card reached the user WITHOUT a reviewer's read; the prompt says why"),
@@ -832,7 +833,26 @@ impl SignalingBridge {
             ReviewState::NotApplicable => ("not_applicable", "a question or request is answered, not reviewed"),
             ReviewState::Unrecorded => ("unrecorded", "no structured review provenance on this row (a card older than the column, or one that never went through the review queue); this is not evidence that it was unreviewed — read the prompt"),
         };
-        let review = json!({"status": status, "by": row.reviewed_by, "at": row.reviewed_at, "note": note});
+        let mut review = json!({"status": status, "by": row.reviewed_by, "at": row.reviewed_at, "note": note});
+        // Feedback #256: this command as an earlier gate, and that gate's read.
+        if state == ReviewState::Unrecorded {
+            if let Some(storage) = self.storage_handle().await {
+                match storage.earlier_read(&row.choice_id).await {
+                    Ok(Some(read)) => {
+                        let what = if read.changed {
+                            "the same command, read then; a file it publishes or the live text it replaces changed since, so what stands now was not read"
+                        } else if read.live_uncompared {
+                            "the same command and body, read then; whether the live text it replaces changed since is not known"
+                        } else {
+                            "identical, read then; this gate itself has no read of its own"
+                        };
+                        review["earlier_read"] = json!({"gate_id": read.gate_id, "by": read.by, "at": read.at, "changed": read.changed, "live_uncompared": read.live_uncompared, "note": what});
+                    }
+                    Ok(None) => {}
+                    Err(e) => review["earlier_read"] = json!({"unknown": e.to_string()}),
+                }
+            }
+        }
         let body_files = match command {
             None => json!({"pinned": false, "paths": [], "current": "none", "note": "no command"}),
             Some(command) => match self.body_files_snapshot(&row.session_id, command).await {

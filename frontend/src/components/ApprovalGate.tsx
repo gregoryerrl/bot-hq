@@ -3,6 +3,7 @@ import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 import { CardNotes } from "./CardNotes";
 import { errorMessage } from "../hooks/useInvoke";
+import { earlierReadWords } from "../lib/cardNotes";
 import { cn } from "../lib/cn";
 import { authorColorClass } from "./authorColor";
 import { formatRelative, formatTimestamp, parseUtcMs } from "../lib/time";
@@ -201,8 +202,9 @@ export function ApprovalGate({
       )}
       <ClampedPrompt key={row.choice_id} text={gatePrompt(row)} />
       {/* Feedback #143: the reviewer's read as data, beside the prose note in
-          the prompt. Nothing is shown for a row with no recorded provenance
-          — an unrecorded read is not an unreviewed card. */}
+          the prompt. A row with no recorded provenance names the read of an
+          earlier, identical gate (#256), or nothing: an unrecorded read is
+          not an unreviewed card. */}
       {reviewLine(row) && (
         <p
           data-testid="gate-review"
@@ -502,7 +504,7 @@ function reviewLine(row: TrayRow): string | null {
     case "not_applicable":
       return row.command_text ? "No reviewer step (push gate) — it parks for you directly" : null;
     default:
-      return null;
+      return earlierReadWords(row.earlier_read);
   }
 }
 

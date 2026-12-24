@@ -1155,7 +1155,7 @@ impl SignalingBridge {
                 other => other,
             }
         };
-        let (note, covered) = match review {
+        let (note, covered, live_sha) = match review {
             OutwardReview::Refuse(text) => return Err(anyhow::anyhow!(text)),
             OutwardReview::Queued { reviewer_id } => {
                 // A prod_read the lists do not name is still a production read.
@@ -1180,27 +1180,41 @@ impl SignalingBridge {
                 if let Some(n) = &note {
                     tracing::warn!(session_id, agent, note = %n, "outward park proceeding with review precondition skipped");
                     // #127: the card discloses a skipped read, not only the
-                    // agent's reply.
-                    if explicit {
-                        card_extra.push_str(&format!("\n\n⚠ Review SKIPPED — {n}."));
-                    }
+                    // agent's reply; since #256 for every publish, not only
+                    // for a forced approval.
+                    card_extra.push_str(&format!("\n\n{} — {n}.", crate::storage::REVIEW_SKIPPED_MARKER));
                 }
-                (note, None)
+                // Every parked edit records the text it replaces (#260), also
+                // one no reviewer reads: approval refuses it if that moved.
+                let live = if super::outward_body::replaces_a_body(command) {
+                    self.live_body_sha(session_id, command).await.ok().flatten()
+                } else {
+                    None
+                };
+                (note, None, live)
             }
-            OutwardReview::Covered { reviewer, rows } => {
+            OutwardReview::Covered { reviewer, rows, live_sha } => {
                 let cited = covered_rows_text(&rows);
+                // #256: the card says it too; until then only the agent and
+                // the channel were told, and the card named no read at all.
+                card_extra.push_str(&format!(
+                    "\n\nNo new read: the reviewer ({reviewer}) already received this exact body ({cited})."
+                ));
                 (
                     Some(format!(
                         "coverage: the reviewer ({reviewer}) already received this exact body \
                          ({cited}), so it parks without a new review turn."
                     )),
                     Some((reviewer, cited)),
+                    live_sha,
                 )
             }
         };
-        // (The body hash is recorded as the row is written — `persist_question`
-        // — before the card is visible.)
-        let (gate_id, existing) = self.park_reviewed_command(session_id, agent, command, &card_extra).await?;
+        // (The body hash, and the live text's for an edit, are recorded as the
+        // row is written — `persist_question` — before the card is visible.)
+        let (gate_id, existing) = PARK_LIVE_SHA
+            .scope(live_sha, self.park_reviewed_command(session_id, agent, command, &card_extra))
+            .await?;
         // Feedback #40: a publish that parks on PRIOR review used to leave no
         // row at all — the reviewer could not tell it had gone to the user.
         // Say it in the channel, once per fresh park.
@@ -1958,8 +1972,11 @@ pub(crate) enum OutwardReview {
     /// Every body was already RECEIVED by the reviewer — `rows` are the
     /// covering message ids, oldest first. Parks straight for the user, and
     /// says so in the channel (feedback #40: a publish that parked on prior
-    /// review left no trace the reviewer could see).
-    Covered { reviewer: String, rows: Vec<i64> },
+    /// review left no trace the reviewer could see). `live_sha`: for an edit,
+    /// the hash of the live text the delivered diff was made against and that
+    /// still stands (feedback #260); the gate records this one, never a later
+    /// read of it.
+    Covered { reviewer: String, rows: Vec<i64>, live_sha: Option<String> },
 }
 
 /// Who takes a fresh read now (`fresh_reader`): see the function.
@@ -2400,7 +2417,25 @@ impl SignalingBridge {
             }
         }
         covering.sort_unstable();
-        Ok(OutwardReview::Covered { reviewer: reviewer_slug.clone(), rows: covering })
+        // An edit replaces a text, so its body alone does not say what it does
+        // (feedback #260). It is covered only while the live text is the one a
+        // delivered diff of this same edit was made against. A live text that
+        // moved, cannot be read, or was never shown goes to the reviewer.
+        let mut live_sha = None;
+        if super::outward_body::replaces_a_body(command) {
+            let queued = OutwardReview::Queued { reviewer_id: reviewer.id };
+            let Ok(Some(live)) = self.live_body_sha(session_id, command).await else { return Ok(queued) };
+            let body_sha = match self.body_files_digest(session_id, command).await {
+                None => None,
+                Some(Ok(sha)) => Some(sha),
+                Some(Err(_)) => return Ok(queued),
+            };
+            if !storage.edit_diff_delivered(session_id, command, body_sha.as_deref(), &live, cursor).await? {
+                return Ok(queued);
+            }
+            live_sha = Some(live);
+        }
+        Ok(OutwardReview::Covered { reviewer: reviewer_slug.clone(), rows: covering, live_sha })
     }
 
     /// The body a queued outward command carries, as the reviewer should read
@@ -3387,6 +3422,14 @@ tokio::task_local! {
     /// handler's own future, so a concurrent park of the same command from
     /// another request can never see it (EYES `bc832ca2`).
     static PARK_KIND: &'static str;
+    /// The hash of the live text the edit parked in THIS request's future
+    /// replaces, as the coverage check read it (feedback #260).
+    static PARK_LIVE_SHA: Option<String>;
+}
+
+/// The live text's hash for the row this future writes ([`PARK_LIVE_SHA`]).
+pub(super) fn park_live_sha() -> Option<String> {
+    PARK_LIVE_SHA.try_with(Clone::clone).ok().flatten()
 }
 
 /// Run `park` as a typed park of `kind`: its row is written with that
@@ -6523,7 +6566,8 @@ mod tests {
             .unwrap();
         storage.commit_delivery(eyes, &[(m.message_id(), None)]).await.unwrap();
 
-        let cmd = format!("gh issue edit 5 --body-file {path}");
+        // (A comment: an edit also needs its live text shown, #260.)
+        let cmd = format!("gh issue comment 5 --body-file {path}");
         let (gate_id, existing, note) =
             parked(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
         assert!(!existing);
@@ -6532,6 +6576,13 @@ mod tests {
             note.starts_with("coverage:") && note.contains(&format!("#{}", m.message_id())),
             "the note names the covering row, never a skip: {note}"
         );
+        let card = storage.get_tray_entry(&gate_id).await.unwrap().unwrap();
+        assert!(
+            card.prompt.contains("No new read: the reviewer (eyes) already received this exact body"),
+            "the card says it too (#256): {}",
+            card.prompt
+        );
+        assert_eq!(crate::storage::review_state(&card), crate::storage::ReviewState::Unrecorded, "it had no read of its own");
         // #40: the park on prior review is said in the channel, where the
         // reviewer reads it.
         let rows = storage.recent_row_bodies_upto("s1", i64::MAX, 20).await.unwrap();
@@ -6587,7 +6638,7 @@ mod tests {
             .await
             .unwrap();
         storage.commit_delivery(eyes, &[(m.message_id(), None)]).await.unwrap();
-        let cmd = format!("gh issue edit 5 --body-file {path}");
+        let cmd = format!("gh issue comment 5 --body-file {path}");
         let (_gate, _existing, note) =
             parked(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
         assert!(note.is_some_and(|n| n.contains(&format!("#{}", m.message_id()))));
@@ -6646,7 +6697,7 @@ mod tests {
         // No reviewers registered at all.
         let path = repo.path().join("b.md");
         std::fs::write(&path, "solo body").unwrap();
-        let (_gid, _existing, note) = parked(
+        let (gid, _existing, note) = parked(
             bridge
                 .park_gated_command(
                     "s1",
@@ -6660,6 +6711,8 @@ mod tests {
             note.as_deref().unwrap_or("").contains("skipped"),
             "the skip must be LOUD, not silent; note: {note:?}"
         );
+        let card = bridge.storage_handle().await.unwrap().get_tray_entry(&gid).await.unwrap().unwrap();
+        assert_eq!(crate::storage::review_state(&card), crate::storage::ReviewState::Skipped, "the card says it too (#256): {}", card.prompt);
     }
 
     /// The timeline branch (the ENTIRE #32 deadlock class): a content-free
@@ -7500,6 +7553,41 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         assert!(body.contains("NOT RUN: the live body this edit replaces changed"), "{body}");
         assert!(!repo.path().join("published").exists(), "the edit did not run");
         assert!(bridge.gate_status(&gate).await.unwrap().contains("NOT RUN"), "gate_status says so too");
+
+        // Feedback #260: the reviewer has the body, and not this diff. The
+        // re-issue is queued again and shows it against the text as it stands.
+        let (gate, existing) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+        assert!(!existing);
+        let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        let notice = message_by_id(&storage, row.body_row_id.unwrap()).await.content;
+        assert!(notice.contains("-Someone else's edit."), "{notice}");
+        let gate = promote(gate).await;
+        bridge.resolve_choice(&gate, "Reject".into()).await.unwrap();
+
+        // The live text did not move since that diff: parked without another
+        // read, and it records the live text itself.
+        let (gate, existing, note) = parked(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+        assert!(!existing && note.unwrap().starts_with("coverage:"));
+        let again = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        assert!(again.live_body_sha256.is_some());
+        assert_eq!(again.live_body_sha256, row.live_body_sha256);
+        assert!(again.body_row_id.is_none(), "no diff was posted for it");
+        let read = storage.earlier_read(&gate).await.unwrap().unwrap();
+        assert_eq!((read.changed, read.live_uncompared), (false, false));
+
+        // So the check at approval holds for the re-issue too.
+        let live = repo.path().join("live.json");
+        std::fs::write(&live, serde_json::json!({"body": "A third text.", "url": "https://github.com/o/r/pull/5"}).to_string()).unwrap();
+        let ResolveOutcome::DeliveredOutOfBand { body, .. } = bridge.resolve_choice(&gate, "Approve".into()).await.unwrap() else {
+            panic!("expected the result row");
+        };
+        assert!(body.contains("NOT RUN: the live body this edit replaces changed"), "{body}");
+        assert!(!repo.path().join("published").exists(), "the edit did not run");
+
+        // A live text that cannot be read proves nothing: queued.
+        std::fs::write(&live, "not json").unwrap();
+        let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+        assert!(storage.get_tray_entry(&gate).await.unwrap().unwrap().live_body_sha256.is_none());
     }
 
     /// The other half: an approved queued edit whose live body did NOT move

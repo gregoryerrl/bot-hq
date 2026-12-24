@@ -15,6 +15,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isApproval, isTrayItem } from "../components/HaltBanner";
 import type { ResolveResult, SessionTrayView } from "../lib/bindings";
+import { earlierReadWords } from "../lib/cardNotes";
 import { plainLine } from "../lib/plainLine";
 import { formatShort } from "../lib/time";
 
@@ -102,7 +103,7 @@ export function cardRow(c: Card): { what: string; line: string } {
 
 /** The reviewer's read, as the classic gate says it (`reviewLine`), from the
  *  row's structured state; `null` when there is nothing to say. */
-export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "reviewed_at" | "command_text">): string | null {
+export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "reviewed_at" | "earlier_read" | "command_text">): string | null {
   switch (c.review_state) {
     case "reviewed": {
       const at = c.reviewed_at ? ` · ${formatShort(c.reviewed_at)}` : "";
@@ -115,7 +116,7 @@ export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "revi
     case "not_applicable":
       return c.command_text ? "No reviewer step (push gate) — it parks for you directly" : null;
     default:
-      return null;
+      return earlierReadWords(c.earlier_read);
   }
 }
 

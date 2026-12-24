@@ -21,6 +21,10 @@ and in `docs/rebuild-archive/`.
 
 **An agent can rewrite its own document after a restart of bot-hq.** What each agent had read whole was forgotten at every restart, so its next rewrite was refused and the document read again first. It is kept now until the session closes. A document that you or another agent changed since is still protected.
 
+**An approval says when its text was read before.** A command asked for again named no read, although the reviewer had read the same one minutes earlier. The card now names that earlier approval, its reader and its time, or says that what it publishes has changed since. An approval that reached you without a reviewer says so.
+
+**An edit asked for again cannot overwrite a change nobody saw.** When the text of a GitHub issue or pull request had changed since the reviewer saw the edit's diff, the edit was refused, and asking again put it straight on your approval card: the reviewer was not shown the new diff, and the text was not checked again before the edit ran. The reviewer now reads the new diff first, and every approved edit is checked against the text it was asked for. An edit whose text did not change still reaches you without a second read.
+
 **A controller's replies carry the time.** Each reply of `app_control` says when bot-hq answered, so a Driver dates what it read instead of guessing.
 
 **Relay: cards are answered at the Driver's station.** A row in the radio's Cards pane opens the whole card under it, with the exact command, the reviewer's read and the same buttons and keys as in the Queue; a card on the Desk opens there too. An open card and what you typed on it stay while a new session is read, a card takes the keyboard only when you pick it, and the second click of a double click decides nothing. A last station, "No Driver", holds the sessions and tasks no open Driver directs, while there are any.
