@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
+import { useActivityStore } from "../stores/activity";
 import RelayApp from "./RelayApp";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -44,6 +45,7 @@ let findings: unknown[];
 const BODY_FILE_GATE = "gh issue comment 5 --body-file /tmp/x.md";
 
 beforeEach(() => {
+  useActivityStore.setState(useActivityStore.getInitialState());
   closedAt = null;
   rows = [];
   trayRead = "ok";
@@ -289,6 +291,15 @@ describe("Relay's session page", () => {
     await moveTo("verify");
     // The answered question does not come back with the next phase.
     await moveTo("plan");
+  });
+
+  it("has Pause once, among the page's tools, while a turn runs", async () => {
+    renderPage();
+    await screen.findByRole("button", { name: "Send to session" });
+    act(() => useActivityStore.getState().setActivity("s-1", "busy", { hands: true }, null, { hands: Date.now() - 180_000 }));
+    expect(await screen.findByRole("button", { name: "Stage" })).toBeInTheDocument();
+    expect(screen.getByTestId("turn-age")).toHaveTextContent("· 3m · 0 tools");
+    expect(within(document.querySelector<HTMLElement>(".rl-sess")!).getAllByRole("button", { name: "Pause" })).toHaveLength(1);
   });
 
   it("names on its Send button where the message goes, beside the Driver radio's own", async () => {

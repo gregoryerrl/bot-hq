@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: the halt banner's last line agrees with its first.** Under "its Driver's move" it still asked you to answer. It now says that the Driver goes on with the session and that a message from you resumes it too. Code in a recap is drawn as code, and an opened recap leaves the chat most of the page.
+
+**Relay: a running turn takes one line on a session's page, and Pause stands once.** The line broke into columns when it was long, and Pause was both beside it and at the top of the page. It is now at the top only.
+
 **A task whose session is gone offers no message box.** A message to a session that Claude Code no longer lists reached nobody. The page says so once, in the classic shell and in Relay, and no longer shows "seen just now" beside "Gone".
 
 **A turn's age counts from the turn's start.** The line "is working · 1h 46m · 212 tools" was worked out from the chat, and ran through a halt, a restart and a wake into the turns before. bot-hq now notes when it hands a turn to a participant, and the age and the tool calls count from there, in the classic session page and in Relay. Where no start is known the line shows no age. "212+ tools" means that older messages of the turn are not loaded.

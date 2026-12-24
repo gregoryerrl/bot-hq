@@ -74,9 +74,24 @@ describe("HaltBanner", () => {
     // A Driver whose ring stopped by itself, in Relay: at rest, asking nothing.
     expect(says({}, "resting")).toMatch(/AT REST.*nothing is asked of you/);
     expect(says({})).toContain("the session is waiting on you");
+    // The last line agrees with the first: only a halt that waits on the user asks for an answer.
+    for (const standing of ["driver", "resting"] as const) expect(says({ driver }, standing)).not.toContain("Answering");
+    expect(says({ driver }, "yours")).toContain("clears this and resumes the session");
+    // One that counts down offers to be cut short, whoever directs the session.
+    expect(says({ driver, wake_at: "2999-01-01T00:00:00Z" }, "waking")).toMatch(/answer to cut it short.*Answering/);
     expect(says({ driver: { ...driver, cannot_be_woken: "paused" } })).toContain(
       "the session is waiting on you — its Driver cannot be woken: paused",
     );
+  });
+
+  it("draws a recap's inline code in Relay, and leaves it as written on the classic page", () => {
+    const reason = "Run `npm test` and say `ok`.";
+    const view = render(<HaltBanner halt={halt({ reason })} rows={[]} standing="yours" />);
+    expect([...view.container.querySelectorAll("code")].map((c) => c.textContent)).toEqual(["npm test", "ok"]);
+    expect(screen.getByRole("status")).toHaveTextContent("Run npm test and say ok.");
+    view.rerender(<HaltBanner halt={halt({ reason })} rows={[]} />);
+    expect(view.container.querySelector("code")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(reason);
   });
 
   it("holds exactly ONE halt — the slot, not a list", () => {

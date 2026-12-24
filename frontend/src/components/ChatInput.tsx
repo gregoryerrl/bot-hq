@@ -1085,7 +1085,8 @@ function WorkerLine({
         const running = sessionId ? runningTool(messages, slug) : null;
         const start = started?.[key];
         return (
-          <span key={key} className="flex min-w-0 items-center gap-1.5">
+          // `turn-worker`, `turn-line`: Relay keeps them on one line (relay.css).
+          <span key={key} className="turn-worker flex min-w-0 items-center gap-1.5">
             {i > 0 && <span className="text-on-surface-variant/40">·</span>}
             <span className={cn("font-semibold", authorColorClass(shown, hues))}>
               {shown}
@@ -1176,7 +1177,7 @@ function TurnStatus({
     return <span className="animate-pulse">Stopping the turn…</span>;
   }
   return (
-    <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+    <span className="turn-line flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
       {anyBusy(busy) ? (
         <WorkerLine busy={busy} label={label} slugOf={slugOf} hues={hues} sessionId={sessionId} />
       ) : (

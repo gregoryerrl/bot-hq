@@ -382,6 +382,8 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
                 <ChatInput
                   key={sessionId}
                   {...inputProps}
+                  // Pause stands once, among the page's tools above.
+                  onCancel={undefined}
                   // The Driver radio's composer stands beside this one.
                   placeholder="Message every participant of this session…"
                   sendLabel="Send to session"

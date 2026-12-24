@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { clampOverflows, useMeasuredClampOverflow } from "../hooks/useClampOverflow";
 import type { HaltDriver } from "../lib/bindings";
 import { cn } from "../lib/cn";
@@ -115,6 +115,34 @@ function haltHeader(
   return ["HALT", stuck ? `the session is waiting on you — ${stuck}` : "the session is waiting on you"];
 }
 
+/** What an answer would do: the banner's last line, which must not ask for one
+ *  under a header that says nothing waits on the user. */
+function haltFoot(halt: SessionHalt, standing: HaltStanding | undefined, approval: boolean): string {
+  // An approval has TAKEN the input box (rc3 D33), so "answer here" would
+  // point at a textarea that is not on screen. Both can be pending at once:
+  // one participant can park an approval while another halts.
+  if (approval) return "Answer the approval below first — something is blocked on it.";
+  if (heldBy(halt.declared_by))
+    return "Your message releases it and resumes the session. An answer in the tray is recorded and leaves it at rest.";
+  if (!halt.wake_at && standing === "driver")
+    return "Its Driver goes on with it. A message or an answer from you resumes it too.";
+  if (!halt.wake_at && standing === "resting") return "A message from you starts it again.";
+  return "Answering — here or in the tray — clears this and resumes the session.";
+}
+
+/** A recap with its `inline code` drawn as code; the marks are dropped. */
+function withInlineCode(text: string): ReactNode[] {
+  return text.split(/`([^`\n]+)`/).map((part, i) =>
+    i % 2 === 1 ? (
+      <code key={i} className="font-code-sm text-code-sm">
+        {part}
+      </code>
+    ) : (
+      part
+    ),
+  );
+}
+
 /** `mm:ss` (or `h:mm:ss` past an hour) until `wakeAtMs`, floored at zero. */
 export function countdownLabel(wakeAtMs: number, nowMs: number): string {
   const total = Math.max(0, Math.floor((wakeAtMs - nowMs) / 1000));
@@ -152,7 +180,8 @@ export function HaltBanner({
   halt?: SessionHalt | null;
   /** Relay: whose move the halt is (`lib/standing.ts`) — a participant's halt
    *  in a session a Driver directs is that Driver's, and a Driver at rest asks
-   *  nothing. The classic page passes none and leaves every halt the user's. */
+   *  nothing; the last line then agrees, and the recap's inline code is drawn.
+   *  The classic page passes none and leaves every halt the user's. */
   standing?: HaltStanding;
   /** Every tray row for this session — read ONLY for the questions pointer.
    *  Halts are not rows (rc3 D35); approvals belong to the gate. */
@@ -286,12 +315,13 @@ export function HaltBanner({
           <span
             ref={reasonRef}
             className={cn(
-              "whitespace-pre-wrap break-words",
+              // `halt-recap`: Relay's page bounds it lower still (relay.css).
+              "halt-recap whitespace-pre-wrap break-words",
               !expanded && "line-clamp-3",
               expanded && "block max-h-[45vh] overflow-y-auto overflow-x-hidden",
             )}
           >
-            {activeHalt.reason}
+            {standing === undefined ? activeHalt.reason : withInlineCode(activeHalt.reason)}
           </span>
           {(recapOverflows(activeHalt.reason) || measuredOverflow) && (
             <Button
@@ -310,15 +340,7 @@ export function HaltBanner({
         </Button>
       )}
       <p className="mt-1 font-code-sm text-code-sm text-muted">
-        {/* An approval has TAKEN the input box (rc3 D33), so "answer here"
-            would point at a textarea that is not on screen. Both can be
-            pending at once: one participant can park an approval while
-            another halts. */}
-        {approvals.length > 0
-          ? "Answer the approval below first — something is blocked on it."
-          : heldBy(activeHalt.declared_by)
-            ? "Your message releases it and resumes the session. An answer in the tray is recorded and leaves it at rest."
-            : "Answering — here or in the tray — clears this and resumes the session."}
+        {haltFoot(activeHalt, standing, approvals.length > 0)}
       </p>
     </div>
   );
