@@ -45,7 +45,7 @@ export const PAUSE_DETAIL_WORDS: Record<string, string> = {
   at_rest: "at rest",
   turn_in_flight: "a turn is still stopping",
   stopping: "its stop is still settling",
-  exit_unconfirmed: "a stopped runtime was not seen to exit",
+  exit_unconfirmed: "a runtime was not seen to stop or to exit",
 };
 
 export interface AgentRow {

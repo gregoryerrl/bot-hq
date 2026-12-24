@@ -1442,6 +1442,9 @@ impl AppState {
                 unconfirmed.push(slug.clone());
             }
         }
+        // A stop is read back too, never taken from the signal alone (#250).
+        // The reading has run since the signal, within its own bound.
+        let running = activity.confirm_stops(&stopped).await;
         let stop_window_ms = deferred_ms + entered.elapsed().as_millis() as u64;
         // An end not confirmed in time leaves the session paused but not at
         // rest (#216 A4): the readers and the window say so until Resume.
@@ -1454,7 +1457,7 @@ impl AppState {
             self.pause_records.refresh(&self.storage, session_id, stamp).await;
         }
         if !stopped.is_empty() {
-            tracing::info!(session_id, ?stopped, window_ms = stop_window_ms, "pause: unguarded runtimes stopped at the process");
+            tracing::info!(session_id, ?stopped, ?running, window_ms = stop_window_ms, "pause: unguarded runtimes dealt with at the process");
         }
 
         // Record BEFORE acting: a SIGKILL tears the session down, and telemetry
@@ -1497,9 +1500,17 @@ impl AppState {
                 stopped.iter().map(|(slug, _)| slug.as_str()).collect::<Vec<_>>().join(", ")
             );
             let mut parts = Vec::new();
-            let held = [names(GroupStop::Stopped), names(GroupStop::Absent)].concat();
+            let mut held = [names(GroupStop::Signalled), names(GroupStop::Absent)].concat();
+            held.retain(|slug| !running.iter().any(|r| r == slug));
             if !held.is_empty() {
                 parts.push(format!("{} is held stopped until Resume", held.join(", ")));
+            }
+            if !running.is_empty() {
+                parts.push(format!(
+                    "{} was sent the stop, and a process of it still ran {} s later: it may go on during the Pause",
+                    running.join(", "),
+                    crate::agents::spawn::STOP_READBACK.as_secs()
+                ));
             }
             let ended = names(GroupStop::Ended);
             if !ended.is_empty() {
@@ -3800,6 +3811,18 @@ mod tests {
         let resumed = ticks();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(ticks() > resumed, "Resume continues it");
+
+        // #250: a stop that never shows in the process's state is said, and
+        // the session does not read at rest.
+        crate::agents::spawn::lose_stops(&sid, "hands", usize::MAX);
+        activity.set_cancelling(true);
+        activity.set_paused(true);
+        let t = ticket(&state, &sid).await;
+        state.interrupt_then_escalate(&sid, "2026-12-15T10:05:00Z", 0, false, None, t).await;
+        assert_eq!(activity.pause_detail(), Some(crate::core::activity::PAUSE_EXIT_UNCONFIRMED));
+        let rows = storage.messages_for_session(&sid, None).await.unwrap();
+        let said = &rows.last().unwrap().content;
+        assert!(said.contains("hands was sent the stop, and a process of it still ran 3 s later") && !said.contains("held stopped"), "{said}");
         unsafe { libc::kill(-(runtime.id() as i32), libc::SIGKILL); }
         let _ = runtime.wait();
         crate::agents::spawn::unregister_group(&sid, "hands", runtime.id());

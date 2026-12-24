@@ -3212,10 +3212,16 @@ async fn tell_gate_unarmed(storage: &Storage, cfg: &PumpConfig) {
     warn!(agent = %cfg.slug, "the prompt gate is not armed for this runtime");
     let mut now = String::new();
     if let Some(activity) = cfg.activity.as_ref() {
-        for (slug, stopped) in activity.stop_unguarded() {
-            tracing::info!(slug, ?stopped, "an unguarded runtime found during a Pause was held");
+        let stops = activity.stop_unguarded();
+        let running = activity.confirm_stops(&stops).await;
+        for (slug, stopped) in stops {
+            tracing::info!(slug, ?stopped, ?running, "an unguarded runtime found during a Pause was held");
             if *slug == *cfg.slug {
                 now = match stopped {
+                    _ if running.contains(&slug) => format!(
+                        " The session is paused and {slug}'s process was sent the stop, but it still ran {} s later: it may go on during the Pause.",
+                        crate::agents::spawn::STOP_READBACK.as_secs()
+                    ),
                     crate::agents::spawn::GroupStop::Ended => format!(
                         " The session is paused and {slug}'s process could not be stopped, so it was ended; Resume starts it again."
                     ),

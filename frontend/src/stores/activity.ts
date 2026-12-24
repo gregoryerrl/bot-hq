@@ -23,7 +23,7 @@ export type AgentBusy = Record<string, boolean>;
 
 /** How a paused session stands (#216 A4, `pause_detail` on
  *  `session:activity`): the Pause took and nothing runs; a turn is still
- *  stopping; or a runtime the Pause ended was not seen to exit. */
+ *  stopping; or a runtime was not seen to stop, or one it ended to exit. */
 export type PauseDetail =
   | "at_rest"
   | "turn_in_flight"

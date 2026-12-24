@@ -48,13 +48,24 @@ pub static CHILD_PIDS: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(|| Mutex::n
 /// waits on, so a recycled pid is never signalled), and the participant's
 /// slot keeps its mark on every platform, so a runtime registering under it
 /// later is stopped or ended in the same way (EYES 5b805da8).
+///
+/// A stop is a signal, and one that lands while a process executes another
+/// program in its place (a launcher) is lost though `kill` reports success
+/// (feedback #250). So after each stop the processes' state is read back, and
+/// the signal sent again until it shows ([`read_back`]).
 #[derive(Default)]
 struct Group {
     members: Vec<Member>,
     frozen: bool,
+    readback: StopReadback,
+    /// The newest stop's number: only its own reader settles `readback`.
+    stop: u64,
     /// A test's stand-in for a platform without a process stop.
     #[cfg(test)]
     no_stop: bool,
+    /// How many of a test's next stop signals are lost, `kill` reporting success.
+    #[cfg(test)]
+    lose_stops: std::cell::Cell<usize>,
 }
 
 struct Member {
@@ -75,8 +86,9 @@ fn groups() -> std::sync::MutexGuard<'static, HashMap<(String, String), Group>> 
 /// What a Pause did to a participant's processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupStop {
-    /// Every process it owns is stopped.
-    Stopped,
+    /// Every process it owns was sent the stop. Whether they stopped is read
+    /// back meanwhile: [`await_stopped`].
+    Signalled,
     /// A process it owns could not be stopped (Windows, or a failed signal)
     /// and was ended by its owner's kill. The participant is stale until
     /// Resume starts it again; [`await_ended`] confirms the exit.
@@ -85,6 +97,24 @@ pub enum GroupStop {
     /// as it registers.
     Absent,
 }
+
+/// What the state of a participant's processes says of the Pause's stop.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopReadback {
+    /// Nothing is owed: no stop was sent, or each process reads stopped.
+    #[default]
+    Settled,
+    /// A stop was sent and is not read back yet.
+    Waiting,
+    /// A process still ran when [`STOP_READBACK`] was over.
+    Unconfirmed,
+}
+
+/// How long a stop is read back and sent again. The moment in which one is
+/// lost lasts milliseconds; the rest is room for a loaded machine.
+pub(crate) const STOP_READBACK: Duration = Duration::from_secs(3);
+/// Between two reads.
+const STOP_READ_EVERY: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy)]
 enum GroupSignal {
@@ -120,7 +150,76 @@ impl Group {
         if self.no_stop {
             return false;
         }
+        #[cfg(test)]
+        if self.lose_stops.get() > 0 {
+            self.lose_stops.set(self.lose_stops.get() - 1);
+            return true;
+        }
         signal_group(pid, GroupSignal::Stop)
+    }
+
+    /// The processes the Pause's stop is owed by: not those being ended.
+    fn held(&self) -> Vec<u32> {
+        self.members.iter().filter(|m| !m.ending).map(|m| m.pid).collect()
+    }
+}
+
+/// A stop was just sent to `group`: read its processes' state back on a thread
+/// of its own, sending the stop again to one that runs, until each reads
+/// stopped, [`STOP_READBACK`] is over, or a newer stop or Resume takes over.
+fn read_back(session: &str, agent: &str, group: &mut Group) {
+    static STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stop = STOPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    group.stop = stop;
+    group.readback = StopReadback::Waiting;
+    let key = (session.to_string(), agent.to_string());
+    let until = std::time::Instant::now() + STOP_READBACK;
+    let reader = std::thread::Builder::new().name("pause-readback".into()).spawn(move || loop {
+        std::thread::sleep(STOP_READ_EVERY);
+        let mut g = groups();
+        let Some(group) = g.get_mut(&key).filter(|g| g.frozen && g.stop == stop) else { return };
+        let running: Vec<u32> = group.held().into_iter().filter(|pid| !super::stop_state::reads_stopped(*pid)).collect();
+        if running.is_empty() {
+            group.readback = StopReadback::Settled;
+            return;
+        }
+        if std::time::Instant::now() >= until {
+            warn!(session = %key.0, agent = %key.1, ?running, "a Pause's stop was not confirmed: these processes do not read stopped");
+            group.readback = StopReadback::Unconfirmed;
+            return;
+        }
+        for pid in running {
+            // A failure here is a group that just ended, which the next read sees.
+            group.stop(pid);
+        }
+    });
+    if let Err(e) = reader {
+        warn!(session, agent, error = %e, "a Pause's stop could not be read back");
+        group.readback = StopReadback::Unconfirmed;
+    }
+}
+
+/// What the Pause of `session` still waits for from its stops: `Waiting`
+/// while one is read back, else `Unconfirmed` when one was not confirmed.
+pub(crate) fn stop_readback(session: &str) -> StopReadback {
+    let g = groups();
+    let of_session = || g.iter().filter(|((s, _), group)| s == session && group.frozen).map(|(_, group)| group.readback);
+    [StopReadback::Waiting, StopReadback::Unconfirmed].into_iter().find(|state| of_session().any(|r| r == *state)).unwrap_or_default()
+}
+
+/// Wait until the stop sent to `agent` is read back. `true` when each of its
+/// processes reads stopped (or a Resume ended the stop), `false` when one
+/// still ran at the end.
+pub(crate) async fn await_stopped(session: &str, agent: &str) -> bool {
+    let key = (session.to_string(), agent.to_string());
+    loop {
+        match groups().get(&key).filter(|g| g.frozen).map(|g| g.readback) {
+            None | Some(StopReadback::Settled) => return true,
+            Some(StopReadback::Unconfirmed) => return false,
+            // The reader ends by itself, within its bound.
+            Some(StopReadback::Waiting) => {}
+        }
+        tokio::time::sleep(STOP_READ_EVERY).await;
     }
 }
 
@@ -143,12 +242,17 @@ pub(crate) fn register_owned_group(session: &str, agent: &str, pid: u32, end: Op
     let mut g = groups();
     let group = g.entry((session.to_string(), agent.to_string())).or_default();
     let mut member = Member { pid, end, ending: false };
-    if group.frozen && !group.stop(pid) {
+    let signalled = group.frozen && group.stop(pid);
+    if group.frozen && !signalled {
         warn!(session, agent, pid, "a runtime that started while its participant is held by a Pause could not be stopped; ending it");
         // Not left running unseen while paused: ended, as a failed stop is.
         member.end();
     }
     group.members.push(member);
+    if signalled {
+        // Just spawned, it may be executing its program at this very moment.
+        read_back(session, agent, group);
+    }
 }
 
 /// A test's bare process, ended by its group when it must be.
@@ -162,8 +266,11 @@ pub(crate) fn unregister_group(session: &str, agent: &str, pid: u32) {
     let key = (session.to_string(), agent.to_string());
     if let Some(group) = g.get_mut(&key) {
         group.members.retain(|m| m.pid != pid);
-        if group.members.is_empty() && !group.frozen {
-            g.remove(&key);
+        if group.members.is_empty() {
+            group.readback = StopReadback::Settled;
+            if !group.frozen {
+                g.remove(&key);
+            }
         }
     }
 }
@@ -179,9 +286,11 @@ pub(crate) fn stop_group(session: &str, agent: &str) -> GroupStop {
         return GroupStop::Absent;
     }
     let mut ended = false;
-    let pids: Vec<u32> = group.members.iter().filter(|m| !m.ending).map(|m| m.pid).collect();
-    for pid in pids {
-        if !group.stop(pid) {
+    let mut signalled = false;
+    for pid in group.held() {
+        if group.stop(pid) {
+            signalled = true;
+        } else {
             warn!(session, agent, pid, "a Pause could not stop this runtime's process; ending it");
             if let Some(member) = group.members.iter_mut().find(|m| m.pid == pid) {
                 member.end();
@@ -189,7 +298,10 @@ pub(crate) fn stop_group(session: &str, agent: &str) -> GroupStop {
             ended = true;
         }
     }
-    if ended || group.members.iter().any(|m| m.ending) { GroupStop::Ended } else { GroupStop::Stopped }
+    if signalled {
+        read_back(session, agent, group);
+    }
+    if ended || group.members.iter().any(|m| m.ending) { GroupStop::Ended } else { GroupStop::Signalled }
 }
 
 /// Wait until every process of `agent` whose end was asked for has exited —
@@ -221,6 +333,7 @@ pub(crate) fn continue_groups(session: &str) -> (usize, usize) {
         }
         if group.frozen {
             group.frozen = false;
+            group.readback = StopReadback::Settled;
             for member in group.members.iter_mut().filter(|m| !m.ending) {
                 if signal_group(member.pid, GroupSignal::Continue) {
                     continued += 1;
@@ -251,6 +364,13 @@ pub(crate) fn stops_processes(session: &str, agent: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn simulate_no_stop(session: &str, agent: &str) {
     groups().entry((session.to_string(), agent.to_string())).or_default().no_stop = true;
+}
+
+/// Lose the next `n` stop signals to `agent` of `session`, as a process that is
+/// executing another program does.
+#[cfg(all(test, unix))]
+pub(crate) fn lose_stops(session: &str, agent: &str, n: usize) {
+    groups().entry((session.to_string(), agent.to_string())).or_default().lose_stops.set(n);
 }
 
 /// Is `agent` of `session` marked stopped?

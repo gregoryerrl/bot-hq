@@ -779,7 +779,7 @@ describe("ChatInput paused bar", () => {
     expect(screen.getByText(/a turn is still stopping/)).toBeInTheDocument();
     set("exit_unconfirmed");
     rerender(<ChatInput sessionId="s-pause" activity="paused" onSend={() => {}} onResume={() => {}} />);
-    expect(screen.getByText(/was not seen to exit/)).toBeInTheDocument();
+    expect(screen.getByText(/was not seen to stop or to exit/)).toBeInTheDocument();
     set("at_rest");
     rerender(<ChatInput sessionId="s-pause" activity="paused" onSend={() => {}} onResume={() => {}} />);
     expect(screen.getByText(/agents halted/)).toBeInTheDocument();

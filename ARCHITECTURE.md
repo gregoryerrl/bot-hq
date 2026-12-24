@@ -468,7 +468,14 @@ a participant begins and no model call is made, whatever started the turn.
   does not stop within `INTERRUPT_ESCALATION`. The Pause's process-level stop
   (`ActivityTracker::stop_unguarded_of`, generation-scoped) suspends or ends an
   unguarded runtime before any bookkeeping, and an end is confirmed (5 s)
-  before the session reads paused.
+  before the session reads paused. So is a stop: a `SIGSTOP` that lands while a
+  process executes another program in its place (a launcher) is lost though
+  `kill` reports success, so after each stop bot-hq reads the state of the
+  group's processes back every 10 ms (`agents/stop_state.rs`) and sends the
+  signal again to a group that runs, for at most 3 s (`spawn::read_back`). The
+  same goes for a runtime that starts under a Pause, whose first moment is the
+  likeliest to lose one. A stop never read back is said in the channel and
+  reads `exit_unconfirmed`.
 - *Agent actions during a Pause.* An MCP call, a Tool Gate hook, a pre-push hook
   or a posture check of a paused session is refused at admission
   (`pause_admission`), and every agent-written effect checks again at its commit
@@ -480,9 +487,9 @@ a participant begins and no model call is made, whatever started the turn.
   paused while this was being done…". User actions (answers, Discard, approved
   runs) and the host's own notices are not fenced.
 - *What a paused session says.* `ActivityTracker::pause_reading`: `pause` =
-  `at_rest` | `turn_in_flight` | `stopping` (the Pause's own stop not settled)
-  | `exit_unconfirmed` (an ended runtime not seen to exit within 5 s; held until
-  Resume), `paused_at`, `turn_in_flight`, `usage_after_pause` (model usage
+  `at_rest` | `turn_in_flight` | `stopping` (the Pause's own stop not settled,
+  or one not read back yet) | `exit_unconfirmed` (a runtime not seen to stop
+  within 3 s, or an ended one to exit within 5 s; held until Resume), `paused_at`, `turn_in_flight`, `usage_after_pause` (model usage
   reported while the Pause was in effect, with its arrival time — the time it
   reached bot-hq, not when the call began). It is on the `session:activity`
   event and the `get_session_runtime` snapshot (the paused state only), in

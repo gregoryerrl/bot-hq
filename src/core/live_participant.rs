@@ -188,8 +188,10 @@ impl CandidateDraft {
         // it is stopped now and continued at Resume — or, where it cannot be
         // stopped, ended by its owner's kill and fenced until Resume (#216,
         // EYES 84548bd0, 5b805da8; the tracker does both).
-        for (slug, stopped) in context.activity.stop_unguarded() {
-            tracing::info!(slug, ?stopped, "a runtime started during a Pause was held");
+        let stops = context.activity.stop_unguarded();
+        let running = context.activity.confirm_stops(&stops).await;
+        if !stops.is_empty() {
+            tracing::info!(?stops, ?running, "the runtimes of a session started during a Pause were held");
         }
         let pump = PumpConfig {
             participant_id: Some(self.p.id),

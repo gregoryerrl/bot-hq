@@ -467,7 +467,7 @@ export function ChatInput({
   // the paused bar offers Resume / Close.
   const paused = activity === "paused";
   // #216 A4: how the Pause stands — the bar says when a turn is still
-  // stopping, or a runtime the Pause ended was not seen to exit.
+  // stopping, or a runtime was not seen to stop, or one it ended to exit.
   const pauseDetail = useActivityStore((s) =>
     sessionId ? s.pauseDetailBySession[sessionId] : undefined,
   );
@@ -477,7 +477,7 @@ export function ChatInput({
       : pauseDetail === "stopping"
         ? " — its stop is still settling. Type below to steer, or"
         : pauseDetail === "exit_unconfirmed"
-        ? " — a stopped runtime was not seen to exit. Type below to steer, or"
+        ? " — a runtime was not seen to stop or to exit. Type below to steer, or"
         : " — agents halted. Type below to steer, or";
   // Drop the local "Resuming…" latch once the backend leaves paused.
   useEffect(() => {

@@ -176,7 +176,8 @@ pub struct PausedUsage {
 }
 
 /// How a paused session stands (#216 A4): the Pause took and nothing runs;
-/// a turn is still stopping; or a runtime it ended has not been seen exit.
+/// a turn is still stopping; or a runtime was not seen to stop, or one it ended
+/// to exit.
 pub const PAUSE_AT_REST: &str = "at_rest";
 pub const PAUSE_TURN_IN_FLIGHT: &str = "turn_in_flight";
 pub const PAUSE_EXIT_UNCONFIRMED: &str = "exit_unconfirmed";
@@ -475,6 +476,22 @@ impl ActivityTracker {
         stopped
     }
 
+    /// Wait until the stops of [`stop_unguarded`](Self::stop_unguarded) are
+    /// read back (a signal can be lost, feedback #250), and let the readers
+    /// and the window have the result. Returns the participants a process of
+    /// which still ran at the end; the Pause then does not read at rest.
+    pub async fn confirm_stops(&self, stops: &[(String, crate::agents::spawn::GroupStop)]) -> Vec<String> {
+        let mut unconfirmed = Vec::new();
+        for (slug, how) in stops {
+            if *how != crate::agents::spawn::GroupStop::Absent && !crate::agents::spawn::await_stopped(&self.session_id, slug).await {
+                unconfirmed.push(slug.clone());
+            }
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.recompute_locked(&mut g, false);
+        unconfirmed
+    }
+
     /// A Pause began whose process stop is still owed: the cancel does not
     /// settle until [`end_pause_stop`](Self::end_pause_stop).
     pub fn begin_pause_stop(&self) {
@@ -568,13 +585,18 @@ impl ActivityTracker {
     }
 
     fn pause_detail_locked(&self, g: &Inner) -> Option<&'static str> {
+        use crate::agents::spawn::{stop_readback, StopReadback};
         if !self.paused.load(Ordering::Acquire) {
-            None
-        } else if g.any_turn() {
+            return None;
+        }
+        // The processes' own state, whoever sent the stop: the Pause, a late
+        // discovery, or a runtime registering under it.
+        let stops = stop_readback(&self.session_id);
+        if g.any_turn() {
             Some(PAUSE_TURN_IN_FLIGHT)
-        } else if g.cancelling || g.pause_stop_pending {
+        } else if g.cancelling || g.pause_stop_pending || stops == StopReadback::Waiting {
             Some(PAUSE_STOPPING)
-        } else if g.exit_unconfirmed {
+        } else if g.exit_unconfirmed || stops == StopReadback::Unconfirmed {
             Some(PAUSE_EXIT_UNCONFIRMED)
         } else {
             Some(PAUSE_AT_REST)
@@ -954,7 +976,7 @@ mod tests {
         // Not paused: nothing is stopped.
         assert!(t.stop_unguarded().is_empty());
         t.set_paused(true);
-        assert_eq!(t.stop_unguarded(), vec![("hands".to_string(), GroupStop::Stopped)]);
+        assert_eq!(t.stop_unguarded(), vec![("hands".to_string(), GroupStop::Signalled)]);
         assert!(group_stopped(&session, "hands") && !group_stopped(&session, "eyes"));
         assert!(stopped(hands.id()), "{}", state(hands.id()));
         let frozen_at = ticks(&hands_out);
@@ -989,6 +1011,76 @@ mod tests {
         unregister_group(&session, "hands", hands.id());
         unregister_group(&session, "hands", retry.id());
         unregister_group(&session, "eyes", eyes.id());
+    }
+
+    /// #250: a stop signal that is lost is seen and sent again, for a running
+    /// runtime and for one that registers under the Pause; until the processes
+    /// read stopped the Pause reads `stopping`, never at rest. A stop that is
+    /// never confirmed is said (`exit_unconfirmed`) until Resume.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_stop_is_sent_again_and_one_never_confirmed_is_said() {
+        use crate::agents::spawn::{lose_stops, register_group, spawn_ticker, unregister_group, GroupStop, ReapGroup};
+        let dir = tempfile::tempdir().unwrap();
+        let session = format!("s-lost-stop-{}", std::process::id());
+        let bridge = SignalingBridge::new();
+        let mut events = bridge.subscribe();
+        let t = ActivityTracker::new(session.clone(), Arc::new(AtomicBool::new(false)), bridge, vec!["hands".into()]);
+        t.prompt_gate.set_gated("hands", true);
+        let hands_out = dir.path().join("hands");
+        let mut hands = spawn_ticker(&hands_out);
+        let _reap = ReapGroup(hands.id());
+        register_group(&session, "hands", hands.id());
+        let ticks = |out: &std::path::Path| std::fs::read_to_string(out).unwrap().lines().count();
+        let state = |pid: u32| {
+            let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // Every stop is lost until the count is set to 0.
+        lose_stops(&session, "hands", usize::MAX);
+        t.set_paused(true);
+        let stops = t.stop_unguarded();
+        assert_eq!(stops, vec![("hands".to_string(), GroupStop::Signalled)]);
+        assert_eq!(t.pause_detail(), Some(PAUSE_STOPPING), "kill reported success, and the process runs");
+        lose_stops(&session, "hands", 0);
+        assert!(t.confirm_stops(&stops).await.is_empty());
+        assert_eq!(t.pause_detail(), Some(PAUSE_AT_REST));
+        assert_eq!(last_pause_detail(&mut events), Some(Some(PAUSE_AT_REST.to_string())), "the window hears of it");
+        assert!(state(hands.id()).starts_with('T'), "{}", state(hands.id()));
+
+        // The supervisor's retry, started while the Pause stands: it registers
+        // the moment it is spawned, and its first stop is lost.
+        let mut retry = spawn_ticker(&dir.path().join("retry"));
+        let _reap_retry = ReapGroup(retry.id());
+        lose_stops(&session, "hands", usize::MAX);
+        register_group(&session, "hands", retry.id());
+        assert_eq!(t.pause_detail(), Some(PAUSE_STOPPING));
+        lose_stops(&session, "hands", 0);
+        assert!(t.confirm_stops(&stops).await.is_empty());
+        assert!(state(retry.id()).starts_with('T'), "{}", state(retry.id()));
+        t.set_paused(false);
+
+        lose_stops(&session, "hands", usize::MAX);
+        t.set_paused(true);
+        assert_eq!(t.confirm_stops(&t.stop_unguarded()).await, vec!["hands".to_string()]);
+        assert_eq!(t.pause_detail(), Some(PAUSE_EXIT_UNCONFIRMED), "it runs on, and the Pause says so");
+        assert_eq!(last_pause_detail(&mut events), Some(Some(PAUSE_EXIT_UNCONFIRMED.to_string())));
+        let before = ticks(&hands_out);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(ticks(&hands_out) > before);
+        t.set_paused(false);
+        lose_stops(&session, "hands", 0);
+        t.set_paused(true);
+        assert!(t.confirm_stops(&t.stop_unguarded()).await.is_empty());
+        assert_eq!(t.pause_detail(), Some(PAUSE_AT_REST), "the next Pause starts anew");
+
+        t.set_paused(false);
+        for child in [&mut hands, &mut retry] {
+            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
+            let _ = child.wait();
+            unregister_group(&session, "hands", child.id());
+        }
     }
 
     /// #216, EYES 5b805da8: where a Pause cannot stop a process (Windows; a
