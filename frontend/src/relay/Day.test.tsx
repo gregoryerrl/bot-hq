@@ -103,7 +103,8 @@ beforeEach(() => {
           withheld: 48,
         });
       case "list_action_items": {
-        itemCalls.push(a);
+        // Day's own pages; the radio reads its stations' in one go.
+        if (a["limit"] === null) itemCalls.push(a);
         // `open_count` is of every page, whichever page or state was asked for.
         const counts = { next: null, open_count: doneIds.includes(9) ? 0 : 2, done_count: doneIds.length };
         if (a["done"]) return { ...counts, items: doneIds.map((id) => ({ ...doc(id, itemNames[id]), done: true })) };
@@ -112,6 +113,8 @@ beforeEach(() => {
           ? { ...counts, items: [] }
           : { ...counts, items: [doc(9, "deploy-command")], next: CURSOR };
       }
+      case "read_action_item":
+        return { updated_at: "2026-12-21T12:00:00Z", body: `the whole of document ${a["id"]}` };
       case "set_action_item_done":
         if (doneFails) throw { kind: "Unknown", message: "document 9 is no FOR YOU document any more" };
         doneIds = a["done"] ? [...doneIds, a["id"] as number] : doneIds.filter((id) => id !== a["id"]);
@@ -279,11 +282,15 @@ describe("Day", () => {
     await waitFor(() => expect(journalCalls[0]).toEqual({ sinceAt: null, beforeId: null, limit: 50 }));
   });
 
-  it("opens the document itself, on its session's page", async () => {
+  it("opens a document in place, whole, and leads to its session's page", async () => {
     const router = renderDay();
-    const row = await main().findByRole("link", { name: /^deploy-command/ });
+    const row = await main().findByRole("button", { name: /^deploy-command/, expanded: false });
     expect(row).toHaveTextContent("the first line of deploy-command");
     fireEvent.click(row);
+    const open = within(await main().findByRole("region", { name: "deploy-command" }));
+    expect(await open.findByText("the whole of document 9")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/relay/day");
+    fireEvent.click(open.getByRole("link", { name: "its session's page" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/relay/sessions/s-1"));
     expect(router.state.location.search).toBe("?doc=deploy-command");
   });
@@ -307,7 +314,10 @@ describe("Day", () => {
     expect(await main().findByText("deploy-command")).toBeInTheDocument();
     fireEvent.click(main().getByRole("button", { name: "Older documents" }));
     expect(await main().findByText("older-doc")).toBeInTheDocument();
-    expect(itemCalls).toEqual([{ before: null, done: false }, { before: CURSOR, done: false }]);
+    expect(itemCalls).toEqual([
+      { before: null, done: false, limit: null },
+      { before: CURSOR, done: false, limit: null },
+    ]);
     expect(main().queryByRole("button", { name: "Older documents" })).not.toBeInTheDocument();
   });
 

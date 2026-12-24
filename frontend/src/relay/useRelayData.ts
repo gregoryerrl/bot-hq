@@ -8,6 +8,7 @@ import { useTauriQuery } from "../hooks/useInvoke";
 import { needsYouBySession, type NeedsYou } from "../lib/attention";
 import { haltStanding, haltWords, openCards, waitingOf, type Waiting } from "../lib/standing";
 import type {
+  ActionItemView,
   ActionItemsCursor,
   ActionItemsPageView,
   AgentMessage,
@@ -80,7 +81,7 @@ export function useDocPages(done: boolean) {
   return useInfiniteQuery({
     queryKey: ["list_action_items", { done }],
     initialPageParam: null as ActionItemsCursor | null,
-    queryFn: ({ pageParam }) => invoke<ActionItemsPageView>("list_action_items", { before: pageParam, done }),
+    queryFn: ({ pageParam }) => invoke<ActionItemsPageView>("list_action_items", { before: pageParam, done, limit: null }),
     getNextPageParam: (last) => last.next ?? undefined,
   });
 }
@@ -91,6 +92,22 @@ export function useDocPages(done: boolean) {
 export function useOpenDocs(): { count: number | undefined; failed: boolean } {
   const read = useDocPages(false);
   return { count: read.data?.pages[0]?.open_count, failed: read.isError };
+}
+
+/** How many open documents the stations look through; the backend's most. */
+export const STATION_DOCS_MAX = 200;
+
+/** Every open FOR YOU document in one read, for the stations: `items` is
+ *  `undefined` until it answered, `cut` says that there are more. */
+export interface StationDocsRead {
+  items: ActionItemView[] | undefined;
+  cut: boolean;
+  failed: boolean;
+}
+
+export function useStationDocs(): StationDocsRead {
+  const read = useTauriQuery<ActionItemsPageView>("list_action_items", { before: null, done: false, limit: STATION_DOCS_MAX });
+  return { items: read.data?.items, cut: !!read.data?.next, failed: read.isError };
 }
 
 /** Which open Driver session last instructed each open session. A Driver's

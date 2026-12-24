@@ -99,20 +99,31 @@ pub struct ControlEventsPageView {
     pub withheld: u32,
 }
 
-const ACTION_PAGE: usize = 20;
+/// One FOR YOU document whole, as it stood when it was read.
+#[derive(Debug, Clone, Serialize, Type, PartialEq)]
+pub struct ActionItemBodyView {
+    pub updated_at: String,
+    pub body: String,
+}
 
-pub(crate) async fn action_items_page(
+const ACTION_PAGE: u32 = 20;
+/// The most one read lists: every open document, for a Driver's station.
+const ACTION_PAGE_MAX: u32 = 200;
+
+pub(crate) async fn action_items(
     storage: &Storage,
     before: Option<ActionItemsCursor>,
     done: Option<bool>,
+    limit: Option<u32>,
 ) -> anyhow::Result<ActionItemsPageView> {
+    let limit = limit.unwrap_or(ACTION_PAGE).clamp(1, ACTION_PAGE_MAX) as usize;
     let slugs = storage.user_action_slugs().await?;
     let (done_slugs, open_slugs): (Vec<_>, Vec<_>) =
         slugs.iter().filter(|(slug, _)| !crate::signaling::is_archive_slug(slug)).partition(|(_, done)| *done);
     let page = UserActionPage::ByWritten(before.as_ref().map(|b| (b.updated_at.as_str(), b.id)));
-    let rows = storage.user_action_docs_page(page, done, ACTION_PAGE as i64 + 1).await?;
-    let more = rows.len() > ACTION_PAGE;
-    let rows: Vec<_> = rows.into_iter().take(ACTION_PAGE).collect();
+    let rows = storage.user_action_docs_page(page, done, limit as i64 + 1).await?;
+    let more = rows.len() > limit;
+    let rows: Vec<_> = rows.into_iter().take(limit).collect();
     let last = rows.last().map(|r| ActionItemsCursor { updated_at: r.updated_at.clone(), id: r.id });
     let items = rows
         .iter()
@@ -165,17 +176,30 @@ pub(crate) async fn control_events(
     Ok(ControlEventsPageView { withheld: (read - events.len()) as u32, events, next_before_id, truncated })
 }
 
-/// The FOR YOU documents of open sessions, last written first, 20 a page — the
-/// read behind `app_control action_items`; `done` narrows it to the done or
-/// the open ones. Read only.
+/// The FOR YOU documents of open sessions, last written first, `limit` a page
+/// (20 without one, at most 200) — the read behind `app_control action_items`;
+/// `done` narrows it to the done or the open ones. Read only.
 #[tauri::command]
 #[specta::specta]
 pub async fn list_action_items(
     storage: tauri::State<'_, Arc<Storage>>,
     before: Option<ActionItemsCursor>,
     done: Option<bool>,
+    limit: Option<u32>,
 ) -> Result<ActionItemsPageView, AppError> {
-    action_items_page(&storage, before, done).await.map_err(|e| AppError::DbError(e.to_string()))
+    action_items(&storage, before, done, limit).await.map_err(|e| AppError::DbError(e.to_string()))
+}
+
+/// One FOR YOU document whole, by id; `None` when it is no longer one of an
+/// open session. Read only.
+#[tauri::command]
+#[specta::specta]
+pub async fn read_action_item(
+    storage: tauri::State<'_, Arc<Storage>>,
+    id: i64,
+) -> Result<Option<ActionItemBodyView>, AppError> {
+    let read = storage.user_action_body(id).await.map_err(|e| AppError::DbError(e.to_string()))?;
+    Ok(read.map(|(updated_at, body)| ActionItemBodyView { updated_at, body }))
 }
 
 /// The user marks a FOR YOU document done, or takes that back (feedback
@@ -235,6 +259,10 @@ mod tests {
         db.create_session("s-a", "first", None).await.unwrap();
         db.create_session("s-b", "second", None).await.unwrap();
         db
+    }
+
+    async fn action_items_page(db: &Storage, before: Option<ActionItemsCursor>, done: Option<bool>) -> anyhow::Result<ActionItemsPageView> {
+        action_items(db, before, done, None).await
     }
 
     #[tokio::test]
@@ -331,6 +359,25 @@ mod tests {
         all.sort();
         all.dedup();
         assert_eq!((second.items.len(), all.len()), (5, 25), "none twice, none missed");
+        // A station's read takes them all at once.
+        let whole = action_items(&db, None, Some(false), Some(9_999)).await.unwrap();
+        assert_eq!((whole.items.len(), whole.next), (25, None));
+        assert_eq!(action_items(&db, None, Some(false), Some(0)).await.unwrap().items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_body_is_read_whole_and_only_of_a_for_you_document_of_an_open_session() {
+        let db = storage().await;
+        let long = format!("first\n{}end", "é line\n".repeat(2_000));
+        let id = db.upsert_session_document("s-a", "rule-block", &long, None).await.unwrap();
+        assert_eq!(db.user_action_body(id).await.unwrap(), None, "an ordinary document");
+        db.set_session_document_kind("s-a", "rule-block", Some(DOC_KIND_USER_ACTION)).await.unwrap();
+        let (at, body) = db.user_action_body(id).await.unwrap().unwrap();
+        let listed = action_items_page(&db, None, None).await.unwrap();
+        assert_eq!((listed.items[0].first_line.as_str(), &listed.items[0].updated_at), ("first", &at));
+        assert_eq!(body, long);
+        db.close_session("s-a", false).await.unwrap();
+        assert_eq!(db.user_action_body(id).await.unwrap(), None);
     }
 
     #[tokio::test]

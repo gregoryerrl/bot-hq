@@ -848,6 +848,8 @@ pub struct UserActionDoc {
     pub slug: String,
     pub updated_at: String,
     pub done: bool,
+    /// The body's first 4,096 characters: enough for its first line. The whole
+    /// is [`Storage::user_action_body`].
     pub body: String,
 }
 
@@ -901,7 +903,8 @@ impl Storage {
             ),
         };
         Ok(sqlx::query_as(&format!(
-            "SELECT d.id, d.session_id, s.title, d.slug, d.updated_at, d.dismissed_at IS NOT NULL AS done, d.body \
+            "SELECT d.id, d.session_id, s.title, d.slug, d.updated_at, d.dismissed_at IS NOT NULL AS done, \
+                    substr(d.body, 1, 4096) AS body \
              FROM session_documents d JOIN sessions s ON s.id = d.session_id \
              WHERE d.kind = ?1 AND s.closed_at IS NULL AND s.archived = 0 AND ({after}) \
                AND (?4 IS NULL OR (d.dismissed_at IS NOT NULL) = ?4) \
@@ -915,6 +918,20 @@ impl Storage {
         .fetch_all(&self.pool)
         .await
         .context("read the user_action documents")?)
+    }
+
+    /// One FOR YOU document of an open, unarchived session, whole:
+    /// `(updated_at, body)`. `None` when `id` names none.
+    pub async fn user_action_body(&self, id: i64) -> Result<Option<(String, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT d.updated_at, d.body FROM session_documents d JOIN sessions s ON s.id = d.session_id \
+             WHERE d.id = ? AND d.kind = ? AND s.closed_at IS NULL AND s.archived = 0",
+        )
+        .bind(id)
+        .bind(DOC_KIND_USER_ACTION)
+        .fetch_optional(&self.pool)
+        .await
+        .context("read a user_action document")?)
     }
 
     /// Every FOR YOU document of open, unarchived sessions as `(slug, done)`,

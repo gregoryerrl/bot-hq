@@ -1,16 +1,13 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
-import type { ActionItemView, LastUserActivityView, SessionInfo } from "../lib/bindings";
+import type { LastUserActivityView, SessionInfo } from "../lib/bindings";
 import { formatShort } from "../lib/time";
 import { cardRow } from "./cards";
+import { DocRows } from "./ForYouDocs";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
-import { docPreview } from "../lib/plainLine";
-import { RELAY_BASE, relayDocPath } from "./shellSetting";
+import { RELAY_BASE } from "./shellSetting";
 import { useControllers, useDocPages, useNeeds, useOpenDocs } from "./useRelayData";
-import { When } from "./When";
 
 /** The spans Day offers beside "since your last words", in hours. */
 export const DAY_SPANS = [1, 4, 12, 24] as const;
@@ -122,14 +119,9 @@ function ForYou() {
 
 /** The open or the done FOR YOU documents of the open sessions, last written
  *  first, a page at a time — two reads, so a page of done ones cannot hide an
- *  open one. Done is the user's own mark, and nothing but this page sets it. */
+ *  open one. */
 function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) => void }) {
-  const client = useQueryClient();
   const q = useDocPages(done);
-  const mark = useMutation({
-    mutationFn: (d: ActionItemView) => invoke("set_action_item_done", { id: d.id, done: !done }),
-    onSettled: () => client.invalidateQueries({ queryKey: ["list_action_items"] }),
-  });
   const count = q.data?.pages[0]?.done_count;
   useEffect(() => {
     if (count !== undefined) onCount?.(count);
@@ -145,33 +137,7 @@ function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) =>
   return (
     <>
       {!done && items.length === 0 && !q.hasNextPage && <p className="rl-empty">No open FOR YOU documents.</p>}
-      {mark.isError && (
-        <p className="rl-alert" role="alert">
-          Could not mark {mark.variables.slug}: {errorMessage(mark.error)}
-        </p>
-      )}
-      <ul className="rl-foryou">
-        {items.map((d) => (
-          <li key={d.id}>
-            <Link to={relayDocPath(d.session_id, d.slug)} className="rl-arow" data-rl-item>
-              <span className="rl-atitle">{d.slug}</span>
-              <span className="rl-preview">{docPreview(d.first_line)}</span>
-              <small>
-                {d.title} · <When at={d.updated_at} />
-              </small>
-            </Link>
-            <button
-              type="button"
-              className="rl-soft"
-              aria-label={`${done ? "Not done" : "Done"}: ${d.slug}`}
-              disabled={mark.isPending}
-              onClick={() => mark.mutate(d)}
-            >
-              {done ? "Not done" : "Done"}
-            </button>
-          </li>
-        ))}
-      </ul>
+      <DocRows items={items} done={done} />
       {q.hasNextPage && (
         <button type="button" className="rl-soft" disabled={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()}>
           {q.isFetchingNextPage ? "Reading…" : "Older documents"}

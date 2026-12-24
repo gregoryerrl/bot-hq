@@ -76,6 +76,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         day::list_action_items,
         day::set_action_item_done,
         day::get_last_user_activity,
+        day::read_action_item,
         day::list_control_events,
         watches::list_session_watches,
         // Terminal subtab (per-session PTY)

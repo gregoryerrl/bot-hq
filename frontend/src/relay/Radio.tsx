@@ -11,23 +11,36 @@ import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
 import { formatShort } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
+import { docsWords } from "../lib/standing";
 import { cardRow, type Card, type Outcome } from "./cards";
+import { StationDocs } from "./ForYouDocs";
 import { MessageBox } from "./MessageBox";
 import { MOVE_LABEL, refLabel, type Member, type Move, type WorkItem } from "./model";
 import { Icon, Sprite } from "./Pixels";
-import { CardAfter, once, QueueCard } from "./QueueCard";
+import { once } from "./once";
+import { CardAfter, QueueCard } from "./QueueCard";
 import { RadioChat } from "./RadioChat";
 import { RadioControl, RadioLog } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
-import { NO_DRIVER, noDriver, stations, wakesLater, type Counts, type DriverOf, type Station, type Undriven } from "./stations";
+import {
+  NO_DRIVER,
+  docsOf,
+  noDriver,
+  stations,
+  wakesLater,
+  type Counts,
+  type DriverOf,
+  type Station,
+  type Undriven,
+} from "./stations";
 import { memberPath } from "./Tile";
-import { readState, useDesk, useSessionProjects } from "./useRelayData";
+import { readState, useDesk, useSessionProjects, useStationDocs, type StationDocsRead } from "./useRelayData";
 import { When } from "./When";
 
-type Pane = "chat" | "standing" | "cards" | "log" | "watches" | "control";
-const PANES: Pane[] = ["chat", "standing", "cards", "log", "watches", "control"];
+type Pane = "chat" | "standing" | "cards" | "docs" | "log" | "watches" | "control";
+const PANES: Pane[] = ["chat", "standing", "cards", "docs", "log", "watches", "control"];
 /** What stands under no open Driver has no chat, log, watches or control. */
-const UNDRIVEN_PANES: Pane[] = ["standing", "cards"];
+const UNDRIVEN_PANES: Pane[] = ["standing", "cards", "docs"];
 const MOVES: Move[] = ["yours", "watching", "parked"];
 const COUNT_LABEL: Record<Move, string> = { yours: "Yours", watching: "Watching", parked: "Parked" };
 
@@ -38,16 +51,18 @@ const projectName = (p: string | null | undefined) =>
 
 /**
  * The Driver radio: one station per open Driver session (the sessions that
- * hold application control), and the tuned one's Chat, Standing, Cards, Log,
- * Watches and Control. Its last entry, "No Driver", is what stands under none,
- * drawn only while there is such a session or task. Every open card is answered
- * here, in the Cards pane.
+ * hold application control), and the tuned one's Chat, Standing, Cards, Docs,
+ * Log, Watches and Control. Its last entry, "No Driver", is what stands under
+ * none, drawn only while there is such a session or task. Every open card is
+ * answered here, in the Cards pane, and every open document for the user read
+ * and marked done in Docs, which is drawn while there is one.
  * A station says what its session's record says — a Pause, its halt as
  * declared (a provider limit's included, with its wake time), or its latest
  * line — so the user sees why a Driver is silent without opening it.
  */
 export function Radio() {
   const desk = useDesk();
+  const docs = useStationDocs();
   const { projectOf, reads: projectReads } = useSessionProjects(desk.controllers.map((c) => c.session_id));
   const activity = useActivityStore((s) => s.bySession);
   const now = useNow(30_000);
@@ -174,7 +189,7 @@ export function Radio() {
                 </small>
               </span>
             </button>
-            <CountButtons counts={s.counts} onPick={() => tune(s.sessionId, "standing")} />
+            <CountButtons counts={s.counts} docs={docsOf(s, docs.items ?? []).length} onPick={(p) => tune(s.sessionId, p)} />
           </section>
         ))}
         {rest && (
@@ -191,7 +206,7 @@ export function Radio() {
                 <small>{rest.line}</small>
               </span>
             </button>
-            <CountButtons counts={rest.counts} onPick={() => tune(NO_DRIVER, "standing")} />
+            <CountButtons counts={rest.counts} docs={docsOf(rest, docs.items ?? []).length} onPick={(p) => tune(NO_DRIVER, p)} />
           </section>
         )}
       </div>
@@ -223,6 +238,7 @@ export function Radio() {
             },
             picked,
           }}
+          docs={docs}
           halts={desk.halts}
           driverOf={desk.driverOf}
           now={now}
@@ -232,14 +248,21 @@ export function Radio() {
   );
 }
 
-function CountButtons({ counts, onPick }: { counts: Counts; onPick: () => void }) {
+/** A place's counts, and beside them its documents for the user, while there is
+ *  one: said apart, as they are no card and hold nothing up. */
+function CountButtons({ counts, docs, onPick }: { counts: Counts; docs: number; onPick: (pane: Pane) => void }) {
   return (
     <div className="rl-counts">
       {MOVES.map((m) => (
-        <button key={m} type="button" onClick={onPick}>
+        <button key={m} type="button" onClick={() => onPick("standing")}>
           {COUNT_LABEL[m]} <b>{counts[m]}</b>
         </button>
       ))}
+      {docs > 0 && (
+        <button type="button" title={docsWords(docs)} onClick={() => onPick("docs")}>
+          Docs <b>{docs}</b>
+        </button>
+      )}
     </div>
   );
 }
@@ -267,6 +290,7 @@ function Tuned({
   pane: asked,
   onPane,
   card,
+  docs,
   halts,
   driverOf,
   now,
@@ -277,21 +301,28 @@ function Tuned({
   pane: Pane;
   onPane: (p: Pane) => void;
   card: OpenCard;
+  docs: StationDocsRead;
   halts: OpenSessionHalt[];
   driverOf: DriverOf;
   now: number;
 }) {
   // The place can be as it last stood; the cards that are open are known.
   const open = card.all.filter((c) => place.yours.cards.some((y) => y.choice_id === c.choice_id));
+  const mine = docsOf(place, docs.items ?? []);
   const pane = station || UNDRIVEN_PANES.includes(asked) ? asked : "standing";
   const tabs: [Pane, string][] = [
     ["chat", "Chat"],
     ["standing", "Standing"],
     ["cards", `Cards ${open.length}`],
+    ["docs", docs.items ? `Docs ${mine.length}` : "Docs"],
     ["log", "Log"],
     ["watches", "Watches"],
     ["control", "Control"],
   ];
+  // Without a document the pane is drawn only while the user is in it, or to
+  // say that they could not be read.
+  const drawn = (p: Pane) =>
+    (station || UNDRIVEN_PANES.includes(p)) && (p !== "docs" || mine.length > 0 || pane === "docs" || (docs.failed && !docs.items));
   return (
     <div className="rl-tuned">
       <div className="rl-tunedtitle">
@@ -299,7 +330,7 @@ function Tuned({
         <small>{place.title}</small>
       </div>
       <div className="rl-rtabs" role="tablist" aria-label="Driver panes">
-        {tabs.filter(([p]) => station || UNDRIVEN_PANES.includes(p)).map(([p, label]) => (
+        {tabs.filter(([p]) => drawn(p)).map(([p, label]) => (
           <button key={p} type="button" role="tab" aria-selected={p === pane} onClick={() => p !== pane && onPane(p)}>
             {label}
           </button>
@@ -319,6 +350,11 @@ function Tuned({
         </div>
       )}
       {pane === "cards" && <Cards cards={open} open={card} />}
+      {pane === "docs" && (
+        <div className="rl-rscroll">
+          <StationDocs docs={mine} read={docs} />
+        </div>
+      )}
       {station && pane === "chat" && <RadioChat station={station} />}
       {station && pane === "log" && <RadioLog station={station} />}
       {station && pane === "watches" && <RadioWatches station={station} />}

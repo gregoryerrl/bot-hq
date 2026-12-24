@@ -73,6 +73,19 @@ let pending: unknown[];
 let slot: unknown;
 let tasks: unknown[] = [];
 let docs: unknown[] = [];
+/** The FOR YOU documents, as the backend holds them. */
+const forYouDoc = (id: number, session_id: string, slug: string) => ({
+  id,
+  session_id,
+  title: "a session",
+  slug,
+  updated_at: "2026-12-21T12:00:00Z",
+  done: false,
+  first_line: `the first line of ${slug}`,
+  body: `the whole of ${slug}`,
+});
+let forYou: ReturnType<typeof forYouDoc>[];
+let forYouFail: boolean;
 let dirty = 0;
 let watches: unknown[] = [];
 let watchesFail = false;
@@ -116,6 +129,8 @@ beforeEach(() => {
   tasks = [];
   pending = [tray("s-1", "approval", "Push the branch?"), tray("s-drv", "choice", "Which slice next?")];
   docs = [];
+  forYou = [];
+  forYouFail = false;
   dirty = 0;
   watches = [];
   watchesFail = false;
@@ -187,6 +202,16 @@ beforeEach(() => {
               { id: 2, slug: "eyes", role_display_name: "EYES", model_display_name: "Model B", turn_position: 1, participation_mode: "active", enabled: true, color: null, label: null },
             ]
           : [];
+      case "list_action_items":
+        if (forYouFail) throw { kind: "DbError", message: "unreadable" };
+        return { items: forYou.filter((d) => !d.done), next: null, open_count: 0, done_count: 0 };
+      case "read_action_item": {
+        const d = forYou.find((x) => x.id === a["id"]);
+        return d ? { updated_at: d.updated_at, body: d.body } : null;
+      }
+      case "set_action_item_done":
+        forYou = forYou.map((d) => (d.id === a["id"] ? { ...d, done: a["done"] as boolean } : d));
+        return null;
       case "get_app_setting":
         return a["key"] === "promptcodes" ? JSON.stringify([{ code: "where", prompt: "Where are we?\nShort." }]) : null;
       case "list_participant_context_readings":
@@ -786,6 +811,51 @@ describe("the Driver radio", () => {
     act(() => fire("agent:messages:batch", [msg(1, "driver", "text", "x")]));
     await waitFor(() => expect(radio().queryByRole("region", { name: "No Driver" })).toBeNull(), { timeout: 4000 });
     expect(within(radio().getByRole("region", { name: "Driver of alpha" })).getByRole("button", { pressed: true })).toBeInTheDocument();
+  });
+
+  it("counts the documents for the user apart from what is theirs to answer, and reads them in place", async () => {
+    forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-drv", "a-draft"), forYouDoc(7, "s-b", "a-note")];
+    renderRelay();
+    const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+    fireEvent.click(await alpha.findByRole("button", { name: "Docs 2" }));
+    expect(alpha.getByRole("button", { name: "Yours 2" })).toBeInTheDocument();
+    expect(radio().getByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");
+    expect(radio().queryByText("a-note")).toBeNull();
+    fireEvent.click(radio().getByRole("button", { name: /^deploy-command/ }));
+    const open = () => within(radio().getByRole("region", { name: "deploy-command" }));
+    expect(await open().findByText("the whole of deploy-command")).toBeInTheDocument();
+    // Written again while it is read: said, and put in its place on a click.
+    forYou = forYou.map((d) => (d.id === 9 ? { ...d, updated_at: "2026-12-21T13:00:00Z", body: "another text" } : d));
+    act(() => fire("session:doc_changed", { session_id: "s-1", slug: "deploy-command" }));
+    const again = await radio().findByRole("button", { name: "Read it again" });
+    expect(open().getByText("the whole of deploy-command")).toBeInTheDocument();
+    fireEvent.click(again);
+    expect(await open().findByText("another text")).toBeInTheDocument();
+    expect(radio().queryByRole("button", { name: "Read it again" })).toBeNull();
+    // Done takes it off the list and the count, and is taken back there.
+    fireEvent.click(radio().getByRole("button", { name: "Done: deploy-command" }));
+    expect(await radio().findByRole("tab", { name: "Docs 1" })).toBeInTheDocument();
+    expect(radio().getByText(/is marked done\./)).toBeInTheDocument();
+    fireEvent.click(radio().getByRole("button", { name: "Not done" }));
+    expect(await radio().findByRole("tab", { name: "Docs 2" })).toBeInTheDocument();
+    expect(calls("set_action_item_done").map(([, a]) => a)).toEqual([{ id: 9, done: true }, { id: 9, done: false }]);
+    // One of a session under no open Driver stands in the last entry.
+    fireEvent.click(within(radio().getByRole("region", { name: "No Driver" })).getByRole("button", { name: "Docs 1" }));
+    expect(await radio().findByRole("button", { name: /^a-note/ })).toBeInTheDocument();
+    expect(radio().queryByRole("button", { name: /^deploy-command/ })).toBeNull();
+  });
+
+  it("draws no Docs where there are none, and says when they could not be read", async () => {
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    await waitFor(() => expect(calls("list_action_items").length).toBeGreaterThan(0));
+    expect(radio().queryByRole("tab", { name: /^Docs/ })).toBeNull();
+    expect(radio().queryByRole("button", { name: /^Docs/ })).toBeNull();
+    cleanup();
+    forYouFail = true;
+    renderRelay();
+    fireEvent.click(await radio().findByRole("tab", { name: "Docs" }, { timeout: 4000 }));
+    expect(radio().getByRole("alert")).toHaveTextContent("Could not read the FOR YOU documents.");
   });
 
   it("drops a station when its session leaves the Drivers, without a reload", async () => {

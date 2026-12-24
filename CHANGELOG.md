@@ -11,6 +11,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: cards are answered at the Driver's station.** A row in the radio's Cards pane opens the whole card under it, with the exact command, the reviewer's read and the same buttons and keys as in the Queue; a card on the Desk opens there too. An open card and what you typed on it stay while a new session is read, a card takes the keyboard only when you pick it, and the second click of a double click decides nothing. A last station, "No Driver", holds the sessions and tasks no open Driver directs, while there are any.
 
+**Relay: the documents for you are read at the Driver's station.** While a session under it has one open, a station shows "Docs" with their number, apart from "Yours", and lists them in a pane of their own. A row there or on Day opens the document in place, and Done stands beside it. When a document is written again while you read it, that is said and your text stays until you ask for the new one.
+
 **A Driver can tell you what it would pick on a card.** `app_control note` puts a Driver's read beside another session's card: what it would pick and why, in at most 600 characters. You see it on the card in both interfaces, as text. It answers nothing and releases nothing, and the session that asked never sees it.
 
 **Relay: a long question reads as text, with its options in view.** It was set as a headline, which pushed the options off the screen. A row in the radio or on Day that shows only a card's first line ends in "…", counts a question's options and has the arrow of a row that opens. "No Driver" names the project whose tasks stand there.

@@ -100,6 +100,17 @@ export function stationItems(
   return workItems(items.flatMap((i) => i.members).filter(stands));
 }
 
+/** The sessions a place answers for: itself, and those under it. */
+const sessionsOf = (sessionId: string, items: WorkItem[]): Set<string> =>
+  new Set([sessionId, ...items.flatMap((i) => i.members).flatMap((m) => (m.kind === "session" ? [m.id] : []))]);
+
+/** The documents for the user that stand at a place, by the same rule as its
+ *  cards. Counted apart from them ("Docs"), and never part of "Yours". */
+export function docsOf<D extends { session_id: string }>(place: Pick<Station, "sessionId" | "items">, docs: D[]): D[] {
+  const sessions = sessionsOf(place.sessionId, place.items);
+  return docs.filter((d) => sessions.has(d.session_id));
+}
+
 /** What a station's "Yours" stands for, counted as the headline counts it: its
  *  open cards, the sessions and tasks under it on the user's move that carry
  *  no card (each one, also beside another with a card in the same item), and
@@ -120,8 +131,7 @@ export function stationYours(input: {
 }): StationYours {
   const { sessionId, needs } = input;
   const mine = input.items.flatMap((i) => i.members);
-  // The sessions it answers for: itself, and those under it.
-  const sessions = new Set([sessionId, ...mine.flatMap((m) => (m.kind === "session" ? [m.id] : []))]);
+  const sessions = sessionsOf(sessionId, input.items);
   return {
     cards: input.cards.filter((c) => sessions.has(c.session_id)),
     members: mine.filter((m) => m.move === "yours" && (m.kind === "task" || m.cards === 0)),

@@ -470,13 +470,25 @@ async getSessionUserWords(sessionId: string, limit: number) : Promise<Result<Use
 }
 },
 /**
- * The FOR YOU documents of open sessions, last written first, 20 a page — the
- * read behind `app_control action_items`; `done` narrows it to the done or
- * the open ones. Read only.
+ * The FOR YOU documents of open sessions, last written first, `limit` a page
+ * (20 without one, at most 200) — the read behind `app_control action_items`;
+ * `done` narrows it to the done or the open ones. Read only.
  */
-async listActionItems(before: ActionItemsCursor | null, done: boolean | null) : Promise<Result<ActionItemsPageView, AppError>> {
+async listActionItems(before: ActionItemsCursor | null, done: boolean | null, limit: number | null) : Promise<Result<ActionItemsPageView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("list_action_items", { before, done }) };
+    return { status: "ok", data: await TAURI_INVOKE("list_action_items", { before, done, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * One FOR YOU document whole, by id; `None` when it is no longer one of an
+ * open session. Read only.
+ */
+async readActionItem(id: number) : Promise<Result<ActionItemBodyView | null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_action_item", { id }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2306,6 +2318,10 @@ done: boolean;
  * The body's first line, a script's first command; at most 200 bytes.
  */
 first_line: string }
+/**
+ * One FOR YOU document whole, as it stood when it was read.
+ */
+export type ActionItemBodyView = { updated_at: string; body: string }
 /**
  * The row a page of FOR YOU documents ended at.
  */

@@ -4,7 +4,7 @@ import type { AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindin
 import { PASS_NOTICE } from "../lib/chatRows";
 import type { Card } from "./cards";
 import type { WorkItem } from "./model";
-import { chatRows, countsOf, noDriver, stationItems, stationLine, stations, stationYours, uncovered, type DriverOf, type Station } from "./stations";
+import { chatRows, countsOf, docsOf, noDriver, stationItems, stationLine, stations, stationYours, uncovered, type DriverOf, type Station } from "./stations";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessionHalt => ({
@@ -134,6 +134,13 @@ describe("counts and coverage", () => {
     expect(counted("a", { items: both, cards: [card("s1")] })).toEqual({ yours: 2, watching: 0, parked: 0 });
     // Another project's card is not this station's.
     expect(counted("a", { cards: [card("s3")] }).yours).toBe(1);
+  });
+
+  it("stands a document where its session's cards stand, and never counts it in Yours", () => {
+    const items = stationItems({ sessionId: "d", project: "alpha" }, [item("alpha", "watching", "x"), item("beta", "yours", "y")], {});
+    const docs = ["d", "x", "y"].map((session_id) => ({ session_id }));
+    expect(docsOf({ sessionId: "d", items }, docs)).toEqual(docs.slice(0, 2));
+    expect(countsOf(stationYours({ sessionId: "d", needs: undefined, cards: [], items }), items).yours).toBe(0);
   });
 
   it("counts the Driver's own halt when it is the user's move, not one at rest or beside its card", () => {

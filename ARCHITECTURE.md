@@ -937,7 +937,8 @@ Driver participant's context meter and handoff document), an Agents page
 busy, its Driver's move, dormant when `get_session_runtime` does not list it,
 idle — and the planner's tasks by status with their run), "+ Session" (the hosted
 Dashboard's own new-session dialog), since slice 3 a Day page (the FOR YOU documents,
-`list_action_items`; each Driver's open cards and a link that tunes the radio
+`list_action_items`, each opened in place through `read_action_item`, as in the
+radio's Docs pane at the station its session stands under; each Driver's open cards and a link that tunes the radio
 to its Log with `?radio=<session>&pane=log`; after them, read once opened, the
 control-events journal since the user's last recorded words or a fixed span,
 `list_control_events` with `since_at`) and a Records page (each project
@@ -1275,7 +1276,8 @@ summaries/choice chunks and the audit. `action_items` lists the `user_action`
 (FOR YOU) documents of every open, unarchived session — newest document id
 first, 20 a page, `before_id` the last row's id — as `{id, session_id, title,
 slug, updated_at, done, first_line}` (`done` = the 0099 `dismissed_at`, set
-and cleared by the user alone, on Relay's Day page: no action here does it);
+and cleared by the user alone, on Relay's Day page and at the radio's
+stations: no action here does it);
 `document` reads one whole. `answer` uses the existing core/bridge
 resolution path. Its claim holds a database writer transaction, rereads current
 role/snapshot authority, verifies the choice hash and checks the authenticated

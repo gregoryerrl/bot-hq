@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { forwardRef, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { forwardRef, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { fileArgsInCommand } from "../components/FileViewerDialog";
@@ -22,15 +22,10 @@ import {
   type Outcome,
 } from "./cards";
 import { StagedNote } from "./MessageBox";
+import { once } from "./once";
 import { relaySessionPath } from "./shellSetting";
 import { useStaged, useWorking } from "./useStaged";
 import { When } from "./When";
-
-/** A click that decides, and not the second one of a double click: by then
- *  something else can stand under the pointer than what was aimed at. */
-export const once = (act: () => void) => (e: MouseEvent) => {
-  if (e.detail < 2) act();
-};
 
 /** How far the mouse goes before a card that has just come takes its clicks. */
 const AIMED_PX = 10;

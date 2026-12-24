@@ -624,7 +624,15 @@
 .relay .rl-day section > .rl-soft { margin: 10px 8px 0 0; }
 .relay .rl-day section > h3 + .rl-soft { margin-top: 4px; }
 .relay .rl-foryou li { display: flex; align-items: stretch; gap: 6px; }
-.relay .rl-foryou .rl-arow { flex: 1; min-width: 0; flex-direction: column; align-items: stretch; gap: 3px; }
+.relay .rl-foryou { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.relay .rl-foryou .rl-arow { flex: 1; min-width: 0; flex-direction: column; align-items: stretch; gap: 3px; text-align: left; cursor: pointer; }
+.relay .rl-foryou .rl-arow.rl-opens { padding-right: 34px; }
+/* A document opened in place, and the word that it changed since. */
+.relay .rl-foryou .rl-doc { flex: 1; min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 9px; overflow-wrap: anywhere; }
+.relay .rl-foryou .rl-doc > :first-child { margin-top: 0; }
+.relay .rl-changed { margin: 0 0 10px; color: var(--grape); font-size: 12.5px; }
+.relay .rl-stationdocs { padding: 12px 14px; }
+.relay .rl-stationdocs .rl-note { margin: 0 0 10px; }
 .relay .rl-foryou .rl-atitle, .relay .rl-foryou .rl-preview { overflow-wrap: anywhere; }
 .relay .rl-foryou .rl-preview:empty { display: none; }
 .relay .rl-foryou small { color: var(--dim); }
