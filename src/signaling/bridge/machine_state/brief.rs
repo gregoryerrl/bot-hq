@@ -61,7 +61,12 @@ fn cut_one(reply: &mut Value) -> Option<&'static str> {
     let sessions = reply["sessions"].as_array_mut()?;
     for dormant in [true, false] {
         let of_kind = |s: &Value| !dormant || s["dormant"] == json!(true);
-        let worded = sessions.iter_mut().rev().filter(|s| of_kind(s)).find_map(|s| s["halt"].as_object_mut().filter(|h| h.contains_key("reason")));
+        // `get_mut`: an index would write `"halt": null` where there is none.
+        let worded = sessions
+            .iter_mut()
+            .rev()
+            .filter(|s| of_kind(s))
+            .find_map(|s| s.get_mut("halt").and_then(Value::as_object_mut).filter(|h| h.contains_key("reason")));
         if let Some(halt) = worded {
             halt.remove("reason");
             return Some("halt_reasons");
@@ -137,10 +142,39 @@ mod tests {
         assert_eq!(sessions[0]["id"], "c");
         assert!(sessions.len() > 5, "{state}");
         assert_eq!(state["cut"]["sessions"].as_u64().unwrap() as usize + sessions.len(), 63);
+        // A session with no halt gains none by the cut.
+        let mut halts = json!({"sessions": [{"id": "a", "dormant": true}, {"id": "b", "dormant": true, "title": "x".repeat(5000)}]});
+        fit(&mut halts);
+        assert_eq!(halts, json!({"sessions": [{"id": "a", "dormant": true}], "cut": {"sessions": 1}}));
         // Nothing left to give up but the lists themselves: it ends.
         let mut packed = json!({"sessions": [], "native": [], "accounts": [], "cannot_be_woken": [], "app": "x".repeat(5000)});
         fit(&mut packed);
         assert!(packed.get("cut").is_none());
+    }
+
+    /// A dormant controller with a waking condition watch is started by
+    /// bot-hq when that condition ends, so it is not named: while the
+    /// condition stands, and while its ending is owed the start (30 minutes).
+    /// Not under a stored Pause, and not for a watch of events.
+    #[tokio::test]
+    async fn a_dormant_controller_its_condition_will_start_is_not_named() {
+        let r = rig().await;
+        let why = || async { r.bridge.controller_cannot_be_woken(&r.storage, "d", "hands").await };
+        let actor = r.storage.controller_actor("d", "hands").await.unwrap();
+        r.bridge.control_watch_upsert(&r.storage, &actor, "events", None, None, true).await.unwrap();
+        assert_eq!(why().await.as_deref(), Some("no runtime"));
+        r.bridge.time_watch_for_tests(&r.storage, &actor, "t", 60).await.unwrap();
+        assert_eq!(why().await, None, "the condition is still checked");
+        let paused = crate::storage::PausedBy::Controller { session: "c".into(), slug: "hands".into() };
+        r.storage.record_pause("d", &paused, "at_rest").await.unwrap();
+        assert_eq!(why().await.as_deref(), Some("no runtime"), "a Pause holds the start");
+        sqlx::query("DELETE FROM session_pauses").execute(r.storage.pool()).await.unwrap();
+        r.bridge.condition_clock_offset_secs.fetch_add(61, std::sync::atomic::Ordering::SeqCst);
+        r.bridge.run_condition_pass().await;
+        assert!(r.storage.control_watch(actor.participant_id, "t").await.unwrap().unwrap().ended.is_some());
+        assert_eq!(why().await, None, "ended, and owed the start");
+        r.bridge.condition_clock_offset_secs.fetch_add(31 * 60, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(why().await.as_deref(), Some("no runtime"), "given up after 30 minutes");
     }
 
     /// Each reason a controller cannot be given a turn, and the states that

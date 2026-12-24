@@ -832,7 +832,12 @@ impl SignalingBridge {
         };
         match admission {
             Err("busy" | "halt handoff" | "held for a watch") | Ok(DecidedHalt::None) => None,
-            Err("no ring") => Some("no runtime".into()),
+            // A condition watch of its starts it when the condition ends.
+            Err("no ring") => match self.conditions_start_it(storage, session_id, slug).await {
+                Ok(true) => None,
+                Ok(false) => Some("no runtime".into()),
+                Err(_) => Some("no runtime; its watches could not be read".into()),
+            },
             Err("paused") => {
                 let tracker = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade)?;
                 // Neither latch: a turn being cut, over in a moment.

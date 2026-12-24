@@ -652,24 +652,7 @@ impl SignalingBridge {
             return;
         }
         let Some(core) = self.app_state.get().and_then(Weak::upgrade) else { return };
-        let now = self.condition_now();
-        // The watches each session's start would be for, within the bound.
-        let mut owed: Vec<(String, Vec<(i64, String)>)> = Vec::new();
-        for watch in rows {
-            let Some(ended) = watch.ended_event else { continue };
-            let ended_at = match storage.control_event_by_id(ended).await {
-                Ok(Some(event)) => event.at,
-                _ => continue,
-            };
-            if parse_instant("at", &ended_at).is_ok_and(|at| now - at > chrono::Duration::minutes(START_GIVE_UP_MINUTES)) {
-                continue;
-            }
-            match owed.iter_mut().find(|(session, _)| *session == watch.session_id) {
-                Some((_, watches)) => watches.push((watch.id, watch.slug.clone())),
-                None => owed.push((watch.session_id.clone(), vec![(watch.id, watch.slug.clone())])),
-            }
-        }
-        for (session, watches) in owed {
+        for (session, watches) in self.starts_within_bound(storage, rows).await {
             if self.session_sequencer.lock().await.contains_key(&session) {
                 continue;
             }
@@ -693,6 +676,51 @@ impl SignalingBridge {
 }
 
 impl SignalingBridge {
+    /// Each session `rows` (ended, undelivered) would start, with the watches
+    /// (id, owner slug) it would be started for: only endings of the last
+    /// [`START_GIVE_UP_MINUTES`].
+    async fn starts_within_bound(&self, storage: &Storage, rows: Vec<ControlWatch>) -> Vec<(String, Vec<(i64, String)>)> {
+        let now = self.condition_now();
+        let mut owed: Vec<(String, Vec<(i64, String)>)> = Vec::new();
+        for watch in rows {
+            let Some(ended) = watch.ended_event else { continue };
+            let ended_at = match storage.control_event_by_id(ended).await {
+                Ok(Some(event)) => event.at,
+                _ => continue,
+            };
+            if parse_instant("at", &ended_at).is_ok_and(|at| now - at > chrono::Duration::minutes(START_GIVE_UP_MINUTES)) {
+                continue;
+            }
+            match owed.iter_mut().find(|(session, _)| *session == watch.session_id) {
+                Some((_, watches)) => watches.push((watch.id, watch.slug.clone())),
+                None => owed.push((watch.session_id.clone(), vec![(watch.id, watch.slug.clone())])),
+            }
+        }
+        owed
+    }
+
+    /// Whether the condition pass gives this dormant controller its start by
+    /// itself: a waking condition watch of its is still checked, or one ended
+    /// and the start is still owed. Never under a stored Pause.
+    pub(super) async fn conditions_start_it(&self, storage: &Storage, session: &str, slug: &str) -> Result<bool> {
+        if storage.pause_of(session).await?.is_some() {
+            return Ok(false);
+        }
+        let actor = storage.controller_actor(session, slug).await?;
+        let watches = storage.control_watches_for(actor.participant_id).await?;
+        if watches.iter().any(|w| w.wake && w.condition.is_some() && w.ended.is_none()) {
+            return Ok(true);
+        }
+        let rows = storage.ended_undelivered_condition_watches().await?;
+        let rows = rows.into_iter().filter(|w| w.participant_id == actor.participant_id).collect();
+        for (session, watches) in self.starts_within_bound(storage, rows).await {
+            if self.dormant_start_still_owed(storage, &session, &watches).await.is_ok() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// [`dormant_start_owed`] and no Pause (or other wake hold) on the
     /// session — read at the decision and again under the start's locks.
     pub(crate) async fn dormant_start_still_owed(&self, storage: &Storage, session: &str, watches: &[(i64, String)]) -> Result<()> {

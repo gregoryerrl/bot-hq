@@ -1175,8 +1175,9 @@ counts native tasks by state, and names in `cannot_be_woken` each controller
 bot-hq cannot give a turn by itself (`SignalingBridge::controller_cannot_be_woken`):
 limited, paused, dead, with no runtime, behind a gate or a restart, or halted
 with no watch to wake it. That reads the session's half of the check a watch's
-wake passes (`session_admission`), so the two cannot disagree. What does not
-fit is cut, sessions with no runtime first, and counted in `cut`.
+wake passes (`session_admission`), so the two cannot disagree. A controller with
+no runtime is not named while a waking condition watch of its will start it
+(`conditions_start_it`). What does not fit is cut, sessions with no runtime first, and counted in `cut`.
 
 A controller can request `{"action":"machine_state"}` without arguments. The
 audited reply gives the running PID, launch time and build, database versions,
