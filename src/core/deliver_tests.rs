@@ -327,6 +327,38 @@ async fn a_message_never_ends_a_turn_beside_a_dead_runtime() {
     r.h.f.end().await;
 }
 
+/// One participant's runtime died and the session is at rest, no halt: the
+/// ring still runs, and would deal the message to the living one at once. The
+/// start ends that one too, so the message is called only on the new ring.
+#[tokio::test]
+async fn a_message_is_not_dealt_to_a_runtime_the_start_ends() {
+    let mut r = Rooms::new().await;
+    // The second seat's runtime ends for good.
+    drop(r.h.f.seats.remove(1));
+    assert!(!r.h.f.state.has_live_runtime("s1").await);
+    // What the old ring hears; it would deal on a summons at once.
+    let (old, mut heard) = mpsc::channel(8);
+    r.h.f.state.bridge.register_session_sequencer("s1".into(), old).await;
+    let called = Arc::new(AtomicU64::new(0));
+    let count = called.clone();
+    // Dropping a command answers the start, which stops this ring.
+    tokio::spawn(async move {
+        while let Some(command) = heard.recv().await {
+            if matches!(command, SequencerCommand::Summon { .. }) {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let reply = r.deliver("s1", "n1", "Go on.").await.unwrap();
+    assert_eq!(did(&reply), (true, false, None), "{reply}");
+    assert_eq!(called.load(Ordering::SeqCst), 0, "called on the ring the start ends");
+    assert_eq!((r.told(), r.started()), (vec![r.seat_of("s1", "hands").await], 1), "{reply}");
+    assert_eq!(reply["wake_requested"], true, "{reply}");
+    // The end stops the new ring and waits for its answer; the stub has none.
+    r.ring.close();
+    r.h.f.end().await;
+}
+
 /// A start takes seconds: what stands is read again after it, and the grant
 /// and the caller's own Pause are checked again by the resume.
 #[tokio::test]

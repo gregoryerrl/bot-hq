@@ -51,8 +51,12 @@ impl SignalingBridge {
             // Read before the summons: an idle ring deals that one at once,
             // and its turn is not one the message waits for.
             let busy = self.live_activity(session).await.is_some_and(|a| a.any_busy() || a.turn_in_flight());
-            let woken = self.summon(storage, session, id, &called).await?;
-            let mut done = self.release_for(&core, storage, claim, id, &called, busy).await;
+            let live = core.has_live_runtime(session).await;
+            // Not on a ring that a start is about to end: it can still run
+            // beside a participant whose runtime died, and would deal the
+            // message to one the start ends too.
+            let woken = (live || busy) && self.summon(storage, session, id, &called).await?;
+            let mut done = self.release_for(&core, storage, claim, id, &called, (live, busy)).await;
             done.wake |= woken;
             done
         };
@@ -61,12 +65,12 @@ impl SignalingBridge {
     }
 
     /// Start or resume the target, as far as the caller may. A refused step
-    /// ends it; what was done until then is in the answer.
-    async fn release_for(&self, core: &Arc<AppState>, storage: &Storage, claim: &ControlClaim, message: i64, called: &[i64], busy: bool) -> Done {
+    /// ends it; what was done until then is in the answer. A target neither
+    /// live nor busy has not been called to the message yet.
+    async fn release_for(&self, core: &Arc<AppState>, storage: &Storage, claim: &ControlClaim, message: i64, called: &[i64], (live, busy): (bool, bool)) -> Done {
         let session = claim.target();
         // One participant's runtime that died makes the session startable, and
         // a start or a resume replaces them all: not while another works.
-        let live = core.has_live_runtime(session).await;
         let dormant = !live && !busy;
         let mut done = Done::default();
         let mut claim = claim.clone();
@@ -93,6 +97,10 @@ impl SignalingBridge {
         }
         let (halt, paused_since) = match stands {
             Stands::Kept(why) => {
+                if dormant && !done.started {
+                    // No start ends the ring, if one still runs.
+                    done.wake |= self.summon(storage, session, message, called).await.unwrap_or(false);
+                }
                 done.why = Some(format!("{why}; the message waits behind it"));
                 return done;
             }
