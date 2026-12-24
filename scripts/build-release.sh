@@ -20,12 +20,17 @@ if [[ "$CARGO_TARGET_DIR" -ef "$installed" ||
   exit 1
 fi
 
+# The restart tool reads these step lines in its build log and names the
+# failed step by them (src/restart/failure.rs has the same four).
 (
   cd frontend
+  echo "bot-hq build step: cycle check"
   node scripts/check-import-cycles.mjs src
+  echo "bot-hq build step: frontend build"
   npm run build
 )
 
+echo "bot-hq build step: stylesheet check"
 # Vite names the entry stylesheet index-<hash>.css. A purged Tailwind
 # build still exits zero but its stylesheet is only about 5 KB.
 shopt -s nullglob
@@ -40,6 +45,7 @@ if (( bytes < 15000 )); then
   exit 1
 fi
 
+echo "bot-hq build step: cargo build"
 commit=$(git describe --always --dirty --abbrev=40 --exclude='*')
 BOTHQ_BUILD_COMMIT="$commit" cargo build --locked --release --features devtools
 [[ -x "$CARGO_TARGET_DIR/release/bot-hq" ]] || {

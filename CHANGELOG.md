@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A restart whose build failed says why.** `restart_status` and the notice to the Driver that asked now name the step that failed (`npm ci`, the import-cycle check, the frontend build, the stylesheet check, `cargo build`, or the check of the built program) and show the last lines of its output, at most 2 KB, with private values removed. Before, they said only that a build command had failed and named a log file no Driver may open.
+
 **Relay: a task's page starts with its result, and Models shows whole ids.** A planner task now shows what its session last said first, drawn as formatted text, then the status buttons in one row (hold the pointer over one for its help) and the brief; the terminal, the messages and the history come after. In Settings, a model's id is written whole with its account under it, Delete is no longer the loudest button of a row, and the Tool Gate page has its title.
 
 **Relay: lists that line up, and your answers apart from the Drivers'.** The rows of Agents and Records stand in columns, and each session's row names its project. Records says in a line what "Archived" means beside "closed". In the Queue, Answered can show only what you answered, or only what a Driver answered.

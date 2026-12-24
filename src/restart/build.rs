@@ -226,8 +226,10 @@ impl BuildTree<'_> {
         Ok(())
     }
 
+    /// Run one build command, `name` in what is recorded if it fails.
     async fn logged(
         &self,
+        name: &str,
         mut cmd: Command,
         log: &File,
         cancel: &mut watch::Receiver<bool>,
@@ -250,7 +252,7 @@ impl BuildTree<'_> {
             Ok(child) => child,
             Err(error) => {
                 fs::remove_file(&marker)?;
-                return Err(anyhow::Error::from(error).context("start build command"));
+                return Err(anyhow::Error::from(error).context(format!("start {name}")));
             }
         };
         if let Some(Ok(Some((leader, _)))) = child.id().map(super::procs::observe) {
@@ -268,7 +270,8 @@ impl BuildTree<'_> {
         let status = status?;
         ensure!(
             status.success(),
-            "build command failed ({status}); see build.log"
+            "{}{status}); see build.log",
+            super::failure::failed(name)
         );
         Ok(())
     }
@@ -561,11 +564,12 @@ where
     authorize().await?;
     let mut npm = tree.program("npm", &tree.tree.join("frontend"));
     npm.args(["ci", "--prefer-offline", "--no-audit", "--no-fund"]);
-    tree.logged(npm, log, cancel).await?;
+    tree.logged(super::failure::INSTALL, npm, log, cancel).await?;
     tree.check_tree(cancel).await?;
     authorize().await?;
     tree.logged(
-        tree.program(tree.tree.join("scripts/build-release.sh"), &tree.tree),
+        super::failure::SCRIPT,
+        tree.program(tree.tree.join(super::failure::SCRIPT), &tree.tree),
         log,
         cancel,
     )
@@ -1261,7 +1265,15 @@ echo 'npm fixture'
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("build command failed"), "{err:#}");
+        // The recorded error names the command; what was asked afterwards is
+        // answered from the log.
+        let said = format!("{err:#}");
+        assert!(said.starts_with("scripts/build-release.sh failed (exit status: 3)"), "{said}");
+        f.record.mark("build-failed", &said).unwrap();
+        let steps = f.record.milestones().unwrap();
+        let failure = super::super::failure::of(&f.record, &steps).unwrap();
+        assert!(failure.step.contains("scripts/build-release.sh"), "{failure:?}");
+        assert!(failure.last_lines.unwrap().ends_with("compile error"));
         f.no_build_checkout();
         f.cache_returned();
         assert!(!f.record.dir.join("build-group.json").exists());

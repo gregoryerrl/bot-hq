@@ -251,8 +251,14 @@ pub(crate) async fn post_once(
         "Use restart_status for the current main head.".into()
     };
     let kept = kept_build(outcome, &steps, &request.running_build);
+    // Why a build failed is the requester's alone: another woken session may
+    // belong to another project.
+    let failure = (*to == request.requested_by)
+        .then(|| super::failure::of(record, &steps))
+        .flatten()
+        .map_or_else(String::new, |f| f.notice());
     let body = format!(
-        "{key}Restart outcome {outcome} for commit {}.{kept} {source}",
+        "{key}Restart outcome {outcome} for commit {}.{kept} {source}{failure}",
         request.revision.commit
     );
     let mut tx = storage.pool().begin_with("BEGIN IMMEDIATE").await?;

@@ -7,6 +7,8 @@ mod alarm;
 #[cfg(unix)]
 pub mod build;
 #[cfg(unix)]
+mod failure;
+#[cfg(unix)]
 pub mod handover;
 #[cfg(unix)]
 mod install;

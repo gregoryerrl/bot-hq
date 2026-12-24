@@ -152,6 +152,42 @@ async fn restart_wake_keeps_a_pre_stop_pause_until_a_real_resume() {
     f.end().await;
 }
 
+/// Why a build failed goes to the session that asked, quoted line by line;
+/// another recipient's notice says only that it failed.
+#[tokio::test]
+async fn a_failed_builds_notice_tells_the_requester_alone_why() {
+    use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_VALUE};
+    let f = driver_fixture(true).await;
+    let r = restart_wake_record(&f, f.rows[0].id).await;
+    let log = format!("bot-hq build step: cargo build\nerror[E0425]: no `x`\n{CANARY_ASSIGNMENT}\n");
+    std::fs::write(r.dir.join("build.log"), log).unwrap();
+    r.mark("build-failed", "scripts/build-release.sh failed (exit status: 101); see build.log").unwrap();
+    let db = &f.state.storage;
+    let asker = r.request().unwrap().requested_by;
+    let other = crate::restart::record::Recipient {
+        participant: f.rows[1].id,
+        slug: f.rows[1].slug.clone(),
+        ..asker.clone()
+    };
+    let mut said = Vec::new();
+    for to in [&asker, &other] {
+        let id = crate::restart::wake::post_once(db, &r, to, to.participant, "build-failed").await.unwrap();
+        let text: String =
+            sqlx::query_scalar("SELECT content FROM messages WHERE id=?").bind(id).fetch_one(db.pool()).await.unwrap();
+        assert!(text.contains("Restart outcome build-failed"), "{text}");
+        assert!(!text.contains(CANARY_VALUE), "{text}");
+        said.push(text);
+    }
+    assert!(said[0].contains("Failed step: cargo build."), "{}", said[0]);
+    assert!(said[0].contains("\n> scripts/build-release.sh failed (exit status: 101)"), "{}", said[0]);
+    assert!(said[0].contains("\n> error[E0425]: no `x`\n> "), "{}", said[0]);
+    assert!(!said[1].contains("cargo build") && !said[1].contains("E0425"), "{}", said[1]);
+    let status = crate::restart::status::report(&f.state.paths.local_dir, Some(&r.id), None).unwrap();
+    assert_eq!(status["failure"]["step"], "cargo build");
+    assert!(!status.to_string().contains(CANARY_VALUE));
+    f.end().await;
+}
+
 #[tokio::test]
 async fn a_replacement_with_a_later_cursor_gets_its_own_restart_notice() {
     let mut f = driver_fixture(true).await;

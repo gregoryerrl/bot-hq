@@ -611,6 +611,7 @@ mod tests {
             ("native/transcript.rs", 1),
             ("policy/hooks.rs", 1),
             ("policy/violations.rs", 1),
+            ("restart/failure.rs", 1),
             ("restart/preflight.rs", 1),
             ("restart/record.rs", 1),
             ("signaling/bridge/action_gate.rs", 5),

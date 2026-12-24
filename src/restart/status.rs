@@ -374,7 +374,8 @@ pub(crate) fn report(local: &Path, id: Option<&str>, before: Option<usize>) -> R
         "review":request.revision.review,"schema_change":super::repository::schema_change_line(request.schema_change.as_ref()),"phase":terminal.or_else(||steps.iter().rev().find(|s|
             !s.step.starts_with("alarm-") && !s.step.starts_with("wake-"))).map(|s|&s.step),
         "build_assets":super::retention::assets(&record,&steps).map(|assets|json!(assets)).unwrap_or_else(|_|json!({"unconfirmed":true})),
-        "done":terminal.is_some(),"outcome":terminal.map(|s|&s.step),"fast_forward":source_move,
+        "done":terminal.is_some(),"outcome":terminal.map(|s|&s.step),
+        "failure":super::failure::of(&record,&steps).map(|f|f.json()),"fast_forward":source_move,
         "milestones":&steps[start..end],"milestone_count":steps.len(),"next_before_step":(start>0).then_some(start),
         "app_now":{"pid":std::process::id(),"build":crate::core::build_info::build_commit()},
         "wake":wake,"alarm":alarm(&record,request.alarm_env.is_some(),&steps)?,"restore":restore_choice(&record,&steps),
