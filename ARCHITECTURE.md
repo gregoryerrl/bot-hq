@@ -674,6 +674,16 @@ the round cap ends it.
    for its completion, regardless of the UI's busy flag. That wait has no
    interrupt wind-down deadline: an answer does not interrupt ongoing work.
 
+   **On a watch's wake the released halt stands again.** The wake clears the
+   controller's halt; if every participant then only passes, the ring puts that
+   halt back (`SignalingBridge::restore_released_halt`) in place of the generic
+   notice and halt, with its text, its declarer and its wake time while that is
+   still ahead, and says so in the channel. The halt is kept in memory
+   (`released_halts`, written by `deliver_wake`) until something takes its
+   place: a turn of the woken participant that was not a pass, any newer halt, or
+   the user's message, answer or Resume. A peer's words do not. A `hold_for` is
+   not put back, and an app restart in between leaves the generic halt.
+
    **A user message releasing Pause owns the next deal.** The ring replays
    held state changes before that message, preserving gates, vote retractions
    and mentions, but does not deal or declare consensus from a held completion.

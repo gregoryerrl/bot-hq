@@ -2884,6 +2884,7 @@ impl SignalingBridge {
                 None => true,
             }
         };
+        self.forget_released_halt(&session_id, None);
         self.set_session_awaiting(&session_id, &agent, halt_ring).await;
         if !recorded {
             // Best-effort, and on the same storage that just failed — but the
@@ -3181,6 +3182,38 @@ impl SignalingBridge {
     /// nothing).
     pub(crate) fn take_watch_handoff(&self, session_id: &str, watch_id: i64, pending: i64) -> Option<u64> {
         self.watch_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(&(session_id.to_string(), watch_id, pending))
+    }
+
+    /// Something took the released halt's place. `by` limits it to the
+    /// participant the wake was for: what a peer says replaces nothing.
+    pub(crate) fn forget_released_halt(&self, session_id: &str, by: Option<i64>) {
+        let mut released = self.released_halts.lock().unwrap_or_else(|p| p.into_inner());
+        if by.is_none_or(|by| released.get(session_id).is_some_and(|(woken, _)| *woken == by)) {
+            released.remove(session_id);
+        }
+    }
+
+    /// The ring's yield after a watch's wake that everyone only passed on: put
+    /// back the halt that wake released, with its text, its declarer and, while
+    /// it is still ahead, its wake time. A `hold_for` is not put back: the watch
+    /// it named is the one that woke, or no longer wakes. False when there is
+    /// none, or it could not be recorded; the ring then says its own halt.
+    pub(crate) async fn restore_released_halt(self: &Arc<Self>, session_id: &str) -> bool {
+        let released = self.released_halts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
+        let Some((_, halt)) = released else { return false };
+        let ahead = |at: &String| chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| at > chrono::Utc::now());
+        let wake_at = halt.wake_at.filter(ahead);
+        let Some(id) = self.emit_halt_row(session_id.to_string(), halt.by.clone(), halt.reason, false, wake_at.clone()).await else {
+            return false;
+        };
+        if let Some(storage) = self.storage_handle().await {
+            let text = "[System: nobody had anything to add after the watch's wake; the halt it released stands again.]";
+            crate::core::post_system_notice(&storage, Some(self), session_id, crate::storage::MessageKind::SystemNotice, text, None).await;
+        }
+        if let Some(at) = wake_at {
+            self.arm_temporary_halt(session_id.to_string(), halt.by, at, Some(id));
+        }
+        true
     }
 
     /// End the handoff `token` began; another owner's handoff stands.

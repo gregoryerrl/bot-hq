@@ -834,6 +834,10 @@ pub struct SignalingBridge {
     /// the ring takes the `HostWake` (`take_watch_handoff`) and ends it after
     /// its deal — other watches defer through it.
     pub(crate) watch_handoffs: std::sync::Mutex<HashMap<(String, i64, i64), u64>>,
+    /// The halt a watch's wake released, by session, with the participant the
+    /// wake is for: put back when the turns it led to were only passes
+    /// (`restore_released_halt`), forgotten once anything took its place.
+    pub(crate) released_halts: std::sync::Mutex<HashMap<String, (i64, crate::storage::HaltSnapshot)>>,
     /// Plan Batch 6: the least time between two relays from one participant
     /// to one target session, in seconds (default 60); a test shortens it.
     pub(crate) relay_min_gap_secs: std::sync::atomic::AtomicU64,
@@ -979,6 +983,7 @@ impl SignalingBridge {
             condition_clock_offset_secs: std::sync::atomic::AtomicI64::new(0),
             condition_starts: std::sync::Mutex::new(HashMap::new()),
             watch_handoffs: std::sync::Mutex::new(HashMap::new()),
+            released_halts: std::sync::Mutex::new(HashMap::new()),
             relay_min_gap_secs: std::sync::atomic::AtomicU64::new(peer_relay::RELAY_MIN_GAP.as_secs()),
             session_projects: Mutex::new(HashMap::new()),
             doc_seen: Mutex::new(HashMap::new()),
@@ -1916,6 +1921,7 @@ impl SignalingBridge {
         self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
         self.condition_starts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
         self.watch_handoffs.lock().unwrap_or_else(|p| p.into_inner()).retain(|(s, _, _), _| s != session_id);
+        self.released_halts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
         self.session_awaiting.lock().await.remove(session_id);
         self.session_activity.lock().await.remove(session_id);
         // The work-hold ordering lock goes with the session unless a hold

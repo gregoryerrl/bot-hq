@@ -188,6 +188,16 @@ enum DecidedHalt {
     Legacy { by: String, reason: String, at: String },
 }
 
+impl DecidedHalt {
+    fn of(standing: Option<crate::storage::HaltSnapshot>) -> Self {
+        match standing {
+            Some(crate::storage::HaltSnapshot { halt_id: Some(id), .. }) => Self::Id(id),
+            Some(crate::storage::HaltSnapshot { halt_id: None, by, reason, at, .. }) => Self::Legacy { by, reason, at },
+            None => Self::None,
+        }
+    }
+}
+
 /// What the release boundary found when it looked again.
 enum Admission {
     Admit { actor: ControlActor, halt: DecidedHalt, attempt: Option<String> },
@@ -600,6 +610,9 @@ impl WatchEngine {
                 bridge.end_halt_handoff(&watch.session_id, token);
             }
         };
+        // Kept for the case that everyone only passes on this wake.
+        let released = storage.session_halt_snapshot(&watch.session_id).await.ok().flatten();
+        let released = released.filter(|h| DecidedHalt::of(Some(h.clone())) == halt);
         // The halt: by id, or by its whole observed legacy slot, so a newer
         // halt is never cleared by this decision — and when the clear finds a
         // newer one, the release does not happen.
@@ -628,6 +641,9 @@ impl WatchEngine {
         #[cfg(test)]
         self.barrier_step(BarrierPoint::AfterClear).await;
         if cleared {
+            if let Some(released) = released {
+                bridge.released_halts.lock().unwrap_or_else(|p| p.into_inner()).insert(watch.session_id.clone(), (watch.participant_id, released));
+            }
             bridge.notify_halts_cleared(watch.session_id.clone());
         }
         let Some(ring) = bridge.session_ring(&watch.session_id).await else {
@@ -699,7 +715,7 @@ impl WatchEngine {
             None => format!("event #{pending} (no longer retained; its kind was {})", watch.pending_kind.as_deref().unwrap_or("unknown")),
         };
         let halt_note = match storage.session_halt(&watch.session_id).await.ok().flatten() {
-            Some((by, reason, _)) => format!(" This wake releases your halt (\"{reason}\", declared by {by}) unless a newer stop has landed."),
+            Some((by, reason, _)) => format!(" This wake releases your halt (\"{reason}\", declared by {by}) unless a newer stop has landed. If everyone only passes, it stands again."),
             None => String::new(),
         };
         let text = format!(
@@ -763,11 +779,7 @@ impl SignalingBridge {
         {
             return Err("provider limit");
         }
-        let halt = match standing_halt {
-            Some(crate::storage::HaltSnapshot { halt_id: Some(id), .. }) => DecidedHalt::Id(id),
-            Some(crate::storage::HaltSnapshot { halt_id: None, by, reason, at, .. }) => DecidedHalt::Legacy { by, reason, at },
-            None => DecidedHalt::None,
-        };
+        let halt = DecidedHalt::of(standing_halt);
         // #190: a halt a restart holds — its id the link of a restart's
         // unsettled wake debt — is the restart's to release (its completion
         // wake) or its countdown's; a watch's event waits for that.
@@ -1503,7 +1515,8 @@ mod tests {
         assert_eq!(r.storage.delegated_message_source(notice.id).await.unwrap(), Some(("c".into(), "hands".into(), format!("watch:{}:{pending}", w.id))));
         assert!(r.storage.session_halt("c").await.unwrap().is_none(), "the controller's halt is released");
         assert!(r.storage.session_halt_id("c").await.unwrap().is_none());
-        let _ = halt_id;
+        let kept = r.bridge.released_halts.lock().unwrap().get("c").cloned().expect("kept, should the wake lead to nothing");
+        assert_eq!((kept.0, kept.1.halt_id, kept.1.by.as_str(), kept.1.reason.as_str()), (r.hands, Some(halt_id), "hands", "waiting for events"));
         let wakes = pump(&r.bridge, "c", &mut r.rx).await;
         assert_eq!(wakes, vec![(r.hands, w.id, pending)], "a HostWake for the controller, never a UserMessage");
         let w = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap();
