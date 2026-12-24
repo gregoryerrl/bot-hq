@@ -178,17 +178,38 @@ describe("Relay's session page", () => {
     await waitFor(() => expect(calls("reopen_session")[0]?.[1]).toEqual({ sessionId: "s-1" }));
   });
 
-  it("advances the phase on the user's pick, and says why when it is refused", async () => {
+  it("asks before it changes the phase, and says why when the change is refused", async () => {
     renderPage();
     const phase = await screen.findByRole("combobox", { name: "Session phase" });
     await waitFor(() => expect(phase).toHaveValue("apply"));
-    fireEvent.change(phase, { target: { value: "verify" } });
-    await waitFor(() =>
-      expect(calls("advance_session_phase")[0]?.[1]).toEqual({ sessionId: "s-1", target: "verify" }),
-    );
+    const pick = () => fireEvent.change(phase, { target: { value: "verify" } });
+    const ask = () => screen.getByRole("alertdialog", { name: "Change the phase" });
+
+    pick();
+    expect(phase).toHaveValue("apply");
+    const stay = within(ask()).getByRole("button", { name: "Stay in apply" });
+    expect(stay).toHaveFocus();
+    fireEvent.click(stay);
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(calls("advance_session_phase")).toHaveLength(0);
+
+    pick();
+    fireEvent.click(within(ask()).getByRole("button", { name: "Move it to verify" }));
+    await waitFor(() => expect(calls("advance_session_phase")).toHaveLength(1));
+    expect(calls("advance_session_phase")[0]?.[1]).toEqual({ sessionId: "s-1", target: "verify" });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+
     phaseRefusal = "an approval gate is open";
-    fireEvent.change(phase, { target: { value: "verify" } });
+    pick();
+    fireEvent.click(within(ask()).getByRole("button", { name: "Move it to verify" }));
     expect(await screen.findByText("Phase not advanced: an approval gate is open")).toBeInTheDocument();
+  });
+
+  it("names on its Send button where the message goes, beside the Driver radio's own", async () => {
+    renderPage();
+    expect(await screen.findByRole("button", { name: "Send to session" })).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("Message every participant of this session…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send" })).not.toBeInTheDocument();
   });
 
   it("renames the session on Enter, and writes nothing for an unchanged title", async () => {

@@ -99,6 +99,9 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   // change answered, when it failed.
   const [renaming, setRenaming] = useState<string | null>(null);
   const [headError, setHeadError] = useState<string | null>(null);
+  // The phase picked in the menu, waiting for the user's yes: a pick alone
+  // moves nothing, since a phase change ends a halt and tells every participant.
+  const [phaseAsked, setPhaseAsked] = useState<Phase | null>(null);
 
   // The other open cards — questions, requests — answered on the spot; the
   // approvals take the composer's slot below (rc3 D33).
@@ -142,7 +145,8 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   };
   /** The user's own advance of the phase — the same command the classic
    *  page's select calls; a refusal (an open gate, findings) is said. */
-  const advance = async (target: string) => {
+  const advance = async (target: Phase) => {
+    setPhaseAsked(null);
     setHeadError(null);
     try {
       await invoke("advance_session_phase", { sessionId, target });
@@ -197,7 +201,11 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
           ) : (
             <label className="rl-phase">
               <span>Phase</span>
-              <select aria-label="Session phase" value={phase ?? ""} onChange={(e) => void advance(e.target.value)}>
+              <select
+                aria-label="Session phase"
+                value={phase ?? ""}
+                onChange={(e) => setPhaseAsked(e.target.value as Phase)}
+              >
                 {phase === null && (
                   <option value="" disabled>
                     none recorded
@@ -231,6 +239,20 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
             </Link>
           </span>
         </div>
+        {!closed && phaseAsked !== null && (
+          <div role="alertdialog" aria-label="Change the phase" className="rl-confirm rl-ask">
+            <p>
+              Move this session {phase ? `from ${phase} ` : ""}to {phaseAsked}? Its participants are told, and a halted
+              session goes on from there.
+            </p>
+            <button type="button" className="rl-solid" onClick={() => void advance(phaseAsked)}>
+              Move it to {phaseAsked}
+            </button>
+            <button type="button" className="rl-soft" autoFocus onClick={() => setPhaseAsked(null)}>
+              {phase ? `Stay in ${phase}` : "Leave it"}
+            </button>
+          </div>
+        )}
         {headError && (
           <p role="alert" className="rl-alert">
             {headError}
@@ -343,7 +365,9 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
                 <ChatInput
                   key={sessionId}
                   {...inputProps}
-                  placeholder="Broadcast to every participant…"
+                  // The Driver radio's composer stands beside this one.
+                  placeholder="Message every participant of this session…"
+                  sendLabel="Send to session"
                   activity={activity}
                   busy={busy}
                   busyLabel={(key) => authorLabel(key, labels)}

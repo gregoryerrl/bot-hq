@@ -137,12 +137,12 @@ export function RadioChat({ station }: { station: Station }) {
             className="rl-input"
             value={text}
             onChange={(e) => setText(e.target.value)}
-            placeholder="Message this Driver…"
+            placeholder={station.project ? `Message ${station.project}'s Driver…` : "Message this Driver…"}
             aria-label="Message this Driver"
             disabled={busy}
           />
           <button type="submit" className="rl-solid" disabled={busy || working || !text.trim()}>
-            {busy ? "Sending…" : "Send"}
+            {busy ? "Sending…" : "Send to Driver"}
           </button>
         </div>
         {error && (

@@ -111,6 +111,9 @@ function matchPickerItems(all: PickerItem[], query: string): PickerItem[] {
 
 interface ChatInputProps {
   placeholder?: string;
+  /** The send button's words, for a page where another composer stands beside
+   *  this one and each must say where it sends. */
+  sendLabel?: string;
   onSend: (text: string) => Promise<void> | void;
   /**
    * This session's participants, for the `@` picker (rc3 **D17**).
@@ -264,6 +267,7 @@ function readAttachedFiles(key: string | undefined): PickerItem[] {
 
 export function ChatInput({
   placeholder,
+  sendLabel = "Send",
   onSend,
   mentionables,
   docMentionables,
@@ -987,7 +991,7 @@ export function ChatInput({
               className="min-w-[5.5rem]"
               title="Send — Enter · Shift+Enter for a newline"
             >
-              {sending ? "Sending…" : "Send"}
+              {sending ? "Sending…" : sendLabel}
             </Button>
           )}
           {locked && onCancel && (

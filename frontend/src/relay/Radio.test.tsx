@@ -277,7 +277,7 @@ describe("the Driver radio", () => {
     renderRelay();
     const box = await radio().findByRole("textbox", { name: "Message this Driver" });
     fireEvent.change(box, { target: { value: "Where are we?" } });
-    const send = radio().getByRole("button", { name: "Send" });
+    const send = radio().getByRole("button", { name: "Send to Driver" });
     fireEvent.click(send);
     fireEvent.click(send);
     await waitFor(() => expect(calls("broadcast_message")).toHaveLength(1));
@@ -295,7 +295,7 @@ describe("the Driver radio", () => {
     const box = await radio().findByRole("textbox", { name: "Message this Driver" });
     await waitFor(() => expect(radio().getByRole("status")).toHaveTextContent(/This Driver is working/));
     fireEvent.change(box, { target: { value: "Stop that." } });
-    expect(radio().getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(radio().getByRole("button", { name: "Send to Driver" })).toBeDisabled();
     fireEvent.submit(box.closest("form")!);
     expect(radio().getByRole("link", { name: "Stage it in the session" })).toBeInTheDocument();
     await new Promise((r) => setTimeout(r, 50));

@@ -541,6 +541,7 @@
 .relay .rl-doc pre { white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 var(--mono); color: var(--text); margin: 8px 0 0; }
 .relay .rl-controls { display: flex; gap: 8px; margin: 8px 0; }
 .relay .rl-confirm { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--bad); border-radius: 9px; background: var(--bad-dim); }
+.relay .rl-confirm.rl-ask { margin-top: 0; border-color: var(--accent-line); background: var(--selected); }
 .relay .rl-confirm p { margin: 0 0 8px; color: var(--ink); }
 .relay .rl-confirm button { margin-right: 8px; }
 .relay .rl-meter { margin: 4px 0; color: var(--text); }
