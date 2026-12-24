@@ -13,6 +13,8 @@ and in `docs/rebuild-archive/`.
 
 **An agent is told when a line it wrote was not posted (#244).** When a Claude agent's line before a tool call arrives as thinking, bot-hq now tells that agent, with its next tool call or at its next turn, how many characters nobody saw, so it can say them again. The line itself is still not posted. Codex agents and gateway models never get the notice.
 
+**A Codex participant at rest no longer reads as working after a restart (#239).** A resumed Codex thread reports its last turn's usage again before any turn runs, and bot-hq took that for a running turn until the participant's next one ended. It no longer does.
+
 **The general rules say where a line that must be seen goes (#244).** A line an agent writes just before a tool call can arrive as thinking, which bot-hq never posts. The rules every classic participant starts with now say to put what matters in the turn's closing text or the halt's reason.
 
 **Relay: mark a FOR YOU document done (#249).** Each document in Day's "For you" list has a Done button. The done ones leave the list and stay behind "Done · N", where Not done brings one back. The document itself is not touched, and only you can mark one: agents have no command for it. An agent that changes a document you marked done is told it stays off your list, and how to ask again.

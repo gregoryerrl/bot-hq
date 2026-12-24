@@ -7,7 +7,8 @@
 //! a file change is `Edit` (the edit-before-Apply nudge), an MCP tool is
 //! `mcp__bot-hq-signaling__<tool>` (the pump's `__peer_ack` suffix match and
 //! the frontend's running-tool label). The context reading rides each
-//! `thread/tokenUsage/updated` as a mid-turn usage AND is remembered for the
+//! `thread/tokenUsage/updated` as a mid-turn usage (of the running turn only,
+//! `Translator::turn`) AND is remembered for the
 //! turn's completion, where the meter reads it: `last.inputTokens` is the
 //! prompt size of the LAST MODEL CALL (measured across a 4-call turn:
 //! 14,603 → 14,911 while `total` summed to 59,082 — plan-eyes P4), so it is
@@ -30,6 +31,10 @@ pub struct Translator {
     /// The latest `thread/tokenUsage/updated`: (model call prompt size,
     /// context window), for the next turn completion's context report.
     usage: Option<(u64, Option<u64>)>,
+    /// The turn that runs now: started in this process and not completed. A
+    /// resumed thread replays the last turn's usage report before any turn
+    /// runs, and only a running turn's report is a model call.
+    turn: Option<String>,
     /// The model the thread runs (for the context report's label).
     pub model: String,
     /// Where to send the user for a fresh sign-in when Codex says
@@ -58,7 +63,7 @@ struct CompactionSignal {
 
 impl Translator {
     pub fn new(model: impl Into<String>, login_command: impl Into<String>) -> Self {
-        Self { usage: None, model: model.into(), login_command: login_command.into(), configured_window: None, clamp_said: false, last_compaction: None }
+        Self { usage: None, turn: None, model: model.into(), login_command: login_command.into(), configured_window: None, clamp_said: false, last_compaction: None }
     }
 
     /// The window the row asked for, so a report below it can be named.
@@ -135,6 +140,10 @@ impl Translator {
             "item/started" => item_started(&p["item"]),
             "item/completed" if p["item"]["type"] == "contextCompaction" => self.compaction(true, p),
             "item/completed" => item_completed(&p["item"]),
+            "turn/started" => {
+                self.turn = p["turn"]["id"].as_str().map(str::to_string);
+                Vec::new()
+            }
             "thread/tokenUsage/updated" => {
                 let usage = &p["tokenUsage"];
                 let used = usage["last"]["inputTokens"].as_u64();
@@ -142,7 +151,14 @@ impl Translator {
                 match used {
                     Some(used) => {
                         self.usage = Some((used, window));
-                        let mut out = vec![AgentEvent::AssistantUsage { used_tokens: used }];
+                        // A report of any other turn (the one a resumed
+                        // thread replays) is a reading, not a model call: the
+                        // pump would take it for a turn that never ends.
+                        let running = self.turn.is_some() && p["turnId"].as_str() == self.turn.as_deref();
+                        let mut out = Vec::new();
+                        if running {
+                            out.push(AgentEvent::AssistantUsage { used_tokens: used });
+                        }
                         out.extend(window.and_then(|w| self.clamp_notice(w)).map(AgentEvent::Notice));
                         out
                     }
@@ -197,6 +213,7 @@ impl Translator {
     }
 
     fn turn_completed(&mut self, turn: &Value) -> Vec<AgentEvent> {
+        self.turn = None;
         let status = turn["status"].as_str().unwrap_or("completed").to_string();
         let failed = status == "failed";
         let mut out = Vec::new();
@@ -450,6 +467,7 @@ mod tests {
             note("thread/tokenUsage/updated", json!({"threadId": "x", "turnId": "y", "tokenUsage": {"total": {"totalTokens": 100, "inputTokens": 90, "cachedInputTokens": 0, "outputTokens": 10, "reasoningOutputTokens": 0}, "last": {"totalTokens": 100, "inputTokens": 90, "cachedInputTokens": 0, "outputTokens": 10, "reasoningOutputTokens": 0}, "modelContextWindow": window}}))
         };
         let mut t = Translator::new("gpt-6.1-sol", "").with_configured_window(Some(1_050_000));
+        t.translate(&turn_started());
         let events = t.translate(&usage(828_400));
         let [AgentEvent::AssistantUsage { used_tokens: 90 }, AgentEvent::Notice(notice)] = &events[..] else {
             panic!("{events:?}");
@@ -458,10 +476,40 @@ mod tests {
         assert!(matches!(&t.translate(&usage(828_400))[..], [AgentEvent::AssistantUsage { .. }]), "said once");
         // The row at Codex's maximum: the report is exactly its 95%, nothing to say.
         let mut t = Translator::new("gpt-6-astra", "").with_configured_window(Some(872_000));
+        t.translate(&turn_started());
         assert!(matches!(&t.translate(&usage(828_400))[..], [AgentEvent::AssistantUsage { .. }]));
         // No window on the row: Codex's default, nothing to compare.
         let mut t = Translator::new("gpt-6-astra", "");
+        t.translate(&turn_started());
         assert!(matches!(&t.translate(&usage(258_400))[..], [AgentEvent::AssistantUsage { .. }]));
+    }
+
+    fn turn_started() -> Incoming {
+        note("turn/started", json!({"threadId": "x", "turn": {"id": "y"}}))
+    }
+
+    /// Feedback #239: a resumed thread replays the last turn's usage report
+    /// before any turn runs (measured on Codex 0.177.4), and a report can
+    /// trail its turn's completion. Neither is a model call; both feed the
+    /// meter and the clamp notice.
+    #[test]
+    fn a_usage_report_of_no_running_turn_is_a_reading_and_not_a_model_call() {
+        let report = |turn: &str, input: u64| {
+            note("thread/tokenUsage/updated", json!({"threadId": "x", "turnId": turn, "tokenUsage": {"last": {"inputTokens": input}, "modelContextWindow": 475_000}}))
+        };
+        let mut t = Translator::new("gpt-6.1-sol", "").with_configured_window(Some(872_000));
+        assert!(matches!(&t.translate(&report("before", 700))[..], [AgentEvent::Notice(_)]), "the replay keeps the clamp notice");
+        t.translate(&turn_started());
+        assert!(t.translate(&report("before", 700)).is_empty(), "another turn's report");
+        assert!(matches!(&t.translate(&report("y", 800))[..], [AgentEvent::AssistantUsage { used_tokens: 800 }]));
+        let done = note("turn/completed", json!({"turn": {"id": "y", "status": "completed"}}));
+        let used = |events: &[AgentEvent]| match events {
+            [AgentEvent::TurnComplete { context, .. }] => context.usable().map(|u| u.used_tokens),
+            _ => panic!("{events:?}"),
+        };
+        assert_eq!(used(&t.translate(&done)), Some(800));
+        assert!(t.translate(&report("y", 900)).is_empty(), "a report after its turn's end");
+        assert_eq!(used(&t.translate(&done)), Some(900), "still the latest reading");
     }
 
     /// P4: the meter's numerator is the LAST model call's prompt size, never
@@ -470,6 +518,7 @@ mod tests {
     #[test]
     fn token_usage_feeds_the_meter_per_model_call_and_the_turn_report() {
         let mut t = Translator::new("gpt-6.1-sol", "");
+        t.translate(&turn_started());
         let mut update = |last_input: u64, total_input: u64| {
             t.translate(&note("thread/tokenUsage/updated", json!({"threadId": "x", "turnId": "y", "tokenUsage": {"total": {"totalTokens": total_input + 100, "inputTokens": total_input, "cachedInputTokens": 0, "outputTokens": 100, "reasoningOutputTokens": 0}, "last": {"totalTokens": last_input + 20, "inputTokens": last_input, "cachedInputTokens": 14_000, "outputTokens": 20, "reasoningOutputTokens": 0}, "modelContextWindow": 475_000}})))
         };

@@ -4424,6 +4424,51 @@ mod tests {
         }
     }
 
+    /// Feedback #239: the usage report a resumed Codex thread replays before
+    /// any turn leaves no turn in flight; a turn that starts by itself and
+    /// only thinks still opens one, and its completion ends it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resumed_codex_threads_replayed_usage_opens_no_turn() {
+        use crate::agents::codex::client::{Incoming, Notification};
+        let mut translator = crate::agents::codex::events::Translator::new("test-model", "");
+        let mut heard = |method: &str, params: serde_json::Value| {
+            translator.translate(&Incoming::Notification(Notification { method: method.into(), params }))
+        };
+        let usage = |turn: &str| serde_json::json!({"turnId": turn, "tokenUsage": {"last": {"inputTokens": 900}, "modelContextWindow": 1_000}});
+        let (storage, state) = setup().await;
+        let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
+        cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        let activity = crate::core::ActivityTracker::new("s1", Arc::new(AtomicBool::new(false)), SignalingBridge::new(), vec!["hands".into()]);
+        cfg.activity = Some(Arc::clone(&activity));
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(1);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+        for event in heard("thread/tokenUsage/updated", usage("before")) {
+            ev_tx.send(event).await.unwrap();
+        }
+        // A barrier: two more sends on a channel of one mean the pump has
+        // finished with everything before them.
+        for _ in 0..3 {
+            ev_tx.send(AgentEvent::Notice("a barrier".into())).await.unwrap();
+        }
+        assert_eq!(activity.stray_in_flight("hands"), None, "the replay is no turn");
+        let own = [heard("turn/started", serde_json::json!({"turn": {"id": "own"}})), heard("thread/tokenUsage/updated", usage("own"))].concat();
+        assert_eq!(own.len(), 1, "{own:?}");
+        for event in own {
+            ev_tx.send(event).await.unwrap();
+        }
+        for _ in 0..3 {
+            ev_tx.send(AgentEvent::Notice("a barrier".into())).await.unwrap();
+        }
+        assert_eq!(activity.stray_in_flight("hands"), Some(1), "a thinking-only turn is one");
+        for event in heard("turn/completed", serde_json::json!({"turn": {"id": "own", "status": "completed"}})) {
+            ev_tx.send(event).await.unwrap();
+        }
+        assert_eq!(next_epoch(&mut ring_rx).await, 0);
+        assert_eq!(activity.stray_in_flight("hands"), None);
+        drop(ev_tx);
+        let _ = task.await;
+    }
+
     /// #216 A2, the installed build's live check: a self-started turn that
     /// opened BEFORE the Pause and was cut by the Pause's own interrupt sends
     /// no further event, so nothing asked its stop here — its end, reached
