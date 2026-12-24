@@ -1161,6 +1161,7 @@ async fn spawn_session_handle(
             // 0091: only a subscription-billed participant's limit marks an
             // account; a gateway's balance error names none.
             bills_subscription: accounts.get(slot).is_some_and(|(_, a)| a.subscription),
+            runtime: accounts.get(slot).map_or(crate::agents::runtime::Runtime::ClaudeCode, |(_, a)| a.runtime),
             // The account answering at THIS spawn and the model it runs — the
             // pump marks a limit against exactly that pair.
             account_dir: accounts.get(slot).map(|(_, a)| a.dir.clone()),

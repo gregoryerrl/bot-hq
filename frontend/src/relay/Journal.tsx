@@ -57,12 +57,13 @@ export function kindCounts(events: ControlEventView[]): [string, number][] {
 /** The journal's own session id for its markers (`JOURNAL_SESSION`). */
 const JOURNAL_SESSION = "*";
 const NATIVE_PREFIX = "native:";
+const ACCOUNT_PREFIX = "account:";
 
 /**
  * Where a journal row's `session_id` leads. Not every one is a session: the
- * journal's markers stand under `*`, and a native task's events under
- * `native:<project>` — those open the project's planner page, the markers
- * nothing.
+ * journal's markers stand under `*`, a native task's events under
+ * `native:<project>`, and a provider account's under `account:<folder>` — the
+ * native ones open the project's planner page, the others nothing.
  */
 export function journalTarget(
   id: string,
@@ -73,6 +74,7 @@ export function journalTarget(
     const project = id.slice(NATIVE_PREFIX.length);
     return { to: `${HOSTED_BASE}/projects/${encodeURIComponent(project)}`, text: `planner · ${project}` };
   }
+  if (id.startsWith(ACCOUNT_PREFIX)) return { to: null, text: `account · ${id.slice(ACCOUNT_PREFIX.length)}` };
   return { to: relaySessionPath(id), text: titleOf(id) ?? id };
 }
 

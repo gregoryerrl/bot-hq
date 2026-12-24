@@ -195,6 +195,7 @@ describe("journalTarget", () => {
     expect(journalTarget("s-1", titleOf)).toEqual({ to: "/relay/sessions/s-1", text: "fix the parser" });
     expect(journalTarget("native:alpha", titleOf)).toEqual({ to: "/relay/classic/projects/alpha", text: "planner · alpha" });
     expect(journalTarget("*", titleOf)).toEqual({ to: null, text: "the journal" });
+    expect(journalTarget("account:~/.claude-work", titleOf)).toEqual({ to: null, text: "account · ~/.claude-work" });
   });
 });
 

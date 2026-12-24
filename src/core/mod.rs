@@ -15,6 +15,7 @@ pub mod close_learnings;
 pub mod git;
 pub mod pump;
 pub mod prompt_gate;
+pub mod provider_limits;
 pub mod ipav;
 pub mod loopback;
 pub mod sequencer;

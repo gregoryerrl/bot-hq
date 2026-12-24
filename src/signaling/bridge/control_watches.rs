@@ -215,7 +215,7 @@ impl WatchEngine {
         std::time::Duration::from_secs(bridge.watch_min_gap_secs.load(Ordering::Relaxed))
     }
 
-    async fn controller_sessions(&self, storage: &Storage) -> Vec<String> {
+    pub(super) async fn controller_sessions(&self, storage: &Storage) -> Vec<String> {
         let mut cached = self.controller_sessions.lock().await;
         if let Some((sessions, at)) = &*cached {
             if at.elapsed() < CONTROLLER_SESSIONS_TTL {
@@ -836,7 +836,11 @@ impl SignalingBridge {
             for target in targets {
                 // A native project's events are journaled under `native:<project>`: no session
                 // of that id exists, and none can (the project is checked when its events are read).
-                if target.strip_prefix(crate::storage::NATIVE_EVENT_PREFIX).is_some_and(|project| !project.trim().is_empty()) {
+                // A provider account's go under `account:<folder>`.
+                if [crate::storage::NATIVE_EVENT_PREFIX, crate::core::provider_limits::ACCOUNT_EVENT_PREFIX]
+                    .iter()
+                    .any(|prefix| target.strip_prefix(prefix).is_some_and(|name| !name.trim().is_empty()))
+                {
                     continue;
                 }
                 anyhow::ensure!(storage.get_session(target).await?.is_some(), "session {target} does not exist");

@@ -432,6 +432,14 @@ pub enum SignalingEvent {
         at: String,
         source: String,
     },
+    /// A participant was stopped by its provider's limit, or works again
+    /// after one: `account` names the account, `detail` says which.
+    ProviderLimit {
+        session_id: String,
+        agent: String,
+        account: crate::core::provider_limits::ProviderAccount,
+        detail: String,
+    },
     /// Session-level attention flag from the idle-unflagged watchdog.
     /// `state=Some("idle_unflagged")` when the session sat Idle past grace with
     /// no tray flag parked after the first user prompt; `state=None` when the
@@ -1503,8 +1511,17 @@ impl SignalingBridge {
         });
     }
 
-    /// A turn `agent`'s runtime started by itself while the session is
-    /// PAUSED (#216 A2): `AppState::paused_stray_turn` stops it.
+    /// `agent` was stopped by its provider's limit, or works again after one:
+    /// journaled as `provider_limit` (a default watch wakes on it).
+    pub fn notify_provider_limit(&self, session_id: &str, agent: &str, account: &crate::core::provider_limits::ProviderAccount, detail: String) {
+        let _ = self.event_tx.send(SignalingEvent::ProviderLimit {
+            session_id: session_id.to_string(),
+            agent: agent.to_string(),
+            account: account.clone(),
+            detail,
+        });
+    }
+
     /// A model call of `agent` was seen while its session's Pause was in
     /// effect (#216 A4): journaled as `paused_usage` (a default watch wakes
     /// on it).
@@ -1517,6 +1534,8 @@ impl SignalingBridge {
         });
     }
 
+    /// A turn `agent`'s runtime started by itself while the session is
+    /// PAUSED (#216 A2): `AppState::paused_stray_turn` stops it.
     pub fn notify_paused_stray_turn(&self, session_id: &str, agent: &str, epoch: u64, stray: u64,
         incarnation: &Arc<crate::agents::incarnation::Incarnation>) {
         let _ = self.event_tx.send(SignalingEvent::StrayTurn {

@@ -333,6 +333,29 @@ impl ControlEventJournal {
                 detail: Some(format!("{at} ({source})")),
                 ..Default::default()
             },
+            // A default watch skips a session that holds a controller, so a
+            // stopped controller's rows go under its account, with itself as
+            // their source: its own watch does not take them.
+            SignalingEvent::ProviderLimit { session_id, agent, account, detail } => {
+                let controllers = self.watches.controller_sessions(&storage).await;
+                let row = NewControlEvent {
+                    session_id: session_id.clone(),
+                    kind: "provider_limit".into(),
+                    agent: Some(agent.clone()),
+                    detail: Some(cut(&format!("{account}: {detail}"))),
+                    ..Default::default()
+                };
+                if controllers.contains(session_id) {
+                    NewControlEvent {
+                        session_id: account.event_session(),
+                        source_session: Some(session_id.clone()),
+                        source_slug: Some(agent.clone()),
+                        ..row
+                    }
+                } else {
+                    row
+                }
+            }
             SignalingEvent::GateUrgent { session_id, choice_id, agent, reason, .. } => NewControlEvent {
                 session_id: session_id.clone(),
                 kind: "gate_urgent".into(),
@@ -924,6 +947,51 @@ mod tests {
         assert_eq!(rows[2].agent.as_deref(), Some("hands"));
         let pending = storage.control_watch(actor.participant_id, &default.request_id).await.unwrap().unwrap().pending_since;
         assert_eq!(pending, Some(rows[2].id), "the default watch takes the paused usage, not the activity");
+    }
+
+    /// A stop at a provider's limit is journaled as `provider_limit` and
+    /// wakes a DEFAULT watch. A stopped CONTROLLER's row goes under its
+    /// account, which a default watch covers though it skips the session; the
+    /// stopped one's own watch does not take it.
+    #[tokio::test]
+    async fn a_provider_limit_wakes_a_default_watch_and_a_controllers_goes_under_its_account() {
+        use crate::core::provider_limits::ProviderAccount;
+        let (bridge, storage, journal) = fixture().await;
+        sqlx::query("UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'").execute(storage.pool()).await.unwrap();
+        storage.create_session("d", "another controller", None).await.unwrap();
+        storage.ensure_session_roster("d", 2).await.unwrap();
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = 'd' AND slug = 'hands'")
+            .execute(storage.pool()).await.unwrap();
+        let stopped = |session: &str| SignalingEvent::ProviderLimit {
+            session_id: session.into(), agent: "hands".into(),
+            account: ProviderAccount { provider: "claude", label: "~/.claude-work".into() },
+            detail: "stopped; resets 2026-12-24T12:50:00Z".into(),
+        };
+        let mut watches = Vec::new();
+        for session in ["c", "d"] {
+            let actor = storage.controller_actor(session, "hands").await.unwrap();
+            let watch = bridge.control_watch_upsert(&storage, &actor, "default", None, None, false).await.unwrap();
+            watches.push((actor, watch.request_id));
+        }
+        let pending = |n: usize| {
+            let (storage, (actor, request)) = (storage.clone(), &watches[n]);
+            let (id, request) = (actor.participant_id, request.clone());
+            async move { storage.control_watch(id, &request).await.unwrap().unwrap().pending_since }
+        };
+        journal.record(&stopped("c")).await;
+        let first = rows(&storage).await.pop().unwrap();
+        assert_eq!((first.kind.as_str(), first.session_id.as_str()), ("provider_limit", "account:~/.claude-work"));
+        assert_eq!(first.detail.as_deref(), Some("claude ~/.claude-work: stopped; resets 2026-12-24T12:50:00Z"));
+        assert_eq!((first.agent.as_deref(), first.source_session.as_deref(), first.source_slug.as_deref()), (Some("hands"), Some("c"), Some("hands")));
+        assert_eq!((pending(0).await, pending(1).await), (None, Some(first.id)), "the other controller hears, not the stopped one");
+        journal.record(&stopped("t")).await;
+        let second = rows(&storage).await.pop().unwrap();
+        assert_eq!((second.session_id.as_str(), second.source_session.as_deref()), ("t", None));
+        assert_eq!(pending(0).await, Some(second.id), "a worker's stop is every controller's");
+        // An account can be named in a watch like a native project.
+        let (actor, _) = &watches[0];
+        bridge.control_watch_upsert(&storage, actor, "account", Some(vec!["account:~/.claude-work".into()]), None, false).await.unwrap();
+        assert!(bridge.control_since(&storage, actor, "account:~/.claude-work", super::super::control_since::SinceFrom::Default).await.unwrap_err().to_string().contains("read with events"));
     }
 
     /// Every journaled variant lands as its kind with the fields a controller

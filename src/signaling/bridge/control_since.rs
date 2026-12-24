@@ -70,6 +70,10 @@ impl SignalingBridge {
             !session_id.starts_with(crate::storage::CONDITION_EVENT_PREFIX),
             "a condition's end is read with events (its owner's alone), not since"
         );
+        anyhow::ensure!(
+            !session_id.starts_with(crate::core::provider_limits::ACCOUNT_EVENT_PREFIX),
+            "an account's rows are read with events, not since"
+        );
         let native = session_id.strip_prefix(crate::storage::NATIVE_EVENT_PREFIX);
         if native.is_none() {
             storage.get_session(session_id).await?.context("session does not exist")?;

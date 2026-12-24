@@ -1292,7 +1292,13 @@ written, rewritten or edited by an agent or saved by the user, taken off the
 list by its writer, or marked done or not done by the user
 (`SignalingEvent::UserActionChanged`, sent once the change is
 stored: who did it as `agent`, slug as `ref_id`, which change in the detail; like `native_turn_end`, it wakes
-only a watch that names it) — and nothing for configuration, context meters,
+only a watch that names it), a `provider_limit` row when the pump halts a
+participant at its provider's limit and one at its first clean turn after it
+(`SignalingEvent::ProviderLimit`; the account is named by its folder,
+`core::provider_limits`, never by an email address or an organisation; a
+default watch wakes on it, and since that watch skips a session that holds a
+controller, a stopped controller's rows go under `account:<folder>`, with
+itself as their source so that its own watch does not take them) — and nothing for configuration, context meters,
 attention toggles or staging plumbing (`signaling::bridge::control_events`). The
 read is forward by id with `sessions`/`kinds` filters applied to the returned
 rows only: `next_since_id` is the last id SCANNED so a filtered page still
@@ -1320,7 +1326,8 @@ subscriptions over that journal: `targets` (NULL = every other session that
 holds no controller — two controllers watching "everything" never see each
 other; the controller's own session is refused), `kinds` (NULL = the attention
 kinds `decision_pending`, `halt_declared`, `gate_urgent`, `health`,
-`session_closed`; `message`/`activity` wake only when named), `wake`, a
+`session_closed`, `paused_usage`, `provider_limit`; `message`/`activity` wake
+only when named), `wake`, a
 `cursor` moved only by the explicit per-watch `ack` (forward, clamped to the
 journal's end; a read never acknowledges; a retry of `watch` keeps it), and a
 `pending_since` armed once with the first unacknowledged match. The journal

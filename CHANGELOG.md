@@ -15,6 +15,8 @@ and in `docs/rebuild-archive/`.
 
 **A Codex participant at rest no longer reads as working after a restart (#239).** A resumed Codex thread reports its last turn's usage again before any turn runs, and bot-hq took that for a running turn until the participant's next one ended. It no longer does.
 
+**A controller is told when a provider's limit stops a participant.** When a participant is stopped by its provider's limit, and again when it works after it, a controller's watch wakes with the account's folder, the reset and the time bot-hq resumes the participant (`provider_limit`, among a watch's default kinds). A stopped Driver is told to the other Drivers the same way.
+
 **The general rules say where a line that must be seen goes (#244).** A line an agent writes just before a tool call can arrive as thinking, which bot-hq never posts. The rules every classic participant starts with now say to put what matters in the turn's closing text or the halt's reason.
 
 **Relay: mark a FOR YOU document done (#249).** Each document in Day's "For you" list has a Done button. The done ones leave the list and stay behind "Done · N", where Not done brings one back. The document itself is not touched, and only you can mark one: agents have no command for it. An agent that changes a document you marked done is told it stays off your list, and how to ask again.

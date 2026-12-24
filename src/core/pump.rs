@@ -6,6 +6,7 @@
 use crate::agents::{AgentEvent, AgentHealth};
 use crate::core::activity::{ActivityTracker, SessionActivity};
 use crate::core::ipav::{IpavPhase, IpavState};
+use crate::core::provider_limits::{instant, ProviderAccount};
 use crate::signaling::SignalingBridge;
 use crate::storage::{MessageKind, Storage};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -123,6 +124,9 @@ pub struct PumpConfig {
     /// gateway's "insufficient balance" is the gateway's, not a subscription's.
     /// `false` in test shapes and for every gateway participant.
     pub bills_subscription: bool,
+    /// The connector this participant runs on: with [`Self::account_dir`], the
+    /// account a limit is told against ([`Self::provider_account`]).
+    pub runtime: crate::agents::runtime::Runtime,
     /// The account this participant is running as at THIS spawn — the dir
     /// (`''` = default; `None` = not recorded, test shapes), the organisation
     /// and email the CLI reported now — and the wire model id it runs. The
@@ -264,6 +268,7 @@ impl PumpConfig {
             sequencer_tx: None,
             configured_context_window: None,
             bills_subscription: false,
+            runtime: crate::agents::runtime::Runtime::ClaudeCode,
             account_dir: None,
             account_org: None,
             account_email: None,
@@ -276,6 +281,15 @@ impl PumpConfig {
             orienting: None,
             retry_ladder: RETRY_LADDER.to_vec(),
             limit_resume_margin: chrono::Duration::seconds(LIMIT_RESUME_MARGIN_SECS),
+        }
+    }
+
+    /// The provider account this participant spends from, as it is shown.
+    fn provider_account(&self) -> ProviderAccount {
+        if self.bills_subscription {
+            ProviderAccount::new(self.runtime, self.account_dir.as_deref().unwrap_or(""))
+        } else {
+            ProviderAccount::gateway(&self.model_name)
         }
     }
 
@@ -1223,29 +1237,34 @@ async fn mark_account_limited(storage: &Storage, cfg: &PumpConfig, line: &str) {
 /// STARTED after the mark completed cleanly — that model answered again on
 /// that account. A turn already in flight when the mark was set (another
 /// session's request) proves nothing about the limit and leaves it standing.
+/// Returns when the mark it cleared was set.
 async fn clear_account_mark_after(
     storage: &Storage,
     cfg: &PumpConfig,
     turn_started_at: chrono::DateTime<chrono::Utc>,
-) {
-    let Some(dir) = cfg.account_dir.as_deref() else {
-        return;
-    };
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let dir = cfg.account_dir.as_deref()?;
     let org = cfg.account_org.as_deref().unwrap_or("");
     let Ok(Some(mark)) = storage.get_account_mark(dir, org, &cfg.model_name).await else {
-        return;
+        return None;
     };
     let marked_at = chrono::DateTime::parse_from_rfc3339(&mark.marked_at)
         .map(|t| t.with_timezone(&chrono::Utc))
         .ok();
     if marked_at.is_some_and(|m| m >= turn_started_at) {
         debug!(agent = %cfg.slug, "the turn predates the account mark; leaving it");
-        return;
+        return None;
     }
     match storage.clear_account_mark(dir, org, &cfg.model_name).await {
-        Ok(true) => debug!(agent = %cfg.slug, "account answered again; mark cleared"),
-        Ok(false) => {}
-        Err(e) => warn!(agent = %cfg.slug, ?e, "clearing the account mark failed"),
+        Ok(true) => {
+            debug!(agent = %cfg.slug, "account answered again; mark cleared");
+            marked_at
+        }
+        Ok(false) => None,
+        Err(e) => {
+            warn!(agent = %cfg.slug, ?e, "clearing the account mark failed");
+            None
+        }
     }
 }
 
@@ -1330,6 +1349,10 @@ pub async fn pump_agent(
     // last time a notice fired (per-incarnation dedupe — one notice per
     // incident, not one per nudged retry).
     let mut limit_line: Option<String> = None;
+    // Controllers were told of a stop at a provider limit and not yet that
+    // the participant works again.
+    let mut limit_told = false;
+    let pump_started = chrono::Utc::now();
     // Whether `limit_line` came from the CLI's own message (`Notice`), not the
     // participant's prose: only that marks an ACCOUNT (0091) — an agent
     // quoting the wording must not mark its account limited for a week.
@@ -2463,6 +2486,21 @@ pub async fn pump_agent(
                         last_limit_notice = Some(std::time::Instant::now());
                         warn!(agent = %cfg.slug, %line, ?decision, "provider limit detected; halting the participant");
                     }
+                    // The controllers' event goes with the row, and with a
+                    // stop whose row was deduped after they were told that
+                    // the participant works again.
+                    if let Some(bridge) = cfg.bridge.as_ref().filter(|_| row.is_some() || !limit_told) {
+                        limit_told = true;
+                        bridge.notify_provider_limit(&cfg.session_id, slug, &cfg.provider_account(), match &decision {
+                            LimitResume::Resume { reset, wake_at, n } => format!(
+                                "stopped; resets {}; bot-hq resumes it at {} (resume {n} of {LIMIT_RESUMES_MAX})",
+                                instant(*reset),
+                                instant(*wake_at),
+                            ),
+                            LimitResume::GiveUp => format!("stopped; {LIMIT_RESUMES_MAX} resumed turns met the limit; waits for a message"),
+                            LimitResume::Unknown => "stopped; no reset bot-hq can trust; waits for a message".into(),
+                        });
+                    }
                     // Host-authored, so the row posts as `system` with a NULL
                     // participant like the other host injections. The ring
                     // delivers it to every peer off its cursor. A lost row
@@ -2545,15 +2583,26 @@ pub async fn pump_agent(
                 // account carries a limit mark: the account answered, so a
                 // mark the turn postdates is cleared (0091). A turn that was
                 // already in flight when the mark was set leaves it.
+                let mut cleared_mark = None;
                 if !is_error && !interrupted_completion && current_completion && cfg.bills_subscription {
                     if let Some(started) = turn_started_at {
-                        clear_account_mark_after(&storage, &cfg, started).await;
+                        cleared_mark = clear_account_mark_after(&storage, &cfg, started).await;
                     }
                 }
                 // A clean completed turn that met no limit: the participant
                 // works again, so the resumes start over (#198).
                 if !is_error && !interrupted_completion && current_completion && !limit_halted_turn {
                     limit_resumes = 0;
+                    // Said once per stop. A mark older than this pump is a
+                    // stop from before a relaunch: whoever told of it is gone,
+                    // and the clear is the one sign left that it is over. A
+                    // younger one belongs to a pump that says it itself.
+                    let before_us = cleared_mark.is_some_and(|marked| marked < pump_started);
+                    if std::mem::take(&mut limit_told) || before_us {
+                        if let Some(bridge) = &cfg.bridge {
+                            bridge.notify_provider_limit(&cfg.session_id, &cfg.slug, &cfg.provider_account(), "works again".into());
+                        }
+                    }
                 }
                 let limit_halted = std::mem::take(&mut limit_halted_turn);
                 turn_started_at = None;
@@ -3311,6 +3360,7 @@ mod tests {
             sequencer_tx: None,
             configured_context_window: None,
             bills_subscription: false,
+            runtime: crate::agents::runtime::Runtime::ClaudeCode,
             account_dir: None,
             account_org: None,
             account_email: None,
@@ -7765,6 +7815,54 @@ mod tests {
         assert_eq!(mark.limited_until, None, "no reset is named");
     }
 
+    /// What a pump told controllers of its provider's limit.
+    fn limits_told(events: &mut tokio::sync::broadcast::Receiver<crate::signaling::SignalingEvent>) -> Vec<String> {
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let crate::signaling::SignalingEvent::ProviderLimit { agent, account, detail, .. } = event {
+                told.push(format!("{agent} · {account}: {detail}"));
+            }
+        }
+        told
+    }
+
+    /// A stop from before this pump started (a relaunch) is said over by the
+    /// first clean turn, which clears its mark; a stop another participant
+    /// met while this pump ran is that one's to say.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_clean_turn_says_a_stop_from_before_a_relaunch_is_over_and_no_peers() {
+        for (before, expected) in [(true, vec!["hands · claude ~/.claude: works again"]), (false, vec![])] {
+            let (storage, state) = setup().await;
+            let id = seed_marked_participant(&storage).await;
+            let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+            cfg.participant_id = Some(id);
+            on_account(&mut cfg);
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            cfg.bridge = Some(Arc::clone(&bridge));
+            cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+            let mut events = bridge.subscribe();
+            let mark = || storage.set_account_mark("", "org-1", FABLE, None, None, "weekly limit");
+            if before {
+                mark().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+            if !before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                mark().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            ev_tx.send(AgentEvent::Text("back".into())).await.unwrap();
+            ev_tx.send(turn_complete(false)).await.unwrap();
+            drop(ev_tx);
+            task.await.unwrap();
+            assert_eq!(storage.get_account_mark("", "org-1", FABLE).await.unwrap(), None, "before={before}");
+            assert_eq!(limits_told(&mut events), expected, "before={before}");
+        }
+    }
+
     /// P5: a clean turn that was already in flight when the mark was set
     /// (another session's request) proves nothing about the limit and leaves
     /// the mark standing. Pinned with a mark stamped in the future.
@@ -7941,6 +8039,7 @@ mod tests {
         let (wake_tx, mut wake_rx) = mpsc::channel(8);
         bridge.register_session_sequencer("s1".into(), wake_tx).await;
         cfg.bridge = Some(Arc::clone(&bridge));
+        let mut events = bridge.subscribe();
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
         let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
         let zone = host_zone();
@@ -8020,6 +8119,12 @@ mod tests {
         assert!(reason.contains("(resume 1 of 3)"), "{reason}");
         drop(ev_tx);
         task.await.unwrap();
+        // Controllers heard each stop and the clean turn, in order; the last
+        // stop too, whose row the notice window dropped.
+        let told = limits_told(&mut events);
+        let said = ["(resume 1 of 3)", "(resume 2 of 3)", "(resume 3 of 3)", "waits for a message", "works again", "(resume 1 of 3)"];
+        assert!(told.len() == said.len() && told.iter().zip(said).all(|(t, s)| t.ends_with(s)), "{told:#?}");
+        assert!(told[0].contains("stopped; resets 20") && told[0].contains("Z; bot-hq resumes it at 20"), "{told:#?}");
     }
 
     /// EYES `097c050a`: the agent's prose matching a limit phrase earlier in
