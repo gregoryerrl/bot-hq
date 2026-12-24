@@ -1301,11 +1301,12 @@ describe("where the planner stands", () => {
     expect(describeResume({ project: "pilot", resumed: false, why: "not_paused", continued: [], kept: [] }).lines).toEqual(["It is not paused."]);
   });
 
-  it("counts a project's tasks, and says what `running` counts", () => {
+  it("counts a project's tasks, and only the sessions seen with a process", () => {
     const project = { project: "pilot", user_repo: "/r", checkout_path: "/c", remote_url: "u", git_rule: null, max_running: 2, tasks: 3, running: 1, archived: 0, paused_at: null, paused_by: null, alive: 0, untold: 0, to_continue: 0 };
-    expect(projectCounts(project)).toBe("3 tasks · 1 with a session that is not over · at most 2 at a time");
-    expect(projectCounts({ ...project, tasks: 1, running: 0, max_running: 1 })).toBe(
-      "1 task · none with a session that is not over · at most 1 at a time",
+    // A finished task's session that only sleeps is a run not over, and nothing that runs.
+    expect(projectCounts(project)).toBe("3 tasks · no session seen running · at most 2 at a time");
+    expect(projectCounts({ ...project, tasks: 1, alive: 1, max_running: 1 })).toBe(
+      "1 task · 1 session seen running · at most 1 at a time",
     );
   });
 
@@ -1415,7 +1416,7 @@ describe("the archive", () => {
       "The task's log: wrote tasks/0003.md",
     ]);
     const project = { project: "pilot", user_repo: "/r", checkout_path: "/c", remote_url: "u", git_rule: null, max_running: 2, tasks: 5, running: 1, archived: 2, paused_at: null, paused_by: null, alive: 0, untold: 0, to_continue: 0 };
-    expect(projectCounts(project)).toBe("5 tasks (2 archived) · 1 with a session that is not over · at most 2 at a time");
+    expect(projectCounts(project)).toBe("5 tasks (2 archived) · no session seen running · at most 2 at a time");
   });
 });
 

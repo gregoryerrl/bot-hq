@@ -114,7 +114,7 @@ describe("Projects", () => {
     renderProjects();
     const link = await screen.findByRole("link", { name: "pilot" });
     expect(link.getAttribute("href")).toBe("/projects/pilot");
-    expect(screen.getByText("3 tasks · 1 with a session that is not over · at most 2 at a time")).toBeTruthy();
+    expect(screen.getByText("3 tasks · no session seen running · at most 2 at a time")).toBeTruthy();
     // A registered project that is not enabled can be, when bot-hq keeps a repository for it.
     expect(screen.getByText("other")).toBeTruthy();
     expect(screen.getByText("It has no repository set, so it cannot be enabled.")).toBeTruthy();

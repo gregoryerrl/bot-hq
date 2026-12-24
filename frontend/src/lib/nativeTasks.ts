@@ -1283,12 +1283,13 @@ export function pushWords(push: LibraryPushView | null): Note & { at: string | n
   return { ...said, at: push.at, summary: push.summary || null };
 }
 
-/** A project's tasks in numbers. `running` counts tasks with a run that is
- *  not over: not processes, and not what is free of the project's limit. */
+/** A project's tasks in numbers. `alive` counts sessions last seen with a
+ *  process, which is what the project's limit is on; `running`, every run not
+ *  yet over, also counts the finished tasks whose session only sleeps. */
 export function projectCounts(project: NativeProjectView): string {
-  const withSession = project.running === 0 ? "none" : String(project.running);
   const archived = project.archived > 0 ? ` (${project.archived} archived)` : "";
-  return `${plural(project.tasks, "task", "tasks")}${archived} · ${withSession} with a session that is not over · at most ${project.max_running} at a time`;
+  const alive = project.alive === 0 ? "no session" : plural(project.alive, "session", "sessions");
+  return `${plural(project.tasks, "task", "tasks")}${archived} · ${alive} seen running · at most ${project.max_running} at a time`;
 }
 
 // ---------------------------------------------------------------------------

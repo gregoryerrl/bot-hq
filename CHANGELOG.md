@@ -11,6 +11,8 @@ and in `docs/rebuild-archive/`.
 
 **The sessions' tiles show the newest line as plain text.** It carried Markdown's asterisks and stopped after one line; it has two now, in both interfaces.
 
+**The planner no longer says "running" of a task without a session.** The Projects page counted the tasks marked in progress. It now counts the sessions seen running, beside how many may run at a time.
+
 **Relay: the latest-event line says first what happened.** The line under the Desk began with the session's title, and a long title cut off the event. The event now stands first, and a planner event names its project.
 
 **Relay: a project's scopes in Records are readable.** Their ⛔ lines stood as raw Markdown, with asterisks and links as typed. They are drawn as formatted text now, word for word.
