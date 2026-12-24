@@ -66,6 +66,12 @@ impl Translator {
         Self { usage: None, turn: None, model: model.into(), login_command: login_command.into(), configured_window: None, clamp_said: false, last_compaction: None }
     }
 
+    /// Codex answered `turn/start` with this id: the turn runs, whether or not
+    /// a `turn/started` says so too.
+    pub fn turn_runs(&mut self, turn: &str) {
+        self.turn = Some(turn.to_string());
+    }
+
     /// The window the row asked for, so a report below it can be named.
     pub fn with_configured_window(mut self, window: Option<u64>) -> Self {
         self.configured_window = window.filter(|w| *w > 0);
@@ -145,7 +151,9 @@ impl Translator {
                 if readings.is_empty() { Vec::new() } else { vec![AgentEvent::Meters(readings)] }
             }
             "turn/started" => {
-                self.turn = p["turn"]["id"].as_str().map(str::to_string);
+                if let Some(id) = p["turn"]["id"].as_str() {
+                    self.turn_runs(id);
+                }
                 Vec::new()
             }
             "thread/tokenUsage/updated" => {
@@ -158,7 +166,9 @@ impl Translator {
                         // A report of any other turn (the one a resumed
                         // thread replays) is a reading, not a model call: the
                         // pump would take it for a turn that never ends.
-                        let running = self.turn.is_some() && p["turnId"].as_str() == self.turn.as_deref();
+                        // One that names no turn counts while a turn runs: a real
+                        // call missed would hide it from a Pause.
+                        let running = self.turn.as_deref().is_some_and(|turn| p["turnId"].as_str().is_none_or(|of| of == turn));
                         let mut out = Vec::new();
                         if running {
                             out.push(AgentEvent::AssistantUsage { used_tokens: used });
@@ -506,14 +516,18 @@ mod tests {
         t.translate(&turn_started());
         assert!(t.translate(&report("before", 700)).is_empty(), "another turn's report");
         assert!(matches!(&t.translate(&report("y", 800))[..], [AgentEvent::AssistantUsage { used_tokens: 800 }]));
+        let unnamed = || note("thread/tokenUsage/updated", json!({"threadId": "x", "tokenUsage": {"last": {"inputTokens": 800}, "modelContextWindow": 475_000}}));
+        assert!(matches!(&t.translate(&unnamed())[..], [AgentEvent::AssistantUsage { .. }]), "it names no turn, and one runs");
         let done = note("turn/completed", json!({"turn": {"id": "y", "status": "completed"}}));
         let used = |events: &[AgentEvent]| match events {
             [AgentEvent::TurnComplete { context, .. }] => context.usable().map(|u| u.used_tokens),
             _ => panic!("{events:?}"),
         };
         assert_eq!(used(&t.translate(&done)), Some(800));
-        assert!(t.translate(&report("y", 900)).is_empty(), "a report after its turn's end");
+        assert!(t.translate(&unnamed()).is_empty() && t.translate(&report("y", 900)).is_empty(), "a report after its turn's end");
         assert_eq!(used(&t.translate(&done)), Some(900), "still the latest reading");
+        t.turn_runs("z");
+        assert!(matches!(&t.translate(&report("z", 950))[..], [AgentEvent::AssistantUsage { .. }]), "known by the answer to its start alone");
     }
 
     /// P4: the meter's numerator is the LAST model call's prompt size, never

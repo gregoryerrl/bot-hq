@@ -1105,9 +1105,10 @@ impl Driver {
     /// queue is empty; on failure it is untouched (nothing is lost).
     /// A handoff the injection could not put back goes in front of them,
     /// and is spent with them.
-    async fn start_queued(&self, queued: &mut Vec<String>, handoff: &mut Option<String>) -> Result<String> {
+    async fn start_queued(&mut self, queued: &mut Vec<String>, handoff: &mut Option<String>) -> Result<String> {
         let text = handoff.iter().chain(queued.iter()).map(String::as_str).collect::<Vec<_>>().join(crate::storage::WIRE_JOIN);
         let turn_id = self.start_turn(&text).await?;
+        self.translator.turn_runs(&turn_id);
         queued.clear();
         *handoff = None;
         Ok(turn_id)
