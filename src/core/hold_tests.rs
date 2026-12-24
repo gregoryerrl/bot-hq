@@ -98,6 +98,13 @@ async fn a_hold_replaces_the_halt_of_a_session_its_controller_directs() {
     assert_eq!(h.hold("w").await.unwrap()["replaced"]["by"], HOLDER);
     h.room("bare").await;
     assert!(h.hold("bare").await.unwrap()["replaced"].is_null());
+    // A secret in the reason is stored nowhere: not in the slot, not in the channel.
+    use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_VALUE};
+    let reason = format!("at rest, {CANARY_ASSIGNMENT}");
+    let reply = h.rpc(json!({"action": "hold", "session_id": "bare", "reason": reason})).await.unwrap();
+    let rows = h.f.state.storage.messages_for_session("bare", None).await.unwrap();
+    let kept = format!("{reply}{:?}{:?}", h.halt_of("bare").await, rows.iter().map(|m| &m.content).collect::<Vec<_>>());
+    assert!(kept.contains("at rest, ") && !kept.contains(CANARY_VALUE), "{kept}");
     h.f.end().await;
 }
 

@@ -536,7 +536,7 @@ mod tests {
     /// deliberate edit of this list. The doors' own tests store
     /// [`CANARY_ASSIGNMENT`] and read it back redacted (messages, tool rows,
     /// session docs, findings, feedback, tray rows and questions, the halt
-    /// reason, the close card, CL writes, violations, retrieval queries, a
+    /// reason, a hold's reason, the close card, CL writes, violations, retrieval queries, a
     /// plugin's text, a library push's words, a relayed peer message, a
     /// task's report, last words, messages and fields, review on call).
     /// Kept verbatim on purpose: what the user types (`post_to_channel_
@@ -620,6 +620,7 @@ mod tests {
             ("signaling/bridge/control_claim.rs", 1),
             ("signaling/bridge/control_conditions.rs", 1),
             ("signaling/bridge/control_events.rs", 1),
+            ("signaling/bridge/control_hold.rs", 1),
             ("signaling/bridge/direct_commands.rs", 1),
             ("signaling/bridge/machine_state/mod.rs", 1),
             ("signaling/bridge/mod.rs", 3),
