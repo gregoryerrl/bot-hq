@@ -50,6 +50,24 @@ describe("a session's move", () => {
     expect(halt).toMatchObject({ move: "yours", reason: "halted — your move", halted: true });
   });
 
+  it("is its Driver's when it is plainly halted with no card and its project has one", () => {
+    const halted: NeedsYou = { ...none, halt: { reason: "r", declaredBy: "hands" } };
+    const m = sessionMember(sess("s-1", "t"), "p", halted, false, NOW, true);
+    expect(m).toMatchObject({ move: "parked", reason: "halted · its Driver's move", halted: true });
+    // A Pause is said first, as for any parked session.
+    expect(sessionMember(sess("s-1", "t"), "p", halted, true, NOW, true)).toMatchObject({ move: "parked", reason: "paused" });
+  });
+
+  it("stays yours for a card whatever Driver its project has, and the halt beside it is not called yours", () => {
+    const both: NeedsYou = { ...none, questions: 1, halt: { reason: "r", declaredBy: "hands" } };
+    expect(sessionMember(sess("s-1", "t"), "p", both, false, NOW, true)).toMatchObject({ move: "yours", reason: "1 question · halted" });
+    expect(sessionMember(sess("s-1", "t"), "p", { ...none, approvals: 1 }, false, NOW, true)).toMatchObject({
+      move: "yours",
+      reason: "approval waiting",
+    });
+    expect(sessionMember(sess("s-1", "t"), "p", both, false, NOW)).toMatchObject({ reason: "1 question · halted — your move" });
+  });
+
   it("is parked while paused or before a temporary halt's wake", () => {
     expect(sessionMember(sess("s-1", "t"), "p", undefined, true, NOW)).toMatchObject({ move: "parked", reason: "paused" });
     const wake = sessionMember(sess("s-1", "t"), "p", { ...none, wakesAt: "2026-12-21T12:30:00Z" }, false, NOW);

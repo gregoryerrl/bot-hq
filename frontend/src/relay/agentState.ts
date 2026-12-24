@@ -14,20 +14,23 @@ import { wakesLater } from "./stations";
  * 1. `dead` — a participant's runtime reads dead;
  * 2. `paused` — the session is paused;
  * 3. `busy` — a turn runs (or is being cancelled);
- * 4. `awaiting` — an ordinary halt, or a temporary one whose wake time has
+ * 4. `held` — such a halt as in 5 with no open card, in a project that has an
+ *    open Driver session: the Driver's to answer, as the Desk says (#248);
+ * 5. `awaiting` — an ordinary halt, or a temporary one whose wake time has
  *    passed, or the backend says the session awaits the user — with or
  *    without a runtime;
- * 5. `dormant` — `get_session_runtime` does not list it: no runtime (the
+ * 6. `dormant` — `get_session_runtime` does not list it: no runtime (the
  *    backend lists the live sessions and the ones stored paused); a
  *    temporary halt still ahead keeps its wake time on the row;
- * 6. `idle` — the rest; a temporary halt still ahead shows its wake time.
+ * 7. `idle` — the rest; a temporary halt still ahead shows its wake time.
  */
-export type AgentState = "dead" | "paused" | "busy" | "awaiting" | "dormant" | "idle";
+export type AgentState = "dead" | "paused" | "busy" | "held" | "awaiting" | "dormant" | "idle";
 
-export const AGENT_STATE_ORDER: AgentState[] = ["awaiting", "busy", "paused", "dead", "idle", "dormant"];
+export const AGENT_STATE_ORDER: AgentState[] = ["awaiting", "busy", "held", "paused", "dead", "idle", "dormant"];
 
 export const AGENT_STATE_LABEL: Record<AgentState, string> = {
   awaiting: "Awaiting you",
+  held: "Its Driver's move",
   busy: "Busy",
   paused: "Paused",
   dead: "Runtime stopped",
@@ -57,6 +60,10 @@ export interface AgentInputs {
   runtime: SessionRuntime[];
   halts: OpenSessionHalt[];
   drivers: Set<string>;
+  /** Does this session's project have an open Driver? */
+  driven: (sessionId: string) => boolean;
+  /** Does this session have a card open for the user? */
+  cards: (sessionId: string) => boolean;
   now: number;
   /** Words for a wake time (`wakesLabel` against now). */
   wakes: (iso: string) => string;
@@ -80,6 +87,11 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   }
   if (halt && !ahead) {
     const overdue = halt.wake_at ? " (its wake time has passed)" : "";
+    if (!driver && input.driven(session.id)) {
+      return input.cards(session.id)
+        ? make("awaiting", `halted, with an open card${overdue}${noRuntime}`)
+        : make("held", `halted${overdue}${noRuntime}`);
+    }
     return make("awaiting", `halted — your move${overdue}${noRuntime}`);
   }
   if (row?.activity === "awaiting_user" && !ahead) return make("awaiting", null);

@@ -89,6 +89,15 @@ export function useSessionProjects(ids: string[]): {
   return { projectOf: out, reads: results.map((r, i): [string, Q] => [`the project of ${ids[i]}`, r]) };
 }
 
+/** The projects that have an open Driver session. A Driver whose project has
+ *  not been read yet, or that has none, covers nothing. */
+export function drivenProjects(
+  controllers: ControllerSessionView[],
+  projectOf: Record<string, string | null | undefined>,
+): Set<string> {
+  return new Set(controllers.flatMap((c) => projectOf[c.session_id] ?? []));
+}
+
 /** Every planner project's tasks (`native_tasks` per `native_projects` row). */
 export function useNativeBoards(): { boards: Board[]; reads: [string, Q][] } {
   const projects = useTauriQuery<NativeProjectView[]>("native_projects", {});
@@ -174,10 +183,16 @@ export function useDesk(): Desk {
   const sessions = (sessionRead.data ?? []).filter((s) => !s.archived && !s.closed_at);
   const drivers = new Set(controllers.map((c) => c.session_id));
   const deskSessions = sessions.filter((s) => !drivers.has(s.id));
-  const { projectOf, reads: projectReads } = useSessionProjects(deskSessions.map((s) => s.id));
+  // The Drivers' projects too: whose move a halted session is rests on them.
+  const { projectOf, reads: projectReads } = useSessionProjects([...deskSessions.map((s) => s.id), ...drivers]);
+  const driven = drivenProjects(controllers, projectOf);
 
   const members: Member[] = [
-    ...deskSessions.map((s) => sessionMember(s, projectOf[s.id], bySession[s.id], activity[s.id] === "paused", now)),
+    ...deskSessions.map((s) => {
+      const project = projectOf[s.id];
+      const hasDriver = typeof project === "string" && driven.has(project);
+      return sessionMember(s, project, bySession[s.id], activity[s.id] === "paused", now, hasDriver);
+    }),
     ...native.boards.flatMap((b) => b.tasks.filter(onDesk).map((t) => taskMember(b.project.project, t))),
   ];
   return {

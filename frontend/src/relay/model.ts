@@ -89,19 +89,27 @@ export interface WorkItem {
 const firstLine = (s: string) => s.split("\n").find((l) => l.trim())?.trim() ?? "";
 
 /** A session's move: what the tray and halt say, then a Pause, then its
- *  latest line. */
+ *  latest line. `driven` says its project has an open Driver session: a
+ *  plain halt with no open card is then that Driver's to answer, not the
+ *  user's (feedback #248). A card is the user's wherever it is. */
 export function sessionMember(
   s: Pick<SessionInfo, "id" | "title" | "last_message">,
   project: string | null | undefined,
   needs: NeedsYou | undefined,
   paused: boolean,
   now: number,
+  driven = false,
 ): Member {
   const base = { kind: "session" as const, id: s.id, title: s.title, project };
   const cards = needs ? needs.approvals + needs.questions : 0;
   const halted = !!needs?.halt || !!needs?.wakesAt;
-  if (needsYou(needs)) return { ...base, cards, halted, move: "yours", reason: needsYouParts(needs!).join(" · ") };
+  const held = driven && !!needs?.halt;
+  if (needsYou(needs) && !(held && cards === 0)) {
+    const parts = held ? [...needsYouParts({ ...needs!, halt: null }), "halted"] : needsYouParts(needs!);
+    return { ...base, cards, halted, move: "yours", reason: parts.join(" · ") };
+  }
   if (paused) return { ...base, cards, halted, move: "parked", reason: "paused" };
+  if (held) return { ...base, cards, halted, move: "parked", reason: "halted · its Driver's move" };
   if (needs?.wakesAt) return { ...base, cards, halted, move: "parked", reason: `halted · ${wakesLabel(needs.wakesAt, now)}` };
   // The line alone: `last_author` is a participant slug, which rc3 D10 keeps
   // off the screen (the classic tile maps it through the roster).

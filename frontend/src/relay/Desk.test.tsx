@@ -44,6 +44,16 @@ let controllers: unknown[];
 let trayFails = false;
 let controllersFail = false;
 let lastLine = "working on it";
+let cards: unknown[];
+let halts: unknown[];
+let projects: Record<string, string>;
+const halt = (session_id: string, declared_by = "hands") => ({
+  session_id,
+  declared_by,
+  reason: "done with this part",
+  declared_at: "2026-12-21T10:00:00Z",
+  wake_at: null,
+});
 
 beforeEach(() => {
   handlers.clear();
@@ -51,6 +61,9 @@ beforeEach(() => {
   trayFails = false;
   controllersFail = false;
   lastLine = "working on it";
+  cards = [tray("s-1", "approval"), tray("s-drv", "choice")];
+  halts = [];
+  projects = {};
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -61,12 +74,14 @@ beforeEach(() => {
         if (controllersFail) throw { kind: "DbError", message: "unreadable" };
         return controllers;
       case "get_session_project_info":
-        return { project: "alpha", provenance: "explicit" };
+        return { project: projects[String(a["sessionId"])] ?? "alpha", provenance: "explicit" };
       case "list_projects":
         return [{ name: "alpha" }];
       case "list_pending_tray":
         if (trayFails) throw { kind: "DbError", message: "unreadable" };
-        return [tray("s-1", "approval"), tray("s-drv", "choice")];
+        return cards;
+      case "list_session_halts":
+        return halts;
       case "native_projects":
         return [{ project: "alpha" }];
       case "native_tasks":
@@ -147,6 +162,24 @@ describe("the Desk", () => {
     expect(await screen.findByRole("heading", { name: "1 item needs you" })).toBeInTheDocument();
     expect(screen.getByText("and 1 Driver session needs you")).toBeInTheDocument();
     expect(screen.queryByRole("article", { name: "alpha driver" })).toBeNull();
+  });
+
+  it("leaves a halted session with no card to its project's Driver, out of the count", async () => {
+    cards = [];
+    halts = [halt("s-1"), halt("s-2")];
+    renderDesk();
+    expect(await screen.findByRole("heading", { name: "No items blocked on you" })).toBeInTheDocument();
+    expect(screen.getByTitle("fix the parser #7 — halted · its Driver's move")).toBeInTheDocument();
+    expect(screen.queryByText(/your move$/)).toBeNull();
+  });
+
+  it("counts the same halt as the user's when the project has no Driver", async () => {
+    cards = [];
+    halts = [halt("s-1")];
+    projects = { "s-drv": "beta" };
+    renderDesk();
+    expect(await screen.findByRole("heading", { name: "1 item needs you" })).toBeInTheDocument();
+    expect(screen.getByText("halted — your move")).toBeInTheDocument();
   });
 
   it("puts a session back on the Desk when its controller leaves the roster", async () => {

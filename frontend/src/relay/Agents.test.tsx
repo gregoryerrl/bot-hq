@@ -39,8 +39,12 @@ const live = (session_id: string, activity: string, pause_detail: string | null 
 
 let runtimeFails = false;
 let busyDone = false;
+let cards: unknown[];
+let driverProject = "beta";
 
 beforeEach(() => {
+  cards = [];
+  driverProject = "beta";
   runtimeFails = false;
   busyDone = false;
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
@@ -61,6 +65,10 @@ beforeEach(() => {
         return [live("s-drv", "idle"), live("s-busy", busyDone ? "idle" : "busy"), live("s-halt", "idle"), live("s-rest", "paused", "at_rest")];
       case "list_session_halts":
         return [{ session_id: "s-halt", declared_by: "hands", reason: "pick one", declared_at: "2026-12-21T10:00:00Z", wake_at: null }];
+      case "list_pending_tray":
+        return cards;
+      case "get_session_project_info":
+        return { project: a["sessionId"] === "s-drv" ? driverProject : "alpha", provenance: "explicit" };
       case "list_controller_sessions":
         return [{ session_id: "s-drv", slugs: ["driver"] }];
       case "native_projects":
@@ -116,6 +124,25 @@ function renderAgents() {
 const main = () => within(screen.getByRole("main"));
 
 describe("Agents", () => {
+  it("puts a halted session under its Driver's move while the project has one, and an open card under the user's", async () => {
+    driverProject = "alpha";
+    renderAgents();
+    const held = within(await main().findByRole("region", { name: "Its Driver's move" }));
+    expect(held.getByText("review the cache")).toBeInTheDocument();
+    expect(held.getByText("halted")).toBeInTheDocument();
+    expect(main().queryByRole("region", { name: "Awaiting you" })).toBeNull();
+  });
+
+  it("keeps a halted session with an open card under the user's move", async () => {
+    driverProject = "alpha";
+    cards = [
+      { id: 1, session_id: "s-halt", choice_id: "c", agent: "hands", kind: "choice", prompt: "p", options: ["A"], status: "pending", asked_at: "2026-12-21T10:00:00Z" },
+    ];
+    renderAgents();
+    const mine = within(await main().findByRole("region", { name: "Awaiting you" }));
+    expect(mine.getByText("halted, with an open card")).toBeInTheDocument();
+  });
+
   it("lists every open session under its state, the Driver marked", async () => {
     renderAgents();
     const group = async (name: string) => within(await main().findByRole("region", { name }));

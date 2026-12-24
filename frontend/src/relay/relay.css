@@ -530,7 +530,8 @@
 .relay .rl-achip { font: 600 11px var(--mono); color: var(--grape); border: 1px solid var(--line2); border-radius: 5px; padding: 1px 6px; }
 .relay .rl-agroup[data-state="awaiting"] h3 { color: var(--warn); }
 .relay .rl-agroup[data-state="dead"] h3 { color: var(--bad); }
-.relay .rl-agroup[data-state="paused"] h3 { color: var(--halt); }
+.relay .rl-agroup[data-state="paused"] h3,
+.relay .rl-agroup[data-state="held"] h3 { color: var(--halt); }
 .relay .rl-agroup[data-state="busy"] h3 { color: var(--info); }
 .relay .rl-aproject h3 { color: var(--ink); text-transform: none; font: 700 15px inherit; }
 

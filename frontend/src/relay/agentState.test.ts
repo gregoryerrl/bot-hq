@@ -23,6 +23,8 @@ const inputs = (over: Partial<AgentInputs> = {}): AgentInputs => ({
   runtime: [],
   halts: [],
   drivers: new Set(),
+  driven: () => false,
+  cards: () => false,
   now: NOW,
   wakes: (iso) => `wakes ${iso.slice(11, 16)}`,
   ...over,
@@ -81,6 +83,17 @@ describe("agentRow", () => {
       note: "halted — your move (its wake time has passed); no runtime",
     });
     expect(agentRow(s, inputs({ halts: [halt("a", LATER)] }))).toMatchObject({ state: "dormant", note: "halted · wakes 12:30; no runtime" });
+  });
+
+  it("leaves a plain halt with no open card to its Driver, and a card to the user", () => {
+    const s = session("a");
+    const held = { runtime: [live("a", "awaiting_user")], halts: [halt("a")], driven: () => true };
+    expect(agentRow(s, inputs(held))).toMatchObject({ state: "held", note: "halted" });
+    expect(agentRow(s, inputs({ ...held, halts: [halt("a", EARLIER)], runtime: [] }))).toMatchObject({
+      state: "held",
+      note: "halted (its wake time has passed); no runtime",
+    });
+    expect(agentRow(s, inputs({ ...held, cards: () => true }))).toMatchObject({ state: "awaiting", note: "halted, with an open card" });
   });
 
   it("marks a Driver session", () => {

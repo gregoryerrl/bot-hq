@@ -9,7 +9,15 @@ import { useHealthStore } from "../stores/health";
 import type { SessionRuntime } from "../stores/runtime";
 import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
-import { readState, useBatchRefresh, useControllers, useNativeBoards, useNeeds } from "./useRelayData";
+import {
+  drivenProjects,
+  readState,
+  useBatchRefresh,
+  useControllers,
+  useNativeBoards,
+  useNeeds,
+  useSessionProjects,
+} from "./useRelayData";
 
 /** How often Relay re-reads the runtime snapshot besides on every live
  *  activity or health event: a runtime that stops, or an event that was
@@ -40,11 +48,20 @@ export function Agents() {
   const native = useNativeBoards();
   useBatchRefresh(sessionRead.refetch);
 
+  // Whose move a halted session is rests on its project having a Driver, so
+  // only the halted sessions' projects and the Drivers' are read.
+  const drivers = new Set(controllers.map((c) => c.session_id));
+  const { projectOf, reads: projectReads } = useSessionProjects([
+    ...new Set([...drivers, ...needs.halts.map((h) => h.session_id)]),
+  ]);
+  const covered = drivenProjects(controllers, projectOf);
+
   const sessionReads = readState([
     ["the sessions", sessionRead],
     ["the runtimes", runtimeRead],
     ["the Driver sessions", controllerRead],
     ...needs.reads,
+    ...projectReads,
   ]);
   const taskReads = readState(native.reads);
   const groups =
@@ -54,7 +71,12 @@ export function Agents() {
           runtime: runtimeRead.data ?? [],
           halts: needs.halts,
           now: needs.now,
-          drivers: new Set(controllers.map((c) => c.session_id)),
+          drivers,
+          driven: (id) => covered.has(projectOf[id] ?? ""),
+          cards: (id) => {
+            const n = needs.bySession[id];
+            return !!n && n.approvals + n.questions > 0;
+          },
           wakes: (iso) => wakesLabel(iso, needs.now),
         })
       : [];
