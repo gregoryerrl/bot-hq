@@ -140,6 +140,10 @@ impl Translator {
             "item/started" => item_started(&p["item"]),
             "item/completed" if p["item"]["type"] == "contextCompaction" => self.compaction(true, p),
             "item/completed" => item_completed(&p["item"]),
+            "account/rateLimits/updated" => {
+                let readings = crate::core::provider_limits::codex_readings(p);
+                if readings.is_empty() { Vec::new() } else { vec![AgentEvent::Meters(readings)] }
+            }
             "turn/started" => {
                 self.turn = p["turn"]["id"].as_str().map(str::to_string);
                 Vec::new()

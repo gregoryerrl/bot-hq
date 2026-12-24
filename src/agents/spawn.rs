@@ -416,6 +416,9 @@ pub enum AgentEvent {
     /// so are not posted (`events::UnpostedLines`, feedback #244). The count
     /// alone: the pump keeps it until the participant is told.
     Unposted { chars: u64 },
+    /// What the provider reported of the account's limit windows, by itself
+    /// in this participant's stream. The pump keeps it; no turn reads it.
+    Meters(Vec<crate::core::provider_limits::MeterReading>),
     /// Text that is NOT the model's speech: claude-code's own synthetic
     /// message (`message.model == "<synthetic>"` — an API error, a usage
     /// limit) and this supervisor's notes. Persisted as a system notice that

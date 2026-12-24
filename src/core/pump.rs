@@ -1576,6 +1576,14 @@ pub async fn pump_agent(
             storage.add_unposted(&cfg.session_id, &cfg.slug, chars);
             continue;
         }
+        // The account's meter, not this participant's: kept app-wide, and only
+        // for a subscription, which is what has windows.
+        if let AgentEvent::Meters(readings) = event {
+            if let Some(bridge) = cfg.bridge.as_ref().filter(|_| cfg.bills_subscription) {
+                bridge.note_provider_meters(&cfg.provider_account(), &readings).await;
+            }
+            continue;
+        }
         // A mid-turn reading (B1e): compared with the last reported window;
         // crossing a context-row threshold inside the turn writes the due file
         // the `handoff-due` hook reads on every tool call. State, not speech.
@@ -1993,6 +2001,7 @@ pub async fn pump_agent(
             | AgentEvent::BackgroundTasks { .. }
             | AgentEvent::AssistantUsage { .. }
             | AgentEvent::Unposted { .. }
+            | AgentEvent::Meters(_)
             | AgentEvent::Compacted { .. }
             | AgentEvent::HandoffInjected { .. }
             | AgentEvent::HandoffHeld { .. }
@@ -5700,6 +5709,58 @@ mod tests {
             let said: Vec<&str> = rows.iter().filter(|m| m.kind == "text").map(|m| m.content.as_str()).collect();
             assert_eq!(said, ["the closing line"]);
             assert!(!rows.iter().any(|m| m.content.contains("213") || m.content.contains("thinking")));
+        }
+    }
+
+    /// A meter report opens no turn, posts nothing and stops nothing: a
+    /// crossing is told once, the newest reading is kept in memory and in the
+    /// settings, and with the settings gone the next line is still posted. A
+    /// gateway participant's is nobody's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_meter_report_is_kept_told_once_and_no_turn_of_the_participant() {
+        use crate::core::provider_limits::{MeterReading, METERS_KEY};
+        for (subscription, settings) in [(true, true), (true, false), (false, true)] {
+            let (storage, state) = setup().await;
+            if !settings {
+                sqlx::query("DROP TABLE app_settings").execute(storage.pool()).await.unwrap();
+            }
+            let (mut cfg, _ring_rx) = cfg_with_ring("hands");
+            cfg.bills_subscription = subscription;
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            cfg.bridge = Some(Arc::clone(&bridge));
+            cfg.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(0)));
+            let activity = ActivityTracker::new("s1", Arc::new(AtomicBool::new(false)), Arc::clone(&bridge), vec!["hands".into()]);
+            cfg.activity = Some(Arc::clone(&activity));
+            let mut events = bridge.subscribe();
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(1);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+            // On a channel of one, two sends after a report mean it is done with.
+            for used_percent in [91.0, 93.0, 93.0, 93.0] {
+                let reading = MeterReading { window: "seven_day".into(), used_percent, resets_at: None };
+                ev_tx.send(AgentEvent::Meters(vec![reading])).await.unwrap();
+            }
+            assert_eq!(activity.stray_in_flight("hands"), None, "a report is no turn");
+            ev_tx.send(AgentEvent::Text("the closing line".into())).await.unwrap();
+            drop(ev_tx);
+            task.await.unwrap();
+            let mut told = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let crate::signaling::SignalingEvent::ProviderMeter { account, detail } = event {
+                    told.push(format!("{account}: {detail}"));
+                }
+            }
+            let expected = subscription.then(|| "claude ~/.claude: seven_day is at 91 %; no reset given".to_string());
+            assert_eq!(told, expected.into_iter().collect::<Vec<_>>());
+            let held: Vec<f64> = bridge.provider_meters().await.iter().map(|m| m.used_percent).collect();
+            assert_eq!(held, if subscription { vec![93.0] } else { vec![] });
+            if settings {
+                let stored = storage.get_setting(METERS_KEY).await.unwrap();
+                assert_eq!(stored.is_some_and(|s| s.contains("91")), subscription, "the crossing is stored at once, the next reading within the minute is not");
+            }
+            let rows = storage.messages_for_session("s1", None).await.unwrap();
+            let said: Vec<&str> = rows.iter().map(|m| m.content.as_str()).collect();
+            assert_eq!(said, ["the closing line"]);
         }
     }
 

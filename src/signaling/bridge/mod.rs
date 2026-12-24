@@ -440,6 +440,12 @@ pub enum SignalingEvent {
         account: crate::core::provider_limits::ProviderAccount,
         detail: String,
     },
+    /// An account's meter reached 90 % or 100 % of a window: `detail` names
+    /// the window, the use and the reset.
+    ProviderMeter {
+        account: crate::core::provider_limits::ProviderAccount,
+        detail: String,
+    },
     /// Session-level attention flag from the idle-unflagged watchdog.
     /// `state=Some("idle_unflagged")` when the session sat Idle past grace with
     /// no tray flag parked after the first user prompt; `state=None` when the
@@ -705,6 +711,9 @@ pub struct SignalingBridge {
     native_requests: Mutex<()>,
     machine_auth: machine_state::AuthCache,
     machine_record_scans: Arc<tokio::sync::Semaphore>,
+    /// The newest reading of each provider account's windows; `None` until
+    /// the stored ones are read back.
+    provider_meters: Mutex<Option<crate::core::provider_limits::Meters>>,
     /// The environment a controller's checkout-setup terminal is started
     /// with, in a test: the app's own otherwise.
     #[cfg(test)]
@@ -990,6 +999,7 @@ impl SignalingBridge {
             native_requests: Mutex::new(()),
             machine_auth: machine_state::AuthCache::default(),
             machine_record_scans: Arc::new(tokio::sync::Semaphore::new(2)),
+            provider_meters: Mutex::new(None),
             #[cfg(test)]
             native_setup_env: std::sync::Mutex::new(None),
             native_tools: std::sync::Mutex::new(HashMap::new()),
@@ -1520,6 +1530,57 @@ impl SignalingBridge {
             account: account.clone(),
             detail,
         });
+    }
+
+    /// What a provider reported of `account`'s windows: the newest is kept in
+    /// memory, stored when [`Meters::observe`](crate::core::provider_limits::Meters::observe)
+    /// says so, and a crossing is told to controllers. A failure is logged
+    /// and costs the caller nothing.
+    pub async fn note_provider_meters(&self, account: &crate::core::provider_limits::ProviderAccount, readings: &[crate::core::provider_limits::MeterReading]) {
+        let now = chrono::Utc::now();
+        let mut slot = self.provider_meters.lock().await;
+        let meters = self.loaded_meters(&mut slot).await;
+        let mut store = false;
+        for reading in readings {
+            let observed = meters.observe(account, reading, now);
+            store |= observed.store;
+            if let Some(detail) = observed.crossed {
+                let _ = self.event_tx.send(SignalingEvent::ProviderMeter { account: account.clone(), detail });
+            }
+        }
+        if !store {
+            return;
+        }
+        // Written under the lock, so an older map never lands on a newer one.
+        let Some(storage) = self.storage_handle().await else { return };
+        let stored = match meters.to_store(now) {
+            Ok(text) => storage.set_setting(crate::core::provider_limits::METERS_KEY, &text).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = stored {
+            tracing::warn!(?e, "the provider meters could not be stored");
+        }
+    }
+
+    /// The newest reading of each account's windows, by account.
+    pub async fn provider_meters(&self) -> Vec<crate::core::provider_limits::HeldMeter> {
+        let mut slot = self.provider_meters.lock().await;
+        self.loaded_meters(&mut slot).await.held()
+    }
+
+    /// The meters, read back from the last launch the first time.
+    async fn loaded_meters<'a>(&self, slot: &'a mut Option<crate::core::provider_limits::Meters>) -> &'a mut crate::core::provider_limits::Meters {
+        if slot.is_none() {
+            let stored = match self.storage_handle().await {
+                Some(storage) => storage.get_setting(crate::core::provider_limits::METERS_KEY).await.unwrap_or_else(|e| {
+                    tracing::warn!(?e, "the stored provider meters could not be read");
+                    None
+                }),
+                None => None,
+            };
+            *slot = Some(crate::core::provider_limits::Meters::restore(stored.as_deref()));
+        }
+        slot.get_or_insert_with(Default::default)
     }
 
     /// A model call of `agent` was seen while its session's Pause was in

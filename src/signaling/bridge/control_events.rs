@@ -333,6 +333,14 @@ impl ControlEventJournal {
                 detail: Some(format!("{at} ({source})")),
                 ..Default::default()
             },
+            // The account's, not a session's: every default watch takes it,
+            // the watch of a controller that runs on the account included.
+            SignalingEvent::ProviderMeter { account, detail } => NewControlEvent {
+                session_id: account.event_session(),
+                kind: "provider_limit".into(),
+                detail: Some(cut(&format!("{account}: {detail}"))),
+                ..Default::default()
+            },
             // A default watch skips a session that holds a controller, so a
             // stopped controller's rows go under its account, with itself as
             // their source: its own watch does not take them.
@@ -988,6 +996,14 @@ mod tests {
         let second = rows(&storage).await.pop().unwrap();
         assert_eq!((second.session_id.as_str(), second.source_session.as_deref()), ("t", None));
         assert_eq!(pending(0).await, Some(second.id), "a worker's stop is every controller's");
+        // A crossed meter is told to the controller on that account too.
+        journal.record(&SignalingEvent::ProviderMeter {
+            account: ProviderAccount { provider: "claude", label: "~/.claude-work".into() },
+            detail: "seven_day is at 91 %; no reset given".into(),
+        }).await;
+        let meter = rows(&storage).await.pop().unwrap();
+        assert_eq!((meter.kind.as_str(), meter.session_id.as_str(), meter.agent, meter.source_session), ("provider_limit", "account:~/.claude-work", None, None));
+        assert_eq!(meter.detail.as_deref(), Some("claude ~/.claude-work: seven_day is at 91 %; no reset given"));
         // An account can be named in a watch like a native project.
         let (actor, _) = &watches[0];
         bridge.control_watch_upsert(&storage, actor, "account", Some(vec!["account:~/.claude-work".into()]), None, false).await.unwrap();

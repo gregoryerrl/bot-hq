@@ -1298,7 +1298,14 @@ participant at its provider's limit and one at its first clean turn after it
 `core::provider_limits`, never by an email address or an organisation; a
 default watch wakes on it, and since that watch skips a session that holds a
 controller, a stopped controller's rows go under `account:<folder>`, with
-itself as their source so that its own watch does not take them) — and nothing for configuration, context meters,
+itself as their source so that its own watch does not take them), and one, with
+no source, when an account's meter reaches 90 % or 100 % of a window
+(`SignalingEvent::ProviderMeter`: the figures the providers report by themselves
+in a participant's stream — Claude Code's `rate_limit_event`, sent when its
+limits change, and Codex's `account/rateLimits/updated` and the read at a
+start. `Meters` keeps the newest per account and window in memory and stores
+them in the `provider_meters` setting: at a crossing or a changed reset at
+once, else at most once a minute) — and nothing for configuration, context meters,
 attention toggles or staging plumbing (`signaling::bridge::control_events`). The
 read is forward by id with `sessions`/`kinds` filters applied to the returned
 rows only: `next_since_id` is the last id SCANNED so a filtered page still

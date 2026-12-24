@@ -357,7 +357,10 @@ pub fn translate(
                 context,
             }]
         }
-        StreamEvent::RateLimit(_) => Vec::new(),
+        StreamEvent::RateLimit(report) => {
+            let readings = crate::core::provider_limits::claude_readings(&report);
+            if readings.is_empty() { Vec::new() } else { vec![AgentEvent::Meters(readings)] }
+        }
         StreamEvent::Unknown => Vec::new(),
     }
 }

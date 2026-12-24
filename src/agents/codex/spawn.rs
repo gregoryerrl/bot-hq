@@ -403,7 +403,7 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
 
     let (client, incoming) = CodexClient::start(stdout, stdin);
     let started = start_thread(&client, &cfg, &rendered).await;
-    let Started { thread_id, version, resume_failed, limit } = match started {
+    let Started { thread_id, version, resume_failed, limit, meters } = match started {
         Ok(v) => v,
         Err(e) => {
             // The child is useless without a thread; reap it before failing.
@@ -421,6 +421,9 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
         .await;
     for text in [resume_failed, limit].into_iter().flatten() {
         let _ = event_tx.send(AgentEvent::Notice(text)).await;
+    }
+    if !meters.is_empty() {
+        let _ = event_tx.send(AgentEvent::Meters(meters)).await;
     }
 
     let translator = translator_for(&cfg, &home);
@@ -543,12 +546,10 @@ async fn start_thread(client: &CodexClient, cfg: &SpawnConfig, rendered: &Render
         .ok_or_else(|| anyhow!("{}: thread/start returned no thread id", cfg.agent_name))?
         .to_string();
     // The usage window, advisory: a failed read says nothing.
-    let limit = client
-        .request("account/rateLimits/read", json!({}))
-        .await
-        .ok()
-        .and_then(|r| rate_limit_notice(&r, &cfg.agent_name, &cfg.config.model_name));
-    Ok(Started { thread_id, version, resume_failed, limit })
+    let limits = client.request("account/rateLimits/read", json!({})).await.unwrap_or_default();
+    let limit = rate_limit_notice(&limits, &cfg.agent_name, &cfg.config.model_name);
+    let meters = crate::core::provider_limits::codex_readings(&limits);
+    Ok(Started { thread_id, version, resume_failed, limit, meters })
 }
 
 /// What the start sequence produced.
@@ -560,6 +561,8 @@ struct Started {
     /// The account's usage window is exhausted: said once, where the session
     /// starts, and the spawn goes ahead (advisory, like the Claude mark).
     limit: Option<String>,
+    /// What that same read says of the account's windows.
+    meters: Vec<crate::core::provider_limits::MeterReading>,
 }
 
 /// The advisory notice for an `account/rateLimits/read` answer whose primary
