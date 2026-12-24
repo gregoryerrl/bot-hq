@@ -830,7 +830,8 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   the text, to `<data_dir>/.local/handoffs/<session>/<participant>.unposted`;
   the `handoff-due` hook claims it on the participant's next tool call (rename,
   read, delete: told once; a helper's call leaves it), or the next dealt page
-  opens with it and takes it off the count once the page has landed. Every
+  opens with it and takes it off the count once the page has landed. A start on
+  a new conversation drops it (`Storage::unposted_at_start`). Every
   failure on this path is logged and dropped: no turn, tool call or delivery
   depends on it. The Codex connector never reports one.
 

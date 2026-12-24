@@ -335,6 +335,15 @@ impl Storage {
         }
     }
 
+    /// `participant` starts on `resume`d or, with `None`, on a new
+    /// conversation: a count left by the old one is dropped, because the new
+    /// one wrote none of it.
+    pub fn unposted_at_start(&self, session_id: &str, participant: &str, resume: Option<&str>) {
+        if let (None, Some(path)) = (resume, self.unposted_path(session_id, participant)) {
+            crate::agents::handoff::claim_unposted(&path);
+        }
+    }
+
     /// The count not told yet, left in place until a page that tells it lands.
     pub fn unposted(&self, session_id: &str, participant: &str) -> Option<u64> {
         crate::agents::handoff::peek_unposted(&self.unposted_path(session_id, participant)?)

@@ -272,6 +272,9 @@ impl Storage {
         sqlx::query("UPDATE session_participant_changes SET status = 'applied', finished_at = ? WHERE id = ? AND session_id = ?")
             .bind(now_utc()).bind(id).bind(session).execute(&mut *tx).await?;
         tx.commit().await?;
+        // An added or switched participant always starts a new conversation,
+        // whatever thread id its metadata already carries.
+        self.unposted_at_start(session, &current.slug, None);
         Ok(true)
     }
 
@@ -520,7 +523,13 @@ mod tests {
         assert_eq!(s.participant_by_id(peers[0].id).await.unwrap().unwrap().label.as_deref(), Some("newer user label"));
         claim(&s, "retry", switch(&peers[0])).await;
         s.prepare_participant_change("s1", "retry").await.unwrap();
+        // The new conversation wrote none of the characters the old one left
+        // untold; the peer's count is its own.
+        let dir = tempfile::tempdir().unwrap();
+        let s = s.with_handoff_dir(dir.path().to_path_buf());
+        for peer in &peers { s.add_unposted("s1", &peer.slug, 40); }
         assert!(s.publish_participant_spawn("s1", "retry", peers[0].id, &metadata).await.unwrap());
+        assert_eq!((s.unposted("s1", &peers[0].slug), s.unposted("s1", &peers[1].slug)), (None, Some(40)));
         assert_eq!(s.participant_change("s1", "retry").await.unwrap().unwrap().status, "applied");
         assert_eq!(s.participant_by_id(peers[1].id).await.unwrap().unwrap(), peers[1]);
         let prompt: String = sqlx::query_scalar("SELECT prompt FROM session_participants WHERE id = ?")

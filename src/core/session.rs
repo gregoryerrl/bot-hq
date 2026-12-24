@@ -2729,6 +2729,9 @@ async fn build_participant_spawn(
         codex,
         forwarded_mcp,
     };
+    if persistence == SpawnPersistence::Immediate {
+        storage.unposted_at_start(session_id, agent_name, config.resume_session_id.as_deref());
+    }
     metadata.resume_id = config.resume_session_id.clone();
     Ok(ParticipantSpawnDraft {
         config,
@@ -5763,6 +5766,31 @@ mod tests {
         assert_eq!(spawn_cfg.resume_session_id, None, "a claude session id is not a Codex thread id");
         let rows = s.messages_for_session("s1", None).await.unwrap();
         assert!(rows.iter().any(|m| m.content.contains("fresh") && m.content.contains("claude_code")), "a notice says why: {rows:?}");
+    }
+
+    /// The unposted count belongs to a conversation: a start that resumes it
+    /// keeps the count, a start on a new one drops it.
+    #[tokio::test]
+    async fn only_a_resumed_conversation_keeps_its_unposted_count() {
+        let data_dir = TempDir::new().unwrap();
+        let s = Storage::memory().await.unwrap().with_handoff_dir(data_dir.path().join("handoffs"));
+        s.upsert_model(&fable_row("m-row")).await.unwrap();
+        let p = seed_hands_on(&s, "m-row").await;
+        let (probe, _) = fixed_probe(logged_in("one@example.com", "org-1"));
+        let paths = Paths::for_data_dir(data_dir.path().to_path_buf());
+        let mcp_temp = TempDir::new().unwrap();
+        for resumed in [true, false] {
+            sqlx::query("UPDATE session_participants SET claude_session_id = ? WHERE id = ?")
+                .bind(resumed.then_some("uuid")).bind(p.id).execute(s.pool()).await.unwrap();
+            s.add_unposted("s1", "hands", 40);
+            let p = reread(&s).await;
+            let cfg = resolve_participant_config(&s, &p).await;
+            let spawn_cfg = participant_spawn_config(&s, &p, cfg, &paths, &None, "prompt".into(), "127.0.0.1:1".parse().unwrap(), mcp_temp.path(), None, &SignalingBridge::new(), &probe, &*no_codex_probe())
+                .await
+                .unwrap();
+            assert_eq!(spawn_cfg.resume_session_id.is_some(), resumed);
+            assert_eq!(s.unposted("s1", "hands"), resumed.then_some(40));
+        }
     }
 
     /// EYES blocking d928bf99 (a): a participant first spawned on a CLAUDE
