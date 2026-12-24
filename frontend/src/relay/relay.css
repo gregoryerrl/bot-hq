@@ -23,7 +23,7 @@
   --bad-dim: #3d202f; --halt-dim: #342443;
   /* The source had three and a grey, which reads like a tile with no project. */
   --p-1: #a694ff; --p-2: #ff8246; --p-3: #c2e65a; --p-4: #5cc8ff; --p-5: #ff8fc8;
-  --p-6: #45d6a8; --p-7: #f4d35e; --p-8: #ff6b6b; --p-9: #c9a27a; --p-10: #5f8dff;
+  --p-6: #45d6a8; --p-7: #f4d35e; --p-8: #ff6b6b; --p-9: #c9a27a;
   --code: #e0c3ff;
   --vista: #191934; --focus: #fff49e; --signal: #ff8293;
   --shade: #060711; --shadow: #03041066; --deep-shadow: #02030db3; --scrim: #030410bf;

@@ -171,7 +171,7 @@ export function valleyShapes(): Shape[] {
 
 /** How many sprite shells and project colours the palette carries. */
 export const SPRITE_SHELLS = 3;
-export const PROJECT_TONES = 10;
+export const PROJECT_TONES = 9;
 
 const SPRITE_BODY = [
   ".......xx.......",
@@ -229,8 +229,27 @@ export function spriteShapes(n: number): Shape[] {
   return Object.entries(paths).map(([c, d]) => ({ kind: "path", d, paint: paints[c] }));
 }
 
-/** A project's colour: projects take the palette's tones in their listed order. */
+/** The palette's project tone at `index`, wrapped. */
 export function projectTone(index: number): string {
   const n = index < 0 ? 0 : index % PROJECT_TONES;
   return v(`p-${n + 1}`);
+}
+
+/**
+ * The colours of the projects on the page. Each takes the tone of its place in
+ * the whole list, so it keeps its colour as the page changes; where that tone
+ * is taken by one listed before it, the next free one. Two share a tone only
+ * when more projects are shown than the palette has tones.
+ */
+export function projectTones(listed: string[], shown: string[]): Record<string, string> {
+  const place = (p: string) => Math.max(0, listed.indexOf(p));
+  const taken = new Set<number>();
+  const tones: Record<string, string> = {};
+  for (const p of [...new Set(shown)].sort((a, b) => place(a) - place(b))) {
+    let n = place(p) % PROJECT_TONES;
+    if (taken.size < PROJECT_TONES) while (taken.has(n)) n = (n + 1) % PROJECT_TONES;
+    taken.add(n);
+    tones[p] = projectTone(n);
+  }
+  return tones;
 }

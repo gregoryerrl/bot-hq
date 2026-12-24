@@ -4,6 +4,7 @@ import {
   SPRITE_HEIGHT,
   SPRITE_WIDTH,
   projectTone,
+  projectTones,
   spriteShapes,
   valleyShapes,
   type Shape,
@@ -57,5 +58,17 @@ describe("project tones", () => {
     expect(projectTone(PROJECT_TONES - 1)).toBe(`var(--p-${PROJECT_TONES})`);
     expect(projectTone(PROJECT_TONES)).toBe("var(--p-1)");
     expect(projectTone(-1)).toBe("var(--p-1)");
+  });
+
+  it("are told apart on one page while the palette has a tone left", () => {
+    const listed = Array.from({ length: 24 }, (_, n) => `p${n}`);
+    // p1, p10 and p19 stand at the same tone of the palette.
+    const tones = projectTones(listed, ["p19", "p1", "p2", "p10", "p1"]);
+    expect(tones).toEqual({ p1: "var(--p-2)", p2: "var(--p-3)", p10: "var(--p-4)", p19: "var(--p-5)" });
+    // Alone, each has the tone of its own place.
+    expect(projectTones(listed, ["p10"])).toEqual({ p10: "var(--p-2)" });
+    const all = projectTones(listed, listed);
+    expect(Object.keys(all)).toHaveLength(24);
+    expect(new Set(Object.values(all)).size).toBe(PROJECT_TONES);
   });
 });

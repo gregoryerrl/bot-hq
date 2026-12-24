@@ -2,17 +2,12 @@ import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { cardsWords, docsWords } from "../lib/standing";
 import { filterItems, type DeskFilter } from "./model";
-import { projectTone } from "./pixelArt";
+import { projectTones } from "./pixelArt";
 import { RELAY_BASE } from "./shellSetting";
 import { Icon } from "./Pixels";
 import { Tile } from "./Tile";
 import { useDesk, useOpenDocs } from "./useRelayData";
 import { Vista } from "./Vista";
-
-/** A project's colour by its place in `list_projects`; no project is dim. */
-export function toneOf(projects: string[], project: string | null | undefined) {
-  return typeof project === "string" ? projectTone(projects.indexOf(project)) : "var(--dim)";
-}
 
 const same = (a: DeskFilter, b: DeskFilter) =>
   a.kind === b.kind && (a.kind !== "project" || (b.kind === "project" && a.project === b.project));
@@ -27,6 +22,9 @@ export function Desk() {
   const [filter, setFilter] = useState<DeskFilter>({ kind: "all" });
   // A project still being read is no filter yet.
   const shownProjects = [...new Set(desk.items.map((i) => i.project))].filter((p) => p !== undefined);
+  const tones = projectTones(desk.projects, shownProjects.filter((p) => p !== null));
+  /** A project's colour here; no project is dim. */
+  const toneOf = (project: string | null | undefined) => (project ? tones[project] : "var(--dim)");
   const filters: [DeskFilter, string][] = [
     [{ kind: "all" }, "All"],
     [{ kind: "yours" }, "Your move"],
@@ -60,7 +58,7 @@ export function Desk() {
                 aria-pressed={same(f, filter)}
                 onClick={() => setFilter(f)}
               >
-                {f.kind === "project" && <i style={{ background: toneOf(desk.projects, f.project) }} />}
+                {f.kind === "project" && <i style={{ background: toneOf(f.project) }} />}
                 {label}
               </button>
             ))}
@@ -71,7 +69,7 @@ export function Desk() {
                 <Tile
                   key={item.key}
                   item={item}
-                  tone={toneOf(desk.projects, item.project)}
+                  tone={toneOf(item.project)}
                   firstCard={firstCard(item.members.flatMap((m) => (m.kind === "session" ? [m.id] : [])))}
                 />
               ))}

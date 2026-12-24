@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: every open project has a colour of its own.** Two projects could stand on the Desk in the same colour, or in two blues hard to tell apart. While the palette has one left, no two on the page share one.
+
 **Relay: Agents says states in the words of the other pages.** "Busy", "Idle", "Dormant" and "Runtime stopped" now read "Working", "At rest", "Not running" and "Stopped after errors". A working session's row shows its newest line.
 
 **Relay: a tile on the Sessions page says what its session does.** A paused session read like one with nothing to do. It now says "paused", and one with a turn at work says "working".
