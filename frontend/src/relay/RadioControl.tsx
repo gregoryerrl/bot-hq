@@ -4,12 +4,12 @@ import { ContextMeter } from "../components/ContextMeter";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionDocumentView } from "../lib/bindings";
 import { participantRuntime, useParticipantLabels } from "../lib/participants";
-import { formatTimestamp } from "../lib/time";
 import { useContextStore } from "../stores/context";
 import { newestPart, RelayMarkdown } from "./RelayMarkdown";
 import { SessionControls } from "./SessionControls";
 import { relayDocPath, relaySessionPath } from "./shellSetting";
 import type { Station } from "./stations";
+import { When } from "./When";
 
 /** The slug of the document a Driver keeps its log in. */
 export const DRIVER_LOG_SLUG = "driver-log";
@@ -29,7 +29,7 @@ function DocBody({ doc, sessionId }: { doc: SessionDocumentView; sessionId: stri
   return (
     <section className="rl-doc" aria-label={doc.slug}>
       <small>
-        {doc.slug} · updated {formatTimestamp(doc.updated_at)}
+        {doc.slug} · updated <When at={doc.updated_at} />
       </small>
       {cut && (
         <p className="rl-earlier">

@@ -6,12 +6,12 @@ import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { AgentMessage, UserWordsView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
-import { formatRelative } from "../lib/time";
 import { isLocked, useActivityStore } from "../stores/activity";
 import { RelayMarkdown } from "./RelayMarkdown";
 import { relaySessionPath } from "./shellSetting";
 import { chatRows, type Station } from "./stations";
 import { readState, useBatchRefresh } from "./useRelayData";
+import { When } from "./When";
 
 /** How much of a Driver's record the chat reads: the newest user words and
  *  the newest channel rows (the Driver's prose is picked from those). */
@@ -126,7 +126,7 @@ export function RadioChat({ station }: { station: Station }) {
         {chat?.rows.map((r) => (
           <div key={r.id} className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
             <small>
-              <b>{r.slug === null ? "You" : authorLabel(r.slug, labels)}</b> · {formatRelative(r.at)}
+              <b>{r.slug === null ? "You" : authorLabel(r.slug, labels)}</b> · <When at={r.at} age />
             </small>
             <RelayMarkdown text={r.text} className="rl-bubble" />
           </div>

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { parseUtcMs, formatRelative, formatTimestamp } from "./time";
+import { parseUtcMs, formatRelative, formatShort, formatTimestamp } from "./time";
 
 describe("parseUtcMs", () => {
   const instant = Date.UTC(2026, 5, 3, 7, 40, 0); // 2026-06-03T07:40:00Z
@@ -53,6 +53,23 @@ describe("formatRelative", () => {
 
   it("returns empty string for empty input", () => {
     expect(formatRelative("")).toBe("");
+  });
+});
+
+describe("formatShort", () => {
+  // Built from local fields, so the labels hold in any zone.
+  const now = new Date(2026, 11, 24, 18, 0).getTime();
+  const at = (...f: [number, number, number, number, number]) => formatShort(new Date(...f).toISOString(), now);
+
+  it("is the clock today, the day with it before that, the year with a day of another year", () => {
+    expect(at(2026, 11, 24, 9, 5)).toBe("09:05");
+    expect(at(2026, 11, 21, 23, 59)).toBe("Dec 21 23:59");
+    expect(at(2025, 0, 3, 0, 0)).toBe("Jan 3 2025 00:00");
+  });
+
+  it("gives back what it cannot read", () => {
+    expect(formatShort("", now)).toBe("");
+    expect(formatShort("soon", now)).toBe("soon");
   });
 });
 

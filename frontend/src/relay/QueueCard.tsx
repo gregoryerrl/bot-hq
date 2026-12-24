@@ -20,6 +20,7 @@ import {
   type Card,
 } from "./cards";
 import { relaySessionPath } from "./shellSetting";
+import { When } from "./When";
 
 /**
  * One open card, answered on the spot. Keyed by its `choice_id` by the
@@ -141,9 +142,7 @@ export function QueueCard({
         <span className="rl-qwho">
           {who} · {sessionTitle}
         </span>
-        <span className="rl-age" title={card.asked_at}>
-          {formatRelative(card.asked_at)}
-        </span>
+        <When at={card.asked_at} age className="rl-age" />
       </div>
       {card.urgent_reason && <p className="rl-urgent">{card.urgent_reason}</p>}
       <p className="rl-q">{gate ? gateQuestion(card) : card.prompt}</p>
@@ -155,8 +154,19 @@ export function QueueCard({
       <ViewFiles command={card.command_text} onViewFile={onViewFile} />
       {(card.run_not_before || card.run_not_after) && (
         <p className="rl-rr">
-          Runs only {card.run_not_before ? `from ${card.run_not_before} ` : ""}
-          {card.run_not_after ? `until ${card.run_not_after}` : ""} (UTC)
+          Runs only
+          {card.run_not_before && (
+            <>
+              {" "}
+              from <When at={card.run_not_before} />
+            </>
+          )}
+          {card.run_not_after && (
+            <>
+              {" "}
+              until <When at={card.run_not_after} />
+            </>
+          )}
         </p>
       )}
       {review && <p className={cn("rl-rr", locked ? "rl-no" : "rl-ok")}>{review}</p>}

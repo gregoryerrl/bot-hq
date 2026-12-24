@@ -8,7 +8,7 @@ import { cn } from "../lib/cn";
 import { haltAuthor } from "../lib/heldBy";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
-import { formatTimestamp } from "../lib/time";
+import { formatShort } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
 import { KIND_LABEL, cardKind, cardLine, type Card } from "./cards";
 import { MOVE_LABEL, refLabel, type Move, type WorkItem } from "./model";
@@ -20,6 +20,7 @@ import { RELAY_BASE, relaySessionPath } from "./shellSetting";
 import { stations, uncovered, wakesLater, type Station } from "./stations";
 import { memberPath } from "./Tile";
 import { readState, useDesk, useSessionProjects } from "./useRelayData";
+import { When } from "./When";
 
 type Pane = "chat" | "standing" | "cards" | "log" | "watches" | "control";
 const PANES: Pane[] = ["chat", "standing", "cards", "log", "watches", "control"];
@@ -222,7 +223,7 @@ function Standing({ station, items, now }: { station: Station; items: WorkItem[]
     <div className="rl-rscroll">
       {paused && (
         <section className="rl-record">
-          <h3>Paused{pause.data ? ` ${pausedByLine(pause.data)}` : ""}</h3>
+          <h3>Paused{pause.data ? ` ${pausedByLine(pause.data, formatShort)}` : ""}</h3>
           <p>Nothing of it runs until it is resumed or sent a message.</p>
         </section>
       )}
@@ -234,8 +235,13 @@ function Standing({ station, items, now }: { station: Station; items: WorkItem[]
               : station.haltWords && capitalized(station.haltWords)}
           </h3>
           <small>
-            Declared by {haltAuthor(h.declared_by, (by) => authorLabel(by, labels)) || "a participant"} at {formatTimestamp(h.declared_at)}
-            {h.wake_at && !wakesLater(h, now) ? ` · its wake time ${formatTimestamp(h.wake_at)} has passed` : ""}
+            Declared by {haltAuthor(h.declared_by, (by) => authorLabel(by, labels)) || "a participant"} at <When at={h.declared_at} />
+            {h.wake_at && !wakesLater(h, now) && (
+              <>
+                {" "}
+                · its wake time <When at={h.wake_at} /> has passed
+              </>
+            )}
           </small>
           <p>{h.reason}</p>
         </section>

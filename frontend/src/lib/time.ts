@@ -38,6 +38,25 @@ export function formatRelative(iso: string): string {
   return `${day}d ago`;
 }
 
+/** `14:05` on the viewer's clock. */
+export function clockTime(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/** Relay's one short form of a time: `14:05` today, `Dec 21 14:05` before
+ *  (or after) that, with the year when it is another one. */
+export function formatShort(iso: string, now: number = Date.now()): string {
+  if (!iso) return "";
+  const ms = parseUtcMs(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const d = new Date(ms);
+  const today = new Date(now);
+  if (d.toDateString() === today.toDateString()) return clockTime(ms);
+  const year = d.getFullYear() === today.getFullYear() ? "" : ` ${d.getFullYear()}`;
+  return `${d.toLocaleString("en-US", { month: "short" })} ${d.getDate()}${year} ${clockTime(ms)}`;
+}
+
 /** Absolute local date-time label. Zone-safe via {@link parseUtcMs}. */
 export function formatTimestamp(iso: string): string {
   if (!iso) return "";

@@ -4,12 +4,12 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
-import { formatRelative, formatTimestamp } from "../lib/time";
 import { KIND_LABEL, cardKind, cardLine, ledger, ledgerWords, queueOrder } from "./cards";
 import { QueueCard } from "./QueueCard";
 import { relaySessionPath } from "./shellSetting";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { readState, useNeeds } from "./useRelayData";
+import { When } from "./When";
 
 /** The open cards, in queue order, and whether the reads behind them answered. */
 export function useQueue() {
@@ -53,10 +53,8 @@ function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: 
             {r.command_text && !line.startsWith("Run: ") && <code title={r.command_text}>{r.command_text}</code>}
             <small>
               {KIND_LABEL[cardKind(r)]} · <Link to={relaySessionPath(r.session_id)}>{titleOf(r.session_id)}</Link> ·{" "}
-              <time dateTime={at} title={formatTimestamp(at)}>
-                {r.answered_at ? "" : "asked "}
-                {formatRelative(at)}
-              </time>
+              {r.answered_at ? "" : "asked "}
+              <When at={at} />
             </small>
             <span>
               {what} — {who}
@@ -163,7 +161,7 @@ export function Queue() {
                 onClick={() => select(c.choice_id)}
               >
                 <small>
-                  {KIND_LABEL[cardKind(c)]} · {formatRelative(c.asked_at)}
+                  {KIND_LABEL[cardKind(c)]} · <When at={c.asked_at} age />
                 </small>
                 <strong title={cardLine(c)}>{cardLine(c)}</strong>
                 <small>{titleOf(c.session_id)}</small>

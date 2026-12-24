@@ -253,7 +253,7 @@ describe("the Driver radio", () => {
     expect(
       await radio().findByRole("heading", { name: "Halted — your move (its wake time has passed)" }),
     ).toBeInTheDocument();
-    expect(radio().getByText(/its wake time .+ has passed$/)).toBeInTheDocument();
+    expect(radio().getByText(/^Declared by /)).toHaveTextContent(/· its wake time \S.* has passed$/);
     expect(within(station).getByRole("button", { name: "Yours 1" })).toBeInTheDocument();
     expect(radio().getByRole("heading", { name: "Your move · 1" })).toBeInTheDocument();
   });

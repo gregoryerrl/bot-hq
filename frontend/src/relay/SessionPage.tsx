@@ -25,6 +25,7 @@ import type { SessionInfo } from "../lib/bindings";
 import { driverMoves } from "../lib/heldBy";
 import { authorLabel, participantLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
+import { formatShort } from "../lib/time";
 import { useStoredPause } from "../hooks/useStoredPause";
 import { useActivityStore } from "../stores/activity";
 import { useChatStore } from "../stores/chat";
@@ -384,7 +385,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
                   mentionables={participants
                     .filter((p) => p.enabled)
                     .map((p) => ({ slug: p.slug, label: participantLabel(p) }))}
-                  pausedBy={pausedByLine(storedPause)}
+                  pausedBy={pausedByLine(storedPause, formatShort)}
                 />
               )}
             </div>

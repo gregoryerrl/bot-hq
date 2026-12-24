@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import { dayStart } from "./Day";
-import { journalTarget, kindCounts } from "./Journal";
+import { detailWords, holderWords, journalTarget, kindCounts } from "./Journal";
 import RelayApp from "./RelayApp";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -193,6 +193,23 @@ describe("journalTarget", () => {
 
 const openJournal = async () =>
   fireEvent.click(await main().findByRole("button", { name: "Show what happened, row by row" }));
+
+describe("detailWords", () => {
+  const titleOf = (id: string) => (id === "s-drv" ? "alpha driver" : undefined);
+  const answer = (detail: string, kind = "decision_resolved") => detailWords({ kind, detail }, titleOf);
+
+  it("names the Driver that held the session by its session's title", () => {
+    expect(answer("Yes\n(held by controller:s-drv/hands)")).toBe("Yes\n(held by its Driver “alpha driver”)");
+    expect(answer("Yes\n(held by controller:s-gone/hands)")).toBe("Yes\n(held by its Driver “s-gone”)");
+    expect(holderWords("controller:s-drv/hands", titleOf)).toBe("its Driver “alpha driver”");
+    expect(holderWords("hands", titleOf)).toBe("hands");
+  });
+
+  it("leaves text somebody wrote as it stands", () => {
+    expect(answer("(held by controller:s-drv/hands)")).toBe("(held by controller:s-drv/hands)");
+    expect(answer("see\n(held by controller:s-drv/hands)", "message")).toBe("see\n(held by controller:s-drv/hands)");
+  });
+});
 
 describe("Day", () => {
   it("puts his list and the Drivers' cards before the journal, and reads no journal until it is opened", async () => {

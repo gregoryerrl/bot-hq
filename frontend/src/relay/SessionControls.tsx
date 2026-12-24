@@ -3,6 +3,7 @@ import { useState } from "react";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { SessionPause } from "../lib/bindings";
 import { pausedByLine } from "../lib/pause";
+import { formatShort } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
 import { PAUSE_DETAIL_WORDS } from "./agentState";
 import { useStanding } from "./useRelayData";
@@ -23,7 +24,7 @@ export function useSessionStateLine(sessionId: string) {
     ...(halt ? [sentence(halt)] : []),
   ];
   const runs = paused
-    ? `Paused${pause.data ? ` ${pausedByLine(pause.data)}` : ""}${detail ? ` — ${PAUSE_DETAIL_WORDS[detail] ?? detail}` : ""}.`
+    ? `Paused${pause.data ? ` ${pausedByLine(pause.data, formatShort)}` : ""}${detail ? ` — ${PAUSE_DETAIL_WORDS[detail] ?? detail}` : ""}.`
     : activity === "busy" || activity === "cancelling"
       ? "A turn is running."
       : waits.length > 0

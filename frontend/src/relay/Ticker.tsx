@@ -2,6 +2,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useRef } from "react";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo } from "../lib/bindings";
+import { clockTime } from "../lib/time";
 import { TICKER_EVENTS, useTicker } from "./tickerFeed";
 
 /** Subscribes the ticker's store to the backend events it follows, for as
@@ -25,11 +26,6 @@ export function useTickerFeed() {
   }, [push]);
 }
 
-const hm = (ms: number) => {
-  const d = new Date(ms);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-};
-
 /** The line under the Desk: the latest event since Relay opened. */
 export function Ticker() {
   const events = useTicker((s) => s.events);
@@ -45,7 +41,7 @@ export function Ticker() {
     <div className="rl-ticker" aria-label="Latest event">
       {last ? (
         <>
-          <span className="rl-k">{hm(last.at)}</span>
+          <span className="rl-k">{clockTime(last.at)}</span>
           {/* Keyed by the event, so each new line slides in once. */}
           <span key={last.id} className="rl-s rl-new">
             {title ? `${title} · ` : ""}

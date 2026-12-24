@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { useSharedNow } from "../hooks/useNow";
 import { waitingWords, type Waiting } from "../lib/standing";
+import { clockTime } from "../lib/time";
 import { Valley } from "./Pixels";
 import type { ReadState } from "./useRelayData";
 
@@ -10,11 +11,6 @@ function dayLabel(ms: number) {
     .toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })
     .toUpperCase();
 }
-
-const hm = (ms: number) => {
-  const d = new Date(ms);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-};
 
 /**
  * The landscape at the top of the Desk, with the real count of what needs
@@ -43,7 +39,7 @@ export function Vista({
     <section className="rl-vista" aria-label="What needs you">
       <Valley />
       <div className="rl-vtime">
-        {dayLabel(now)} &nbsp;/&nbsp; {hm(now)}
+        {dayLabel(now)} &nbsp;/&nbsp; {clockTime(now)}
       </div>
       <h1>{headline}</h1>
       {reads.state === "failed" && (

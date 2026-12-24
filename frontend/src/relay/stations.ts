@@ -9,7 +9,7 @@
 import { wakesLabel, type NeedsYou } from "../lib/attention";
 import type { AgentMessage, ControllerSessionView, OpenSessionHalt, UserWordsView } from "../lib/bindings";
 import { haltStanding, haltWords, openCards } from "../lib/standing";
-import { parseUtcMs } from "../lib/time";
+import { formatShort, parseUtcMs } from "../lib/time";
 import type { Card } from "./cards";
 import type { Member, Move, WorkItem } from "./model";
 import { plainLine } from "./plainLine";
@@ -42,14 +42,6 @@ export interface Station {
 export const wakesLater = (h: Pick<OpenSessionHalt, "wake_at">, now: number) =>
   !!h.wake_at && parseUtcMs(h.wake_at) > now;
 
-/** `14:05`, or with its day when that is not today, on the user's clock. */
-function clockLabel(iso: string, now: number): string {
-  const t = new Date(parseUtcMs(iso));
-  const hm = `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
-  if (t.toDateString() === new Date(now).toDateString()) return hm;
-  return `${t.toLocaleString("en-US", { month: "short" })} ${t.getDate()} ${hm}`;
-}
-
 /** What a station says: its open cards first, then a Pause, then its halt (as
  *  declared, with its wake time while it is ahead), then its latest line. A
  *  Driver whose ring stopped by itself says since when it is at rest and what
@@ -70,7 +62,7 @@ export function stationLine(
     : waking
       ? `Halted · ${wakesLabel(halt.wake_at!, now)} — ${plainLine(halt.reason)}`
       : halt.at_rest
-        ? `At rest since ${clockLabel(halt.declared_at, now)}${said ? ` — ${said}` : ""}`
+        ? `At rest since ${formatShort(halt.declared_at, now)}${said ? ` — ${said}` : ""}`
         : `Halted — ${plainLine(halt.reason)}`;
   if (paused) return { state: "paused", line: line("Paused", halted) };
   if (halt) return { state: waking ? "waking" : halt.at_rest ? "resting" : "halted", line: line(halted) };

@@ -15,6 +15,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isApproval, isTrayItem } from "../components/HaltBanner";
 import type { ResolveResult, SessionTrayView } from "../lib/bindings";
+import { formatShort } from "../lib/time";
 import { plainLine } from "./plainLine";
 
 export type Card = SessionTrayView;
@@ -94,7 +95,7 @@ export function cardLine(c: Pick<Card, "prompt" | "command_text" | "kind" | "opt
 export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "reviewed_at" | "command_text">): string | null {
   switch (c.review_state) {
     case "reviewed": {
-      const at = c.reviewed_at ? ` · ${c.reviewed_at.slice(11, 16)}Z` : "";
+      const at = c.reviewed_at ? ` · ${formatShort(c.reviewed_at)}` : "";
       return c.reviewed_by ? `Reviewed by ${c.reviewed_by}${at}` : `Reviewed${at} — reader not recorded`;
     }
     case "skipped":

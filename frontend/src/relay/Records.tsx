@@ -5,12 +5,12 @@ import { Link } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ClFileContentView, ProjectView, SessionInfo, TaskView } from "../lib/bindings";
 import { sightWords } from "../lib/nativeTasks";
-import { formatTimestamp } from "../lib/time";
 import { Fold } from "./Fold";
 import { JournalView, useJournal } from "./Journal";
 import { taskGroups } from "./model";
 import { HOSTED_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
 import { readState, useNativeBoards } from "./useRelayData";
+import { When } from "./When";
 
 /** Closed sessions drawn at a time (the read itself is whole). */
 export const CLOSED_STEP = 50;
@@ -231,7 +231,7 @@ function Closed() {
             <Link to={sessionPath(s.id)} className="rl-arow" data-rl-item>
               <span className="rl-atitle">{s.title || "Untitled session"}</span>
               {s.archived && <span className="rl-achip">Archived</span>}
-              <span className="rl-anote">{s.closed_at ? `closed ${formatTimestamp(s.closed_at)}` : ""}</span>
+              <span className="rl-anote">{s.closed_at && <>closed <When at={s.closed_at} /></>}</span>
             </Link>
           </li>
         ))}

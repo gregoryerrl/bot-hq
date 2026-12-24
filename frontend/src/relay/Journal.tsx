@@ -3,8 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import type { ControlEventView, ControlEventsPageView } from "../lib/bindings";
-import { formatTimestamp } from "../lib/time";
+import { heldBy } from "../lib/heldBy";
 import { HOSTED_BASE, relaySessionPath } from "./shellSetting";
+import { When } from "./When";
 
 /** Rows asked for per journal page (the backend's cap is 100). */
 export const JOURNAL_PAGE = 50;
@@ -102,8 +103,27 @@ export function journalTarget(
   return { to: relaySessionPath(id), text: titleOf(id) ?? id };
 }
 
+/** A participant as the journal names it: a Driver that holds the session
+ *  stands there as `controller:<session>/<slug>`, said by its session's title. */
+export function holderWords(by: string, titleOf: (id: string) => string | undefined): string {
+  const held = heldBy(by);
+  return held ? `its Driver “${titleOf(held.session) ?? held.session}”` : by;
+}
+
+/** A row's text as journaled, but for the line bot-hq puts under an answer
+ *  given while a Driver held the session (`answer_detail` in
+ *  `storage::session_direction`): that one names the Driver in words. */
+export function detailWords(
+  e: Pick<ControlEventView, "kind" | "detail">,
+  titleOf: (id: string) => string | undefined,
+): string {
+  const detail = e.detail ?? "";
+  if (e.kind !== "decision_resolved") return detail;
+  return detail.replace(/\n\(held by (controller:[^\n]*)\)$/, (_, by: string) => `\n(held by ${holderWords(by, titleOf)})`);
+}
+
 /**
- * A journal read on the page: counts by kind over the rows read so far, then
+ * A journal read on the page:counts by kind over the rows read so far, then
  * the rows, newest first, each with all it holds. `titleOf` names a session it
  * knows.
  */
@@ -155,12 +175,12 @@ export function JournalView({
       <ol className="rl-events" aria-label={label}>
         {events.map((e) => (
           <li key={e.id} className="rl-event">
-            <span className="rl-evtime">{formatTimestamp(e.at)}</span>
+            <When at={e.at} className="rl-evtime" />
             <b className="rl-evkind" title={e.kind}>
               {kindWords(e.kind)}
             </b>
             <Target target={journalTarget(e.session_id, titleOf)} />
-            {e.agent && <span className="rl-evagent">{e.agent}</span>}
+            {e.agent && <span className="rl-evagent">{holderWords(e.agent, titleOf)}</span>}
             {e.ref_id && <span className="rl-evref">{e.ref_id}</span>}
             {e.source_slug && (
               <span className="rl-evsrc">
@@ -168,7 +188,7 @@ export function JournalView({
                 {e.source_session ? ` of ${titleOf(e.source_session) ?? e.source_session}` : ""}
               </span>
             )}
-            {e.detail && <pre className="rl-evdetail">{e.detail}</pre>}
+            {e.detail && <pre className="rl-evdetail">{detailWords(e, titleOf)}</pre>}
           </li>
         ))}
       </ol>

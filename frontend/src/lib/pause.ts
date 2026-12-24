@@ -6,8 +6,12 @@ export type StoredPause = SessionPause;
 
 /** Who took the Pause and when, for the Paused bar: "by you at …" or "by
  *  <controller> of <session> at …", and whether it outlived a relaunch.
- *  `null` when nothing is stored (an in-memory Pause, or none). */
-export function pausedByLine(p: StoredPause | null | undefined): string | null {
+ *  `null` when nothing is stored (an in-memory Pause, or none). `time` says
+ *  the instant (Relay passes its short form). */
+export function pausedByLine(
+  p: StoredPause | null | undefined,
+  time: (iso: string) => string = formatTimestamp,
+): string | null {
   if (!p) return null;
   const who =
     p.paused_by === "controller"
@@ -15,5 +19,5 @@ export function pausedByLine(p: StoredPause | null | undefined): string | null {
         ? `${p.controller_slug} of ${p.controller_session}`
         : "a delegated controller"
       : "you";
-  return `by ${who} at ${formatTimestamp(p.paused_at)}${p.carried ? ", kept across a relaunch" : ""}`;
+  return `by ${who} at ${time(p.paused_at)}${p.carried ? ", kept across a relaunch" : ""}`;
 }

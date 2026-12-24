@@ -4,12 +4,13 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ActionItemView, ActionItemsPageView, LastUserActivityView, SessionInfo } from "../lib/bindings";
-import { formatTimestamp } from "../lib/time";
+import { formatShort } from "../lib/time";
 import { KIND_LABEL, cardKind, cardLine } from "./cards";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
 import { docPreview } from "./plainLine";
 import { RELAY_BASE, relayDocPath } from "./shellSetting";
 import { useControllers, useNeeds } from "./useRelayData";
+import { When } from "./When";
 
 /** The spans Day offers beside "since your last words", in hours. */
 export const DAY_SPANS = [1, 4, 12, 24] as const;
@@ -67,13 +68,13 @@ function DayJournal({ titleOf }: { titleOf: (id: string) => string | undefined }
   const shown =
     span.span === "words"
       ? lastRead.data
-        ? `Since your last words, ${formatTimestamp(lastRead.data.at)}${
+        ? `Since your last words, ${formatShort(lastRead.data.at)}${
             titleOf(lastRead.data.session_id) ? ` in ${titleOf(lastRead.data.session_id)}` : ""
           }`
         : lastRead.isSuccess
           ? "No words of yours on record: the whole journal"
           : null
-      : `The last ${span.span} hour${span.span === 1 ? "" : "s"}, since ${formatTimestamp(
+      : `The last ${span.span} hour${span.span === 1 ? "" : "s"}, since ${formatShort(
           new Date(span.at - span.span * 3_600_000).toISOString(),
         )}`;
 
@@ -159,7 +160,7 @@ function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) =>
               <span className="rl-atitle">{d.slug}</span>
               <span className="rl-preview">{docPreview(d.first_line)}</span>
               <small>
-                {d.title} · {formatTimestamp(d.updated_at)}
+                {d.title} · <When at={d.updated_at} />
               </small>
             </Link>
             <button

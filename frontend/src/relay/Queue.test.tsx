@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { formatShort } from "../lib/time";
 import type { Card } from "./cards";
 import { useActivityStore } from "../stores/activity";
 import { Queue } from "./Queue";
@@ -123,7 +124,7 @@ describe("a gate", () => {
     pending = [gate()];
     renderQueue();
     expect(await screen.findByLabelText("The exact command")).toHaveTextContent("git push origin feature");
-    expect(screen.getByText("Reviewed by eyes · 10:01Z")).toBeInTheDocument();
+    expect(screen.getByText(`Reviewed by eyes · ${formatShort("2026-12-21T10:01:00Z")}`)).toBeInTheDocument();
     const approve = screen.getByRole("button", { name: /Approve/ });
     fireEvent.click(approve);
     fireEvent.click(approve);
@@ -344,7 +345,7 @@ describe("the queue's reads", () => {
     expect(run.getByText("Answered: Approve — the Driver “fix the parser #7”")).toBeInTheDocument();
     // A withdrawn row keeps no time of its own: when it was asked is said as that.
     const gone = within(screen.getByRole("article", { name: "Which key?" }));
-    expect(gone.getByText(/^asked /)).toBeInTheDocument();
+    expect(gone.getByText(/^Question ·/)).toHaveTextContent(/· asked \S/);
     expect(gone.getByText(/^Withdrawn — nobody/)).toBeInTheDocument();
     expect(screen.queryByText(/A and X act/)).toBeNull();
   });
