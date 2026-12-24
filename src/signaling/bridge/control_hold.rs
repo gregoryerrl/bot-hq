@@ -96,7 +96,7 @@ impl SignalingBridge {
         );
         match Storage::session_directed_by_on(&mut tx, session).await? {
             DirectedBy::Controller(by) if by == claim.actor.session_id => {}
-            DirectedBy::User => anyhow::bail!("the newest instruction in the session is the user's; its halt is theirs to answer"),
+            DirectedBy::User => anyhow::bail!("the newest instruction in the session is the user's, a message or an answer to a card; send it one of your own before you hold it"),
             DirectedBy::Controller(by) => anyhow::bail!("the newest instruction in the session is from the controller session {by}, not yours"),
             DirectedBy::Unknown => anyhow::bail!("whose the newest instruction in the session is could not be read; nothing was held"),
             DirectedBy::Nobody => anyhow::bail!("you have given the session no instruction; it is not yours to hold"),
@@ -150,9 +150,10 @@ impl SignalingBridge {
         Ok(HoldSet { halt_id, reason, replaced: standing })
     }
 
-    /// For each `(session, halt_declared_by)`, whose halt it is by the rule a
-    /// hold is admitted with (`session_directed_by`). `None` is the user's
-    /// move: the user directs the session, its Driver holds no controller any
+    /// For each `(session, halt_declared_by)`, whose halt it is: the rule a
+    /// hold is admitted with, but the user's answer to a card leaves the
+    /// session its Driver's (`session_led_by`). `None` is the user's move:
+    /// the user wrote to the session last, its Driver holds no controller any
     /// more, it holds a controller itself, or the record could not be read. A
     /// hold stays its Driver's, whoever answered a card in it since.
     pub(crate) async fn halt_drivers(&self, storage: &Storage, halts: &[(&str, &str)]) -> Result<Vec<Option<HaltDriver>>> {
@@ -166,7 +167,7 @@ impl SignalingBridge {
             }
             let (driver, held) = match crate::storage::held_by(declared_by) {
                 Some((driver, _)) => (driver.to_string(), true),
-                None => match storage.session_directed_by(session).await {
+                None => match storage.session_led_by(session).await {
                     Ok(DirectedBy::Controller(driver)) if controllers.iter().any(|(s, _)| *s == driver) => (driver, false),
                     Ok(_) => {
                         drivers.push(None);

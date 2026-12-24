@@ -1317,7 +1317,7 @@ is `controller:<session>/<slug>`, which no participant's slug can be. Only the
 controller that DIRECTS the session may hold it: the newest of the user's
 recorded words, the controllers' `send`s, the answers to its cards and its
 creation by a controller must be that controller's own
-(`Storage::session_directed_by`, the one derivation). There it replaces any
+(`Storage::session_directed_by_on`, the one derivation). There it replaces any
 plain halt, a question to the user included, whose text goes into the channel
 and the reply. Refused on a session that holds a controller, is closed or
 paused, has a gate pending or a staged user message, has a turn in flight, or
@@ -1327,7 +1327,10 @@ nothing. Its `decision_resolved` row names the controller that answered as its
 source, when one did, and under the pick who held the session then
 (`answer_detail` / `answer_parts`): the holder's watch without `kinds` takes
 that row unless the holder gave the answer, and no other controller's does. The
-window reads whose move a halt is by the same derivation: each halt
+window reads whose move a halt is by the same derivation without the user's
+answers to cards (`Storage::session_led_by`; an answer's row in
+`session_user_words` is known by its fixed text): an answer gives a session what
+it asked for, and only what the user types takes it from its Driver. Each halt
 (`list_session_halts`, `get_session_halt`) carries `driver` — the open controller
 session that holds or directs its session, and why that one cannot be woken
 (`bridge.halt_drivers`; `machine_state`'s own reasons). A hold is not the user's

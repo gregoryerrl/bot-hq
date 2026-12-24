@@ -7,6 +7,9 @@
 //! card (the user's, or the controller's its actor record names), and the
 //! session's creation by a controller. A watch's notice and a peer relay are
 //! no instruction, though both are kept in `delegated_messages`.
+//!
+//! The window reads whose move a halt is by the same instructions without the
+//! user's answers to cards ([`Storage::session_led_by`]).
 
 use super::*;
 
@@ -57,10 +60,6 @@ pub fn answer_parts(detail: &str) -> (&str, Option<(&str, &str)>) {
 }
 
 impl Storage {
-    pub async fn session_directed_by(&self, session_id: &str) -> Result<DirectedBy> {
-        Self::session_directed_by_on(&mut *self.pool.acquire().await?, session_id).await
-    }
-
     pub(crate) async fn session_is_open_on(conn: &mut sqlx::SqliteConnection, session_id: &str) -> Result<bool> {
         Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ? AND closed_at IS NULL AND archived = 0)")
             .bind(session_id)
@@ -76,15 +75,33 @@ impl Storage {
             .await?)
     }
 
-    /// Of two instructions with one time stamp the user's counts.
     pub async fn session_directed_by_on(conn: &mut sqlx::SqliteConnection, session_id: &str) -> Result<DirectedBy> {
+        const WORDS: &str = "SELECT created_at AS at, 'user' AS who, NULL AS session FROM session_user_words WHERE session_id = ?1 \
+             UNION ALL \
+             SELECT answered_at, 'user', NULL FROM session_tray \
+                 WHERE session_id = ?1 AND status = 'answered' AND answered_at IS NOT NULL AND decision_actor_json IS NULL";
+        Self::newest_instruction(conn, session_id, WORDS).await
+    }
+
+    /// Whose move a plain halt of the session is, for the window:
+    /// [`Self::session_directed_by_on`] without the user's answers to cards. An
+    /// answer gives a session what it asked for; only the words the user typed
+    /// take it from its Driver. A hold is never admitted by this.
+    pub async fn session_led_by(&self, session_id: &str) -> Result<DirectedBy> {
+        let typed = format!(
+            "SELECT created_at AS at, 'user' AS who, NULL AS session FROM session_user_words WHERE session_id = ?1 AND NOT {}",
+            super::user_words::IS_CARD_ANSWER,
+        );
+        Self::newest_instruction(&mut *self.pool.acquire().await?, session_id, &typed).await
+    }
+
+    /// The newest of the `users` rows (`at, who, session`) and the controllers'
+    /// instructions. Of two with one time stamp the user's counts.
+    async fn newest_instruction(conn: &mut sqlx::SqliteConnection, session_id: &str, users: &str) -> Result<DirectedBy> {
         let newest: Option<(String, Option<String>)> = sqlx::query_as(
             &format!(
                 "SELECT who, session FROM ( \
-                     SELECT created_at AS at, 'user' AS who, NULL AS session FROM session_user_words WHERE session_id = ?1 \
-                     UNION ALL \
-                     SELECT answered_at, 'user', NULL FROM session_tray \
-                         WHERE session_id = ?1 AND status = 'answered' AND answered_at IS NOT NULL AND decision_actor_json IS NULL \
+                     {users} \
                      UNION ALL \
                      SELECT at, 'controller', session FROM ({}) \
                  ) ORDER BY at DESC, who DESC LIMIT 1",
@@ -106,7 +123,7 @@ impl Storage {
     /// Every open session with the last controller that instructed it, as
     /// `(session, controller's session)`: whose station it stands under in
     /// Relay's radio. The user's own words and answers change nothing here
-    /// (they do in [`Self::session_directed_by`], which says whose move it
+    /// (the words do in [`Self::session_led_by`], which says whose move it
     /// is). A session is left out when that controller's session is closed or
     /// holds control no more, when none ever instructed it, and when it holds
     /// control itself.
@@ -160,6 +177,11 @@ mod tests {
         s.insert_tray_entry(session, choice, "hands", QuestionKind::Choice, "which?", Some(&options), None, None).await.unwrap();
     }
 
+    async fn directed_by(s: &Storage) -> DirectedBy {
+        let mut conn = s.pool().acquire().await.unwrap();
+        Storage::session_directed_by_on(&mut conn, "w").await.unwrap()
+    }
+
     async fn answered(s: &Storage, choice: &str, session: &str, at: &str, actor: Option<&str>) {
         asked(s, choice, session).await;
         sqlx::query("UPDATE session_tray SET status = 'answered', answered_at = ?, decision_actor_json = ? WHERE choice_id = ?")
@@ -178,7 +200,7 @@ mod tests {
         for id in ["w", "other"] {
             s.create_session(id, "t", None).await.unwrap();
         }
-        let by = || async { s.session_directed_by("w").await.unwrap() };
+        let by = || directed_by(&s);
         assert_eq!(by().await, DirectedBy::Nobody);
         // The message its Driver created it with is the only instruction.
         sqlx::query("INSERT INTO application_control_audit (source_session, source_participant, source_slug, target_session, operation, started_at, outcome) VALUES ('driver', 1, 'hands', 'w', 'create', ?, 'ok')")
@@ -207,7 +229,7 @@ mod tests {
         let s = Storage::memory().await.unwrap();
         s.create_session("w", "t", None).await.unwrap();
         delegated(&s, "driver", "brief-1", "w", &at(1)).await;
-        let by = || async { s.session_directed_by("w").await.unwrap() };
+        let by = || directed_by(&s);
         answered(&s, "q1", "w", &at(2), Some(r#"{"session_id":"second","participant_id":3,"slug":"hands"}"#)).await;
         assert_eq!(by().await, DirectedBy::Controller("second".into()));
         answered(&s, "q2", "w", &at(3), None).await;

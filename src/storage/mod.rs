@@ -101,6 +101,8 @@ pub use row_types::{
     SessionWithPreview,
 };
 pub(crate) use time::{cutoff_days_ago, now_utc};
+#[cfg(test)]
+pub(crate) use user_words::IS_CARD_ANSWER;
 pub use messages::{messages_tail_sql, participant_text_since_sql};
 
 /// A user's search text as a `LIKE` pattern: `%…%`, lower-cased, with the

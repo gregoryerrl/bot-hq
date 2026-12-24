@@ -167,6 +167,50 @@ async fn a_halt_names_the_driver_whose_move_it_is() {
     h.f.end().await;
 }
 
+/// The user's answer to a card gives the session what it asked for: its next
+/// halt is still its Driver's move. What the user types takes the session, and
+/// a hold is refused after either.
+#[tokio::test]
+async fn the_users_answer_to_a_card_leaves_the_session_its_drivers() {
+    use crate::core::state::UserSend;
+    use crate::storage::{QuestionKind, GATE_OPTIONS_JSON};
+    let h = Held::new().await;
+    let (s, bridge) = (&h.f.state.storage, &h.f.state.bridge);
+    let ask = async |session: &str, id: &str| {
+        s.insert_tray_entry(session, id, "hands", QuestionKind::Choice, "Next step?", Some(&["Wait".into(), "Continue".into()]), None, None).await.unwrap();
+    };
+    let driver_of = async |session: &str| {
+        s.declare_session_halt(session, "hands", "Done; what next?").await.unwrap();
+        bridge.halt_drivers(s, &[(session, "hands")]).await.unwrap().remove(0).map(|d| d.session_id)
+    };
+    for (id, picked) in [("option", "Wait"), ("own-words", "neither:\nask `eyes` first")] {
+        h.room(id).await;
+        ask(id, &format!("{id}-question")).await;
+        h.f.state.resolve_choice(&format!("{id}-question"), picked.into(), false).await.unwrap();
+        assert_eq!(driver_of(id).await.as_deref(), Some("driver"), "{id}");
+        h.refused(id, "the newest instruction in the session is the user's").await;
+    }
+    h.room("gate").await;
+    let options: Vec<String> = serde_json::from_str(GATE_OPTIONS_JSON).unwrap();
+    s.insert_tray_entry("gate", "gate-card", "hands", QuestionKind::Approval, "Run it?", Some(&options), None, Some("git push\n--tags")).await.unwrap();
+    h.f.state.resolve_choice("gate-card", "Reject: not today".into(), false).await.unwrap();
+    assert_eq!(driver_of("gate").await.as_deref(), Some("driver"));
+    // On the live session: answers alone, then words typed beside an answer.
+    let brief = s.post_to_channel("s1", "system", None, "system_notice", "brief", None).await.unwrap().message_id();
+    sqlx::query("INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id) VALUES ('driver', 9, 'brief', 's1', 'h', ?)")
+        .bind(brief).execute(s.pool()).await.unwrap();
+    for (id, words, whose) in [("alone", "", Some("driver")), ("beside", "and tell me when", None)] {
+        ask("s1", id).await;
+        h.f.state.send_user_response("s1", words, vec![(id.into(), "Continue".into())], UserSend::Typed).await.unwrap();
+        assert_eq!(driver_of("s1").await.as_deref(), whose, "{id}");
+    }
+    s.record_user_words("gate", 1, "wait for me").await.unwrap();
+    assert_eq!(driver_of("gate").await, None);
+    h.send("gate", "again").await;
+    assert_eq!(driver_of("gate").await.as_deref(), Some("driver"));
+    h.f.end().await;
+}
+
 /// What a hold never takes the place of.
 #[tokio::test]
 async fn a_hold_does_not_replace_a_halt_with_a_release_of_its_own() {

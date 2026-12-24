@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a session stays its Driver's after you answer a card in it.** An answer made the session's next halt read "Your move", although its Driver goes on directing it. Only a message you write to the session does that now.
+
 **Relay: small corrections of the look.** Buttons under a list no longer touch it on Day and in the radio's Watches. The Planner and Plugins pages are as wide as Sessions, with the scrollbar at the edge. An empty Queue says so once. Records no longer lists the library's own folder as a project. Settings' Interface tab has a title. Explanations on the task page and in Settings are in the reading font.
 
 **Relay: every open project has a colour of its own.** Two projects could stand on the Desk in the same colour, or in two blues hard to tell apart. While the palette has one left, no two on the page share one.

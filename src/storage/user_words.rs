@@ -19,6 +19,15 @@
 use super::*;
 use crate::agents::handoff::{self, UserWordsEntry};
 
+/// SQL, over a `session_user_words` row: the row records an answer to a card,
+/// not a message the user typed. Nothing stored links the two, so the row is
+/// known by the fixed text the bridge's `user_words_of_answer` writes; a
+/// gate's also names a gate of the session. That function's test runs every
+/// form it writes through this.
+pub(crate) const IS_CARD_ANSWER: &str = "(session_user_words.text GLOB 'Q: * → Picked: *' OR EXISTS ( \
+     SELECT 1 FROM session_tray g WHERE g.session_id = session_user_words.session_id \
+         AND substr(session_user_words.text, 1, 6 + length(substr(g.choice_id, 1, 8))) = 'Gate ' || substr(g.choice_id, 1, 8) || ' '))";
+
 impl Storage {
     /// Record `text` as the user's own words, tied to the channel row
     /// `message_id`, and re-render the session's user-words file. The row

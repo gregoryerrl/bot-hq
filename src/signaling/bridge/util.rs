@@ -739,6 +739,36 @@ mod tests {
         );
     }
 
+    /// `session_led_by` tells an answer from typed words by the text alone:
+    /// every form written here is known as one, and typed words are not.
+    #[tokio::test]
+    async fn an_answers_words_are_told_from_typed_ones() {
+        use super::user_words_of_answer;
+        let s = crate::storage::Storage::memory().await.unwrap();
+        for id in ["w", "other"] {
+            s.create_session(id, "t", None).await.unwrap();
+        }
+        let gate = "a1b2c3d4e5";
+        s.insert_tray_entry("w", gate, "hands", crate::storage::QuestionKind::Approval, "Run?", None, None, Some("x")).await.unwrap();
+        let is_answer = async |session: &str, text: &str| {
+            let id = s.record_user_words(session, 1, text).await.unwrap();
+            sqlx::query_scalar::<_, bool>(&format!("SELECT {} FROM session_user_words WHERE id = ?", crate::storage::IS_CARD_ANSWER))
+                .bind(id).fetch_one(s.pool()).await.unwrap()
+        };
+        for picked in ["Approve", "Reject", "not yet:\nCI `is` red"] {
+            let words = user_words_of_answer(gate, "", picked, Some("git push\nmore"));
+            assert!(is_answer("w", &words).await, "{words}");
+            assert!(!is_answer("other", &words).await, "no gate of that session: {words}");
+        }
+        for (question, picked) in [("Push now?", "Yes"), ("", "my own\nwords"), ("[a] * ? → b", "[c]*")] {
+            let words = user_words_of_answer("c6f79538-1a55", question, picked, None);
+            assert!(is_answer("w", &words).await, "{words}");
+        }
+        for typed in ["Gate a1b2c3d4: why?", "Gate b1b2c3d4 approved: `x`", "Q: which one?", "I picked: blue", ""] {
+            assert!(!is_answer("w", typed).await, "{typed}");
+        }
+    }
+
     /// The exact-replace core `cl_edit_file` and `session_doc_edit` share: the
     /// count is an assertion, a mismatch changes nothing and says which way
     /// out, and an anchor that quotes a secret is pointed at its marker.
