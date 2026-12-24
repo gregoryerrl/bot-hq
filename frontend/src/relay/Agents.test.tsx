@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -41,10 +41,12 @@ let runtimeFails = false;
 let busyDone = false;
 let cards: unknown[];
 let driverProject = "beta";
+let projectRead: "answers" | "fails" | "waits" = "answers";
 
 beforeEach(() => {
   cards = [];
   driverProject = "beta";
+  projectRead = "answers";
   runtimeFails = false;
   busyDone = false;
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
@@ -68,6 +70,8 @@ beforeEach(() => {
       case "list_pending_tray":
         return cards;
       case "get_session_project_info":
+        if (projectRead === "fails") throw { kind: "DbError", message: "unreadable" };
+        if (projectRead === "waits") return new Promise(() => {});
         return { project: a["sessionId"] === "s-drv" ? driverProject : "alpha", provenance: "explicit" };
       case "list_controller_sessions":
         return [{ session_id: "s-drv", slugs: ["driver"] }];
@@ -131,6 +135,20 @@ describe("Agents", () => {
     expect(held.getByText("review the cache")).toBeInTheDocument();
     expect(held.getByText("halted")).toBeInTheDocument();
     expect(main().queryByRole("region", { name: "Awaiting you" })).toBeNull();
+  });
+
+  it("lists every session while a project read waits or after it failed, the halted one as the user's", async () => {
+    driverProject = "alpha";
+    projectRead = "waits";
+    renderAgents();
+    expect(within(await main().findByRole("region", { name: "Awaiting you" })).getByText("review the cache")).toBeInTheDocument();
+    expect(main().queryByRole("alert")).toBeNull();
+    cleanup();
+    projectRead = "fails";
+    renderAgents();
+    expect(await main().findByRole("alert", {}, { timeout: 4000 })).toHaveTextContent("Could not read the project of every halted session");
+    expect(within(main().getByRole("region", { name: "Awaiting you" })).getByText("review the cache")).toBeInTheDocument();
+    expect(main().getByRole("region", { name: "Busy" })).toBeInTheDocument();
   });
 
   it("keeps a halted session with an open card under the user's move", async () => {

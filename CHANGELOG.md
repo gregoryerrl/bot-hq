@@ -7,7 +7,7 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
-**Relay: a halted session with a Driver no longer counts as yours (#248).** A session that halted with no open card, in a project that has an open Driver session, now reads "halted · its Driver's move": parked on the Desk, out of the landscape's count, and in a group of its own on the Agents page. An open card or approval is still yours wherever it is, and so is a halt in a project with no Driver.
+**Relay: a halted session with a Driver no longer counts as yours (#248).** A session that halted with no open card, in a project that has an open Driver session, now reads "halted · its Driver's move": parked on the Desk, out of the landscape's count, and in a group of its own on the Agents page. An open card or approval is still yours wherever it is, and so is a halt in a project with no Driver. When a session's project cannot be read, the Agents page still lists every session, says so, and shows that halt as yours.
 
 **Relay: a Driver that stopped with nothing to ask reads "at rest".** When a Driver session's turns ended by themselves — everyone passed a full lap, everyone voted done, or the round cap was reached — its station, its Standing pane and the Agents page say "At rest", and it is left out of "N Driver sessions need you". A halt the Driver declared itself, a fault bot-hq reports, and its open cards count as before.
 

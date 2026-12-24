@@ -61,8 +61,10 @@ export function Agents() {
     ["the runtimes", runtimeRead],
     ["the Driver sessions", controllerRead],
     ...needs.reads,
-    ...projectReads,
   ]);
+  // A project not read (yet) leaves a halted row at "Awaiting you", the
+  // user's side; it never hides the list.
+  const projectsFailed = readState(projectReads).state === "failed";
   const taskReads = readState(native.reads);
   const groups =
     sessionReads.state === "ready"
@@ -94,6 +96,11 @@ export function Agents() {
           </p>
         )}
         {sessionReads.state === "loading" && <p className="rl-empty">Reading the sessions…</p>}
+        {sessionReads.state === "ready" && projectsFailed && (
+          <p role="alert" className="rl-alert">
+            Could not read the project of every halted session and Driver; a halt whose Driver is not known is shown as awaiting you.
+          </p>
+        )}
         {sessionReads.state === "ready" && groups.length === 0 && <p className="rl-empty">No open sessions.</p>}
         {groups.map((g) => (
           <section key={g.state} className="rl-agroup" data-state={g.state} aria-label={AGENT_STATE_LABEL[g.state]}>
