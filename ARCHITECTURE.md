@@ -3192,7 +3192,9 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   current version whole since someone else changed it is refused, naming who
   and when (feedback #102: the user's answers typed into `decisions-needed`
   were buried by the executor's rewrite). "Seen whole" is kept per
-  participant in memory (`doc_seen`, keyed by `updated_at` + body hash): a
+  participant (`doc_seen`, keyed by `updated_at` + body hash; a whole view is
+  also stored, one `app_settings` row `doc_seen:<session>` until the close, so
+  a restart does not refuse a writer its own document, feedback #254): a
   whole `session_doc_read`, a `session_doc_search` reply carrying the body,
   line ranges read from 1 to the end, or its own write of the whole body. An
   append and `session_doc_edit` are never refused for that — and neither

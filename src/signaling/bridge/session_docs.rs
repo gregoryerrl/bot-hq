@@ -328,6 +328,14 @@ pub struct DocSeen {
     pub covered_to: usize,
 }
 
+/// A session's whole views as stored: participant → slug → `doc_version`.
+type KeptDocSeen = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+/// The `app_settings` row that keeps a session's whole views.
+fn doc_seen_key(session_id: &str) -> String {
+    format!("doc_seen:{session_id}")
+}
+
 /// Is the Context Library missing this doc's current content: never promoted,
 /// or changed after it was (`promoted_at` before `updated_at`, both RFC3339-Z
 /// from `now_utc`, so a string compare is a time compare)?
@@ -727,8 +735,8 @@ impl SignalingBridge {
                     current.updated_at
                 ),
                 None => format!(
-                    "`{slug}` was last changed by your own append or edit at {}, on a version you have never \
-                     read whole",
+                    "`{slug}` was last written by you at {}, and bot-hq has no record that you have seen that \
+                     version whole",
                     current.updated_at
                 ),
             }
@@ -740,7 +748,8 @@ impl SignalingBridge {
                     current.updated_at
                 ),
                 None => format!(
-                    "`{slug}` was changed by {who} at {} and you have not read it whole since",
+                    "`{slug}` was changed by {who} at {}, and bot-hq has no record that you have read it whole \
+                     since",
                     current.updated_at
                 ),
             }
@@ -778,10 +787,72 @@ impl SignalingBridge {
     /// `participant` has seen `doc` whole — a whole read, a search reply that
     /// carried the body, or its own write.
     pub async fn note_doc_seen_whole(&self, session_id: &str, participant: &str, doc: &crate::storage::SessionDocument) {
-        self.doc_seen.lock().await.insert(
+        let version = doc_version(doc);
+        let mut seen = self.doc_seen.lock().await;
+        self.keep_doc_seen(session_id, participant, &doc.slug, &version).await;
+        seen.insert(
             (session_id.to_string(), participant.to_string(), doc.slug.clone()),
-            DocSeen { version: doc_version(doc), covered_to: usize::MAX },
+            DocSeen { version, covered_to: usize::MAX },
         );
+    }
+
+    /// The whole views of a session as stored, by participant and slug, so
+    /// that they outlive a restart of bot-hq (feedback #254). A missing or
+    /// unreadable row is no view at all: the replace is then refused, never
+    /// let through.
+    async fn kept_doc_seen(&self, storage: &crate::storage::Storage, session_id: &str) -> KeptDocSeen {
+        match storage.get_setting(&doc_seen_key(session_id)).await {
+            Ok(Some(row)) => serde_json::from_str(&row).unwrap_or_else(|e| {
+                tracing::warn!(?e, session_id, "a session's stored document views do not parse; they count as none");
+                KeptDocSeen::default()
+            }),
+            Ok(None) => KeptDocSeen::default(),
+            Err(e) => {
+                tracing::warn!(?e, session_id, "reading a session's stored document views");
+                KeptDocSeen::default()
+            }
+        }
+    }
+
+    /// Store that `participant` has seen `version` of `slug` whole. Called
+    /// with `doc_seen` locked, so no two of these read-then-writes cross. An
+    /// archived version is never replaced, so its view is not kept.
+    async fn keep_doc_seen(&self, session_id: &str, participant: &str, slug: &str, version: &str) {
+        if is_archive_slug(slug) {
+            return;
+        }
+        let Some(storage) = self.storage.lock().await.clone() else { return };
+        let mut kept = self.kept_doc_seen(&storage, session_id).await;
+        let of = kept.entry(participant.to_string()).or_default();
+        if of.insert(slug.to_string(), version.to_string()).as_deref() == Some(version) {
+            return;
+        }
+        let row = serde_json::to_string(&kept).expect("maps of strings serialize");
+        if let Err(e) = storage.set_setting(&doc_seen_key(session_id), &row).await {
+            tracing::warn!(?e, session_id, slug, "storing that a session document was seen whole");
+        }
+    }
+
+    /// Put the stored view of `key` back into memory when memory has none.
+    async fn recall_doc_seen(&self, seen: &mut HashMap<(String, String, String), DocSeen>, key: &(String, String, String)) {
+        if seen.contains_key(key) {
+            return;
+        }
+        let Some(storage) = self.storage.lock().await.clone() else { return };
+        let kept = self.kept_doc_seen(&storage, &key.0).await;
+        if let Some(version) = kept.get(&key.1).and_then(|of| of.get(&key.2)) {
+            seen.insert(key.clone(), DocSeen { version: version.clone(), covered_to: usize::MAX });
+        }
+    }
+
+    /// A closed session's views go with it, from memory and from the store.
+    pub(super) async fn forget_doc_seen(&self, session_id: &str) {
+        let mut seen = self.doc_seen.lock().await;
+        seen.retain(|(sid, _, _), _| sid != session_id);
+        let Some(storage) = self.storage.lock().await.clone() else { return };
+        if let Err(e) = storage.delete_setting(&doc_seen_key(session_id)).await {
+            tracing::warn!(?e, session_id, "removing a closed session's document views");
+        }
     }
 
     /// `participant` read lines `from..=to` of `doc` (1-based, inclusive).
@@ -799,6 +870,7 @@ impl SignalingBridge {
         let version = doc_version(doc);
         let key = (session_id.to_string(), participant.to_string(), doc.slug.clone());
         let mut seen = self.doc_seen.lock().await;
+        self.recall_doc_seen(&mut seen, &key).await;
         let entry = seen.entry(key).or_insert(DocSeen { version: String::new(), covered_to: 0 });
         if entry.version != version {
             *entry = DocSeen { version, covered_to: 0 };
@@ -814,6 +886,8 @@ impl SignalingBridge {
         }
         if entry.covered_to >= total {
             entry.covered_to = usize::MAX;
+            let version = entry.version.clone();
+            self.keep_doc_seen(session_id, participant, &doc.slug, &version).await;
         }
     }
 
@@ -860,10 +934,10 @@ impl SignalingBridge {
     /// The version (`doc_version`) of `slug` that `participant` has seen WHOLE,
     /// if any.
     pub async fn doc_seen_version(&self, session_id: &str, participant: &str, slug: &str) -> Option<String> {
-        self.doc_seen
-            .lock()
-            .await
-            .get(&(session_id.to_string(), participant.to_string(), slug.to_string()))
+        let key = (session_id.to_string(), participant.to_string(), slug.to_string());
+        let mut seen = self.doc_seen.lock().await;
+        self.recall_doc_seen(&mut seen, &key).await;
+        seen.get(&key)
             .filter(|s| s.covered_to == usize::MAX)
             .map(|s| s.version.clone())
     }
@@ -1760,6 +1834,63 @@ mod tests {
         assert!(!matches!(sub.try_recv(), Ok(SignalingEvent::DocChanged { .. })));
         assert!(bridge.session_doc_delete_custom("s1", "plan").await.is_err());
         assert!(storage.session_document_by_slug("s1", "plan").await.unwrap().is_some());
+    }
+
+    /// Feedback #254: a restart of bot-hq (a new bridge over the same store)
+    /// neither refuses a writer its own document nor lets a replace over what
+    /// it has not seen; a close, or a row that does not parse, leaves no view.
+    #[tokio::test]
+    async fn a_whole_view_outlives_a_restart_and_a_blind_one_does_not_become_whole() {
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        storage.create_session("s1", "test", None).await.unwrap();
+        storage.ensure_session_roster("s1", crate::storage::MAX_SESSION_PARTICIPANTS).await.unwrap();
+        let restarted = || async {
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            bridge
+        };
+        let replace = |bridge: Arc<SignalingBridge>, who: &'static str, body: &'static str| async move {
+            bridge.session_doc_write_as("s1", who, "notes", body, None, false).await.map_err(|e| e.to_string())
+        };
+        let live = || async { storage.session_document_by_slug("s1", "notes").await.unwrap().unwrap() };
+
+        replace(restarted().await, "hands", "one").await.unwrap();
+        replace(restarted().await, "hands", "two").await.expect("its own document, after a restart");
+
+        // A part read after a restart takes nothing from the stored view.
+        let bridge = restarted().await;
+        bridge.note_doc_seen_lines("s1", "hands", &live().await, 5, 9).await;
+        replace(bridge, "hands", "three").await.expect("a part read does not undo a whole view");
+
+        // The user's save, a peer's write and an own blind append in between.
+        restarted().await.session_doc_save_custom("s1", "notes", "three, and mine").await.unwrap();
+        let refused = replace(restarted().await, "hands", "four").await.unwrap_err();
+        assert!(refused.contains("was changed by the user at ") && refused.contains("the version you last saw whole"), "{refused}");
+        restarted().await.session_doc_write_as("s1", "hands", "notes", "more", None, true).await.unwrap();
+        let refused = replace(restarted().await, "hands", "four").await.unwrap_err();
+        assert!(refused.contains("your own append or edit"), "{refused}");
+        assert!(live().await.body.contains("and mine"));
+
+        // Read whole in ranges: stored as a whole view.
+        let doc = live().await;
+        let bridge = restarted().await;
+        bridge.note_doc_seen_lines("s1", "hands", &doc, 1, 2).await;
+        bridge.note_doc_seen_lines("s1", "hands", &doc, 3, 99).await;
+        replace(restarted().await, "hands", "four").await.expect("read whole before the restart");
+
+        // Another participant has no view of it, and says so truly.
+        let refused = replace(restarted().await, "eyes", "five").await.unwrap_err();
+        assert!(refused.contains("no record that you have read it whole since"), "{refused}");
+
+        // An unreadable row is no view; a close removes the row.
+        storage.set_setting(&doc_seen_key("s1"), "{").await.unwrap();
+        let refused = replace(restarted().await, "hands", "five").await.unwrap_err();
+        assert!(refused.contains("was last written by you at ") && refused.contains("no record"), "{refused}");
+        let bridge = restarted().await;
+        bridge.note_doc_seen_whole("s1", "hands", &live().await).await;
+        assert!(storage.get_setting(&doc_seen_key("s1")).await.unwrap().is_some());
+        bridge.unregister_session("s1").await;
+        assert_eq!(storage.get_setting(&doc_seen_key("s1")).await.unwrap(), None);
     }
 
     /// F10 (plan C4b): what an AGENT writes to a session doc is redacted —
