@@ -1357,6 +1357,17 @@ mod tests {
         assert_eq!(said("card theirs, answered by hands of d (delegated controller): \"yes\"."), 1);
         let read = r.bridge.control_inbox(&r.storage, &holder, None).await.unwrap();
         assert_eq!((&read["events"][0]["choice_id"], &read["events"][0]["answered_by"], &read["events"][0]["text"]), (&json!("users"), &json!("the user"), &json!("yes")));
+
+        // The user's cancel of a run the holder approved: the holder hears it.
+        let end = r.storage.max_control_event_id().await.unwrap();
+        r.bridge.control_watch_ack(&r.storage, &holder, "w", end).await.unwrap();
+        r.storage.declare_session_halt("t", &owner, "at rest").await.unwrap();
+        let cancel = "cancelled by the user before the scheduled run";
+        r.storage.set_tray_run_refusal("own", cancel).await.unwrap();
+        r.journal.record(&SignalingEvent::ChoiceResolved { choice_id: "own".into(), picked: cancel.into() }).await;
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);
+        let read = r.bridge.control_inbox(&r.storage, &holder, None).await.unwrap();
+        assert_eq!((&read["events"][1]["choice_id"], &read["events"][1]["text"]), (&json!("own"), &json!(cancel)), "{read}");
     }
 
     /// Feedback #144, the upgrade residue: a default watch left PENDING on a

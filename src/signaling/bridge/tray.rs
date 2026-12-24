@@ -2659,7 +2659,7 @@ impl SignalingBridge {
         .await;
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
             choice_id: choice_id.to_string(),
-            picked: "Approve".to_string(),
+            picked: short,
         });
         Ok(format!("scheduled gate {id8} cancelled; it will not run"))
     }

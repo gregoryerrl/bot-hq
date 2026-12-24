@@ -5852,7 +5852,15 @@ mod tests {
         bridge.action_gate_request("s1".into(), "hands".into(), req("printf 'later\\n'", window(30, 36))).await.unwrap();
         let gate2 = storage.pending_gate_ids("s1").await.unwrap().pop().unwrap();
         bridge.resolve_choice(&gate2, "Approve".into()).await.unwrap();
+        let mut events = bridge.subscribe();
         assert!(bridge.cancel_scheduled_gate(&gate2).await.unwrap().contains("cancelled"));
+        let told: Vec<String> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e {
+                SignalingEvent::ChoiceResolved { picked, .. } => Some(picked),
+                _ => None,
+            })
+            .collect();
+        assert!(told.len() == 1 && told[0].starts_with("cancelled by the user at"), "not a second approval: {told:?}");
         assert!(bridge.cancel_scheduled_gate(&gate2).await.is_err(), "not scheduled any more");
         sqlx::query("UPDATE session_tray SET run_not_before = ? WHERE choice_id = ?")
             .bind(in_future(-1)).bind(&gate2).execute(storage.pool()).await.unwrap();

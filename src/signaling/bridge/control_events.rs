@@ -242,9 +242,11 @@ impl ControlEventJournal {
                 // A withdrawn or replaced card was answered by nobody. For an
                 // answer the row keeps who gave it, when that is a controller,
                 // and who holds the session now: a watch looks at the row more
-                // than once, and the hold may be gone by then.
+                // than once, and the hold may be gone by then. The user's cancel
+                // of a scheduled run is not the approver's doing.
                 let answered = row.status == "answered";
-                let by: Option<serde_json::Value> =row.decision_actor_json.as_deref().filter(|_| answered).and_then(|a| serde_json::from_str(a).ok());
+                let cancelled = row.run_refusal.as_deref() == Some(picked.as_str());
+                let by: Option<serde_json::Value> = row.decision_actor_json.as_deref().filter(|_| answered && !cancelled).and_then(|a| serde_json::from_str(a).ok());
                 let of = |field: &str| by.as_ref().and_then(|a| a.get(field)?.as_str().map(str::to_string));
                 let halt = match answered {
                     true => storage.session_halt(&row.session_id).await.ok().flatten(),
