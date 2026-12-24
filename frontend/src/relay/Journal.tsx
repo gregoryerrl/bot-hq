@@ -65,7 +65,7 @@ const KIND_WORDS: Record<string, string> = {
   watch_dropped: "watch dropped",
   condition_met: "condition met",
   condition_expired: "condition ran out of time",
-  condition_failed: "condition could not be checked",
+  condition_failed: "condition ended without an answer",
   native_turn_end: "task turn ended",
   native_api_answers: "provider answers again",
   native_run_lost: "task run lost",

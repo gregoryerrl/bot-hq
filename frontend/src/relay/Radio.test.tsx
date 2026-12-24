@@ -652,6 +652,13 @@ describe("the radio's Watches", () => {
     );
     const on = (condition: Record<string, unknown>) => say({ condition: JSON.stringify(condition) });
     expect(on({ kind: "git_ref", ref: "main" })).toBe("Wakes this Driver when main moves");
+    expect(on({ kind: "ci_run", run_id: 47 })).toBe("Wakes this Driver when a CI run ends");
+    expect(on({ kind: "ci_run", job: "macos", after_attempt: 2 })).toBe(
+      "Wakes this Driver when the macos job of a CI run ends, attempt 3 or later",
+    );
+    expect(on({ kind: "ci_run", job: "macos", until: "started" })).toBe(
+      "Wakes this Driver when the macos job of a CI run starts",
+    );
     expect(on({ kind: "path", until: "gone" })).toBe("Wakes this Driver when a file is gone");
     expect(on({ kind: "process", pid: 7 })).toBe("Wakes this Driver when a process ends");
     expect(on({ kind: "time", at: "2026-12-21T10:00:00Z" })).toMatch(/^Wakes this Driver at \S/);

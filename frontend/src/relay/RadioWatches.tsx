@@ -24,8 +24,11 @@ export function parseCondition(w: Pick<WatchView, "condition">): ({ kind: string
 /** What a condition waits for (`control_conditions.rs`, `Condition`). */
 function conditionWords(c: ReturnType<typeof parseCondition>): string {
   switch (c?.kind) {
-    case "ci_run":
-      return "when a CI run ends";
+    case "ci_run": {
+      const what = typeof c.job === "string" ? `the ${c.job} job of a CI run` : "a CI run";
+      const later = typeof c.after_attempt === "number" ? `, attempt ${c.after_attempt + 1} or later` : "";
+      return `when ${what} ${c.until === "started" ? "starts" : "ends"}${later}`;
+    }
     case "git_ref":
       return `when ${typeof c.ref === "string" ? c.ref : "a git ref"} moves`;
     case "path":
@@ -54,7 +57,8 @@ export function watchSentence(w: Pick<WatchView, "condition" | "kinds" | "target
 const ENDED_WORDS: Record<string, string> = {
   met: "It happened",
   expired: "Its time ran out first",
-  failed: "It could not be checked",
+  // The reads failed, or the CI run ended without the job it waited for.
+  failed: "It ended without an answer",
 };
 
 /** Where a watch stands now. */
