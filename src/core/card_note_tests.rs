@@ -138,6 +138,27 @@ async fn the_newest_note_stands_and_says_when_the_card_changed() {
     h.f.end().await;
 }
 
+/// The line a promotion appends about the reviewer's read is not the card's.
+#[tokio::test]
+async fn a_note_on_a_queued_gate_stands_through_its_review_and_not_through_a_change() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    s.insert_queued_gate("s1", "g", "hands", "Post it — as é?", "gh issue comment 5 --body-file /tmp/x.md").await.unwrap();
+    note(&h, "g", Some("Approve"), "it says what was agreed").await.unwrap();
+    let promoted = s.promote_queued_gate_for_body("g", None, Some("\n\nReview completed by eyes"), crate::storage::ReviewRead::Now("eyes")).await.unwrap();
+    assert_eq!(promoted, 1);
+    let outdated = || async { s.card_notes_pending(None).await.unwrap()[0].outdated };
+    assert!(!outdated().await);
+    for change in ["command_text = command_text || ' --edit-last'", "body_sha256 = 'other'", "prompt = 'Post it?'"] {
+        let before: (String, Option<String>, String) = sqlx::query_as("SELECT command_text, body_sha256, prompt FROM session_tray WHERE choice_id = 'g'").fetch_one(s.pool()).await.unwrap();
+        sqlx::query(&format!("UPDATE session_tray SET {change} WHERE choice_id = 'g'")).execute(s.pool()).await.unwrap();
+        assert!(outdated().await, "{change}");
+        sqlx::query("UPDATE session_tray SET command_text = ?, body_sha256 = ?, prompt = ? WHERE choice_id = 'g'").bind(before.0).bind(before.1).bind(before.2).execute(s.pool()).await.unwrap();
+    }
+    assert!(!outdated().await);
+    h.f.end().await;
+}
+
 #[tokio::test]
 async fn a_note_is_refused_where_it_could_not_help_or_its_writer_may_not_act() {
     let h = Held::new().await;

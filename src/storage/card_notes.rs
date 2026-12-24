@@ -38,7 +38,9 @@ pub struct NotedCard {
     body_sha256: Option<String>,
 }
 
-/// What a card says, as one hash: the note is about these words.
+/// What a card says, as one hash: the note is about these words. `prompt` is
+/// the text the note's writer read; the line a promotion appends about the
+/// reviewer's read (`promote_queued_gate_for_body`) changes nothing of it.
 fn card_words(prompt: &str, options: Option<&str>, command: Option<&str>, body: Option<&str>) -> String {
     let words = serde_json::json!([prompt, options, command, body]).to_string();
     format!("{:x}", Sha256::digest(words.as_bytes()))
@@ -77,7 +79,7 @@ impl Storage {
         text: &str,
     ) -> Result<()> {
         let about = card_words(&card.prompt, card.options_json.as_deref(), card.command_text.as_deref(), card.body_sha256.as_deref());
-        let detail = serde_json::json!({"choice_id": choice_id, "pick": pick, "text": text, "card_sha256": about});
+        let detail = serde_json::json!({"choice_id": choice_id, "pick": pick, "text": text, "card_sha256": about, "prompt_bytes": card.prompt.len()});
         let written = sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND operation = ? AND outcome = 'started'")
             .bind(detail.to_string())
             .bind(audit)
@@ -116,7 +118,8 @@ impl Storage {
         let mut newest: Vec<(i64, CardNote)> = Vec::new();
         for r in rows {
             let detail: serde_json::Value = serde_json::from_str(&r.detail)?;
-            let about = card_words(&r.prompt, r.options_json.as_deref(), r.command_text.as_deref(), r.body_sha256.as_deref());
+            let read = detail["prompt_bytes"].as_u64().and_then(|n| r.prompt.get(..n as usize)).unwrap_or(&r.prompt);
+            let about = card_words(read,r.options_json.as_deref(), r.command_text.as_deref(), r.body_sha256.as_deref());
             newest.retain(|(writer, n)| (*writer, &n.choice_id) != (r.source_participant, &r.choice_id));
             newest.push((r.source_participant, CardNote {
                 choice_id: r.choice_id,
