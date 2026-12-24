@@ -1,30 +1,86 @@
 import { useEffect } from "react";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, WatchView } from "../lib/bindings";
-import { formatTimestamp } from "../lib/time";
-import { journalTarget } from "./Journal";
+import { formatShort } from "../lib/time";
+import { Fold } from "./Fold";
+import { journalTarget, kindWords } from "./Journal";
 import type { Station } from "./stations";
+import { When } from "./When";
 
-/** A condition watch's kind from its stored condition (`{"kind": …}`), or
- *  null for an event watch or a condition that does not parse. */
-export function conditionKind(w: Pick<WatchView, "condition">): string | null {
+/** A condition watch's stored condition (`{"kind": …}`), or null for an event
+ *  watch or a condition that does not parse. */
+export function parseCondition(w: Pick<WatchView, "condition">): ({ kind: string } & Record<string, unknown>) | null {
   if (!w.condition) return null;
   try {
     const v: unknown = JSON.parse(w.condition);
     return v && typeof v === "object" && typeof (v as { kind?: unknown }).kind === "string"
-      ? (v as { kind: string }).kind
+      ? (v as { kind: string })
       : null;
   } catch {
     return null;
   }
 }
 
+/** What a condition waits for (`control_conditions.rs`, `Condition`). */
+function conditionWords(c: ReturnType<typeof parseCondition>): string {
+  switch (c?.kind) {
+    case "ci_run":
+      return "when a CI run ends";
+    case "git_ref":
+      return `when ${typeof c.ref === "string" ? c.ref : "a git ref"} moves`;
+    case "path":
+      return c.until === "exists" ? "when a file appears" : c.until === "gone" ? "when a file is gone" : "when a file changes";
+    case "process":
+      return "when a process ends";
+    case "time":
+      return typeof c.at === "string" ? `at ${formatShort(c.at)}` : "at a set time";
+    default:
+      return "on a condition this page cannot read";
+  }
+}
+
+const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
+/** A watch in one sentence: what it waits for, and whether that wakes. */
+export function watchSentence(w: Pick<WatchView, "condition" | "kinds" | "targets" | "wake">): string {
+  const what = w.condition
+    ? conditionWords(parseCondition(w))
+    : `on ${w.kinds ? `${count(w.kinds.length, "kind")} of event` : "what needs attention"} in ${
+        w.targets ? count(w.targets.length, "place") : "every session that holds no Driver"
+      }`;
+  return w.wake ? `Wakes this Driver ${what}` : `Keeps a note for this Driver ${what}, without waking it`;
+}
+
+const ENDED_WORDS: Record<string, string> = {
+  met: "It happened",
+  expired: "Its time ran out first",
+  failed: "It could not be checked",
+};
+
+/** Where a watch stands now. */
+function watchState(w: WatchView): string {
+  const parts = [];
+  if (w.condition) {
+    parts.push(w.ended ? (ENDED_WORDS[w.ended] ?? `Ended: ${w.ended}`) : "Still waiting");
+    if (!w.ended && w.deadline) parts.push(`gives up ${formatShort(w.deadline)}`);
+  } else {
+    parts.push(
+      w.pending_since !== null
+        ? `Something it has not read yet${w.pending_kind ? `: ${kindWords(w.pending_kind)}` : ""}`
+        : "Nothing new since it last read",
+    );
+  }
+  if (w.woke_at) parts.push(`last woke it ${formatShort(w.woke_at)}`);
+  return parts.join(" · ");
+}
+
 /**
- * The tuned Driver's watches as stored (`list_session_watches`, the read
- * `app_control watches` returns): event watches with what they name and what
- * is pending, condition watches with their condition verbatim, deadline and
- * checks. No event tells the frontend that a watch changed, so the pane is
- * read when it opens (and on a resync); "Read again" re-reads it.
+ * The tuned Driver's watches (`list_session_watches`, the read `app_control
+ * watches` returns): one sentence each and where it stands, with the watch as
+ * stored under "As stored" — an event watch's sessions and kinds, a condition
+ * watch's condition verbatim, its deadline and checks. No event tells the
+ * frontend that a watch changed, so the pane is read when it opens (and on a
+ * resync); "Read again" re-reads it.
  */
 export function RadioWatches({ station }: { station: Station }) {
   const read = useTauriQuery<WatchView[]>("list_session_watches", { sessionId: station.sessionId });
@@ -50,52 +106,66 @@ export function RadioWatches({ station }: { station: Station }) {
   return (
     <div className="rl-rscroll">
       {watches.length === 0 && <p className="rl-empty">This Driver holds no watch.</p>}
-      {watches.map((w) => {
-        const kind = conditionKind(w);
-        return (
-          <section key={`${w.slug}:${w.request_id}`} className="rl-record" aria-label={`Watch ${w.request_id}`}>
-            <h3>
-              {w.condition ? `Condition · ${kind ?? "unreadable"}` : "Events"} · {w.request_id}
-            </h3>
-            <small>
-              {w.slug} · {w.wake ? "wakes the Driver" : "does not wake"} · made {formatTimestamp(w.created_at)}
-            </small>
-            {w.condition ? (
-              <>
-                <pre className="rl-evdetail">{w.condition}</pre>
-                <p>
-                  {w.ended
-                    ? `Ended: ${w.ended}`
-                    : `Checked every ${w.every_secs ?? "?"} s${
-                        w.next_check_at ? `; next ${formatTimestamp(w.next_check_at)}` : ""
-                      }`}
-                  {w.deadline ? ` · deadline ${formatTimestamp(w.deadline)}` : ""}
-                  {w.probe_errors > 0 ? ` · ${w.probe_errors} probe error${w.probe_errors === 1 ? "" : "s"} in a row` : ""}
-                </p>
-              </>
-            ) : (
-              <>
-                <p>
-                  Sessions:{" "}
-                  {w.targets
-                    ? w.targets.map((t) => journalTarget(t, titleOf).text).join(", ")
-                    : "every other session that holds no controller"}
-                </p>
-                <p>Kinds: {w.kinds ? w.kinds.join(", ") : "the attention kinds"}</p>
-              </>
-            )}
-            <p>
-              {w.pending_since !== null
-                ? `Pending since journal row ${w.pending_since}${w.pending_kind ? ` (${w.pending_kind})` : ""}`
-                : "Nothing pending"}
-              {w.woke_at ? ` · last woke ${formatTimestamp(w.woke_at)}` : ""}
-            </p>
-          </section>
-        );
-      })}
+      {watches.map((w) => (
+        <section key={`${w.slug}:${w.request_id}`} className="rl-record" aria-label={`Watch ${w.request_id}`}>
+          <h3>{watchSentence(w)}</h3>
+          <small>{watchState(w)}</small>
+          <Fold name="As stored" holds={w.request_id} label={`Watch ${w.request_id} as stored`}>
+            <Stored watch={w} titleOf={titleOf} />
+          </Fold>
+        </section>
+      ))}
       <button type="button" className="rl-soft" onClick={() => void refetch()} disabled={read.isFetching}>
         {read.isFetching ? "Reading…" : "Read again"}
       </button>
     </div>
+  );
+}
+
+/** A watch's record, whole. */
+function Stored({ watch: w, titleOf }: { watch: WatchView; titleOf: (id: string) => string | undefined }) {
+  return (
+    <>
+      <p>
+        {w.slug} · {w.wake ? "wakes" : "does not wake"} · made <When at={w.created_at} />
+      </p>
+      {w.condition ? (
+        <>
+          <pre className="rl-evdetail">{w.condition}</pre>
+          <p>
+            Checked every {w.every_secs ?? "?"} s
+            {!w.ended && w.next_check_at && (
+              <>
+                , next <When at={w.next_check_at} />
+              </>
+            )}
+            {w.deadline && (
+              <>
+                {" "}
+                · deadline <When at={w.deadline} />
+              </>
+            )}
+            {w.ended && ` · ended: ${w.ended}`}
+            {w.probe_errors > 0 && ` · ${count(w.probe_errors, "probe error")} in a row`}
+          </p>
+        </>
+      ) : (
+        <>
+          <p>
+            Sessions:{" "}
+            {w.targets
+              ? w.targets.map((t) => journalTarget(t, titleOf).text).join(", ")
+              : "every other session that holds no controller"}
+          </p>
+          <p>Kinds: {w.kinds ? w.kinds.join(", ") : "the attention kinds"}</p>
+        </>
+      )}
+      {w.pending_since !== null && (
+        <p>
+          Pending since journal row {w.pending_since}
+          {w.pending_kind ? ` (${w.pending_kind})` : ""}
+        </p>
+      )}
+    </>
   );
 }

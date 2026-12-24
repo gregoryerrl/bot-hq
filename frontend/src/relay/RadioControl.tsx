@@ -81,7 +81,7 @@ export function RadioLog({ station }: { station: Station }) {
  * The tuned Driver's controls: Pause, Resume and Close (`SessionControls`,
  * the classic session's own commands, shared with Relay's session page);
  * each Driver participant's context meter (the classic `ContextMeter`); and
- * its handoff documents. No card is answered here.
+ * links to its handoff documents. No card is answered here.
  */
 export function RadioControl({ station }: { station: Station }) {
   const sessionId = station.sessionId;
@@ -110,18 +110,22 @@ export function RadioControl({ station }: { station: Station }) {
           );
         })}
       </section>
-      <section aria-label="Handoff">
+      <section className="rl-record" aria-label="Handoff">
+        <h3>Handoff</h3>
         {docs.isError && (
           <p role="alert" className="rl-alert">
             Could not read its handoff document.
           </p>
         )}
-        {docs.isSuccess && handoffs.length === 0 && <p className="rl-empty">No handoff document yet.</p>}
+        {docs.isPending && <p>Reading its documents…</p>}
+        {docs.isSuccess && handoffs.length === 0 && <p>No handoff document yet.</p>}
         {handoffs.map((d) => (
-          <DocBody key={d.slug} doc={d} sessionId={sessionId} />
+          <p key={d.slug}>
+            <Link to={relayDocPath(sessionId, d.slug)}>{d.slug}</Link>, updated <When at={d.updated_at} />
+          </p>
         ))}
       </section>
-      <p>
+      <p className="rl-rfoot">
         <Link to={sessionPath(sessionId)}>Open the whole session</Link>
       </p>
     </div>

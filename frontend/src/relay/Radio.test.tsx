@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
+import type { WatchView } from "../lib/bindings";
+import { watchSentence } from "./RadioWatches";
 import RelayApp from "./RelayApp";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -151,6 +153,8 @@ beforeEach(() => {
               { id: 2, slug: "eyes", role_display_name: "EYES", model_display_name: "Model B", turn_position: 1, participation_mode: "active", enabled: true, color: null, label: null },
             ]
           : [];
+      case "get_app_setting":
+        return a["key"] === "promptcodes" ? JSON.stringify([{ code: "where", prompt: "Where are we?\nShort." }]) : null;
       case "check_session_dirty":
         return { dirty_count: dirty };
       case "list_session_watches":
@@ -322,6 +326,24 @@ describe("the Driver radio", () => {
     expect(calls("send_user_response")).toHaveLength(0);
     expect(calls("resolve_choice")).toHaveLength(0);
     await waitFor(() => expect(box).toHaveValue(""));
+  });
+
+  it("sends a promptcode as its prompt on Enter, starts a line on Shift+Enter, and helps while it has the focus", async () => {
+    renderRelay();
+    const box = await radio().findByRole("textbox", { name: "Message this Driver" });
+    await waitFor(() => expect(calls("get_app_setting").some(([, a]) => (a as { key: string }).key === "promptcodes")).toBe(true));
+    expect(radio().queryByText(/Enter sends/)).toBeNull();
+    fireEvent.focus(box);
+    expect(radio().getByText(/Enter sends, Shift\+Enter starts a new line/)).toBeInTheDocument();
+    fireEvent.change(box, { target: { value: "/where" } });
+    fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
+    fireEvent.keyDown(box, { key: "Enter", isComposing: true });
+    expect(calls("broadcast_message")).toHaveLength(0);
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(calls("broadcast_message")).toHaveLength(1));
+    expect(calls("broadcast_message")[0][1]).toEqual({ sessionId: "s-drv", text: "\n> Where are we?\n> Short.\n\n" });
+    fireEvent.blur(box);
+    expect(radio().queryByText(/Enter sends/)).toBeNull();
   });
 
   it("sends nothing while the Driver is working, and points to Stage in the session", async () => {
@@ -512,13 +534,17 @@ describe("the radio's Log and Control", () => {
     await waitFor(() => expect(calls("close_session")).toEqual([["close_session", { sessionId: "s-drv", archive: true }]]));
   });
 
-  it("shows its Driver's handoff document and a context line per Driver participant only", async () => {
+  it("links to its Driver's handoff document and has a context line per Driver participant only", async () => {
     docs = [doc("handoff-driver", "standing: slice 2"), doc("handoff-eyes", "the reviewer's own")];
     renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });
     fireEvent.click(radio().getByRole("tab", { name: "Control" }));
-    expect(await radio().findByRole("region", { name: "handoff-driver" })).toHaveTextContent("standing: slice 2");
-    expect(radio().queryByText("the reviewer's own")).not.toBeInTheDocument();
+    expect(await radio().findByRole("link", { name: "handoff-driver" })).toHaveAttribute(
+      "href",
+      "/relay/sessions/s-drv?doc=handoff-driver",
+    );
+    expect(radio().queryByText("standing: slice 2")).not.toBeInTheDocument();
+    expect(radio().queryByRole("link", { name: "handoff-eyes" })).not.toBeInTheDocument();
     const ctx = await radio().findByRole("region", { name: "Context" });
     await waitFor(() => expect(within(ctx).getByText(/no reading yet/)).toBeInTheDocument());
     expect(within(ctx).queryByText(/EYES/)).not.toBeInTheDocument();
@@ -566,11 +592,18 @@ describe("the radio's Watches", () => {
     ];
     await openWatches();
     const events = within(await radio().findByRole("region", { name: "Watch cards" }));
+    expect(events.getByRole("heading", { name: "Wakes this Driver on 1 kind of event in 2 places" })).toBeInTheDocument();
+    expect(events.getByText("Something it has not read yet: card opened")).toBeInTheDocument();
+    // What is stored stands behind a click, whole.
+    expect(events.queryByText(/Kinds:/)).toBeNull();
+    fireEvent.click(events.getByRole("button", { name: /As stored/ }));
     expect(events.getByText(/Sessions: fix the parser #7, planner · alpha/)).toBeInTheDocument();
     expect(events.getByText(/Kinds: decision_pending/)).toBeInTheDocument();
     expect(events.getByText(/Pending since journal row 42 \(decision_pending\)/)).toBeInTheDocument();
     const ci = within(radio().getByRole("region", { name: "Watch ci" }));
-    expect(ci.getByText(/Condition · ci_run · ci/)).toBeInTheDocument();
+    expect(ci.getByRole("heading", { name: "Wakes this Driver when a CI run ends" })).toBeInTheDocument();
+    expect(ci.getByText(/^Still waiting · gives up /)).toBeInTheDocument();
+    fireEvent.click(ci.getByRole("button", { name: /As stored/ }));
     expect(ci.getByText('{"kind":"ci_run","run_id":7}')).toBeInTheDocument();
     expect(ci.getByText(/Checked every 60 s/)).toBeInTheDocument();
     expect(ci.getByText(/2 probe errors in a row/)).toBeInTheDocument();
@@ -595,6 +628,20 @@ describe("the radio's Watches", () => {
   it("shows an ended condition as ended", async () => {
     watches = [watch({ request_id: "done", condition: '{"kind":"time","at":"x"}', ended: "met" })];
     await openWatches();
-    expect(await radio().findByText(/Ended: met/)).toBeInTheDocument();
+    expect(await radio().findByText("It happened")).toBeInTheDocument();
+  });
+
+  it("says each watch in one sentence", () => {
+    const say = (over: Record<string, unknown>) => watchSentence(watch(over) as unknown as WatchView);
+    expect(say({})).toBe("Wakes this Driver on what needs attention in every session that holds no Driver");
+    expect(say({ wake: false, kinds: ["health", "activity"], targets: ["s-1"] })).toBe(
+      "Keeps a note for this Driver on 2 kinds of event in 1 place, without waking it",
+    );
+    const on = (condition: Record<string, unknown>) => say({ condition: JSON.stringify(condition) });
+    expect(on({ kind: "git_ref", ref: "main" })).toBe("Wakes this Driver when main moves");
+    expect(on({ kind: "path", until: "gone" })).toBe("Wakes this Driver when a file is gone");
+    expect(on({ kind: "process", pid: 7 })).toBe("Wakes this Driver when a process ends");
+    expect(on({ kind: "time", at: "2026-12-21T10:00:00Z" })).toMatch(/^Wakes this Driver at \S/);
+    expect(say({ condition: "not json" })).toBe("Wakes this Driver on a condition this page cannot read");
   });
 });

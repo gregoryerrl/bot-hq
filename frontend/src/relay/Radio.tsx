@@ -228,7 +228,8 @@ function Standing({ station, items, now }: { station: Station; items: WorkItem[]
         </section>
       )}
       {h && (
-        <section className="rl-record">
+        // The halt's own colour only when it needs the user.
+        <section className={cn("rl-record", station.yours.ownHalt && "rl-owed")}>
           <h3>
             {wakesLater(h, now)
               ? `Temporary halt · ${wakesLabel(h.wake_at!, now)}`

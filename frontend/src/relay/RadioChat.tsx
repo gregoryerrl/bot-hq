@@ -1,11 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type SyntheticEvent } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
+import { usePromptcodes } from "../hooks/usePromptcodes";
 import type { AgentMessage, UserWordsView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
+import { expandComposerTokens } from "../lib/tokenExpand";
 import { isLocked, useActivityStore } from "../stores/activity";
 import { RelayMarkdown } from "./RelayMarkdown";
 import { relaySessionPath } from "./shellSetting";
@@ -17,6 +19,9 @@ import { When } from "./When";
  *  the newest channel rows (the Driver's prose is picked from those). */
 export const CHAT_WORDS = 100;
 export const CHAT_MESSAGES = 200;
+
+/** How tall the message field grows before it scrolls. */
+const FIELD_MAX_PX = 180;
 
 /** How near its end the chat counts as at its end (the classic ChatPane's). */
 const AT_END_PX = 80;
@@ -57,7 +62,18 @@ export function RadioChat({ station }: { station: Station }) {
   const busyFlags = useActivityStore((s) => s.busyBySession[sessionId]);
   const working = isLocked(activity, busyFlags);
 
-  const send = async (e: FormEvent) => {
+  const promptcodes = usePromptcodes();
+  // The field grows with its text, upwards, up to a height it then scrolls in.
+  const field = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = field.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight + 2, FIELD_MAX_PX)}px`;
+  }, [text]);
+  const [helping, setHelping] = useState(false);
+
+  const send = async (e: SyntheticEvent) => {
     e.preventDefault();
     const body = text.trim();
     if (!body || working || inFlight.current) return;
@@ -65,7 +81,12 @@ export function RadioChat({ station }: { station: Station }) {
     setBusy(true);
     setError(null);
     try {
-      await invoke("broadcast_message", { sessionId, text: body });
+      await invoke("broadcast_message", {
+        sessionId,
+        // `/` promptcodes as in the session's composer; `#` documents stay
+        // there (that read brings every document of the session whole).
+        text: expandComposerTokens(body, [], promptcodes),
+      });
       setText("");
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["get_session_user_words", { sessionId }] }),
@@ -93,7 +114,7 @@ export function RadioChat({ station }: { station: Station }) {
   useLayoutEffect(() => {
     const el = pane.current;
     if (el && atEnd.current) el.scrollTop = el.scrollHeight;
-  }, [newest, working, error]);
+  }, [newest, working, error, helping, text]);
   const onScroll = () => {
     const el = pane.current;
     if (el) atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX;
@@ -133,14 +154,31 @@ export function RadioChat({ station }: { station: Station }) {
         ))}
       </div>
       <form className="rl-outbox" onSubmit={(e) => void send(e)}>
+        {/* Above the field, and with no link in it: it comes and goes with the
+            focus, which must never move what is being clicked. */}
+        {helping && (
+          <small id="rl-radio-help">
+            Enter sends, Shift+Enter starts a new line; a /promptcode is sent as its prompt. Only a card's own controls
+            answer a card; a message never does. Sending starts the session if it is not running.
+          </small>
+        )}
         <div className="rl-compose">
-          <input
+          <textarea
+            ref={field}
             className="rl-input"
+            rows={1}
             value={text}
             onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) void send(e);
+            }}
+            onFocus={() => setHelping(true)}
+            onBlur={() => setHelping(false)}
+            aria-describedby={helping ? "rl-radio-help" : undefined}
             placeholder={station.project ? `Message ${station.project}'s Driver…` : "Message this Driver…"}
             aria-label="Message this Driver"
-            disabled={busy}
+            // Not `disabled`: that would drop the focus with every message sent.
+            readOnly={busy}
           />
           <button type="submit" className="rl-solid" disabled={busy || working || !text.trim()}>
             {busy ? "Sending…" : "Send to Driver"}
@@ -158,8 +196,8 @@ export function RadioChat({ station }: { station: Station }) {
           </p>
         )}
         <small>
-          Only a card's own controls answer a card; a message never does. Sending starts the session if it is not
-          running.{effect ? ` ${effect}` : ""} <Link to={sessionPath}>Open the whole session</Link>
+          {effect ? `${effect} ` : ""}
+          <Link to={sessionPath}>Open the whole session</Link>
         </small>
       </form>
     </>
