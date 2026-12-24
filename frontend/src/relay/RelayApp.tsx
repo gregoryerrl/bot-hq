@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Navigate, Outlet, useLocation, useNavigate, useRoutes, type RouteObject } from "react-router-dom";
+import { HostedInRelay } from "../hooks/useHostedInRelay";
 import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
 import { Desk } from "./Desk";
@@ -40,12 +41,15 @@ export function useBackToClassic() {
 const SETTINGS_PATH = `${RELAY_BASE}/settings`;
 
 /** A hosted classic page sits on the classic background, as it would at home,
- *  and gets the pane's height, as the classic shell's `main` gives it. */
+ *  and gets the pane's height, as the classic shell's `main` gives it. It is
+ *  told it is hosted, so a halt reads there as it does on Relay's own pages. */
 function Hosted() {
   return (
-    <div className="rl-hosted bg-background text-on-surface">
-      <Outlet />
-    </div>
+    <HostedInRelay.Provider value={true}>
+      <div className="rl-hosted bg-background text-on-surface">
+        <Outlet />
+      </div>
+    </HostedInRelay.Provider>
   );
 }
 

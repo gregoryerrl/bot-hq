@@ -11,10 +11,10 @@
  * open sessions that hold application control) are not Desk items: they are
  * the radio's stations.
  */
-import { askingWords } from "../lib/nativeTasks";
-import { needsYou, needsYouParts, wakesLabel, type NeedsYou } from "../lib/attention";
+import type { NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
-import { driverMoves } from "../lib/heldBy";
+import { askingWords, hasSession, sightWords, tasksByStatus, type TaskGroup } from "../lib/nativeTasks";
+import { haltStanding, openCards, standingWords, usersMove } from "../lib/standing";
 
 /** Whose move an item is. */
 export type Move = "yours" | "watching" | "parked";
@@ -89,10 +89,9 @@ export interface WorkItem {
 
 const firstLine = (s: string) => s.split("\n").find((l) => l.trim())?.trim() ?? "";
 
-/** A session's move: what the tray and halt say, then a Pause, then its
- *  latest line. A halt with no open card is its Driver's while a Driver holds
- *  or directs the session and can be woken (`needs.held`, `halt.driver`;
- *  feedback #248). A card is the user's wherever it is. */
+/** A session's move: what waits on the user (`lib/standing.ts`: a card
+ *  wherever it is, or a halt that is theirs), then a Pause, then a halt that
+ *  is its Driver's or wakes by itself, then its latest line. */
 export function sessionMember(
   s: Pick<SessionInfo, "id" | "title" | "last_message">,
   project: string | null | undefined,
@@ -101,18 +100,15 @@ export function sessionMember(
   now: number,
 ): Member {
   const base = { kind: "session" as const, id: s.id, title: s.title, project };
-  const cards = needs ? needs.approvals + needs.questions : 0;
-  const halted = !!needs?.halt || !!needs?.held || !!needs?.wakesAt;
-  const drivers = !!needs?.held || driverMoves(needs?.halt?.driver);
-  if (cards > 0 || (needsYou(needs) && !drivers)) {
-    const words = needs!.held ? "held at rest" : "halted";
-    const parts = drivers ? [...needsYouParts({ ...needs!, halt: null }), words] : needsYouParts(needs!);
-    return { ...base, cards, halted, move: "yours", reason: parts.join(" · ") };
+  const cards = openCards(needs);
+  // A Driver's session is a station, never a Desk item.
+  const standing = haltStanding(needs, false);
+  const halted = standing !== "none";
+  if (usersMove(needs, false)) {
+    return { ...base, cards, halted, move: "yours", reason: standingWords(needs, false, now) };
   }
   if (paused) return { ...base, cards, halted, move: "parked", reason: "paused" };
-  if (needs?.held) return { ...base, cards, halted, move: "parked", reason: "held at rest by its Driver" };
-  if (drivers) return { ...base, cards, halted, move: "parked", reason: "halted · its Driver's move" };
-  if (needs?.wakesAt) return { ...base, cards, halted, move: "parked", reason: `halted · ${wakesLabel(needs.wakesAt, now)}` };
+  if (halted) return { ...base, cards, halted, move: "parked", reason: standingWords(needs, false, now) };
   // The line alone: `last_author` is a participant slug, which rc3 D10 keeps
   // off the screen (the classic tile maps it through the roster).
   const said = s.last_message ? firstLine(s.last_message) : "";
@@ -123,14 +119,41 @@ export function sessionMember(
 /** Is a task on the Desk: it has a run and is running or held. */
 export const onDesk = (t: TaskView) => !t.archived_at && !!t.run && (t.status === "running" || t.hold);
 
-/** A task's move: its run asking its user, then a hold, then its last line. */
+/** Is there something to watch: the run's session was last seen with a
+ *  process, or its start has not been seen to arrive yet. Asleep, gone,
+ *  retired and not known are not — nothing works there until it is woken. */
+export function runIsLive(run: TaskView["run"]): boolean {
+  return !!run && (!hasSession(run) || ["working", "idle", "waiting"].includes(run.sight));
+}
+
+/** A task's move: its run waiting for its user, then a hold, then whether its
+ *  session is there to work, with its last line. */
 export function taskMember(project: string, t: TaskView): Member {
   const base = { kind: "task" as const, project, id: t.id, number: t.number, title: t.title, held: t.hold };
   const asked = askingWords(t.run?.asking ?? null);
   if (asked.length > 0) return { ...base, move: "yours", reason: `asks: ${asked[0].question}` };
+  // Claude Code's own "waiting" is a prompt at its user; a Codex thread's is
+  // something within its turn.
+  if (t.run?.sight === "waiting" && !t.run.codex) {
+    return { ...base, move: "yours", reason: `waits for you: ${t.run.waiting_for || "its session asks its user"}` };
+  }
   if (t.hold) return { ...base, move: "parked", reason: "held" };
+  const seen = t.run ? sightWords(t.run).label : "Not known";
   const line = t.run?.last_line ? firstLine(t.run.last_line) : "";
-  return { ...base, move: "watching", reason: line || `session ${t.run?.sight ?? "unknown"}` };
+  if (!runIsLive(t.run)) return { ...base, move: "parked", reason: line ? `${seen} · ${line}` : seen };
+  return { ...base, move: "watching", reason: line || seen };
+}
+
+/** The planner's groups as Relay lists them: a task marked running whose
+ *  session has no process is not in progress, so it stands apart. */
+export function taskGroups(tasks: TaskView[]): TaskGroup[] {
+  return tasksByStatus(tasks).flatMap((g) => {
+    if (g.status !== "running") return [g];
+    return [
+      { ...g, tasks: g.tasks.filter((t) => runIsLive(t.run)) },
+      { status: "asleep", heading: "Started, nothing running now", tasks: g.tasks.filter((t) => !runIsLive(t.run)) },
+    ].filter((part) => part.tasks.length > 0);
+  });
 }
 
 const memberKey = (m: Member) => (m.kind === "session" ? `s:${m.id}` : `t:${m.project}:${m.number}`);

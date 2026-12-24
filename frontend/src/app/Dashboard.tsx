@@ -11,6 +11,8 @@ import { useSearchParams } from "react-router-dom";
 import { useTauriQuery, useTauriMutation, errorMessage } from "../hooks/useInvoke";
 import { SessionTile } from "../components/SessionTile";
 import { needsYouBySession, type NeedsYou } from "../lib/attention";
+import { withoutDriversHalt } from "../lib/standing";
+import { useRelayDrivers } from "../hooks/useHostedInRelay";
 import { useNow } from "../hooks/useNow";
 import { useSessionHalts } from "../hooks/useSessionHalts";
 import { usePointerSwap } from "../hooks/usePointerSwap";
@@ -214,9 +216,11 @@ const QUICKVIEW_REFRESH_THROTTLE_MS = 2500;
 function SessionTileLoader({
   session,
   needs,
+  quiet = null,
 }: {
   session: SessionInfo;
   needs: NeedsYou | undefined;
+  quiet?: string | null;
 }) {
   const { data: phase = null } = useTauriQuery<string | null>(
     "get_session_phase",
@@ -227,6 +231,7 @@ function SessionTileLoader({
     <SessionTile
       session={session}
       needs={needs}
+      quiet={quiet}
       phase={phase}
       authorLabels={labels}
       authorHues={hues}
@@ -422,6 +427,10 @@ export function Dashboard() {
     () => needsYouBySession(pending, halts, now),
     [pending, halts, now],
   );
+
+  // Hosted inside Relay, a halt that is a Driver's move is not called the
+  // user's, as on every other Relay page; null in the classic UI.
+  const relayDrivers = useRelayDrivers();
 
   const [creating, setCreating] = useState(false);
   // Inline create-session error so a rejected mutation doesn't leave the dialog
@@ -1276,7 +1285,9 @@ export function Dashboard() {
             >
               <SessionTileLoader
                 session={s}
-                needs={needsBySession[s.id]}
+                {...(relayDrivers
+                  ? withoutDriversHalt(needsBySession[s.id], relayDrivers.has(s.id), now)
+                  : { needs: needsBySession[s.id] })}
               />
             </div>
           ))}

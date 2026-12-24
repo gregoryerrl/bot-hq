@@ -56,8 +56,10 @@ export interface NeedsYou {
    *  whose wake time has PASSED — the wake is held while the session is
    *  paused, stopped or behind a pending gate, and then it is the user's move
    *  (EYES Q1). `driver` is set when a Driver holds or directs the session:
-   *  Relay leaves the halt to it while it can be woken (`driverMoves`). */
-  halt: { reason: string; declaredBy: string; driver: HaltDriver | null } | null;
+   *  Relay leaves the halt to it while it can be woken (`driverMoves`).
+   *  `atRest`: the ring stopped by itself and nobody asked anything.
+   *  `overdue`: a temporary halt whose wake time has passed. */
+  halt: { reason: string; declaredBy: string; driver: HaltDriver | null; atRest?: true; overdue?: true } | null;
   /** Held at rest by its Driver (`app_control hold`): the Driver's move, not
    *  the user's. While the Driver cannot be woken it is a `halt` instead. */
   held: { reason: string } | null;
@@ -84,6 +86,7 @@ export function needsYouBySession(
     declared_by: string;
     reason: string;
     wake_at: string | null;
+    at_rest?: boolean;
     driver?: HaltDriver | null;
   }[],
   now: number,
@@ -102,7 +105,15 @@ export function needsYouBySession(
     const wake = h.wake_at ? parseUtcMs(h.wake_at) : Number.NaN;
     if (!Number.isNaN(wake) && wake > now) entry(h.session_id).wakesAt = h.wake_at;
     else if (h.driver?.held && driverMoves(h.driver)) entry(h.session_id).held = { reason: h.reason };
-    else entry(h.session_id).halt = { reason: h.reason, declaredBy: h.declared_by, driver: h.driver ?? null };
+    else {
+      entry(h.session_id).halt = {
+        reason: h.reason,
+        declaredBy: h.declared_by,
+        driver: h.driver ?? null,
+        ...(h.at_rest && { atRest: true as const }),
+        ...(h.wake_at && { overdue: true as const }),
+      };
+    }
   }
   return out;
 }

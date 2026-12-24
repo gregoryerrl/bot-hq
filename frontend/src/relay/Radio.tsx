@@ -16,8 +16,8 @@ import { Icon, Sprite } from "./Pixels";
 import { RadioChat } from "./RadioChat";
 import { RadioControl, RadioLog } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
-import { RELAY_BASE } from "./shellSetting";
-import { stationCards, stationSessions, stations, uncovered, wakesLater, type Station } from "./stations";
+import { RELAY_BASE, relaySessionPath } from "./shellSetting";
+import { stations, uncovered, wakesLater, type Station } from "./stations";
 import { memberPath } from "./Tile";
 import { readState, useDesk, useSessionProjects } from "./useRelayData";
 
@@ -25,6 +25,8 @@ type Pane = "chat" | "standing" | "cards" | "log" | "watches" | "control";
 const PANES: Pane[] = ["chat", "standing", "cards", "log", "watches", "control"];
 const MOVES: Move[] = ["yours", "watching", "parked"];
 const COUNT_LABEL: Record<Move, string> = { yours: "Yours", watching: "Watching", parked: "Parked" };
+
+const capitalized = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 const projectName = (p: string | null | undefined) =>
   typeof p === "string" ? p : p === null ? "No project" : "Reading its project…";
@@ -58,11 +60,14 @@ export function Radio() {
           sessions: desk.sessions,
           projectOf,
           halts: desk.halts,
+          needs: desk.needs,
+          cards: desk.cards,
           paused: (id) => activity[id] === "paused",
           items: desk.items,
           now,
         })
       : [];
+  const alone = state.state === "ready" ? uncovered(desk.items, list) : [];
   const station = list.find((s) => s.sessionId === tuned) ?? (requested ? undefined : list[0]);
   const tune = (id: string, to: Pane) => {
     setRequested(null);
@@ -128,12 +133,7 @@ export function Radio() {
             </div>
           </section>
         ))}
-        {state.state === "ready" &&
-          uncovered(desk.items, list).map((p) => (
-            <p key={p} className="rl-nodriver">
-              {p} · No Driver session open
-            </p>
-          ))}
+        {alone.length > 0 && <p className="rl-nodriver">No Driver session open for {alone.join(", ")}</p>}
       </div>
       {!station && requested && state.state === "ready" && (
         <p className="rl-alert" role="alert">
@@ -147,7 +147,6 @@ export function Radio() {
           pane={pane}
           onPane={setPane}
           items={desk.items}
-          cards={desk.cards}
           now={now}
         />
       )}
@@ -160,17 +159,15 @@ function Tuned({
   pane,
   onPane,
   items,
-  cards,
   now,
 }: {
   station: Station;
   pane: Pane;
   onPane: (p: Pane) => void;
   items: WorkItem[];
-  cards: Card[];
   now: number;
 }) {
-  const open = stationCards(cards, stationSessions(station, items));
+  const open = station.yours.cards;
   const tabs: [Pane, string][] = [
     ["chat", "Chat"],
     ["standing", "Standing"],
@@ -193,7 +190,7 @@ function Tuned({
         ))}
       </div>
       {pane === "chat" && <RadioChat station={station} />}
-      {pane === "standing" && <Standing station={station} items={items} cards={cards} now={now} />}
+      {pane === "standing" && <Standing station={station} items={items} now={now} />}
       {pane === "cards" && <Cards cards={open} />}
       {pane === "log" && <RadioLog station={station} />}
       {pane === "watches" && <RadioWatches station={station} />}
@@ -202,9 +199,10 @@ function Tuned({
   );
 }
 
-/** The tuned Driver's record — its Pause and its halt, as stored — and its
- *  project's work items by move. */
-function Standing({ station, items, cards, now }: { station: Station; items: WorkItem[]; cards: Card[]; now: number }) {
+/** The tuned Driver's record — its Pause and its halt, as stored — and what
+ *  its counts stand for: the open cards, then its project's work items by
+ *  move. */
+function Standing({ station, items, now }: { station: Station; items: WorkItem[]; now: number }) {
   const navigate = useNavigate();
   const { labels } = useParticipantLabels(station.sessionId);
   const paused = station.state === "paused";
@@ -214,14 +212,12 @@ function Standing({ station, items, cards, now }: { station: Station; items: Wor
     { enabled: paused },
   );
   const h = station.halt;
-  const open = (item: WorkItem) => {
-    const lead = item.members.find((m) => m.move === item.move) ?? item.members[0];
-    const card =
-      item.move === "yours"
-        ? cards.find((c) => item.members.some((m) => m.kind === "session" && m.id === c.session_id))
-        : undefined;
-    navigate(card ? `${RELAY_BASE}/queue?card=${encodeURIComponent(card.choice_id)}` : memberPath(lead));
-  };
+  const open = (item: WorkItem) => navigate(memberPath(item.members.find((m) => m.move === item.move) ?? item.members[0]));
+  const rowsOf = (m: Move) =>
+    m === "yours" ? station.yours.items : items.filter((i) => i.project === station.project && i.move === m);
+  // Without a named project no work items stand under the station; its own
+  // cards and halt still do.
+  const moves = typeof station.project === "string" ? MOVES : MOVES.slice(0, 1);
   return (
     <div className="rl-rscroll">
       {paused && (
@@ -235,9 +231,7 @@ function Standing({ station, items, cards, now }: { station: Station; items: Wor
           <h3>
             {wakesLater(h, now)
               ? `Temporary halt · ${wakesLabel(h.wake_at!, now)}`
-              : h.at_rest
-                ? "At rest"
-                : "Halted — your move"}
+              : station.haltWords && capitalized(station.haltWords)}
           </h3>
           <small>
             Declared by {haltAuthor(h.declared_by, (by) => authorLabel(by, labels)) || "a participant"} at {formatTimestamp(h.declared_at)}
@@ -246,42 +240,53 @@ function Standing({ station, items, cards, now }: { station: Station; items: Wor
           <p>{h.reason}</p>
         </section>
       )}
-      {typeof station.project !== "string" ? (
+      {moves.map((m) => (
+        <section key={m} aria-label={MOVE_LABEL[m]}>
+          <h3 className="rl-sect">
+            {MOVE_LABEL[m]} · {station.counts[m]}
+          </h3>
+          {station.counts[m] === 0 && <p className="rl-empty">Nothing here.</p>}
+          {m === "yours" && station.yours.ownHalt && (
+            <button type="button" className="rl-rcard" onClick={() => navigate(relaySessionPath(station.sessionId))}>
+              {station.title}
+              <span>{station.haltWords}</span>
+            </button>
+          )}
+          {m === "yours" && <CardRows cards={station.yours.cards} />}
+          {rowsOf(m).map((i) => (
+            <button key={i.key} type="button" className="rl-rcard" onClick={() => open(i)}>
+              {i.ref && <b>{refLabel(i.ref)} </b>}
+              {i.title}
+              <span>{i.reason}</span>
+            </button>
+          ))}
+        </section>
+      ))}
+      {typeof station.project !== "string" && (
         <p className="rl-empty">
           {station.project === null
             ? "This Driver's session has no project, so no work items stand under it."
             : "Reading its project…"}
         </p>
-      ) : (
-        MOVES.map((m) => {
-          const rows = items.filter((i) => i.project === station.project && i.move === m);
-          return (
-            <section key={m} aria-label={MOVE_LABEL[m]}>
-              <h3 className="rl-sect">
-                {MOVE_LABEL[m]} · {rows.length}
-              </h3>
-              {rows.length === 0 && <p className="rl-empty">Nothing here.</p>}
-              {rows.map((i) => (
-                <button key={i.key} type="button" className="rl-rcard" onClick={() => open(i)}>
-                  {i.ref && <b>{refLabel(i.ref)} </b>}
-                  {i.title}
-                  <span>{i.reason}</span>
-                </button>
-              ))}
-            </section>
-          );
-        })
       )}
     </div>
   );
 }
 
-/** The tuned Driver's project's open cards; each opens in the Queue. */
+/** The tuned Driver's open cards, its project's included; each opens in the Queue. */
 function Cards({ cards }: { cards: Card[] }) {
-  const navigate = useNavigate();
   return (
     <div className="rl-rscroll">
       {cards.length === 0 && <p className="rl-empty">No open cards.</p>}
+      <CardRows cards={cards} />
+    </div>
+  );
+}
+
+function CardRows({ cards }: { cards: Card[] }) {
+  const navigate = useNavigate();
+  return (
+    <>
       {cards.map((c) => (
         <button
           key={c.choice_id}
@@ -293,6 +298,6 @@ function Cards({ cards }: { cards: Card[] }) {
           {gateQuestion(c).split("\n")[0]}
         </button>
       ))}
-    </div>
+    </>
   );
 }

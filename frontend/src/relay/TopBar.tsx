@@ -1,4 +1,5 @@
 import { NavLink, useNavigate } from "react-router-dom";
+import { cardsWords } from "../lib/standing";
 import { Icon, Sprite } from "./Pixels";
 import { useQueue } from "./Queue";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
@@ -44,7 +45,11 @@ export function TopBar({
           <Icon name="queue" />
           Queue
           {reads.state === "ready" ? (
-            cards.length > 0 && <b aria-label={`${cards.length} open`}>{cards.length}</b>
+            cards.length > 0 && (
+              <b aria-label={cardsWords(cards.length)} title={cardsWords(cards.length)}>
+                {cards.length}
+              </b>
+            )
           ) : (
             <b aria-label={reads.state === "failed" ? "the queue could not be read" : "reading the queue"}>?</b>
           )}

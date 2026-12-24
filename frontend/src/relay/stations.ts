@@ -3,11 +3,12 @@
  * an open session that holds application control (`list_controller_sessions`),
  * named by its project (`get_session_project_info`). What a station says is
  * the session's record: its Pause, its halt as declared (a provider limit's
- * included, with its wake time), or its latest line. Its counts are the
- * Desk's moves over that project's work items.
+ * included, with its wake time), or its latest line. Its counts are its open
+ * cards and the Desk's moves over that project's work items.
  */
-import { wakesLabel } from "../lib/attention";
+import { wakesLabel, type NeedsYou } from "../lib/attention";
 import type { AgentMessage, ControllerSessionView, OpenSessionHalt, UserWordsView } from "../lib/bindings";
+import { haltStanding, haltWords, openCards } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 import type { Card } from "./cards";
 import type { Move, WorkItem } from "./model";
@@ -30,6 +31,9 @@ export interface Station {
   line: string;
   /** The halt the backend records for it, if any. */
   halt: OpenSessionHalt | null;
+  /** That halt as every Relay surface says it (`lib/standing.ts`). */
+  haltWords: string | null;
+  yours: StationYours;
   counts: Counts;
 }
 
@@ -39,30 +43,76 @@ const firstLine = (s: string) => s.split("\n").find((l) => l.trim())?.trim() ?? 
 export const wakesLater = (h: Pick<OpenSessionHalt, "wake_at">, now: number) =>
   !!h.wake_at && parseUtcMs(h.wake_at) > now;
 
-/** What a station says: a Pause first, then its halt (as declared, with its
- *  wake time while it is ahead, "at rest" when the ring stopped by itself),
- *  then its latest line. */
+/** `14:05`, or with its day when that is not today, on the user's clock. */
+function clockLabel(iso: string, now: number): string {
+  const t = new Date(parseUtcMs(iso));
+  const hm = `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
+  if (t.toDateString() === new Date(now).toDateString()) return hm;
+  return `${t.toLocaleString("en-US", { month: "short" })} ${t.getDate()} ${hm}`;
+}
+
+/** What a station says: its open cards first, then a Pause, then its halt (as
+ *  declared, with its wake time while it is ahead), then its latest line. A
+ *  Driver whose ring stopped by itself says since when it is at rest and what
+ *  was last said, never the ring's own words for stopping. */
 export function stationLine(
   halt: OpenSessionHalt | null,
   paused: boolean,
   lastMessage: string | null,
   now: number,
+  openCards = 0,
 ): { state: StationState; line: string } {
-  const halted = halt
-    ? wakesLater(halt, now)
+  const said = lastMessage ? firstLine(lastMessage) : "";
+  const cards = openCards > 0 ? `${openCards} open card${openCards === 1 ? "" : "s"}` : null;
+  const line = (...parts: (string | null)[]) => [cards, ...parts].filter(Boolean).join(" · ");
+  const waking = !!halt && wakesLater(halt, now);
+  const halted = !halt
+    ? null
+    : waking
       ? `Halted · ${wakesLabel(halt.wake_at!, now)} — ${firstLine(halt.reason)}`
-      : `${halt.at_rest ? "At rest" : "Halted"} — ${firstLine(halt.reason)}`
-    : null;
-  if (paused) return { state: "paused", line: halted ? `Paused · ${halted}` : "Paused" };
-  if (halt) return { state: wakesLater(halt, now) ? "waking" : halt.at_rest ? "resting" : "halted", line: halted! };
-  return { state: "open", line: (lastMessage && firstLine(lastMessage)) || "nothing said yet" };
+      : halt.at_rest
+        ? `At rest since ${clockLabel(halt.declared_at, now)}${said ? ` — ${said}` : ""}`
+        : `Halted — ${firstLine(halt.reason)}`;
+  if (paused) return { state: "paused", line: line("Paused", halted) };
+  if (halt) return { state: waking ? "waking" : halt.at_rest ? "resting" : "halted", line: line(halted) };
+  return { state: "open", line: line(said || (cards ? null : "nothing said yet")) };
 }
 
-/** The moves of a project's work items. A project not yet named counts nothing. */
-export function countsOf(items: WorkItem[], project: string | null | undefined): Counts {
-  const counts: Counts = { yours: 0, watching: 0, parked: 0 };
+/** What a station's "Yours" stands for: its open cards, its project's items
+ *  on the user's move that carry no card, and the Driver's own halt when that
+ *  is the user's move and has no card beside it. */
+export interface StationYours {
+  cards: Card[];
+  items: WorkItem[];
+  ownHalt: boolean;
+}
+
+export function stationYours(input: {
+  sessionId: string;
+  project: string | null | undefined;
+  needs: NeedsYou | undefined;
+  cards: Card[];
+  items: WorkItem[];
+}): StationYours {
+  const { sessionId, project, needs, items } = input;
+  const mine = typeof project === "string" ? items.filter((i) => i.project === project && i.move === "yours") : [];
+  return {
+    cards: stationCards(input.cards, stationSessions({ sessionId, project }, items)),
+    items: mine.filter((i) => i.cards === 0),
+    ownHalt: openCards(needs) === 0 && haltStanding(needs, true) === "yours",
+  };
+}
+
+/** A station's counts: its {@link stationYours}, and its project's other
+ *  items. Without a named project there are no items, only its own cards. */
+export function countsOf(yours: StationYours, items: WorkItem[], project: string | null | undefined): Counts {
+  const counts: Counts = {
+    yours: yours.cards.length + yours.items.length + (yours.ownHalt ? 1 : 0),
+    watching: 0,
+    parked: 0,
+  };
   if (typeof project !== "string") return counts;
-  for (const i of items) if (i.project === project) counts[i.move] += 1;
+  for (const i of items) if (i.project === project && i.move !== "yours") counts[i.move] += 1;
   return counts;
 }
 
@@ -73,11 +123,15 @@ export function stations(input: {
   sessions: { id: string; title: string; last_message: string | null }[];
   projectOf: Record<string, string | null | undefined>;
   halts: OpenSessionHalt[];
+  /** What waits, per session (`needsYouBySession`). */
+  needs: Record<string, NeedsYou>;
+  /** Every open card, in the queue's order. */
+  cards: Card[];
   paused: (sessionId: string) => boolean;
   items: WorkItem[];
   now: number;
 }): Station[] {
-  const { controllers, sessions, projectOf, halts, paused, items, now } = input;
+  const { controllers, sessions, projectOf, halts, needs, cards, paused, items, now } = input;
   const rank = (p: string | null | undefined) => (typeof p === "string" ? 0 : p === null ? 1 : 2);
   return controllers
     .flatMap((c): Station[] => {
@@ -87,15 +141,18 @@ export function stations(input: {
       if (!s) return [];
       const halt = halts.find((h) => h.session_id === c.session_id) ?? null;
       const project = projectOf[c.session_id];
+      const yours = stationYours({ sessionId: c.session_id, project, needs: needs[c.session_id], cards, items });
       return [
         {
           sessionId: c.session_id,
           title: s.title,
           project,
           slugs: c.slugs,
-          ...stationLine(halt, paused(c.session_id), s.last_message, now),
+          ...stationLine(halt, paused(c.session_id), s.last_message, now, yours.cards.length),
           halt,
-          counts: countsOf(items, project),
+          haltWords: haltWords(needs[c.session_id], true, now),
+          yours,
+          counts: countsOf(yours, items, project),
         },
       ];
     })
@@ -121,7 +178,7 @@ export function uncovered(items: WorkItem[], list: Station[]): string[] {
 
 /** The sessions a station answers for: itself, and the Desk sessions of its
  *  project once that project is named. */
-export function stationSessions(station: Station, items: WorkItem[]): Set<string> {
+export function stationSessions(station: Pick<Station, "sessionId" | "project">, items: WorkItem[]): Set<string> {
   const ids = new Set([station.sessionId]);
   if (typeof station.project !== "string") return ids;
   for (const i of items) {

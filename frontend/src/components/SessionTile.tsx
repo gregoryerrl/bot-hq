@@ -28,6 +28,9 @@ interface SessionTileProps {
    *  approval gates, a halt (the user, 2026-09-25). The tile only INDICATES;
    *  the user answers inside the session. */
   needs?: NeedsYou;
+  /** Inside Relay: a halt that is not the user's move, in words ("at rest",
+   *  "halted · its Driver's move") — shown muted. Never set in the classic UI. */
+  quiet?: string | null;
   /** Current IPAV phase (lowercase) from `get_session_phase`. Null when unknown. */
   phase?: string | null;
   /** Participant key → `ROLE · Model`, from the session's roster (rc3 D10).
@@ -44,6 +47,7 @@ const NO_LABELS: Record<string, string> = {};
 function SessionTileImpl({
   session,
   needs,
+  quiet = null,
   phase = null,
   authorLabels = NO_LABELS,
   authorHues,
@@ -186,6 +190,14 @@ function SessionTileImpl({
             data-testid="wakes-at"
           >
             {wakesLabel(needs.wakesAt)}
+          </div>
+        )}
+        {!needsInput && quiet && (
+          <div
+            className="mt-3 inline-flex items-center rounded border border-outline-variant px-2 py-1 font-label-caps text-label-caps text-on-surface-variant"
+            data-testid="quiet-halt"
+          >
+            {quiet}
           </div>
         )}
         {/* Its Driver keeps it at rest, and can act: not the user's move. */}

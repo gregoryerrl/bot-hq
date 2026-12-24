@@ -1,0 +1,120 @@
+/**
+ * Whose move an open session is, in one place: the Desk, the Driver radio,
+ * Agents, a session's state line and halt banner in Relay, and the hosted
+ * Sessions page all read it here, so two of them cannot say two things about
+ * one session. Pure, over the two reads every surface already shares (the
+ * tray and the halts, `needsYouBySession`).
+ *
+ * The classic pages outside Relay keep their own rule (`needsYou`): every
+ * halt that is not a hold is the user's there.
+ */
+import { needsYou, needsYouParts, wakesLabel, yourMoveWords, type NeedsYou } from "./attention";
+import { driverMoves } from "./heldBy";
+
+/**
+ * What a session's halt asks, and of whom:
+ *
+ * - `yours` — it waits for the user;
+ * - `driver` — a Driver directs the session and can be woken (#248);
+ * - `held` — its Driver holds it at rest and can be woken;
+ * - `resting` — a Driver's own ring stopped by itself and asked nothing;
+ * - `waking` — a temporary halt still ahead of its wake time;
+ * - `none` — no halt.
+ */
+export type HaltStanding = "yours" | "driver" | "held" | "resting" | "waking" | "none";
+
+/** `isDriver`: the session itself holds application control. */
+export function haltStanding(n: NeedsYou | undefined, isDriver: boolean): HaltStanding {
+  if (!n) return "none";
+  if (n.wakesAt) return "waking";
+  if (n.held) return "held";
+  if (!n.halt) return "none";
+  if (n.halt.atRest && isDriver) return "resting";
+  return driverMoves(n.halt.driver) ? "driver" : "yours";
+}
+
+/** A session's open cards: its gates and its questions. */
+export const openCards = (n: NeedsYou | undefined): number => (n ? n.approvals + n.questions : 0);
+
+/** Is it the user's move: an open card, wherever it is, or a halt that is
+ *  theirs. A Pause does not take the move away. */
+export const usersMove = (n: NeedsYou | undefined, isDriver: boolean): boolean =>
+  openCards(n) > 0 || haltStanding(n, isDriver) === "yours";
+
+/** The halt in words; `null` without one. `now` is epoch ms. */
+export function haltWords(n: NeedsYou | undefined, isDriver: boolean, now: number): string | null {
+  const overdue = n?.halt?.overdue ? " (its wake time has passed)" : "";
+  switch (haltStanding(n, isDriver)) {
+    case "yours":
+      return yourMoveWords(n!.halt!.driver) + overdue;
+    case "driver":
+      return `halted · its Driver's move${overdue}`;
+    case "held":
+      return "held at rest by its Driver";
+    case "resting":
+      return "at rest";
+    case "waking":
+      return `halted · ${wakesLabel(n!.wakesAt!, now)}`;
+    case "none":
+      return null;
+  }
+}
+
+/** Everything a session waits on, in words: its cards by kind, then its halt.
+ *  Beside a card, a halt that is not the user's is only named: "its Driver's
+ *  move" next to "1 question" would say two things at once. */
+export function standingWords(n: NeedsYou | undefined, isDriver: boolean, now: number): string {
+  if (!n) return "";
+  const cards = needsYouParts({ ...n, halt: null });
+  const beside = { driver: "halted", held: "held at rest" } as Record<HaltStanding, string | undefined>;
+  const halt = (cards.length > 0 && beside[haltStanding(n, isDriver)]) || haltWords(n, isDriver, now);
+  return [...cards, ...(halt ? [halt] : [])].join(" · ");
+}
+
+/** A session's needs as the classic tile takes them, with a halt that is not
+ *  the user's move taken out and said apart (`quiet`): what the hosted
+ *  Sessions page draws inside Relay. */
+export function withoutDriversHalt(
+  n: NeedsYou | undefined,
+  isDriver: boolean,
+  now: number,
+): { needs: NeedsYou | undefined; quiet: string | null } {
+  const standing = haltStanding(n, isDriver);
+  if (standing !== "driver" && standing !== "resting") return { needs: n, quiet: null };
+  const needs = { ...n!, halt: null };
+  return { needs, quiet: needsYou(needs) ? null : haltWords(n, isDriver, now) };
+}
+
+/** What waits on the user, counted by what it takes: cards to answer, sessions
+ *  whose halt alone is theirs, planner tasks that ask. */
+export interface Waiting {
+  cards: number;
+  halted: number;
+  asking: number;
+}
+
+/** Every open session's part of the count. `cards` is the queue's own number. */
+export function waitingOf(
+  bySession: Record<string, NeedsYou>,
+  drivers: ReadonlySet<string>,
+  cards: number,
+  asking: number,
+): Waiting {
+  const halted = Object.entries(bySession).filter(
+    ([id, n]) => openCards(n) === 0 && haltStanding(n, drivers.has(id)) === "yours",
+  ).length;
+  return { cards, halted, asking };
+}
+
+/** `1 card to answer`: the one way the queue's number is said. */
+export const cardsWords = (n: number): string => `${n} card${n === 1 ? "" : "s"} to answer`;
+
+/** `1 card to answer · 10 halted · 1 task asks`, or that nothing waits. */
+export function waitingWords(w: Waiting): string {
+  const parts = [
+    ...(w.cards > 0 ? [cardsWords(w.cards)] : []),
+    ...(w.halted > 0 ? [`${w.halted} halted`] : []),
+    ...(w.asking > 0 ? [w.asking === 1 ? "1 task asks" : `${w.asking} tasks ask`] : []),
+  ];
+  return parts.length > 0 ? parts.join(" · ") : "Nothing waits on you";
+}

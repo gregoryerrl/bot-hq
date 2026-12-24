@@ -131,8 +131,9 @@ describe("Agents", () => {
     renderAgents();
     const held = within(await main().findByRole("region", { name: "Its Driver's move" }));
     expect(held.getByText("review the cache")).toBeInTheDocument();
-    expect(held.getByText("halted")).toBeInTheDocument();
-    expect(main().queryByRole("region", { name: "Awaiting you" })).toBeNull();
+    expect(held.getByText("halted · its Driver's move")).toBeInTheDocument();
+    expect(await main().findByText("Nothing waits on you")).toBeInTheDocument();
+    expect(main().queryByRole("region", { name: "Your move" })).toBeNull();
   });
 
   it("keeps a halted session with an open card under the user's move", async () => {
@@ -141,15 +142,17 @@ describe("Agents", () => {
       { id: 1, session_id: "s-halt", choice_id: "c", agent: "hands", kind: "choice", prompt: "p", options: ["A"], status: "pending", asked_at: "2026-12-21T10:00:00Z" },
     ];
     renderAgents();
-    const mine = within(await main().findByRole("region", { name: "Awaiting you" }));
-    expect(mine.getByText("halted, with an open card")).toBeInTheDocument();
+    const mine = within(await main().findByRole("region", { name: "Your move" }));
+    expect(mine.getByText("1 question · halted")).toBeInTheDocument();
+    // The Desk's and the Queue's words.
+    expect(await main().findByText("1 card to answer")).toBeInTheDocument();
   });
 
   it("lists every open session under its state, the Driver marked", async () => {
     renderAgents();
     const group = async (name: string) => within(await main().findByRole("region", { name }));
-    expect((await group("Awaiting you")).getByText("review the cache")).toBeInTheDocument();
-    expect((await group("Awaiting you")).getByText("halted — your move")).toBeInTheDocument();
+    expect((await group("Your move")).getByText("review the cache")).toBeInTheDocument();
+    expect((await group("Your move")).getByText("halted — your move")).toBeInTheDocument();
     expect((await group("Busy")).getByText("fix the parser")).toBeInTheDocument();
     expect((await group("Paused")).getByText("at rest")).toBeInTheDocument();
     expect((await group("Dormant")).getByText("a dormant one")).toBeInTheDocument();

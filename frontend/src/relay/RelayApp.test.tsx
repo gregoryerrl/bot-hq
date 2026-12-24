@@ -6,7 +6,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import RelayApp from "./RelayApp";
 import { useTicker } from "./tickerFeed";
-import { needsHeadline } from "./Vista";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -86,13 +85,7 @@ function renderRelay(path = "/relay") {
 }
 
 describe("the headline", () => {
-  it("says how many work items are the user's move", () => {
-    expect(needsHeadline(0)).toBe("No items blocked on you");
-    expect(needsHeadline(1)).toBe("1 item needs you");
-    expect(needsHeadline(3)).toBe("3 items need you");
-  });
-
-  it("counts from the tray and the halts as the classic bell does", async () => {
+  it("counts from the tray and the halts, each by what it takes", async () => {
     openSessions = ["s-a", "s-b", "s-c", "s-d"].map((id) => ({ id, title: `session ${id}` }));
     const future = new Date(Date.now() + 3_600_000).toISOString();
     pending = [tray("s-a", "approval"), tray("s-a", "choice"), tray("s-b", "choice")];
@@ -102,7 +95,7 @@ describe("the headline", () => {
       { session_id: "s-d", declared_by: "hands", reason: "CI", declared_at: "2026-12-21T10:00:00Z", wake_at: future },
     ];
     renderRelay();
-    expect(await screen.findByRole("heading", { name: "3 items need you" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "3 cards to answer · 1 halted" })).toBeInTheDocument();
   });
 });
 
@@ -111,7 +104,7 @@ describe("the frame", () => {
     renderRelay();
     expect(await screen.findByText("No events since Relay opened")).toBeInTheDocument();
     await waitFor(() => expect(handlers.has("session:closed")).toBe(true));
-    await screen.findByRole("heading", { name: "No items blocked on you" });
+    await screen.findByRole("heading", { name: "Nothing waits on you" });
     // As in the app: the session leaves the open list, and the list refreshes.
     openSessions = [];
     act(() => handlers.get("session:closed")!({ session_id: "s-one" }));
@@ -189,7 +182,7 @@ describe("Relay's Settings page", () => {
 describe("the page scroller", () => {
   it("starts a page at its top, and stays put when only the address's query changes", async () => {
     const router = renderRelay();
-    await screen.findByRole("heading", { name: "No items blocked on you" });
+    await screen.findByRole("heading", { name: "Nothing waits on you" });
     const scroller = document.querySelector(".rl-center > .rl-scroll")!;
     scroller.scrollTop = 300;
     fireEvent.click(screen.getByRole("link", { name: /^Agents/ }));
@@ -206,7 +199,7 @@ describe("the keyboard", () => {
 
   it("goes to the Queue and the Desk with Q and H, and not while typing", async () => {
     const router = renderRelay();
-    await screen.findByRole("heading", { name: "No items blocked on you" });
+    await screen.findByRole("heading", { name: "Nothing waits on you" });
     key("q");
     await waitFor(() => expect(router.state.location.pathname).toBe("/relay/queue"));
     key("h");
@@ -223,7 +216,7 @@ describe("the keyboard", () => {
 
   it("opens the map with ? and closes it with Esc", async () => {
     renderRelay();
-    await screen.findByRole("heading", { name: "No items blocked on you" });
+    await screen.findByRole("heading", { name: "Nothing waits on you" });
     key("?");
     const map = await screen.findByRole("dialog", { name: "Keyboard map" });
     expect(map).toHaveTextContent("Ctrl+Shift+K");

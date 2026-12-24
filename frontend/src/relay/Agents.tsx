@@ -1,15 +1,25 @@
 import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
-import { wakesLabel } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
-import { sightWords, statusWord, tasksByStatus } from "../lib/nativeTasks";
+import { sightWords } from "../lib/nativeTasks";
+import { waitingOf, waitingWords } from "../lib/standing";
 import { useActivityStore } from "../stores/activity";
 import { useHealthStore } from "../stores/health";
 import type { SessionRuntime } from "../stores/runtime";
 import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
+import { queueOrder } from "./cards";
+import { taskGroups } from "./model";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
-import { readState, useBatchRefresh, useControllers, useNativeBoards, useNeeds } from "./useRelayData";
+import {
+  askingIn,
+  readState,
+  taskMembers,
+  useBatchRefresh,
+  useControllers,
+  useNativeBoards,
+  useNeeds,
+} from "./useRelayData";
 
 /** How often Relay re-reads the runtime snapshot besides on every live
  *  activity or health event: a runtime that stops, or an event that was
@@ -54,24 +64,28 @@ export function Agents() {
       ? agentGroups({
           sessions: sessionRead.data ?? [],
           runtime: runtimeRead.data ?? [],
-          halts: needs.halts,
+          needs: needs.bySession,
           now: needs.now,
           drivers,
-          cards: (id) => {
-            const n = needs.bySession[id];
-            return !!n && n.approvals + n.questions > 0;
-          },
-          wakes: (iso) => wakesLabel(iso, needs.now),
         })
       : [];
   const boards = native.boards
-    .map((b) => ({ project: b.project.project, groups: tasksByStatus(b.tasks.filter((t) => !t.archived_at)) }))
+    .map((b) => ({ project: b.project.project, groups: taskGroups(b.tasks.filter((t) => !t.archived_at)) }))
     .filter((b) => b.groups.length > 0);
+  const waiting = waitingOf(
+    needs.bySession,
+    drivers,
+    queueOrder(needs.pending).length,
+    askingIn(taskMembers(native.boards)),
+  );
 
   return (
     <div className="rl-agents">
       <section aria-labelledby="rl-agents-sessions">
         <h2 id="rl-agents-sessions">Sessions</h2>
+        {sessionReads.state === "ready" && taskReads.state === "ready" && (
+          <p className="rl-note">{waitingWords(waiting)}</p>
+        )}
         {sessionReads.state === "failed" && (
           <p role="alert" className="rl-alert">
             Could not read {sessionReads.what.join(", ")}; no state is shown from a missing read.
@@ -123,7 +137,6 @@ export function Agents() {
                         <Link to={taskPath(b.project, t)} className="rl-arow" data-rl-item>
                           <span className="rl-anum">#{t.number}</span>
                           <span className="rl-atitle">{t.title}</span>
-                          <span className="rl-achip">{statusWord(t.status).label}</span>
                           {t.hold && <span className="rl-achip">Held</span>}
                           {sight && (
                             <span className="rl-anote">

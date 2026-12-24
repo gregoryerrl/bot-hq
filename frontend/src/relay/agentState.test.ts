@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { needsYouBySession } from "../lib/attention";
 import type { HaltDriver, SessionInfo } from "../lib/bindings";
 import type { SessionRuntime } from "../stores/runtime";
 import { agentGroups, agentRow, type AgentInputs } from "./agentState";
@@ -18,14 +19,19 @@ const live = (session_id: string, activity: string, extra: Partial<SessionRuntim
   ...extra,
 });
 const NOW = Date.parse("2026-12-21T12:00:00Z");
-const inputs = (over: Partial<AgentInputs> = {}): AgentInputs => ({
+/** The page's inputs, the needs read as the page reads them: from the halts
+ *  and from the sessions that have one open question (`asked`). */
+type Over = Partial<Omit<AgentInputs, "needs">> & { halts?: ReturnType<typeof halt>[]; asked?: string[] };
+const inputs = ({ halts = [], asked = [], ...over }: Over = {}): AgentInputs => ({
   sessions: [],
   runtime: [],
-  halts: [],
+  needs: needsYouBySession(
+    asked.map((session_id) => ({ session_id, kind: "choice", options: ["x", "y"] })),
+    halts,
+    NOW,
+  ),
   drivers: new Set(),
-  cards: () => false,
   now: NOW,
-  wakes: (iso) => `wakes ${iso.slice(11, 16)}`,
   ...over,
 });
 const halt = (session_id: string, wake_at: string | null = null) => ({
@@ -59,44 +65,63 @@ describe("agentRow", () => {
     expect(agentRow(session("a"), inputs({ runtime: [live("a", "cancelling")] })).note).toBe("its turn is being cancelled");
   });
 
-  it("awaits the user on an ordinary halt and keeps a temporary halt ahead idle with its wake time", () => {
+  it("is the user's move on an ordinary halt, and keeps a temporary halt ahead idle with its wake time", () => {
     const s = session("a");
-    expect(agentRow(s, inputs({ runtime: [live("a", "idle")], halts: [halt("a")] }))).toMatchObject({ state: "awaiting", note: "halted — your move" });
-    expect(agentRow(s, inputs({ runtime: [live("a", "awaiting_user")], halts: [halt("a", LATER)] }))).toMatchObject({
+    expect(agentRow(s, inputs({ runtime: [live("a", "idle")], halts: [halt("a")] }))).toMatchObject({ state: "yours", note: "halted — your move" });
+    const ahead = agentRow(s, inputs({ runtime: [live("a", "awaiting_user")], halts: [halt("a", LATER)] }));
+    expect(ahead.state).toBe("idle");
+    expect(ahead.note).toMatch(/^halted · wakes /);
+    // Nothing on record to answer: said, and not counted as the user's move.
+    expect(agentRow(s, inputs({ runtime: [live("a", "awaiting_user")] }))).toMatchObject({
       state: "idle",
-      note: "halted · wakes 12:30",
+      note: "it says it awaits you, with no card or halt on record",
     });
-    expect(agentRow(s, inputs({ runtime: [live("a", "awaiting_user")] })).state).toBe("awaiting");
   });
 
-  it("awaits the user on a live temporary halt whose wake time has passed", () => {
+  it("is the user's move on a live temporary halt whose wake time has passed", () => {
     expect(agentRow(session("a"), inputs({ runtime: [live("a", "idle")], halts: [halt("a", EARLIER)] }))).toMatchObject({
-      state: "awaiting",
+      state: "yours",
       note: "halted — your move (its wake time has passed)",
     });
   });
 
-  it("keeps a dormant session's recorded halt: ordinary and overdue await the user, one ahead keeps its wake time", () => {
+  it("keeps a dormant session's recorded halt: ordinary and overdue are the user's, one ahead keeps its wake time", () => {
     const s = session("a");
-    expect(agentRow(s, inputs({ halts: [halt("a")] }))).toMatchObject({ state: "awaiting", note: "halted — your move; no runtime" });
+    expect(agentRow(s, inputs({ halts: [halt("a")] }))).toMatchObject({ state: "yours", note: "halted — your move; no runtime" });
     expect(agentRow(s, inputs({ halts: [halt("a", EARLIER)] }))).toMatchObject({
-      state: "awaiting",
+      state: "yours",
       note: "halted — your move (its wake time has passed); no runtime",
     });
-    expect(agentRow(s, inputs({ halts: [halt("a", LATER)] }))).toMatchObject({ state: "dormant", note: "halted · wakes 12:30; no runtime" });
+    const ahead = agentRow(s, inputs({ halts: [halt("a", LATER)] }));
+    expect(ahead.state).toBe("dormant");
+    expect(ahead.note).toMatch(/^halted · wakes .+; no runtime$/);
+  });
+
+  it("keeps the user's move first whatever the runtime does, and says that beside it", () => {
+    const s = session("a");
+    const mine = (row: SessionRuntime, over: Over) => agentRow(s, inputs({ runtime: [row], ...over }));
+    expect(mine(live("a", "busy"), { asked: ["a"] })).toMatchObject({ state: "yours", note: "1 question; a turn is running" });
+    expect(mine(live("a", "paused"), { asked: ["a"] })).toMatchObject({ state: "yours", note: "1 question; paused" });
+    expect(mine(live("a", "idle", { slot0_health: "dead" }), { halts: [halt("a")] })).toMatchObject({
+      state: "yours",
+      note: "halted — your move; a participant's runtime is dead",
+    });
   });
 
   it("leaves a plain halt with no open card to its Driver, and a card to the user", () => {
     const s = session("a");
     const driver = { session_id: "d", held: false, cannot_be_woken: null as string | null };
-    const row = (over: Partial<typeof driver>, input: Partial<AgentInputs> = {}, wake: string | null = null) =>
+    const row = (over: Partial<typeof driver>, input: Over = {}, wake: string | null = null) =>
       agentRow(s, inputs({ runtime: [live("a", "awaiting_user")], halts: [{ ...halt("a", wake), driver: { ...driver, ...over } }], ...input }));
-    expect(row({})).toMatchObject({ state: "held", note: "halted" });
-    expect(row({ held: true })).toMatchObject({ state: "held", note: "held at rest" });
-    expect(row({}, { runtime: [] }, EARLIER)).toMatchObject({ state: "held", note: "halted (its wake time has passed); no runtime" });
-    expect(row({}, { cards: () => true })).toMatchObject({ state: "awaiting", note: "halted, with an open card" });
+    expect(row({})).toMatchObject({ state: "held", note: "halted · its Driver's move" });
+    expect(row({ held: true })).toMatchObject({ state: "held", note: "held at rest by its Driver" });
+    expect(row({}, { runtime: [] }, EARLIER)).toMatchObject({
+      state: "held",
+      note: "halted · its Driver's move (its wake time has passed); no runtime",
+    });
+    expect(row({}, { asked: ["a"] })).toMatchObject({ state: "yours", note: "1 question · halted" });
     expect(row({ held: true, cannot_be_woken: "paused" })).toMatchObject({
-      state: "awaiting",
+      state: "yours",
       note: "held at rest — its Driver cannot be woken: paused",
     });
   });
@@ -107,13 +132,13 @@ describe("agentRow", () => {
     const running = [live("a", "awaiting_user")];
     expect(agentRow(s, inputs({ ...rest, runtime: running }))).toMatchObject({ state: "idle", note: "at rest" });
     expect(agentRow(s, inputs(rest))).toMatchObject({ state: "dormant", note: "at rest; no runtime" });
-    expect(agentRow(s, inputs({ ...rest, runtime: running, cards: () => true }))).toMatchObject({
-      state: "awaiting",
-      note: "at rest, with an open card",
+    expect(agentRow(s, inputs({ ...rest, runtime: running, asked: ["a"] }))).toMatchObject({
+      state: "yours",
+      note: "1 question · at rest",
     });
     // Without a Driver's grant, and with no Driver directing it, the stop is the user's.
     expect(agentRow(s, inputs({ ...rest, drivers: new Set(), runtime: running }))).toMatchObject({
-      state: "awaiting",
+      state: "yours",
       note: "halted — your move",
     });
   });

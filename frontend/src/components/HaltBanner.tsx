@@ -3,6 +3,7 @@ import { clampOverflows, useMeasuredClampOverflow } from "../hooks/useClampOverf
 import type { HaltDriver } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { haltAuthor, heldBy } from "../lib/heldBy";
+import type { HaltStanding } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 import { authorColorClass } from "./authorColor";
 import { PauseIcon } from "./icons";
@@ -173,10 +174,14 @@ export type SessionHalt = {
 };
 
 /** What the header says of a halt with no countdown. */
-function haltHeader(driver: HaltDriver | null | undefined, driversMove: boolean): [title: string, words: string] {
+function haltHeader(
+  driver: HaltDriver | null | undefined,
+  standing: HaltStanding | undefined,
+): [title: string, words: string] {
   const stuck = driver?.cannot_be_woken ? `its Driver cannot be woken: ${driver.cannot_be_woken}` : null;
   if (driver?.held) return ["HELD AT REST", stuck ?? "by its Driver"];
-  if (driversMove) return ["HALT", "its Driver's move"];
+  if (standing === "driver") return ["HALT", "its Driver's move"];
+  if (standing === "resting") return ["AT REST", "nothing is asked of you"];
   return ["HALT", stuck ? `the session is waiting on you — ${stuck}` : "the session is waiting on you"];
 }
 
@@ -211,13 +216,14 @@ export function HaltBanner({
   label,
   hues,
   onOpenTray,
-  driversMove = false,
+  standing,
 }: {
   /** The session's halt slot, from `get_session_halt`. Null = not halted. */
   halt?: SessionHalt | null;
-  /** Relay: a participant's halt in a session a Driver directs is that
-   *  Driver's move. The classic page leaves it the user's. */
-  driversMove?: boolean;
+  /** Relay: whose move the halt is (`lib/standing.ts`) — a participant's halt
+   *  in a session a Driver directs is that Driver's, and a Driver at rest asks
+   *  nothing. The classic page passes none and leaves every halt the user's. */
+  standing?: HaltStanding;
   /** Every tray row for this session — read ONLY for the questions pointer.
    *  Halts are not rows (rc3 D35); approvals belong to the gate. */
   rows: readonly TrayRow[];
@@ -292,7 +298,7 @@ export function HaltBanner({
   // From here down the session is HALTED — the one state that genuinely
   // waits on the user, and the only surface allowed to say so. A hold waits
   // on the Driver that set it instead, and says that.
-  const [title, words] = haltHeader(activeHalt.driver, driversMove);
+  const [title, words] = haltHeader(activeHalt.driver, standing);
   const author = haltAuthor(activeHalt.declared_by, label);
   return (
     <div

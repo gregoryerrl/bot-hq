@@ -140,7 +140,7 @@ export function Queue() {
       ) : (
         <div className="rl-inbox">
           <nav className="rl-inlist" aria-label="Open cards">
-            {cards.length === 0 && <p className="rl-empty">Nothing waits on you.</p>}
+            {cards.length === 0 && <p className="rl-empty">No card to answer.</p>}
             {cards.map((c) => (
               <button
                 key={c.choice_id}
@@ -178,7 +178,7 @@ export function Queue() {
               </div>
             ) : (
               <div className="rl-after">
-                <strong>Nothing waits on you.</strong>
+                <strong>No card to answer.</strong>
               </div>
             )}
           </div>

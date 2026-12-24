@@ -1,0 +1,121 @@
+import { describe, expect, it } from "vitest";
+import { needsYouBySession, type NeedsYou } from "./attention";
+import type { HaltDriver } from "./bindings";
+import {
+  cardsWords,
+  haltStanding,
+  haltWords,
+  standingWords,
+  usersMove,
+  waitingOf,
+  waitingWords,
+  withoutDriversHalt,
+} from "./standing";
+
+const NOW = Date.parse("2026-12-21T12:00:00Z");
+const DRIVER: HaltDriver = { session_id: "d", held: false, cannot_be_woken: null };
+const halt = (over: Partial<Parameters<typeof needsYouBySession>[1][number]> = {}) => ({
+  session_id: "a",
+  declared_by: "hands",
+  reason: "r",
+  wake_at: null,
+  at_rest: false,
+  driver: null as HaltDriver | null,
+  ...over,
+});
+/** One session's needs from the two reads, as every surface gets them. */
+const needs = (h: ReturnType<typeof halt> | null, questions = 0): NeedsYou | undefined =>
+  needsYouBySession(
+    Array.from({ length: questions }, () => ({ session_id: "a", kind: "choice", options: ["x", "y"] })),
+    h ? [h] : [],
+    NOW,
+  )["a"];
+
+describe("whose move a session is", () => {
+  const cases: [string, NeedsYou | undefined, boolean, ReturnType<typeof haltStanding>, string | null, boolean][] = [
+    ["nothing recorded", needs(null), false, "none", null, false],
+    ["a plain halt", needs(halt()), false, "yours", "halted — your move", true],
+    ["a halt under a Driver", needs(halt({ driver: DRIVER })), false, "driver", "halted · its Driver's move", false],
+    ["a hold", needs(halt({ driver: { ...DRIVER, held: true } })), false, "held", "held at rest by its Driver", false],
+    [
+      "a hold whose Driver cannot be woken",
+      needs(halt({ driver: { ...DRIVER, held: true, cannot_be_woken: "paused" } })),
+      false,
+      "yours",
+      "held at rest — its Driver cannot be woken: paused",
+      true,
+    ],
+    ["a Driver whose ring stopped by itself", needs(halt({ at_rest: true })), true, "resting", "at rest", false],
+    ["the same stop in a session no Driver directs", needs(halt({ at_rest: true })), false, "yours", "halted — your move", true],
+    ["a Driver's declared halt", needs(halt()), true, "yours", "halted — your move", true],
+    [
+      "a wake time that has passed",
+      needs(halt({ wake_at: "2026-12-21T11:30:00Z" })),
+      false,
+      "yours",
+      "halted — your move (its wake time has passed)",
+      true,
+    ],
+  ];
+  it.each(cases)("reads %s", (_, n, isDriver, standing, words, yours) => {
+    expect(haltStanding(n, isDriver)).toBe(standing);
+    expect(haltWords(n, isDriver, NOW)).toBe(words);
+    expect(usersMove(n, isDriver)).toBe(yours);
+  });
+
+  it("leaves a temporary halt ahead of its wake to the clock", () => {
+    const n = needs(halt({ wake_at: "2026-12-21T12:30:00Z" }));
+    expect(haltStanding(n, false)).toBe("waking");
+    expect(haltWords(n, false, NOW)).toMatch(/^halted · wakes /);
+    expect(usersMove(n, false)).toBe(false);
+  });
+
+  it("is the user's for a card wherever it is, and only names a halt beside it that is not theirs", () => {
+    const driven = needs(halt({ driver: DRIVER }), 1);
+    expect(usersMove(driven, false)).toBe(true);
+    expect(standingWords(driven, false, NOW)).toBe("1 question · halted");
+    expect(standingWords(needs(halt({ driver: { ...DRIVER, held: true } }), 2), false, NOW)).toBe("2 questions · held at rest");
+    expect(standingWords(needs(halt({ at_rest: true }), 1), true, NOW)).toBe("1 question · at rest");
+    expect(standingWords(needs(halt(), 1), false, NOW)).toBe("1 question · halted — your move");
+    expect(standingWords(undefined, false, NOW)).toBe("");
+  });
+});
+
+describe("the hosted tile's needs", () => {
+  it("lose a halt that is not the user's, said apart, and keep everything else as it is", () => {
+    const driven = needs(halt({ driver: DRIVER }));
+    expect(withoutDriversHalt(driven, false, NOW)).toEqual({ needs: { ...driven, halt: null }, quiet: "halted · its Driver's move" });
+    expect(withoutDriversHalt(needs(halt({ at_rest: true })), true, NOW).quiet).toBe("at rest");
+    // A card beside it is what the tile says.
+    expect(withoutDriversHalt(needs(halt({ driver: DRIVER }), 1), false, NOW)).toMatchObject({ needs: { questions: 1, halt: null }, quiet: null });
+    const mine = needs(halt());
+    expect(withoutDriversHalt(mine, false, NOW)).toEqual({ needs: mine, quiet: null });
+    expect(withoutDriversHalt(undefined, false, NOW)).toEqual({ needs: undefined, quiet: null });
+  });
+});
+
+describe("the count of what waits", () => {
+  it("counts cards, halts that are the user's and have no card, and tasks that ask", () => {
+    const bySession = needsYouBySession(
+      [{ session_id: "a", kind: "choice", options: ["x", "y"] }],
+      [
+        halt(), // has the card: counted once, as the card
+        halt({ session_id: "b" }),
+        halt({ session_id: "c", driver: DRIVER }),
+        halt({ session_id: "d", at_rest: true }),
+        halt({ session_id: "e", wake_at: "2026-12-21T12:30:00Z" }),
+      ],
+      NOW,
+    );
+    const w = waitingOf(bySession, new Set(["d"]), 1, 2);
+    expect(w).toEqual({ cards: 1, halted: 1, asking: 2 });
+    expect(waitingWords(w)).toBe("1 card to answer · 1 halted · 2 tasks ask");
+  });
+
+  it("says each count's own noun, and that nothing waits", () => {
+    expect(cardsWords(1)).toBe("1 card to answer");
+    expect(cardsWords(3)).toBe("3 cards to answer");
+    expect(waitingWords({ cards: 0, halted: 10, asking: 1 })).toBe("10 halted · 1 task asks");
+    expect(waitingWords({ cards: 0, halted: 0, asking: 0 })).toBe("Nothing waits on you");
+  });
+});

@@ -11,6 +11,7 @@ import {
   remapRowsToAccount,
 } from "./Dashboard";
 import { invoke } from "@tauri-apps/api/core";
+import { HostedInRelay } from "../hooks/useHostedInRelay";
 import type { AccountMark, ClaudeOverrides, ModelView, RoleView } from "../lib/bindings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -90,12 +91,14 @@ function mockBackend(
   });
 }
 
-function renderDashboard() {
+function renderDashboard({ inRelay = false } = {}) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter>
-        <Dashboard />
+        <HostedInRelay.Provider value={inRelay}>
+          <Dashboard />
+        </HostedInRelay.Provider>
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -1092,6 +1095,67 @@ describe("Dashboard tiles — drag to SWAP (ideas.md 2026-08-24, tray c38a216b)"
       expect(within(first).getByTestId("needs-you")).toHaveTextContent("approval waiting"),
     );
     expect(within(second).getByTestId("needs-you")).toHaveTextContent("halted — your move");
+  });
+
+  // Relay calls a halt its Driver's move or a Driver at rest on every page; the
+  // Sessions page it hosts must not call the same session "your move". The
+  // classic window keeps its own words and does not even read who drives.
+  function haltedSessions() {
+    const halt = (session_id: string, more: object) => ({
+      session_id,
+      declared_by: "hands",
+      reason: "Slice built",
+      declared_at: "2026-09-15T04:18:58Z",
+      wake_at: null,
+      ...more,
+    });
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "list_sessions":
+          return [session("s-1", "Built"), session("s-2", "The Driver"), session("s-3", "Mine")];
+        case "list_session_halts":
+          return [
+            halt("s-1", { driver: { session_id: "s-2", cannot_be_woken: null } }),
+            halt("s-2", { at_rest: true }),
+            halt("s-3", {}),
+          ];
+        case "list_controller_sessions":
+          return [{ session_id: "s-2" }];
+        case "list_pending_tray":
+        case "list_session_participants":
+        case "list_projects":
+        case "list_models":
+        case "list_roles":
+          return [];
+        case "get_claude_overrides":
+          return {};
+        case "claude_config_read":
+          return { core_knobs: [] };
+        default:
+          return null;
+      }
+    });
+  }
+
+  it("hosted in Relay, a card says a halt is its Driver's move or a Driver at rest", async () => {
+    haltedSessions();
+    renderDashboard({ inRelay: true });
+    const tile = (id: string) => within(screen.getByTestId(`tile-wrap-${id}`));
+    await screen.findByTestId("tile-wrap-s-1");
+    await waitFor(() => expect(tile("s-1").getByTestId("quiet-halt")).toHaveTextContent("its Driver's move"));
+    expect(tile("s-2").getByTestId("quiet-halt")).toHaveTextContent("at rest");
+    expect(tile("s-1").queryByTestId("needs-you")).toBeNull();
+    expect(tile("s-2").queryByTestId("needs-you")).toBeNull();
+    expect(tile("s-3").getByTestId("needs-you")).toHaveTextContent("halted — your move");
+  });
+
+  it("the classic window's cards keep their own words for the same halts", async () => {
+    haltedSessions();
+    renderDashboard();
+    await screen.findByTestId("tile-wrap-s-1");
+    await waitFor(() => expect(screen.getAllByTestId("needs-you")).toHaveLength(3));
+    expect(screen.queryByTestId("quiet-halt")).toBeNull();
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "list_controller_sessions")).toBe(false);
   });
 
   /** jsdom has neither `PointerEvent` nor `elementFromPoint`: dispatch

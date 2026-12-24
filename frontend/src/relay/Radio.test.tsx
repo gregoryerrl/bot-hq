@@ -58,6 +58,8 @@ let runtime: unknown[];
 let words: unknown[];
 let messages: unknown[];
 let controllersFail = false;
+let noProject = false;
+let cardless = false;
 let docs: unknown[] = [];
 let dirty = 0;
 let watches: unknown[] = [];
@@ -92,6 +94,8 @@ beforeEach(() => {
   words = [];
   messages = [];
   controllersFail = false;
+  noProject = false;
+  cardless = false;
   docs = [];
   dirty = 0;
   watches = [];
@@ -110,11 +114,12 @@ beforeEach(() => {
         if (controllersFail) throw { kind: "DbError", message: "unreadable" };
         return controllers;
       case "get_session_project_info":
+        if (noProject && a["sessionId"] === "s-drv") return { project: null, provenance: "none" };
         return { project: a["sessionId"] === "s-b" ? "beta" : "alpha", provenance: "explicit" };
       case "list_projects":
         return [{ name: "alpha" }, { name: "beta" }];
       case "list_pending_tray":
-        return [tray("s-1", "approval", "Push the branch?"), tray("s-drv", "choice", "Which slice next?")];
+        return cardless ? [] : [tray("s-1", "approval", "Push the branch?"), tray("s-drv", "choice", "Which slice next?")];
       case "list_session_halts":
         return halts;
       case "get_session_runtime":
@@ -184,14 +189,38 @@ describe("the Driver radio", () => {
   it("tunes a station per Driver session with its project's counts, and names a project with no Driver", async () => {
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
-    expect(within(station).getByText("watching the queue")).toBeInTheDocument();
-    // alpha's Desk: s-1 waits on an approval; the Driver's own card is not a Desk item.
-    expect(within(station).getByRole("button", { name: "Yours 1" })).toBeInTheDocument();
+    // s-1's approval and the Driver's own question, named before its latest line.
+    expect(within(station).getByText("2 open cards · watching the queue")).toBeInTheDocument();
+    expect(within(station).getByRole("button", { name: "Yours 2" })).toBeInTheDocument();
     expect(within(station).getByRole("button", { name: "Watching 0" })).toBeInTheDocument();
-    expect(radio().getByText("beta · No Driver session open")).toBeInTheDocument();
+    expect(radio().getByText("No Driver session open for beta")).toBeInTheDocument();
+    // Standing lists what the count stands for.
+    fireEvent.click(within(station).getByRole("button", { name: "Yours 2" }));
+    const mine = within(await radio().findByRole("region", { name: "Your move" }));
+    expect(mine.getByRole("heading", { name: "Your move · 2" })).toBeInTheDocument();
+    expect(mine.getAllByRole("button")).toHaveLength(2);
+    expect(mine.getByRole("button", { name: /Which slice next\?/ })).toBeInTheDocument();
+    expect(radio().getByRole("tab", { name: "Cards 2" })).toBeInTheDocument();
+  });
+
+  it("counts a Driver's own card with no project too, and says so before that it rests", async () => {
+    noProject = true;
+    halts = [
+      { session_id: "s-drv", declared_by: "system", reason: "a full lap", declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: true },
+    ];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of No project" });
+    expect(within(station).getByText(/^1 open card · At rest since .+ — watching the queue$/)).toBeInTheDocument();
+    fireEvent.click(within(station).getByRole("button", { name: "Yours 1" }));
+    expect(await radio().findByRole("button", { name: /Which slice next\?/ })).toBeInTheDocument();
+    expect(radio().queryByRole("region", { name: "Watching" })).toBeNull();
+    // Control's state line says the same two things.
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    expect(await radio().findByRole("heading", { name: "1 open card waits for you. At rest." })).toBeInTheDocument();
   });
 
   it("shows a provider-limit halt as recorded, with its wake time, on the station and in Standing", async () => {
+    cardless = true;
     const wake = new Date(Date.now() + 2 * 3600_000).toISOString();
     halts = [{ session_id: "s-drv", declared_by: "driver", reason: LIMIT, declared_at: "2026-12-21T10:00:00Z", wake_at: wake }];
     renderRelay();
@@ -206,7 +235,8 @@ describe("the Driver radio", () => {
     expect(radio().getByText(/^Declared by /)).toBeInTheDocument();
   });
 
-  it("says an ordinary halt is the user's move once its wake has passed", async () => {
+  it("says an ordinary halt is the user's move once its wake has passed, and counts it", async () => {
+    cardless = true;
     halts = [
       {
         session_id: "s-drv",
@@ -220,24 +250,31 @@ describe("the Driver radio", () => {
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
     expect(within(station).getByText("Halted — Waiting on your card.")).toBeInTheDocument();
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
-    expect(await radio().findByRole("heading", { name: "Halted — your move" })).toBeInTheDocument();
-    expect(radio().getByText(/its wake time .+ has passed/)).toBeInTheDocument();
+    expect(
+      await radio().findByRole("heading", { name: "Halted — your move (its wake time has passed)" }),
+    ).toBeInTheDocument();
+    expect(radio().getByText(/its wake time .+ has passed$/)).toBeInTheDocument();
+    expect(within(station).getByRole("button", { name: "Yours 1" })).toBeInTheDocument();
+    expect(radio().getByRole("heading", { name: "Your move · 1" })).toBeInTheDocument();
   });
 
   it("says a Driver whose ring stopped by itself is at rest, on the station and in Standing", async () => {
+    cardless = true;
     const reason = "Every participant passed a full lap — nothing to add without you.";
     halts = [
       { session_id: "s-drv", declared_by: "system", reason, declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: true },
     ];
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
-    expect(within(station).getByText(`At rest — ${reason}`)).toBeInTheDocument();
+    expect(within(station).getByText(/^At rest since .+ — watching the queue$/)).toBeInTheDocument();
+    expect(within(station).getByRole("button", { name: "Yours 0" })).toBeInTheDocument();
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
     expect(await radio().findByRole("heading", { name: "At rest" })).toBeInTheDocument();
     expect(radio().queryByRole("heading", { name: /your move/ })).toBeNull();
   });
 
   it("shows a paused Driver as paused, by whom, and says a message releases the Pause", async () => {
+    cardless = true;
     runtime = [
       { session_id: "s-drv", activity: "paused", pause_detail: "at_rest", slot0_busy: false, slot1_busy: false, busy_slots: [], slot0_health: null, slot1_health: null, attention: null },
     ];

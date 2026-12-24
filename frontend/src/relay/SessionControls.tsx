@@ -5,25 +5,33 @@ import type { SessionPause } from "../lib/bindings";
 import { pausedByLine } from "../lib/pause";
 import { useActivityStore } from "../stores/activity";
 import { PAUSE_DETAIL_WORDS } from "./agentState";
+import { useStanding } from "./useRelayData";
 
-/** A session's live state in words, from the activity store and its Pause
- *  record. */
+const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}.`;
+
+/** A session's live state in words: what it waits on, as every Relay surface
+ *  says it (`useStanding`: its open cards, its halt), then its Pause or a
+ *  running turn from the activity store and its Pause record. */
 export function useSessionStateLine(sessionId: string) {
   const activity = useActivityStore((s) => s.bySession[sessionId]);
   const detail = useActivityStore((s) => s.pauseDetailBySession[sessionId]);
   const paused = activity === "paused";
   const pause = useTauriQuery<SessionPause | null>("get_session_pause", { sessionId }, { enabled: paused });
-  const line =
-    activity === undefined
-      ? "No live activity read; it may not be running."
-      : paused
-        ? `Paused${pause.data ? ` ${pausedByLine(pause.data)}` : ""}${detail ? ` — ${PAUSE_DETAIL_WORDS[detail] ?? detail}` : ""}.`
-        : activity === "busy" || activity === "cancelling"
-          ? "A turn is running."
-          : activity === "awaiting_user"
-            ? "It waits for you."
-            : "Idle.";
-  return { paused, line };
+  const { cards, halt } = useStanding(sessionId);
+  const waits = [
+    ...(cards > 0 ? [`${cards === 1 ? "1 open card waits" : `${cards} open cards wait`} for you.`] : []),
+    ...(halt ? [sentence(halt)] : []),
+  ];
+  const runs = paused
+    ? `Paused${pause.data ? ` ${pausedByLine(pause.data)}` : ""}${detail ? ` — ${PAUSE_DETAIL_WORDS[detail] ?? detail}` : ""}.`
+    : activity === "busy" || activity === "cancelling"
+      ? "A turn is running."
+      : waits.length > 0
+        ? null
+        : activity === undefined
+          ? "No live activity read; it may not be running."
+          : "Idle.";
+  return { paused, line: [...waits, runs].filter(Boolean).join(" ") };
 }
 
 /**

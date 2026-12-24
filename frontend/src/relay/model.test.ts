@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { NeedsYou } from "../lib/attention";
 import type { HaltDriver, TaskView } from "../lib/bindings";
-import { filterItems, onDesk, parseRef, sessionMember, taskMember, workItems, type Member } from "./model";
+import { filterItems, onDesk, parseRef, sessionMember, taskGroups, taskMember, workItems, type Member } from "./model";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const none: NeedsYou = { questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null };
@@ -117,12 +117,46 @@ describe("a task", () => {
     expect(onDesk(task(1, "a", { archived_at: "2026-12-20T00:00:00Z" }))).toBe(false);
   });
 
+  it("is parked, not watched, when no process works on it, with its last line kept", () => {
+    const run = (over: Record<string, unknown>) => task(3, "t", { run: { session: "x", refused: [], ...over } as never });
+    expect(taskMember("p", run({ sight: "no_process" }))).toMatchObject({ move: "parked", reason: "Asleep" });
+    expect(taskMember("p", run({ sight: "no_process", last_line: "built it" })).reason).toBe("Asleep · built it");
+    expect(taskMember("p", run({ sight: "gone" }))).toMatchObject({ move: "parked", reason: "Gone" });
+    expect(taskMember("p", run({ sight: "unknown", unknown_because: null }))).toMatchObject({ move: "parked", reason: "Not known" });
+    // A start that has not been seen to arrive is still on its way.
+    expect(taskMember("p", run({ session: null, sight: "unknown" }))).toMatchObject({ move: "watching", reason: "No session yet" });
+    expect(taskMember("p", run({ sight: "idle" }))).toMatchObject({ move: "watching", reason: "Idle" });
+  });
+
+  it("is yours while its session stands at a prompt; a Codex thread's wait is its own", () => {
+    const run = (over: Record<string, unknown>) => task(3, "t", { run: { session: "x", sight: "waiting", refused: [], ...over } as never });
+    expect(taskMember("p", run({ waiting_for: "permission to run a command" }))).toMatchObject({
+      move: "yours",
+      reason: "waits for you: permission to run a command",
+    });
+    expect(taskMember("p", run({ codex: { thread: "th" } }))).toMatchObject({ move: "watching", reason: "Waiting" });
+  });
+
+  it("stands apart from what is in progress once nothing runs for it", () => {
+    const groups = taskGroups([
+      task(1, "live", { run: { session: "x", sight: "working" } as never }),
+      task(2, "asleep", { run: { session: "x", sight: "no_process" } as never }),
+      task(3, "no run", { run: null }),
+      task(4, "an idea", { status: "idea", run: null }),
+    ]);
+    expect(groups.map((g) => [g.heading, g.tasks.map((t) => t.number)])).toEqual([
+      ["In progress", [1]],
+      ["Started, nothing running now", [2, 3]],
+      ["Ideas", [4]],
+    ]);
+  });
+
   it("is yours when its run asks, parked when held, watched otherwise", () => {
     const asking = JSON.stringify({ asked: [{ question: "Which branch?", options: ["a", "b"] }] });
     expect(taskMember("p", task(3, "t", { run: { asking } }))).toMatchObject({ move: "yours", reason: "asks: Which branch?" });
     expect(taskMember("p", task(3, "t", { hold: true }))).toMatchObject({ move: "parked", reason: "held" });
     expect(taskMember("p", task(3, "t", { run: { last_line: "built it" } }))).toMatchObject({ move: "watching", reason: "built it" });
-    expect(taskMember("p", task(3, "t")).reason).toBe("session working");
+    expect(taskMember("p", task(3, "t")).reason).toBe("Working");
   });
 });
 

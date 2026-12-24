@@ -1,40 +1,34 @@
-import { yourMoveWords } from "../lib/attention";
-import type { OpenSessionHalt, SessionInfo } from "../lib/bindings";
-import { driverMoves } from "../lib/heldBy";
+import type { NeedsYou } from "../lib/attention";
+import type { SessionInfo } from "../lib/bindings";
+import { haltStanding, standingWords, usersMove } from "../lib/standing";
 import type { SessionRuntime } from "../stores/runtime";
-import { wakesLater } from "./stations";
 
 /**
  * Relay's Agents page: every open session in one state, the first that
- * applies, from the backend's own records — nothing guessed. The runtime
- * snapshot (`get_session_runtime`) is the one source for activity and
- * health: the Agents page re-reads it on every live activity or health event
- * and on a timer, so a missed event cannot pin an old state (EYES, ae9a49bb).
- * A halt is the recorded one (`list_session_halts`), with or without a
- * runtime, and its wake time is weighed as the radio weighs it (`wakesLater`).
+ * applies, from the backend's own records — nothing guessed. Whose move it is
+ * comes from `lib/standing.ts`, the one derivation the Desk and the radio
+ * read too. The runtime snapshot (`get_session_runtime`) is the one source
+ * for activity and health: the Agents page re-reads it on every live activity
+ * or health event and on a timer, so a missed event cannot pin an old state
+ * (EYES, ae9a49bb).
  *
- * 1. `dead` — a participant's runtime reads dead;
- * 2. `paused` — the session is paused;
- * 3. `busy` — a turn runs (or is being cancelled);
- * 4. `held` — such a halt as in 5 with no open card, in a session a Driver
- *    holds or directs and that can be woken (`halt.driver`): the Driver's to
- *    answer, as the Desk says (#248);
- * 5. `awaiting` — an ordinary halt, or a temporary one whose wake time has
- *    passed, or the backend says the session awaits the user — with or
- *    without a runtime. A Driver session whose ring stopped by itself
- *    (`at_rest`) awaits the user only when it has an open card; without one
- *    it is `dormant` or `idle`, "at rest";
+ * 1. `yours` — an open card, or a halt that is the user's move, with or
+ *    without a runtime; what the runtime does meanwhile is on the row;
+ * 2. `dead` — a participant's runtime reads dead;
+ * 3. `paused` — the session is paused;
+ * 4. `busy` — a turn runs (or is being cancelled);
+ * 5. `held` — a halt that is its Driver's move, or its Driver's hold;
  * 6. `dormant` — `get_session_runtime` does not list it: no runtime (the
- *    backend lists the live sessions and the ones stored paused); a
- *    temporary halt still ahead keeps its wake time on the row;
- * 7. `idle` — the rest; a temporary halt still ahead shows its wake time.
+ *    backend lists the live sessions and the ones stored paused);
+ * 7. `idle` — the rest. A Driver at rest and a temporary halt still ahead of
+ *    its wake time are said on the row of either.
  */
-export type AgentState = "dead" | "paused" | "busy" | "held" | "awaiting" | "dormant" | "idle";
+export type AgentState = "yours" | "dead" | "paused" | "busy" | "held" | "dormant" | "idle";
 
-export const AGENT_STATE_ORDER: AgentState[] = ["awaiting", "busy", "held", "paused", "dead", "idle", "dormant"];
+export const AGENT_STATE_ORDER: AgentState[] = ["yours", "busy", "held", "paused", "dead", "idle", "dormant"];
 
 export const AGENT_STATE_LABEL: Record<AgentState, string> = {
-  awaiting: "Awaiting you",
+  yours: "Your move",
   held: "Its Driver's move",
   busy: "Busy",
   paused: "Paused",
@@ -63,49 +57,50 @@ export interface AgentInputs {
   sessions: SessionInfo[];
   /** `get_session_runtime`'s rows: the sessions that have a runtime. */
   runtime: SessionRuntime[];
-  halts: OpenSessionHalt[];
+  /** What waits, per session (`needsYouBySession`). */
+  needs: Record<string, NeedsYou>;
   drivers: Set<string>;
-  /** Does this session have a card open for the user? */
-  cards: (sessionId: string) => boolean;
   now: number;
-  /** Words for a wake time (`wakesLabel` against now). */
-  wakes: (iso: string) => string;
+}
+
+/** What the runtime does, in the words a row under another state adds. */
+function runtimeWords(row: SessionRuntime | undefined): string | null {
+  if (!row) return "no runtime";
+  if (row.slot0_health === "dead" || row.slot1_health === "dead") return "a participant's runtime is dead";
+  if (row.activity === "paused") return "paused";
+  if (row.activity === "busy") return "a turn is running";
+  if (row.activity === "cancelling") return "its turn is being cancelled";
+  return null;
 }
 
 /** One open session's state and note. */
 export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   const row = input.runtime.find((r) => r.session_id === session.id);
-  const halt = input.halts.find((h) => h.session_id === session.id);
+  const needs = input.needs[session.id];
   const driver = input.drivers.has(session.id);
-  const make = (state: AgentState, note: string | null = null): AgentRow => ({ session, state, note, driver });
-  const ahead = halt !== undefined && wakesLater(halt, input.now);
-  const noRuntime = row ? "" : "; no runtime";
-  if (row && (row.slot0_health === "dead" || row.slot1_health === "dead")) return make("dead", "a participant's runtime is dead");
+  const standing = haltStanding(needs, driver);
+  const words = standingWords(needs, driver, input.now) || null;
+  const runs = runtimeWords(row);
+  const make = (state: AgentState, ...notes: (string | null)[]): AgentRow => ({
+    session,
+    state,
+    note: notes.filter(Boolean).join("; ") || null,
+    driver,
+  });
+  if (usersMove(needs, driver)) return make("yours", words, runs);
+  if (row && (row.slot0_health === "dead" || row.slot1_health === "dead")) return make("dead", runs, words);
   if (row?.activity === "paused") {
     const detail = row.pause_detail;
     return make("paused", detail ? (PAUSE_DETAIL_WORDS[detail] ?? detail) : null);
   }
-  if (row?.activity === "busy" || row?.activity === "cancelling") {
-    return make("busy", row.activity === "cancelling" ? "its turn is being cancelled" : null);
+  if (row?.activity === "busy") return make("busy");
+  if (row?.activity === "cancelling") return make("busy", runs);
+  if (standing === "driver" || standing === "held") return make("held", words, runs);
+  if (standing === "none" && row?.activity === "awaiting_user") {
+    return make("idle", "it says it awaits you, with no card or halt on record");
   }
-  if (halt?.at_rest && driver) {
-    if (input.cards(session.id)) return make("awaiting", `at rest, with an open card${noRuntime}`);
-    return make(row ? "idle" : "dormant", `at rest${noRuntime}`);
-  }
-  if (halt && !ahead) {
-    const overdue = halt.wake_at ? " (its wake time has passed)" : "";
-    if (driverMoves(halt.driver)) {
-      const words = halt.driver!.held ? "held at rest" : "halted";
-      return input.cards(session.id)
-        ? make("awaiting", `${words}, with an open card${overdue}${noRuntime}`)
-        : make("held", `${words}${overdue}${noRuntime}`);
-    }
-    return make("awaiting", `${yourMoveWords(halt.driver)}${overdue}${noRuntime}`);
-  }
-  if (row?.activity === "awaiting_user" && !ahead) return make("awaiting", null);
-  const wakes = ahead ? `halted · ${input.wakes(halt!.wake_at!)}` : null;
-  if (!row) return make("dormant", wakes ? `${wakes}; no runtime` : "no runtime; a message starts it");
-  return make("idle", wakes);
+  if (!row) return make("dormant", words, words ? runs : "no runtime; a message starts it");
+  return make("idle", words);
 }
 
 /** Every open session's row, grouped in {@link AGENT_STATE_ORDER}; within a

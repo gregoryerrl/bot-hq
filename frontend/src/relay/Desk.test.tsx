@@ -157,11 +157,14 @@ describe("the Desk", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/relay/tasks/alpha/30"));
   });
 
-  it("counts the Driver's own card beside the headline, never in it, and keeps the Driver off the Desk", async () => {
+  it("counts cards in the queue's own number and words, a Driver's included, and keeps the Driver off the Desk", async () => {
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "1 item needs you" })).toBeInTheDocument();
-    expect(screen.getByText("and 1 Driver session needs you")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "2 cards to answer" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Queue · 2 cards to answer" })).toBeInTheDocument();
+    expect(screen.getByLabelText("2 cards to answer")).toHaveTextContent("2");
     expect(screen.queryByRole("article", { name: "alpha driver" })).toBeNull();
+    // The sessions on the Desk and the Drivers beside them add up to every open one.
+    expect(screen.getByText("2 sessions + 1 Driver · 1 task started or held")).toBeInTheDocument();
   });
 
   const driver = (over = {}) => ({ session_id: "s-drv", held: false, cannot_be_woken: null, ...over });
@@ -170,7 +173,7 @@ describe("the Desk", () => {
     cards = [];
     halts = ["s-1", "s-2"].map((id) => ({ ...halt(id), driver: driver() }));
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "No items blocked on you" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
     expect(screen.getByTitle("fix the parser #7 — halted · its Driver's move")).toBeInTheDocument();
     expect(screen.queryByText(/your move$/)).toBeNull();
   });
@@ -179,12 +182,12 @@ describe("the Desk", () => {
     cards = [];
     halts = ["s-1", "s-2"].map((id) => ({ ...halt(id, "controller:s-drv/hands"), driver: driver({ held: true }) }));
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "No items blocked on you" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
     expect(screen.getByTitle("fix the parser #7 — held at rest by its Driver")).toBeInTheDocument();
     cleanup();
     halts = [{ ...halt("s-1", "controller:s-drv/hands"), driver: driver({ held: true, cannot_be_woken: "no runtime" }) }];
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "1 item needs you" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "1 halted" })).toBeInTheDocument();
     expect(screen.getByText("held at rest — its Driver cannot be woken: no runtime")).toBeInTheDocument();
   });
 
@@ -192,41 +195,40 @@ describe("the Desk", () => {
     cards = [];
     halts = [{ ...halt("s-drv", "system"), at_rest: true }];
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "No items blocked on you" })).toBeInTheDocument();
-    expect(screen.queryByText(/Driver session needs you/)).toBeNull();
+    expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
     cleanup();
     halts = [halt("s-drv", "driver")];
     renderDesk();
-    expect(await screen.findByText("and 1 Driver session needs you")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "1 halted" })).toBeInTheDocument();
     cleanup();
     halts = [{ ...halt("s-drv", "system"), at_rest: true }];
     cards = [tray("s-drv", "choice")];
     renderDesk();
-    expect(await screen.findByText("and 1 Driver session needs you")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "1 card to answer" })).toBeInTheDocument();
   });
 
   it("counts the same halt as the user's when no Driver directs the session, though its project has one", async () => {
     cards = [];
     halts = [halt("s-1")];
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "1 item needs you" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "1 halted" })).toBeInTheDocument();
     expect(screen.getByText("halted — your move")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Queue · no open card" })).toBeInTheDocument();
   });
 
   it("puts a session back on the Desk when its controller leaves the roster", async () => {
     renderDesk();
-    await screen.findByRole("heading", { name: "1 item needs you" });
+    await screen.findByRole("heading", { name: "2 cards to answer" });
     await waitFor(() => expect(handlers.has("session:participant_changed")).toBe(true));
     controllers = [];
     act(() => fire("session:participant_changed", { session_id: "s-drv", agent: "driver" }));
     expect(await screen.findByRole("article", { name: "alpha driver" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "2 items need you" })).toBeInTheDocument();
-    expect(screen.queryByText(/Driver session needs you/)).toBeNull();
+    expect(screen.getByRole("heading", { name: "2 cards to answer" })).toBeInTheDocument();
   });
 
   it("filters by the user's move, opens a member hosted inside Relay, and leads to the item's card", async () => {
     const router = renderDesk();
-    await screen.findByRole("heading", { name: "1 item needs you" });
+    await screen.findByRole("heading", { name: "2 cards to answer" });
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
     expect(screen.getAllByRole("article")).toHaveLength(1);
     fireEvent.click(screen.getByRole("button", { name: "Answer in the queue" }));
@@ -248,7 +250,7 @@ describe("the Desk", () => {
     ).toBeInTheDocument();
     // The radio says it too; this is the Desk's own.
     expect(within(screen.getByRole("main")).getByRole("alert")).toHaveTextContent("No answer from the tray");
-    expect(screen.queryByRole("heading", { name: "No items blocked on you" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Nothing waits on you" })).toBeNull();
     expect(screen.queryAllByRole("article")).toHaveLength(0);
   });
 
@@ -269,7 +271,7 @@ describe("the Desk", () => {
 
   it("re-reads the sessions' latest lines as messages arrive", async () => {
     renderDesk();
-    await screen.findByRole("heading", { name: "1 item needs you" });
+    await screen.findByRole("heading", { name: "2 cards to answer" });
     expect(screen.getByTitle("#7 tests — working on it")).toBeInTheDocument();
     await waitFor(() => expect(handlers.has("agent:messages:batch")).toBe(true));
     lastLine = "suite is green";

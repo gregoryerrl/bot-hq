@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
+import type { NeedsYou } from "../lib/attention";
 import type { AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindings";
+import type { Card } from "./cards";
 import type { WorkItem } from "./model";
-import { chatRows, countsOf, stationLine, stations, stationSessions, uncovered } from "./stations";
+import { chatRows, countsOf, stationLine, stations, stationSessions, stationYours, uncovered } from "./stations";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessionHalt => ({
@@ -50,21 +52,59 @@ describe("stationLine", () => {
 
   it("says a Driver whose ring stopped by itself is at rest, not halted", () => {
     const rest = { ...halt(null, "Every participant passed a full lap — nothing to add."), declared_by: "system", at_rest: true };
-    expect(stationLine(rest, false, "hi", NOW)).toEqual({
+    const at = new Date("2026-12-21T11:00:00Z");
+    const hm = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+    // Since when, and what was last said — not the ring's words for stopping.
+    expect(stationLine(rest, false, "\nThe suite is green.\nmore", NOW)).toEqual({
       state: "resting",
-      line: "At rest — Every participant passed a full lap — nothing to add.",
+      line: `At rest since ${hm} — The suite is green.`,
     });
-    expect(stationLine(rest, true, "hi", NOW).line).toBe("Paused · At rest — Every participant passed a full lap — nothing to add.");
+    expect(stationLine(rest, true, null, NOW).line).toBe(`Paused · At rest since ${hm}`);
+    expect(stationLine(rest, false, null, NOW + 3 * 86_400_000).line).toMatch(/^At rest since Dec 2\d /);
+  });
+
+  it("names the open cards first, whatever else it says", () => {
+    expect(stationLine(null, false, "done", NOW, 1).line).toBe("1 open card · done");
+    expect(stationLine(null, false, null, NOW, 2).line).toBe("2 open cards");
+    expect(stationLine(halt(null), true, "hi", NOW, 1).line).toBe("1 open card · Paused · Halted — waiting on CI");
   });
 });
 
 describe("counts and coverage", () => {
   const items = [item("a", "yours", "s1"), item("a", "parked", "s2"), item("b", "watching", "s3"), item(null, "yours", "s4")];
 
-  it("counts a named project's moves, and nothing for a project not yet named", () => {
-    expect(countsOf(items, "a")).toEqual({ yours: 1, watching: 0, parked: 1 });
-    expect(countsOf(items, null)).toEqual({ yours: 0, watching: 0, parked: 0 });
-    expect(countsOf(items, undefined)).toEqual({ yours: 0, watching: 0, parked: 0 });
+  const card = (session_id: string) => ({ choice_id: `c-${session_id}`, session_id }) as Card;
+  const need = (over: Partial<NeedsYou>): NeedsYou => ({
+    questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null, ...over,
+  });
+  const counted = (project: string | null | undefined, over: { needs?: NeedsYou; cards?: Card[]; items?: WorkItem[] } = {}) => {
+    const all = over.items ?? items;
+    const yours = stationYours({ sessionId: "d", project, needs: over.needs, cards: over.cards ?? [], items: all });
+    return countsOf(yours, all, project);
+  };
+
+  it("counts a named project's moves, and no items for a project not yet named", () => {
+    expect(counted("a")).toEqual({ yours: 1, watching: 0, parked: 1 });
+    expect(counted(null)).toEqual({ yours: 0, watching: 0, parked: 0 });
+    expect(counted(undefined)).toEqual({ yours: 0, watching: 0, parked: 0 });
+  });
+
+  it("counts a station's open cards in Yours, with no project too, and never one thing twice", () => {
+    // The Driver's own card counts whether or not its session has a project.
+    expect(counted(null, { needs: need({ questions: 1 }), cards: [card("d")] }).yours).toBe(1);
+    expect(counted("a", { needs: need({ questions: 1 }), cards: [card("d")] }).yours).toBe(2);
+    // An item that waits on a card is that card, not both.
+    const carded = [{ ...items[0], cards: 1 }, items[1]];
+    expect(counted("a", { items: carded, cards: [card("s1")] })).toEqual({ yours: 1, watching: 0, parked: 1 });
+    // Another project's card is not this station's.
+    expect(counted("a", { cards: [card("s3")] }).yours).toBe(1);
+  });
+
+  it("counts the Driver's own halt when it is the user's move, not one at rest or beside its card", () => {
+    const own = { reason: "r", declaredBy: "driver", driver: null };
+    expect(counted(null, { needs: need({ halt: own }) }).yours).toBe(1);
+    expect(counted(null, { needs: need({ halt: { ...own, atRest: true } }) }).yours).toBe(0);
+    expect(counted(null, { needs: need({ halt: own, questions: 1 }), cards: [card("d")] }).yours).toBe(1);
   });
 
   it("orders stations by project, skips a Driver the session list has not caught up with, and names uncovered projects", () => {
@@ -82,6 +122,8 @@ describe("counts and coverage", () => {
       ],
       projectOf: { dn: null, db: "b", da: "a" },
       halts: [],
+      needs: {},
+      cards: [],
       paused: () => false,
       items,
       now: NOW,

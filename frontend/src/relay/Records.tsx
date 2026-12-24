@@ -4,9 +4,10 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ClFileContentView, ProjectView, SessionInfo, TaskView } from "../lib/bindings";
-import { sightWords, statusWord, tasksByStatus } from "../lib/nativeTasks";
+import { sightWords } from "../lib/nativeTasks";
 import { formatTimestamp } from "../lib/time";
 import { JournalView, useJournal } from "./Journal";
+import { taskGroups } from "./model";
 import { HOSTED_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
 import { readState, useNativeBoards } from "./useRelayData";
 
@@ -202,7 +203,7 @@ function Tasks() {
       {boards.map((b) => (
         <section key={b.project.project} className="rl-aproject" aria-label={`Tasks of ${b.project.project}`}>
           <h4>{b.project.project}</h4>
-          {tasksByStatus(b.tasks).map((g) => (
+          {taskGroups(b.tasks).map((g) => (
             <div key={g.status} className="rl-agroup" data-state={g.status}>
               <h4>
                 {g.heading} <b>{g.tasks.length}</b>
@@ -215,7 +216,6 @@ function Tasks() {
                       <Link to={taskPath(b.project.project, t)} className="rl-arow" data-rl-item>
                         <span className="rl-anum">#{t.number}</span>
                         <span className="rl-atitle">{t.title}</span>
-                        <span className="rl-achip">{statusWord(t.status).label}</span>
                         {t.archived_at && <span className="rl-achip">Archived</span>}
                         {sight && <span className="rl-anote">{sight.label}</span>}
                       </Link>

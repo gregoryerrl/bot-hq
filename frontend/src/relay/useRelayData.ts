@@ -5,7 +5,8 @@ import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useNow } from "../hooks/useNow";
 import { useSessionHalts } from "../hooks/useSessionHalts";
 import { useTauriQuery } from "../hooks/useInvoke";
-import { needsYou, needsYouBySession, type NeedsYou } from "../lib/attention";
+import { needsYouBySession, type NeedsYou } from "../lib/attention";
+import { haltStanding, haltWords, openCards, waitingOf, type Waiting } from "../lib/standing";
 import type {
   AgentMessage,
   Board,
@@ -36,10 +37,10 @@ export function readState(reads: [string, Q][]): ReadState {
 }
 
 /**
- * What waits on the user, per open session — the same derivation and the
- * same two reads (`list_pending_tray`, `list_session_halts`) as the classic
- * bell and dashboard, so both shells count alike. The query keys are the
- * classic ones, so `Providers`' tray and halt invalidations refresh Relay too.
+ * What each open session waits on — the same two reads (`list_pending_tray`,
+ * `list_session_halts`) and the same first derivation as the classic bell and
+ * dashboard; whose move it is comes from `lib/standing.ts` on top. The query
+ * keys are the classic ones, so `Providers`' invalidations refresh Relay too.
  */
 export function useNeeds() {
   const tray = useTauriQuery<SessionTrayView[]>("list_pending_tray", {});
@@ -50,8 +51,7 @@ export function useNeeds() {
   const derived = useMemo(() => {
     const rows = pending ?? [];
     const bySession: Record<string, NeedsYou> = needsYouBySession(rows, halts ?? [], now);
-    const waiting = Object.keys(bySession).filter((sid) => needsYou(bySession[sid]));
-    return { pending: rows, halts: halts ?? [], bySession, waiting, now };
+    return { pending: rows, halts: halts ?? [], bySession, now };
   }, [pending, halts, now]);
   return {
     ...derived,
@@ -66,6 +66,19 @@ export function useNeeds() {
 export function useControllers() {
   const read = useTauriQuery<ControllerSessionView[]>("list_controller_sessions", {});
   return { controllers: read.data ?? [], read };
+}
+
+/** Whose move one session is, by the derivation every Relay surface reads. */
+export function useStanding(sessionId: string) {
+  const { bySession, now } = useNeeds();
+  const { controllers } = useControllers();
+  const needs = bySession[sessionId];
+  const isDriver = controllers.some((c) => c.session_id === sessionId);
+  return {
+    standing: haltStanding(needs, isDriver),
+    cards: openCards(needs),
+    halt: haltWords(needs, isDriver, now),
+  };
 }
 
 /** Each open session's project, one cached read per session; `undefined`
@@ -147,9 +160,11 @@ export interface Desk {
   items: WorkItem[];
   /** Project names in `list_projects` order, for colours and filters. */
   projects: string[];
-  /** Driver sessions that need the user (they are stations, not Desk items);
-   *  one that is only at rest does not. */
-  offDesk: number;
+  /** What waits on the user, Driver sessions included (they are stations, not
+   *  Desk items). */
+  waiting: Waiting;
+  /** What waits, per session, as `lib/standing.ts` reads it. */
+  needs: Record<string, NeedsYou>;
   sessions: SessionInfo[];
   controllers: ControllerSessionView[];
   /** Every open card, in queue order. */
@@ -160,6 +175,13 @@ export interface Desk {
   reads: ReadState;
 }
 
+/** The planner's tasks that stand on the Desk, with whose move each is. */
+export const taskMembers = (boards: Board[]): Member[] =>
+  boards.flatMap((b) => b.tasks.filter(onDesk).map((t) => taskMember(b.project.project, t)));
+
+/** How many of them wait on the user. */
+export const askingIn = (tasks: Member[]): number => tasks.filter((t) => t.move === "yours").length;
+
 /** The Desk: every open non-Driver session and every running or held task,
  *  folded into work items. */
 export function useDesk(): Desk {
@@ -167,7 +189,7 @@ export function useDesk(): Desk {
   const { data: projectRows } = useTauriQuery<ProjectView[]>("list_projects");
   const { controllers, read: controllerRead } = useControllers();
   const needs = useNeeds();
-  const { bySession, waiting, now } = needs;
+  const { bySession, now } = needs;
   const activity = useActivityStore((s) => s.bySession);
   const native = useNativeBoards();
   useBatchRefresh(sessionRead.refetch);
@@ -178,22 +200,20 @@ export function useDesk(): Desk {
   const deskSessions = sessions.filter((s) => !drivers.has(s.id));
   const { projectOf, reads: projectReads } = useSessionProjects(deskSessions.map((s) => s.id));
 
-  // A Driver whose ring stopped by itself asks nothing: only its cards count.
-  const resting = new Set(needs.halts.filter((h) => h.at_rest).map((h) => h.session_id));
-  const driverNeeds = (sid: string) =>
-    drivers.has(sid) && needsYou(resting.has(sid) ? { ...bySession[sid], halt: null } : bySession[sid]);
-
+  const tasks = taskMembers(native.boards);
   const members: Member[] = [
     ...deskSessions.map((s) => sessionMember(s, projectOf[s.id], bySession[s.id], activity[s.id] === "paused", now)),
-    ...native.boards.flatMap((b) => b.tasks.filter(onDesk).map((t) => taskMember(b.project.project, t))),
+    ...tasks,
   ];
+  const cards = queueOrder(needs.pending);
   return {
     items: workItems(members),
     projects: (projectRows ?? []).map((p) => p.name),
-    offDesk: waiting.filter(driverNeeds).length,
+    waiting: waitingOf(bySession, drivers, cards.length, askingIn(tasks)),
+    needs: bySession,
     sessions,
     controllers,
-    cards: queueOrder(needs.pending),
+    cards,
     halts: needs.halts,
     reads: readState([
       ["the sessions", sessionRead],

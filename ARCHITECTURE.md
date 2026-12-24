@@ -903,10 +903,12 @@ simulated (the not-wired list is in the slice's Apply record and CL
 search, hash and navigation state. Relay is one lazy chunk with its own
 stylesheet (`relay.css`, every rule scoped `.relay … .rl-*`, system fonts, no
 network). It has a Desk (work items folded from issue and pull-request numbers
-in session and task titles; whose move each is from the same tray and halt
-reads as the classic bell, except that a plain halt with no open card in a
-session a Driver directs is that Driver's move while it can be woken, parked and
-out of the count), a Queue (one card at a time, answered with the
+in session and task titles; whose move each is comes from the same tray and halt
+reads as the classic bell through one rule every Relay surface shares,
+`frontend/src/lib/standing.ts`: an open card is the user's wherever it is, a
+plain halt in a session a Driver directs is that Driver's move while it can be
+woken, parked and out of the count; a planner task whose session is not running
+is parked), a Queue (one card at a time, answered with the
 classic answer paths: `resolve_choice` for gates and close cards,
 `send_user_response` with one pick and no text for questions; keys act only on
 the focused card), a Driver radio (one station per open session that holds
@@ -919,9 +921,9 @@ runs; since slice 2 also its `driver-log` document, and a Control pane that
 pauses with `cancel_session_turn`, resumes with `resume_session` and closes
 with the classic Close's probe, confirmation and `close_session`, beside each
 Driver participant's context meter and handoff document), an Agents page
-(every open session in one state — runtime stopped, paused, busy, its Driver's
-move, awaiting the user, dormant when `get_session_runtime` does not list it, idle — and the
-planner's tasks by status with their run), "+ Session" (the hosted
+(every open session in one state — the user's move, runtime stopped, paused,
+busy, its Driver's move, dormant when `get_session_runtime` does not list it,
+idle — and the planner's tasks by status with their run), "+ Session" (the hosted
 Dashboard's own new-session dialog), since slice 3 a Day page (the
 control-events journal since the user's last recorded words or a fixed span,
 `list_control_events` with `since_at`; the FOR YOU documents,

@@ -34,7 +34,7 @@ import { queueOrder, type Card } from "./cards";
 import { QueueCard } from "./QueueCard";
 import { SessionControls } from "./SessionControls";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
-import { useSessionProjects } from "./useRelayData";
+import { useSessionProjects, useStanding } from "./useRelayData";
 
 /** The classic session page, hosted unchanged inside Relay. */
 export const classicSessionPath = (id: string) => `${HOSTED_BASE}/sessions/${encodeURIComponent(id)}`;
@@ -79,6 +79,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   // an unread approval must not look like "none" (rc3 D33).
   const trayKnown = tray.data !== undefined && !tray.isError;
   const { data: halt = null } = useSessionHalt(sessionId);
+  const { standing } = useStanding(sessionId);
   const { data: phaseRaw = null } = useTauriQuery<string | null>("get_session_phase", { sessionId });
   const phase = asPhase(phaseRaw);
   const { projectOf } = useSessionProjects(sessionId ? [sessionId] : []);
@@ -304,7 +305,8 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
               />
               <HaltBanner
                 halt={halt}
-                driversMove={driverMoves(halt?.driver)}
+                // This read can answer before the list the standing rests on.
+                standing={standing === "none" && driverMoves(halt?.driver) ? "driver" : standing}
                 rows={trayRows}
                 label={(agent) => authorLabel(agent, labels)}
                 hues={hues}

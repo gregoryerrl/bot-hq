@@ -1,5 +1,6 @@
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
+import type { HaltStanding } from "../lib/standing";
 import {
   HaltBanner,
   countdownLabel,
@@ -58,8 +59,8 @@ describe("HaltBanner", () => {
 
   it("says whose move a halt is when a Driver holds or directs the session", () => {
     const driver = { session_id: "d", held: false, cannot_be_woken: null as string | null };
-    const says = (o: Partial<SessionHalt>, driversMove = false) => {
-      const { unmount } = render(<HaltBanner halt={halt(o)} rows={[]} driversMove={driversMove} />);
+    const says = (o: Partial<SessionHalt>, standing?: HaltStanding) => {
+      const { unmount } = render(<HaltBanner halt={halt(o)} rows={[]} standing={standing} />);
       const text = screen.getByRole("status").textContent ?? "";
       unmount();
       return text;
@@ -69,7 +70,10 @@ describe("HaltBanner", () => {
     expect(says({ ...held, driver: { ...held.driver, cannot_be_woken: "paused" } })).toContain("its Driver cannot be woken: paused");
     // A participant's own halt: the classic page leaves it the user's, Relay the Driver's.
     expect(says({ driver })).toContain("the session is waiting on you");
-    expect(says({ driver }, true)).toContain("its Driver's move");
+    expect(says({ driver }, "driver")).toContain("its Driver's move");
+    // A Driver whose ring stopped by itself, in Relay: at rest, asking nothing.
+    expect(says({}, "resting")).toMatch(/AT REST.*nothing is asked of you/);
+    expect(says({})).toContain("the session is waiting on you");
     expect(says({ driver: { ...driver, cannot_be_woken: "paused" } })).toContain(
       "the session is waiting on you — its Driver cannot be woken: paused",
     );

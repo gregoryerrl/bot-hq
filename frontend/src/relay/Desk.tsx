@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { cardsWords } from "../lib/standing";
 import { filterItems, type DeskFilter } from "./model";
 import { projectTone } from "./pixelArt";
 import { RELAY_BASE } from "./shellSetting";
@@ -23,7 +24,6 @@ export function Desk() {
   /** An item's first open card in queue order, if any of its sessions has one. */
   const firstCard = (sessionIds: string[]) => desk.cards.find((c) => sessionIds.includes(c.session_id))?.choice_id;
   const [filter, setFilter] = useState<DeskFilter>({ kind: "all" });
-  const yours = desk.items.filter((i) => i.move === "yours").length;
   // A project still being read is no filter yet.
   const shownProjects = [...new Set(desk.items.map((i) => i.project))].filter((p) => p !== undefined);
   const filters: [DeskFilter, string][] = [
@@ -36,10 +36,10 @@ export function Desk() {
   const sessions = desk.items.flatMap((i) => i.members).length - tasks;
   return (
     <div className="rl-desk">
-      <Vista waiting={yours} offDesk={desk.offDesk} reads={desk.reads}>
+      <Vista waiting={desk.waiting} reads={desk.reads}>
         {desk.reads.state === "ready" && (
           <button type="button" className="rl-solid" onClick={() => navigate(`${RELAY_BASE}/queue`)}>
-            Review queue · {desk.cards.length} <Icon name="arrow" />
+            {desk.cards.length > 0 ? `Queue · ${cardsWords(desk.cards.length)}` : "Queue · no open card"} <Icon name="arrow" />
           </button>
         )}
       </Vista>
@@ -77,8 +77,8 @@ export function Desk() {
           )}
           <div className="rl-deskbase">
             <span>
-              {sessions} open session{sessions === 1 ? "" : "s"} · {tasks} task{tasks === 1 ? "" : "s"} running or
-              held · {desk.controllers.length} Driver session{desk.controllers.length === 1 ? "" : "s"}
+              {sessions} session{sessions === 1 ? "" : "s"} + {desk.controllers.length} Driver
+              {desk.controllers.length === 1 ? "" : "s"} · {tasks} task{tasks === 1 ? "" : "s"} started or held
             </span>
           </div>
         </>
