@@ -83,7 +83,8 @@ fn read(record: &Record, steps: &[Milestone], home: Option<&str>) -> Option<Fail
             let log = tail(&record.dir.join("build.log"));
             let seen = log.as_ref().ok().and_then(|log| last_step(log));
             let begun = steps.iter().any(|s| s.step == "checkout-created");
-            let step = step(&detail, seen.as_ref().map(|s| s.0), begun);
+            let printed = log.as_ref().is_ok_and(|log| !log.is_empty());
+            let step = step(&detail, seen.as_ref().map(|s| s.0), begun, printed);
             let last_lines = match &log {
                 Ok(log) => lines(log, seen.map_or(0, |s| s.1), home)
                     .ok_or("the step printed nothing"),
@@ -99,7 +100,8 @@ fn read(record: &Record, steps: &[Milestone], home: Option<&str>) -> Option<Fail
 /// the command, and the log's step line refines the script. Any other error
 /// (a withdrawn grant, the deadline, a changed tree) is no step's failure:
 /// the last step says only how far the build was.
-fn step(error: &str, seen: Option<&str>, begun: bool) -> String {
+/// `printed`: the log holds something.
+fn step(error: &str, seen: Option<&str>, begun: bool, printed: bool) -> String {
     let of = |command: &str| error.starts_with(&failed(command));
     if of(INSTALL) {
         return INSTALL.into();
@@ -113,6 +115,7 @@ fn step(error: &str, seen: Option<&str>, begun: bool) -> String {
     }
     match seen {
         Some(step) => format!("during or after {step}; no command reported a failure"),
+        None if begun && !printed => format!("before or during {INSTALL}; no command reported a failure"),
         None if begun => format!("during or after {INSTALL}; no command reported a failure"),
         None => "before the first build command".into(),
     }
@@ -284,8 +287,10 @@ mod tests {
         assert_eq!(at.step, "during or after cargo build; no command reported a failure");
         assert_eq!(at.detail, "build tree has changes");
         let at = failure("delegated control was withdrawn", Some(b""));
-        assert_eq!(at.step, "during or after npm ci; no command reported a failure");
+        assert_eq!(at.step, "before or during npm ci; no command reported a failure");
         assert_eq!(at.last_lines, Err("the step printed nothing"));
+        let at = failure("build deadline expired", Some(b"added 300 packages\n"));
+        assert_eq!(at.step, "during or after npm ci; no command reported a failure");
 
         let local = tempfile::tempdir().unwrap();
         let (record, steps) = record(local.path(), &[("build-failed", "git worktree failed")], None);
