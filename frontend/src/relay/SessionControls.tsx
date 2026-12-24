@@ -35,14 +35,18 @@ export function useSessionStateLine(sessionId: string) {
   return { paused, line: [...waits, runs].filter(Boolean).join(" ") };
 }
 
+const PAUSE_HELP = "Pause stops its turn and holds every wake until it is resumed or sent a message.";
+
 /**
  * A session's Pause, Resume and Close — the classic session's own commands,
  * nothing new: Pause (`cancel_session_turn`, the classic Stop), Resume
  * (`resume_session`), Close (`check_session_dirty`, a confirmation, then
- * `close_session` with archive, as the classic Close does). The radio's
- * Control pane and Relay's session page share it. No card is answered here.
+ * `close_session` with archive, as the classic Close does). One state for the
+ * buttons and the confirmation, which a page may draw apart: the radio's
+ * Control pane draws them together (`SessionControls`), Relay's session page
+ * puts the buttons among its tools. No card is answered here.
  */
-export function SessionControls({ sessionId, noun }: { sessionId: string; noun: string }) {
+export function useSessionControls(sessionId: string) {
   const { paused, line } = useSessionStateLine(sessionId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -73,24 +77,45 @@ export function SessionControls({ sessionId, noun }: { sessionId: string; noun: 
     setConfirm({ dirty });
   };
 
+  return {
+    paused,
+    line,
+    busy,
+    error,
+    confirm,
+    askClose: () => void askClose(),
+    keepOpen: () => setConfirm(null),
+    pause: () => void run("cancel_session_turn", { sessionId }),
+    resume: () => void run("resume_session", { sessionId }),
+    close: () => void run("close_session", { sessionId, archive: true }),
+  };
+}
+
+type Controls = ReturnType<typeof useSessionControls>;
+
+export function ControlButtons({ controls: c }: { controls: Controls }) {
   return (
-    <section className="rl-record" aria-label="Control">
-      <h3>{line}</h3>
-      <div className="rl-controls">
-        {paused ? (
-          <button type="button" className="rl-solid" disabled={busy} onClick={() => void run("resume_session", { sessionId })}>
-            Resume
-          </button>
-        ) : (
-          <button type="button" className="rl-soft" disabled={busy} onClick={() => void run("cancel_session_turn", { sessionId })}>
-            Pause
-          </button>
-        )}
-        <button type="button" className="rl-soft" disabled={busy || confirm !== null} onClick={() => void askClose()}>
-          Close…
+    <>
+      {c.paused ? (
+        <button type="button" className="rl-solid" disabled={c.busy} onClick={c.resume}>
+          Resume
         </button>
-      </div>
-      <small>Pause stops its turn and holds every wake until it is resumed or sent a message.</small>
+      ) : (
+        <button type="button" className="rl-soft" title={PAUSE_HELP} disabled={c.busy} onClick={c.pause}>
+          Pause
+        </button>
+      )}
+      <button type="button" className="rl-soft" disabled={c.busy || c.confirm !== null} onClick={c.askClose}>
+        Close…
+      </button>
+    </>
+  );
+}
+
+/** What Close asks, and what the last of the three commands answered when it failed. */
+export function ControlAsk({ controls: { confirm, busy, error, close, keepOpen }, noun }: { controls: Controls; noun: string }) {
+  return (
+    <>
       {confirm && (
         <div role="alertdialog" aria-label={`Close this ${noun}`} className="rl-confirm">
           <p>
@@ -99,10 +124,10 @@ export function SessionControls({ sessionId, noun }: { sessionId: string; noun: 
               ? ` ${confirm.dirty} uncommitted file${confirm.dirty === 1 ? " is" : "s are"} kept in its worktree, not committed.`
               : ""}
           </p>
-          <button type="button" className="rl-solid" disabled={busy} onClick={() => void run("close_session", { sessionId, archive: true })}>
+          <button type="button" className="rl-solid" disabled={busy} onClick={close}>
             Close it
           </button>
-          <button type="button" className="rl-soft" disabled={busy} onClick={() => setConfirm(null)}>
+          <button type="button" className="rl-soft" disabled={busy} onClick={keepOpen}>
             Keep it open
           </button>
         </div>
@@ -112,6 +137,20 @@ export function SessionControls({ sessionId, noun }: { sessionId: string; noun: 
           {error}
         </p>
       )}
+    </>
+  );
+}
+
+export function SessionControls({ sessionId, noun }: { sessionId: string; noun: string }) {
+  const controls = useSessionControls(sessionId);
+  return (
+    <section className="rl-record" aria-label="Control">
+      <h3>{controls.line}</h3>
+      <div className="rl-controls">
+        <ControlButtons controls={controls} />
+      </div>
+      <small>{PAUSE_HELP}</small>
+      <ControlAsk controls={controls} noun={noun} />
     </section>
   );
 }

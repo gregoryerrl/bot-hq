@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { FindingView } from "../lib/bindings";
 import { cn } from "../lib/cn";
@@ -21,7 +22,15 @@ import { CheckIcon, WarnIcon } from "./icons";
  * Renders nothing when there's nothing to surface. Refetched live via the
  * `session:findings_changed` event (Providers GlobalEventSync → FINDINGS_KEYS).
  */
-export function SessionFindingsBanner({ sessionId }: { sessionId: string }) {
+export function SessionFindingsBanner({
+  sessionId,
+  onOpen,
+}: {
+  sessionId: string;
+  /** Makes the line a button that shows the findings themselves (Relay's
+   *  session page); without it the line is text, as on the classic page. */
+  onOpen?: () => void;
+}) {
   const { data: findings } = useTauriQuery<FindingView[]>(
     "list_session_findings",
     { sessionId },
@@ -29,27 +38,33 @@ export function SessionFindingsBanner({ sessionId }: { sessionId: string }) {
   );
   if (!findings || findings.length === 0) return null;
 
+  const line = (className: string, title: string, children: ReactNode) =>
+    onOpen ? (
+      <button type="button" className={cn(className, "underline")} title={title} onClick={onOpen}>
+        {children}
+      </button>
+    ) : (
+      <span className={className} title={title}>
+        {children}
+      </span>
+    );
+
   const openBlocking = findings.filter(
     (f) => f.status === "open" && f.severity === "blocking",
   );
   if (openBlocking.length > 0) {
     const escalated = openBlocking.filter((f) => f.raise_count >= 2).length;
-    return (
+    return line(
+      cn("text-secondary", escalated > 0 && "font-semibold"),
+      escalated > 0
+        ? `${escalated} re-raised and still undispositioned — needs your attention`
+        : "Unresolved blocking findings — they must be fixed or rebutted before committing",
       <>
-        <span
-          className={cn("text-secondary", escalated > 0 && "font-semibold")}
-          title={
-            escalated > 0
-              ? `${escalated} re-raised and still undispositioned — needs your attention`
-              : "Unresolved blocking findings — they must be fixed or rebutted before committing"
-          }
-        >
-          <WarnIcon className="mr-1 inline-block size-3 align-middle" />
-          {openBlocking.length} unresolved finding
-          {openBlocking.length === 1 ? "" : "s"}
-          {escalated > 0 ? ` (${escalated} re-raised)` : ""}
-        </span>
-      </>
+        <WarnIcon className="mr-1 inline-block size-3 align-middle" />
+        {openBlocking.length} unresolved finding
+        {openBlocking.length === 1 ? "" : "s"}
+        {escalated > 0 ? ` (${escalated} re-raised)` : ""}
+      </>,
     );
   }
 
@@ -62,16 +77,13 @@ export function SessionFindingsBanner({ sessionId }: { sessionId: string }) {
       f.status !== "open",
   );
   if (awaitingConfirm.length > 0) {
-    return (
+    return line(
+      "text-secondary",
+      "An escalated finding was resolved; awaiting confirmation (approve_finding)",
       <>
-        <span
-          className="text-secondary"
-          title="An escalated finding was resolved; awaiting confirmation (approve_finding)"
-        >
-          <CheckIcon className="mr-1 inline-block size-3 align-middle" />
-          {awaitingConfirm.length} fixed — awaiting confirmation
-        </span>
-      </>
+        <CheckIcon className="mr-1 inline-block size-3 align-middle" />
+        {awaitingConfirm.length} fixed — awaiting confirmation
+      </>,
     );
   }
 
@@ -83,16 +95,13 @@ export function SessionFindingsBanner({ sessionId }: { sessionId: string }) {
     (f) => f.status === "open" && f.severity === "advisory",
   );
   if (openAdvisories.length > 0) {
-    return (
+    return line(
+      "text-on-surface-variant",
+      "Open advisory findings — non-blocking; close_session lists them once before the session archives",
       <>
-        <span
-          className="text-on-surface-variant"
-          title="Open advisory findings — non-blocking; close_session lists them once before the session archives"
-        >
-          {openAdvisories.length} advisor
-          {openAdvisories.length === 1 ? "y" : "ies"} open
-        </span>
-      </>
+        {openAdvisories.length} advisor
+        {openAdvisories.length === 1 ? "y" : "ies"} open
+      </>,
     );
   }
   return null;

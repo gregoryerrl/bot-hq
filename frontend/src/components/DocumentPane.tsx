@@ -52,6 +52,10 @@ interface DocumentPaneProps {
   /** The slug of the custom document to show first: Relay's link to a FOR YOU
    *  document names it. The user can click to any other tab as before. */
   openDoc?: string | null;
+  /** How the custom documents are offered: a tab each (the classic pane), or
+   *  one menu beside phases named in full (Relay's session page, where a dozen
+   *  documents took seven rows of tabs). */
+  documents?: "tabs" | "menu";
 }
 
 export const DocumentPane = memo(function DocumentPane({
@@ -59,7 +63,9 @@ export const DocumentPane = memo(function DocumentPane({
   sessionPhase,
   openTraySignal,
   openDoc = null,
+  documents = "tabs",
 }: DocumentPaneProps) {
+  const menu = documents === "menu";
   const [activePhase, setActivePhase] = useState<Phase>(
     sessionPhase ?? "investigate",
   );
@@ -217,6 +223,7 @@ export const DocumentPane = memo(function DocumentPane({
             setCustomSlug(null);
           }}
           count={pendingTrayCount}
+          named={menu}
         />
         <span className="mx-1 h-4 w-px bg-outline-variant" aria-hidden />
         <PhasePillRow
@@ -226,26 +233,38 @@ export const DocumentPane = memo(function DocumentPane({
             setCustomSlug(null);
             setActivePhase(p);
           }}
+          named={menu}
         />
-        <span className="mx-1 h-4 w-px bg-outline-variant" aria-hidden />
+        {!menu && <span className="mx-1 h-4 w-px bg-outline-variant" aria-hidden />}
         {/* The custom documents are tabs OF THE ROW (`contents`: the strip
             draws no box of its own), so they wrap across the whole pane like
             the Tray and phase tabs before them; the "+" stays last. A box of
             its own, flex-1 beside the phase tabs, wrapped them into a narrow
             column instead (seen in the rig with nine documents). */}
         <div className="contents" data-testid="custom-doc-strip">
-          {customDocs.map((d) => (
-            <CustomDocPill
-              key={d.id}
-              slug={d.slug}
-              actionItem={d.kind === "user_action"}
-              selected={!showTray && customDoc?.slug === d.slug}
-              onSelect={() => {
+          {menu ? (
+            <CustomDocMenu
+              docs={customDocs}
+              selected={showTray ? null : (customDoc?.slug ?? null)}
+              onSelect={(slug) => {
                 setShowTray(false);
-                setCustomSlug(d.slug);
+                setCustomSlug(slug);
               }}
             />
-          ))}
+          ) : (
+            customDocs.map((d) => (
+              <CustomDocPill
+                key={d.id}
+                slug={d.slug}
+                actionItem={d.kind === "user_action"}
+                selected={!showTray && customDoc?.slug === d.slug}
+                onSelect={() => {
+                  setShowTray(false);
+                  setCustomSlug(d.slug);
+                }}
+              />
+            ))
+          )}
           <button
             type="button"
             onClick={() => {
@@ -536,16 +555,63 @@ function CustomDocPill({
   );
 }
 
+/** The custom documents as one menu: the ones meant for the user first, under
+ *  their own heading and counted on the closed menu, since no badge shows
+ *  there. Draws nothing for a session with none. */
+function CustomDocMenu({
+  docs,
+  selected,
+  onSelect,
+}: {
+  docs: SessionDocumentView[];
+  selected: string | null;
+  onSelect: (slug: string) => void;
+}) {
+  if (docs.length === 0) return null;
+  const yours = docs.filter((d) => d.kind === "user_action");
+  const others = docs.filter((d) => d.kind !== "user_action");
+  const options = (list: SessionDocumentView[]) =>
+    list.map((d) => (
+      <option key={d.id} value={d.slug}>
+        {d.slug}
+      </option>
+    ));
+  return (
+    <select
+      aria-label="Other documents"
+      value={selected ?? ""}
+      onChange={(e) => onSelect(e.target.value)}
+      className={cn(
+        "min-w-[11rem] max-w-[16rem] flex-1 rounded border bg-surface-container px-2 py-1 font-label-caps text-label-caps",
+        selected ? "border-primary text-primary" : "border-outline-variant text-on-surface-variant",
+      )}
+    >
+      <option value="" disabled>
+        {`Other documents (${docs.length})${yours.length > 0 ? ` · ${yours.length} for you` : ""}`}
+      </option>
+      {yours.length > 0 && <optgroup label="For you">{options(yours)}</optgroup>}
+      {yours.length > 0 ? (
+        others.length > 0 && <optgroup label="Of this session">{options(others)}</optgroup>
+      ) : (
+        options(others)
+      )}
+    </select>
+  );
+}
+
 // ---- Tray tab ----------------------------------------------------------
 
 function TrayPill({
   selected,
   onSelect,
   count,
+  named,
 }: {
   selected: boolean;
   onSelect: () => void;
   count: number;
+  /** Written as the phases named beside it are, not in capitals. */
+  named: boolean;
 }) {
   const hasPending = count > 0;
   return (
@@ -555,7 +621,8 @@ function TrayPill({
       aria-selected={selected}
       onClick={onSelect}
       className={cn(
-        "inline-flex items-center gap-1 border-b-2 px-2 py-1 font-label-caps text-label-caps uppercase transition-colors",
+        "inline-flex items-center gap-1 border-b-2 px-2 py-1 font-label-caps text-label-caps transition-colors",
+        !named && "uppercase",
         // The underline marks the SELECTED tab only (`SubTabButton`'s rule):
         // a pending tray says so with its colour, its pulse and its count.
         selected

@@ -42,6 +42,15 @@ describe("the keyboard map", () => {
     expect(keyAction(ev("?"), true)).toBeNull();
   });
 
+  it("leaves the page behind an open dialog alone", () => {
+    const dialog = document.createElement("div");
+    dialog.setAttribute("aria-modal", "true");
+    const button = dialog.appendChild(document.createElement("button"));
+    expect(keyAction(ev("h", { target: button }), false)).toBeNull();
+    expect(keyAction(ev("j", { target: dialog }), false)).toBeNull();
+    expect(keyAction(ev("K", { ctrlKey: true, shiftKey: true, target: button }), false)).toBe("classic");
+  });
+
   it("takes Ctrl+Shift+K back to the classic UI from anywhere, a field or a hosted page included", () => {
     const input = document.createElement("input");
     expect(keyAction(ev("K", { ctrlKey: true, shiftKey: true }), false)).toBe("classic");

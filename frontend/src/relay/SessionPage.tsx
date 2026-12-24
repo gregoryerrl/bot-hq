@@ -16,7 +16,6 @@ import { HealthDot } from "../components/HealthDot";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { MeetingDialog } from "../components/MeetingDialog";
 import { ScheduledRuns } from "../components/ScheduledRuns";
-import { SessionFindingsBanner } from "../components/SessionFindingsBanner";
 import { WorkHoldBanner } from "../components/WorkHoldBanner";
 import { type Phase } from "../components/PhasePill";
 import { SessionPolicyPanel } from "../app/SessionPolicyPanel";
@@ -34,7 +33,8 @@ import { useHealthStore } from "../stores/health";
 import { BackLink } from "./BackLink";
 import { queueOrder, type Card } from "./cards";
 import { QueueCard } from "./QueueCard";
-import { SessionControls } from "./SessionControls";
+import { ControlAsk, ControlButtons, useSessionControls } from "./SessionControls";
+import { SessionFindings } from "./SessionFindings";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
 import { useSessionProjects, useStanding } from "./useRelayData";
 
@@ -97,6 +97,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   const onViewFile = useCallback((path: string) => setViewFile({ sessionId, path }), [sessionId]);
   const [openTraySignal, setOpenTraySignal] = useState(0);
   const openTray = useCallback(() => setOpenTraySignal((n) => n + 1), []);
+  const controls = useSessionControls(sessionId);
   const [meetingOpen, setMeetingOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // The title being renamed (null: not renaming) and what the last header
@@ -185,8 +186,8 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   return (
     <div className="rl-sess">
       <header className="rl-sesshead">
-        <BackLink />
         <div className="rl-sesstitle">
+          <BackLink />
           {renaming === null ? (
             <h2>{title}</h2>
           ) : (
@@ -204,6 +205,53 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
             />
           )}
           {project !== undefined && <span className="rl-achip">{project ?? "No project"}</span>}
+          {closed && <span className="rl-achip">Closed</span>}
+          <span className="rl-sesstools">
+            {!closed && <ControlButtons controls={controls} />}
+            {!closed && renaming === null && (
+              <button type="button" className="rl-soft" onClick={() => setRenaming(session.data!.title)}>
+                Rename
+              </button>
+            )}
+            {!closed && (
+              <button type="button" className="rl-soft" onClick={() => setMeetingOpen(true)}>
+                Meeting
+              </button>
+            )}
+            <button type="button" className="rl-soft" aria-label="Session settings" onClick={() => setSettingsOpen(true)}>
+              Settings
+            </button>
+            <Link
+              className="rl-sessclassic"
+              aria-label="Open the classic page"
+              title="Open the classic page: context history and the split are there"
+              to={classicSessionPath(sessionId)}
+            >
+              Classic page
+            </Link>
+          </span>
+        </div>
+        {!closed && phaseAsked !== null && (
+          <div role="alertdialog" aria-label="Change the phase" className="rl-confirm rl-ask">
+            <p>
+              Move this session {phase ? `from ${phase} ` : ""}to {phaseAsked}? Its participants are told, and a halted
+              session goes on from there.
+            </p>
+            <button type="button" className="rl-solid" onClick={() => void advance(phaseAsked)}>
+              Move it to {phaseAsked}
+            </button>
+            <button type="button" className="rl-soft" autoFocus onClick={() => setPhaseAsked(null)}>
+              {phase ? `Stay in ${phase}` : "Leave it"}
+            </button>
+          </div>
+        )}
+        {headError && (
+          <p role="alert" className="rl-alert">
+            {headError}
+          </p>
+        )}
+        {!closed && <ControlAsk controls={controls} noun="session" />}
+        <div className="rl-sessnow">
           {closed ? (
             <span className="rl-achip">{phase ? `Phase: ${phase}` : "No phase recorded"}</span>
           ) : (
@@ -227,70 +275,30 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
               </select>
             </label>
           )}
-          {closed && <span className="rl-achip">Closed</span>}
-          <span className="rl-sesstools">
-            {!closed && renaming === null && (
-              <button type="button" className="rl-soft" onClick={() => setRenaming(session.data!.title)}>
-                Rename
-              </button>
-            )}
-            {!closed && (
-              <button type="button" className="rl-soft" onClick={() => setMeetingOpen(true)}>
-                Meeting
-              </button>
-            )}
-            <button type="button" className="rl-soft" onClick={() => setSettingsOpen(true)}>
-              Session settings
-            </button>
-            <Link className="rl-sessclassic" to={classicSessionPath(sessionId)}>
-              Open the classic page
-            </Link>
-          </span>
+          <ul className="rl-roster" aria-label="Who is in this session">
+            {participants.map((p) => {
+              const label = participantLabel(p);
+              return (
+                <li key={p.slug} data-state={!p.enabled ? "off" : busySlugs.has(p.slug) ? "busy" : "idle"}>
+                  <HealthDot health={participantRuntime(health, participants, p)} name={label} />
+                  <span>{label}</span>
+                  <small>
+                    {!p.enabled
+                      ? "disabled"
+                      : busySlugs.has(p.slug)
+                        ? "working"
+                        : p.participation_mode === "on_mention"
+                          ? "on mention"
+                          : "not working"}
+                  </small>
+                  <ContextMeter context={participantRuntime(agentContext, participants, p)} name={label} />
+                </li>
+              );
+            })}
+          </ul>
+          {!closed && <p className="rl-sessstate">{controls.line}</p>}
+          <SessionFindings sessionId={sessionId} nameOf={(agent) => authorLabel(agent, labels)} />
         </div>
-        {!closed && phaseAsked !== null && (
-          <div role="alertdialog" aria-label="Change the phase" className="rl-confirm rl-ask">
-            <p>
-              Move this session {phase ? `from ${phase} ` : ""}to {phaseAsked}? Its participants are told, and a halted
-              session goes on from there.
-            </p>
-            <button type="button" className="rl-solid" onClick={() => void advance(phaseAsked)}>
-              Move it to {phaseAsked}
-            </button>
-            <button type="button" className="rl-soft" autoFocus onClick={() => setPhaseAsked(null)}>
-              {phase ? `Stay in ${phase}` : "Leave it"}
-            </button>
-          </div>
-        )}
-        {headError && (
-          <p role="alert" className="rl-alert">
-            {headError}
-          </p>
-        )}
-        <ul className="rl-roster" aria-label="Who is in this session">
-          {participants.map((p) => {
-            const label = participantLabel(p);
-            return (
-              <li key={p.slug} data-state={!p.enabled ? "off" : busySlugs.has(p.slug) ? "busy" : "idle"}>
-                <HealthDot health={participantRuntime(health, participants, p)} name={label} />
-                <span>{label}</span>
-                <small>
-                  {!p.enabled
-                    ? "disabled"
-                    : busySlugs.has(p.slug)
-                      ? "working"
-                      : p.participation_mode === "on_mention"
-                        ? "on mention"
-                        : "not working"}
-                </small>
-                <ContextMeter context={participantRuntime(agentContext, participants, p)} name={label} />
-              </li>
-            );
-          })}
-        </ul>
-        <div className="rl-sessfind">
-          <SessionFindingsBanner sessionId={sessionId} />
-        </div>
-        {!closed && <SessionControls sessionId={sessionId} noun="session" />}
       </header>
       <div className="rl-sessbody rl-hosted rl-skin">
         <section className="rl-sesschat" aria-label="Chat">
@@ -397,14 +405,17 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
             sessionPhase={phase}
             openTraySignal={openTraySignal}
             openDoc={search.get("doc")}
+            documents="menu"
           />
         </section>
       </div>
-      <FileViewerDialog target={viewFile} onClose={() => setViewFile(null)} />
-      {/* One instance per session, as on the classic page: no form state
-          outlives the session it belongs to. */}
-      <MeetingDialog key={sessionId} sessionId={sessionId} open={meetingOpen} onClose={() => setMeetingOpen(false)} />
-      <SessionPolicyPanel sessionId={sessionId} open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <div className="rl-skin rl-over">
+        <FileViewerDialog target={viewFile} onClose={() => setViewFile(null)} />
+        {/* One instance per session, as on the classic page: no form state
+            outlives the session it belongs to. */}
+        <MeetingDialog key={sessionId} sessionId={sessionId} open={meetingOpen} onClose={() => setMeetingOpen(false)} />
+        <SessionPolicyPanel sessionId={sessionId} open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      </div>
     </div>
   );
 }

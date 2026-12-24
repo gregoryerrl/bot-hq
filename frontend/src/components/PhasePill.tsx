@@ -32,9 +32,11 @@ interface PhasePillProps {
   phase: Phase;
   selected: boolean;
   onSelect: (p: Phase) => void;
+  /** The phase's whole name instead of its letter (Relay's session page). */
+  named?: boolean;
 }
 
-export function PhasePill({ phase, selected, onSelect }: PhasePillProps) {
+export function PhasePill({ phase, selected, onSelect, named = false }: PhasePillProps) {
   return (
     <button
       type="button"
@@ -42,7 +44,8 @@ export function PhasePill({ phase, selected, onSelect }: PhasePillProps) {
       aria-selected={selected}
       onClick={() => onSelect(phase)}
       className={cn(
-        "inline-flex items-center gap-1 border-b-2 px-2 py-1 font-label-caps text-label-caps uppercase transition-colors",
+        "inline-flex items-center gap-1 border-b-2 px-2 py-1 font-label-caps text-label-caps transition-colors",
+        named ? "capitalize" : "uppercase",
         // The accent is the SELECTED pill's (round 12). `cn` is clsx, not
         // tailwind-merge: with the tint and `text-on-surface-variant` both on
         // an unselected pill, whichever rule the stylesheet emits later won —
@@ -55,7 +58,7 @@ export function PhasePill({ phase, selected, onSelect }: PhasePillProps) {
       )}
       title={phase}
     >
-      <span>{label[phase]}</span>
+      <span>{named ? phase : label[phase]}</span>
     </button>
   );
 }
@@ -63,10 +66,12 @@ export function PhasePill({ phase, selected, onSelect }: PhasePillProps) {
 export function PhasePillRow({
   selected,
   onSelect,
+  named,
 }: {
   // `null` = no phase highlighted (e.g. the sibling Tray tab is active).
   selected: Phase | null;
   onSelect: (p: Phase) => void;
+  named?: boolean;
 }) {
   return (
     <div className="flex items-center gap-1">
@@ -76,6 +81,7 @@ export function PhasePillRow({
           phase={p}
           selected={p === selected}
           onSelect={onSelect}
+          named={named}
         />
       ))}
     </div>

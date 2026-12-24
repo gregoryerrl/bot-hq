@@ -621,17 +621,30 @@
 /* ---- a session (SessionPage.tsx): Relay's header over the classic chat, composer and documents ---- */
 .relay .rl-sess { height: 100%; min-height: 0; display: flex; flex-direction: column; }
 .relay .rl-sessmsg { padding: 22px 26px; }
-.relay .rl-sesshead { padding: 14px 22px 12px; border-bottom: 1px solid var(--line); display: grid; gap: 8px; }
+.relay .rl-sesshead { padding: 10px 22px; border-bottom: 1px solid var(--line); display: grid; gap: 7px; }
 .relay .rl-sesstitle { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .relay .rl-sesstitle h2 { font-size: 20px; letter-spacing: -0.7px; margin: 0; font-weight: 700; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
 .relay .rl-sesstools { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.relay .rl-sesstools .rl-soft { padding: 3px 9px; font-size: 12px; }
+.relay .rl-sesstools .rl-solid,
+.relay .rl-sesstools .rl-soft { padding: 3px 9px; font-size: 12px; box-shadow: none; }
+/* Who is in it, what it waits on and its findings: one line under the title. */
+.relay .rl-sessnow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; min-width: 0; }
+.relay .rl-sessstate { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
 .relay .rl-sessclassic { font-size: 12px; color: var(--info); }
 .relay .rl-phase { display: inline-flex; align-items: center; gap: 6px; font: 11px var(--mono); color: var(--mute); }
 .relay .rl-phase select,
 .relay .rl-rename { background: var(--bg2); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; font: inherit; }
 .relay .rl-rename { font-size: 18px; font-weight: 700; min-width: 16ch; }
 .relay .rl-sessfind:empty { display: none; }
+.relay .rl-sessfind button { padding: 0; border: 0; background: none; font-size: 12px; color: var(--info); text-underline-offset: 2px; }
+.relay .rl-sessfind button.text-secondary { color: var(--owner); }
+.relay .rl-findings { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.relay .rl-findings li { padding: 10px 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg2); }
+.relay .rl-findings li[data-open="false"] { opacity: 0.75; }
+.relay .rl-findhead { margin: 0 0 6px; font-size: 12px; color: var(--mute); }
+.relay .rl-findhead b { color: var(--ink); }
+.relay .rl-findings code { font: 12px var(--mono); color: var(--mute); overflow-wrap: anywhere; }
+.relay .rl-findans { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 12px; color: var(--mute); }
 .relay .rl-roster { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
 .relay .rl-roster li { display: flex; gap: 6px; align-items: center; padding: 3px 9px; border-radius: 7px; background: var(--surf); border: 1px solid var(--line); }
 .relay .rl-roster li span { font-weight: 600; color: var(--ink); }
@@ -645,10 +658,7 @@
 .relay .rl-sessfoot { padding: 0 12px 10px; display: grid; gap: 8px; }
 .relay .rl-sesscards { display: grid; gap: 8px; max-height: 24vh; overflow-y: auto; }
 .relay .rl-sessdocs { flex: 2 1 0; min-width: 0; min-height: 0; border-left: 1px solid var(--line); }
-.relay .rl-sesshead .rl-record { margin: 0; padding: 7px 11px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
-.relay .rl-sesshead .rl-record h3 { margin: 0; }
-.relay .rl-sesshead .rl-record small { flex-basis: 100%; }
-.relay .rl-sesshead .rl-controls { margin: 0; }
+.relay .rl-sesshead .rl-confirm { margin-top: 0; }
 .relay .rl-sesstray p { margin: 0 0 6px; }
 
 /* ---- a planner task (RelayTask.tsx): Relay's header over the classic task page's body ---- */

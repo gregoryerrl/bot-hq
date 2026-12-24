@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a session's page gives its room to the chat and the documents.** Its head took almost a third of the page; it is two lines now, with Pause and Close among the other buttons. The documents name their phases in full instead of I, P, A and V, and the others are in one menu, with those meant for you first. "2 advisories open" is a link that shows what the findings say. With a dialog open, a letter key no longer moves the page behind it.
+
 **Relay: every page wears Relay's look, and "+ Session" opens where you are.** A session's page, Settings, the New session dialog, Sessions, Planner, Library and Plugins kept the classic navy and orange inside Relay; they have Relay's colours, type and rounded corners now. The classic interface looks as before. "+ Session" opens the dialog over the page you are on instead of taking you to Sessions; Cancel leaves you there, and a session you create opens at once.
 
 **Relay: the frame says where you are and how to go back.** A session and a task have a link back to the page you opened them from. The Sessions, Planner, Library and Plugins buttons keep their names on a smaller window, because the way back is now a short "Classic UI" button. The Settings button is marked while Settings is open. The line at the bottom says the latest event in plain words. The keyboard map stands in the middle, and has G for Agents and R for Records.

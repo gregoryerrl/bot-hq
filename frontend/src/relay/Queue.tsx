@@ -195,7 +195,9 @@ export function Queue() {
           </div>
         </div>
       )}
-      <FileViewerDialog target={viewFile} onClose={() => setViewFile(null)} />
+      <div className="rl-skin rl-over">
+        <FileViewerDialog target={viewFile} onClose={() => setViewFile(null)} />
+      </div>
     </div>
   );
 }

@@ -39,6 +39,8 @@ let trayRead: "ok" | "pending" | "fail";
 let staleOnce: boolean;
 let phaseRefusal: string | null;
 let phaseNow: string;
+let docs: unknown[];
+let findings: unknown[];
 const BODY_FILE_GATE = "gh issue comment 5 --body-file /tmp/x.md";
 
 beforeEach(() => {
@@ -48,6 +50,8 @@ beforeEach(() => {
   staleOnce = false;
   phaseRefusal = null;
   phaseNow = "apply";
+  docs = [];
+  findings = [];
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -82,6 +86,9 @@ beforeEach(() => {
           { id: 2, slug: "eyes", role_display_name: "EYES", model_display_name: "Model B", turn_position: 1, participation_mode: "on_mention", enabled: true, color: null, label: null },
         ];
       case "session_doc_search":
+        return docs;
+      case "list_session_findings":
+        return findings;
       case "cl_index_search":
       case "get_session_messages":
         return [];
@@ -127,7 +134,65 @@ describe("Relay's session page", () => {
       "href",
       "/relay/classic/sessions/s-1",
     );
-    expect(screen.getByRole("region", { name: "Control" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pause" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Close…" })).toBeInTheDocument();
+    // What it waits on stands beside who is in it, not in a box of its own.
+    expect(screen.getByText("No live activity read; it may not be running.")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Control" })).not.toBeInTheDocument();
+  });
+
+  it("names the phases in full and keeps the other documents in one menu, his own first", async () => {
+    docs = [
+      { id: 1, session_id: "s-1", slug: "apply", phase: "apply", kind: null, body: "what was applied", created_at: "2026-12-21T10:00:00Z", updated_at: "2026-12-21T10:00:00Z" },
+      { id: 2, session_id: "s-1", slug: "notes", phase: null, kind: null, body: "some notes", created_at: "2026-12-21T10:01:00Z", updated_at: "2026-12-21T10:01:00Z" },
+      { id: 3, session_id: "s-1", slug: "notes@1", phase: null, kind: null, body: "older notes", created_at: "2026-12-21T10:01:00Z", updated_at: "2026-12-21T10:01:00Z" },
+      { id: 4, session_id: "s-1", slug: "letter", phase: null, kind: "user_action", body: "the letter to send", created_at: "2026-12-21T10:02:00Z", updated_at: "2026-12-21T10:02:00Z" },
+    ];
+    renderPage();
+    const pane = await screen.findByRole("region", { name: "Documents" });
+    expect(await within(pane).findByText("what was applied")).toBeInTheDocument();
+    for (const name of ["investigate", "plan", "apply", "verify"]) {
+      expect(within(pane).getByRole("tab", { name })).toBeInTheDocument();
+    }
+    const menu = within(pane).getByRole("combobox", { name: "Other documents" });
+    expect(within(menu).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "Other documents (2) · 1 for you",
+      "letter",
+      "notes",
+    ]);
+    fireEvent.change(menu, { target: { value: "letter" } });
+    expect(await within(pane).findByText("the letter to send")).toBeInTheDocument();
+    expect(within(pane).getByRole("tab", { name: "apply" })).toHaveAttribute("aria-selected", "false");
+    fireEvent.click(within(pane).getByRole("tab", { name: "apply" }));
+    expect(await within(pane).findByText("what was applied")).toBeInTheDocument();
+    expect(menu).toHaveValue("");
+  });
+
+  it("opens the findings behind their count, and answers none of them", async () => {
+    const finding = (id: number, over: Record<string, unknown>) => ({
+      id, session_id: "s-1", finding_uid: `f-${id}`, agent: "eyes", severity: "advisory", summary: `finding ${id}`,
+      code_ref: null, status: "open", disposition_reason: null, disposed_by: null, raise_count: 1,
+      reviewer_approved: false, created_at: "2026-12-21T10:00:00Z", updated_at: "2026-12-21T10:00:00Z", ...over,
+    });
+    findings = [
+      finding(1, { status: "fixed", severity: "blocking", disposed_by: "hands", disposition_reason: "read once now" }),
+      finding(2, { code_ref: "src/a.rs:8" }),
+    ];
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "1 advisory open" }));
+    const dialog = await screen.findByRole("dialog", { name: "Findings of this session" });
+    const items = await within(dialog).findAllByRole("listitem");
+    expect(items.map((li) => li.textContent)).toEqual([
+      expect.stringContaining("finding 2"),
+      expect.stringContaining("finding 1"),
+    ]);
+    expect(items[0]).toHaveTextContent("Advisory · open · EYES · Model B");
+    expect(items[0]).toHaveTextContent("src/a.rs:8");
+    expect(items[1]).toHaveTextContent("Blocks the commit · fixed");
+    expect(items[1]).toHaveTextContent("HANDS · Model A answeredread once now");
+    expect(within(dialog).getAllByRole("button")).toHaveLength(1);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("opening it starts nothing: no respawn of the session", async () => {
@@ -174,7 +239,8 @@ describe("Relay's session page", () => {
     expect(screen.getByText("Phase: apply")).toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: "Session phase" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Rename" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: "Control" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pause" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close…" })).not.toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     fireEvent.click(within(bar).getByRole("button", { name: "Reopen" }));
     await waitFor(() => expect(calls("reopen_session")[0]?.[1]).toEqual({ sessionId: "s-1" }));
