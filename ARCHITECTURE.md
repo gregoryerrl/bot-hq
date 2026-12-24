@@ -1282,6 +1282,22 @@ explicit, system-attributed non-preempting release; start alone does not clear
 Pause. A stale runtime replaced during resume requires a fresh state read/retry,
 so an old ticket never silently authorizes a new incarnation. Recipient guidance
 accepts authenticated delegated task directions without calling them human words.
+`send {…, deliver: "now"}` is the send, start and resume a controller makes by
+hand, in one call (`bridge/control_deliver.rs`). The message is checked and
+stored first, so a refused one starts nothing; a retry whose message was read
+does nothing. Then a dormant target is started, and one that rests under a halt
+or this controller's own Pause is resumed, each through its own function, with
+its own authority check and audit row. A refused step ends the call, and the
+reply says what was done. Never released: a pending approval gate, a Pause that
+is not this controller's (a held Pause with no row counts as somebody else's), a
+meeting's work hold, another controller's hold, a halt that waits for a restart
+or whose link cannot be read, and a provider limit's halt with a countdown. A
+dormant target under one of these is not started. `kept_at_rest` is shared with
+`hold`. What stands is read again after a start; as with a `resume` by hand, a
+halt declared between that read and the release is released too. The ticket's
+target is renewed only by the start's own receipt (`with_started_target`), its
+controller's half never. A provider limit's halt without a countdown is
+released, and `released` says that it was one.
 `hold {session_id, reason}` keeps a session at rest under the controller's own
 halt and deals no turn (`bridge/control_hold.rs`). A live ring decides whether
 the session is at rest (`SequencerCommand::Hold`, read before its pause gate); a

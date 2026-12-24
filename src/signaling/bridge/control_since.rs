@@ -25,7 +25,7 @@ const MESSAGE_BYTES: usize = 120;
 const DOCUMENTS: usize = 10;
 const DECISIONS: i64 = 10;
 const DECISION_BYTES: usize = 120;
-const HALT_REASON_BYTES: usize = 200;
+pub(super) const HALT_REASON_BYTES: usize = 200;
 const TASKS: usize = 5;
 const LAST_SAID_BYTES: usize = 300;
 

@@ -44,6 +44,7 @@ pub(crate) mod control_ci;
 pub(crate) mod control_conditions;
 pub(crate) mod control_since;
 pub(crate) mod control_inbox;
+mod control_deliver;
 pub mod control_hold;
 mod native_control;
 mod machine_state;

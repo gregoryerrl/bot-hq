@@ -362,6 +362,9 @@ mod pause_persistence_tests;
 #[path = "hold_tests.rs"]
 mod hold_tests;
 
+#[path = "deliver_tests.rs"]
+mod deliver_tests;
+
 #[cfg(unix)]
 #[path = "restart_cut_tests.rs"]
 mod restart_cut_tests;

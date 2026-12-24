@@ -1,0 +1,209 @@
+//! `app_control send` with `deliver: "now"`: the message, and then the start
+//! or the resume it waits for, in one call. Each step is the call a controller
+//! makes by hand, with its own check and audit row; what holds the target is
+//! read first, and [`SignalingBridge::what_stands`] says what is never
+//! released this way.
+use super::application_control::{called_by_message, unread_by};
+use super::control_claim::{ControlClaim, StartedRuntime};
+use super::control_since::{line, HALT_REASON_BYTES};
+use super::*;
+use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
+use crate::core::AppState;
+use crate::storage::HaltSnapshot;
+use anyhow::Context;
+use serde_json::{json, Value};
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Deliver {
+    Now,
+}
+
+/// What keeps a target from a turn.
+enum Stands {
+    /// Something this call does not release, and why.
+    Kept(String),
+    /// Nothing, or what the caller's own `resume` releases.
+    Free { halt: Option<HaltSnapshot>, paused_since: Option<String> },
+}
+
+/// What the call did beyond storing the message.
+#[derive(Default)]
+struct Done {
+    wake: bool,
+    started: bool,
+    resumed: bool,
+    released: Value,
+    why: Option<String>,
+}
+
+impl SignalingBridge {
+    pub(super) async fn control_send_now(&self, storage: &Storage, session: &str, request_id: &str, text: &str, claim: &ControlClaim) -> Result<Value> {
+        let core = self.app_state.get().and_then(Weak::upgrade).context("application control is not connected to the runtime")?;
+        let id = self.persist_controlled_message(storage, claim, request_id, text).await?;
+        self.notify_message_persisted(Arc::from(session), id);
+        let called = called_by_message(storage, session, text).await?;
+        let done = if called.is_empty() {
+            Done { why: Some("no participant of the session takes a turn by itself; name one with @".into()), ..Done::default() }
+        } else if unread_by(storage, id, &called).await?.is_empty() {
+            Done { why: Some("the message was delivered before; nothing was done".into()), ..Done::default() }
+        } else {
+            let woken = self.summon(storage, session, id, &called).await?;
+            let mut done = self.release_for(&core, storage, claim, id, &called).await;
+            done.wake |= woken;
+            done
+        };
+        Ok(json!({"sent": true, "message_id": id, "wake_requested": done.wake, "started": done.started, "resumed": done.resumed,
+            "released": done.released, "why": done.why}))
+    }
+
+    /// Start or resume the target, as far as the caller may. A refused step
+    /// ends it; what was done until then is in the answer.
+    async fn release_for(&self, core: &Arc<AppState>, storage: &Storage, claim: &ControlClaim, message: i64, called: &[i64]) -> Done {
+        let session = claim.target();
+        let dormant = !core.has_live_runtime(session).await;
+        let mut done = Done::default();
+        let mut claim = claim.clone();
+        let mut stands = self.what_stands(core, storage, &claim).await;
+        if dormant && matches!(stands, Stands::Free { paused_since: None, .. }) {
+            match self.audited(storage, &claim, "start", self.start_step(core, session, &claim)).await {
+                Ok(receipt) => {
+                    done.started = receipt.is_some();
+                    // Only this start's own receipt renews the ticket's
+                    // target; without one a resume below is refused.
+                    if let Some(bound) = receipt.and_then(|receipt| claim.with_started_target(&receipt).ok()) {
+                        claim = bound;
+                    }
+                }
+                Err(e) => {
+                    done.why = Some(format!("not started: {e:#}; the message waits"));
+                    return done;
+                }
+            }
+            // The new ring has not heard of the message.
+            done.wake |= self.summon(storage, session, message, called).await.unwrap_or(false);
+            // The start took seconds.
+            stands = self.what_stands(core, storage, &claim).await;
+        }
+        let (halt, paused_since) = match stands {
+            Stands::Kept(why) => {
+                done.why = Some(format!("{why}; the message waits behind it"));
+                return done;
+            }
+            Stands::Free { halt: None, paused_since: None } => {
+                if !done.started && self.live_activity(session).await.is_some_and(|a| a.any_busy() || a.turn_in_flight()) {
+                    done.why = Some("a turn is under way; the message waits for its end, and behind any halt that turn declares".into());
+                }
+                return done;
+            }
+            Stands::Free { halt, paused_since } => (halt, paused_since),
+        };
+        match self.audited(storage, &claim, "resume", core.resume_session_controlled(session, &claim)).await {
+            Ok(()) => {
+                if dormant && !done.started {
+                    // The resume started it. Its release deals the front of
+                    // the rotation; whoever else the message names is called.
+                    done.started = true;
+                    let front = called_by_message(storage, session, "").await.unwrap_or_default();
+                    let named: Vec<i64> = called.iter().copied().filter(|id| !front.contains(id)).collect();
+                    done.wake |= self.summon(storage, session, message, &named).await.unwrap_or(false);
+                }
+                done.resumed = true;
+                done.released = json!({
+                    "pause": paused_since.map(|since| json!({"by": "you", "since": since})),
+                    "halt": halt.map(|h| json!({"by": h.by, "since": h.at, "reason": line(&h.reason, HALT_REASON_BYTES),
+                        "provider_limit": h.reason.starts_with(PROVIDER_LIMIT_HALT_PREFIX)})),
+                });
+            }
+            Err(e) => done.why = Some(format!("not resumed: {e:#}; the message waits")),
+        }
+        done
+    }
+
+    /// Whether the target rests under something a message never releases: an
+    /// approval gate, a meeting's work hold, a Pause that is not the caller's,
+    /// another controller's hold, a halt that waits for a restart, or a
+    /// provider limit's countdown. What cannot be read counts as one.
+    async fn what_stands(&self, core: &AppState, storage: &Storage, claim: &ControlClaim) -> Stands {
+        self.read_what_stands(core, storage, claim)
+            .await
+            .unwrap_or_else(|e| Stands::Kept(format!("what holds the session could not be read ({e:#})")))
+    }
+
+    async fn read_what_stands(&self, core: &AppState, storage: &Storage, claim: &ControlClaim) -> Result<Stands> {
+        let (session, actor) = (claim.target(), &claim.actor);
+        // The live tracker first: a Pause just taken has no row yet.
+        let paused_live = self.live_activity(session).await.is_some_and(|a| a.is_paused());
+        let pause = storage.pause_of(session).await?;
+        let mine = pause.as_ref().is_some_and(|p| {
+            p.paused_by == crate::storage::PAUSED_BY_CONTROLLER
+                && p.controller_session.as_deref() == Some(actor.session_id.as_str())
+                && p.controller_slug.as_deref() == Some(actor.slug.as_str())
+        });
+        if (paused_live || pause.is_some()) && !mine {
+            return Ok(Stands::Kept(match &pause {
+                Some(p) if p.paused_by == crate::storage::PAUSED_BY_USER => format!("the user paused the session at {}", p.paused_at),
+                Some(p) => format!("another controller paused the session at {}", p.paused_at),
+                None => "the session is paused, and no record says that you paused it".into(),
+            }));
+        }
+        if core.meetings.hold_view(session).await?.active {
+            return Ok(Stands::Kept("the session's work is held for a meeting".into()));
+        }
+        let halt = storage.session_halt_snapshot(session).await?;
+        if let Some(why) = self.kept_at_rest(storage, session, halt.as_ref()).await? {
+            return Ok(Stands::Kept(why));
+        }
+        if let Some(halt) = &halt {
+            if let Some((by, slug)) = crate::storage::held_by(&halt.by).filter(|by| *by != (actor.session_id.as_str(), actor.slug.as_str())) {
+                return Ok(Stands::Kept(format!("the controller {slug} of {by} holds the session at rest")));
+            }
+            if let Some(at) = halt.wake_at.as_ref().filter(|_| halt.reason.starts_with(PROVIDER_LIMIT_HALT_PREFIX)) {
+                return Ok(Stands::Kept(format!("the session rests under a provider limit's halt, which wakes it at {at}")));
+            }
+        }
+        Ok(Stands::Free { halt, paused_since: pause.map(|p| p.paused_at) })
+    }
+
+    /// What neither a controller's hold nor its message puts aside: an open
+    /// approval gate, and a halt that waits for a restart.
+    pub(super) async fn kept_at_rest(&self, storage: &Storage, session: &str, halt: Option<&HaltSnapshot>) -> Result<Option<String>> {
+        if !storage.pending_gate_ids(session).await?.is_empty() {
+            return Ok(Some("an approval gate is pending in the session; it is answered first".into()));
+        }
+        #[cfg(unix)]
+        if let (Some(id), Some(data)) = (halt.and_then(|h| h.halt_id.clone()), self.data_dir()) {
+            use crate::restart::wake::HaltLink;
+            let (local, session) = (data.join(".local"), session.to_string());
+            return Ok(match tokio::task::spawn_blocking(move || crate::restart::wake::halt_awaits_restart(&local, &session, &id)).await? {
+                HaltLink::Free => None,
+                HaltLink::Held => Some("the session's halt waits for a restart, which wakes it".into()),
+                HaltLink::Unknown(why) => Some(format!("whether the session's halt waits for a restart could not be read ({why})")),
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = halt;
+        Ok(None)
+    }
+
+    pub(super) async fn start_step(&self, core: &Arc<AppState>, session: &str, claim: &ControlClaim) -> Result<Option<StartedRuntime>> {
+        let started = core.ensure_session_started_controlled(session, claim).await?;
+        core.notify_session_created(session);
+        Ok(started)
+    }
+
+    /// One step under an audit row of its own, as its own call has.
+    async fn audited<T>(&self, storage: &Storage, claim: &ControlClaim, operation: &str, step: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        let audit = storage.start_control_audit(&claim.actor, Some(claim.target()), operation).await?;
+        let result = step.await;
+        let error = result.as_ref().err().map(|e| e.to_string());
+        if let Err(e) = storage.finish_control_audit(audit, error.as_deref()).await {
+            tracing::warn!(audit, ?e, "a delivered message's step was taken and its audit row not finished");
+        }
+        result
+    }
+
+    async fn live_activity(&self, session: &str) -> Option<Arc<ActivityTracker>> {
+        self.session_activity.lock().await.get(session).and_then(Weak::upgrade)
+    }
+}

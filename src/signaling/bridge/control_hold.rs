@@ -80,16 +80,9 @@ impl SignalingBridge {
         let session = claim.target();
         let storage = self.storage_handle().await.context("storage is unavailable")?;
         ensure!(storage.pause_of(session).await?.is_none(), "the session is paused; a Pause already keeps it at rest");
-        ensure!(storage.pending_gate_ids(session).await?.is_empty(), "an approval gate is pending in the session; it is answered first");
         let before = storage.session_halt_snapshot(session).await?;
-        #[cfg(unix)]
-        if let (Some(id), Some(data)) = (before.as_ref().and_then(|h| h.halt_id.clone()), self.data_dir()) {
-            let (local, session) = (data.join(".local"), session.to_string());
-            match tokio::task::spawn_blocking(move || crate::restart::wake::halt_awaits_restart(&local, &session, &id)).await? {
-                crate::restart::wake::HaltLink::Free => {}
-                crate::restart::wake::HaltLink::Held => anyhow::bail!("the session's halt waits for a restart, which wakes it; it is not replaced"),
-                crate::restart::wake::HaltLink::Unknown(why) => anyhow::bail!("whether the session's halt waits for a restart could not be read ({why}); nothing was held"),
-            }
+        if let Some(why) = self.kept_at_rest(&storage, session, before.as_ref()).await? {
+            anyhow::bail!("{why}; nothing was held");
         }
         let reason = crate::policy::secret_scan::redact_string(reason.trim().to_string());
         let owner = hold_owner(&claim.actor.session_id, &claim.actor.slug);

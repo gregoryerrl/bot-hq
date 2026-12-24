@@ -32,6 +32,9 @@ pub(crate) enum AppControlRequest {
         session_id: String,
         request_id: String,
         text: String,
+        /// `now`: start or resume the target for it
+        /// (`bridge::control_deliver`).
+        deliver: Option<super::control_deliver::Deliver>,
     },
     MessageStatus {
         session_id: String,
@@ -199,6 +202,19 @@ pub(super) async fn called_by_message(storage: &Storage, session: &str, text: &s
         called.extend(first.map(|p| p.id));
     }
     Ok(called)
+}
+
+/// Those of `called` the row `id` has not been delivered to.
+pub(super) async fn unread_by(storage: &Storage, id: i64, called: &[i64]) -> Result<Vec<i64>> {
+    let mut unread = Vec::new();
+    for participant in called {
+        let read: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM participant_deliveries WHERE participant_id = ? AND message_id = ? AND delivered_at IS NOT NULL AND withheld_reason IS NULL)")
+            .bind(participant).bind(id).fetch_one(storage.pool()).await?;
+        if !read {
+            unread.push(*participant);
+        }
+    }
+    Ok(unread)
 }
 
 /// One FOR YOU row as `action_items` shows it (Relay's Day shows the same
@@ -381,10 +397,15 @@ impl SignalingBridge {
                 }
             }
             AppControlRequest::Hold { session_id, reason } => self.control_hold(&session_id, reason, claim.as_ref().unwrap()).await,
+            // A start's futures stay out of the stack frame of every RPC.
+            AppControlRequest::Send { session_id, request_id, text, deliver: Some(super::control_deliver::Deliver::Now) } => {
+                Box::pin(self.control_send_now(&storage, &session_id, &request_id, &text, claim.as_ref().unwrap())).await
+            }
             AppControlRequest::Send {
                 session_id,
                 request_id,
                 text,
+                deliver: None,
             } => {
                 self.control_send(
                     &storage,
@@ -739,19 +760,19 @@ impl SignalingBridge {
         text: &str,
     ) -> Result<bool> {
         self.notify_message_persisted(Arc::from(session), id);
-        let recipients = called_by_message(storage, session, text).await?;
+        let called = called_by_message(storage, session, text).await?;
+        self.summon(storage, session, id, &called).await
+    }
+
+    /// The summons of [`summon_for_message`](Self::summon_for_message), for
+    /// those of `called` that have not read the row.
+    pub(super) async fn summon(&self, storage: &Storage, session: &str, id: i64, called: &[i64]) -> Result<bool> {
         let mut wake_requested = false;
         if let Some(ring) = self.session_ring(session).await {
-            for participant_id in recipients {
-                let unread: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM participant_deliveries WHERE participant_id = ? AND message_id = ? AND delivered_at IS NOT NULL AND withheld_reason IS NULL)")
-                    .bind(participant_id).bind(id).fetch_one(storage.pool()).await?;
-                if unread {
-                    wake_requested |= ring
-                        .try_send(crate::core::sequencer::SequencerCommand::Summon {
-                            participant_id,
-                        })
-                        .is_ok();
-                }
+            for participant_id in unread_by(storage, id, called).await? {
+                wake_requested |= ring
+                    .try_send(crate::core::sequencer::SequencerCommand::Summon { participant_id })
+                    .is_ok();
             }
         }
         Ok(wake_requested)
@@ -759,8 +780,7 @@ impl SignalingBridge {
 
     async fn control_start(&self, session_id: &str, claim: &super::control_claim::ControlClaim) -> Result<Value> {
         let core = self.app_state.get().and_then(Weak::upgrade).context("application control is not connected to the runtime")?;
-        core.ensure_session_started_controlled(session_id, claim).await?;
-        core.notify_session_created(session_id);
+        self.start_step(&core, session_id, claim).await?;
         Ok(json!({"status":"started", "session_id":session_id,
             "note":"Agents are available or orienting. Send after start (retry the same message request_id if it was queued while dormant). Resume explicitly to release Pause or a declared halt."}))
     }

@@ -1,0 +1,345 @@
+//! `app_control send` with `deliver: "now"` through the real tool call: what
+//! it starts and resumes, and what it leaves standing. A room of [`Held`] is
+//! dormant; [`Rooms`] starts it on a stub whose ring commands land here.
+use super::hold_tests::Held;
+use super::*;
+use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
+use crate::storage::{PausedBy, QuestionKind};
+use serde_json::{json, Value};
+
+type During = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+struct Rooms {
+    h: Held,
+    starts: Arc<AtomicU64>,
+    ring: mpsc::Receiver<SequencerCommand>,
+    _inputs: Arc<std::sync::Mutex<Vec<mpsc::Receiver<OutgoingUserMessage>>>>,
+}
+
+impl Rooms {
+    async fn new() -> Self {
+        Self::during(None).await
+    }
+
+    /// `during` runs while a start is under way.
+    async fn during(during: Option<During>) -> Self {
+        let h = Held::new().await;
+        let (ring_tx, ring) = mpsc::channel(64);
+        let starts = Arc::new(AtomicU64::new(0));
+        let inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (bridge, count, kept) = (h.f.state.bridge.clone(), starts.clone(), inputs.clone());
+        h.f.state.set_session_starter(Arc::new(move |id| {
+            let (bridge, count, kept, ring_tx, during) = (bridge.clone(), count.clone(), kept.clone(), ring_tx.clone(), during.clone());
+            Box::pin(async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                if let Some(during) = during {
+                    during().await;
+                }
+                let (handle, input) = crate::core::session::stub_session_for_tests(&id, &bridge).await;
+                kept.lock().unwrap().push(input);
+                bridge.register_session_activity(id.clone(), Arc::downgrade(&handle.activity)).await;
+                bridge.register_session_sequencer(id, ring_tx).await;
+                Ok(handle)
+            })
+        }));
+        Self { h, starts, ring, _inputs: inputs }
+    }
+
+    fn storage(&self) -> &Storage {
+        &self.h.f.state.storage
+    }
+
+    async fn deliver(&self, session: &str, request: &str, text: &str) -> anyhow::Result<Value> {
+        self.h
+            .rpc(json!({"action": "send", "session_id": session, "request_id": request, "text": text, "deliver": "now"}))
+            .await
+            .map(|v| v["result"].clone())
+    }
+
+    async fn activity(&self, session: &str) -> Arc<crate::core::ActivityTracker> {
+        self.h.f.state.sessions.lock().await[session].activity.clone()
+    }
+
+    async fn seat_of(&self, session: &str, slug: &str) -> i64 {
+        self.storage().participants_for_session(session).await.unwrap().iter().find(|p| p.slug == slug).unwrap().id
+    }
+
+    /// The steps the calls on `session` recorded since its brief.
+    async fn steps(&self, session: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT operation || ' ' || outcome FROM application_control_audit WHERE target_session = ? ORDER BY id LIMIT -1 OFFSET 1")
+            .bind(session)
+            .fetch_all(self.storage().pool())
+            .await
+            .unwrap()
+    }
+
+    /// What the stub rings were told: a summons by its participant, the
+    /// release a resume posts as 0.
+    fn told(&mut self) -> Vec<i64> {
+        std::iter::from_fn(|| self.ring.try_recv().ok())
+            .filter_map(|command| match command {
+                SequencerCommand::Summon { participant_id } => Some(participant_id),
+                SequencerCommand::UserMessage { .. } => Some(0),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn started(&self) -> u64 {
+        self.starts.load(Ordering::SeqCst)
+    }
+
+    async fn sql(&self, sql: &str) {
+        sqlx::query(sql).execute(self.storage().pool()).await.unwrap();
+    }
+}
+
+fn did(reply: &Value) -> (bool, bool, Option<&str>) {
+    assert_eq!(reply["sent"], true, "{reply}");
+    (reply["started"].as_bool().unwrap(), reply["resumed"].as_bool().unwrap(), reply["why"].as_str())
+}
+
+fn mine() -> PausedBy {
+    PausedBy::Controller { session: "driver".into(), slug: "hands".into() }
+}
+
+/// A dormant session: started, and resumed when a halt stands. A session its
+/// caller paused is started by the resume alone.
+#[tokio::test]
+async fn a_message_delivered_now_starts_a_dormant_session() {
+    let mut r = Rooms::new().await;
+    for id in ["bare", "halted", "paused"] {
+        r.h.room(id).await;
+    }
+    let reply = r.deliver("bare", "n1", "Go on.").await.unwrap();
+    assert_eq!(did(&reply), (true, false, None), "{reply}");
+    assert!(reply["released"].is_null() && reply["wake_requested"] == true, "{reply}");
+    assert_eq!(r.told(), [r.seat_of("bare", "hands").await]);
+    assert_eq!(r.steps("bare").await, ["send ok", "start ok"]);
+
+    r.storage().declare_session_halt("halted", "eyes", &format!("Which colour?\n{}", "é".repeat(200))).await.unwrap();
+    let reply = r.deliver("halted", "n2", "Go on.").await.unwrap();
+    assert_eq!(did(&reply), (true, true, None), "{reply}");
+    let halt = &reply["released"]["halt"];
+    assert_eq!((halt["by"].as_str(), halt["provider_limit"].as_bool()), (Some("eyes"), Some(false)));
+    let reason = halt["reason"].as_str().unwrap();
+    assert!(reason.starts_with("Which colour? é") && reason.len() <= 203, "{reason}");
+    assert!(halt["since"].is_string() && reply["released"]["pause"].is_null(), "{reply}");
+    assert_eq!(r.told(), [r.seat_of("halted", "hands").await, 0], "called before the release deals");
+    assert_eq!(r.steps("halted").await, ["send ok", "start ok", "resume ok"]);
+    assert_eq!(r.started(), 2);
+
+    r.storage().record_pause("paused", &mine(), crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    r.h.f.state.pause_records.note_stored("paused");
+    let reply = r.deliver("paused", "n3", "@eyes read the plan.").await.unwrap();
+    assert_eq!(did(&reply), (true, true, None), "{reply}");
+    assert_eq!((reply["released"]["pause"]["by"].as_str(), reply["released"]["halt"].is_null()), (Some("you"), true));
+    assert_eq!(r.told(), [0, r.seat_of("paused", "eyes").await], "the participant it names is called once a ring exists");
+    assert_eq!(r.steps("paused").await, ["send ok", "resume ok"]);
+    assert_eq!(r.storage().pause_of("paused").await.unwrap(), None);
+    r.h.f.end().await;
+}
+
+/// The message is checked first, and a retry of one that was read does
+/// nothing. One nobody has read yet is delivered by the retry.
+#[tokio::test]
+async fn a_message_refused_or_read_already_starts_nothing() {
+    let r = Rooms::new().await;
+    r.h.room("w").await;
+    for (request, text) in [("n1", " "), ("not an id", "Go on."), ("w-brief", "Another text.")] {
+        r.deliver("w", request, text).await.unwrap_err();
+    }
+    let bad = json!({"action": "send", "session_id": "w", "request_id": "n1", "text": "Go on.", "deliver": "later"});
+    r.h.rpc(bad).await.unwrap_err();
+    assert_eq!(r.started(), 0);
+
+    let brief = r.h.rpc(json!({"action": "send", "session_id": "w", "request_id": "w-brief", "text": "Do the next part."})).await.unwrap();
+    assert_eq!(brief["result"]["status"], "queued", "without the field the reply is as it was");
+    let id = brief["result"]["message_id"].as_i64().unwrap();
+    r.storage().commit_delivery(r.seat_of("w", "hands").await, &[(id, None)]).await.unwrap();
+    let reply = r.deliver("w", "w-brief", "Do the next part.").await.unwrap();
+    assert_eq!(did(&reply), (false, false, Some("the message was delivered before; nothing was done")));
+    assert_eq!((r.started(), reply["message_id"].as_i64()), (0, Some(id)));
+
+    r.sql("DELETE FROM participant_deliveries").await;
+    assert_eq!(did(&r.deliver("w", "w-brief", "Do the next part.").await.unwrap()), (true, false, None));
+    r.h.f.end().await;
+}
+
+/// What a message never releases, on a dormant and on a running session:
+/// it is stored, nothing is started or resumed, and the reply says why.
+#[tokio::test]
+async fn a_message_releases_nothing_that_is_not_its_senders_to_release() {
+    for running in [false, true] {
+        let r = Rooms::new().await;
+        let s = r.storage();
+        let cases = [
+            ("gated", "an approval gate is pending"),
+            ("limited", "a provider limit's halt, which wakes it at 2199-01-01T00:00:00Z"),
+            ("held", "the controller hands of second holds the session"),
+            ("users", "the user paused the session"),
+            ("others", "another controller paused the session"),
+            ("meeting", "held for a meeting"),
+        ];
+        for (id, _) in cases {
+            r.h.room(id).await;
+            if running {
+                r.h.f.state.ensure_session_started(id).await.unwrap();
+            }
+        }
+        let starts = r.started();
+        s.insert_tray_entry("gated", "g1", "hands", QuestionKind::Choice, "Run it?", Some(&["Approve".into(), "Reject".into()]), None, Some("true")).await.unwrap();
+        s.declare_temporary_session_halt("limited", "hands", &format!("{PROVIDER_LIMIT_HALT_PREFIX} \"a limit\""), "2199-01-01T00:00:00Z").await.unwrap();
+        s.declare_session_halt("held", "controller:second/hands", "mine").await.unwrap();
+        s.record_pause("users", &PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+        let other = PausedBy::Controller { session: "second".into(), slug: "hands".into() };
+        s.record_pause("others", &other, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+        r.h.f.state.meetings.set_hold("meeting", true, "user").await.unwrap();
+        for (id, why) in cases {
+            let halt = r.h.halt_of(id).await;
+            let reply = r.deliver(id, &format!("{id}-now"), "Go on.").await.unwrap();
+            let (started, resumed, said) = did(&reply);
+            assert!(!started && !resumed && reply["released"].is_null(), "{id}, running {running}: {reply}");
+            assert!(said.is_some_and(|said| said.contains(why) && said.ends_with("the message waits behind it")), "{id}, running {running}: {reply}");
+            assert_eq!(r.h.halt_of(id).await, halt, "{id}: the halt stands");
+            assert_eq!(r.steps(id).await, ["send ok"], "{id}");
+        }
+        assert!(s.pause_of("users").await.unwrap().is_some() && s.pause_of("others").await.unwrap().is_some());
+        assert_eq!(r.started(), starts, "nothing was started");
+        r.h.f.end().await;
+    }
+}
+
+/// A Pause that is held and has no row yet is not the caller's.
+#[tokio::test]
+async fn a_pause_without_a_record_is_somebody_elses() {
+    let r = Rooms::new().await;
+    r.h.room("w").await;
+    r.h.f.state.ensure_session_started("w").await.unwrap();
+    let activity = r.activity("w").await;
+    activity.latch_pause();
+    let reply = r.deliver("w", "n1", "Go on.").await.unwrap();
+    assert!(did(&reply).2.unwrap().contains("no record says that you paused it"), "{reply}");
+    assert!(activity.is_paused() && reply["resumed"] == false);
+    r.h.f.end().await;
+}
+
+/// A halt that waits for a restart is the restart's, and one whose link
+/// cannot be read may be.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_does_not_release_a_halt_that_waits_for_a_restart() {
+    let r = Rooms::new().await;
+    let f = &r.h.f;
+    let record = super::restart_runtime_tests::restart_wake_record(f, f.rows[0].id).await;
+    f.state.bridge.halt_for_restart("s1", &f.rows[0].slug, "installing".into(), &record.id, None).await.unwrap();
+    let reply = r.deliver("s1", "n1", "Go on.").await.unwrap();
+    assert!(did(&reply).2.unwrap().contains("waits for a restart, which wakes it"), "{reply}");
+    // The same with the session down.
+    let mut live = f.state.sessions.lock().await.remove("s1").unwrap();
+    f.state.quiesce_session_handle(&mut live).await.unwrap();
+    drop(live);
+    let reply = r.deliver("s1", "n2", "Go on.").await.unwrap();
+    assert!(did(&reply).2.unwrap().contains("waits for a restart, which wakes it"), "{reply}");
+    assert_eq!((r.started(), r.h.halt_of("s1").await.unwrap().1.as_str()), (0, "installing"));
+
+    let r = Rooms::new().await;
+    r.h.room("w").await;
+    r.storage().declare_session_halt("w", "hands", "done").await.unwrap();
+    let local = &r.h.f.state.paths.local_dir;
+    std::fs::create_dir_all(local).unwrap();
+    std::fs::write(local.join("restarts"), "not a folder").unwrap();
+    let reply = r.deliver("w", "n1", "Go on.").await.unwrap();
+    assert!(did(&reply).2.unwrap().contains("could not be read"), "{reply}");
+    assert_eq!(r.started(), 0);
+    r.h.f.end().await;
+}
+
+/// A running session: what the caller's own resume releases is released, and
+/// named. With nothing standing the message is all there is.
+#[tokio::test]
+async fn a_message_delivered_now_releases_what_its_senders_resume_does() {
+    let mut r = Rooms::new().await;
+    for id in ["plain", "timed", "limited", "held", "paused", "busy", "idle"] {
+        r.h.room(id).await;
+        r.h.f.state.ensure_session_started(id).await.unwrap();
+    }
+    let s = r.storage();
+    s.declare_session_halt("plain", "hands", "done").await.unwrap();
+    s.declare_temporary_session_halt("timed", "hands", "waiting on CI", "2199-01-01T00:00:00Z").await.unwrap();
+    s.declare_session_halt("limited", "hands", &format!("{PROVIDER_LIMIT_HALT_PREFIX} \"a limit\"")).await.unwrap();
+    s.declare_session_halt("held", "controller:driver/hands", "at rest").await.unwrap();
+    r.activity("paused").await.latch_pause();
+    s.record_pause("paused", &mine(), crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    r.told();
+    for (id, by) in [("plain", "hands"), ("timed", "hands"), ("limited", "hands"), ("held", "controller:driver/hands")] {
+        let reply = r.deliver(id, &format!("{id}-now"), "Go on.").await.unwrap();
+        assert_eq!(did(&reply), (false, true, None), "{id}: {reply}");
+        let halt = &reply["released"]["halt"];
+        assert_eq!((halt["by"].as_str(), halt["provider_limit"].as_bool()), (Some(by), Some(id == "limited")), "{id}: {reply}");
+        assert_eq!(r.told(), [r.seat_of(id, "hands").await, 0], "{id}");
+        assert_eq!(r.steps(id).await.last().unwrap(), "resume ok", "{id}");
+    }
+    let reply = r.deliver("paused", "now", "Go on.").await.unwrap();
+    assert_eq!(did(&reply), (false, true, None), "{reply}");
+    assert!(reply["released"]["pause"]["since"].is_string() && !r.activity("paused").await.is_paused(), "{reply}");
+    r.activity("busy").await.set_busy_slug("hands", true);
+    r.told();
+    for (id, why) in [("busy", Some("a turn is under way")), ("idle", None)] {
+        let reply = r.deliver(id, &format!("{id}-now"), "Go on.").await.unwrap();
+        let (started, resumed, said) = did(&reply);
+        assert!(!started && !resumed && said.is_some() == why.is_some() && said.unwrap_or("").contains(why.unwrap_or("")), "{id}: {reply}");
+        assert_eq!(r.told(), [r.seat_of(id, "hands").await], "{id}");
+        assert_eq!(r.steps(id).await, ["send ok"], "{id}");
+    }
+    r.h.f.end().await;
+}
+
+/// A start takes seconds: what stands is read again after it, and the grant
+/// and the caller's own Pause are checked again by the resume.
+#[tokio::test]
+async fn what_changes_during_the_start_is_seen_before_the_resume() {
+    for (case, sql, why) in [
+        ("a newer hold", "UPDATE sessions SET halt_declared_by = 'controller:second/hands' WHERE id = 'w'", "the controller hands of second holds"),
+        ("a lost grant", "UPDATE session_participants SET capabilities = '[]' WHERE session_id = 'driver'", "not resumed"),
+        ("a paused caller", "", "not resumed: caller was paused"),
+    ] {
+        let hook: Arc<std::sync::Mutex<Option<(Storage, Arc<crate::core::ActivityTracker>)>>> = Arc::default();
+        let inner = hook.clone();
+        let r = Rooms::during(Some(Arc::new(move || {
+            let (storage, driver) = inner.lock().unwrap().clone().unwrap();
+            Box::pin(async move {
+                match sql {
+                    "" => { driver.latch_pause(); }
+                    sql => { sqlx::query(sql).execute(storage.pool()).await.unwrap(); }
+                }
+            })
+        })))
+        .await;
+        *hook.lock().unwrap() = Some((r.storage().clone(), r.h.driver.clone()));
+        r.h.room("w").await;
+        r.storage().declare_session_halt("w", "hands", "done").await.unwrap();
+        let reply = r.deliver("w", "n1", "Go on.").await.unwrap();
+        let (started, resumed, said) = did(&reply);
+        assert!(started && !resumed && reply["released"].is_null(), "{case}: {reply}");
+        assert!(said.unwrap().contains(why), "{case}: {reply}");
+        assert_eq!(r.h.halt_of("w").await.unwrap().1, "done", "{case}: the halt stands");
+        r.h.driver.set_paused(false);
+        r.h.f.end().await;
+    }
+}
+
+/// A real ring: the participant the message names is dealt it, though the
+/// session rested under a halt.
+#[tokio::test]
+async fn a_message_delivered_now_reaches_the_participant_it_names() {
+    let mut r = Rooms::new().await;
+    r.storage().declare_session_halt("s1", "hands", "done").await.unwrap();
+    let text = format!("@{} read the plan.", r.h.f.rows[1].slug);
+    let reply = r.deliver("s1", "n1", &text).await.unwrap();
+    assert_eq!(did(&reply), (false, true, None), "{reply}");
+    let dealt = tokio::time::timeout(Duration::from_secs(5), r.h.f.seats[1].input.recv()).await;
+    assert!(dealt.is_ok_and(|input| input.is_some()), "the named participant is dealt a turn");
+    assert_eq!(r.h.halt_of("s1").await, None);
+    r.h.f.end().await;
+}

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 pub(super) struct Held {
     pub(super) f: Fixture,
-    _driver: Arc<crate::core::ActivityTracker>,
+    pub(super) driver: Arc<crate::core::ActivityTracker>,
 }
 
 const HOLDER: &str = "controller:driver/hands";
@@ -26,7 +26,7 @@ impl Held {
         let awaiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let driver = crate::core::ActivityTracker::new("driver", awaiting, bridge.clone(), vec!["hands".into()]);
         bridge.register_session_activity("driver".into(), Arc::downgrade(&driver)).await;
-        let held = Self { f, _driver: driver };
+        let held = Self { f, driver };
         held.make_controller("driver").await;
         held
     }
@@ -59,7 +59,7 @@ impl Held {
         self.rpc(json!({"action": "send", "session_id": session, "request_id": format!("{session}-{request}"), "text": "Do the next part."})).await.unwrap();
     }
 
-    async fn halt_of(&self, session: &str) -> Option<(String, String)> {
+    pub(super) async fn halt_of(&self, session: &str) -> Option<(String, String)> {
         self.f.state.storage.session_halt(session).await.unwrap().map(|(by, reason, _)| (by, reason))
     }
 

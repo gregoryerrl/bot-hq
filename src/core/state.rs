@@ -695,8 +695,14 @@ impl AppState {
     #[cfg(test)]
     pub(crate) fn start_gate_is_held(&self) -> bool { self.spawn_gate.try_lock().is_err() }
 
-    pub(crate) async fn ensure_session_started_controlled(&self, session_id: &str, claim: &crate::signaling::ControlClaim) -> Result<()> {
-        self.ensure_session_started_inner(session_id, Some(claim), false, false, None).await.map(drop)
+    /// The receipt, when this call started the runtime.
+    pub(crate) async fn ensure_session_started_controlled(&self, session_id: &str, claim: &crate::signaling::ControlClaim) -> Result<Option<crate::signaling::StartedRuntime>> {
+        self.ensure_session_started_inner(session_id, Some(claim), false, false, None).await
+    }
+
+    /// Whether the session runs: a runtime is in the map and has not died.
+    pub(crate) async fn has_live_runtime(&self, session_id: &str) -> bool {
+        self.sessions.lock().await.get(session_id).is_some_and(|handle| !handle.is_stale())
     }
 
     /// `start_paused`: the new runtime comes up with its Pause latched (the
@@ -1001,7 +1007,7 @@ impl AppState {
         }
         drop(guard);
         let started = match claim {
-            Some(claim) => self.ensure_session_started_controlled(session_id, claim).await,
+            Some(claim) => self.ensure_session_started_controlled(session_id, claim).await.map(drop),
             None => self.ensure_session_started(session_id).await,
         };
         // The row moved either way, so the frontend is told BEFORE the spawn
