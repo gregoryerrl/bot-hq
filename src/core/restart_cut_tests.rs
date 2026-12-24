@@ -1,0 +1,193 @@
+//! What a restart's dry run says of the work its stop would cut and of the
+//! caller's messages nobody has read, through the real tool call.
+use super::hold_tests::Held;
+use super::*;
+use crate::core::activity::BackgroundWork;
+use serde_json::{json, Value};
+
+impl Held {
+    /// `quiet_now` as the dry run answers it to the driver.
+    async fn quiet_now(&self) -> Value {
+        let opts = json!({"action": "restart", "commit": "a".repeat(40), "branch": "candidate", "review": "fixture", "dry_run": true});
+        self.rpc(opts).await.unwrap()["result"]["quiet_now"].clone()
+    }
+
+    async fn seat(&self, session: &str, slug: &str) -> i64 {
+        let all = self.f.state.storage.participants_for_session(session).await.unwrap();
+        all.iter().find(|p| p.slug == slug).unwrap().id
+    }
+
+    async fn sent(&self, session: &str, request: &str, text: &str) -> i64 {
+        let sent = self.rpc(json!({"action": "send", "session_id": session, "request_id": request, "text": text})).await.unwrap();
+        sent["result"]["message_id"].as_i64().unwrap()
+    }
+
+    async fn dealt(&self, session: &str, slug: &str, message: i64) {
+        let seat = self.seat(session, slug).await;
+        self.f.state.storage.commit_delivery(seat, &[(message, None)]).await.unwrap();
+    }
+
+    async fn sql(&self, sql: &str) {
+        sqlx::query(sql).execute(self.f.state.storage.pool()).await.unwrap();
+    }
+}
+
+fn ids(quiet: &Value) -> Vec<&str> {
+    quiet["undelivered"]["newest"].as_array().unwrap().iter().map(|u| u["request_id"].as_str().unwrap()).collect()
+}
+
+/// A message is unread until every participant it CALLS has been dealt it;
+/// what else shares its table, and sessions no message can reach, are left
+/// out. Each entry says what the message waits behind.
+#[tokio::test]
+async fn the_dry_run_names_messages_nobody_they_call_has_read() {
+    let h = Held::new().await;
+    for room in ["w", "gone"] {
+        h.room(room).await;
+    }
+    let quiet = h.quiet_now().await;
+    assert_eq!(ids(&quiet), ["gone-brief", "w-brief"], "newest first: {quiet}");
+    assert_eq!((quiet["undelivered"]["total"].as_i64(), quiet["undelivered"]["of_other_controllers"].as_i64()), (Some(2), Some(0)));
+    let entry = &quiet["undelivered"]["newest"][1];
+    assert_eq!((entry["session"].as_str(), entry["resume_needed"].as_bool()), (Some("w"), Some(true)), "{entry}");
+    assert!(entry["waits_behind"].as_str().unwrap().contains("dormant"), "{entry}");
+
+    // A closed session is never dealt anything.
+    h.sql("UPDATE sessions SET closed_at = '2026-12-01T00:00:00Z' WHERE id = 'gone'").await;
+    // A message to @eyes is not read by hands having had it, and the brief
+    // names nobody, so it calls the first active participant: hands.
+    let named = h.sent("w", "for-eyes", "@eyes please read the plan").await;
+    h.dealt("w", "hands", named).await;
+    assert_eq!(ids(&h.quiet_now().await), ["for-eyes", "w-brief"]);
+    h.dealt("w", "eyes", named).await;
+    assert_eq!(ids(&h.quiet_now().await), ["w-brief"]);
+
+    // bot-hq's own rows share the table, and an old message may have lost its
+    // receipt: neither is listed. Another controller's is a number.
+    for (request, source, age) in [("watch:3:41", "source_participant", "0"), ("old-one", "source_participant", "8"), ("theirs", "source_participant + 1000", "0")] {
+        let id = h.f.state.storage.post_to_channel("w", "system", None, "text", request, None).await.unwrap().message_id();
+        h.sql(&format!("UPDATE messages SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{age} days') WHERE id = {id}")).await;
+        h.sql(&format!(
+            "INSERT INTO delegated_messages SELECT source_session, {source}, '{request}', target_session, 'x', {id} FROM delegated_messages WHERE request_id = 'w-brief'"
+        ))
+        .await;
+    }
+    let quiet = h.quiet_now().await;
+    assert_eq!(ids(&quiet), ["w-brief"]);
+    assert_eq!(quiet["undelivered"]["of_other_controllers"], 1, "{quiet}");
+
+    // What it waits behind: a halt with a countdown ends by itself, a plain
+    // halt and a Pause do not.
+    let s = &h.f.state.storage;
+    s.declare_session_halt("w", "hands", "waiting for CI").await.unwrap();
+    let behind = |quiet: Value| {
+        let entry = &quiet["undelivered"]["newest"][0];
+        (entry["waits_behind"].as_str().unwrap().to_string(), entry["resume_needed"].as_bool().unwrap())
+    };
+    assert_eq!(behind(h.quiet_now().await), ("a halt".into(), true));
+    h.sql("UPDATE sessions SET halt_wake_at = '2026-12-24T09:00:00Z' WHERE id = 'w'").await;
+    assert_eq!(behind(h.quiet_now().await), ("a halt until 2026-12-24T09:00:00Z".into(), false));
+    s.record_pause("w", &crate::storage::PausedBy::User, crate::core::activity::PAUSE_AT_REST).await.unwrap();
+    assert_eq!(behind(h.quiet_now().await), ("a Pause".into(), true));
+    h.f.end().await;
+}
+
+/// A command that outlives its turn is named and does not hold the restart
+/// back; one nobody can count says so instead of zero.
+#[tokio::test]
+async fn the_dry_run_names_background_commands_without_waiting_for_them() {
+    let h = Held::new().await;
+    let activity = h.f.state.sessions.lock().await["s1"].activity.clone();
+    let quiet = h.quiet_now().await;
+    assert_eq!((quiet["ready"].as_bool(), &quiet["would_cut"]), (Some(true), &json!([])), "{quiet}");
+    activity.set_background("hands", Some(BackgroundWork::Reported(2)));
+    activity.set_background("eyes", Some(BackgroundWork::Reported(0)));
+    let quiet = h.quiet_now().await;
+    assert_eq!(quiet["would_cut"], json!([{"session": "s1", "participant": "hands", "background_commands": 2}]));
+    assert_eq!((quiet["ready"].as_bool(), &quiet["waiting_on"]), (Some(true), &json!([])), "named, not waited for: {quiet}");
+    // Codex's driver is gone: its commands went with it.
+    activity.set_background("hands", Some(BackgroundWork::Codex(std::sync::Weak::new())));
+    assert_eq!(h.quiet_now().await["would_cut"], json!([]));
+    h.f.end().await;
+}
+
+/// The same in the restart's record, in one step that is never cut mid-word.
+#[tokio::test]
+async fn the_record_says_what_the_restart_waits_on_and_cuts() {
+    let h = Held::new().await;
+    let bridge = &h.f.state.bridge;
+    let actor = bridge.controller_authority("driver", "hands").await.unwrap();
+    let line = || async {
+        let quiet = bridge.restart_quiet(&h.f.state.storage).await.unwrap();
+        bridge.restart_wait_line(&h.f.state.storage, &actor, &quiet).await
+    };
+    assert_eq!(line().await, "quiet");
+    let activity = h.f.state.sessions.lock().await["s1"].activity.clone();
+    activity.set_background("hands", Some(BackgroundWork::Reported(1)));
+    h.room("w").await;
+    assert_eq!(
+        line().await,
+        "quiet; the stop cuts what hands of s1 runs in the background (1); \
+         your message w-brief to w is unread, behind no runtime: the session is dormant"
+    );
+    activity.set_busy_slug("hands", true);
+    assert!(line().await.starts_with("waits on s1: a participant is working; the stop cuts"));
+    for n in 0..30 {
+        h.sent("w", &format!("another-message-{n}"), "read this").await;
+    }
+    let long = line().await;
+    assert!(long.chars().count() <= 1024 && long.ends_with(" more"), "{long}");
+    h.f.end().await;
+}
+
+/// Everything that holds a restart back is named by session, and a reading
+/// that is not ready always names something.
+#[tokio::test]
+async fn the_dry_run_names_what_the_restart_waits_for() {
+    let h = Held::new().await;
+    let (s, bridge) = (&h.f.state.storage, &h.f.state.bridge);
+    let activity = h.f.state.sessions.lock().await["s1"].activity.clone();
+    let names = |quiet: &Value| -> Vec<(String, String, Option<String>)> {
+        assert_eq!(quiet["ready"].as_bool().unwrap(), quiet["waiting_on"].as_array().unwrap().is_empty(), "{quiet}");
+        let text = |v: &Value| v.as_str().map(str::to_string);
+        quiet["waiting_on"].as_array().unwrap().iter().map(|w| (text(&w["session"]).unwrap(), text(&w["why"]).unwrap(), text(&w["gate"]))).collect()
+    };
+    let s1 = |why: &str, gate: Option<&str>| vec![("s1".to_string(), why.to_string(), gate.map(str::to_string))];
+
+    s.set_current_turn("driver", Some(h.seat("driver", "hands").await)).await;
+    let quiet = h.quiet_now().await;
+    assert_eq!(names(&quiet), [("driver".to_string(), "a turn is held".to_string(), None)]);
+    assert_eq!(quiet["waiting_on"][0]["yours"], true, "the caller's own turn says so");
+    s.set_current_turn("driver", None).await;
+
+    activity.set_busy_slug("hands", true);
+    let quiet = h.quiet_now().await;
+    assert_eq!(names(&quiet), s1("a participant is working", None));
+    assert!(quiet["waiting_on"][0].get("yours").is_none());
+    activity.set_busy_slug("hands", false);
+
+    let run = bridge.note_gate_running("s1", "gate-1", Duration::from_secs(60));
+    assert_eq!(names(&h.quiet_now().await), s1("an approved command is running", Some("gate-1")));
+    drop(run);
+
+    let options = ["Approve".to_string(), "Reject".to_string()];
+    s.insert_tray_entry("s1", "gate-2", "hands", crate::storage::QuestionKind::Approval, "Run it?", Some(&options), None, Some("gh pr view")).await.unwrap();
+    let now = crate::storage::now_utc();
+    h.sql(&format!("UPDATE session_tray SET status = 'answered', picked_option = 'Approve', answered_at = '{now}' WHERE choice_id = 'gate-2'")).await;
+    assert_eq!(names(&h.quiet_now().await), s1("an approved command has not started yet", Some("gate-2")));
+    h.sql(&format!("UPDATE session_tray SET run_started_at = '{now}' WHERE choice_id = 'gate-2'")).await;
+    assert_eq!(names(&h.quiet_now().await), s1("an approved command is running", Some("gate-2")));
+    h.sql("DELETE FROM session_tray WHERE choice_id = 'gate-2'").await;
+
+    activity.latch_pause();
+    assert_eq!(names(&h.quiet_now().await), s1("its Pause is not stored", None));
+    activity.set_paused(false);
+    let release = h.f.state.pause_records.begin_release(s, "s1").await.unwrap();
+    assert_eq!(names(&h.quiet_now().await), s1("its Pause is being stored or lifted", None));
+    drop(release);
+    let slot = h.f.state.meetings.slot("s1").unwrap();
+    slot.live_run.store(7, std::sync::atomic::Ordering::Release);
+    assert_eq!(names(&h.quiet_now().await), s1("a meeting is starting or live", None));
+    slot.live_run.store(0, std::sync::atomic::Ordering::Release);
+    h.f.end().await;
+}

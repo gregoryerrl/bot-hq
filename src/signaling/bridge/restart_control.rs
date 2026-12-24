@@ -61,6 +61,21 @@ pub(crate) struct Quiet {
     /// The paused sessions the restart carries across (#199, #221), for the
     /// operator: a settled Pause's held turn is not counted in `held_turns`.
     paused_carried: Vec<PausedCarried>,
+    /// What each count above that holds the restart back is about, by session
+    /// (in `BTreeSet` order, each once). Beside the counts, not among them:
+    /// the counts are written whole into a restart's record.
+    #[serde(skip)]
+    pub(super) waiting_on: std::collections::BTreeSet<WaitingOn>,
+}
+
+/// One session that holds the restart back, and why.
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct WaitingOn {
+    pub session: String,
+    pub why: &'static str,
+    /// The approved command, when `why` is about one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
 }
 
 /// One paused session the restart carries across, as the dry run shows it.
@@ -157,9 +172,15 @@ impl SignalingBridge {
         // In flight first: a release that ends between this read and the
         // rows below is seen settled there, and one that begins after is
         // held out by the barrier's admission before any swap.
-        let pause_writes = core.pause_records.in_flight().len();
-        let (held, running_gates, stale_gate_claims, approved_unclaimed) =
-            gate_quiet_counts(storage).await?;
+        let mut waiting_on = std::collections::BTreeSet::new();
+        let mut wait = |session: &str, why: &'static str, gate: Option<&str>| {
+            waiting_on.insert(WaitingOn { session: session.into(), why, gate: gate.map(str::to_string) });
+        };
+        let pause_writes = core.pause_records.in_flight();
+        pause_writes.iter().for_each(|id| wait(id, "its Pause is being stored or lifted", None));
+        let gates = gate_quiet_counts(storage).await?;
+        gates.running.iter().for_each(|(s, gate)| wait(s, "an approved command is running", Some(gate)));
+        gates.approved.iter().for_each(|(s, gate)| wait(s, "an approved command has not started yet", Some(gate)));
         let stored: std::collections::HashMap<String, crate::storage::SessionPause> = storage
             .paused_sessions()
             .await?
@@ -181,17 +202,21 @@ impl SignalingBridge {
             .filter(|(_, a)| {
                 a.any_busy() || (a.is_paused() && a.pause_detail() != Some(crate::core::activity::PAUSE_AT_REST))
             })
+            .inspect(|(id, _)| wait(id, "a participant is working", None))
             .count();
         let unstored_pauses = activities
             .iter()
             .filter(|(id, a)| a.is_paused() && !stored.contains_key(id.as_str()))
+            .inspect(|(id, _)| wait(id, "its Pause is not stored", None))
             .count();
-        let held_turns = held
+        let held_turns = gates
+            .held
             .iter()
             .filter(|id| {
                 let live_pause = live(id).map(|a| if a.is_paused() { a.pause_detail() } else { Some("unpaused") });
                 !held_turn_is_carried(live_pause, stored.contains_key(id.as_str()))
             })
+            .inspect(|id| wait(id, "a turn is held", None))
             .count() as i64;
         let paused_carried = stored
             .values()
@@ -209,24 +234,31 @@ impl SignalingBridge {
                     .to_string(),
             })
             .collect();
-        let active_commands = self
+        let active: Vec<(String, String)> = self
             .running_gates
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len();
+            .keys()
+            .cloned()
+            .collect();
+        active.iter().for_each(|(s, gate)| wait(s, "an approved command is running", Some(gate)));
         let meetings = core.meetings.starting_or_live();
-        Ok(Quiet {
+        meetings.iter().for_each(|s| wait(s, "a meeting is starting or live", None));
+        let quiet = Quiet {
             held_turns,
-            running_gates,
-            stale_gate_claims,
-            approved_unclaimed,
+            running_gates: gates.running.len() as i64,
+            stale_gate_claims: gates.stale,
+            approved_unclaimed: gates.approved.len() as i64,
             busy_sessions,
-            active_commands,
-            meetings,
-            pause_writes,
+            active_commands: active.len(),
+            meetings: meetings.len(),
+            pause_writes: pause_writes.len(),
             unstored_pauses,
             paused_carried,
-        })
+            waiting_on,
+        };
+        debug_assert_eq!(quiet.ready(), quiet.waiting_on.is_empty(), "what holds a restart back is named");
+        Ok(quiet)
     }
 
     #[cfg(unix)]
@@ -509,7 +541,13 @@ impl SignalingBridge {
             });
             let quiet = self.restart_quiet(storage).await;
             let quiet_view = match &quiet {
-                Ok(q) => json!({"ready":q.ready(),"counts":q}),
+                Ok(q) if opts.dry_run => {
+                    let mut view = self.restart_names(storage, actor, q).await;
+                    view["ready"] = json!(q.ready());
+                    view["counts"] = json!(q);
+                    view
+                }
+                Ok(_) => Value::Null,
                 Err(_) => json!({"ready":false,"observable":false}),
             };
             let ok = preview.checks.iter().all(|c| c.ok) && quiet.is_ok();
@@ -579,6 +617,14 @@ impl SignalingBridge {
     }
 }
 
+#[derive(Default)]
+struct GateQuiet {
+    held: Vec<String>,
+    running: Vec<(String, String)>,
+    stale: i64,
+    approved: Vec<(String, String)>,
+}
+
 /// The tray rows that keep a restart from being quiet: held turns, gate runs
 /// claimed and still running, claims older than 15 minutes, and approvals
 /// bot-hq itself will still run but has not claimed. Those are, in open
@@ -589,7 +635,8 @@ impl SignalingBridge {
 /// never claimed is never run later (nothing runs it at boot), so it is not
 /// counted: a push gate carried out by the hook, or a row from before run
 /// tracking.
-pub(crate) async fn gate_quiet_counts(storage: &Storage) -> Result<(Vec<String>, i64, i64, i64)> {
+/// The running and unclaimed ones by session and choice id.
+async fn gate_quiet_counts(storage: &Storage) -> Result<GateQuiet> {
     // The sessions holding a turn record, by id: a settled Pause's is carried
     // rather than waited for (#221, `restart_quiet`).
     let held: Vec<String> = sqlx::query_scalar(
@@ -597,15 +644,13 @@ pub(crate) async fn gate_quiet_counts(storage: &Storage) -> Result<(Vec<String>,
     )
     .fetch_all(storage.pool())
     .await?;
-    let (_, running, stale, approved): (i64, i64, i64, i64) = sqlx::query_as(
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
         "WITH gates AS (SELECT *, (julianday('now')-julianday(run_started_at))*86400 AS age FROM session_tray
-               WHERE result_row_id IS NULL AND run_refusal IS NULL AND command_text IS NOT NULL),
-             open_gates AS (SELECT * FROM gates WHERE EXISTS
-               (SELECT 1 FROM sessions s WHERE s.id = gates.session_id AND s.closed_at IS NULL))
-             SELECT (SELECT count(*) FROM sessions WHERE closed_at IS NULL AND current_turn_participant_id IS NOT NULL),
-                    (SELECT count(*) FROM gates WHERE run_started_at IS NOT NULL AND (age IS NULL OR age < 900)),
-                    (SELECT count(*) FROM gates WHERE run_started_at IS NOT NULL AND age >= 900),
-                    (SELECT count(*) FROM open_gates WHERE run_started_at IS NULL AND (
+               WHERE result_row_id IS NULL AND run_refusal IS NULL AND command_text IS NOT NULL)
+             SELECT session_id, choice_id,
+                    CASE WHEN run_started_at IS NULL THEN 'approved' WHEN age >= 900 THEN 'stale' ELSE 'running' END
+               FROM gates WHERE run_started_at IS NOT NULL
+                 OR (EXISTS (SELECT 1 FROM sessions s WHERE s.id = gates.session_id AND s.closed_at IS NULL) AND (
                        (status='answered' AND picked_option='Approve' AND run_not_before IS NOT NULL
                         AND julianday(run_not_before)<=julianday('now')
                         AND (run_not_after IS NULL OR julianday(run_not_after)>julianday('now')))
@@ -617,9 +662,17 @@ pub(crate) async fn gate_quiet_counts(storage: &Storage) -> Result<(Vec<String>,
                         AND (julianday('now')-julianday(answered_at))*86400 < 60
                         AND command_text NOT LIKE 'git push%' AND prompt NOT LIKE 'Allow `git push`%')))"
     )
-    .fetch_one(storage.pool())
+    .fetch_all(storage.pool())
     .await?;
-    Ok((held, running, stale, approved))
+    let mut gates = GateQuiet { held, ..Default::default() };
+    for (session, choice, state) in rows {
+        match state.as_str() {
+            "approved" => gates.approved.push((session, choice)),
+            "stale" => gates.stale += 1,
+            _ => gates.running.push((session, choice)),
+        }
+    }
+    Ok(gates)
 }
 
 #[cfg(unix)]
@@ -671,7 +724,7 @@ mod quiet_tests {
     }
 
     async fn unclaimed(s: &Storage) -> i64 {
-        gate_quiet_counts(s).await.unwrap().3
+        gate_quiet_counts(s).await.unwrap().approved.len() as i64
     }
 
     /// Only approvals bot-hq itself will still run keep a restart from being

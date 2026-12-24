@@ -362,6 +362,10 @@ mod pause_persistence_tests;
 #[path = "hold_tests.rs"]
 mod hold_tests;
 
+#[cfg(unix)]
+#[path = "restart_cut_tests.rs"]
+mod restart_cut_tests;
+
 /// A fixture whose first participant holds a live turn: the user's message
 /// was handed to it, so a direct command it asks for runs inside that turn.
 #[cfg(unix)]

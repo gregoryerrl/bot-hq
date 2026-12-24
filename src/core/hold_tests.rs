@@ -5,15 +5,15 @@ use super::*;
 use crate::core::Authored;
 use serde_json::{json, Value};
 
-struct Held {
-    f: Fixture,
+pub(super) struct Held {
+    pub(super) f: Fixture,
     _driver: Arc<crate::core::ActivityTracker>,
 }
 
 const HOLDER: &str = "controller:driver/hands";
 
 impl Held {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let f = Fixture::with_database(false, false).await;
         let (s, bridge) = (&f.state.storage, &f.state.bridge);
         let activity = f.state.sessions.lock().await["s1"].activity.clone();
@@ -36,7 +36,7 @@ impl Held {
             .bind(session).execute(self.f.state.storage.pool()).await.unwrap();
     }
 
-    async fn rpc(&self, args: Value) -> anyhow::Result<Value> {
+    pub(super) async fn rpc(&self, args: Value) -> anyhow::Result<Value> {
         rpc_as(&self.f.state, "driver", "token-driver", args).await
     }
 
@@ -45,7 +45,7 @@ impl Held {
     }
 
     /// A dormant session the driver has sent its brief to.
-    async fn room(&self, id: &str) {
+    pub(super) async fn room(&self, id: &str) {
         let s = &self.f.state.storage;
         s.create_session(id, id, None).await.unwrap();
         s.ensure_session_roster(id, 2).await.unwrap();

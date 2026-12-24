@@ -1,0 +1,189 @@
+//! What a restart's stop would cut that the quiet reading does not wait for:
+//! commands a participant runs outside a turn, and messages a controller sent
+//! that nobody it called has been dealt yet. Shown, never acted on: nothing
+//! here holds a restart back, starts or stops anything, and a reading that
+//! fails says "unknown" instead of failing the restart.
+use super::restart_control::Quiet;
+use super::*;
+use crate::storage::ControlActor;
+use serde_json::{json, Value};
+use std::sync::Weak;
+
+/// How many unread messages the dry run names; the rest are counted.
+const UNREAD_SHOWN: usize = 10;
+
+/// A `send` nobody it called has been dealt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Unread {
+    pub request_id: String,
+    pub session: String,
+    pub message_id: i64,
+    pub sent_at: String,
+    /// What the message waits behind, when it is more than the turn in flight.
+    pub behind: Option<String>,
+    /// The restart releases nothing: without a `resume` it stays unread.
+    pub resume_needed: bool,
+    mine: bool,
+}
+
+impl Unread {
+    fn shown(&self) -> Value {
+        json!({"request_id": self.request_id, "session": self.session, "message_id": self.message_id, "sent_at": self.sent_at,
+            "waits_behind": self.behind, "resume_needed": self.resume_needed})
+    }
+}
+
+impl SignalingBridge {
+    /// Commands running outside a turn, one entry per participant that has
+    /// any: `background_commands` is their number, or `"unknown"`.
+    pub(super) async fn restart_would_cut(&self) -> Vec<Value> {
+        let mut work = Vec::new();
+        for (session, activity) in self.session_activity.lock().await.iter() {
+            let Some(activity) = activity.upgrade() else { continue };
+            for (slug, background) in activity.background() {
+                // Codex's processes are listed whole: while its participant
+                // works, they are its turn's, which the restart waits for.
+                let of_a_turn = matches!(background, crate::core::activity::BackgroundWork::Codex(_)) && activity.is_busy_slug(&slug);
+                if !of_a_turn {
+                    work.push((session.clone(), slug, background));
+                }
+            }
+        }
+        // `running` may list processes.
+        let counted = tokio::task::spawn_blocking(move || {
+            work.into_iter().map(|(session, slug, work)| (session, slug, work.running())).collect::<Vec<_>>()
+        })
+        .await;
+        let Ok(mut counted) = counted else {
+            return vec![json!({"background_commands": "unknown"})];
+        };
+        counted.sort();
+        counted
+            .into_iter()
+            .filter(|(_, _, running)| *running != Some(0))
+            .map(|(session, slug, running)| {
+                json!({"session": session, "participant": slug, "background_commands": running.map_or(json!("unknown"), |n| json!(n))})
+            })
+            .collect()
+    }
+
+    /// The `send`s of the last seven days, to sessions still open, that not
+    /// every participant they call has been dealt; the newest first. Not
+    /// bot-hq's own wake rows and relays, which share the table: their ids
+    /// hold a colon, which a `send` id cannot. Seven days, because receipts
+    /// are deleted after 90 and an old message would then read as unread.
+    pub(super) async fn unread_sends(&self, storage: &Storage, actor: &ControlActor) -> Result<Vec<Unread>> {
+        let rows: Vec<(i64, String, String, i64, String, String)> = sqlx::query_as(
+            "SELECT d.source_participant, d.request_id, d.target_session, d.message_id, m.created_at, m.content \
+             FROM delegated_messages d JOIN messages m ON m.id = d.message_id AND m.session_id = d.target_session \
+             JOIN sessions s ON s.id = d.target_session \
+             WHERE s.closed_at IS NULL AND instr(d.request_id, ':') = 0 AND julianday(m.created_at) > julianday('now', '-7 days') \
+             AND EXISTS (SELECT 1 FROM session_participants p WHERE p.session_id = d.target_session AND p.enabled <> 0 \
+               AND NOT EXISTS (SELECT 1 FROM participant_deliveries r WHERE r.participant_id = p.id AND r.message_id = d.message_id \
+                 AND r.delivered_at IS NOT NULL AND r.withheld_reason IS NULL)) \
+             ORDER BY d.message_id DESC",
+        )
+        .fetch_all(storage.pool())
+        .await?;
+        let mut unread = Vec::new();
+        for (source, request_id, session, message_id, sent_at, text) in rows {
+            if !self.called_and_not_dealt(storage, &session, message_id, &text).await? {
+                continue;
+            }
+            let (behind, resume_needed) = self.message_waits_behind(storage, &session).await?;
+            unread.push(Unread { request_id, session, message_id, sent_at, behind, resume_needed, mine: source == actor.participant_id });
+        }
+        Ok(unread)
+    }
+
+    async fn called_and_not_dealt(&self, storage: &Storage, session: &str, message_id: i64, text: &str) -> Result<bool> {
+        for participant in super::application_control::called_by_message(storage, session, text).await? {
+            if !storage.wake_notice_delivered(participant, message_id).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// What keeps a new message from being dealt in `session`, and whether
+    /// only a `resume` lifts it.
+    async fn message_waits_behind(&self, storage: &Storage, session: &str) -> Result<(Option<String>, bool)> {
+        let runtime = self.session_activity.lock().await.get(session).and_then(Weak::upgrade);
+        if runtime.as_ref().is_some_and(|a| a.is_paused()) || storage.pause_of(session).await?.is_some() {
+            return Ok((Some("a Pause".into()), true));
+        }
+        let halt = storage.session_halt_snapshot(session).await?;
+        Ok(match (halt.map(|h| h.wake_at), runtime) {
+            (Some(Some(wake)), _) => (Some(format!("a halt until {wake}")), false),
+            (Some(None), _) => (Some("a halt".into()), true),
+            (None, None) => (Some("no runtime: the session is dormant".into()), true),
+            (None, Some(_)) => (None, false),
+        })
+    }
+
+    /// The names beside `quiet_now`'s counts.
+    pub(super) async fn restart_names(&self, storage: &Storage, actor: &ControlActor, quiet: &Quiet) -> Value {
+        let waiting: Vec<Value> = quiet
+            .waiting_on
+            .iter()
+            .map(|w| {
+                let mut shown = json!(w);
+                if w.session == actor.session_id {
+                    shown["yours"] = json!(true);
+                }
+                shown
+            })
+            .collect();
+        let undelivered = match self.unread_sends(storage, actor).await {
+            Ok(all) => {
+                let mine: Vec<&Unread> = all.iter().filter(|u| u.mine).collect();
+                json!({"total": mine.len(), "newest": mine.iter().take(UNREAD_SHOWN).map(|u| u.shown()).collect::<Vec<_>>(),
+                    "of_other_controllers": all.len() - mine.len()})
+            }
+            Err(e) => {
+                tracing::warn!(?e, "the restart reading could not list unread messages");
+                json!("unknown")
+            }
+        };
+        json!({"waiting_on": waiting, "would_cut": self.restart_would_cut().await, "undelivered": undelivered})
+    }
+
+    /// The same in one line for the restart's record: what it waits on, what
+    /// its stop would cut, and the caller's messages still unread.
+    pub(crate) async fn restart_wait_line(&self, storage: &Storage, actor: &ControlActor, quiet: &Quiet) -> String {
+        let mut said: Vec<String> = quiet.waiting_on.iter().map(|w| format!("waits on {}: {}", w.session, w.why)).collect();
+        if said.is_empty() {
+            said.push("quiet".into());
+        }
+        for cut in self.restart_would_cut().await {
+            said.push(match (cut["session"].as_str(), cut["participant"].as_str()) {
+                (Some(session), Some(slug)) => format!("the stop cuts what {slug} of {session} runs in the background ({})", cut["background_commands"]),
+                _ => "what runs in the background is unknown".into(),
+            });
+        }
+        match self.unread_sends(storage, actor).await {
+            Ok(all) => said.extend(all.iter().filter(|u| u.mine).map(|u| {
+                let behind = u.behind.as_deref().map(|b| format!(", behind {b}")).unwrap_or_default();
+                format!("your message {} to {} is unread{behind}", u.request_id, u.session)
+            })),
+            Err(_) => said.push("which of your messages are unread is unknown".into()),
+        }
+        one_step(&said)
+    }
+}
+
+/// `parts` in one line a restart's step keeps whole (it cuts at 1,024
+/// characters): what does not fit is counted.
+fn one_step(parts: &[String]) -> String {
+    let mut line = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        if line.chars().count() + part.chars().count() > 950 {
+            return format!("{line}; and {} more", parts.len() - i);
+        }
+        if i > 0 {
+            line.push_str("; ");
+        }
+        line.push_str(part);
+    }
+    line
+}

@@ -175,6 +175,24 @@ impl AppControlRequest {
     }
 }
 
+/// The enabled participants a host message calls, by id: the ones it names
+/// (`@slug`), else the first active one. Empty when there is nobody to call.
+pub(super) async fn called_by_message(storage: &Storage, session: &str, text: &str) -> Result<Vec<i64>> {
+    let mut called = Vec::new();
+    for slug in crate::core::mentions::parse_mention_slugs(text) {
+        if let Some(p) = storage.participant_by_mention(session, &slug).await?.filter(|p| p.enabled) {
+            if !called.contains(&p.id) {
+                called.push(p.id);
+            }
+        }
+    }
+    if called.is_empty() {
+        let first = storage.participants_for_session(session).await?.into_iter().find(|p| p.enabled && p.participation_mode == "active");
+        called.extend(first.map(|p| p.id));
+    }
+    Ok(called)
+}
+
 /// One FOR YOU row as `action_items` shows it (Relay's Day shows the same
 /// fields through `tauri_cmd::day`).
 fn action_item_json(r: &crate::storage::UserActionDoc) -> Value {
@@ -716,28 +734,7 @@ impl SignalingBridge {
         text: &str,
     ) -> Result<bool> {
         self.notify_message_persisted(Arc::from(session), id);
-        let mut recipients = Vec::new();
-        for slug in crate::core::mentions::parse_mention_slugs(text) {
-            if let Some(p) = storage
-                .participant_by_mention(session, &slug)
-                .await?
-                .filter(|p| p.enabled)
-            {
-                if !recipients.contains(&p.id) {
-                    recipients.push(p.id);
-                }
-            }
-        }
-        if recipients.is_empty() {
-            if let Some(p) = storage
-                .participants_for_session(session)
-                .await?
-                .into_iter()
-                .find(|p| p.enabled && p.participation_mode == "active")
-            {
-                recipients.push(p.id);
-            }
-        }
+        let recipients = called_by_message(storage, session, text).await?;
         let mut wake_requested = false;
         if let Some(ring) = self.session_ring(session).await {
             for participant_id in recipients {

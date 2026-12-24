@@ -133,10 +133,11 @@ pub struct MeetingRegistry {
 }
 
 impl MeetingRegistry {
-    pub(crate) fn starting_or_live(&self) -> usize {
-        self.slots.lock().unwrap_or_else(|e|e.into_inner()).values().filter(|slot|
+    /// The sessions with a meeting starting or live.
+    pub(crate) fn starting_or_live(&self) -> Vec<String> {
+        self.slots.lock().unwrap_or_else(|e|e.into_inner()).iter().filter(|(_, slot)|
             slot.live_run.load(std::sync::atomic::Ordering::Acquire) != 0 || slot.claim.borrow().is_some()
-        ).count()
+        ).map(|(session, _)| session.clone()).collect()
     }
     pub fn new(data_dir: PathBuf) -> Self {
         Self {

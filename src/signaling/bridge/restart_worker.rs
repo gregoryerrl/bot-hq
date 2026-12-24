@@ -249,6 +249,11 @@ impl SignalingBridge {
         let end = Instant::now() + Duration::from_secs(req.max_wait_secs);
         let mut consecutive = 0;
         job.record.mark("waiting-for-quiet", "")?;
+        // What it waits on, repeated under the same step when it changes: at
+        // most once a minute, and before every handover, so the record says
+        // what the stop was about to cut.
+        let mut said = String::new();
+        let mut look = Instant::now();
         loop {
             ensure!(!*job.cancel.borrow(), "restart cancelled");
             if Instant::now() >= end {
@@ -256,11 +261,16 @@ impl SignalingBridge {
                 anyhow::bail!("restart quiet wait expired");
             }
             self.authorize_control_effect(&job.claim).await?;
-            consecutive = if self.restart_quiet(&db).await?.ready() {
-                consecutive + 1
-            } else {
-                0
-            };
+            let quiet = self.restart_quiet(&db).await?;
+            consecutive = if quiet.ready() { consecutive + 1 } else { 0 };
+            if consecutive >= 2 || Instant::now() >= look {
+                let line = self.restart_wait_line(&db, &job.claim.actor, &quiet).await;
+                if line != said {
+                    let _ = job.record.try_mark("waiting-for-quiet", &line);
+                    said = line;
+                }
+                look = Instant::now() + Duration::from_secs(60);
+            }
             if consecutive >= 2 {
                 let attempt =
                     handover::prepare(&job.owner, &job.record, &built, &mut job.cancel).await?;
