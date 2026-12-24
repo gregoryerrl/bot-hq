@@ -13,7 +13,8 @@ struct Rooms {
     h: Held,
     starts: Arc<AtomicU64>,
     ring: mpsc::Receiver<SequencerCommand>,
-    _inputs: Arc<std::sync::Mutex<Vec<mpsc::Receiver<OutgoingUserMessage>>>>,
+    /// Dropping them is the runtimes ending for good.
+    inputs: Arc<std::sync::Mutex<Vec<mpsc::Receiver<OutgoingUserMessage>>>>,
 }
 
 impl Rooms {
@@ -42,7 +43,7 @@ impl Rooms {
                 Ok(handle)
             })
         }));
-        Self { h, starts, ring, _inputs: inputs }
+        Self { h, starts, ring, inputs }
     }
 
     fn storage(&self) -> &Storage {
@@ -294,6 +295,35 @@ async fn a_message_delivered_now_releases_what_its_senders_resume_does() {
         assert_eq!(r.told(), [r.seat_of(id, "hands").await], "{id}");
         assert_eq!(r.steps(id).await, ["send ok"], "{id}");
     }
+    r.h.f.end().await;
+}
+
+/// One participant's runtime died while another works: a start or a resume
+/// would replace both, so the message waits for the turn. With the turn over,
+/// a message starts the session.
+#[tokio::test]
+async fn a_message_never_ends_a_turn_beside_a_dead_runtime() {
+    let mut r =Rooms::new().await;
+    for id in ["bare", "halted"] {
+        r.h.room(id).await;
+        r.h.f.state.ensure_session_started(id).await.unwrap();
+        r.activity(id).await.set_busy_slug("hands", true);
+    }
+    r.storage().declare_session_halt("halted", "hands", "done").await.unwrap();
+    r.inputs.lock().unwrap().clear();
+    let starts = r.started();
+    for id in ["bare", "halted"] {
+        assert!(!r.h.f.state.has_live_runtime(id).await);
+        let reply = r.deliver(id, &format!("{id}-now"), "Go on.").await.unwrap();
+        let (started, resumed, said) = did(&reply);
+        assert!(!started && !resumed && said.unwrap().contains("a turn is under way"), "{id}: {reply}");
+        assert_eq!((r.started(), r.steps(id).await), (starts, vec!["send ok".to_string()]), "{id}");
+    }
+    r.activity("bare").await.set_busy_slug("hands", false);
+    // A start stops the old ring and waits for its answer; the stub has none.
+    r.ring.close();
+    let reply = r.deliver("bare", "bare-again", "Go on.").await.unwrap();
+    assert_eq!((did(&reply), r.started()), ((true, false, None), starts + 1), "{reply}");
     r.h.f.end().await;
 }
 

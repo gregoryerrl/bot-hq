@@ -64,7 +64,10 @@ impl SignalingBridge {
     /// ends it; what was done until then is in the answer.
     async fn release_for(&self, core: &Arc<AppState>, storage: &Storage, claim: &ControlClaim, message: i64, called: &[i64], busy: bool) -> Done {
         let session = claim.target();
-        let dormant = !core.has_live_runtime(session).await;
+        // One participant's runtime that died makes the session startable, and
+        // a start or a resume replaces them all: not while another works.
+        let live = core.has_live_runtime(session).await;
+        let dormant = !live && !busy;
         let mut done = Done::default();
         let mut claim = claim.clone();
         let mut stands = self.what_stands(core, storage, &claim).await;
@@ -91,6 +94,10 @@ impl SignalingBridge {
         let (halt, paused_since) = match stands {
             Stands::Kept(why) => {
                 done.why = Some(format!("{why}; the message waits behind it"));
+                return done;
+            }
+            Stands::Free { .. } if busy && !live => {
+                done.why = Some("a turn is under way beside a participant whose runtime ended, and a start would end that turn too; the message waits: send again when the turn is over".into());
                 return done;
             }
             Stands::Free { halt: None, paused_since: None } => {
