@@ -74,7 +74,13 @@ impl SignalingBridge {
             }
         }
         let asked = |session: &str| sessions.is_none_or(|all| all.iter().any(|s| s == session));
-        let from = watches.iter().map(|w| w.cursor).min().unwrap_or(frontier).min(frontier);
+        // A condition takes one row, the event that ended it, and none before:
+        // one that still runs would hold the start back until its deadline.
+        let start = |w: &ControlWatch| match (&w.condition, w.ended_event) {
+            (None, _) => Some(w.cursor),
+            (Some(_), ended) => ended.map(|id| w.cursor.max(id - 1)),
+        };
+        let from = watches.iter().filter_map(start).min().unwrap_or(frontier).min(frontier);
         let oldest: Option<i64> = sqlx::query_scalar("SELECT MIN(id) FROM control_events").fetch_one(storage.pool()).await?;
         // A card is read from its row, never from its event: an answered one
         // is a number, whatever its event said.
@@ -602,6 +608,43 @@ mod tests {
         sqlx::query("UPDATE control_watches SET cursor = 0 WHERE participant_id = ?").bind(other.participant_id).execute(r.storage.pool()).await.unwrap();
         let theirs = r.bridge.control_inbox(&r.storage, &other, None).await.unwrap();
         assert_eq!((&theirs["events"], &theirs["counts"]), (&json!([]), &json!({})));
+    }
+
+    /// A condition registered long ago and still running does not hold the
+    /// read back: the new event behind many rows is shown and gets a mark.
+    #[tokio::test]
+    async fn a_running_condition_does_not_hold_the_read_back() {
+        use super::super::control_conditions::tests::{ahead, register};
+        let r = rig().await;
+        let args = json!({"kind": "time", "at": ahead(&r, 60)});
+        register(&r, "runs", args, &ahead(&r, 3600), None, true).await.unwrap();
+        let began = r.storage.control_watch(r.actor.participant_id, "runs").await.unwrap().unwrap();
+        journal(&r, JOURNAL_SESSION, "journal_restart", None, "restarted").await;
+        for _ in 0..=PAGE {
+            journal(&r, "t", "message", None, "text").await;
+        }
+        watch(&r, "all", None, None).await;
+        let end = r.storage.max_control_event_id().await.unwrap();
+        r.bridge.control_watch_ack(&r.storage, &r.actor, "all", end).await.unwrap();
+        let new = journal(&r, "t", "halt_declared", None, "READY").await;
+        let read = r.bridge.inbox_upto(&r.storage, &r.actor, None, new, PAGE).await.unwrap();
+        assert_eq!((ids(&read, "events", "id"), &read["marks"]), (vec![json!(new)], &json!({"all": new})), "{read}");
+        assert_eq!((&read["markers"], &read["more_after"]), (&json!({}), &Value::Null), "an old restart is not told again");
+
+        // Ended, its one event is found where it lies.
+        let ending = NewControlEvent {
+            session_id: condition_event_session("runs"),
+            kind: "condition_met".into(),
+            ref_id: Some(crate::storage::condition_event_ref(began.id, began.participant_id)),
+            detail: Some("it is time".into()),
+            source_session: Some("c".into()),
+            source_slug: Some("hands".into()),
+            ..Default::default()
+        };
+        let ended = r.storage.end_condition_watch(began.id, "met", &ending).await.unwrap().unwrap().id;
+        r.bridge.control_watch_ack(&r.storage, &r.actor, "all", ended).await.unwrap();
+        let read = r.bridge.inbox_upto(&r.storage, &r.actor, None, ended, PAGE).await.unwrap();
+        assert_eq!((ids(&read, "events", "id"), &read["marks"]), (vec![json!(ended)], &json!({"runs": ended})), "{read}");
     }
 
     /// Text is cleaned before it is cut, and long identifiers still leave

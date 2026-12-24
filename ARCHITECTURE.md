@@ -1559,8 +1559,8 @@ are cut oldest first (messages, documents, decisions, then the tasks'
 
 **`inbox`** (`signaling::bridge::control_inbox`). `app_control inbox
 {sessions?}` — the one read for a wake: nothing moved, at most 4096 bytes. One
-pass over the journal, from the caller's lowest watch cursor to the newest id
-read first (or 20,000 rows: `more_after`), serves all its watches. `events` are
+pass over the journal, from the caller's lowest watch cursor (a condition
+counts from the event that ended it, not before) to the newest id read first (or 20,000 rows: `more_after`), serves all its watches. `events` are
 the rows `watch_matches` gives a watch above its cursor, oldest first, each
 with `id`, `at`, `session`, `kind`, `by`, `text` (160 B, cleaned before it is
 cut); a decision adds `choice_id`, `asks`, `review` (`review_state`'s word),
