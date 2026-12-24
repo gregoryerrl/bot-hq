@@ -318,6 +318,31 @@ describe("a question", () => {
     expect(calls("resolve_choice")).toHaveLength(0);
   });
 
+  it("takes no click of a still mouse after a line came on the card or its session's turn began", async () => {
+    pending = [card({ choice_id: "c-q", prompt: "Which way?" })];
+    renderQueue();
+    const cardEl = await screen.findByRole("region", { name: /Question from/ });
+    const option = () => within(cardEl).getAllByRole("button", { name: /Yes/ })[0]!;
+    fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 400 });
+    // A Driver's note comes over the options, which move down.
+    pending = [card({ choice_id: "c-q", prompt: "Which way?", notes: [{ choice_id: "c-q", session_id: "s-drv", session_title: "alpha driver", slug: "driver", at: "2026-12-21T10:02:00Z", pick: null, text: "read the plan first", outdated: false }] })];
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    await within(cardEl).findByText(/^alpha driver’s read/);
+    fireEvent.click(option(), { detail: 1 });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 401 });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 460 });
+    // Aimed again, and then a turn begins in its session, and ends.
+    act(() => useActivityStore.setState({ bySession: { "s-1": "busy" } }));
+    act(() => useActivityStore.setState({ bySession: { "s-1": "idle" } }));
+    fireEvent.click(option(), { detail: 1 });
+    expect(calls("send_user_response")).toHaveLength(0);
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 460 });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 480 });
+    fireEvent.click(option(), { detail: 1 });
+    await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+  });
+
   it("adds each card's answer to what is staged, shows a card its own only, and takes back only that", async () => {
     useActivityStore.setState({ bySession: { "s-1": "busy" }, busyBySession: {}, pauseDetailBySession: {} });
     const first = { choice_id: "c-1", picked: "neither" };

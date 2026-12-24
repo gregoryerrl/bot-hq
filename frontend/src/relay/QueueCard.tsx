@@ -36,14 +36,15 @@ const AIMED_PX = 10;
  * answer nobody aimed at. (A browser also reports a move when only the page
  * under the mouse changed, so the distance counts, not the event.)
  *
- * `beside` names what stands around the card: when it changes, the card can
- * have moved under a mouse that has not, and the wait starts again.
+ * `standing` names what stands on the card and around it: when it changes, the
+ * card's answers can have moved under a mouse that has not, and the wait
+ * starts again.
  */
-function useUnaimed(beside: string): boolean {
+function useUnaimed(standing: string): boolean {
   const [unaimed, setUnaimed] = useState(true);
-  const [stood, setStood] = useState(beside);
-  if (stood !== beside) {
-    setStood(beside);
+  const [stood, setStood] = useState(standing);
+  if (stood !== standing) {
+    setStood(standing);
     setUnaimed(true);
   }
   useEffect(() => {
@@ -66,7 +67,7 @@ function useUnaimed(beside: string): boolean {
       window.removeEventListener("mousemove", moved);
       window.removeEventListener("wheel", turned);
     };
-  }, [unaimed, beside]);
+  }, [unaimed, standing]);
   return unaimed;
 }
 
@@ -78,8 +79,8 @@ function useUnaimed(beside: string): boolean {
  * the focus and never while typing; one click sends exactly one answer (the
  * buttons lock while it is in flight), and the second click of a double click
  * none (`once`); no click of the mouse is taken until it has moved since the
- * card came (`useUnaimed`); an aged gate shows its exact command
- * and asks again before the second call; Approve stays locked while the
+ * card came or something on it or beside it changed (`useUnaimed`); an aged
+ * gate shows its exact command and asks again before the second call; Approve stays locked while the
  * reviewer has not read the request. Words typed in the card's own field
  * answer it only through the button beside them.
  */
@@ -113,7 +114,6 @@ export function QueueCard({
   const locked = gate && approveLocked(card);
   const review = gate ? reviewWords(card) : null;
 
-  const unaimed = useUnaimed(beside);
   const [busy, setBusy] = useState<string | null>(null);
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -130,6 +130,20 @@ export function QueueCard({
   // This answer joins what is staged; what waits for its delivery after the
   // turn is not overtaken by a send.
   const held = !gate && (working ? !known || !!mine : !!staged);
+  // Each of these adds or takes a line, or puts other buttons in the place of
+  // these, so what lies under a still mouse can be another answer by then.
+  const unaimed = useUnaimed(
+    [
+      beside,
+      working,
+      !!staged,
+      !!stale,
+      discarding,
+      !!error,
+      review,
+      ...(card.notes ?? []).map((n) => `${n.at}${n.outdated}`),
+    ].join(" "),
+  );
 
   const settle = async (
     send: () => Promise<boolean>,

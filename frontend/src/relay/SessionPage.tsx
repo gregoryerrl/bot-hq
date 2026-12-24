@@ -193,14 +193,16 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
     [trayRows],
   );
   // What stands under the chat grows upward, so whatever comes or goes there
-  // moves the open cards: rows of the tray, the halt, a work hold's banner, or
-  // another card opened. Each makes them wait for the mouse again.
+  // moves the open cards: rows of the tray, the halt, a work hold's banner, the
+  // composer's Pause bar, or another card opened. Each makes them wait for the
+  // mouse again.
   const [pickedCard, setPickedCard] = useState("");
   const { data: hold } = useTauriQuery<MeetingHoldView>("meeting_hold_get", { sessionId });
   const beside = [
     pickedCard,
     halt?.declared_at,
     hold?.hold?.active,
+    activity === "paused",
     ...trayRows.filter((r) => r.status === "pending" || r.scheduled).map((r) => r.choice_id),
   ].join(" ");
   const slugOf = (key: string) => (Object.hasOwn(slugs, key) ? slugs[key]! : key);
