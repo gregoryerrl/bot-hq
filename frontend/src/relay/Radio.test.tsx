@@ -346,6 +346,19 @@ describe("the Driver radio", () => {
     expect(radio().queryByText(/Enter sends/)).toBeNull();
   });
 
+  it("keeps the help until a press that took the focus is over, so the chat does not move under its click", async () => {
+    renderRelay();
+    const box = await radio().findByRole("textbox", { name: "Message this Driver" });
+    fireEvent.focus(box);
+    fireEvent.pointerDown(document.body);
+    fireEvent.blur(box);
+    expect(radio().getByText(/Enter sends/)).toBeInTheDocument();
+    fireEvent.pointerUp(document.body);
+    // The click comes in this same task, with the chat still in place.
+    expect(radio().getByText(/Enter sends/)).toBeInTheDocument();
+    await waitFor(() => expect(radio().queryByText(/Enter sends/)).toBeNull());
+  });
+
   it("sends nothing while the Driver is working, and points to Stage in the session", async () => {
     runtime = [
       { session_id: "s-drv", activity: "busy", pause_detail: null, slot0_busy: true, slot1_busy: false, busy_slots: [0], slot0_health: null, slot1_health: null, attention: null },

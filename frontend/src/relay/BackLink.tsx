@@ -22,12 +22,13 @@ const PAGES: [path: string, label: string][] = [
 export const DESK: Origin = { path: RELAY_BASE, label: "Desk" };
 
 /** The page of the top bar a path is, or null: one session, one task and
- *  Settings are opened from such a page and are none themselves. */
-export function originOf(pathname: string): Origin | null {
+ *  Settings are opened from such a page and are none themselves. `search` is
+ *  kept: it names the Queue's card and the Planner's view. */
+export function originOf(pathname: string, search = ""): Origin | null {
   if (pathname === RELAY_BASE) return DESK;
-  if (pathname === HOSTED_BASE) return { path: HOSTED_BASE, label: "Sessions" };
+  if (pathname === HOSTED_BASE) return { path: `${HOSTED_BASE}${search}`, label: "Sessions" };
   const page = PAGES.find(([path]) => pathname === path || pathname.startsWith(`${path}/`));
-  return page ? { path: pathname, label: page[1] } : null;
+  return page ? { path: `${pathname}${search}`, label: page[1] } : null;
 }
 
 /** The top bar's page the user was on last (`RelayApp`). */

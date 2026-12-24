@@ -85,7 +85,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   // The page a session or a task was opened from: its way back. Set while
   // drawing, so the page that opens reads it at once.
   const origin = useRef(DESK);
-  origin.current = originOf(pathname) ?? origin.current;
+  origin.current = originOf(pathname, search) ?? origin.current;
 
   // The top bar's Settings opens the tab last open there (`?tab=`).
   const [settingsPath, setSettingsPath] = useState(SETTINGS_PATH);

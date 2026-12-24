@@ -1,5 +1,6 @@
 import { PARTICIPANT_COLORS } from "../components/authorColor";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
+import { act, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -283,6 +284,55 @@ describe("New session dialog — participants", () => {
 // ===========================================================================
 // rc3 D12 — effort is per participant
 // ===========================================================================
+
+describe("New session dialog over another page (`dialogOnly`)", () => {
+  /** The dialog as Relay's "+ Session" draws it, up to a create under way. */
+  async function creating() {
+    mockBackend();
+    let answer!: () => void;
+    const plain = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd, args) =>
+      cmd === "create_session"
+        ? new Promise((resolve) => {
+            answer = () => resolve({ id: "s-new" });
+          })
+        : plain(cmd, args),
+    );
+    const onCreated = vi.fn();
+    const Frame = () => {
+      const [open, setOpen] = useState(true);
+      return open ? <Dashboard dialogOnly={{ onClose: () => setOpen(false), onCreated }} /> : null;
+    };
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter>
+          <Frame />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.change(await screen.findByPlaceholderText(/refactor auth flow/), { target: { value: "t" } });
+    await waitFor(() => expect(roleSelect(1).querySelectorAll("option").length).toBeGreaterThan(1));
+    if (!(roleSelect(1) as HTMLSelectElement).value) fireEvent.change(roleSelect(1), { target: { value: "1" } });
+    await waitFor(() => expect(createButton()).toBeEnabled());
+    fireEvent.click(createButton());
+    await screen.findByRole("button", { name: "Creating…" });
+    return { onCreated, answer: () => act(async () => answer()) };
+  }
+
+  it("opens the session it created", async () => {
+    const { onCreated, answer } = await creating();
+    await answer();
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+  });
+
+  it("leaves the user where they are when it was closed before the answer", async () => {
+    const { onCreated, answer } = await creating();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await answer();
+    expect(onCreated).not.toHaveBeenCalled();
+  });
+});
 
 describe("New session dialog — which account a participant bills (0090)", () => {
   /** Opus on the default dir, Opus on a second account, and a gateway row. */

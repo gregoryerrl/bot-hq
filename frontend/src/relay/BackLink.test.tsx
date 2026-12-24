@@ -26,4 +26,9 @@ describe("originOf", () => {
     // A project's planner is the page itself, not the list of projects.
     expect(originOf("/relay/classic/projects/sample")).toEqual({ path: "/relay/classic/projects/sample", label: "Planner" });
   });
+
+  it("goes back to the card or the view that was open", () => {
+    expect(originOf("/relay/queue", "?card=c-2")).toEqual({ path: "/relay/queue?card=c-2", label: "Queue" });
+    expect(originOf("/relay/classic/projects/sample", "?view=x")?.path).toBe("/relay/classic/projects/sample?view=x");
+  });
 });

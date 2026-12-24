@@ -16,7 +16,8 @@ export const TICKER_EVENTS: Readonly<Record<string, string>> = {
   // payload does not say which: the line says only that the card left.
   "session:choice_resolved": "a card left the queue",
   "session:awaiting_user": "halted",
-  "session:halt_cleared": "went on after its halt",
+  // This event carries no session, so its line reads on its own.
+  "session:halt_cleared": "a session's halt ended",
   "session:phase_changed": "moved to another phase",
   "session:findings_changed": "a review finding was filed or settled",
   "session:doc_changed": "a document was written",

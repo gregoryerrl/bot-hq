@@ -126,7 +126,7 @@ export function detailWords(
 }
 
 /**
- * A journal read on the page:counts by kind over the rows read so far, then
+ * A journal read on the page: counts by kind over the rows read so far, then
  * the rows, newest first, each with all it holds. `titleOf` names a session it
  * knows.
  */

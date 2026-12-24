@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useLayoutEffect, useRef, useState, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type SyntheticEvent } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import { usePromptcodes } from "../hooks/usePromptcodes";
@@ -25,6 +25,50 @@ const FIELD_MAX_PX = 180;
 
 /** How near its end the chat counts as at its end (the classic ChatPane's). */
 const AT_END_PX = 80;
+
+/**
+ * The field's help shows while the field has the focus. It stands in the flow,
+ * so taking it away moves the chat; a press takes the focus before the click
+ * is made, and a chat that moves in between loses the click. So a focus lost
+ * to a press keeps the help until the press is over and its click delivered.
+ */
+function useHelpWhileFocused() {
+  const [helping, setHelping] = useState(false);
+  const focused = useRef(false);
+  const pressed = useRef(false);
+  useEffect(() => {
+    let after: number | undefined;
+    const down = () => {
+      pressed.current = true;
+    };
+    const up = () => {
+      pressed.current = false;
+      // The click follows the pointer's release in the same task.
+      window.clearTimeout(after);
+      after = window.setTimeout(() => setHelping(focused.current), 0);
+    };
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("pointercancel", up, true);
+    return () => {
+      window.clearTimeout(after);
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("pointercancel", up, true);
+    };
+  }, []);
+  return {
+    helping,
+    onFocus: () => {
+      focused.current = true;
+      setHelping(true);
+    },
+    onBlur: () => {
+      focused.current = false;
+      if (!pressed.current) setHelping(false);
+    },
+  };
+}
 
 /**
  * The tuned Driver's chat: the user's own recorded words and the Driver's
@@ -71,7 +115,7 @@ export function RadioChat({ station }: { station: Station }) {
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight + 2, FIELD_MAX_PX)}px`;
   }, [text]);
-  const [helping, setHelping] = useState(false);
+  const { helping, onFocus, onBlur } = useHelpWhileFocused();
 
   const send = async (e: SyntheticEvent) => {
     e.preventDefault();
@@ -155,7 +199,8 @@ export function RadioChat({ station }: { station: Station }) {
       </div>
       <form className="rl-outbox" onSubmit={(e) => void send(e)}>
         {/* Above the field, and with no link in it: it comes and goes with the
-            focus, which must never move what is being clicked. */}
+            focus, which must never move what is being clicked
+            (`useHelpWhileFocused`). */}
         {helping && (
           <small id="rl-radio-help">
             Enter sends, Shift+Enter starts a new line; a /promptcode is sent as its prompt. Only a card's own controls
@@ -172,8 +217,8 @@ export function RadioChat({ station }: { station: Station }) {
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) void send(e);
             }}
-            onFocus={() => setHelping(true)}
-            onBlur={() => setHelping(false)}
+            onFocus={onFocus}
+            onBlur={onBlur}
             aria-describedby={helping ? "rl-radio-help" : undefined}
             placeholder={station.project ? `Message ${station.project}'s Driver…` : "Message this Driver…"}
             aria-label="Message this Driver"

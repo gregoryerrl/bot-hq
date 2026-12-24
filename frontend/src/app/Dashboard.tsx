@@ -453,6 +453,16 @@ export function Dashboard({
     dialogClosed?.();
   }, [dialogClosed]);
 
+  // A dialog closed while its session was being created is gone when the answer
+  // comes: the session exists, and the user stays where they are.
+  const shown = useRef(false);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
+
   // ⌘/Ctrl-N lands here as `/?new=1` (see Shell) — open the dialog and eat
   // the param so refresh/back doesn't re-open it.
   const [searchParams, setSearchParams] = useSearchParams();
@@ -646,7 +656,7 @@ export function Dashboard({
         setSelectedProject("");
         setCreating(false);
         refetch();
-        dialogOnly?.onCreated(id);
+        if (shown.current) dialogOnly?.onCreated(id);
       }
     }
   };
