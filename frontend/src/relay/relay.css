@@ -361,6 +361,9 @@
   word-break: break-all;
 }
 .relay .rl-rr { font-size: 13px; margin: 0; color: var(--dim); }
+/* A Driver's read on the card: its words, in its colour, and no control. */
+.relay .rl-dnote { margin: 0; padding: 2px 0 2px 11px; border-left: 2px solid var(--driver); font-size: 13px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.relay .rl-dnote b { font-weight: 500; color: var(--driver); }
 .relay .rl-rr.rl-ok { color: var(--ok); }
 .relay .rl-rr.rl-no { color: var(--warn); }
 .relay .rl-acts { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

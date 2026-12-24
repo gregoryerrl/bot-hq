@@ -616,6 +616,7 @@ mod tests {
             ("restart/record.rs", 1),
             ("signaling/bridge/action_gate.rs", 5),
             ("signaling/bridge/application_control.rs", 1),
+            ("signaling/bridge/card_note.rs", 1),
             ("signaling/bridge/cl_push.rs", 1),
             ("signaling/bridge/cl_write.rs", 5),
             ("signaling/bridge/control_ci.rs", 1),

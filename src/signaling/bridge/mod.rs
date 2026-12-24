@@ -37,6 +37,7 @@ mod action_gate;
 mod direct_commands;
 pub(crate) mod application_control;
 pub(crate) mod application_admin;
+mod card_note;
 pub(crate) mod control_claim;
 pub(crate) mod control_events;
 pub(crate) mod control_watches;
@@ -356,6 +357,12 @@ pub enum SignalingEvent {
     /// invalidates its doc queries so a freshly-written phase doc appears
     /// without a manual tab-switch.
     DocChanged {
+        session_id: String,
+    },
+    /// A Driver wrote its read on a card of this session (`app_control
+    /// note`). For the window alone: the user reads it beside the card, and
+    /// it is journaled for nobody.
+    CardNoted {
         session_id: String,
     },
     /// A session's EYES findings changed (`eyes_flag` / `disposition_finding`).

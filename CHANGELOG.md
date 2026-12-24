@@ -9,6 +9,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: cards are answered at the Driver's station.** A row in the radio's Cards pane opens the whole card under it, with the exact command, the reviewer's read and the same buttons and keys as in the Queue; a card on the Desk opens there too. A last station, "No Driver", holds the sessions and tasks no open Driver directs, while there are any.
 
+**A Driver can tell you what it would pick on a card.** `app_control note` puts a Driver's read beside another session's card: what it would pick and why, in at most 600 characters. You see it on the card in both interfaces, as text. It answers nothing and releases nothing, and the session that asked never sees it.
+
 **Relay: a long question reads as text, with its options in view.** It was set as a headline, which pushed the options off the screen. A row in the radio or on Day that shows only a card's first line ends in "…", counts a question's options and has the arrow of a row that opens. "No Driver" names the project whose tasks stand there.
 
 **Relay: a session's page no longer opens on an agent's handoff.** That note is the agent's to itself, and was often the newest document.

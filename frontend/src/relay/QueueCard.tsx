@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { fileArgsInCommand } from "../components/FileViewerDialog";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
+import { noteWords } from "../lib/cardNotes";
 import { formatRelative } from "../lib/time";
 import { cn } from "../lib/cn";
 import {
@@ -216,6 +217,14 @@ export function QueueCard({
         </p>
       )}
       {review && <p className={cn("rl-rr", locked ? "rl-no" : "rl-ok")}>{review}</p>}
+      {card.notes?.map((n) => {
+        const { who, says } = noteWords(n);
+        return (
+          <p key={`${n.session_id}/${n.slug}`} className="rl-dnote">
+            <b>{who}</b> {says}
+          </p>
+        );
+      })}
 
       {discarding ? (
         <div className="rl-stale" role="alert">

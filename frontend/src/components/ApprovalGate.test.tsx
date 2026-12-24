@@ -49,6 +49,16 @@ describe("ApprovalGate", () => {
     expect(screen.queryByTestId("gate-urgent-reason")).not.toBeInTheDocument();
   });
 
+  it("shows a Driver's read as text, with the same controls", () => {
+    const note = { choice_id: "g", session_id: "s-drv", session_title: "alpha driver", slug: "driver", at: "2026-12-21T10:02:00Z", pick: "Approve", text: "the suite is green", outdated: true };
+    const { rerender } = render(<ApprovalGate rows={[approval()]} onResolve={resolved()} />);
+    const controls = screen.getAllByRole("button").length;
+    expect(screen.queryByTestId("card-note")).not.toBeInTheDocument();
+    rerender(<ApprovalGate rows={[approval({ notes: [note] })]} onResolve={resolved()} />);
+    expect(screen.getByTestId("card-note")).toHaveTextContent(/^alpha driver’s read, .*before this card changed: would pick “Approve” — the suite is green$/);
+    expect(screen.getAllByRole("button")).toHaveLength(controls);
+  });
+
   // Feedback #143: the reviewer's read is a structured line on the card —
   // who and when — not only a sentence inside the prompt; a skipped read and
   // a push gate (no reviewer step) say so; a row with no recorded provenance

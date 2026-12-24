@@ -143,6 +143,17 @@ impl DocChangedEvent {
     pub const EVENT_NAME: &'static str = "session:doc_changed";
 }
 
+/// Emitted when a Driver wrote its read on a card of the session
+/// (`app_control note`), so the card shows it.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+pub struct CardNotedEvent {
+    pub session_id: String,
+}
+
+impl CardNotedEvent {
+    pub const EVENT_NAME: &'static str = "session:card_noted";
+}
+
 /// Emitted when a session's Pause is written to its durable record (#199),
 /// so the Paused bar re-reads who took it and when: the window can hear the
 /// session become paused before that row exists.

@@ -40,6 +40,7 @@ const card = (over: Partial<Card> = {}): Card => ({
   reviewed_at: null,
   decided_by: null,
   decided_by_unknown: null,
+  notes: [],
   ...over,
 });
 
@@ -304,6 +305,17 @@ describe("a question", () => {
     act(() => useActivityStore.setState({ bySession: { "s-1": "idle" } }));
     fireEvent.click(await within(cardEl).findByRole("button", { name: "Send answer" }));
     await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+  });
+
+  it("shows a Driver's read beside the card, and picks nothing by it", async () => {
+    const note = { choice_id: "c-1", session_id: "s-drv", session_title: "alpha driver", slug: "driver", at: "2026-12-21T10:02:00Z", pick: "Yes", text: "it is the smaller change", outdated: false };
+    pending = [gate({ notes: [{ ...note, pick: "Approve" }] })];
+    renderQueue();
+    const cardEl = await screen.findByRole("region", { name: /Approval from/ });
+    expect(within(cardEl).getByText(/^alpha driver’s read/).closest("p")).toHaveTextContent(/: would pick “Approve” — it is the smaller change$/);
+    expect(within(cardEl).getAllByRole("button", { name: /Approve/ })).toHaveLength(1);
+    expect(within(cardEl).queryByRole("button", { pressed: true })).toBeNull();
+    expect(calls("resolve_choice")).toHaveLength(0);
   });
 
   it("shows a message that is staged already, writes nothing over it, and leaves it to its own page", async () => {

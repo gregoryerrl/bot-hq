@@ -367,6 +367,7 @@ function GlobalEventSync() {
   useTauriEvent("session:stage_delivered", onStageDelivered, [onStageDelivered]);
   useTauriEvent("session:pending_choice", onTray, [onTray]);
   useTauriEvent("session:choice_resolved", onTray, [onTray]);
+  useTauriEvent("session:card_noted", onTray, [onTray]);
   useTauriEvent("session:awaiting_user", onTray, [onTray]);
   useTauriEvent("session:halt_cleared", onTray, [onTray]);
   useTauriEvent("session:phase_changed", onPhase, [onPhase]);

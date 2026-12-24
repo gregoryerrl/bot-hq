@@ -2476,6 +2476,22 @@ group: string;
  * `Validation` error [`validated_capabilities`] returns after one.
  */
 requires: string[] }
+/**
+ * One Driver's read on an open card, for the user's eyes.
+ */
+export type CardNote = { choice_id: string; 
+/**
+ * The session of the Driver that wrote it; it may be closed since.
+ */
+session_id: string; session_title: string | null; slug: string; at: string; 
+/**
+ * One of the card's options, when it names one.
+ */
+pick: string | null; text: string; 
+/**
+ * The card says something else now than when this was written.
+ */
+outdated: boolean }
 export type ClFileContentView = { project: string; file_path: string; content: string; 
 /**
  * Byte size of the file as it lives on disk. The `content` field is
@@ -4360,7 +4376,13 @@ review_state: string; reviewed_by: string | null; reviewed_at: string | null;
  * answered, and when the decider is unknown (then
  * `decided_by_unknown` says why — never read as the user).
  */
-decided_by: string | null; decided_by_unknown: string | null }
+decided_by: string | null; decided_by_unknown: string | null; 
+/**
+ * What Drivers would pick on this PENDING card and why (`app_control
+ * note`): for the user to read, never a selected option. Set by the list
+ * commands.
+ */
+notes: CardNote[] }
 /**
  * One scalar/env setting with provenance + inheritance.
  */

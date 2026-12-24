@@ -450,6 +450,9 @@ impl ControlEventJournal {
             // The window's re-read of who took a Pause; the Pause itself is
             // journalled by its activity change.
             | SignalingEvent::PauseStored { .. }
+            // The user's alone: a controller in the asking session reads the
+            // journal too.
+            | SignalingEvent::CardNoted { .. }
             | SignalingEvent::SessionCloseRequest { .. } => return,
         };
         self.insert(&storage, row).await;
@@ -1067,6 +1070,7 @@ mod tests {
             SignalingEvent::SessionAttention { session_id: "t".into(), state: None },
             SignalingEvent::StageDelivered { session_id: "t".into() },
             SignalingEvent::PauseStored { session_id: "t".into() },
+            SignalingEvent::CardNoted { session_id: "t".into() },
             SignalingEvent::StagedDeliveryDue { session_id: "t".into(), finished: Default::default() },
             SignalingEvent::HaltAcked { session_id: "t".into(), agent: "hands".into(), incarnation: None, temporary: false },
             SignalingEvent::SessionCloseRequest { session_id: "t".into(), agent: "hands".into(), archive: false },

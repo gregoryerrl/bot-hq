@@ -20,7 +20,7 @@ use crate::signaling::{SignalingBridge, SignalingEvent};
 use crate::storage::Storage;
 use crate::tauri_events::batch_emitter::BatchEmitter;
 use crate::tauri_events::types::{
-    AgentContextEvent, AgentHealthEvent, AwaitingUser, ChoiceResolvedEvent, DocChangedEvent, ParticipantChangedEvent, PauseStoredEvent,
+    AgentContextEvent, AgentHealthEvent, AwaitingUser, CardNotedEvent, ChoiceResolvedEvent, DocChangedEvent, ParticipantChangedEvent, PauseStoredEvent,
     FindingsChangedEvent, GateUrgentEvent, PendingChoiceEvent, PhaseChangedEvent,
     SessionActivityEvent, SessionAttentionEvent, SessionClosedEvent, SESSION_HALT_CLEARED,
     SESSION_RESYNC, SESSION_STAGE_DELIVERED,
@@ -130,6 +130,13 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
             let payload = DocChangedEvent { session_id };
             emit_event(
                 DocChangedEvent::EVENT_NAME,
+                serde_json::to_value(&payload).unwrap_or(Value::Null),
+            );
+        }
+        SignalingEvent::CardNoted { session_id } => {
+            let payload = CardNotedEvent { session_id };
+            emit_event(
+                CardNotedEvent::EVENT_NAME,
                 serde_json::to_value(&payload).unwrap_or(Value::Null),
             );
         }

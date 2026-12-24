@@ -281,6 +281,36 @@ pub struct SessionTrayView {
     /// `decided_by_unknown` says why — never read as the user).
     pub decided_by: Option<String>,
     pub decided_by_unknown: Option<String>,
+    /// What Drivers would pick on this PENDING card and why (`app_control
+    /// note`): for the user to read, never a selected option. Set by the list
+    /// commands.
+    pub notes: Vec<crate::storage::CardNote>,
+}
+
+/// The rows as the window lists them: how old a gate is, and what Drivers
+/// noted on the cards that wait. A card is shown without its notes rather than
+/// not at all when they cannot be read.
+async fn tray_views(
+    bridge: &SignalingBridge,
+    rows: Vec<crate::storage::SessionTrayEntry>,
+    session_id: Option<&str>,
+) -> Vec<SessionTrayView> {
+    let mut notes = match bridge.storage_handle().await {
+        Some(storage) if rows.iter().any(|r| r.status == "pending") => {
+            storage.card_notes_pending(session_id).await.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "the notes on open cards could not be read");
+                Vec::new()
+            })
+        }
+        _ => Vec::new(),
+    };
+    rows.into_iter()
+        .map(|e| {
+            let mut view = SessionTrayView::from(e).with_staleness();
+            view.notes = notes.extract_if(.., |n| n.choice_id == view.choice_id).collect();
+            view
+        })
+        .collect()
 }
 
 impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
@@ -319,6 +349,7 @@ impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
             reviewed_at: e.reviewed_at,
             decided_by,
             decided_by_unknown,
+            notes: Vec::new(),
         }
     }
 }
@@ -363,10 +394,7 @@ pub async fn list_session_tray(
     session_id: String,
 ) -> Result<Vec<SessionTrayView>, AppError> {
     let rows = bridge.list_questions_for_session(&session_id).await?;
-    Ok(rows
-        .into_iter()
-        .map(|e| SessionTrayView::from(e).with_staleness())
-        .collect())
+    Ok(tray_views(&bridge, rows, Some(&session_id)).await)
 }
 
 /// All pending tray rows for OPEN sessions across the whole app — powers the
@@ -380,10 +408,7 @@ pub async fn list_pending_tray(
     bridge: tauri::State<'_, Arc<SignalingBridge>>,
 ) -> Result<Vec<SessionTrayView>, AppError> {
     let rows = bridge.list_pending_tray_open().await?;
-    Ok(rows
-        .into_iter()
-        .map(|e| SessionTrayView::from(e).with_staleness())
-        .collect())
+    Ok(tray_views(&bridge, rows, None).await)
 }
 
 /// Discard a tray row from the UI without answering it — the user's bin for
@@ -444,6 +469,7 @@ mod tests {
             reviewed_at: None,
             decided_by: None,
             decided_by_unknown: None,
+            notes: Vec::new(),
         }
     }
 

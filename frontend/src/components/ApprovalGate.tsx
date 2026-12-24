@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
+import { CardNotes } from "./CardNotes";
 import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
 import { authorColorClass } from "./authorColor";
@@ -210,6 +211,7 @@ export function ApprovalGate({
           {reviewLine(row)}
         </p>
       )}
+      <CardNotes notes={row.notes} />
       {row.kind === "close" && isActing?.(row.agent) && (
         <p
           data-testid="close-still-acting"

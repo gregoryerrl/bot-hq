@@ -1340,6 +1340,17 @@ session that holds or directs its session, and why that one cannot be woken
 move in either interface, and Relay leaves a participant's own halt in a directed
 session to its Driver too. While no controller of that Driver can be woken both
 are the user's move again, with the reason.
+`note {choice_id, pick?, text}` is a controller's read on another session's open
+card that it leaves to the user (`bridge/card_note.rs`): what it would pick and
+why, at most 600 characters, redacted. It is written into its own call's row of
+`application_control_audit` under the claim (`storage/card_notes.rs`); the card's
+row and hash, the halt and the derivation above are untouched. Each writer's
+newest note stands while the card is open, after its session closed too, and
+says when the card's words changed since. The window's tray reads carry it
+(`SessionTrayView.notes`, refreshed by `session:card_noted`) and every place that
+draws the card shows it as text. The asking session's agents never get to it: no
+channel or journal row, nothing in their own reads, and a controller among them
+reads neither the notes in `choice` nor the row's detail in `audit`.
 `create` shares the dialog's roster/placement validation and row setup. It takes
 an explicit roster and a new caller-chosen ID, refuses duplicates, and records a
 system-attributed creation notice with the row in the same authority-checked

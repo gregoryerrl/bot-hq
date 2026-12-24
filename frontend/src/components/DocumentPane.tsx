@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery, errorMessage } from "../hooks/useInvoke";
 import { PhasePillRow, type Phase } from "./PhasePill";
 import { docSlugsIn, docTabTarget } from "../lib/docLinks";
+import { CardNotes } from "./CardNotes";
 import { isTrayItem } from "./HaltBanner";
 import { useTrayStaging, stagedFor } from "../stores/trayStaging";
 import { ChoicePrompt, type ChoicePromptChoice } from "./ChoicePrompt";
@@ -991,6 +992,7 @@ function TrayChoice({
           else onUnstage?.();
         }}
       />
+      <CardNotes notes={entry.notes} />
       {stagedOption !== undefined && (
         <div className="mt-1 flex items-center gap-2 font-code-sm text-code-sm text-on-surface-variant">
           <span className="rounded bg-primary/15 px-1.5 py-0.5 text-primary">

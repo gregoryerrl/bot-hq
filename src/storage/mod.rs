@@ -40,6 +40,8 @@ mod control_watches;
 mod activity_events;
 mod agent_config;
 mod cancel_events;
+mod card_notes;
+pub use card_notes::{CardNote, CARD_NOTE};
 mod cl_atoms;
 mod cl_index;
 mod context_readings;

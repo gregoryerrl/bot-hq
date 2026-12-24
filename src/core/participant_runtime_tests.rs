@@ -362,6 +362,9 @@ mod pause_persistence_tests;
 #[path = "hold_tests.rs"]
 mod hold_tests;
 
+#[path = "card_note_tests.rs"]
+mod card_note_tests;
+
 #[path = "deliver_tests.rs"]
 mod deliver_tests;
 

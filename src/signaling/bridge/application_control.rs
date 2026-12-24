@@ -47,6 +47,13 @@ pub(crate) enum AppControlRequest {
         #[serde(default)]
         confirm_stale: bool,
     },
+    /// The caller's read on another session's card, for the user beside it;
+    /// it answers nothing (`bridge::card_note`).
+    Note {
+        choice_id: String,
+        pick: Option<String>,
+        text: String,
+    },
     Sessions {
         before_id: Option<String>,
         #[serde(default)]
@@ -162,6 +169,7 @@ impl AppControlRequest {
             Self::Send { session_id, .. } => ("send", Some(session_id)),
             Self::MessageStatus { session_id, .. } => ("message_status", Some(session_id)),
             Self::Answer { .. } => ("answer", None),
+            Self::Note { .. } => (crate::storage::CARD_NOTE, None),
             Self::Sessions { .. } => ("sessions", None),
             Self::ActionItems { .. } => ("action_items", None),
             Self::Session { session_id } => ("session", Some(session_id)),
@@ -234,15 +242,22 @@ pub(crate) fn condition_row_visible(event: &crate::storage::ControlEvent, actor:
 
 /// Audit rows as `actor` reads them: a condition watch's reads and
 /// diagnostics are its owner's alone — another controller sees that the row
-/// exists, not its detail (B3.1).
+/// exists, not its detail (B3.1) — and so is a note on a card from the
+/// session that asked.
 pub(crate) fn audit_rows_shown(rows: Vec<crate::storage::ControlAudit>, actor: &ControlActor) -> Vec<Value> {
     rows.into_iter()
         .map(|row| {
-            let withheld = row.source_participant != actor.participant_id && audit_detail_is_conditional(&row);
+            let withheld = if row.source_participant != actor.participant_id && audit_detail_is_conditional(&row) {
+                Some("a condition watch's reads are its owner's alone")
+            } else if row.operation == crate::storage::CARD_NOTE && row.target_session.as_deref().is_some_and(|asking| !super::card_note::shown_to(actor, asking)) {
+                Some("a note on your session's card is for the user who decides it")
+            } else {
+                None
+            };
             let mut shown = serde_json::to_value(&row).unwrap_or(Value::Null);
-            if withheld {
+            if let Some(why) = withheld {
                 shown["detail"] = Value::Null;
-                shown["detail_withheld"] = json!("a condition watch's reads are its owner's alone");
+                shown["detail_withheld"] = json!(why);
             }
             shown
         })
@@ -315,6 +330,7 @@ impl SignalingBridge {
         let (operation, target) = request.identity();
         let target = match &request {
             AppControlRequest::Choice { choice_id, .. }
+            | AppControlRequest::Note { choice_id, .. }
             | AppControlRequest::Answer { choice_id, .. } => storage
                 .get_tray_entry(choice_id)
                 .await?
@@ -335,8 +351,8 @@ impl SignalingBridge {
                 self.control_message_ticket(actor.clone(), proof, session_id.clone())
                     .await?,
             ),
-            // A watch is the controller's own state: the ticket names its own session.
-            AppControlRequest::Watch { .. } | AppControlRequest::Ack { .. } | AppControlRequest::Unwatch { .. } => Some(
+            // A watch and a note are the controller's own: the ticket names its own session.
+            AppControlRequest::Watch { .. } | AppControlRequest::Ack { .. } | AppControlRequest::Unwatch { .. } | AppControlRequest::Note { .. } => Some(
                 self.control_message_ticket(actor.clone(), proof, source_session.to_string()).await?,
             ),
             // The planner is no session: a native change's ticket names the controller's own,
@@ -371,7 +387,11 @@ impl SignalingBridge {
             }
             _ => None,
         };
+        let noting = matches!(request, AppControlRequest::Note { .. });
         let result = match request {
+            AppControlRequest::Note { choice_id, pick, text } => {
+                self.control_note(&choice_id, pick.as_deref(), &text, claim.as_ref().unwrap(), audit).await
+            }
             AppControlRequest::Restart(o) => self.control_restart(&storage,&actor,o,claim.as_ref(),audit).await,
             AppControlRequest::RestartCancel {restart_id} => self.restart_cancel(&storage,&restart_id,claim.as_ref().unwrap(),audit).await,
             op @ (AppControlRequest::ChangeParticipant { .. } | AppControlRequest::CancelParticipantChange { .. }) => self.control_participants(op, claim.as_ref().unwrap()).await,
@@ -479,6 +499,9 @@ impl SignalingBridge {
                 result.as_ref().err().map(|e| e.to_string()).as_deref(),
             )
             .await?;
+        if let (true, Ok(_), Some(session)) = (noting, &result, &target) {
+            self.card_noted(session);
+        }
         result
     }
 
@@ -561,6 +584,7 @@ impl SignalingBridge {
                 message_id,
             } => self.message_receipts(storage, &session_id, message_id).await?,
             Answer { .. } => anyhow::bail!("answer is a write operation"),
+            Note { .. } => anyhow::bail!("note is a write operation"),
             Sessions {
                 before_id,
                 include_closed,
@@ -665,9 +689,13 @@ impl SignalingBridge {
                 // Beside the row, never inside it: `sha256` stays the hash of
                 // the row alone, which is what the answer claim recomputes.
                 let explained = self.explain_tray_row(&row).await;
-                json!({"choice_id":row.choice_id,"session_id":row.session_id,"sha256":format!("{:x}",Sha256::digest(body.as_bytes())),
+                let mut reply = json!({"choice_id":row.choice_id,"session_id":row.session_id,"sha256":format!("{:x}",Sha256::digest(body.as_bytes())),
                     "total_bytes":body.len(),"offset_bytes":offset_bytes,"body":&body[offset_bytes..end],"next_offset_bytes":(end<body.len()).then_some(end),
-                    "explained": explained})
+                    "explained": explained});
+                if super::card_note::shown_to(actor, &row.session_id) {
+                    reply["notes"] = json!(storage.card_notes_on(&row.choice_id).await?);
+                }
+                reply
             }
             Document {
                 session_id,

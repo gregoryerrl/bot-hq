@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { clampOverflows, useMeasuredClampOverflow } from "../hooks/useClampOverflow";
-import type { HaltDriver } from "../lib/bindings";
+import type { CardNote, HaltDriver } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { haltAuthor, heldBy } from "../lib/heldBy";
 import type { HaltStanding } from "../lib/standing";
@@ -48,6 +48,8 @@ export type TrayRow = {
   review_state?: string;
   reviewed_by?: string | null;
   reviewed_at?: string | null;
+  /** What Drivers would pick on the open card, for the user to read. */
+  notes?: CardNote[];
 };
 
 /**
