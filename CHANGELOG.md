@@ -27,7 +27,7 @@ and in `docs/rebuild-archive/`.
 
 **Relay: each Send says where it goes, and a phase change asks first.** On a session's page two message boxes stand side by side: the session's now says "Send to session" and the Driver radio's "Send to Driver", and each box names its reader. Picking another phase in the menu no longer changes it at once; the page asks, and only the button moves it.
 
-**A Driver reads what woke it in one call.** `app_control inbox` shows, in at most 4 KB, everything the Driver's watches hold that it has not acknowledged: each approval with its command and how the reviewer's read stands, each halt with its reason, each runtime that died. It also lists the cards still open that the Driver had set aside, and says how far each watch can be acknowledged without skipping anything the answer left out.
+**A Driver reads what woke it in one call.** `app_control inbox` shows, in at most 4 KB, everything the Driver's watches hold that it has not acknowledged: each approval with its command and how the reviewer's read stands, each halt with its reason, each runtime that died. It also lists the cards still open that the Driver had set aside, and says how far each watch can be acknowledged without skipping anything the answer left out. One `ack` with those `marks` then acknowledges all of them, and answers in one line per watch.
 
 **A restart can wait until a message was read.** `app_control restart` takes `after_delivered`, up to eight request ids of the caller's own messages. The restart then also waits until the participants each message calls have been given it, within `max_wait_secs`, and says which are still unread when it gives up. It releases no halt: a halted target still has to be resumed.
 

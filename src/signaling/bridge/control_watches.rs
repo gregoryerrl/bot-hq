@@ -56,6 +56,7 @@
 use super::*;
 use crate::storage::{condition_event_ref, condition_event_session, default_kind_matches, ControlActor, ControlEvent, ControlWatch, NewControlEvent, CONDITION_EVENT_PREFIX, CONDITION_KINDS, WATCHABLE_KINDS};
 use anyhow::Context;
+use serde_json::{json, Value};
 
 /// How long the controller-session list is trusted.
 const CONTROLLER_SESSIONS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -948,10 +949,33 @@ impl SignalingBridge {
         Ok(watch)
     }
 
-    /// `app_control ack`: the explicit, per-watch, monotonic acknowledgement.
+    /// `app_control ack`: `request_id` with `up_to`, or `marks` as an `inbox`
+    /// gives them. Every watch is looked up before the first cursor moves, so
+    /// a wrong id acknowledges nothing. One short line per watch: where its
+    /// cursor stands, whether it is gone, and what it still holds.
+    pub(crate) async fn control_ack(&self, storage: &Storage, actor: &ControlActor, request_id: Option<String>, up_to: Option<i64>, marks: Option<std::collections::BTreeMap<String, i64>>) -> Result<Value> {
+        let marks: Vec<(String, i64)> = match (request_id, up_to, marks) {
+            (Some(id), Some(up_to), None) => vec![(id, up_to)],
+            (None, None, Some(marks)) if !marks.is_empty() => marks.into_iter().collect(),
+            _ => anyhow::bail!("ack takes request_id with up_to, or marks {{request_id: up_to, …}} with at least one watch; nothing was acknowledged"),
+        };
+        for (id, up_to) in &marks {
+            anyhow::ensure!(*up_to >= 0, "{id}: up_to must be a journal id; nothing was acknowledged");
+            anyhow::ensure!(storage.control_watch(actor.participant_id, id).await?.is_some(), "no such watch: {id}; nothing was acknowledged");
+        }
+        let mut stand = Vec::new();
+        for (id, up_to) in &marks {
+            let watch = self.control_watch_ack(storage, actor, id, *up_to).await?;
+            let removed = watch.ended_event.is_some_and(|ended| watch.cursor >= ended);
+            let pending = watch.pending_since.map(|event| json!({"event": event, "kind": watch.pending_kind}));
+            stand.push(json!({"request_id": watch.request_id, "cursor": watch.cursor, "removed": removed, "pending": pending}));
+        }
+        Ok(json!({"status": "acknowledged", "watches": stand}))
+    }
+
+    /// One watch's explicit, monotonic acknowledgement.
     pub(crate) async fn control_watch_ack(&self, storage: &Storage, actor: &ControlActor, request_id: &str, up_to: i64) -> Result<ControlWatch> {
         let watch = storage.control_watch(actor.participant_id, request_id).await?.context("no such watch")?;
-        anyhow::ensure!(up_to >= 0, "up_to must be a journal id");
         let end = storage.max_control_event_id().await?;
         storage.ack_control_watch(watch.id, up_to, end).await?.context("the watch vanished")?;
         let watch = WatchEngine::new().rearm_from_cursor(self, storage, watch.id).await?.context("the watch vanished")?;

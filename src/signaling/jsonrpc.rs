@@ -2712,6 +2712,9 @@ mod tests {
             json!({"action":"watch","request_id":"default","wake":false}),
             json!({"action":"watch","request_id":"ci","condition":{"kind":"ci_run","repo_path":"/tmp/bench","run_id":47},"deadline":"2026-12-06T01:00:00Z","every_secs":120,"wake":true}),
             json!({"action":"ack","request_id":"watch","up_to":55}),
+            json!({"action":"ack","marks":{"watch":55,"ci":60}}),
+            json!({"action":"inbox"}),
+            json!({"action":"inbox","sessions":["target"]}),
             json!({"action":"since","session_id":"target"}),
             json!({"action":"since","session_id":"native:pilot","since_id":55}),
             json!({"action":"since","session_id":"target","since_at":"2026-12-06T01:00:00Z"}),
@@ -3064,12 +3067,14 @@ mod tests {
         assert_eq!(listed["result"]["watches"][0]["cursor"], start, "a read moved nothing");
         // Ack: forward only, clamped; backwards is a no-op.
         let acked = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"ack","request_id":"w1","up_to":next})).await.unwrap());
-        assert_eq!((acked["result"]["status"].as_str(), acked["result"]["watch"]["cursor"].as_i64()), (Some("acknowledged"), Some(next)));
+        assert_eq!(acked["result"], json!({"status": "acknowledged", "watches": [{"request_id": "w1", "cursor": next, "removed": false, "pending": null}]}));
         let acked = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"ack","request_id":"w1","up_to":0})).await.unwrap());
-        assert_eq!(acked["result"]["watch"]["cursor"], next);
+        assert_eq!(acked["result"]["watches"][0]["cursor"], next);
         let acked = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"ack","request_id":"w1","up_to":1_000_000})).await.unwrap());
-        assert_eq!(acked["result"]["watch"]["cursor"], next, "clamped to the journal's end");
+        assert_eq!(acked["result"]["watches"][0]["cursor"], next, "clamped to the journal's end");
         assert!(tool(&bridge, driver.clone(), "app_control", json!({"action":"ack","request_id":"nope","up_to":1})).await.unwrap().contains("no such watch"));
+        let read = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"inbox"})).await.unwrap());
+        assert_eq!((&read["result"]["events"], &read["result"]["marks"]), (&json!([]), &json!({})), "all acknowledged: {read}");
         // The cap: eight watches per controller.
         for i in 2..=8 {
             parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"watch","request_id":format!("w{i}"),"wake":false})).await.unwrap());

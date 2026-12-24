@@ -106,10 +106,12 @@ pub(crate) enum AppControlRequest {
         every_secs: Option<u64>,
     },
     /// The explicit, per-watch, monotonic acknowledgement — the only thing
-    /// that moves a watch's cursor and re-arms its wake.
+    /// that moves a watch's cursor and re-arms its wake. One watch
+    /// (`request_id`, `up_to`) or several (`marks`, as `inbox` gives them).
     Ack {
-        request_id: String,
-        up_to: i64,
+        request_id: Option<String>,
+        up_to: Option<i64>,
+        marks: Option<std::collections::BTreeMap<String, i64>>,
     },
     Unwatch {
         request_id: String,
@@ -421,15 +423,9 @@ impl SignalingBridge {
                         "note":"cursor is the last acknowledged journal id; pending_since the first unacknowledged matching event, recorded with or without wake (the wake, if asked, fires once for it when you are idle, unpaused, ungated and still granted); a retry or a wake change keeps it and its receipts, a filter change re-derives it; ack {request_id, up_to} moves the cursor forward and re-arms. sessions omitted = every other session without a controller; kinds omitted = decision_pending, halt_declared, gate_urgent, session_closed, and health only when a runtime is dead (name health in kinds to receive every transition: running, stalled, retrying, dead)."})
                 }),
             },
-            AppControlRequest::Ack { request_id, up_to } => match claim.as_ref().unwrap().check(self) {
+            AppControlRequest::Ack { request_id, up_to, marks } => match claim.as_ref().unwrap().check(self) {
                 Err(e) => Err(e),
-                Ok(()) => self
-                    .control_watch_ack(&storage, &actor, &request_id, up_to)
-                    .await
-                    .map(|watch| {
-                        let removed = watch.ended_event.is_some_and(|ended| watch.cursor >= ended);
-                        json!({"status": if removed {"acknowledged_and_removed"} else {"acknowledged"}, "removed": removed, "watch": watch})
-                    }),
+                Ok(()) => self.control_ack(&storage, &actor, request_id, up_to, marks).await,
             },
             AppControlRequest::Unwatch { request_id } => match claim.as_ref().unwrap().check(self) {
                 Err(e) => Err(e),

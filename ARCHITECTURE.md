@@ -1569,7 +1569,10 @@ sessions, acknowledged or not, urgent first, in the room that is left
 before the first event a watch takes that is not in the reply
 (`events_left_out`; `events_elsewhere` when `sessions` narrows the read), so
 acknowledging them and reading again always gets further. `truncated` and
-`markers` are `since`'s.
+`markers` are `since`'s. `ack {marks}` takes them whole (`control_ack`): every
+watch is looked up before the first cursor moves, so an unknown id
+acknowledges nothing, and either form of `ack` answers `watches [{request_id,
+cursor, removed, pending {event, kind} | null}]`, never the watch itself.
 
 `send_session_message` / `session_message_status` (`signaling::bridge::peer_relay`)
 are the narrow sibling of the controller's `send`: attributed PEER text into
