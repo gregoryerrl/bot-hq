@@ -19,6 +19,8 @@ and in `docs/rebuild-archive/`.
 
 **A controller is told before an account runs out.** bot-hq now keeps what Claude Code and Codex report of an account's five-hour and weekly windows, and tells a controller's watch once when one reaches 90 % and once at 100 %, with its reset. The figures survive a restart of bot-hq.
 
+**A short machine read for controllers.** `machine_state` with `brief: true` answers in at most 4 KB: the running build and free disk, each account's sign-in, limits and meters, every open session in one line, native tasks by state, and which Drivers cannot be given a turn and why. The full read is unchanged.
+
 **The general rules say where a line that must be seen goes (#244).** A line an agent writes just before a tool call can arrive as thinking, which bot-hq never posts. The rules every classic participant starts with now say to put what matters in the turn's closing text or the halt's reason.
 
 **Relay: mark a FOR YOU document done (#249).** Each document in Day's "For you" list has a Done button. The done ones leave the list and stay behind "Done · N", where Not done brings one back. The document itself is not touched, and only you can mark one: agents have no command for it. An agent that changes a document you marked done is told it stays off your list, and how to ask again.

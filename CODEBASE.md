@@ -349,6 +349,9 @@ activity (a dormant stored Pause reads paused, `pause_record::add_stored_pause`)
 `src/signaling/bridge/machine_state/accounts.rs` groups account folders and
 joins records and marks. `src/signaling/bridge/machine_state/auth.rs` shares
 bounded sign-in probes and retains their observation times.
+`src/signaling/bridge/machine_state/brief.rs` is the 4 KB short form
+(`{brief: true}`): it joins the one-line projections of the files above and
+cuts what does not fit.
 
 **What it does.** `SignalingBridge` is the process-wide, session-agnostic hub the
 tool handlers call into: parks tray items (question / approval gate) with an

@@ -120,7 +120,11 @@ pub(crate) enum AppControlRequest {
         since_id: Option<i64>,
         since_at: Option<String>,
     },
-    MachineState {},
+    /// `brief`: at most 4096 bytes (`bridge::machine_state::brief`).
+    MachineState {
+        #[serde(default)]
+        brief: bool,
+    },
     /// The native planner (`bridge::native_control`): `request` is
     /// `{operation, project, …}`, read by that operation itself.
     Native { request: Value },
@@ -158,7 +162,7 @@ impl AppControlRequest {
             Self::Unwatch { .. } => ("unwatch", None),
             Self::Watches => ("watches", None),
             Self::Since { session_id, .. } => ("since", Some(session_id)),
-            Self::MachineState {} => ("machine_state", None),
+            Self::MachineState { .. } => ("machine_state", None),
             Self::Native { request } => (super::native_control::audit_name(request), None),
             Self::Restart(_) => ("restart",None),
             Self::RestartStatus {..} => ("restart_status",None),
@@ -487,8 +491,12 @@ impl SignalingBridge {
     async fn control_read(&self, storage: &Storage, request: AppControlRequest, actor: &ControlActor, proof: Option<&McpTokenProof>) -> Result<Value> {
         use AppControlRequest::*;
         let value = match request {
-            MachineState {} => {
-                let result = self.machine_state(storage, &actor.session_id).await;
+            MachineState { brief } => {
+                let result = if brief {
+                    self.machine_state_brief(storage, &actor.session_id).await?
+                } else {
+                    self.machine_state(storage, &actor.session_id).await
+                };
                 let current = self.controller_authority(&actor.session_id, &actor.slug).await?;
                 anyhow::ensure!(&current == actor && proof.is_none_or(|p| self.token_proof_is_current(&actor.session_id, &actor.slug, p)), "caller changed during state read");
                 result

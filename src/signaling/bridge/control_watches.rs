@@ -366,8 +366,9 @@ impl WatchEngine {
 
     /// Everything the release boundary must find true, read fresh: the watch
     /// as claimed (same pending event, same claim, still wake-enabled), the
-    /// grant, a ring, no Pause, no live turn, no pending gate, and the halt
-    /// slot by id. Any failure to READ is a deferral, never an admission.
+    /// grant, and the session's own half
+    /// ([`SignalingBridge::session_admission`]): a ring, no Pause, no live
+    /// turn, no pending gate, and the halt slot by id. Any failure to READ is a deferral, never an admission.
     async fn admission(&self, bridge: &SignalingBridge, storage: &Storage, watch: &ControlWatch, pending: i64, claimed: bool) -> Admission {
         let current = match storage.control_watch_by_id(watch.id).await {
             Ok(Some(w)) => w,
@@ -390,87 +391,10 @@ impl WatchEngine {
                 return Admission::Defer("controller check failed");
             }
         };
-        if !bridge.session_sequencer.lock().await.contains_key(&watch.session_id) {
-            return Admission::Defer("no ring");
+        match bridge.session_admission(storage, &watch.session_id, Some(watch.id)).await {
+            Ok(halt) => Admission::Admit { actor, halt, attempt: current.wake_attempt_at },
+            Err(why) => Admission::Defer(why),
         }
-        let tracker = bridge.session_activity.lock().await.get(&watch.session_id).and_then(Weak::upgrade);
-        if tracker.as_ref().is_some_and(|t| t.holds_wakes()) {
-            return Admission::Defer("paused");
-        }
-        match storage.pending_gate_ids(&watch.session_id).await {
-            Ok(gates) if !gates.is_empty() => return Admission::Defer("gate pending"),
-            Ok(_) => {}
-            Err(_) => return Admission::Defer("gate read failed"),
-        }
-        // The halt in ONE row read: its id, reason and instant belong to the
-        // same declaration.
-        let standing_halt = match storage.session_halt_snapshot(&watch.session_id).await {
-            Ok(h) => h,
-            Err(_) => return Admission::Defer("halt read failed"),
-        };
-        // #198: a provider limit's halt — timed to its reset, or left to the
-        // user after bot-hq stopped resuming — is that limit's to release (its
-        // reset wake, or the user). A watch wake would deal a turn into the
-        // limit, or undo "stopped resuming"; its event waits, pending.
-        if standing_halt
-            .as_ref()
-            .is_some_and(|h| h.reason.starts_with(crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX))
-        {
-            return Admission::Defer("provider limit");
-        }
-        let halt = match standing_halt {
-            Some(crate::storage::HaltSnapshot { halt_id: Some(id), .. }) => DecidedHalt::Id(id),
-            Some(crate::storage::HaltSnapshot { halt_id: None, by, reason, at, .. }) => DecidedHalt::Legacy { by, reason, at },
-            None => DecidedHalt::None,
-        };
-        // #190: a halt a restart holds — its id the link of a restart's
-        // unsettled wake debt — is the restart's to release (its completion
-        // wake) or its countdown's; a watch's event waits for that.
-        #[cfg(unix)]
-        if let (DecidedHalt::Id(id), Some(data)) = (&halt, bridge.data_dir()) {
-            let (local, session, id) = (data.join(".local"), watch.session_id.clone(), id.clone());
-            let link = tokio::task::spawn_blocking(move || crate::restart::wake::halt_awaits_restart(&local, &session, &id))
-                .await
-                .unwrap_or_else(|e| crate::restart::wake::HaltLink::Unknown(e.to_string()));
-            match link {
-                crate::restart::wake::HaltLink::Free => {}
-                crate::restart::wake::HaltLink::Held => return Admission::Defer("restart halt"),
-                crate::restart::wake::HaltLink::Unknown(why) => {
-                    tracing::warn!(watch = watch.id, session = %watch.session_id, %why, "the restart link of the controller's halt could not be checked; the wake waits");
-                    return Admission::Defer("restart link unreadable");
-                }
-            }
-        }
-        // B3.2: a halt declared with `hold_for` is that watch's to release (its
-        // own wake), or its countdown's, or the user's. Another watch's event
-        // waits, pending. The hold counts only for the halt it was written
-        // with, and only while its holder can still wake: a holder that is
-        // gone or no longer wakes leaves the halt to every watch, as before.
-        if let DecidedHalt::Id(id) = &halt {
-            match storage.session_halt_hold(&watch.session_id).await {
-                Ok(Some((held, holder))) if held == *id && holder != watch.id => match storage.control_watch_by_id(holder).await {
-                    Ok(Some(holder)) if holder.wake => return Admission::Defer("held for a watch"),
-                    Ok(_) => {}
-                    Err(_) => return Admission::Defer("hold read failed"),
-                },
-                Ok(_) => {}
-                Err(_) => return Admission::Defer("hold read failed"),
-            }
-        }
-        // Read AFTER the slot: a slot the ring has just emptied for a halt's
-        // own wake (a temporary halt's countdown, a restart's wake) is seen
-        // inside that handoff, which the ring ends only after its deal — never
-        // as a free idle controller whose notice would ride on that turn.
-        if bridge.halt_handoff_in_flight(&watch.session_id) {
-            return Admission::Defer("halt handoff");
-        }
-        let busy = tracker.as_ref().is_some_and(|t| {
-            matches!(t.current(), crate::core::activity::SessionActivity::Busy | crate::core::activity::SessionActivity::Cancelling)
-        });
-        if busy {
-            return Admission::Defer("busy");
-        }
-        Admission::Admit { actor, halt, attempt: current.wake_attempt_at }
     }
 
     /// Drop the watch on a confirmed loss of control, journaling why.
@@ -808,6 +732,134 @@ impl WatchEngine {
 }
 
 impl SignalingBridge {
+    /// The session's half of [`WatchEngine::admission`]: what stands between
+    /// this session and a wake, and else the halt that wake would release.
+    /// `watch` is the asking watch, `None` for a reader that asks for none.
+    async fn session_admission(&self, storage: &Storage, session_id: &str, watch: Option<i64>) -> std::result::Result<DecidedHalt, &'static str> {
+        if !self.session_sequencer.lock().await.contains_key(session_id) {
+            return Err("no ring");
+        }
+        let tracker = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade);
+        if tracker.as_ref().is_some_and(|t| t.holds_wakes()) {
+            return Err("paused");
+        }
+        match storage.pending_gate_ids(session_id).await {
+            Ok(gates) if !gates.is_empty() => return Err("gate pending"),
+            Ok(_) => {}
+            Err(_) => return Err("gate read failed"),
+        }
+        // The halt in ONE row read: its id, reason and instant belong to the
+        // same declaration.
+        let Ok(standing_halt) = storage.session_halt_snapshot(session_id).await else {
+            return Err("halt read failed");
+        };
+        // #198: a provider limit's halt — timed to its reset, or left to the
+        // user after bot-hq stopped resuming — is that limit's to release (its
+        // reset wake, or the user). A watch wake would deal a turn into the
+        // limit, or undo "stopped resuming"; its event waits, pending.
+        if standing_halt
+            .as_ref()
+            .is_some_and(|h| h.reason.starts_with(crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX))
+        {
+            return Err("provider limit");
+        }
+        let halt = match standing_halt {
+            Some(crate::storage::HaltSnapshot { halt_id: Some(id), .. }) => DecidedHalt::Id(id),
+            Some(crate::storage::HaltSnapshot { halt_id: None, by, reason, at, .. }) => DecidedHalt::Legacy { by, reason, at },
+            None => DecidedHalt::None,
+        };
+        // #190: a halt a restart holds — its id the link of a restart's
+        // unsettled wake debt — is the restart's to release (its completion
+        // wake) or its countdown's; a watch's event waits for that.
+        #[cfg(unix)]
+        if let (DecidedHalt::Id(id), Some(data)) = (&halt, self.data_dir()) {
+            let (local, session, id) = (data.join(".local"), session_id.to_string(), id.clone());
+            let link = tokio::task::spawn_blocking(move || crate::restart::wake::halt_awaits_restart(&local, &session, &id))
+                .await
+                .unwrap_or_else(|e| crate::restart::wake::HaltLink::Unknown(e.to_string()));
+            match link {
+                crate::restart::wake::HaltLink::Free => {}
+                crate::restart::wake::HaltLink::Held => return Err("restart halt"),
+                crate::restart::wake::HaltLink::Unknown(why) => {
+                    tracing::warn!(watch, session = %session_id, %why, "the restart link of the controller's halt could not be checked; the wake waits");
+                    return Err("restart link unreadable");
+                }
+            }
+        }
+        // B3.2: a halt declared with `hold_for` is that watch's to release (its
+        // own wake), or its countdown's, or the user's. Another watch's event
+        // waits, pending. The hold counts only for the halt it was written
+        // with, and only while its holder can still wake: a holder that is
+        // gone or no longer wakes leaves the halt to every watch, as before.
+        if let DecidedHalt::Id(id) = &halt {
+            match storage.session_halt_hold(session_id).await {
+                Ok(Some((held, holder))) if held == *id && Some(holder) != watch => match storage.control_watch_by_id(holder).await {
+                    Ok(Some(holder)) if holder.wake => return Err("held for a watch"),
+                    Ok(_) => {}
+                    Err(_) => return Err("hold read failed"),
+                },
+                Ok(_) => {}
+                Err(_) => return Err("hold read failed"),
+            }
+        }
+        // Read AFTER the slot: a slot the ring has just emptied for a halt's
+        // own wake (a temporary halt's countdown, a restart's wake) is seen
+        // inside that handoff, which the ring ends only after its deal — never
+        // as a free idle controller whose notice would ride on that turn.
+        if self.halt_handoff_in_flight(session_id) {
+            return Err("halt handoff");
+        }
+        let busy = tracker.as_ref().is_some_and(|t| {
+            matches!(t.current(), crate::core::activity::SessionActivity::Busy | crate::core::activity::SessionActivity::Cancelling)
+        });
+        if busy {
+            return Err("busy");
+        }
+        Ok(halt)
+    }
+
+    /// Why bot-hq cannot give this controller a turn by itself now, by the
+    /// rules its watches are admitted with; `None` while it has one, while
+    /// its halt's own countdown or a watch of its will give it one, and while
+    /// it stands idle with no halt, where any message does.
+    pub(crate) async fn controller_cannot_be_woken(&self, storage: &Storage, session_id: &str, slug: &str) -> Option<String> {
+        let admission = self.session_admission(storage, session_id, None).await;
+        if admission != Err("no ring") && self.current_agent_health(session_id, slug).as_deref() == Some("dead") {
+            return Some("its runtime is dead".into());
+        }
+        let wake_at = || async {
+            storage.session_halt_snapshot(session_id).await.ok().flatten().and_then(|h| h.wake_at)
+        };
+        match admission {
+            Err("busy" | "halt handoff" | "held for a watch") | Ok(DecidedHalt::None) => None,
+            Err("no ring") => Some("no runtime".into()),
+            Err("paused") => {
+                let tracker = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade)?;
+                // Neither latch: a turn being cut, over in a moment.
+                (tracker.is_paused() || tracker.is_work_held()).then(|| if tracker.is_paused() { "paused" } else { "held by a meeting" }.into())
+            }
+            Err("gate pending") => Some("a gate waits for the user".into()),
+            Err("provider limit") => Some(match wake_at().await {
+                Some(at) => format!("provider limit until {at}"),
+                None => "provider limit, and bot-hq no longer resumes it".into(),
+            }),
+            Err("restart halt") => Some("its halt waits for a restart".into()),
+            Err(unread) => Some(format!("unknown: {unread}")),
+            Ok(_) if wake_at().await.is_some() => None,
+            Ok(_) => {
+                let watches = async {
+                    let actor = storage.controller_actor(session_id, slug).await?;
+                    storage.control_watches_for(actor.participant_id).await
+                };
+                match watches.await {
+                    Ok(watches) if watches.iter().any(|w| w.wake) => None,
+                    Ok(_) => Some("halted, with no watch to wake it".into()),
+                    Err(_) => Some("unknown: watch read failed".into()),
+                }
+            }
+        }
+    }
+
     /// `app_control watch`: create or update a watch of the caller's. Refuses
     /// the caller's own session as a target, unknown kinds, and — in the
     /// storage write itself — more than

@@ -165,6 +165,53 @@ impl Sessions {
         })
     }
 
+    /// Each session in one line for the brief read, and how many the read
+    /// did not list. A session with no runtime says `dormant`.
+    pub(super) fn lines(self) -> (Vec<Value>, usize) {
+        let total: usize = self.totals.iter().sum();
+        let lines: Vec<Value> = self
+            .rows
+            .into_iter()
+            .map(|Session { row, activity, cards, .. }| {
+                let mut line = json!({"id": label(&row.id)});
+                if activity.value.is_object() {
+                    line["state"] = activity.value["state"].clone();
+                    if activity.value["paused"] == json!(true) {
+                        line["pause"] = activity.value["pause"].clone();
+                    }
+                }
+                if row.priority == 2 {
+                    line["dormant"] = json!(true);
+                }
+                match cards.value["items"].as_array() {
+                    None => line["cards"] = json!("unreadable"),
+                    Some(items) if items.is_empty() => {}
+                    Some(items) => {
+                        line["cards"] = json!(items.len() as u64 + cards.value["omitted"].as_u64().unwrap_or(0));
+                        if items.iter().any(|c| c["gate"] == json!(true)) {
+                            line["gate"] = json!(true);
+                        }
+                    }
+                }
+                if let Some(reason) = row.halt_reason {
+                    let limited = reason.starts_with(crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX);
+                    let first = reason.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                    let mut halt = json!({"by": row.halt_declared_by.as_deref().map(label), "since": row.halt_declared_at.as_deref().map(brief::when), "reason": safe(first, 80)});
+                    if let Some(at) = row.halt_wake_at {
+                        halt["wakes_at"] = json!(brief::when(&at));
+                    }
+                    if limited {
+                        halt["provider_limit"] = json!(true);
+                    }
+                    line["halt"] = halt;
+                }
+                line
+            })
+            .collect();
+        let missing = total.saturating_sub(lines.len());
+        (lines, missing)
+    }
+
     pub(super) fn project(self, records: &Records) -> Sample {
         let mut groups = self.totals;
         let mut page = Page::new(groups.iter().sum());

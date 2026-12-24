@@ -31,12 +31,7 @@ pub(super) async fn read(bridge: &SignalingBridge, storage: &Storage) -> (Value,
         process = process.flag("partial", "not_recorded");
     }
     let launch = build_info::launch_stamp();
-    let exe_state = launch.and_then(|s| match build_info::ExeStamp::try_read(&s.path) {
-        Ok(now) if now == *s => Some(build_info::ExeState::Current),
-        Ok(_) => Some(build_info::ExeState::Changed),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(build_info::ExeState::Missing),
-        Err(_) => None,
-    });
+    let exe_state = exe_state();
     let commit = build_info::build_commit();
     let reason = if launch.is_none() {
         Some("not_recorded")
@@ -64,6 +59,84 @@ pub(super) async fn read(bridge: &SignalingBridge, storage: &Storage) -> (Value,
         json!({"process":process,"build":build,"classic_schema":classic,"planner_schema":planner_schema,"free_disk_bytes":disk,"load_average":load(at)}),
         native,
     )
+}
+
+/// Whether the executable this process was started from is still on disk as
+/// it was; `None` when that cannot be told.
+fn exe_state() -> Option<build_info::ExeState> {
+    let launched = build_info::launch_stamp()?;
+    match build_info::ExeStamp::try_read(&launched.path) {
+        Ok(now) if now == *launched => Some(build_info::ExeState::Current),
+        Ok(_) => Some(build_info::ExeState::Changed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(build_info::ExeState::Missing),
+        Err(_) => None,
+    }
+}
+
+/// The running app for the brief read.
+pub(super) fn app_line(bridge: &SignalingBridge) -> Value {
+    json!({
+        "pid": std::process::id(),
+        "commit": build_info::build_commit().as_deref().map(label),
+        "exe": exe_state(),
+        "started_at": build_info::started_at().map(Time::from).map(crate::core::provider_limits::instant),
+        "free_disk_bytes": bridge.data_dir().and_then(|d| free_bytes(d)),
+    })
+}
+
+/// The open native tasks of each project, counted by state, for the brief
+/// read: a held task, else its run's `sight`, else a start that waits, else
+/// what was said of it. A word instead of the list says why there is none.
+pub(super) async fn native_counts(bridge: &SignalingBridge) -> Value {
+    let Ok(owner) = bridge.native_owner() else { return json!("not_connected") };
+    let area = match owner.admit() {
+        Ok(area) => area,
+        Err(NotNow::Starting) => return json!("starting"),
+        Err(NotNow::Closing) => return json!("closing"),
+        Err(NotNow::Unavailable(_)) => return json!("unavailable"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let projects = match timeout_at(deadline, area.projects()).await {
+        Ok(Ok(projects)) => projects,
+        Ok(Err(_)) => return json!("unreadable"),
+        Err(_) => return json!("timed_out"),
+    };
+    let mut lines = Vec::new();
+    for project in projects {
+        let mut line = json!({"project": safe(&project.project, 64)});
+        if project.paused_at.is_some() {
+            line["paused"] = json!(true);
+        }
+        match timeout_at(deadline, area.board(&project.project)).await {
+            Ok(Ok(Some(board))) => {
+                let mut counts = std::collections::BTreeMap::<String, usize>::new();
+                for task in board.tasks.into_iter().filter(|t| t.archived_at.is_none()) {
+                    let running = task.run.map(|r| r.sight).filter(|sight| sight != "no_process");
+                    let state = if task.hold {
+                        "held".to_string()
+                    } else if let Some(sight) = running {
+                        safe(&sight, 20)
+                    } else if task.start_request.is_some() {
+                        "starting".into()
+                    } else if matches!(task.status.as_str(), "done" | "dropped") {
+                        continue;
+                    } else {
+                        safe(&task.status, 20)
+                    };
+                    *counts.entry(state).or_default() += 1;
+                }
+                if counts.is_empty() {
+                    continue;
+                }
+                line["tasks"] = json!(counts);
+            }
+            Ok(Ok(None)) => continue,
+            Ok(Err(_)) => line["tasks"] = json!("unreadable"),
+            Err(_) => line["tasks"] = json!("timed_out"),
+        }
+        lines.push(line);
+    }
+    json!(lines)
 }
 
 #[cfg(unix)]

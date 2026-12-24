@@ -1,0 +1,175 @@
+//! `machine_state {brief: true}`: what a controller looks at before it acts,
+//! in at most [`BRIEF_MAX_BYTES`]. No provider record is scanned: the meters
+//! are the ones the participants' own streams reported
+//! (`SignalingBridge::note_provider_meters`), each with its time.
+use super::*;
+
+/// The most a brief read takes, serialized.
+pub(super) const BRIEF_MAX_BYTES: usize = 4096;
+
+/// A time as the brief read shows it, to the second.
+pub(super) fn when(text: &str) -> String {
+    text.parse::<Time>().map_or_else(|_| safe(text, 40), crate::core::provider_limits::instant)
+}
+
+impl SignalingBridge {
+    pub(in crate::signaling::bridge) async fn machine_state_brief(&self, storage: &Storage, caller: &str) -> anyhow::Result<Value> {
+        let accounts = async {
+            let slots = accounts::slots(storage).await?;
+            let logins = accounts::logins(&self.machine_auth, &slots).await;
+            anyhow::Ok(accounts::lines(storage, &slots, &logins, self.provider_meters().await).await)
+        };
+        let ((sessions, not_listed), accounts, native, controllers) = tokio::try_join!(
+            async { anyhow::Ok(classic::sessions(self, storage, caller).await?.lines()) },
+            accounts,
+            async { anyhow::Ok(host::native_counts(self).await) },
+            storage.controller_participants_open(),
+        )?;
+        let mut unwakeable = Vec::new();
+        for (session, slug) in controllers {
+            if let Some(why) = self.controller_cannot_be_woken(storage, &session, &slug).await {
+                unwakeable.push(json!({"session": label(&session), "agent": safe(&slug, 40), "why": why}));
+            }
+        }
+        let mut reply = json!({
+            "version": 1, "brief": true, "at": crate::core::provider_limits::instant(Utc::now()),
+            "app": host::app_line(self), "cannot_be_woken": unwakeable, "accounts": accounts, "sessions": sessions, "native": native,
+        });
+        if not_listed > 0 {
+            reply["cut"] = json!({"sessions": not_listed});
+        }
+        fit(&mut reply);
+        let bytes = reply.to_string().len();
+        anyhow::ensure!(bytes <= BRIEF_MAX_BYTES, "the brief read came to {bytes} bytes after every list was cut; read machine_state without brief");
+        Ok(reply)
+    }
+}
+
+/// Cut until the reply fits, the least wanted first: the halt words of
+/// sessions with no runtime, those sessions, the other halt words, the other
+/// sessions, the native projects, the accounts, the controllers. `cut` counts
+/// what is not shown.
+fn fit(reply: &mut Value) {
+    while reply.to_string().len() > BRIEF_MAX_BYTES {
+        let Some(what) = cut_one(reply) else { return };
+        let so_far = reply["cut"][what].as_u64().unwrap_or(0);
+        reply["cut"][what] = json!(so_far + 1);
+    }
+}
+
+fn cut_one(reply: &mut Value) -> Option<&'static str> {
+    let sessions = reply["sessions"].as_array_mut()?;
+    for dormant in [true, false] {
+        let of_kind = |s: &Value| !dormant || s["dormant"] == json!(true);
+        let worded = sessions.iter_mut().rev().filter(|s| of_kind(s)).find_map(|s| s["halt"].as_object_mut().filter(|h| h.contains_key("reason")));
+        if let Some(halt) = worded {
+            halt.remove("reason");
+            return Some("halt_reasons");
+        }
+        if sessions.last().is_some_and(of_kind) {
+            sessions.pop();
+            return Some("sessions");
+        }
+    }
+    ["native", "accounts", "cannot_be_woken"].into_iter().find(|list| reply[*list].as_array_mut().is_some_and(|items| items.pop().is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::control_conditions::tests::rig;
+    use super::*;
+    use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
+    use crate::core::provider_limits::{MeterReading, ProviderAccount};
+
+    /// The whole of a small machine: the build, each account with its newest
+    /// meters and its marks, each session in one line, and nothing private.
+    #[tokio::test]
+    async fn the_brief_read_holds_accounts_meters_marks_and_one_line_a_session() {
+        let r = rig().await;
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().join("absent");
+        let dir = dir.to_str().unwrap();
+        sqlx::query("DELETE FROM models").execute(r.storage.pool()).await.unwrap();
+        sqlx::query("INSERT INTO models(id,display_name,model_name,claude_config_dir) VALUES('m','M','model-a',?)").bind(dir).execute(r.storage.pool()).await.unwrap();
+        r.storage.set_account_mark(dir, "private-org", "model-a", Some("private@example.com"), Some("2200-01-01T00:00:00Z"), "private text").await.unwrap();
+        r.storage.set_account_mark(dir, "private-org", "model-b", None, Some("2000-01-01T00:00:00Z"), "over").await.unwrap();
+        let account = ProviderAccount::new(crate::agents::runtime::Runtime::ClaudeCode, dir);
+        let elsewhere = ProviderAccount { provider: "codex", label: "/fixture/other".into() };
+        let reading = |used_percent: f64, reset: &str| MeterReading { window: "five_hour".into(), used_percent, resets_at: Some(reset.parse().unwrap()) };
+        r.bridge.note_provider_meters(&account, &[reading(41.6, "2200-01-01T00:00:00Z")]).await;
+        r.bridge.note_provider_meters(&elsewhere, &[reading(99.0, "2000-01-01T00:00:00Z")]).await;
+        r.storage.declare_session_halt("t", "eyes", &format!("Waiting for a word\nprivate {}", "x".repeat(400))).await.unwrap();
+        let state = r.bridge.machine_state_brief(&r.storage, "c").await.unwrap();
+        assert!(!state.to_string().contains("private") && !state.to_string().contains("example.com"), "{state}");
+        assert_eq!(state["app"]["pid"], std::process::id());
+        assert!(state["app"]["free_disk_bytes"].is_null(), "no data folder in this rig");
+        let accounts = state["accounts"].as_array().unwrap();
+        let own = accounts.iter().find(|a| a["account"] == account.to_string()).unwrap();
+        assert_eq!(own["signed_in"], json!("unknown: missing"));
+        assert_eq!(own["limits"], json!([{"model": "model-a", "until": "2200-01-01T00:00:00Z"}]));
+        assert_eq!((own["meters"][0]["window"].as_str(), own["meters"][0]["used_percent"].as_f64()), (Some("five_hour"), Some(41.0)));
+        assert_eq!(own["meters"][0]["resets_at"], "2200-01-01T00:00:00Z");
+        assert!(own["meters"][0]["at"].is_string() && own["meters"][0].get("over").is_none());
+        let other = accounts.iter().find(|a| a["account"] == "codex /fixture/other").unwrap();
+        assert_eq!((other["meters"][0]["over"].as_bool(), other.get("signed_in")), (Some(true), None), "a window that has reset says nothing of now");
+        let sessions = state["sessions"].as_array().unwrap();
+        assert_eq!((sessions[0]["id"].as_str(), sessions[0]["state"].as_str(), sessions[0].get("dormant")), (Some("c"), Some("idle"), None));
+        let t = sessions.iter().find(|s| s["id"] == "t").unwrap();
+        assert_eq!((t["dormant"].as_bool(), t["halt"]["by"].as_str(), t["halt"]["reason"].as_str()), (Some(true), Some("eyes"), Some("Waiting for a word")));
+        assert_eq!(state["native"], json!("not_connected"));
+        assert_eq!(state["cannot_be_woken"], json!([{"session": "d", "agent": "hands", "why": "no runtime"}]));
+        assert!(state.get("cut").is_none());
+    }
+
+    /// A machine with more than fits stays inside the bound, says how much is
+    /// not shown, and gives up the dormant sessions before a live one.
+    #[tokio::test]
+    async fn the_brief_read_stays_inside_its_bound_and_counts_what_it_cut() {
+        let r = rig().await;
+        for i in 0..60 {
+            let id = format!("room-{i}");
+            r.storage.create_session(&id, "t", None).await.unwrap();
+            r.storage.declare_session_halt(&id, "hands", &"\"\\é".repeat(60)).await.unwrap();
+        }
+        let state = r.bridge.machine_state_brief(&r.storage, "c").await.unwrap();
+        assert!(state.to_string().len() <= BRIEF_MAX_BYTES);
+        let sessions = state["sessions"].as_array().unwrap();
+        assert_eq!(sessions[0]["id"], "c");
+        assert!(sessions.len() > 5, "{state}");
+        assert_eq!(state["cut"]["sessions"].as_u64().unwrap() as usize + sessions.len(), 63);
+        // Nothing left to give up but the lists themselves: it ends.
+        let mut packed = json!({"sessions": [], "native": [], "accounts": [], "cannot_be_woken": [], "app": "x".repeat(5000)});
+        fit(&mut packed);
+        assert!(packed.get("cut").is_none());
+    }
+
+    /// Each reason a controller cannot be given a turn, and the states that
+    /// only look like one.
+    #[tokio::test]
+    async fn a_controller_that_nothing_would_wake_is_named_with_the_reason() {
+        let r = rig().await;
+        let why = || async { r.bridge.controller_cannot_be_woken(&r.storage, "c", "hands").await };
+        assert_eq!(why().await, None, "idle, with no halt");
+        r.storage.declare_session_halt("c", "hands", "your move").await.unwrap();
+        assert_eq!(why().await.as_deref(), Some("halted, with no watch to wake it"));
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, "passive", None, None, false).await.unwrap();
+        assert!(why().await.is_some(), "a passive watch wakes nobody");
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, "w", None, None, true).await.unwrap();
+        assert_eq!(why().await, None);
+        r.tracker.set_paused(true);
+        assert_eq!(why().await.as_deref(), Some("paused"), "whatever watches it has");
+        r.tracker.set_paused(false);
+        let limit = format!("{PROVIDER_LIMIT_HALT_PREFIX} \"a limit\"");
+        r.storage.declare_temporary_session_halt_stamped("c", "hands", &limit, "2200-01-01T00:00:00Z").await.unwrap();
+        assert_eq!(why().await.as_deref(), Some("provider limit until 2200-01-01T00:00:00Z"));
+        r.storage.declare_session_halt("c", "hands", &limit).await.unwrap();
+        assert_eq!(why().await.as_deref(), Some("provider limit, and bot-hq no longer resumes it"));
+        assert!(r.bridge.control_watch_remove(&r.storage, &r.actor, "w").await.unwrap());
+        r.storage.declare_temporary_session_halt_stamped("c", "hands", "a build", "2200-01-01T00:00:00Z").await.unwrap();
+        assert_eq!(why().await, None, "its own countdown wakes it");
+        r.storage.insert_tray_entry("c", "g1", "hands", crate::storage::QuestionKind::Approval, "git push", Some(&["Approve".into(), "Reject".into()]), None, Some("git push")).await.unwrap();
+        assert_eq!(why().await.as_deref(), Some("a gate waits for the user"));
+        r.bridge.notify_agent_health("c".into(), "hands", "dead");
+        assert_eq!(why().await.as_deref(), Some("its runtime is dead"));
+    }
+}

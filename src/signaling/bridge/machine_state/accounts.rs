@@ -297,6 +297,56 @@ pub(super) async fn project(
     Sample::at("classic.account_folders", checked, json!(page))
 }
 
+/// Each account in one line for the brief read: its sign-in (Claude Code's;
+/// a Codex home's is not read), the limits marked on it and the meters its
+/// participants' streams reported. An account with a meter and no saved row
+/// is listed too.
+pub(super) async fn lines(db: &Storage, slots: &[SlotRow], logins: &BTreeMap<Slot, Login>, meters: Vec<crate::core::provider_limits::HeldMeter>) -> Vec<Value> {
+    use crate::core::provider_limits::{instant, ProviderAccount};
+    let now = Utc::now();
+    let mut held: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for m in meters {
+        let mut line = json!({"window": m.window, "used_percent": m.used_percent.floor(), "resets_at": m.resets_at.map(instant), "at": instant(m.observed_at)});
+        if m.resets_at.is_some_and(|at| at <= now) {
+            line["over"] = json!(true);
+        }
+        held.entry(m.account).or_default().push(line);
+    }
+    let mut lines = Vec::new();
+    for SlotRow { slot, .. } in slots {
+        let Some(runtime) = Runtime::parse(&slot.runtime) else { continue };
+        let name = ProviderAccount::new(runtime, slot.selection.as_deref().unwrap_or("")).to_string();
+        let mut line = json!({"account": label(&name)});
+        if let Some(login) = logins.get(slot) {
+            line["signed_in"] = match login.sample.value["logged_in"].as_bool() {
+                Some(on) => json!(on),
+                None => json!(format!("unknown: {}", login.sample.reason.unwrap_or("not_reported"))),
+            };
+        }
+        let marks = marks(db, slot, logins.get(slot)).await;
+        match marks.value["items"].as_array() {
+            None => line["limits"] = json!("unreadable"),
+            Some(items) => {
+                // A mark of another sign-in in this folder limits nobody now.
+                let own: Vec<Value> = items
+                    .iter()
+                    .filter(|m| m["for_current_sign_in"] != json!(false))
+                    .map(|m| json!({"model": m["model"], "until": m["limited_until"].as_str().map(brief::when)}))
+                    .collect();
+                if !own.is_empty() {
+                    line["limits"] = json!(own);
+                }
+            }
+        }
+        if let Some(meters) = held.remove(&name) {
+            line["meters"] = json!(meters);
+        }
+        lines.push(line);
+    }
+    lines.extend(held.into_iter().map(|(name, meters)| json!({"account": label(&name), "meters": meters})));
+    lines
+}
+
 fn meter(records: &Records, slot: &Slot) -> Sample {
     let source = "codex.token_count.rate_limits";
     let Some((checked, result)) = records.get(slot) else {

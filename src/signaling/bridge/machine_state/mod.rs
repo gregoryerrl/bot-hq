@@ -1,6 +1,7 @@
 //! Bounded projections for the delegated controller's machine_state read.
 mod accounts;
 mod auth;
+mod brief;
 mod classic;
 mod host;
 pub(super) use auth::AuthCache;

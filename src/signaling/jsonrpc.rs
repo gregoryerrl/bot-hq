@@ -2685,6 +2685,7 @@ mod tests {
 
         let samples = [
             json!({"action":"machine_state"}),
+            json!({"action":"machine_state","brief":true}),
             json!({"action":"admin","request":{"operation":"models"}}),
             json!({"action":"change_participant","session_id":"target","request_id":"change","revision":1,"request":{"kind":"add","role_id":1,"model_id":"model","label":"bench"}}),
             json!({"action":"cancel_participant_change","session_id":"target","request_id":"change"}),
