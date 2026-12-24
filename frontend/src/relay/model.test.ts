@@ -45,10 +45,10 @@ describe("parseRef", () => {
 
 describe("a session's move", () => {
   it("is yours for a card, named by kind, or an ordinary halt, told by its reason's first line", () => {
-    const gate = sessionMember(sess("s-1", "t"), "p", { ...none, approvals: 1 }, false, NOW);
+    const gate = sessionMember(sess("s-1", "t"), "p", { ...none, approvals: 1 }, null, NOW);
     expect(gate).toMatchObject({ move: "yours", reason: "approval waiting", cards: 1 });
     const halted = (over: object) =>
-      sessionMember(sess("s-1", "t"), "p", { ...none, halt: { reason: "**Built.** Which way next?\nmore", declaredBy: "hands", driver: null, ...over } }, false, NOW);
+      sessionMember(sess("s-1", "t"), "p", { ...none, halt: { reason: "**Built.** Which way next?\nmore", declaredBy: "hands", driver: null, ...over } }, null, NOW);
     expect(halted({})).toMatchObject({ move: "yours", reason: "Built. Which way next?", halted: true });
     expect(halted({ overdue: true }).reason).toBe("halted — your move (its wake time has passed) — Built. Which way next?");
     expect(halted({ reason: "" }).reason).toBe("halted — your move");
@@ -59,20 +59,20 @@ describe("a session's move", () => {
   const held: NeedsYou = { ...none, held: { reason: "r" } };
 
   it("is its Driver's when it is halted with no card and a Driver directs or holds it", () => {
-    const m = sessionMember(sess("s-1", "t"), "p", halted(drv), false, NOW);
+    const m = sessionMember(sess("s-1", "t"), "p", halted(drv), null, NOW);
     expect(m).toMatchObject({ move: "parked", reason: "halted · its Driver's move — r", halted: true });
-    expect(sessionMember(sess("s-1", "t"), "p", held, false, NOW)).toMatchObject({
+    expect(sessionMember(sess("s-1", "t"), "p", held, null, NOW)).toMatchObject({
       move: "parked",
       reason: "held at rest by its Driver — r",
       halted: true,
     });
     // A Pause is said first, as for any parked session.
-    expect(sessionMember(sess("s-1", "t"), "p", halted(drv), true, NOW)).toMatchObject({ move: "parked", reason: "paused" });
+    expect(sessionMember(sess("s-1", "t"), "p", halted(drv), "paused by you since 09:00", NOW)).toMatchObject({ move: "parked", reason: "paused by you since 09:00" });
   });
 
   it("is yours again, with the reason, while its Driver cannot be woken", () => {
     const stuck = { ...drv, cannot_be_woken: "paused" };
-    expect(sessionMember(sess("s-1", "t"), "p", halted(stuck), false, NOW)).toMatchObject({
+    expect(sessionMember(sess("s-1", "t"), "p", halted(stuck), null, NOW)).toMatchObject({
       move: "yours",
       reason: "halted — its Driver cannot be woken: paused — r",
     });
@@ -80,37 +80,37 @@ describe("a session's move", () => {
 
   it("stays yours for a card whoever directs it, and the halt beside it is not called yours", () => {
     const both = { ...halted(drv), questions: 1 };
-    expect(sessionMember(sess("s-1", "t"), "p", both, false, NOW)).toMatchObject({ move: "yours", reason: "1 question · halted" });
-    expect(sessionMember(sess("s-1", "t"), "p", { ...held, approvals: 1 }, false, NOW)).toMatchObject({
+    expect(sessionMember(sess("s-1", "t"), "p", both, null, NOW)).toMatchObject({ move: "yours", reason: "1 question · halted" });
+    expect(sessionMember(sess("s-1", "t"), "p", { ...held, approvals: 1 }, null, NOW)).toMatchObject({
       move: "yours",
       reason: "approval waiting · held at rest",
     });
-    expect(sessionMember(sess("s-1", "t"), "p", { ...halted(null), questions: 1 }, false, NOW)).toMatchObject({
+    expect(sessionMember(sess("s-1", "t"), "p", { ...halted(null), questions: 1 }, null, NOW)).toMatchObject({
       reason: "1 question · halted — your move",
     });
   });
 
   it("is parked while paused or before a temporary halt's wake", () => {
-    expect(sessionMember(sess("s-1", "t"), "p", undefined, true, NOW)).toMatchObject({ move: "parked", reason: "paused" });
-    const wake = sessionMember(sess("s-1", "t"), "p", { ...none, wakesAt: "2026-12-21T12:30:00Z" }, false, NOW);
+    expect(sessionMember(sess("s-1", "t"), "p", undefined, "paused by you since 09:00", NOW)).toMatchObject({ move: "parked", reason: "paused by you since 09:00" });
+    const wake = sessionMember(sess("s-1", "t"), "p", { ...none, wakesAt: "2026-12-21T12:30:00Z" }, null, NOW);
     expect(wake.move).toBe("parked");
     expect(wake.reason).toMatch(/^halted · wakes /);
   });
 
   it("is yours even when paused, if something waits on the user", () => {
-    expect(sessionMember(sess("s-1", "t"), "p", { ...none, questions: 2 }, true, NOW)).toMatchObject({
+    expect(sessionMember(sess("s-1", "t"), "p", { ...none, questions: 2 }, "paused by you since 09:00", NOW)).toMatchObject({
       move: "yours",
       reason: "2 questions",
     });
   });
 
   it("is watched otherwise, with its latest line", () => {
-    const m = sessionMember(sess("s-1", "t", { last_message: "\n  ran the suite\nmore", last_author: "hands" }), null, undefined, false, NOW);
+    const m = sessionMember(sess("s-1", "t", { last_message: "\n  ran the suite\nmore", last_author: "hands" }), null, undefined, null, NOW);
     // The line alone: the author is a slug, which stays off the screen.
     expect(m).toMatchObject({ move: "watching", reason: "ran the suite", project: null });
-    expect(sessionMember(sess("s-1", "t"), null, undefined, false, NOW).reason).toBe("nothing said yet");
+    expect(sessionMember(sess("s-1", "t"), null, undefined, null, NOW).reason).toBe("nothing said yet");
     // A bare number says what it is.
-    const bare = sessionMember(sess("s-1", "t", { last_message: "42" }), null, undefined, false, NOW);
+    const bare = sessionMember(sess("s-1", "t", { last_message: "42" }), null, undefined, null, NOW);
     expect(bare.reason).toBe("its last line: 42");
   });
 });
@@ -161,7 +161,9 @@ describe("a task", () => {
   it("is yours when its run asks, parked when held, watched otherwise", () => {
     const asking = JSON.stringify({ asked: [{ question: "Which branch?", options: ["a", "b"] }] });
     expect(taskMember("p", task(3, "t", { run: { asking } }))).toMatchObject({ move: "yours", reason: "asks: Which branch?" });
-    expect(taskMember("p", task(3, "t", { hold: true }))).toMatchObject({ move: "parked", reason: "held" });
+    expect(taskMember("p", task(3, "t", { hold: true }))).toMatchObject({ move: "parked", reason: "on hold" });
+    // A finished one says that it is finished.
+    expect(taskMember("p", task(3, "t", { hold: true, status: "done" })).reason).toBe("done · on hold");
     expect(taskMember("p", task(3, "t", { run: { last_line: "built it" } }))).toMatchObject({ move: "watching", reason: "built it" });
     expect(taskMember("p", task(3, "t")).reason).toBe("Working");
   });

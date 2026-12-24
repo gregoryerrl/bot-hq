@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
+import { useActivityStore } from "../stores/activity";
 import RelayApp from "./RelayApp";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -46,6 +47,7 @@ let controllersFail = false;
 let lastLine = "working on it";
 let cards: unknown[];
 let halts: unknown[];
+let runtime: unknown[];
 const halt = (session_id: string, declared_by = "hands") => ({
   session_id,
   declared_by,
@@ -64,6 +66,8 @@ beforeEach(() => {
   lastLine = "working on it";
   cards = [tray("s-1", "approval"), tray("s-drv", "choice")];
   halts = [];
+  runtime = [];
+  useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -95,7 +99,9 @@ beforeEach(() => {
             }
           : null;
       case "get_session_runtime":
-        return [];
+        return runtime;
+      case "get_session_pause":
+        return { session_id: a["sessionId"], paused_at: "2026-12-21T09:00:00Z", paused_by: "controller", controller_session: "s-drv", controller_slug: "driver" };
     }
     if (command.startsWith("list_")) return [];
     return null;
@@ -158,6 +164,13 @@ describe("the Desk", () => {
     );
     // The idea without a run is not on the Desk.
     expect(screen.queryByText("an idea")).toBeNull();
+  });
+
+  it("says on a paused session's tile who paused it and since when", async () => {
+    cards = [];
+    runtime = [{ session_id: "s-1", activity: "paused", pause_detail: "at_rest", slot0_busy: false, slot1_busy: false, busy_slots: [], slot0_health: null, slot1_health: null, attention: null }];
+    renderDesk();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Session 2" })).toHaveAttribute("title", expect.stringMatching(/ — paused by the Driver “alpha driver” since /)));
   });
 
   it("opens a task's classic page by the task's id, which the route takes, not its number", async () => {

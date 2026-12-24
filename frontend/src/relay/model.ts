@@ -93,12 +93,13 @@ export interface WorkItem {
 
 /** A session's move: what waits on the user (`lib/standing.ts`: a card
  *  wherever it is, or a halt that is theirs), then a Pause, then a halt that
- *  is its Driver's or wakes by itself, then its latest line. */
+ *  is its Driver's or wakes by itself, then its latest line. `paused` is the
+ *  Pause in words (`pauseWords`), `null` without one. */
 export function sessionMember(
   s: Pick<SessionInfo, "id" | "title" | "last_message" | "created_at">,
   project: string | null | undefined,
   needs: NeedsYou | undefined,
-  paused: boolean,
+  paused: string | null,
   now: number,
 ): Member {
   const base = { kind: "session" as const, id: s.id, title: s.title, project, openedAt: s.created_at };
@@ -115,7 +116,7 @@ export function sessionMember(
     const reason = !asks ? words : words === yourMoveWords(null) ? asks : `${words} — ${asks}`;
     return { ...base, cards, halted, move: "yours", reason };
   }
-  if (paused) return { ...base, cards, halted, move: "parked", reason: "paused" };
+  if (paused) return { ...base, cards, halted, move: "parked", reason: paused };
   if (halted) return { ...base, cards, halted, move: "parked", reason: asks ? `${words} — ${asks}` : words };
   // The line alone: `last_author` is a participant slug, which rc3 D10 keeps
   // off the screen (the classic tile maps it through the roster).
@@ -150,7 +151,8 @@ export function taskMember(project: string, t: TaskView): Member {
   if (t.run?.sight === "waiting" && !t.run.codex) {
     return { ...base, move: "yours", reason: `waits for you: ${t.run.waiting_for || "its session asks its user"}` };
   }
-  if (t.hold) return { ...base, move: "parked", reason: "held" };
+  // The planner keeps no name with a hold, so none is said.
+  if (t.hold) return { ...base, move: "parked", reason: t.status === "running" ? "on hold" : `${t.status} · on hold` };
   const seen = t.run ? sightWords(t.run).label : "Not known";
   const line = lastLine(t.run?.last_line ?? null);
   if (!runIsLive(t.run)) return { ...base, move: "parked", reason: line ? `${seen} · ${line}` : seen };

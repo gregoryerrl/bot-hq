@@ -16,7 +16,7 @@ export function memberPath(m: Member): string {
 const memberName = (m: Member, n?: number) =>
   m.kind === "session"
     ? `Session${n ? ` ${n}` : ""}${m.halted ? " · halted" : ""}`
-    : `Task ${m.number}${m.held ? " · held" : ""}`;
+    : `Task ${m.number}${m.held ? " · on hold" : ""}`;
 
 const memberHint = (m: Member, n?: number) =>
   `${m.title} — ${m.reason}${m.kind === "session" && n ? ` (opened ${formatShort(m.openedAt)})` : ""}`;

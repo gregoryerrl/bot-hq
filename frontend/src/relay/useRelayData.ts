@@ -15,12 +15,14 @@ import type {
   OpenSessionHalt,
   ProjectView,
   SessionInfo,
+  SessionPause,
   SessionProjectInfo,
   SessionTrayView,
 } from "../lib/bindings";
 import { useActivityStore } from "../stores/activity";
 import { queueOrder, type Card } from "./cards";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
+import { pauseWords } from "./pauseWords";
 
 /** Whether the reads a count rests on have answered. */
 export type ReadState = { state: "loading" } | { state: "failed"; what: string[] } | { state: "ready" };
@@ -101,6 +103,19 @@ export function useSessionProjects(ids: string[]): {
   });
   // Items group by project, so the count waits for these reads too.
   return { projectOf: out, reads: results.map((r, i): [string, Q] => [`the project of ${ids[i]}`, r]) };
+}
+
+/** The Pause on record of each session in `ids`, which are paused; `undefined`
+ *  while it is not read, `null` when none is stored yet. A Pause is stored a
+ *  moment after it is taken: `session:pause_stored` has it read again. */
+export function usePauses(ids: string[]): Map<string, SessionPause | null | undefined> {
+  const results = useQueries({
+    queries: ids.map((sessionId) => ({
+      queryKey: ["get_session_pause", { sessionId }],
+      queryFn: () => invoke<SessionPause | null>("get_session_pause", { sessionId }),
+    })),
+  });
+  return new Map(ids.map((id, i) => [id, results[i]?.data]));
 }
 
 /** A row's project cell: its name, that it has none, or nothing before (or
@@ -204,10 +219,14 @@ export function useDesk(): Desk {
   const drivers = new Set(controllers.map((c) => c.session_id));
   const deskSessions = sessions.filter((s) => !drivers.has(s.id));
   const { projectOf, reads: projectReads } = useSessionProjects(deskSessions.map((s) => s.id));
+  const paused = usePauses(deskSessions.map((s) => s.id).filter((id) => activity[id] === "paused"));
+  const titleOf = (id: string) => sessions.find((s) => s.id === id)?.title;
 
   const tasks = taskMembers(native.boards);
   const members: Member[] = [
-    ...deskSessions.map((s) => sessionMember(s, projectOf[s.id], bySession[s.id], activity[s.id] === "paused", now)),
+    ...deskSessions.map((s) =>
+      sessionMember(s, projectOf[s.id], bySession[s.id], paused.has(s.id) ? pauseWords(paused.get(s.id), titleOf, now) : null, now),
+    ),
     ...tasks,
   ];
   const cards = queueOrder(needs.pending);

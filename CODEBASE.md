@@ -1116,6 +1116,7 @@ hosted, unchanged, under `/relay/classic`.
 | `frontend/src/relay/Fold.tsx` | one row that opens (a project on Records, finished tasks on Agents); what it holds is drawn only once open, so J and K skip it | S |
 | `frontend/src/relay/RelayMarkdown.tsx` | the radio's Markdown (chat lines, the log, handoffs): the classic renderer under `rl-skin`; `newestPart`: the end of a long document, cut at a paragraph | S |
 | `frontend/src/relay/plainLine.ts` | a text's first line that says something, without Markdown's marks (`plainLine`: the Desk's reasons, the stations' lines), and a FOR YOU document's preview (`docPreview`: ended at a whole word where the backend cut it) | S |
+| `frontend/src/relay/pauseWords.ts` | a paused session's reason on the Desk: who paused it (the user, or the Driver by its title) and since when, or "paused" where no Pause is recorded | S |
 | `frontend/src/relay/tickerFeed.ts` | the ticker's in-memory store: the followed backend events (`TICKER_EVENTS`) since Relay opened, the last 200 kept | S |
 | `frontend/src/relay/When.tsx` | a time on a Relay page: the one short form (`formatShort` in `lib/time.ts`) or how long ago, the whole of it on hover | S |
 | `frontend/src/relay/Ticker.tsx` | `useTickerFeed` (subscribes the store while Relay is mounted) and the ticker line | S |
