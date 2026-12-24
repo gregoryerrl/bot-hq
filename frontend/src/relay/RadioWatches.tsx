@@ -3,7 +3,8 @@ import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, WatchView } from "../lib/bindings";
 import { formatShort } from "../lib/time";
 import { Fold } from "./Fold";
-import { journalTarget, kindWords } from "./Journal";
+import { journalTarget } from "./Journal";
+import { kindWords } from "./journalWords";
 import type { Station } from "./stations";
 import { When } from "./When";
 

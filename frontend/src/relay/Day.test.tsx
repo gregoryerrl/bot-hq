@@ -5,7 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import { dayStart } from "./Day";
-import { detailWords, holderWords, journalTarget, kindCounts } from "./Journal";
+import { journalTarget } from "./Journal";
 import RelayApp from "./RelayApp";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -61,6 +61,7 @@ const CURSOR = { updated_at: "2026-12-21T12:00:00Z", id: 7 };
 
 let last: unknown;
 let journalCalls: Record<string, unknown>[];
+let journalRows: unknown[] | null;
 let itemCalls: Record<string, unknown>[];
 const itemNames: Record<number, string> = { 3: "settled-doc", 9: "deploy-command" };
 let doneIds: number[];
@@ -71,6 +72,7 @@ beforeEach(() => {
   doneFails = false;
   last = { session_id: "s-1", at: "2026-12-21T10:30:00Z" };
   journalCalls = [];
+  journalRows = null;
   itemCalls = [];
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
@@ -78,10 +80,17 @@ beforeEach(() => {
     switch (command) {
       case "list_sessions":
         return [session("s-drv", "alpha driver"), session("s-1", "fix the parser")];
+      case "list_closed_sessions":
+        return [{ ...session("s-old", "the closed one"), closed_at: "2026-12-21T11:30:00Z" }];
+      case "list_session_participants":
+        return [
+          { id: 1, slug: "hands", role_display_name: "HANDS", model_display_name: "Test Model", turn_position: 0, participation_mode: "active", color: null, label: null, enabled: true },
+        ];
       case "get_last_user_activity":
         return last;
       case "list_control_events":
         journalCalls.push(a);
+        if (journalRows) return page({ events: journalRows });
         // The first page read a whole page but shows two rows: the rest were
         // watch rows, withheld. Older ones follow all the same.
         if (a["beforeId"] === 91)
@@ -177,15 +186,6 @@ describe("dayStart", () => {
   });
 });
 
-describe("kindCounts", () => {
-  it("counts the rows per kind, most first", () => {
-    expect(kindCounts([event(1, "b", null), event(2, "a", null), event(3, "b", null)])).toEqual([
-      ["b", 2],
-      ["a", 1],
-    ]);
-  });
-});
-
 describe("journalTarget", () => {
   const titleOf = (id: string) => (id === "s-1" ? "fix the parser" : undefined);
   it("links a session, a native project's planner, and nothing for the journal's markers", () => {
@@ -198,23 +198,6 @@ describe("journalTarget", () => {
 
 const openJournal = async () =>
   fireEvent.click(await main().findByRole("button", { name: "Show what happened, row by row" }));
-
-describe("detailWords", () => {
-  const titleOf = (id: string) => (id === "s-drv" ? "alpha driver" : undefined);
-  const answer = (detail: string, kind = "decision_resolved") => detailWords({ kind, detail }, titleOf);
-
-  it("names the Driver that held the session by its session's title", () => {
-    expect(answer("Yes\n(held by controller:s-drv/hands)")).toBe("Yes\n(held by its Driver “alpha driver”)");
-    expect(answer("Yes\n(held by controller:s-gone/hands)")).toBe("Yes\n(held by its Driver “s-gone”)");
-    expect(holderWords("controller:s-drv/hands", titleOf)).toBe("its Driver “alpha driver”");
-    expect(holderWords("hands", titleOf)).toBe("hands");
-  });
-
-  it("leaves text somebody wrote as it stands", () => {
-    expect(answer("(held by controller:s-drv/hands)")).toBe("(held by controller:s-drv/hands)");
-    expect(answer("see\n(held by controller:s-drv/hands)", "message")).toBe("see\n(held by controller:s-drv/hands)");
-  });
-});
 
 describe("Day", () => {
   it("puts his list and the Drivers' cards before the journal, and reads no journal until it is opened", async () => {
@@ -232,11 +215,34 @@ describe("Day", () => {
     expect(await main().findByText(/Shown: Since your last words, .* in fix the parser\./)).toBeInTheDocument();
     const rows = within(await main().findByRole("list", { name: "Journal rows" }));
     expect(rows.getByText(/push the branch\s+second line kept/)).toBeInTheDocument();
-    expect(rows.getByText("g-1")).toBeInTheDocument();
+    // The raw kind and reference stand on the hover, not in the row.
+    expect(rows.queryByText("g-1")).toBeNull();
+    expect(rows.getByTitle("gate_parked · g-1")).toHaveTextContent("gate_parked");
     expect(journalCalls[0]).toEqual({ sinceAt: "2026-12-21T10:30:00Z", beforeId: null, limit: 50 });
     const kinds = within(main().getByRole("region", { name: "Journal rows: counts by kind" }));
     expect(kinds.getByText(/over the 2 rows read so far/)).toBeInTheDocument();
     expect(kinds.getByText(/48 watch rows withheld/)).toBeInTheDocument();
+  });
+
+  it("folds routine rows, and names a participant and a closed session as the rest of Relay does", async () => {
+    journalRows = [
+      event(150, "activity", "awaiting_user"),
+      event(149, "message", "system_notice"),
+      event(148, "halt_declared", "done with the slice", "s-old"),
+    ];
+    renderDay();
+    await openJournal();
+    const rows = within(await main().findByRole("list", { name: "Journal rows" }));
+    expect(await rows.findByRole("link", { name: "the closed one" })).toHaveAttribute("href", "/relay/sessions/s-old");
+    expect(await rows.findByText("by HANDS · Test Model")).toBeInTheDocument();
+    expect(rows.queryByText(/awaiting_user|system_notice/)).toBeNull();
+    const fold = rows.getByRole("button", { name: "2 routine rows activity 1 · message 1" });
+    expect(fold).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(fold);
+    expect(rows.getByText("waiting at a halt or a card")).toBeInTheDocument();
+    expect(rows.getByText("notice of bot-hq")).toBeInTheDocument();
+    fireEvent.click(fold);
+    expect(rows.queryByText("notice of bot-hq")).toBeNull();
   });
 
   it("offers older rows while the backend says there are some, whatever the page showed", async () => {

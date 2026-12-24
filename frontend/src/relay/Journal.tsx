@@ -1,9 +1,12 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
+import { useState } from "react";
 import { Link } from "react-router-dom";
-import { errorMessage } from "../hooks/useInvoke";
-import type { ControlEventView, ControlEventsPageView } from "../lib/bindings";
+import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
+import type { ControlEventView, ControlEventsPageView, SessionInfo } from "../lib/bindings";
 import { heldBy } from "../lib/heldBy";
+import { authorLabel, useParticipantLabels } from "../lib/participants";
+import { holderWords, journalParts, kindCounts, kindWords, type RowWords } from "./journalWords";
 import { HOSTED_BASE, relaySessionPath } from "./shellSetting";
 import { When } from "./When";
 
@@ -41,47 +44,6 @@ export function useJournal(span: JournalSpan | null) {
   };
 }
 
-/** What a journal kind says happened. One not listed here is shown as the
- *  journal names it. */
-const KIND_WORDS: Record<string, string> = {
-  message: "message",
-  decision_pending: "card opened",
-  decision_resolved: "card settled",
-  gate_urgent: "urgent approval",
-  halt_declared: "halted",
-  halt_cleared: "halt ended",
-  session_closed: "session closed",
-  health: "runtime health",
-  activity: "activity",
-  participant_changed: "participants changed",
-  doc_changed: "document changed",
-  findings_changed: "review findings changed",
-  phase_vote: "phase vote",
-  user_action: "document for you",
-  paused_usage: "usage while paused",
-  provider_limit: "provider limit",
-  ring_recovered: "stuck turn released",
-  watch_wake: "woken by a watch",
-  watch_dropped: "watch dropped",
-  condition_met: "condition met",
-  condition_expired: "condition ran out of time",
-  condition_failed: "condition ended without an answer",
-  native_turn_end: "task turn ended",
-  native_api_answers: "provider answers again",
-  native_run_lost: "task run lost",
-  native_review_done: "review done",
-  journal_restart: "bot-hq started",
-  journal_gap: "rows missing here",
-};
-export const kindWords = (kind: string): string => KIND_WORDS[kind] ?? kind;
-
-/** Rows per kind among `events`, most first (ties by name). */
-export function kindCounts(events: ControlEventView[]): [string, number][] {
-  const by = new Map<string, number>();
-  for (const e of events) by.set(e.kind, (by.get(e.kind) ?? 0) + 1);
-  return [...by].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-}
-
 /** The journal's own session id for its markers (`JOURNAL_SESSION`). */
 const JOURNAL_SESSION = "*";
 const NATIVE_PREFIX = "native:";
@@ -106,40 +68,28 @@ export function journalTarget(
   return { to: relaySessionPath(id), text: titleOf(id) ?? id };
 }
 
-/** A participant as the journal names it: a Driver that holds the session
- *  stands there as `controller:<session>/<slug>`, said by its session's title. */
-export function holderWords(by: string, titleOf: (id: string) => string | undefined): string {
-  const held = heldBy(by);
-  return held ? `its Driver “${titleOf(held.session) ?? held.session}”` : by;
-}
-
-/** A row's text as journaled, but for the line bot-hq puts under an answer
- *  given while a Driver held the session (`answer_detail` in
- *  `storage::session_direction`): that one names the Driver in words. */
-export function detailWords(
-  e: Pick<ControlEventView, "kind" | "detail">,
-  titleOf: (id: string) => string | undefined,
-): string {
-  const detail = e.detail ?? "";
-  if (e.kind !== "decision_resolved") return detail;
-  return detail.replace(/\n\(held by (controller:[^\n]*)\)$/, (_, by: string) => `\n(held by ${holderWords(by, titleOf)})`);
-}
+type TitleOf = (id: string) => string | undefined;
 
 /**
  * A journal read on the page: counts by kind over the rows read so far, then
- * the rows, newest first, each with all it holds. `titleOf` names a session it
- * knows.
+ * the rows, newest first, in plain words (`journalWords.ts`). Routine rows
+ * that follow each other stand as one line that opens. `titleOf` names an open
+ * session; a closed one is named from the closed sessions' own list.
  */
 export function JournalView({
   journal,
-  titleOf,
+  titleOf: openTitle,
   label,
 }: {
   journal: ReturnType<typeof useJournal>;
-  titleOf: (id: string) => string | undefined;
+  titleOf: TitleOf;
   label: string;
 }) {
   const { query, events, withheld, truncated } = journal;
+  const closed = useTauriQuery<SessionInfo[]>("list_closed_sessions");
+  // The open runs of routine rows, each by one row of it: a newer read or an
+  // older page adds rows at a run's ends, and it stays as the user left it.
+  const [opened, setOpened] = useState<ReadonlySet<number>>(new Set());
   if (query.isPending) return <p className="rl-empty">Reading the journal…</p>;
   if (query.isError && !query.data)
     return (
@@ -147,6 +97,7 @@ export function JournalView({
         Could not read the journal: {errorMessage(query.error)}
       </p>
     );
+  const titleOf: TitleOf = (id) => openTitle(id) ?? (closed.data?.find((s) => s.id === id)?.title || undefined);
   const counts = kindCounts(events);
   const reading = query.isFetching;
   return (
@@ -155,17 +106,7 @@ export function JournalView({
         <h4>
           By kind, over the {events.length} row{events.length === 1 ? "" : "s"} read so far
         </h4>
-        {counts.length === 0 ? (
-          <p className="rl-empty">No rows.</p>
-        ) : (
-          <ul>
-            {counts.map(([kind, n]) => (
-              <li key={kind} title={kind}>
-                {kindWords(kind)} <b>{n}</b>
-              </li>
-            ))}
-          </ul>
-        )}
+        {counts.length === 0 ? <p className="rl-empty">No rows.</p> : <KindList counts={counts} />}
         {withheld > 0 && (
           <p className="rl-note">
             {withheld} watch row{withheld === 1 ? "" : "s"} withheld: a condition watch's rows are its controller's.
@@ -176,24 +117,43 @@ export function JournalView({
         </button>
       </section>
       <ol className="rl-events" aria-label={label}>
-        {events.map((e) => (
-          <li key={e.id} className="rl-event">
-            <When at={e.at} className="rl-evtime" />
-            <b className="rl-evkind" title={e.kind}>
-              {kindWords(e.kind)}
-            </b>
-            <Target target={journalTarget(e.session_id, titleOf)} />
-            {e.agent && <span className="rl-evagent">{holderWords(e.agent, titleOf)}</span>}
-            {e.ref_id && <span className="rl-evref">{e.ref_id}</span>}
-            {e.source_slug && (
-              <span className="rl-evsrc">
-                from {e.source_slug}
-                {e.source_session ? ` of ${titleOf(e.source_session) ?? e.source_session}` : ""}
-              </span>
-            )}
-            {e.detail && <pre className="rl-evdetail">{detailWords(e, titleOf)}</pre>}
-          </li>
-        ))}
+        {journalParts(events, titleOf).map((part) => {
+          if ("event" in part) return <Row key={part.event.id} event={part.event} words={part.words} titleOf={titleOf} />;
+          const { routine } = part;
+          const ids = routine.map((r) => r.event.id);
+          const open = ids.some((id) => opened.has(id));
+          return (
+            <li key={`routine-${ids[0]}`} className="rl-routine">
+              <button
+                type="button"
+                className="rl-foldhead"
+                aria-expanded={open}
+                onClick={() =>
+                  setOpened((was) => {
+                    const others = [...was].filter((id) => !ids.includes(id));
+                    return new Set(open ? others : [...others, ids[0]!]);
+                  })
+                }
+              >
+                <b>
+                  {routine.length} routine row{routine.length === 1 ? "" : "s"}
+                </b>{" "}
+                <span className="rl-anote">
+                  {kindCounts(routine.map((r) => r.event))
+                    .map(([kind, n]) => `${kindWords(kind)} ${n}`)
+                    .join(" · ")}
+                </span>
+              </button>
+              {open && (
+                <ol className="rl-events">
+                  {routine.map((r) => (
+                    <Row key={r.event.id} event={r.event} words={r.words} titleOf={titleOf} />
+                  ))}
+                </ol>
+              )}
+            </li>
+          );
+        })}
       </ol>
       {query.hasNextPage ? (
         <button type="button" className="rl-soft" disabled={reading} onClick={() => void query.fetchNextPage()}>
@@ -211,6 +171,56 @@ export function JournalView({
   );
 }
 
-function Target({ target }: { target: { to: string | null; text: string } }) {
-  return target.to ? <Link to={target.to}>{target.text}</Link> : <span className="rl-evsrc">{target.text}</span>;
+function KindList({ counts }: { counts: [string, number][] }) {
+  return (
+    <ul>
+      {counts.map(([kind, n]) => (
+        <li key={kind} title={kind}>
+          {kindWords(kind)} <b>{n}</b>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** The kinds whose participant did what the row says; on a settled card it is
+ *  the one who asked, and on any other kind the one it happened to. */
+const DOES = new Set(["message", "decision_pending", "gate_urgent", "halt_declared", "phase_vote", "user_action"]);
+const whoLead = (kind: string) => (DOES.has(kind) ? "by " : kind === "decision_resolved" ? "asked by " : "");
+
+/** One row: when, what, where, who, and the row's own text. The raw kind and
+ *  reference stand on the hover title. */
+function Row({ event: e, words, titleOf }: { event: ControlEventView; words: RowWords; titleOf: TitleOf }) {
+  const target = journalTarget(e.session_id, titleOf);
+  return (
+    <li className="rl-event">
+      <When at={e.at} className="rl-evtime" />
+      <b className="rl-evkind" title={e.ref_id ? `${e.kind} · ${e.ref_id}` : e.kind}>
+        {words.what}
+      </b>
+      {target.to ? <Link to={target.to}>{target.text}</Link> : <span className="rl-evsrc">{target.text}</span>}
+      {e.source_session ? (
+        <span className="rl-evagent">
+          {/* A limit's row stands under its account and names the Driver it stopped. */}
+          {e.kind === "provider_limit" ? "" : "by "}the Driver “{titleOf(e.source_session) ?? e.source_session}”
+        </span>
+      ) : (
+        e.agent && (
+          <span className="rl-evagent">
+            {whoLead(e.kind)}
+            <Who sessionId={e.session_id} slug={e.agent} titleOf={titleOf} />
+          </span>
+        )
+      )}
+      {words.text && <pre className="rl-evdetail">{words.text}</pre>}
+    </li>
+  );
+}
+
+/** Who a row names: the user, the Driver that holds the session, or a
+ *  participant by role and model, as everywhere else. */
+function Who({ sessionId, slug, titleOf }: { sessionId: string; slug: string; titleOf: TitleOf }) {
+  const { labels } = useParticipantLabels(slug === "user" || heldBy(slug) ? "" : sessionId);
+  if (slug === "user") return <>you</>;
+  return <>{heldBy(slug) ? holderWords(slug, titleOf) : authorLabel(slug, labels)}</>;
 }

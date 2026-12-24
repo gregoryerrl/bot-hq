@@ -606,6 +606,8 @@
   border-radius: 9px; background: var(--surf); border: 1px solid var(--line);
 }
 .relay .rl-event a { color: var(--grape); }
+.relay .rl-routine { border-radius: 9px; border: 1px dashed var(--line); }
+.relay .rl-routine .rl-events { margin: 0; padding: 0 8px 8px; }
 .relay .rl-evtime { font: 12px var(--mono); color: var(--dim); }
 .relay .rl-evkind { font: 700 12.5px var(--mono); color: var(--ink); }
 .relay .rl-evagent, .relay .rl-evref, .relay .rl-evsrc { font: 12px var(--mono); color: var(--mute); }
