@@ -8,6 +8,7 @@ import { cn } from "../lib/cn";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { formatRelative } from "../lib/time";
 import { isLocked, useActivityStore } from "../stores/activity";
+import { RelayMarkdown } from "./RelayMarkdown";
 import { relaySessionPath } from "./shellSetting";
 import { chatRows, type Station } from "./stations";
 import { readState, useBatchRefresh } from "./useRelayData";
@@ -127,7 +128,7 @@ export function RadioChat({ station }: { station: Station }) {
             <small>
               <b>{r.slug === null ? "You" : authorLabel(r.slug, labels)}</b> · {formatRelative(r.at)}
             </small>
-            <p>{r.text}</p>
+            <RelayMarkdown text={r.text} className="rl-bubble" />
           </div>
         ))}
       </div>

@@ -445,14 +445,29 @@ const paused = () => [
 ];
 
 describe("the radio's Log and Control", () => {
-  it("shows the Driver's driver-log document as written, and says when it keeps none", async () => {
-    docs = [doc("driver-log", "02:10 started slice 2\n02:20 plan written"), doc("plan", "not the log")];
+  it("shows the Driver's driver-log document with its Markdown drawn, and no other document", async () => {
+    docs = [doc("driver-log", "## Day 2\n- 02:10 **started** slice 2\n- 02:20 plan written"), doc("plan", "not the log")];
     renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });
     fireEvent.click(radio().getByRole("tab", { name: "Log" }));
     const log = await radio().findByRole("region", { name: "driver-log" });
-    expect(log).toHaveTextContent("02:10 started slice 2");
+    expect(within(log).getByRole("heading", { name: "Day 2" })).toBeInTheDocument();
+    expect(within(log).getAllByRole("listitem")[0]).toHaveTextContent(/^02:10 started slice 2$/);
     expect(radio().queryByText("not the log")).not.toBeInTheDocument();
+  });
+
+  it("draws only the newest part of a very long log, with the way to all of it", async () => {
+    docs = [doc("driver-log", `the first entry\n\n${"a line of an entry\n\n".repeat(4000)}the last entry`)];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Log" }));
+    const log = within(await radio().findByRole("region", { name: "driver-log" }));
+    expect(log.getByText("the last entry")).toBeInTheDocument();
+    expect(log.queryByText("the first entry")).toBeNull();
+    expect(log.getByRole("link", { name: "the whole document" })).toHaveAttribute(
+      "href",
+      "/relay/sessions/s-drv?doc=driver-log",
+    );
   });
 
   it("says a Driver keeps no log rather than drawing an empty one", async () => {

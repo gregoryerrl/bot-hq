@@ -427,10 +427,10 @@
 .relay .rl-msg { padding: 7px 0; font-size: 13px; overflow-wrap: anywhere; }
 .relay .rl-msg small { display: block; padding: 0 4px 4px; color: var(--dim); font-size: 11.5px; }
 .relay .rl-msg small b { color: var(--driver); }
-.relay .rl-msg p { margin: 0; padding: 10px 13px; border-radius: 3px 12px 12px 12px; background: var(--driver-dim); color: var(--text); line-height: 1.48; white-space: pre-wrap; }
+.relay .rl-msg .rl-bubble { padding: 10px 13px; border-radius: 3px 12px 12px 12px; background: var(--driver-dim); }
 .relay .rl-msg.rl-mine { margin-left: 26px; }
 .relay .rl-msg.rl-mine small b { color: var(--owner); }
-.relay .rl-msg.rl-mine p { background: var(--owner-dim); border-radius: 12px 3px 12px 12px; }
+.relay .rl-msg.rl-mine .rl-bubble { background: var(--owner-dim); border-radius: 12px 3px 12px 12px; }
 .relay .rl-outbox { flex: none; padding: 10px 17px 14px; box-shadow: 0 -4px 13px var(--shadow); }
 .relay .rl-compose { display: flex; gap: 8px; }
 .relay .rl-outbox small { display: block; margin-top: 9px; color: var(--dim); font-size: 11.5px; }
@@ -538,7 +538,8 @@
 .relay .rl-aproject h3 { color: var(--ink); text-transform: none; font: 700 15px inherit; }
 
 /* The radio's Log and Control panes. */
-.relay .rl-doc pre { white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 var(--mono); color: var(--text); margin: 8px 0 0; }
+.relay .rl-doc { padding: 12px 18px 16px; }
+.relay .rl-doc small { display: block; margin-bottom: 8px; color: var(--dim); font-size: 11.5px; }
 .relay .rl-controls { display: flex; gap: 8px; margin: 8px 0; }
 .relay .rl-confirm { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--bad); border-radius: 9px; background: var(--bad-dim); }
 .relay .rl-confirm.rl-ask { margin-top: 0; border-color: var(--accent-line); background: var(--selected); }
@@ -636,6 +637,11 @@
    hover or focus variant is listed beside its base, which would otherwise
    outrank it. A dialog draws in place (no portal), so it takes the skin too. */
 .relay .rl-skin { background: var(--bg); color: var(--text); font-family: var(--sans); }
+/* Markdown inside a Relay panel or bubble: its ground, and its type scaled to it. */
+.relay .rl-skin.rl-md:not(.rl-bubble) { background: none; }
+.relay .rl-md .text-body-md { font-size: 13px; line-height: 1.5; }
+.relay .rl-md .text-code-sm { font-size: 12px; line-height: 1.5; }
+.relay .rl-md .text-headline-md { font-size: 15px; line-height: 1.35; font-weight: 700; }
 .relay .rl-skin .font-body-md,
 .relay .rl-skin .font-headline-md,
 .relay .rl-skin .font-headline-lg { font-family: var(--sans); }

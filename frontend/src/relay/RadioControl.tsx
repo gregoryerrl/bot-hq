@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useLayoutEffect, useMemo, useRef } from "react";
 import { Link } from "react-router-dom";
 import { ContextMeter } from "../components/ContextMeter";
 import { useTauriQuery } from "../hooks/useInvoke";
@@ -6,8 +6,9 @@ import type { SessionDocumentView } from "../lib/bindings";
 import { participantRuntime, useParticipantLabels } from "../lib/participants";
 import { formatTimestamp } from "../lib/time";
 import { useContextStore } from "../stores/context";
+import { newestPart, RelayMarkdown } from "./RelayMarkdown";
 import { SessionControls } from "./SessionControls";
-import { relaySessionPath } from "./shellSetting";
+import { relayDocPath, relaySessionPath } from "./shellSetting";
 import type { Station } from "./stations";
 
 /** The slug of the document a Driver keeps its log in. */
@@ -21,14 +22,21 @@ function useDocs(sessionId: string) {
   return useTauriQuery<SessionDocumentView[]>("session_doc_search", { sessionId });
 }
 
-/** A document's body as written, plain text. */
-function DocBody({ doc }: { doc: SessionDocumentView }) {
+/** A document's body, its Markdown drawn; of a long one the newest part, with
+ *  the way to all of it. */
+function DocBody({ doc, sessionId }: { doc: SessionDocumentView; sessionId: string }) {
+  const { text, cut } = useMemo(() => newestPart(doc.body), [doc.body]);
   return (
-    <section className="rl-record rl-doc" aria-label={doc.slug}>
+    <section className="rl-doc" aria-label={doc.slug}>
       <small>
         {doc.slug} · updated {formatTimestamp(doc.updated_at)}
       </small>
-      <pre>{doc.body}</pre>
+      {cut && (
+        <p className="rl-earlier">
+          Its newest part. Earlier entries are in <Link to={relayDocPath(sessionId, doc.slug)}>the whole document</Link>.
+        </p>
+      )}
+      <RelayMarkdown text={text} />
     </section>
   );
 }
@@ -58,7 +66,7 @@ export function RadioLog({ station }: { station: Station }) {
       {docs.isPending && <p className="rl-empty">Reading its documents…</p>}
       {docs.isSuccess &&
         (log ? (
-          <DocBody doc={log} />
+          <DocBody doc={log} sessionId={station.sessionId} />
         ) : (
           <p className="rl-empty">
             This Driver keeps no <code>{DRIVER_LOG_SLUG}</code> document.{" "}
@@ -110,7 +118,7 @@ export function RadioControl({ station }: { station: Station }) {
         )}
         {docs.isSuccess && handoffs.length === 0 && <p className="rl-empty">No handoff document yet.</p>}
         {handoffs.map((d) => (
-          <DocBody key={d.slug} doc={d} />
+          <DocBody key={d.slug} doc={d} sessionId={sessionId} />
         ))}
       </section>
       <p>
