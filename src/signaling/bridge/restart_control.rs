@@ -454,8 +454,12 @@ impl SignalingBridge {
                         .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))),
                 "invalid restart request_id"
             );
+            let awaited = self.awaited_sends(storage, actor, &opts.after_delivered).await?;
             let data = self.data_dir().context("restart data home unavailable")?;
             let mut detail = json!({"commit":opts.commit});
+            if !opts.after_delivered.is_empty() {
+                detail["after_delivered"] = json!(opts.after_delivered);
+            }
             if !opts.dry_run {
                 crate::restart::repository::Revision {
                     commit: opts.commit.clone(),
@@ -542,7 +546,7 @@ impl SignalingBridge {
             let quiet = self.restart_quiet(storage).await;
             let quiet_view = match &quiet {
                 Ok(q) if opts.dry_run => {
-                    let mut view = self.restart_names(storage, actor, q).await;
+                    let mut view = self.restart_names(storage, actor, q, &awaited).await;
                     view["ready"] = json!(q.ready());
                     view["counts"] = json!(q);
                     view
@@ -589,10 +593,11 @@ impl SignalingBridge {
             // No await between publishing the request and handing it to the
             // reserved worker. A client disconnect cannot strand a schedule.
             let record = owner.schedule(&request)?;
-            let answer = json!({"status":"scheduled","restart_id":record.id,"commit":request.revision.commit,"main_head":request.main_from,
+            let mut answer = json!({"status":"scheduled","restart_id":record.id,"commit":request.revision.commit,"main_head":request.main_from,
                 "running_build":request.running_build,"schema":preview.schemas,
                 "schema_change":crate::restart::repository::schema_change_line(request.schema_change.as_ref()),"wake":std::iter::once(&request.requested_by).chain(request.also_wake.iter()).collect::<Vec<_>>(),
                 "alarm":{"on":request.alarm_env.is_some()},"note":"End this turn. To wake on completion, pass this restart_id to halt or mark_awaiting_user. restart_status reports progress."});
+            super::restart_cut::add_awaited(&mut answer, &awaited);
             let (stop, cancel) = tokio::sync::watch::channel(false);
             *self
                 .restarts

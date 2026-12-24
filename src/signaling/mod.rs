@@ -30,6 +30,8 @@ pub(crate) use bridge::control_claim::{ControlClaim, StartedRuntime};
 pub use bridge::control_hold::{HaltDriver, HoldRequest};
 pub(crate) use bridge::control_hold::HoldSet;
 pub(crate) use bridge::is_archive_slug;
+#[cfg(all(unix, test))]
+pub(crate) use bridge::restart_worker::QuietWait;
 #[cfg(test)]
 pub(crate) use bridge::ApprovalContext;
 pub(crate) use bridge::{commands_run, gate_surface, is_gh_api_read, is_outward, GateSurface, RunCommand};

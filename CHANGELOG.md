@@ -27,6 +27,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: each Send says where it goes, and a phase change asks first.** On a session's page two message boxes stand side by side: the session's now says "Send to session" and the Driver radio's "Send to Driver", and each box names its reader. Picking another phase in the menu no longer changes it at once; the page asks, and only the button moves it.
 
+**A restart can wait until a message was read.** `app_control restart` takes `after_delivered`, up to eight request ids of the caller's own messages. The restart then also waits until the participants each message calls have been given it, within `max_wait_secs`, and says which are still unread when it gives up. It releases no halt: a halted target still has to be resumed.
+
 **A restart's dry run names what it waits for and what it would cut.** `app_control restart` with `dry_run: true` gave numbers only. It now names each session that holds the restart back and why, each participant with commands still running outside a turn (which the stop would end), and the caller's own messages that nobody they call has read yet, with what each waits behind and whether it needs a `resume`. The last two do not hold the restart back. A scheduled restart writes the same into its record while it waits.
 
 **A restarted agent process no longer counts the dead one's background tasks.** When a Claude Code agent's process was started again after an API error, bot-hq kept the old process's number of background tasks. A turn that agent then started out of its turn was left running, as if stopping it would cancel work that no longer existed. The number now starts again with the process, and each change is written to the app log.

@@ -51,7 +51,7 @@ mod restart_cut;
 #[cfg(unix)]
 mod restart_wakes;
 #[cfg(unix)]
-mod restart_worker;
+pub(crate) mod restart_worker;
 pub(crate) mod peer_relay;
 pub(crate) mod webview_lease;
 pub use action_gate::{

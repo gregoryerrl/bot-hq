@@ -6,6 +6,7 @@
 use super::restart_control::Quiet;
 use super::*;
 use crate::storage::ControlActor;
+use anyhow::Context;
 use serde_json::{json, Value};
 use std::sync::Weak;
 
@@ -19,14 +20,64 @@ pub(super) struct Unread {
     pub session: String,
     pub message_id: i64,
     pub sent_at: String,
-    /// What the message waits behind, when it is more than the turn in flight.
+    /// What it waits behind, when that is more than the turn in flight.
     pub behind: Option<String>,
     /// The restart releases nothing: without a `resume` it stays unread.
     pub resume_needed: bool,
     mine: bool,
 }
 
+/// A message a restart waits for (`after_delivered`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Awaited {
+    request_id: String,
+    session: String,
+    state: AwaitedState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AwaitedState {
+    Delivered,
+    /// Its session closed: it will never be dealt, so nothing waits for it.
+    Closed,
+    Unread(Unread),
+}
+
+impl Awaited {
+    pub(crate) fn unread(&self) -> bool {
+        matches!(self.state, AwaitedState::Unread(_))
+    }
+
+    fn shown(&self) -> Value {
+        match &self.state {
+            AwaitedState::Delivered => json!({"request_id": self.request_id, "session": self.session, "state": "delivered"}),
+            AwaitedState::Closed => json!({"request_id": self.request_id, "session": self.session, "state": "session_closed"}),
+            AwaitedState::Unread(u) => {
+                let mut shown = u.shown();
+                shown["state"] = json!("unread");
+                shown
+            }
+        }
+    }
+
+    fn line(&self) -> Option<String> {
+        match &self.state {
+            AwaitedState::Delivered => None,
+            AwaitedState::Closed => Some(format!("{} was closed before your message {} was read: not waited for", self.session, self.request_id)),
+            AwaitedState::Unread(u) => Some(format!("waits for your message {} to be read in {}{}", u.request_id, u.session, u.behind_line())),
+        }
+    }
+}
+
 impl Unread {
+    fn behind_line(&self) -> String {
+        match (&self.behind, self.resume_needed) {
+            (Some(behind), true) => format!(", behind {behind}; it needs a resume"),
+            (Some(behind), false) => format!(", behind {behind}"),
+            (None, _) => String::new(),
+        }
+    }
+
     fn shown(&self) -> Value {
         json!({"request_id": self.request_id, "session": self.session, "message_id": self.message_id, "sent_at": self.sent_at,
             "waits_behind": self.behind, "resume_needed": self.resume_needed})
@@ -96,6 +147,45 @@ impl SignalingBridge {
         Ok(unread)
     }
 
+    /// The caller's messages a restart waits for, each with how it stands now.
+    /// An id that names no `send` of the caller's is refused.
+    pub(crate) async fn awaited_sends(&self, storage: &Storage, actor: &ControlActor, ids: &[String]) -> Result<Vec<Awaited>> {
+        anyhow::ensure!(ids.len() <= 8, "after_delivered takes at most eight request ids");
+        let mut awaited = Vec::new();
+        for request_id in ids {
+            let row: Option<(String, i64, bool, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT d.target_session, d.message_id, s.closed_at IS NOT NULL, m.created_at, m.content FROM delegated_messages d \
+                 LEFT JOIN sessions s ON s.id = d.target_session \
+                 LEFT JOIN messages m ON m.id = d.message_id AND m.session_id = d.target_session \
+                 WHERE d.source_session = ? AND d.source_participant = ? AND d.request_id = ? AND instr(d.request_id, ':') = 0",
+            )
+            .bind(&actor.session_id)
+            .bind(actor.participant_id)
+            .bind(request_id)
+            .fetch_optional(storage.pool())
+            .await?;
+            let (session, message_id, closed, sent_at, text) =
+                row.with_context(|| format!("after_delivered: `{request_id}` is not the request_id of a message you sent"))?;
+            let state = match (closed, sent_at.zip(text)) {
+                (true, _) => AwaitedState::Closed,
+                // Swept with old messages: long past waiting for.
+                (false, None) => AwaitedState::Delivered,
+                (false, Some((sent_at, text))) => {
+                    if self.called_and_not_dealt(storage, &session, message_id, &text).await? {
+                        let (behind, resume_needed) = self.message_waits_behind(storage, &session).await?;
+                        AwaitedState::Unread(Unread {
+                            request_id: request_id.clone(), session: session.clone(), message_id, sent_at, behind, resume_needed, mine: true,
+                        })
+                    } else {
+                        AwaitedState::Delivered
+                    }
+                }
+            };
+            awaited.push(Awaited { request_id: request_id.clone(), session, state });
+        }
+        Ok(awaited)
+    }
+
     async fn called_and_not_dealt(&self, storage: &Storage, session: &str, message_id: i64, text: &str) -> Result<bool> {
         for participant in super::application_control::called_by_message(storage, session, text).await? {
             if !storage.wake_notice_delivered(participant, message_id).await? {
@@ -122,7 +212,7 @@ impl SignalingBridge {
     }
 
     /// The names beside `quiet_now`'s counts.
-    pub(super) async fn restart_names(&self, storage: &Storage, actor: &ControlActor, quiet: &Quiet) -> Value {
+    pub(super) async fn restart_names(&self, storage: &Storage, actor: &ControlActor, quiet: &Quiet, awaited: &[Awaited]) -> Value {
         let waiting: Vec<Value> = quiet
             .waiting_on
             .iter()
@@ -145,16 +235,23 @@ impl SignalingBridge {
                 json!("unknown")
             }
         };
-        json!({"waiting_on": waiting, "would_cut": self.restart_would_cut().await, "undelivered": undelivered})
+        let mut names = json!({"waiting_on": waiting, "would_cut": self.restart_would_cut().await, "undelivered": undelivered});
+        add_awaited(&mut names, awaited);
+        names
     }
 
     /// The same in one line for the restart's record: what it waits on, what
     /// its stop would cut, and the caller's messages still unread.
-    pub(crate) async fn restart_wait_line(&self, storage: &Storage, actor: &ControlActor, quiet: &Quiet) -> String {
+    pub(crate) async fn restart_wait_line(&self, storage: &Storage, actor: &ControlActor, quiet: &Quiet, awaited: Option<&[Awaited]>) -> String {
         let mut said: Vec<String> = quiet.waiting_on.iter().map(|w| format!("waits on {}: {}", w.session, w.why)).collect();
         if said.is_empty() {
             said.push("quiet".into());
         }
+        if awaited.is_none() {
+            said.push("waits: whether the messages it waits for were read is unknown".into());
+        }
+        let awaited = awaited.unwrap_or_default();
+        said.extend(awaited.iter().filter_map(Awaited::line));
         for cut in self.restart_would_cut().await {
             said.push(match (cut["session"].as_str(), cut["participant"].as_str()) {
                 (Some(session), Some(slug)) => format!("the stop cuts what {slug} of {session} runs in the background ({})", cut["background_commands"]),
@@ -162,13 +259,28 @@ impl SignalingBridge {
             });
         }
         match self.unread_sends(storage, actor).await {
-            Ok(all) => said.extend(all.iter().filter(|u| u.mine).map(|u| {
-                let behind = u.behind.as_deref().map(|b| format!(", behind {b}")).unwrap_or_default();
-                format!("your message {} to {} is unread{behind}", u.request_id, u.session)
-            })),
+            Ok(all) => said.extend(
+                all.iter()
+                    .filter(|u| u.mine && !awaited.iter().any(|a| a.request_id == u.request_id))
+                    .map(|u| format!("your message {} to {} is unread{}", u.request_id, u.session, u.behind_line())),
+            ),
             Err(_) => said.push("which of your messages are unread is unknown".into()),
         }
         one_step(&said)
+    }
+}
+
+/// How the messages a restart waits for stand, added to a dry run's or a
+/// scheduled restart's answer; nothing when it waits for none.
+pub(super) fn add_awaited(answer: &mut Value, awaited: &[Awaited]) {
+    if awaited.is_empty() {
+        return;
+    }
+    answer["after_delivered"] = json!(awaited.iter().map(Awaited::shown).collect::<Vec<_>>());
+    if awaited.iter().any(Awaited::unread) {
+        answer["after_delivered_note"] = json!(
+            "The restart waits until these are read and gives up when max_wait_secs ends first. It releases no halt and no Pause and starts no session: where resume_needed is true, resume the session (start it first when dormant)."
+        );
     }
 }
 

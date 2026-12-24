@@ -119,7 +119,7 @@ async fn the_record_says_what_the_restart_waits_on_and_cuts() {
     let actor = bridge.controller_authority("driver", "hands").await.unwrap();
     let line = || async {
         let quiet = bridge.restart_quiet(&h.f.state.storage).await.unwrap();
-        bridge.restart_wait_line(&h.f.state.storage, &actor, &quiet).await
+        bridge.restart_wait_line(&h.f.state.storage, &actor, &quiet, Some(&[])).await
     };
     assert_eq!(line().await, "quiet");
     let activity = h.f.state.sessions.lock().await["s1"].activity.clone();
@@ -128,7 +128,7 @@ async fn the_record_says_what_the_restart_waits_on_and_cuts() {
     assert_eq!(
         line().await,
         "quiet; the stop cuts what hands of s1 runs in the background (1); \
-         your message w-brief to w is unread, behind no runtime: the session is dormant"
+         your message w-brief to w is unread, behind no runtime: the session is dormant; it needs a resume"
     );
     activity.set_busy_slug("hands", true);
     assert!(line().await.starts_with("waits on s1: a participant is working; the stop cuts"));
@@ -138,6 +138,80 @@ async fn the_record_says_what_the_restart_waits_on_and_cuts() {
     let long = line().await;
     assert!(long.chars().count() <= 1024 && long.ends_with(" more"), "{long}");
     h.f.end().await;
+}
+
+/// `after_delivered`: a real restart waits for the messages it names; the dry
+/// run says how they stand and refuses nothing the restart would accept.
+#[tokio::test]
+async fn a_restart_waits_for_the_messages_it_names() {
+    use crate::signaling::QuietWait;
+    let h = Held::new().await;
+    h.room("w").await;
+    h.room("gone").await;
+    let dry = |ids: Value| json!({"action": "restart", "commit": "a".repeat(40), "branch": "candidate", "review": "fixture", "dry_run": true, "after_delivered": ids});
+    let without = h.rpc(dry(json!([]))).await.unwrap()["result"].clone();
+    let with = h.rpc(dry(json!(["w-brief"]))).await.unwrap()["result"].clone();
+    assert_eq!((&with["status"], &with["checks"]), (&without["status"], &without["checks"]), "an unread message is no refusal");
+    assert!(without["quiet_now"].get("after_delivered").is_none());
+    let entry = &with["quiet_now"]["after_delivered"][0];
+    assert_eq!((entry["state"].as_str(), entry["resume_needed"].as_bool()), (Some("unread"), Some(true)), "{with}");
+    assert!(with["quiet_now"]["after_delivered_note"].as_str().unwrap().contains("max_wait_secs"));
+
+    // Not the caller's, or not a message: refused, dry run or not.
+    let s = &h.f.state.storage;
+    h.sql("INSERT INTO delegated_messages SELECT source_session, source_participant + 1000, 'theirs', target_session, 'x', message_id FROM delegated_messages WHERE request_id = 'w-brief'").await;
+    h.sql("INSERT INTO delegated_messages SELECT source_session, source_participant, 'watch:1:2', target_session, 'x', message_id FROM delegated_messages WHERE request_id = 'w-brief'").await;
+    for id in ["nothing", "theirs", "watch:1:2"] {
+        let refused = h.rpc(dry(json!([id]))).await.unwrap_err().to_string();
+        assert!(refused.contains("is not the request_id of a message you sent"), "{refused}");
+    }
+
+    // The wait itself: quiet all along, but the notice is unread.
+    let bridge = &h.f.state.bridge;
+    let actor = bridge.controller_authority("driver", "hands").await.unwrap();
+    let record = super::restart_runtime_tests::restart_wake_record(&h.f, h.f.rows[0].id).await;
+    let after = ["w-brief".to_string(), "gone-brief".to_string()];
+    let mut wait = QuietWait::default();
+    h.sql("UPDATE sessions SET closed_at = '2026-12-01T00:00:00Z' WHERE id = 'gone'").await;
+    for _ in 0..3 {
+        assert!(!wait.look(bridge, s, &actor, &after, &record).await.unwrap());
+    }
+    let waiting = || {
+        let steps = record.milestones().unwrap();
+        steps.into_iter().filter(|s| s.step == "waiting-for-quiet").collect::<Vec<_>>()
+    };
+    let steps = waiting();
+    assert_eq!(steps.len(), 1, "one line, not one per look: {steps:?}");
+    for said in ["waits for your message w-brief to be read in w", "it needs a resume", "gone was closed before your message gone-brief was read"] {
+        assert!(steps[0].detail.contains(said), "{steps:?}");
+    }
+    assert!(wait.line_now(bridge, s, &actor, &after).await.contains("w-brief"), "giving up names it");
+    let brief: i64 = sqlx::query_scalar("SELECT message_id FROM delegated_messages WHERE request_id = 'w-brief'").fetch_one(s.pool()).await.unwrap();
+    h.dealt("w", "hands", brief).await;
+    assert!(!wait.look(bridge, s, &actor, &after, &record).await.unwrap(), "two looks in a row");
+    assert!(wait.look(bridge, s, &actor, &after, &record).await.unwrap());
+    let steps = waiting();
+    assert!(steps.len() == 2 && !steps[1].detail.contains("w-brief"), "recorded before the handover: {steps:?}");
+    // With nothing named, quiet alone decides; an unknown id is never "read".
+    let mut wait = QuietWait::default();
+    assert!(!wait.look(bridge, s, &actor, &[], &record).await.unwrap() && wait.look(bridge, s, &actor, &[], &record).await.unwrap());
+    let mut wait = QuietWait::default();
+    for _ in 0..3 {
+        assert!(!wait.look(bridge, s, &actor, &["nothing".to_string()], &record).await.unwrap());
+    }
+    h.f.end().await;
+}
+
+/// A request that names no messages has the bytes it had before the field
+/// existed, so a repeat of one an older build recorded is recognized.
+#[test]
+fn a_restart_request_without_awaited_messages_keeps_its_bytes() {
+    let opts: crate::restart::Options =
+        serde_json::from_value(json!({"commit": "c", "branch": "b", "review": "r", "request_id": "once"})).unwrap();
+    assert_eq!(
+        serde_json::to_string(&opts).unwrap(),
+        r#"{"commit":"c","branch":"b","review":"r","also_wake":[],"alarm":null,"max_wait_secs":null,"request_id":"once","dry_run":false}"#
+    );
 }
 
 /// Everything that holds a restart back is named by session, and a reading

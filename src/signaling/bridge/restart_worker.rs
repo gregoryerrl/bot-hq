@@ -19,6 +19,57 @@ const CONFIRM_INCUMBENT_LIMIT: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 
+/// How often a changed line about the wait may reach the record.
+const WAIT_LINE_EVERY: Duration = Duration::from_secs(60);
+
+/// The wait for quiet between two looks.
+#[derive(Default)]
+pub(crate) struct QuietWait {
+    in_a_row: u32,
+    /// The last line recorded, and when the next may be.
+    said: String,
+    next_line: Option<Instant>,
+}
+
+impl QuietWait {
+    /// One look: whether the handover may start, which takes two looks in a
+    /// row that found quiet and every message in `after` read. What it waits
+    /// on goes into the record under the same step when it changed: at most
+    /// once a minute, and before every handover, so the record says what the
+    /// stop was about to cut.
+    pub(crate) async fn look(&mut self, bridge: &SignalingBridge, db: &Storage, actor: &crate::storage::ControlActor, after: &[String], record: &crate::restart::record::Record) -> Result<bool> {
+        let quiet = bridge.restart_quiet(db).await?;
+        // A receipt that cannot be read is not a message that was read.
+        let awaited = bridge.awaited_sends(db, actor, after).await.map_err(|e| {
+            tracing::warn!(?e, restart = %record.id, "the messages a restart waits for could not be read");
+        });
+        let read = awaited.as_ref().is_ok_and(|all| !all.iter().any(|a| a.unread()));
+        self.in_a_row = if quiet.ready() && read { self.in_a_row + 1 } else { 0 };
+        let go = self.in_a_row >= 2;
+        if go || self.next_line.is_none_or(|at| Instant::now() >= at) {
+            let line = bridge.restart_wait_line(db, actor, &quiet, awaited.ok().as_deref()).await;
+            if line != self.said {
+                let _ = record.try_mark("waiting-for-quiet", &line);
+                self.said = line;
+            }
+            self.next_line = Some(Instant::now() + WAIT_LINE_EVERY);
+        }
+        Ok(go)
+    }
+
+    /// The handover was called off: start counting again.
+    fn again(&mut self) {
+        self.in_a_row = 0;
+    }
+
+    /// What the wait stands on now, for the step that gives up.
+    pub(crate) async fn line_now(&self, bridge: &SignalingBridge, db: &Storage, actor: &crate::storage::ControlActor, after: &[String]) -> String {
+        let Ok(quiet) = bridge.restart_quiet(db).await else { return self.said.clone() };
+        let awaited = bridge.awaited_sends(db, actor, after).await.ok();
+        bridge.restart_wait_line(db, actor, &quiet, awaited.as_deref()).await
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LastLook {
     Retry,
@@ -247,31 +298,18 @@ impl SignalingBridge {
         )
         .await?;
         let end = Instant::now() + Duration::from_secs(req.max_wait_secs);
-        let mut consecutive = 0;
+        let mut wait = QuietWait::default();
         job.record.mark("waiting-for-quiet", "")?;
-        // What it waits on, repeated under the same step when it changes: at
-        // most once a minute, and before every handover, so the record says
-        // what the stop was about to cut.
-        let mut said = String::new();
-        let mut look = Instant::now();
         loop {
             ensure!(!*job.cancel.borrow(), "restart cancelled");
+            let after = &job.options.after_delivered;
             if Instant::now() >= end {
-                job.record.mark("gave-up", "the quiet wait expired")?;
+                let line = wait.line_now(self, &db, &job.claim.actor, after).await;
+                job.record.mark("gave-up", &format!("the quiet wait expired; {line}"))?;
                 anyhow::bail!("restart quiet wait expired");
             }
             self.authorize_control_effect(&job.claim).await?;
-            let quiet = self.restart_quiet(&db).await?;
-            consecutive = if quiet.ready() { consecutive + 1 } else { 0 };
-            if consecutive >= 2 || Instant::now() >= look {
-                let line = self.restart_wait_line(&db, &job.claim.actor, &quiet).await;
-                if line != said {
-                    let _ = job.record.try_mark("waiting-for-quiet", &line);
-                    said = line;
-                }
-                look = Instant::now() + Duration::from_secs(60);
-            }
-            if consecutive >= 2 {
+            if wait.look(self, &db, &job.claim.actor, after, &job.record).await? {
                 let attempt =
                     handover::prepare(&job.owner, &job.record, &built, &mut job.cancel).await?;
                 let supervisor =
@@ -288,7 +326,7 @@ impl SignalingBridge {
                 if result == LastLook::Go {
                     return Ok((attempt, helpers));
                 }
-                consecutive = 0;
+                wait.again();
             }
             tokio::select! {
                 _=job.cancel.wait_for(|v|*v)=>anyhow::bail!("restart cancelled"),

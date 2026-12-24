@@ -42,6 +42,13 @@ pub(crate) struct Options {
     pub review: String,
     #[serde(default)]
     pub also_wake: Vec<String>,
+    /// The caller's `send`s, by request id, that must have been read before
+    /// the stop. Left out of the bytes when empty: a repeated request is
+    /// recognized by the digest of these options, also one an older build
+    /// recorded. Never in the restart's request file, whose unknown fields an
+    /// older build refuses: the running coordinator alone waits for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_delivered: Vec<String>,
     pub alarm: Option<bool>,
     pub max_wait_secs: Option<u64>,
     pub request_id: Option<String>,
