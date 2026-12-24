@@ -53,8 +53,10 @@ describe("rowWords", () => {
       routine: false,
     });
     expect(words("activity", { detail: "a_new_state" })).toEqual({ what: "a_new_state", text: null, routine: false });
-    expect(words("health", { detail: "stalled" })).toMatchObject({ what: "stalled, not answering", routine: false });
+    expect(words("health", { detail: "stalled" })).toMatchObject({ what: "silent, possibly stuck", routine: true });
     expect(words("health", { detail: "running" }).routine).toBe(true);
+    expect(words("health", { detail: "dead" })).toMatchObject({ what: "stopped after errors", routine: false });
+    expect(words("paused_usage", { detail: "2026-12-21T11:00:00Z (arrival)" })).toEqual({ what: "usage while paused", text: null, routine: false });
   });
 
   it("shows a message for whoever wrote it, never its kind or number", () => {

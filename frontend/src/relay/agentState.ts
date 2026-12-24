@@ -29,7 +29,8 @@ export type AgentState = "yours" | "dead" | "paused" | "busy" | "held" | "dorman
 /** A participant's health where it is not running, in words beside its dot. */
 export const HEALTH_WORDS: Record<Exclude<AgentHealth, "running">, string> = {
   retrying: "retrying after an API error",
-  stalled: "stalled, not answering",
+  // 90 seconds without output while no tool runs: long thinking looks the same.
+  stalled: "silent, possibly stuck",
   dead: "stopped after errors",
 };
 

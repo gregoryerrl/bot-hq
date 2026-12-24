@@ -310,7 +310,7 @@ describe("Relay's session page", () => {
     const tell = (payload: unknown) =>
       act(() => heard.filter(([e]) => e === "session:agent_health").forEach(([event, cb]) => cb({ event, id: 0, payload })));
     tell({ session_id: "s-1", agent: "hands", health: "stalled" });
-    expect(hands()).toHaveTextContent(/stalled, not answering since \d/);
+    expect(hands()).toHaveTextContent(/silent, possibly stuck since \d/);
     tell({ session_id: "s-1", agent: "hands", health: "running" });
     expect(hands()).toHaveTextContent("not working");
   });

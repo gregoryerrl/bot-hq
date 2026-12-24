@@ -2,7 +2,8 @@
  * What a control-events journal row says, in the user's words. The journal is
  * written for a controller: states as bot-hq names them (`awaiting_user`), a
  * message as its number, and a sentence on which tool reads more. Nothing here
- * adds a fact to a row; what is left out is on the row's hover title.
+ * adds a fact to a row. The page keeps a row's raw kind and reference on its
+ * hover title; the ids and the tool sentence are left out.
  */
 import type { ControlEventView } from "../lib/bindings";
 import { heldBy } from "../lib/heldBy";
@@ -136,9 +137,13 @@ export function rowWords(
       return said(ACTIVITY_WORDS[detail] ?? detail, null, !paused && detail in ACTIVITY_WORDS);
     }
     case "health":
-      return detail === "running"
-        ? said("running again", null, true)
-        : said(HEALTH_WORDS[detail as keyof typeof HEALTH_WORDS] ?? `${kindWords(e.kind)}: ${detail}`);
+      if (detail === "running") return said("running again", null, true);
+      // Silent and running again are one pair, folded together: either alone
+      // would read as a trouble that never ended.
+      return said(HEALTH_WORDS[detail as keyof typeof HEALTH_WORDS] ?? `${kindWords(e.kind)}: ${detail}`, null, detail === "stalled");
+    // Its text is the time the row already shows, and how it was measured.
+    case "paused_usage":
+      return said(kindWords(e.kind));
     case "phase_vote":
       return said(`voted to move to ${detail || "another phase"}`, null, true);
     case "user_action": {
