@@ -66,7 +66,7 @@ impl Failure {
 /// The failure a settled restart's outcome stands for; `None` for an outcome
 /// that is no failed build or qualification.
 pub(crate) fn of(record: &Record, steps: &[Milestone]) -> Option<Failure> {
-    let home = std::env::var("HOME").ok();
+    let home = crate::paths::home_dir().ok().map(|home| home.display().to_string());
     read(record, steps, home.as_deref())
 }
 
