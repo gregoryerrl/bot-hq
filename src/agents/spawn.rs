@@ -608,6 +608,10 @@ pub enum AgentEvent {
     /// background work (claude-code's interrupt cancels the process's
     /// background agents with the turn).
     BackgroundTasks { running: usize },
+    /// Codex: where to look for commands that run outside a turn. Codex
+    /// reports no count of them, so the driver hands out its app-server's
+    /// process tree once, at its start. Not speech and not a turn.
+    CommandTree(std::sync::Weak<crate::agents::codex::spawn::CommandTree>),
     /// One API call's prompt size, mid-turn (B1e): the point-in-time `usage`
     /// of a top-level `assistant` message, summed as the context numerator is.
     /// Not speech and not a turn boundary; the pump compares it with the last

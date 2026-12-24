@@ -4,7 +4,7 @@
 //! (rc3 D19 — no fan-out lives here since the router's deletion).
 
 use crate::agents::{AgentEvent, AgentHealth};
-use crate::core::activity::{ActivityTracker, SessionActivity};
+use crate::core::activity::{ActivityTracker, BackgroundWork, SessionActivity};
 use crate::core::ipav::{IpavPhase, IpavState};
 use crate::core::provider_limits::{instant, ProviderAccount};
 use crate::signaling::SignalingBridge;
@@ -1573,7 +1573,26 @@ pub async fn pump_agent(
         // turn-opening logic below.
         if let AgentEvent::BackgroundTasks { running } = event {
             background_tasks = running;
+            tracing::info!(session = %cfg.session_id, agent = %cfg.slug, running, "background tasks changed");
+            if let Some(activity) = &cfg.activity {
+                activity.set_background(&cfg.slug, Some(BackgroundWork::Reported(running)));
+            }
             continue;
+        }
+        if let AgentEvent::CommandTree(tree) = event {
+            if let Some(activity) = &cfg.activity {
+                activity.set_background(&cfg.slug, Some(BackgroundWork::Codex(tree)));
+            }
+            continue;
+        }
+        // The process ended and another is about to start under this pump: its
+        // background tasks went with it. Not at `Init`, which claude-code also
+        // prints with a turn.
+        if matches!(event, AgentEvent::Health(AgentHealth::Retrying)) {
+            background_tasks = 0;
+            if let Some(activity) = &cfg.activity {
+                activity.set_background(&cfg.slug, None);
+            }
         }
         // A compaction, and the hook response that precedes it: state as well,
         // for the same reason. claude-code compacts before a dealt turn's first
@@ -2031,6 +2050,7 @@ pub async fn pump_agent(
             | AgentEvent::EndedTurnEpoch(_)
             | AgentEvent::EffortObserved { .. }
             | AgentEvent::BackgroundTasks { .. }
+            | AgentEvent::CommandTree(_)
             | AgentEvent::AssistantUsage { .. }
             | AgentEvent::Unposted { .. }
             | AgentEvent::NoTurnRan
@@ -3177,6 +3197,7 @@ pub async fn pump_agent(
     // session `Busy` with the chat input locked.
     if let Some(activity) = &cfg.activity {
         activity.set_busy_slug(&cfg.slug, false);
+        activity.set_background(&cfg.slug, None);
     }
     // Batch 3.1 Part 1: crashed/stopped mid-atomic-tool → clear the flag so a
     // pending deferred cancel can proceed (the agent's already dead) and a
@@ -4748,6 +4769,13 @@ mod tests {
     /// `counts` are the `BackgroundTasks` reports sent between the dealt turn
     /// and the stray one. Returns the stop requests and the notices posted.
     async fn stray_turn_with_background(counts: &[usize]) -> (Vec<(String, u64)>, Vec<String>) {
+        let reports = counts.iter().map(|&running| AgentEvent::BackgroundTasks { running }).collect();
+        stray_turn_after(reports, counts.last().copied()).await
+    }
+
+    /// As above with any events in between; `published` is what the session's
+    /// tracker then says of the participant's background work.
+    async fn stray_turn_after(between: Vec<AgentEvent>, published: Option<usize>) -> (Vec<(String, u64)>, Vec<String>) {
         let (storage, state) = setup().await;
         let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
         let cell = Arc::new(std::sync::atomic::AtomicU64::new(15));
@@ -4770,16 +4798,19 @@ mod tests {
         ev_tx.send(turn_end()).await.unwrap();
         assert_eq!(next_epoch(&mut ring_rx).await, 15);
         activity.set_busy_slug("eyes", true);
-        for &running in counts {
-            ev_tx.send(AgentEvent::BackgroundTasks { running }).await.unwrap();
+        for event in between {
+            ev_tx.send(event).await.unwrap();
         }
         for word in ["notified", "reading the result"] {
             ev_tx.send(AgentEvent::Text(word.into())).await.unwrap();
         }
         ev_tx.send(turn_end()).await.unwrap();
         assert_eq!(next_epoch(&mut ring_rx).await, 0, "the stray completes unbound");
+        let said: Vec<_> = activity.background().into_iter().map(|(slug, work)| (slug, work.running())).collect();
+        assert_eq!(said, published.map(|n| ("hands".to_string(), Some(n))).into_iter().collect::<Vec<_>>());
         drop(ev_tx);
         let _ = task.await;
+        assert!(activity.background().is_empty(), "a runtime that ended runs nothing");
 
         let mut stops = Vec::new();
         while let Ok(ev) = events.try_recv() {
@@ -4816,6 +4847,17 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_stray_turn_after_the_last_background_task_ended_is_stopped() {
         let (stops, notices) = stray_turn_with_background(&[2, 0]).await;
+        assert_eq!(stops, vec![("hands".to_string(), 15)]);
+        assert!(notices.iter().all(|n| !n.contains("was not stopped")), "{notices:?}");
+    }
+
+    /// The count is the live process's: a process started again after an API
+    /// error under the same pump runs none of the dead one's tasks, so its
+    /// stray turn is stopped and nothing is said to run in the background.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_restarted_process_does_not_keep_the_dead_ones_background_tasks() {
+        let between = vec![AgentEvent::BackgroundTasks { running: 2 }, AgentEvent::Health(AgentHealth::Retrying)];
+        let (stops, notices) = stray_turn_after(between, None).await;
         assert_eq!(stops, vec![("hands".to_string(), 15)]);
         assert!(notices.iter().all(|n| !n.contains("was not stopped")), "{notices:?}");
     }

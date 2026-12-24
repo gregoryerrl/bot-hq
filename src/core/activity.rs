@@ -237,10 +237,54 @@ pub struct ActivityTracker {
     /// route, the sequencer's deal and the pump's completion all already hold
     /// this tracker.
     pub prompt_gate: crate::core::prompt_gate::PromptGate,
+    /// What each participant's live runtime says of the commands it runs
+    /// outside a turn, by slug: what a stop of bot-hq would cut although
+    /// nobody holds a turn. No entry: nothing was reported.
+    background: Mutex<HashMap<String, BackgroundWork>>,
+}
+
+/// Where to read how many commands a runtime runs in the background.
+#[derive(Debug, Clone)]
+pub enum BackgroundWork {
+    /// claude-code's own count, sent whenever it changes.
+    Reported(usize),
+    /// Codex reports none: its process tree is listed when somebody asks.
+    Codex(std::sync::Weak<crate::agents::codex::spawn::CommandTree>),
+}
+
+impl BackgroundWork {
+    /// How many run now; `None` when it cannot be told. For Codex this runs
+    /// `ps` and counts the commands of a turn in flight too.
+    pub fn running(&self) -> Option<usize> {
+        match self {
+            Self::Reported(n) => Some(*n),
+            // The driver is gone, and its commands went with it.
+            Self::Codex(tree) => tree.upgrade().map_or(Some(0), |tree| tree.commands_running()),
+        }
+    }
 }
 
 impl ActivityTracker {
+    /// Record where `slug`'s background work is read; `None` once its runtime
+    /// has ended (a dead process's number says nothing about the next one).
+    pub fn set_background(&self, slug: &str, work: Option<BackgroundWork>) {
+        let mut map = self.background.lock().unwrap_or_else(|p| p.into_inner());
+        match work {
+            Some(work) => map.insert(slug.to_string(), work),
+            None => map.remove(slug),
+        };
+    }
+
+    /// Every participant's background work, in name order.
+    pub fn background(&self) -> Vec<(String, BackgroundWork)> {
+        let map = self.background.lock().unwrap_or_else(|p| p.into_inner());
+        let mut all: Vec<_> = map.iter().map(|(slug, work)| (slug.clone(), work.clone())).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+
     pub(crate) fn replace_roster(&self, slugs: Vec<String>) {
+        self.background.lock().unwrap_or_else(|p| p.into_inner()).retain(|slug, _| slugs.contains(slug));
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.busy.retain(|slug, _| slugs.contains(slug));
         g.busy_epochs.retain(|slug, _| slugs.contains(slug));
@@ -283,6 +327,7 @@ impl ActivityTracker {
             session_id,
             slugs: Mutex::new(slugs),
             prompt_gate: Default::default(),
+            background: Mutex::default(),
         })
     }
 

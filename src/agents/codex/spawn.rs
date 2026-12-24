@@ -425,6 +425,10 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
     if !meters.is_empty() {
         let _ = event_tx.send(AgentEvent::Meters(meters)).await;
     }
+    let commands = child_pid.map(|pid| Arc::new(CommandTree { pid, baseline: server_tree(pid) }));
+    if let Some(tree) = &commands {
+        let _ = event_tx.send(AgentEvent::CommandTree(Arc::downgrade(tree))).await;
+    }
 
     let translator = translator_for(&cfg, &home);
     let effort = codex_effort(cfg.overrides.effort.as_deref()).map(str::to_string);
@@ -443,7 +447,7 @@ pub async fn spawn_codex_agent(cfg: SpawnConfig) -> Result<AgentHandle> {
         cwd: cfg.working_dir.as_ref().map(|d| d.display().to_string()),
         deadlines: InterruptDeadlines::default(),
         server_pid: child_pid,
-        server_baseline: child_pid.and_then(server_tree),
+        commands,
         data_dir: cfg.data_dir.clone(),
         session_id: cfg.session_id.clone(),
     };
@@ -643,8 +647,68 @@ impl ServerTree {
     }
 }
 
+/// One app-server and its own processes: enough to tell which processes under
+/// it are commands. The driver holds it; whoever else asks holds a `Weak`, so
+/// a pid is never asked about after its driver is gone (a reused pid would
+/// name a stranger's children).
+#[derive(Debug)]
+pub struct CommandTree {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pid: u32,
+    /// The app-server's OWN processes, listed once when the driver started
+    /// (after `thread/start`): the native binary under npm's wrapper and
+    /// whatever Codex started for itself. A descendant that is not among
+    /// them is taken for a command's process — a working assumption (a helper
+    /// Codex starts lazily would be taken for one too), only ever SUBTRACTED
+    /// from a fresh listing, never signalled on its own. `None` when the
+    /// listing failed at start: an unknown tree is never "clean", and never
+    /// an empty baseline that would make the native binary look like a
+    /// command (EYES 37ff33f6). Carries the directory of Codex's own native
+    /// binary, so a helper it starts later from the same directory
+    /// (`codex-code-mode-host`) is told from a command by where it lives and
+    /// who started it — not by its name (EYES f3e7f82f).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    baseline: Option<ServerTree>,
+}
+
+impl CommandTree {
+    /// Every live process under the app-server that is a command's, children
+    /// first. `Err` when the tree could not be listed.
+    #[cfg(unix)]
+    fn leftovers(&self) -> Result<Vec<crate::process::Descendant>, String> {
+        let Some(baseline) = self.baseline.as_ref() else {
+            return Err("the app-server's own processes were never listed (ps failed at its start)".to_string());
+        };
+        // What is NOT a command: the app-server's own tree, and the helpers
+        // Codex starts lazily under it — `codex-code-mode-host` appeared
+        // only at the first `exec` call and was killed by this cleanup on
+        // 2026-10-21T13:12Z ("1 process was stopped" with no command in
+        // flight). A helper is known by where it lives and who started it
+        // (`ServerTree::is_helper`), never by its name alone.
+        let live = crate::process::descendants_named(self.pid).ok_or_else(|| "ps could not list the app-server's processes".to_string())?;
+        Ok(live
+            .into_iter()
+            .filter(|d| !baseline.pids.contains(&d.pid) && !baseline.is_helper(self.pid, &d.program, d.ppid))
+            .collect())
+    }
+
+    /// How many commands run under the app-server now: a command and the
+    /// processes it started count once. `None` when that cannot be told.
+    /// Runs `ps`: never call it on an async thread.
+    pub fn commands_running(&self) -> Option<usize> {
+        #[cfg(unix)]
+        {
+            let found = self.leftovers().ok()?;
+            let pids: std::collections::HashSet<u32> = found.iter().map(|d| d.pid).collect();
+            Some(found.iter().filter(|d| !pids.contains(&d.ppid)).count())
+        }
+        #[cfg(not(unix))]
+        None
+    }
+}
+
 /// The app-server's own process tree at the driver's start — see
-/// `Driver::server_baseline`. `None` when it could not be listed (and
+/// `CommandTree::baseline`. `None` when it could not be listed (and
 /// always where there is no tree walk).
 fn server_tree(pid: u32) -> Option<ServerTree> {
     #[cfg(unix)]
@@ -688,19 +752,8 @@ struct Driver {
     /// The app-server child bot-hq spawned — the ONLY pid the driver ever
     /// signals (its tree holds the running commands). `None` in tests.
     server_pid: Option<u32>,
-    /// The app-server's OWN processes, listed once when the driver started
-    /// (after `thread/start`): the native binary under npm's wrapper and
-    /// whatever Codex started for itself. A descendant that is not among
-    /// them is taken for a command's process — a working assumption (a helper
-    /// Codex starts lazily would be taken for one too), only ever SUBTRACTED
-    /// from a fresh listing, never signalled on its own. `None` when the
-    /// listing failed at start: an unknown tree is never "clean", and never
-    /// an empty baseline that would make the native binary look like a
-    /// command (EYES 37ff33f6). Carries the directory of Codex's own native
-    /// binary, so a helper it starts later from the same directory
-    /// (`codex-code-mode-host`) is told from a command by where it lives and
-    /// who started it — not by its name (EYES f3e7f82f).
-    server_baseline: Option<ServerTree>,
+    /// What runs under `server_pid` that is a command. `None` with no pid.
+    commands: Option<Arc<CommandTree>>,
     /// Where the handoff files live, and whose they are — for the text put
     /// back after a compaction.
     data_dir: std::path::PathBuf,
@@ -1193,33 +1246,16 @@ impl Driver {
     /// Unix only: elsewhere there is no tree walk, and the command runs on as
     /// before (a documented limitation, like the deadline's tree kill).
     async fn stop_interrupted_commands(&self, atomic: bool, until: Option<tokio::time::Instant>) -> Result<usize, String> {
-        let Some(pid) = self.server_pid else { return Ok(0) };
+        let Some(tree) = &self.commands else { return Ok(0) };
         #[cfg(not(unix))]
         {
-            let _ = (pid, atomic, until);
+            let _ = (tree, atomic, until);
             return Ok(0);
         }
         #[cfg(unix)]
         {
-            let Some(baseline) = self.server_baseline.as_ref() else {
-                return Err("the app-server's own processes were never listed (ps failed at its start)".to_string());
-            };
-            // What is NOT a command: the app-server's own tree, and the helpers
-            // Codex starts lazily under it — `codex-code-mode-host` appeared
-            // only at the first `exec` call and was killed by this cleanup on
-            // 2026-10-21T13:12Z ("1 process was stopped" with no command in
-            // flight). A helper is known by where it lives and who started it
-            // (`ServerTree::is_helper`), never by its name alone.
-            let list = || -> Result<Vec<u32>, String> {
-                let live = crate::process::descendants_named(pid).ok_or_else(|| "ps could not list the app-server's processes".to_string())?;
-                Ok(live
-                    .into_iter()
-                    .filter(|d| !baseline.pids.contains(&d.pid) && !baseline.is_helper(pid, &d.program, d.ppid))
-                    .map(|d| d.pid)
-                    .collect())
-            };
             let newer = loop {
-                let newer = list()?;
+                let newer: Vec<u32> = tree.leftovers()?.into_iter().map(|d| d.pid).collect();
                 if newer.is_empty() {
                     return Ok(0);
                 }
@@ -1618,7 +1654,9 @@ mod tests {
             cwd: Some("/tmp/repo".into()),
             deadlines: InterruptDeadlines { plain: std::time::Duration::from_millis(400), atomic: std::time::Duration::from_millis(800) },
             server_pid: SERVER_PID.with(|p| p.get()),
-            server_baseline: if BASELINE_UNKNOWN.with(|b| b.get()) { None } else { SERVER_PID.with(|p| p.get()).and_then(server_tree) },
+            commands: SERVER_PID.with(|p| p.get()).map(|pid| {
+                Arc::new(CommandTree { pid, baseline: if BASELINE_UNKNOWN.with(|b| b.get()) { None } else { server_tree(pid) } })
+            }),
             data_dir: DATA_DIR.with(|d| d.borrow().clone()).unwrap_or_else(|| std::path::PathBuf::from("/nonexistent-data-dir")),
             session_id: "s-test".into(),
         };
@@ -2468,6 +2506,8 @@ mod tests {
         h.fake.hooks_armed().await;
         let start = h.fake.read().await;
         h.fake.answer(&start, json!({"turn": {"id": "t1", "status": "inProgress", "items": []}})).await;
+        let tree = CommandTree { pid: server_pid, baseline: server_tree(server_pid) };
+        assert_eq!(tree.commands_running(), Some(0), "its own processes are not commands");
         unsafe {
             libc::kill(server_pid as i32, libc::SIGUSR1);
         }
@@ -2498,6 +2538,10 @@ mod tests {
         let user_pid = user_pid.expect("codex-build started");
         let nested_pid = nested_pid.expect("the nested codex started under a command");
         let direct_pid = direct_pid.expect("the directly launched codex started");
+        // Three commands: the sh and the codex under it are one.
+        assert_eq!(tree.commands_running(), Some(3));
+        let unlisted = CommandTree { pid: server_pid, baseline: None };
+        assert_eq!(unlisted.commands_running(), None, "unknown is not zero");
         h.control.send(ControlRequest::interrupt("user-preempt")).await.unwrap();
         let req = h.fake.read().await;
         h.fake.answer_interrupt(&req, "t1").await;

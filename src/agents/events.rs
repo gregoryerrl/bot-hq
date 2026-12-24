@@ -955,6 +955,11 @@ mod tests {
         assert!(matches!(translate(started, &mut None).as_slice(), [AgentEvent::BackgroundTasks { running: 1 }]));
         let ended = parse(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[],"uuid":"u2","session_id":"s"}"#);
         assert!(matches!(translate(ended, &mut None).as_slice(), [AgentEvent::BackgroundTasks { running: 0 }]));
+        // A background SHELL, as CLI 2.1.354 prints it (the session id aside).
+        let shell = parse(
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"bs03fb3qg","run_id":"0my19a4nx-22bed823","task_type":"local_bash","description":"wait","start_time":1798098264861}],"uuid":"55ae792d-eb6a-410a-9bf4-90bd84bf1c75","session_id":"s","written_at":"2026-12-24T07:44:24.861Z"}"#,
+        );
+        assert!(matches!(translate(shell, &mut None).as_slice(), [AgentEvent::BackgroundTasks { running: 1 }]));
     }
 
     /// A compaction, as claude-code 2.1.284 writes it to stdout (s-d43b3630),
