@@ -4,8 +4,8 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
-import { KIND_LABEL, cardKind, cardLine, decidedBy, ledger, ledgerWords, queueOrder } from "./cards";
-import { QueueCard } from "./QueueCard";
+import { KIND_LABEL, cardKind, cardLine, decidedBy, ledger, ledgerWords, queueOrder, type Outcome } from "./cards";
+import { CardAfter, QueueCard } from "./QueueCard";
 import { relaySessionPath } from "./shellSetting";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { readState, useNeeds } from "./useRelayData";
@@ -128,8 +128,9 @@ export function Queue() {
   const titleOf = (id: string) => sessions?.find((s) => s.id === id)?.title || id;
   const [params, setParams] = useSearchParams();
   const [tab, setTab] = useState<"open" | "answered">("open");
-  const [answered, setAnswered] = useState<string[]>([]);
+  const [settled, setSettled] = useState<Record<string, Outcome>>({});
   const after = useRef<HTMLDivElement>(null);
+  const page = useRef<HTMLDivElement>(null);
   // The file a gate's command names, read before Approve (as the classic gate).
   const [viewFile, setViewFile] = useState<{ sessionId: string; path: string } | null>(null);
 
@@ -148,7 +149,8 @@ export function Queue() {
   useEffect(() => {
     if (!focusPicked.current || !selected) return;
     focusPicked.current = false;
-    document.querySelector<HTMLElement>(".rl-qcard")?.focus();
+    // This page's own: the Driver radio beside it can have a card open too.
+    page.current?.querySelector<HTMLElement>(".rl-qcard")?.focus();
   }, [selected]);
 
   // Opened with no card named (the top bar's link): pin the first card the
@@ -159,8 +161,8 @@ export function Queue() {
     if (!wanted && first && reads.state === "ready") setParams({ card: first }, { replace: true });
   }, [wanted, first, reads.state, setParams]);
 
-  const onAnswered = (id: string) => {
-    setAnswered((a) => [...a, id]);
+  const onAnswered = (id: string, outcome: Outcome) => {
+    setSettled((s) => ({ ...s, [id]: outcome }));
     // The answered card stays the selection (pinned above), so the next card
     // is never selected for the user. An answer that settles after the user
     // picked another card leaves that newer selection alone.
@@ -168,13 +170,13 @@ export function Queue() {
     // render the answer started in, which still name the answered card.)
     if (!wantedNow.current) setParams({ card: id }, { replace: true });
   };
-  const justAnswered = selectedId !== null && !selected && answered.includes(selectedId);
+  const justAnswered = selectedId !== null && !selected && selectedId in settled;
   useEffect(() => {
     if (justAnswered) after.current?.focus();
   }, [justAnswered]);
 
   return (
-    <div className="rl-queue">
+    <div className="rl-queue" ref={page}>
       <div className="rl-inbar">
         <h1>Queue</h1>
         <button type="button" aria-pressed={tab === "open"} onClick={() => setTab("open")}>
@@ -224,16 +226,8 @@ export function Queue() {
                 onAnswered={onAnswered}
                 onViewFile={(path) => setViewFile({ sessionId: selected.session_id, path })}
               />
-            ) : justAnswered ? (
-              <div className="rl-after" ref={after} tabIndex={-1}>
-                <strong>Sent.</strong>
-                <span>Nothing else acts until you pick the next card.</span>
-              </div>
             ) : selectedId ? (
-              <div className="rl-after">
-                <strong>This card left the queue.</strong>
-                <span>It was answered elsewhere, withdrawn or replaced; the Answered tab says which.</span>
-              </div>
+              <CardAfter ref={after} outcome={settled[selectedId]} />
             ) : (
               <div className="rl-after">
                 <strong>No card to answer.</strong>

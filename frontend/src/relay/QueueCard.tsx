@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useRef, useState, type KeyboardEvent } from "react";
+import { forwardRef, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { fileArgsInCommand } from "../components/FileViewerDialog";
@@ -12,12 +12,14 @@ import {
   answerQuestion,
   approveLocked,
   cardKind,
+  discardCard,
   gateQuestion,
   isCanonicalMenu,
   rejectPick,
   resolveGate,
   reviewWords,
   type Card,
+  type Outcome,
 } from "./cards";
 import { relaySessionPath } from "./shellSetting";
 import { When } from "./When";
@@ -30,7 +32,8 @@ import { When } from "./When";
  * the focus and never while typing; one click sends exactly one answer (the
  * buttons lock while it is in flight); an aged gate shows its exact command
  * and asks again before the second call; Approve stays locked while the
- * reviewer has not read the request.
+ * reviewer has not read the request. Words typed in the card's own field
+ * answer it only through the button beside them.
  */
 export function QueueCard({
   card,
@@ -41,8 +44,8 @@ export function QueueCard({
 }: {
   card: Card;
   sessionTitle: string;
-  /** Told once the backend took the answer. */
-  onAnswered: (choiceId: string) => void;
+  /** Told once the backend took the answer, or the card was discarded. */
+  onAnswered: (choiceId: string, outcome: Outcome) => void;
   /** False on the session's own page, where the link would lead back to it. */
   linkSession?: boolean;
   /** Opens a file the command names (`--body-file …`) so its body is read
@@ -61,7 +64,9 @@ export function QueueCard({
 
   const [busy, setBusy] = useState<string | null>(null);
   const inFlight = useRef(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ what: string; why: string } | null>(null);
+  const [own, setOwn] = useState("");
+  const [discarding, setDiscarding] = useState(false);
   const [stale, setStale] = useState<{ picked: string; command: string; askedAt: string | null } | null>(null);
   const [reason, setReason] = useState("");
   // The classic composer's lock: while a turn runs nothing the user sends
@@ -71,7 +76,7 @@ export function QueueCard({
   const busyFlags = useActivityStore((s) => s.busyBySession[card.session_id]);
   const working = !gate && isLocked(activity, busyFlags);
 
-  const settle = async (send: () => Promise<boolean>, label: string) => {
+  const settle = async (send: () => Promise<boolean>, label: string, outcome: Outcome = "sent") => {
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(label);
@@ -82,10 +87,10 @@ export function QueueCard({
           queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }),
           queryClient.invalidateQueries({ queryKey: ["list_session_tray"] }),
         ]);
-        onAnswered(card.choice_id);
+        onAnswered(card.choice_id, outcome);
       }
     } catch (e) {
-      setError(errorMessage(e));
+      setError({ what: outcome === "sent" ? "Not sent" : "Not discarded", why: errorMessage(e) });
     } finally {
       inFlight.current = false;
       setBusy(null);
@@ -108,10 +113,20 @@ export function QueueCard({
       return true;
     }, option);
 
+  const discard = () =>
+    settle(
+      async () => {
+        await discardCard(card.choice_id);
+        return true;
+      },
+      "discard",
+      "discarded",
+    );
+
   const onKey = (e: KeyboardEvent<HTMLElement>) => {
     // Only the card itself: a key pressed on one of its controls (Reject,
     // the reason field, the session link) is that control's, never a decision.
-    if (e.target !== e.currentTarget || e.metaKey || e.ctrlKey || e.altKey || busy || stale) return;
+    if (e.target !== e.currentTarget || e.metaKey || e.ctrlKey || e.altKey || busy || stale || discarding) return;
     const k = e.key.toLowerCase();
     if (gate && canonical) {
       if (k === "a" && !locked) {
@@ -171,7 +186,25 @@ export function QueueCard({
       )}
       {review && <p className={cn("rl-rr", locked ? "rl-no" : "rl-ok")}>{review}</p>}
 
-      {stale ? (
+      {discarding ? (
+        <div className="rl-stale" role="alert">
+          <p>
+            Discard this card? It is removed from your cards and nothing is sent to the agent: no answer, no rejection. It is not
+            asked again unless the agent raises it again.
+            {close
+              ? " The session stays open."
+              : gate && " It counts as not approved, so what it asks for does not run."}
+          </p>
+          <div className="rl-acts">
+            <button type="button" className="rl-solid" disabled={!!busy} onClick={() => void discard()}>
+              {busy ? "Discarding…" : "Discard it"}
+            </button>
+            <button type="button" className="rl-soft" disabled={!!busy} onClick={() => setDiscarding(false)}>
+              Keep it
+            </button>
+          </div>
+        </div>
+      ) : stale ? (
         <div className="rl-stale" role="alert">
           <p>
             This request is from {stale.askedAt ? formatRelative(stale.askedAt) : "earlier"}; the repository may have
@@ -215,7 +248,7 @@ export function QueueCard({
             placeholder={close ? "next instruction, sent with Keep open (optional)" : "why? sent with Reject (optional)"}
           />
         </>
-      ) : card.options.length > 0 ? (
+      ) : (
         <>
           {!gate &&
             (working ? (
@@ -225,41 +258,81 @@ export function QueueCard({
               </p>
             ) : (
               <p className="rl-claim">
-                Picking an option sends it at once. A session that is not running is started to read it, and a paused
-                session can be released by it.
+                {card.options.length > 0 && "Picking an option sends it at once. "}A session that is not running is
+                started to read your answer, and a paused session can be released by it.
               </p>
             ))}
-          <div className="rl-opts">
-            {card.options.map((option, i) => (
+          {card.options.length > 0 && (
+            <div className="rl-opts">
+              {card.options.map((option, i) => (
+                <button
+                  key={option}
+                  type="button"
+                  className="rl-opt"
+                  disabled={!!busy || working}
+                  onClick={() => void (gate ? resolve(option) : pick(option))}
+                >
+                  {i < 9 && <kbd>{i + 1}</kbd>}
+                  {busy === option ? "Sending…" : option}
+                </button>
+              ))}
+            </div>
+          )}
+          {!gate && (
+            // No Enter: words are sent by the button alone, so a line typed
+            // here can grow and be read again first.
+            <div className="rl-compose">
+              <textarea
+                className="rl-input"
+                rows={2}
+                value={own}
+                onChange={(e) => setOwn(e.target.value)}
+                readOnly={!!busy}
+                aria-label="Your own answer"
+                placeholder={card.options.length > 0 ? "or answer in your own words" : "answer in your own words"}
+              />
               <button
-                key={option}
                 type="button"
-                className="rl-opt"
-                disabled={!!busy || working}
-                onClick={() => void (gate ? resolve(option) : pick(option))}
+                className="rl-soft"
+                disabled={!!busy || working || !own.trim()}
+                onClick={() => void pick(own.trim())}
               >
-                {i < 9 && <kbd>{i + 1}</kbd>}
-                {busy === option ? "Sending…" : option}
+                Send answer
               </button>
-            ))}
-          </div>
+            </div>
+          )}
         </>
-      ) : (
-        <p className="rl-claim">This card has no options to pick; answer it in the session.</p>
       )}
       {error && (
         <p className="rl-alert" role="alert">
-          Not sent: {error}
+          {error.what}: {error.why}
         </p>
       )}
-      {linkSession && (
-        <p className="rl-ctx">
-          <Link to={relaySessionPath(card.session_id)}>Open the session</Link>
-        </p>
-      )}
+      <div className="rl-ctx">
+        {linkSession && <Link to={relaySessionPath(card.session_id)}>Open the session</Link>}
+        {!discarding && (
+          <button type="button" disabled={!!busy} onClick={() => setDiscarding(true)}>
+            Discard
+          </button>
+        )}
+      </div>
     </section>
   );
 }
+
+/** What stands where an open card stood once it is gone: how the user settled
+ *  it, or that it left by another hand (`outcome` undefined). */
+export const CardAfter = forwardRef<HTMLDivElement, { outcome: Outcome | undefined }>(({ outcome }, ref) => (
+  <div className="rl-after" ref={ref} tabIndex={-1}>
+    <strong>{outcome === "sent" ? "Sent." : outcome ? "Discarded." : "This card is not open any more."}</strong>
+    <span>
+      {outcome === undefined
+        ? "It was answered elsewhere, withdrawn or replaced; the Queue's Answered tab says which."
+        : `${outcome === "sent" ? "" : "Nothing was sent to the agent. "}Nothing else acts until you pick the next card.`}
+    </span>
+  </div>
+));
+CardAfter.displayName = "CardAfter";
 
 /** At most this many "View" buttons; the rest are counted, never dropped silently. */
 const VIEW_FILES_CAP = 3;

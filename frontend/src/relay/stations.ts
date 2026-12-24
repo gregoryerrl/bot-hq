@@ -59,8 +59,7 @@ export function stationLine(
   openCards = 0,
 ): { state: StationState; line: string } {
   const said = lastMessage ? plainLine(lastMessage) : "";
-  const cards = openCards > 0 ? `${openCards} open card${openCards === 1 ? "" : "s"}` : null;
-  const line = (...parts: (string | null)[]) => [cards, ...parts].filter(Boolean).join(" · ");
+  const line = (...parts: (string | null)[]) => withCards(openCards, ...parts);
   const waking = !!halt && wakesLater(halt, now);
   const halted = !halt
     ? null
@@ -71,8 +70,12 @@ export function stationLine(
         : `Halted — ${plainLine(halt.reason)}`;
   if (paused) return { state: "paused", line: line("Paused", halted) };
   if (halt) return { state: waking ? "waking" : halt.at_rest ? "resting" : "halted", line: line(halted) };
-  return { state: "open", line: line(said || (cards ? null : "nothing said yet")) };
+  return { state: "open", line: line(said || (openCards > 0 ? null : "nothing said yet")) };
 }
+
+/** A station's line: its open cards first, then what else it says. */
+const withCards = (open: number, ...parts: (string | null)[]) =>
+  [open > 0 ? `${open} open card${open === 1 ? "" : "s"}` : null, ...parts].filter(Boolean).join(" · ");
 
 /** The open Driver session that last instructed each open session, by session id
  *  (`list_session_drivers`); a session no open Driver instructed is not in it. */
@@ -188,6 +191,39 @@ export function stations(input: {
         (a.project ?? "").localeCompare(b.project ?? "") ||
         a.title.localeCompare(b.title),
     );
+}
+
+/** The radio's id for {@link noDriver}'s entry; no session has it. */
+export const NO_DRIVER = "no-driver";
+
+/** The radio's last entry: what stands under no station. */
+export type Undriven = Pick<Station, "sessionId" | "title" | "project" | "line" | "items" | "yours" | "counts">;
+
+/** The sessions no open Driver instructed whose project has no station, and the
+ *  tasks of such projects; `null` when there is none, or while a station's
+ *  project is still being read (it may be theirs). */
+export function noDriver(items: WorkItem[], list: Station[], driverOf: DriverOf, cards: Card[]): Undriven | null {
+  if (list.some((s) => s.project === undefined)) return null;
+  const covered = new Set(list.map((s) => s.project));
+  const left = items
+    .flatMap((i) => i.members)
+    .filter((m) => !(m.kind === "session" && driverOf[m.id]) && !(typeof m.project === "string" && covered.has(m.project)));
+  if (left.length === 0) return null;
+  const own = workItems(left);
+  const yours = stationYours({ sessionId: NO_DRIVER, needs: undefined, cards, items: own });
+  const projects = uncovered(items, list, driverOf);
+  return {
+    sessionId: NO_DRIVER,
+    title: "what no open Driver directs",
+    project: undefined,
+    line: withCards(
+      yours.cards.length,
+      projects.length > 0 ? `No Driver session open for ${projects.join(", ")}` : "No open Driver directs these",
+    ),
+    items: own,
+    yours,
+    counts: countsOf(yours, own),
+  };
 }
 
 /** Projects with no Driver session open that have a session on the Desk no open

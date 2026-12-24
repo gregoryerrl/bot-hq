@@ -189,7 +189,15 @@ export function ledger(rows: readonly Card[]): Card[] {
 export const resolveGate = (choiceId: string, picked: string, confirmStale: boolean) =>
   invoke<ResolveResult>("resolve_choice", { choiceId, picked, confirmStale });
 
-/** Answer a question with one of its options, and nothing else: with empty
+/** How a card left by the user's own hand. */
+export type Outcome = "sent" | "discarded";
+
+/** Bin a card without answering it, as the classic tray's Discard. */
+export async function discardCard(choiceId: string): Promise<void> {
+  if (!(await invoke<boolean>("discard_choice", { choiceId }))) throw new Error("the card is not open any more");
+}
+
+/** Answer a question with one of its options or the user's own words, and nothing else: with empty
  *  text `send_user_response` records the answer and releases the session
  *  without a message, so nothing can arrive as a standalone instruction if
  *  the pick does not resolve (the backend sends text even then). */

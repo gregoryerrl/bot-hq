@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: cards are answered at the Driver's station.** A row in the radio's Cards pane opens the whole card under it, with the exact command, the reviewer's read and the same buttons and keys as in the Queue; a card on the Desk opens there too. A last station, "No Driver", holds the sessions and tasks no open Driver directs, while there are any.
+
+**Relay: a question takes your own words, and a card can be discarded.** Both needed the session's page before. Your words are sent as the answer by the button beside them. Discard asks first and sends nothing to the agent.
+
 **Relay: a session stays its Driver's after you answer a card in it.** An answer made the session's next halt read "Your move", although its Driver goes on directing it. Only a message you write to the session does that now.
 
 **Relay: small corrections of the look.** Buttons under a list no longer touch it on Day and in the radio's Watches. The Planner and Plugins pages are as wide as Sessions, with the scrollbar at the edge. An empty Queue says so once. Records no longer lists the library's own folder as a project. Settings' Interface tab has a title. Explanations on the task page and in Settings are in the reading font.

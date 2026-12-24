@@ -65,6 +65,7 @@ let messages: unknown[];
 let controllersFail = false;
 let noProject = false;
 let cardless = false;
+let pending: unknown[];
 let docs: unknown[] = [];
 let dirty = 0;
 let watches: unknown[] = [];
@@ -104,6 +105,7 @@ beforeEach(() => {
   controllersFail = false;
   noProject = false;
   cardless = false;
+  pending = [tray("s-1", "approval", "Push the branch?"), tray("s-drv", "choice", "Which slice next?")];
   docs = [];
   dirty = 0;
   watches = [];
@@ -130,7 +132,9 @@ beforeEach(() => {
       case "list_projects":
         return [{ name: "alpha" }, { name: "beta" }];
       case "list_pending_tray":
-        return cardless ? [] : [tray("s-1", "approval", "Push the branch?"), tray("s-drv", "choice", "Which slice next?")];
+        return cardless ? [] : pending;
+      case "resolve_choice":
+        return { kind: "resolved" };
       case "list_session_halts":
         return halts;
       case "get_session_runtime":
@@ -466,13 +470,95 @@ describe("the Driver radio", () => {
     }
   });
 
-  it("lists the project's open cards and opens one in the Queue", async () => {
+  it("opens a card in place under its row, one at a time, and answers it there", async () => {
     const router = renderRelay();
-    await radio().findByRole("region", { name: "Driver of alpha" });
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    // From Standing, a card's row leads to the Cards pane with it open.
+    fireEvent.click(within(station).getByRole("button", { name: "Yours 2" }));
+    const inStanding = await radio().findByRole("button", { name: /Push the branch\?/ });
+    fireEvent.keyDown(inStanding, { key: "a" });
+    fireEvent.click(inStanding);
+    const gate = await radio().findByRole("region", { name: /^Approval from/ });
+    expect(gate).toHaveFocus();
+    expect(radio().getByRole("tab", { name: "Cards 2" })).toHaveAttribute("aria-selected", "true");
+    // A key on the row answers nothing; on the focused card it does.
+    const row = radio().getByRole("button", { name: /Push the branch\?/, expanded: true });
+    fireEvent.keyDown(row, { key: "a" });
+    expect(calls("resolve_choice")).toHaveLength(0);
+    // Another row opens its card instead; its second click of two does nothing.
+    const question = radio().getByRole("button", { name: /Which slice next\?/, expanded: false });
+    fireEvent.click(question, { detail: 1 });
+    fireEvent.click(question, { detail: 2 });
+    expect(radio().getByRole("region", { name: /^Question from/ })).toHaveFocus();
+    expect(radio().queryByRole("region", { name: /^Approval from/ })).toBeNull();
+    fireEvent.click(radio().getByRole("button", { name: /Push the branch\?/ }));
+    // Its station's tab again leaves it, and what is typed on it, alone.
+    fireEvent.change(radio().getByLabelText("Rejection reason"), { target: { value: "not yet" } });
     fireEvent.click(radio().getByRole("tab", { name: "Cards 2" }));
+    fireEvent.click(radio().getByRole("button", { name: /^Reject/ }));
+    await waitFor(() => expect(calls("resolve_choice").map(([, a]) => a)).toEqual([{ choiceId: "c-s-1", picked: "Reject — not yet", confirmStale: false }]));
+    expect(router.state.location.pathname).toBe("/relay");
+  });
+
+  it("says Sent after an answer and opens nothing by itself, and keeps the open card through a refetch", async () => {
+    pending = [tray("s-1", "approval", "Push the branch?")];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
     fireEvent.click(await radio().findByRole("button", { name: /Push the branch\?/ }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/queue"));
-    expect(router.state.location.search).toBe("?card=c-s-1");
+    fireEvent.change(await radio().findByLabelText("Rejection reason"), { target: { value: "not yet" } });
+    // An urgent one arrives ahead of it.
+    pending = [{ ...tray("s-drv", "approval", "Stop the job?"), urgent_reason: "it overruns" }, ...pending];
+    act(() => fire("session:pending_choice",{ session_id: "s-drv" }));
+    expect(await radio().findByRole("tab", { name: "Cards 2" })).toBeInTheDocument();
+    expect(radio().getByLabelText("Rejection reason")).toHaveValue("not yet");
+    expect(radio().getByRole("region", { name: /^Approval from/ })).toBeInTheDocument();
+    pending = pending.slice(0, 1);
+    fireEvent.click(radio().getByRole("button", { name: /^Reject/ }));
+    const sent = await radio().findByText("Sent.");
+    await waitFor(() => expect(sent.parentElement).toHaveFocus());
+    expect(radio().queryByRole("region", { name: /approval from/i })).toBeNull();
+    expect(radio().getByRole("button", { name: /Stop the job\?/, expanded: false })).toBeInTheDocument();
+  });
+
+  it("moves its scroll with a row that comes above the open card, so its buttons stay under the pointer", async () => {
+    pending = [tray("s-1", "approval", "Push the branch?")];
+    // The open card's row stands 50 px down for each row above it.
+    const seen = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
+      return 50 * [...(this.parentElement?.querySelectorAll(".rl-rcard") ?? [])].indexOf(this);
+    });
+    try {
+      renderRelay();
+      await radio().findByRole("region", { name: "Driver of alpha" });
+      fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
+      const row = await radio().findByRole("button", { name: /Push the branch\?/ });
+      fireEvent.click(row);
+      const pane = row.parentElement!;
+      pane.scrollTop = 7;
+      pending = [{ ...tray("s-drv", "approval", "Stop the job?"), urgent_reason: "it overruns" }, ...pending];
+      act(() => fire("session:pending_choice",{ session_id: "s-drv" }));
+      await radio().findByRole("tab", { name: "Cards 2" });
+      expect(pane.scrollTop).toBe(57);
+    } finally {
+      seen.mockRestore();
+    }
+  });
+
+  it("has a last entry for what no open Driver directs, while there is any, and answers its cards there", async () => {
+    pending = [tray("s-b", "choice", "Which colour?")];
+    renderRelay();
+    const none = within(await radio().findByRole("region", { name: "No Driver" }));
+    expect(none.getByText("1 open card · No Driver session open for beta")).toBeInTheDocument();
+    fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
+    expect(radio().getAllByRole("tab").map((t) => t.textContent)).toEqual(["Standing", "Cards 1"]);
+    fireEvent.click(await radio().findByRole("button", { name: /Which colour\?/ }));
+    fireEvent.click(within(await radio().findByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ }));
+    await waitFor(() => expect(calls("send_user_response").map(([, a]) => a)).toEqual([{ sessionId: "s-b", text: "", picks: [{ choice_id: "c-s-b", picked: "Yes" }] }]));
+    // A Driver instructs it: the entry goes, and the radio has a Driver tuned.
+    drivers = [{ session_id: "s-b", driver: "s-drv" }];
+    act(() => fire("agent:messages:batch", [msg(1, "driver", "text", "x")]));
+    await waitFor(() => expect(radio().queryByRole("region", { name: "No Driver" })).toBeNull(), { timeout: 4000 });
+    expect(within(radio().getByRole("region", { name: "Driver of alpha" })).getByRole("button", { pressed: true })).toBeInTheDocument();
   });
 
   it("drops a station when its session leaves the Drivers, without a reload", async () => {

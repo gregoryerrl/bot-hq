@@ -4,7 +4,7 @@ import type { AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindin
 import { PASS_NOTICE } from "../lib/chatRows";
 import type { Card } from "./cards";
 import type { WorkItem } from "./model";
-import { chatRows, countsOf, stationItems, stationLine, stations, stationYours, uncovered, type DriverOf } from "./stations";
+import { chatRows, countsOf, noDriver, stationItems, stationLine, stations, stationYours, uncovered, type DriverOf, type Station } from "./stations";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessionHalt => ({
@@ -172,6 +172,16 @@ describe("counts and coverage", () => {
     expect(uncovered(items, list, {})).toEqual([]);
     // While a station's project is unread it may cover anything: say nothing.
     expect(uncovered(items, [{ ...list[1], project: undefined }], {})).toEqual([]);
+    expect(noDriver(items, [{ ...list[1], project: undefined }], {}, [])).toBeNull();
+    // What stands under none: never a session an open Driver instructed.
+    const left = (under: Station[], driverOf: DriverOf) => noDriver(items, under, driverOf, [])?.items.map((i) => i.key);
+    expect(left(list.slice(1), {})).toEqual(["s:s1", "s:s4", "s:s2"]);
+    expect(left(list.slice(1), { s1: "db", s2: "ghost", s4: "dn" })).toBeUndefined();
+    // One with no project is no station's, though a Driver has none either.
+    expect(noDriver(items, list, {}, [card("s4")])).toMatchObject({
+      line: "1 open card · No open Driver directs these",
+      counts: { yours: 2, watching: 0, parked: 0 },
+    });
     // A project whose every session an open Driver directs is not without one.
     expect(uncovered(items, list.slice(1), { s1: "db" })).toEqual(["a"]);
     expect(uncovered(items, list.slice(1), { s1: "db", s2: "dn" })).toEqual([]);

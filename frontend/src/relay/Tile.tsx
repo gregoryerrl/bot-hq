@@ -5,7 +5,7 @@ import { formatShort } from "../lib/time";
 import { cardLine, type Card } from "./cards";
 import { MOVE_LABEL, refLabel, sessionNumbers, type Member, type WorkItem } from "./model";
 import { Icon } from "./Pixels";
-import { RELAY_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
+import { relayCardPath, relaySessionPath, relayTaskPath } from "./shellSetting";
 
 /** Where a member opens: its Relay page (a session's, or a planner task's). */
 export function memberPath(m: Member): string {
@@ -75,9 +75,10 @@ export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; 
             <button
               type="button"
               className="rl-next"
-              onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(firstCard.choice_id)}`)}
+              title="Opens the card in the Driver radio"
+              onClick={() => navigate(relayCardPath(firstCard.choice_id))}
             >
-              Answer in the queue <Icon name="arrow" />
+              Answer <Icon name="arrow" />
             </button>
           ) : (
             <button type="button" className="rl-next" onClick={() => navigate(memberPath(lead))}>

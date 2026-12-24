@@ -915,12 +915,13 @@ plain halt in a session a Driver directs is that Driver's move while it can be
 woken, parked and out of the count; a planner task whose session is not running
 is parked), a Queue (one card at a time, answered with the
 classic answer paths: `resolve_choice` for gates and close cards,
-`send_user_response` with one pick and no text for questions; keys act only on
-the focused card), a Driver radio (one station per open session that holds
+`send_user_response` with one pick, an option or the user's own words, and no
+text for questions, `discard_choice` behind its question; keys act only on
+the focused card; the same card opens in place in the radio's Cards pane), a Driver radio (one station per open session that holds
 `control_bot_hq`, read by `list_controller_sessions`; under it stand the
 sessions its Driver was the last to instruct, `list_session_drivers`, whatever
 their project, then its project's tasks and the sessions no open Driver
-instructed; its Pause and halt as
+instructed, and what stands under none has a last entry, "No Driver"; its Pause and halt as
 recorded — a Driver whose ring stopped by itself, on consensus, a full lap of
 passes or the round cap, reads "at rest" and counts only for its cards
 (`OpenSessionHalt.at_rest`); a chat of the user's recorded words, `get_session_user_words`, and

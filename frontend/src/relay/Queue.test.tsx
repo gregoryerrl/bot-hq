@@ -56,6 +56,7 @@ const gate = (over: Partial<Card> = {}) =>
 let pending: Card[];
 let trayFails: boolean;
 let settled: Card[];
+let discarded: boolean;
 let resolveReply: (args: Record<string, unknown>) => unknown;
 let queryClient: QueryClient;
 
@@ -63,6 +64,7 @@ beforeEach(() => {
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
   pending = [];
   settled = [];
+  discarded = true;
   trayFails = false;
   resolveReply = () => ({ kind: "resolved" });
   mockInvoke.mockReset();
@@ -84,6 +86,8 @@ beforeEach(() => {
         return resolveReply(a);
       case "send_user_response":
         return null;
+      case "discard_choice":
+        return discarded;
     }
     if (command.startsWith("list_")) return [];
     return null;
@@ -216,8 +220,8 @@ describe("a question", () => {
     pending = [card({ prompt: "Which branch?", options: ["main", "next"] })];
     renderQueue();
     expect(await screen.findByText(/Picking an option sends it at once/)).toBeInTheDocument();
-    // No note field: text beside a pick would be sent even if the pick failed.
-    expect(screen.queryByRole("textbox")).toBeNull();
+    // What stands in the card's own field stays there: an option sends the option.
+    fireEvent.change(screen.getByRole("textbox", { name: "Your own answer" }), { target: { value: "neither" } });
     fireEvent.click(screen.getByRole("button", { name: /next/ }));
     await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
     expect(calls("send_user_response")[0][1]).toEqual({
@@ -226,6 +230,27 @@ describe("a question", () => {
       picks: [{ choice_id: "c-1", picked: "next" }],
     });
     expect(calls("resolve_choice")).toHaveLength(0);
+  });
+
+  it("sends the user's own words as the pick, by the button alone, also where no option is offered", async () => {
+    pending = [card({ prompt: "Which branch?", options: [] })];
+    renderQueue();
+    const field = await screen.findByRole("textbox", { name: "Your own answer" });
+    const button = screen.getByRole("button", { name: "Send answer" });
+    fireEvent.change(field, { target: { value: "  " } });
+    expect(button).toBeDisabled();
+    fireEvent.change(field, { target: { value: " a new one:\nui/next " } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.keyDown(field, { key: "1" });
+    expect(calls("send_user_response")).toHaveLength(0);
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+    expect(calls("send_user_response")[0][1]).toEqual({
+      sessionId: "s-1",
+      text: "",
+      picks: [{ choice_id: "c-1", picked: "a new one:\nui/next" }],
+    });
   });
 
   it("sends no answer while the session is working, by click or key", async () => {
@@ -252,6 +277,38 @@ describe("a question", () => {
     cardEl.focus();
     fireEvent.keyDown(cardEl, { key: "2" });
     await waitFor(() => expect(calls("send_user_response")[0][1]).toMatchObject({ picks: [{ choice_id: "c-1", picked: "next" }] }));
+  });
+});
+
+describe("Discard", () => {
+  it("asks first, sends no answer, and says so", async () => {
+    pending = [gate()];
+    renderQueue();
+    const cardEl = await screen.findByRole("region", { name: /Approval from/ });
+    fireEvent.click(within(cardEl).getByRole("button", { name: "Discard" }));
+    expect(within(cardEl).getByRole("alert")).toHaveTextContent(/nothing is sent to the agent.*counts as not approved/);
+    // While it asks, the card's keys decide nothing; Keep it leaves all as it was.
+    cardEl.focus();
+    fireEvent.keyDown(cardEl, { key: "a" });
+    fireEvent.click(within(cardEl).getByRole("button", { name: "Keep it" }));
+    expect(within(cardEl).getByRole("button", { name: /Approve/ })).toBeEnabled();
+    expect(calls("discard_choice")).toHaveLength(0);
+    fireEvent.click(within(cardEl).getByRole("button", { name: "Discard" }));
+    pending = [];
+    fireEvent.click(within(cardEl).getByRole("button", { name: "Discard it" }));
+    expect(await screen.findByText("Discarded.")).toBeInTheDocument();
+    expect(calls("discard_choice").map(([, a]) => a)).toEqual([{ choiceId: "c-1" }]);
+    expect(calls("resolve_choice")).toHaveLength(0);
+    expect(calls("send_user_response")).toHaveLength(0);
+  });
+
+  it("says when the card was gone before it", async () => {
+    discarded = false;
+    pending = [card()];
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: "Discard" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard it" }));
+    expect(await screen.findByText("Not discarded: the card is not open any more")).toBeInTheDocument();
   });
 });
 
@@ -303,7 +360,7 @@ describe("the selection", () => {
     expect(await screen.findByRole("button", { name: "Approve it as it stands" })).toBeInTheDocument();
     pending = [pending[1]];
     await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
-    expect(await screen.findByText("This card left the queue.")).toBeInTheDocument();
+    expect(await screen.findByText("This card is not open any more.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Approve it as it stands" })).toBeNull();
     expect(calls("resolve_choice")).toHaveLength(1);
   });

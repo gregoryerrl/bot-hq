@@ -257,11 +257,12 @@ describe("the Desk", () => {
     await screen.findByRole("heading", { name: "2 cards to answer" });
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
     expect(screen.getAllByRole("article")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Answer in the queue" }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/queue"));
-    expect(router.state.location.search).toBe("?card=c-s-1");
-    expect(await screen.findByRole("region", { name: /Approval from/ })).toBeInTheDocument();
-    await act(() => router.navigate("/relay"));
+    // In place: the card opens in the radio, at the station it stands under.
+    fireEvent.click(screen.getByRole("button", { name: "Answer" }));
+    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
+    expect(await radio.findByRole("region", { name: /Approval from/ })).toHaveFocus();
+    expect(radio.getByRole("tab", { name: "Cards 2" })).toHaveAttribute("aria-selected", "true");
+    expect(router.state.location.pathname).toBe("/relay");
     fireEvent.click((await screen.findAllByRole("button", { name: /^Session/ }))[0]);
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/relay\/sessions\//));
   });
