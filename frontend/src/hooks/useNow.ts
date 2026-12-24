@@ -29,6 +29,9 @@ const sharedListeners = new Set<() => void>();
 function subscribeSharedNow(listener: () => void): () => void {
   sharedListeners.add(listener);
   if (sharedTimer === null) {
+    // Nobody ticked the clock while it had no subscriber, so it holds the time
+    // the last one left. React re-reads the snapshot right after subscribing.
+    sharedNow = Date.now();
     sharedTimer = setInterval(() => {
       sharedNow = Date.now();
       for (const l of sharedListeners) l();

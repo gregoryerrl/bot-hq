@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Navigate, Outlet, useLocation, useNavigate, useRoutes, type RouteObject } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
@@ -37,7 +37,10 @@ export function useBackToClassic() {
   return { back, error };
 }
 
-/** A hosted classic page sits on the classic background, as it would at home. */
+const SETTINGS_PATH = `${RELAY_BASE}/settings`;
+
+/** A hosted classic page sits on the classic background, as it would at home,
+ *  and gets the pane's height, as the classic shell's `main` gives it. */
 function Hosted() {
   return (
     <div className="rl-hosted bg-background text-on-surface">
@@ -56,10 +59,25 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   const [calm, setCalm] = useState(false);
   const [help, setHelp] = useState(false);
   const navigate = useNavigate();
-  const hosted = useLocation().pathname.startsWith(HOSTED_BASE);
+  const { pathname, search } = useLocation();
+  const hosted = pathname.startsWith(HOSTED_BASE);
   const backNow = useRef(back);
   backNow.current = back;
   useTickerFeed();
+
+  // Every page is drawn in the one scroller, so a new page starts at its top
+  // instead of where the last one was left.
+  const scroller = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (scroller.current) scroller.current.scrollTop = 0;
+  }, [pathname]);
+
+  // The top bar's Settings opens the tab last open there (`?tab=`).
+  const [settingsPath, setSettingsPath] = useState(SETTINGS_PATH);
+  useEffect(() => {
+    const tab = pathname === SETTINGS_PATH ? new URLSearchParams(search).get("tab") : null;
+    if (tab) setSettingsPath(`${SETTINGS_PATH}?tab=${encodeURIComponent(tab)}`);
+  }, [pathname, search]);
 
   // The keyboard map (`keys.ts`). Page-wide keys never decide a card: A/X and
   // 1–9 are the focused Queue card's own.
@@ -109,10 +127,11 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
         calm={calm}
         onCalm={() => setCalm((c) => !c)}
         onHelp={() => setHelp((h) => !h)}
-        onBack={() => void back()} backError={error} />
+        onBack={() => void back()} backError={error}
+        settingsPath={settingsPath} />
       <div className="rl-main">
         <main className="rl-center">
-          <div className="rl-scroll">{page}</div>
+          <div className="rl-scroll" ref={scroller}>{page}</div>
           <Ticker />
         </main>
         <aside className="rl-radio" aria-label="Project Drivers">

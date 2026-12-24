@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: pages open at their top and stay in place.** A page used to open wherever the last one was scrolled to; it now starts at its top. The Library, Sessions, Planner and Plugins pages fill the window and scroll inside it, so the Library's tabs and search box no longer leave the screen. The Queue's heading and its Open / Answered switch stay in sight above a long list. The landscape's clock and the "… ago" labels are right the moment you come back to a page. Settings opens at the tab you had open last.
+
 **Relay: a halted session with a Driver no longer counts as yours (#248).** A session that halted with no open card, and whose newest instruction came from an open Driver session, now reads "halted · its Driver's move": parked on the Desk, out of the landscape's count, and in a group of its own on the Agents page. An open card or approval is still yours wherever it is, and so is a halt in a session you directed last. While its Driver cannot be given a turn (paused, stopped by its provider's limit, not running, halted with nothing to wake it), the halt is yours again and says why.
 
 **Relay: a Driver that stopped with nothing to ask reads "at rest".** When a Driver session's turns ended by themselves — everyone passed a full lap, everyone voted done, or the round cap was reached — its station, its Standing pane and the Agents page say "At rest", and it is left out of "N Driver sessions need you". A halt the Driver declared itself, a fault bot-hq reports, and its open cards count as before.

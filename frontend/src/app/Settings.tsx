@@ -99,7 +99,7 @@ export function Settings({ rail = "classic" }: { rail?: "classic" | "relay" } = 
   // uses it — landing a first-run user on Roles when the offer card is on
   // Tool Gate would be a dead end). Unknown values fall back to the landing
   // tab.
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const requested = params.get("tab") as SettingsSubTab | null;
   const initial: SettingsSubTab =
     requested && SUBTABS.includes(requested) ? requested : "roles";
@@ -114,6 +114,8 @@ export function Settings({ rail = "classic" }: { rail?: "classic" | "relay" } = 
   const select = (t: SettingsSubTab) => {
     setTab(t);
     setVisited((v) => (v.has(t) ? v : new Set(v).add(t)));
+    // Relay's page keeps its tab in the address, so coming back lands on it.
+    if (rail === "relay") setParams({ tab: t }, { replace: true });
   };
   return (
     <div className="flex h-full flex-col bg-background">

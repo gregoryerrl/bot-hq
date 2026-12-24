@@ -69,7 +69,9 @@
 }
 .relay .rl-radio { background: var(--bg2); border-left: 1px solid var(--line); }
 .relay .rl-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; }
-.relay .rl-hosted { min-height: 100%; }
+/* A height, not a minimum: the hosted pages size themselves with `h-full`,
+   which resolves only against one, and scroll inside it. */
+.relay .rl-hosted { height: 100%; min-height: 0; }
 .relay .rl-icon { width: 17px; height: 17px; flex: none; }
 .relay .rl-sprite { width: 32px; height: 34px; flex: none; vertical-align: middle; }
 .relay [class*="rl-"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: 4px; }
@@ -274,7 +276,7 @@
 }
 
 /* ---- the queue ---- */
-.relay .rl-queue { display: flex; flex-direction: column; min-height: 100%; }
+.relay .rl-queue { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .relay .rl-inbar { display: flex; align-items: center; gap: 10px; padding: 17px 22px; background: var(--bg2); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .relay .rl-inbar h1 { font-size: 22px; letter-spacing: -0.75px; margin: 0 10px 0 0; font-weight: 700; }
 .relay .rl-inbar > span { font-size: 12px; color: var(--dim); margin-left: auto; }

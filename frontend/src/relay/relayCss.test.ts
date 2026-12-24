@@ -71,6 +71,14 @@ describe("relay.css", () => {
     expect(missing).toEqual([]);
   });
 
+  it("gives hosted pages and the Queue a height to scroll inside, not a minimum that grows with them", () => {
+    for (const selector of [".relay .rl-hosted", ".relay .rl-queue"]) {
+      const body = rules.find((r) => r.prelude === selector)?.body ?? "";
+      expect(body, selector).toMatch(/(?<!-)height: 100%/);
+      expect(body, selector).not.toMatch(/min-height: 100%/);
+    }
+  });
+
   it("maps every colour and type utility the task page's classic body uses in rl-skin", () => {
     // The files whose markup the task page draws inside `rl-skin`. A utility
     // added there without a mapping would draw in the classic palette (and a

@@ -17,7 +17,10 @@ export function TopBar({
   onHelp,
   onBack,
   backError,
+  settingsPath,
 }: {
+  /** Relay's Settings page, at the tab last open there. */
+  settingsPath: string;
   calm: boolean;
   onCalm: () => void;
   onHelp: () => void;
@@ -103,7 +106,7 @@ export function TopBar({
         className="rl-tool"
         aria-label="Settings"
         title="Settings"
-        onClick={() => navigate(`${RELAY_BASE}/settings`)}
+        onClick={() => navigate(settingsPath)}
       >
         <Icon name="tune" />
       </button>

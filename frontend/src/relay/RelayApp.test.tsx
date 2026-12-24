@@ -174,6 +174,31 @@ describe("Relay's Settings page", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Tool Gate" }));
     expect(screen.getByRole("tab", { name: "Tool Gate" })).toHaveAttribute("aria-selected", "true");
   });
+
+  it("keeps its tab in the address and opens it again from another page", async () => {
+    const router = renderRelay("/relay/settings");
+    fireEvent.click(await screen.findByRole("tab", { name: "Interface" }));
+    await waitFor(() => expect(router.state.location.search).toBe("?tab=interface"));
+    fireEvent.click(screen.getByRole("link", { name: /^Agents/ }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/agents"));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(await screen.findByRole("tab", { name: "Interface" })).toHaveAttribute("aria-selected", "true");
+  });
+});
+
+describe("the page scroller", () => {
+  it("starts a page at its top, and stays put when only the address's query changes", async () => {
+    const router = renderRelay();
+    await screen.findByRole("heading", { name: "No items blocked on you" });
+    const scroller = document.querySelector(".rl-center > .rl-scroll")!;
+    scroller.scrollTop = 300;
+    fireEvent.click(screen.getByRole("link", { name: /^Agents/ }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/agents"));
+    expect(scroller.scrollTop).toBe(0);
+    scroller.scrollTop = 120;
+    await act(() => router.navigate("/relay/agents?radio=s-none"));
+    expect(scroller.scrollTop).toBe(120);
+  });
 });
 
 describe("the keyboard", () => {
