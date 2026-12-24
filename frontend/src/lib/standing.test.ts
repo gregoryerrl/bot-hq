@@ -6,11 +6,11 @@ import {
   docsWords,
   haltStanding,
   haltWords,
+  hostedTile,
   standingWords,
   usersMove,
   waitingOf,
   waitingWords,
-  withoutDriversHalt,
 } from "./standing";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
@@ -85,13 +85,21 @@ describe("whose move a session is", () => {
 describe("the hosted tile's needs", () => {
   it("lose a halt that is not the user's, said apart, and keep everything else as it is", () => {
     const driven = needs(halt({ driver: DRIVER }));
-    expect(withoutDriversHalt(driven, false, NOW)).toEqual({ needs: { ...driven, halt: null }, quiet: "halted · its Driver's move" });
-    expect(withoutDriversHalt(needs(halt({ at_rest: true })), true, NOW).quiet).toBe("at rest");
+    expect(hostedTile(driven, false, "awaiting_user", NOW)).toEqual({ needs: { ...driven, halt: null }, quiet: "halted · its Driver's move" });
+    expect(hostedTile(needs(halt({ at_rest: true })), true, undefined, NOW).quiet).toBe("at rest");
     // A card beside it is what the tile says.
-    expect(withoutDriversHalt(needs(halt({ driver: DRIVER }), 1), false, NOW)).toMatchObject({ needs: { questions: 1, halt: null }, quiet: null });
+    expect(hostedTile(needs(halt({ driver: DRIVER }), 1), false, "paused", NOW)).toMatchObject({ needs: { questions: 1, halt: null }, quiet: null });
     const mine = needs(halt());
-    expect(withoutDriversHalt(mine, false, NOW)).toEqual({ needs: mine, quiet: null });
-    expect(withoutDriversHalt(undefined, false, NOW)).toEqual({ needs: undefined, quiet: null });
+    expect(hostedTile(mine, false, "awaiting_user", NOW)).toEqual({ needs: mine, quiet: null });
+    expect(hostedTile(undefined, false, undefined, NOW)).toEqual({ needs: undefined, quiet: null });
+  });
+
+  it("say a turn at work and a Pause while nothing waits on the user", () => {
+    expect(hostedTile(undefined, false, "busy", NOW).quiet).toBe("working");
+    expect(hostedTile(undefined, false, "idle", NOW).quiet).toBeNull();
+    expect(hostedTile(undefined, false, "paused", NOW).quiet).toBe("paused");
+    expect(hostedTile(needs(halt({ driver: DRIVER })), false, "paused", NOW).quiet).toBe("paused");
+    expect(hostedTile(needs(halt()), false, "paused", NOW).quiet).toBeNull();
   });
 });
 

@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a tile on the Sessions page says what its session does.** A paused session read like one with nothing to do. It now says "paused", and one with a turn at work says "working".
+
 **The sessions' tiles show the newest line as plain text.** It carried Markdown's asterisks and stopped after one line; it has two now, in both interfaces.
 
 **Relay: the latest-event line says first what happened.** The line under the Desk began with the session's title, and a long title cut off the event. The event now stands first, and a planner event names its project.

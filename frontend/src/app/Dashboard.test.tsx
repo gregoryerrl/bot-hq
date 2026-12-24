@@ -13,6 +13,7 @@ import {
 } from "./Dashboard";
 import { invoke } from "@tauri-apps/api/core";
 import { HostedInRelay } from "../hooks/useHostedInRelay";
+import { useActivityStore } from "../stores/activity";
 import type { AccountMark, ClaudeOverrides, ModelView, RoleView } from "../lib/bindings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -1194,6 +1195,14 @@ describe("Dashboard tiles — drag to SWAP (ideas.md 2026-08-24, tray c38a216b)"
     expect(tile("s-1").queryByTestId("needs-you")).toBeNull();
     expect(tile("s-2").queryByTestId("needs-you")).toBeNull();
     expect(tile("s-3").getByTestId("needs-you")).toHaveTextContent("halted — your move");
+    // A Pause and a turn at work have their word too.
+    act(() => {
+      useActivityStore.getState().setActivity("s-1", "paused", {});
+      useActivityStore.getState().setActivity("s-3", "paused", {});
+    });
+    expect(tile("s-1").getByTestId("quiet-halt")).toHaveTextContent("paused");
+    expect(tile("s-3").queryByTestId("quiet-halt")).toBeNull();
+    act(() => useActivityStore.setState(useActivityStore.getInitialState()));
   });
 
   it("the classic window's cards keep their own words for the same halts", async () => {

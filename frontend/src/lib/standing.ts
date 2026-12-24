@@ -10,6 +10,7 @@
  */
 import { needsYou, needsYouParts, wakesLabel, yourMoveWords, type NeedsYou } from "./attention";
 import { driverMoves } from "./heldBy";
+import type { SessionActivity } from "../stores/activity";
 
 /**
  * What a session's halt asks, and of whom:
@@ -71,18 +72,24 @@ export function standingWords(n: NeedsYou | undefined, isDriver: boolean, now: n
   return [...cards, ...(halt ? [halt] : [])].join(" · ");
 }
 
-/** A session's needs as the classic tile takes them, with a halt that is not
- *  the user's move taken out and said apart (`quiet`): what the hosted
- *  Sessions page draws inside Relay. */
-export function withoutDriversHalt(
+/** A session's needs as the classic tile takes them, and what it does while
+ *  nothing waits on the user (`quiet`): a Pause, a halt that is not the user's
+ *  move (taken out of the needs), or a turn at work. What the hosted Sessions
+ *  page draws inside Relay. `activity` is undefined while none was heard. */
+export function hostedTile(
   n: NeedsYou | undefined,
   isDriver: boolean,
+  activity: SessionActivity | undefined,
   now: number,
 ): { needs: NeedsYou | undefined; quiet: string | null } {
   const standing = haltStanding(n, isDriver);
-  if (standing !== "driver" && standing !== "resting") return { needs: n, quiet: null };
-  const needs = { ...n!, halt: null };
-  return { needs, quiet: needsYou(needs) ? null : haltWords(n, isDriver, now) };
+  const theirs = standing === "driver" || standing === "resting";
+  const needs = theirs ? { ...n!, halt: null } : n;
+  if (needsYou(needs)) return { needs, quiet: null };
+  if (activity === "paused") return { needs, quiet: "paused" };
+  if (theirs) return { needs, quiet: haltWords(n, isDriver, now) };
+  // A hold and a wake time are drawn by the tile from the needs themselves.
+  return { needs, quiet: standing === "none" && activity === "busy" ? "working" : null };
 }
 
 /** What waits on the user, counted by what it takes: cards to answer, sessions

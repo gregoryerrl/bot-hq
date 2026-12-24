@@ -11,7 +11,7 @@ import { useSearchParams } from "react-router-dom";
 import { useTauriQuery, useTauriMutation, errorMessage } from "../hooks/useInvoke";
 import { SessionTile } from "../components/SessionTile";
 import { needsYouBySession, type NeedsYou } from "../lib/attention";
-import { withoutDriversHalt } from "../lib/standing";
+import { hostedTile } from "../lib/standing";
 import { useRelayDrivers } from "../hooks/useHostedInRelay";
 import { useNow } from "../hooks/useNow";
 import { useSessionHalts } from "../hooks/useSessionHalts";
@@ -48,6 +48,7 @@ import {
   useParticipantLabels,
 } from "../lib/participants";
 import { fieldClass } from "../components/ui/field";
+import { useActivityStore } from "../stores/activity";
 
 /**
  * How many participants this dialog offers to add: **4** (CLAUDE.md: "dialog
@@ -440,6 +441,8 @@ export function Dashboard({
   // Hosted inside Relay, a halt that is a Driver's move is not called the
   // user's, as on every other Relay page; null in the classic UI.
   const relayDrivers = useRelayDrivers();
+  // What each session does, for the same tiles; the classic UI follows nothing.
+  const activity = useActivityStore((s) => (relayDrivers ? s.bySession : null));
 
   const [creating, setCreating] = useState(dialogOnly !== undefined);
   // Inline create-session error so a rejected mutation doesn't leave the dialog
@@ -1322,7 +1325,7 @@ export function Dashboard({
               <SessionTileLoader
                 session={s}
                 {...(relayDrivers
-                  ? withoutDriversHalt(needsBySession[s.id], relayDrivers.has(s.id), now)
+                  ? hostedTile(needsBySession[s.id], relayDrivers.has(s.id), activity?.[s.id], now)
                   : { needs: needsBySession[s.id] })}
               />
             </div>
