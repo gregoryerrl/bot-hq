@@ -1284,8 +1284,9 @@ export function pushWords(push: LibraryPushView | null): Note & { at: string | n
 }
 
 /** A project's tasks in numbers. `alive` counts sessions last seen with a
- *  process, which is what the project's limit is on; `running`, every run not
- *  yet over, also counts the finished tasks whose session only sleeps. */
+ *  process, an idle one of a finished task too, which takes no place under the
+ *  project's limit; `running`, every run not yet over, also counts the
+ *  finished tasks whose session only sleeps. */
 export function projectCounts(project: NativeProjectView): string {
   const archived = project.archived > 0 ? ` (${project.archived} archived)` : "";
   const alive = project.alive === 0 ? "no session" : plural(project.alive, "session", "sessions");

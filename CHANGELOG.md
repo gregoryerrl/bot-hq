@@ -17,7 +17,7 @@ and in `docs/rebuild-archive/`.
 
 **The sessions' tiles show the newest line as plain text.** It carried Markdown's asterisks and stopped after one line; it has two now, in both interfaces.
 
-**The planner no longer says "running" of a task without a session.** The Projects page counted the tasks marked in progress. It now counts the sessions seen running, beside how many may run at a time.
+**The planner says how many sessions run.** The Projects page said of finished tasks too that they had "a session that is not over". It now says how many sessions were seen running, beside how many tasks may run at a time.
 
 **Settings: texts and fields put right, in both interfaces.** Texts named a gear panel and a dashboard that Relay does not have, and spoke of Claude Code where Codex takes part too. Dates are short, with the whole time on hover. A role's participation mode and its MCP choices can be read whole. The New session dialog claims no effort level before a role is picked.
 
