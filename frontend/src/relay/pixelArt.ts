@@ -171,7 +171,7 @@ export function valleyShapes(): Shape[] {
 
 /** How many sprite shells and project colours the palette carries. */
 export const SPRITE_SHELLS = 3;
-export const PROJECT_TONES = 4;
+export const PROJECT_TONES = 10;
 
 const SPRITE_BODY = [
   ".......xx.......",

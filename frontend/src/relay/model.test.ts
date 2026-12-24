@@ -10,6 +10,7 @@ const sess = (id: string, title: string, extra: Partial<{ last_message: string; 
   title,
   last_message: extra.last_message ?? null,
   last_author: extra.last_author ?? null,
+  created_at: "2026-12-21T10:00:00Z",
 });
 type TaskOver = Partial<Omit<TaskView, "run">> & { run?: Partial<NonNullable<TaskView["run"]>> | null };
 const task = (number: number, title: string, over: TaskOver = {}) =>

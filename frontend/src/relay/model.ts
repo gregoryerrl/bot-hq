@@ -15,6 +15,7 @@ import { yourMoveWords, type NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
 import { askingWords, hasSession, sightWords, tasksByStatus, type TaskGroup } from "../lib/nativeTasks";
 import { haltStanding, openCards, standingWords, usersMove } from "../lib/standing";
+import { parseUtcMs } from "../lib/time";
 import { plainLine } from "./plainLine";
 
 /** Whose move an item is. */
@@ -63,6 +64,8 @@ export type Member =
       /** Its open cards (gates, close cards, questions, requests). */
       cards: number;
       halted: boolean;
+      /** When it was opened (`sessions.created_at`). */
+      openedAt: string;
     }
   | {
       kind: "task";
@@ -92,13 +95,13 @@ export interface WorkItem {
  *  wherever it is, or a halt that is theirs), then a Pause, then a halt that
  *  is its Driver's or wakes by itself, then its latest line. */
 export function sessionMember(
-  s: Pick<SessionInfo, "id" | "title" | "last_message">,
+  s: Pick<SessionInfo, "id" | "title" | "last_message" | "created_at">,
   project: string | null | undefined,
   needs: NeedsYou | undefined,
   paused: boolean,
   now: number,
 ): Member {
-  const base = { kind: "session" as const, id: s.id, title: s.title, project };
+  const base = { kind: "session" as const, id: s.id, title: s.title, project, openedAt: s.created_at };
   const cards = openCards(needs);
   // A Driver's session is a station, never a Desk item.
   const standing = haltStanding(needs, false);
@@ -205,6 +208,14 @@ export function workItems(members: Member[]): WorkItem[] {
     .map((item, order) => ({ item, order }))
     .sort((a, b) => MOVE_RANK[a.item.move] - MOVE_RANK[b.item.move] || a.order - b.order)
     .map(({ item }) => item);
+}
+
+/** An item's sessions by number, oldest first, when it has more than one: two
+ *  links that both read "Session" cannot be told apart. */
+export function sessionNumbers(members: Member[]): Map<string, number> {
+  const sessions = members.filter((m) => m.kind === "session");
+  if (sessions.length < 2) return new Map();
+  return new Map([...sessions].sort((a, b) => parseUtcMs(a.openedAt) - parseUtcMs(b.openedAt)).map((m, i) => [m.id, i + 1]));
 }
 
 /** The Desk's filter: everything, the user's move, or one project. */

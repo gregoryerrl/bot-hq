@@ -1,8 +1,9 @@
 import type { CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
 import { cn } from "../lib/cn";
+import { formatShort } from "../lib/time";
 import { cardLine, type Card } from "./cards";
-import { MOVE_LABEL, refLabel, type Member, type WorkItem } from "./model";
+import { MOVE_LABEL, refLabel, sessionNumbers, type Member, type WorkItem } from "./model";
 import { Icon } from "./Pixels";
 import { RELAY_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
 
@@ -11,10 +12,14 @@ export function memberPath(m: Member): string {
   return m.kind === "session" ? relaySessionPath(m.id) : relayTaskPath(m.project, m.id);
 }
 
-const memberName = (m: Member) =>
+/** `n`: its number among the item's sessions, when there is more than one. */
+const memberName = (m: Member, n?: number) =>
   m.kind === "session"
-    ? `Session${m.halted ? " · halted" : ""}`
+    ? `Session${n ? ` ${n}` : ""}${m.halted ? " · halted" : ""}`
     : `Task ${m.number}${m.held ? " · held" : ""}`;
+
+const memberHint = (m: Member, n?: number) =>
+  `${m.title} — ${m.reason}${m.kind === "session" && n ? ` (opened ${formatShort(m.openedAt)})` : ""}`;
 
 /** One work item on the Desk. `tone` is its project's colour; `firstCard` the
  *  first card it has in the queue. */
@@ -22,6 +27,7 @@ export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; 
   const navigate = useNavigate();
   // What is needed: the card's question before the count of cards.
   const line = firstCard ? cardLine(firstCard) : item.reason;
+  const numbers = sessionNumbers(item.members);
   // The member the item's move comes from opens first.
   const lead = item.members.find((m) => m.move === item.move) ?? item.members[0];
   return (
@@ -57,11 +63,11 @@ export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; 
             key={m.kind === "session" ? m.id : `${m.project}:${m.number}`}
             type="button"
             className="rl-ajump"
-            title={`${m.title} — ${m.reason}`}
+            title={memberHint(m, m.kind === "session" ? numbers.get(m.id) : undefined)}
             onClick={() => navigate(memberPath(m))}
           >
             <i className={`rl-dot-${m.move}`} />
-            {memberName(m)}
+            {memberName(m, m.kind === "session" ? numbers.get(m.id) : undefined)}
           </button>
         ))}
         {item.move === "yours" &&
