@@ -732,7 +732,7 @@
 .relay .rl-skin span.break-words.font-code-sm,
 .relay .rl-skin li.break-words.font-code-sm,
 .relay .rl-skin .max-w-prose.font-code-sm,
-.relay .rl-skin .font-code-sm.text-muted,
+.relay .rl-skin .font-code-sm.text-muted:not(code),
 .relay .rl-skin .font-code-sm.text-warning,
 .relay .rl-skin button.font-code-sm,
 .relay .rl-skin button .font-code-sm,
