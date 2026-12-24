@@ -141,6 +141,44 @@ describe("Relay's task page", () => {
     expect(within(head).getByText("Archived")).toBeInTheDocument();
   });
 
+  it("puts the session, the status and the file before the terminal and the messages", async () => {
+    renderTask();
+    const session = await screen.findByRole("heading", { name: "Session" });
+    const status = screen.getByRole("region", { name: "The task's status" });
+    const file = screen.getByRole("heading", { name: "The task's file" });
+    const terminal = screen.getByRole("heading", { name: "Terminal" });
+    const messages = screen.getByRole("heading", { name: /messages/i });
+    const follows = (a: Element, b: Element) =>
+      expect(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    follows(session, status);
+    follows(status, file);
+    follows(file, terminal);
+    follows(terminal, messages);
+  });
+
+  it("keeps the status buttons in one row, with their help on hover", async () => {
+    current = task({ status: "done", run: { ...run, sight: "gone" } });
+    renderTask();
+    const status = await screen.findByRole("region", { name: "The task's status" });
+    const archive = within(status).getByRole("button", { name: "Archive" });
+    expect(archive.parentElement).toBe(within(status).getByRole("button", { name: "Drop" }).parentElement);
+    expect(archive).toHaveAttribute("title", expect.stringMatching(/^Archiving only puts a done task away/));
+    expect(within(status).getByRole("button", { name: "Drop" })).toHaveAttribute(
+      "title",
+      expect.stringMatching(/^A status is somebody's word/),
+    );
+    expect(screen.queryByText(/^A status is somebody's word/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Archiving only puts/)).not.toBeInTheDocument();
+  });
+
+  it("draws what the session last said as Markdown", async () => {
+    current = task({ run: { ...run, last_line: "**Done.** Next:\n\n- read the report" } });
+    renderTask();
+    const said = await screen.findByTestId("last-said");
+    expect(within(said).getByText("Done.").tagName).toBe("STRONG");
+    expect(within(said).getByRole("listitem")).toHaveTextContent("read the report");
+  });
+
   it("acts through the classic page's own controls and commands", async () => {
     renderTask();
     fireEvent.click(await screen.findByRole("button", { name: "Hold" }));

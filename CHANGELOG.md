@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a task's page starts with its result, and Models shows whole ids.** A planner task now shows what its session last said first, drawn as formatted text, then the status buttons in one row (hold the pointer over one for its help) and the brief; the terminal, the messages and the history come after. In Settings, a model's id is written whole with its account under it, Delete is no longer the loudest button of a row, and the Tool Gate page has its title.
+
 **Relay: lists that line up, and your answers apart from the Drivers'.** The rows of Agents and Records stand in columns, and each session's row names its project. Records says in a line what "Archived" means beside "closed". In the Queue, Answered can show only what you answered, or only what a Driver answered.
 
 **Relay: a session's page gives its room to the chat and the documents.** Its head took almost a third of the page; it is two lines now, with Pause and Close among the other buttons. The documents name their phases in full instead of I, P, A and V, and the others are in one menu, with those meant for you first. "2 advisories open" is a link that shows what the findings say. With a dialog open, a letter key no longer moves the page behind it.

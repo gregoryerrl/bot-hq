@@ -35,8 +35,12 @@ const rowGridClass =
  * Rendered as a list; create/edit go through ModelDialog. The row is only
  * upserted when the dialog confirms, so cancelling "Add model" leaves no
  * ghost "New model" entry behind (the old card grid pre-created one).
+ *
+ * `wholeIds` (Relay's Settings) writes the whole model id with its account
+ * under it, where a narrow page left a few letters of it, and draws Delete as
+ * the quietest of a row's buttons instead of the loudest.
  */
-export function ModelsPanel() {
+export function ModelsPanel({ wholeIds = false }: { wholeIds?: boolean } = {}) {
   const { data: models = [], refetch, isLoading } =
     useTauriQuery<ModelView[]>("list_models");
   const del = useTauriMutation<void, { id: string }>("delete_model");
@@ -178,10 +182,13 @@ export function ModelsPanel() {
                     )}
                   </span>
                   <span
-                    className="flex min-w-0 items-center gap-1.5 font-code-sm text-code-sm text-on-surface-variant"
+                    className={cn(
+                      "flex min-w-0 font-code-sm text-code-sm text-on-surface-variant",
+                      wholeIds ? "flex-col items-start gap-1" : "items-center gap-1.5",
+                    )}
                     title={m.model_name}
                   >
-                    <span className="truncate">{m.model_name || "—"}</span>
+                    <span className={wholeIds ? "break-all" : "truncate"}>{m.model_name || "—"}</span>
                     {m.claude_config_dir && !m.auth_token && !m.base_url && (
                       <span
                         data-testid="model-account"
@@ -211,7 +218,7 @@ export function ModelsPanel() {
                       Edit
                     </Button>
                     <Button
-                      variant="danger"
+                      variant={wholeIds ? "ghost" : "danger"}
                       size="sm"
                       disabled={del.isPending}
                       onClick={() => {

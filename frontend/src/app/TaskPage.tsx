@@ -141,7 +141,10 @@ type Asking =
  * waits for is answered to a page that is gone, and changes nothing here.
  */
 /** What another frame draws in place of the page's own header (Relay's task
- *  page): the task as read, or null before it is; and its project. */
+ *  page): the task as read, or null before it is; and its project. Such a
+ *  frame has the page put content first: the session with what it last said,
+ *  the status buttons in one row (their help on hover), then the task's file,
+ *  before the terminal and the messages; and the scrollbar at the frame's edge. */
 export type TaskPageHeader = (row: TaskView | null, project: string) => ReactNode;
 
 export function TaskPage({ header }: { header?: TaskPageHeader } = {}) {
@@ -402,8 +405,101 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
   const liveDetail = live ? (detail?.runs.find((one) => one.run.id === live.id) ?? null) : null;
   const earlier = detail?.runs.filter((one) => one.run.id !== live?.id) ?? [];
 
-  return (
-    <div className="mx-auto h-full max-w-4xl overflow-y-auto overflow-x-hidden px-6 py-6">
+  const contentFirst = header !== undefined;
+  const statusHelp = "A status is somebody's word about the task. It starts and stops nothing: a session that runs keeps running.";
+  const archiveHelp =
+    "Archiving only puts a done task away from the planner's list: its session, terminal and worktree stay as they are. Marking it anything but done takes it out of the archive.";
+  const archiving = row && (
+    <>
+      {canArchive(row) && (
+        <Button size="sm" disabled={busy} title={contentFirst ? archiveHelp : undefined} onClick={() => void shelve(false)}>
+          Archive
+        </Button>
+      )}
+      {row.archived_at && (
+        <>
+          <span className="font-code-sm text-code-sm text-on-surface-variant">
+            Archived <RelativeTime iso={row.archived_at} fallback="at a time that cannot be read" /> by {archivedBy(row)}.
+          </span>
+          <Button size="sm" disabled={busy} title={contentFirst ? archiveHelp : undefined} onClick={() => void shelve(true)}>
+            Restore
+          </Button>
+        </>
+      )}
+    </>
+  );
+  const status = row && (
+    <section className="mb-6" aria-label="The task's status">
+      <div className="flex flex-wrap items-center gap-2">
+        {row.trust_failure && actions.includes("start") && <CheckoutTrust key={row.trust_failure} project={itsProject} task={task} failure={row.trust_failure} busy={busy} retry={()=>void run("Start", () => invoke<TaskStartedView>("native_task_start", { task, failure:row.trust_failure }), describeStarted)} />}
+        {!row.trust_failure && actions.includes("start") && (
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={busy}
+            title={START_WORDS}
+            onClick={() => void run("Start", () => invoke<TaskStartedView>("native_task_start", { task }), describeStarted)}
+          >
+            Start its session
+          </Button>
+        )}
+        {actions.includes("cancel_start") && row.start_request && (
+          <Button
+            size="sm"
+            tone="warning"
+            disabled={busy}
+            onClick={() => {
+              const request = row.start_request!.id;
+              void run("Cancel the waiting start", () => invoke<StartCancelView>("native_start_request_cancel", { project: itsProject, request }), describeStartCancel);
+            }}
+          >
+            Cancel the waiting start
+          </Button>
+        )}
+        {marksFor(row).map((to) => (
+          <Button
+            key={to}
+            size="sm"
+            disabled={busy}
+            title={contentFirst ? statusHelp : undefined}
+            onClick={() => void run("Mark", () => invoke<MarkedView>("native_task_set_status", { task, status: to }), describeMarked)}
+          >
+            {MARK_LABEL[to] ?? to}
+          </Button>
+        ))}
+        {contentFirst && archiving}
+      </div>
+      {!contentFirst && <p className="mt-1 font-code-sm text-code-sm text-muted">{statusHelp}</p>}
+      {idea && <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">{idea}</p>}
+      {!contentFirst && <div className="mt-2 flex flex-wrap items-center gap-2">{archiving}</div>}
+      {!contentFirst && (canArchive(row) || row.archived_at) && (
+        <p className="mt-1 font-code-sm text-code-sm text-muted">{archiveHelp}</p>
+      )}
+      <NoteLines notes={startRequestNotes(row.start_request)} className="mt-1" />
+    </section>
+  );
+  const file = row && page && (
+    <section className="mb-6" aria-label="The task's file">
+      <h3 className="mb-2 font-headline-md text-headline-md">The task's file</h3>
+      <p className="mb-2 break-words font-code-sm text-code-sm text-muted">
+        {row.file_path} · read from the library just now. A session is started from the file as it is at that moment.
+      </p>
+      {page.file_problem && <p className="break-words font-body-md text-body-md text-error">{page.file_problem}</p>}
+      {page.file && (
+        <div className="space-y-3">
+          {page.file.source && (
+            <p className="break-words font-code-sm text-code-sm text-on-surface-variant">From: {page.file.source}</p>
+          )}
+          <FilePart heading="Brief" body={page.file.brief} empty="It has no brief yet: a session cannot be started with nothing to do." />
+          <FilePart heading="Decisions" body={page.file.decisions} empty="None is noted." />
+          <FilePart heading="Log" body={page.file.log} empty="Nothing is noted yet." />
+        </div>
+      )}
+    </section>
+  );
+
+  const body = (
+    <>
       {header ? (
         header(row, itsProject)
       ) : (
@@ -478,73 +574,7 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
         <>
           {row.problem && <p className="mb-4 break-words font-body-md text-body-md text-error">{row.problem}</p>}
 
-          <section className="mb-6" aria-label="The task's status">
-            <div className="flex flex-wrap items-center gap-2">
-              {row.trust_failure && actions.includes("start") && <CheckoutTrust key={row.trust_failure} project={itsProject} task={task} failure={row.trust_failure} busy={busy} retry={()=>void run("Start", () => invoke<TaskStartedView>("native_task_start", { task, failure:row.trust_failure }), describeStarted)} />}
-              {!row.trust_failure && actions.includes("start") && (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  disabled={busy}
-                  title={START_WORDS}
-                  onClick={() => void run("Start", () => invoke<TaskStartedView>("native_task_start", { task }), describeStarted)}
-                >
-                  Start its session
-                </Button>
-              )}
-              {actions.includes("cancel_start") && row.start_request && (
-                <Button
-                  size="sm"
-                  tone="warning"
-                  disabled={busy}
-                  onClick={() => {
-                    const request = row.start_request!.id;
-                    void run("Cancel the waiting start", () => invoke<StartCancelView>("native_start_request_cancel", { project: itsProject, request }), describeStartCancel);
-                  }}
-                >
-                  Cancel the waiting start
-                </Button>
-              )}
-              {marksFor(row).map((status) => (
-                <Button
-                  key={status}
-                  size="sm"
-                  disabled={busy}
-                  onClick={() => void run("Mark", () => invoke<MarkedView>("native_task_set_status", { task, status }), describeMarked)}
-                >
-                  {MARK_LABEL[status] ?? status}
-                </Button>
-              ))}
-            </div>
-            <p className="mt-1 font-code-sm text-code-sm text-muted">
-              A status is somebody's word about the task. It starts and stops nothing: a session that runs keeps running.
-            </p>
-            {idea && <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">{idea}</p>}
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              {canArchive(row) && (
-                <Button size="sm" disabled={busy} onClick={() => void shelve(false)}>
-                  Archive
-                </Button>
-              )}
-              {row.archived_at && (
-                <>
-                  <span className="font-code-sm text-code-sm text-on-surface-variant">
-                    Archived <RelativeTime iso={row.archived_at} fallback="at a time that cannot be read" /> by {archivedBy(row)}.
-                  </span>
-                  <Button size="sm" disabled={busy} onClick={() => void shelve(true)}>
-                    Restore
-                  </Button>
-                </>
-              )}
-            </div>
-            {(canArchive(row) || row.archived_at) && (
-              <p className="mt-1 font-code-sm text-code-sm text-muted">
-                Archiving only puts a done task away from the planner's list: its session, terminal and worktree stay as they
-                are. Marking it anything but done takes it out of the archive.
-              </p>
-            )}
-            <NoteLines notes={startRequestNotes(row.start_request)} className="mt-1" />
-          </section>
+          {!contentFirst && status}
 
           <section className="mb-6" aria-label="The task's session">
             <h3 className="mb-2 font-headline-md text-headline-md">Session</h3>
@@ -579,9 +609,14 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
                 {live.waiting_for && live.sight !== "waiting" && (
                   <p className="mt-1 font-code-sm text-code-sm text-on-surface-variant">{live.waiting_for}</p>
                 )}
-                {live.last_line && (
-                  <p className="mt-1 whitespace-pre-wrap break-words font-code-sm text-code-sm text-on-surface">{live.last_line}</p>
-                )}
+                {live.last_line &&
+                  (contentFirst ? (
+                    <div className="mt-2" data-testid="last-said">
+                      <Markdown>{live.last_line}</Markdown>
+                    </div>
+                  ) : (
+                    <p className="mt-1 whitespace-pre-wrap break-words font-code-sm text-code-sm text-on-surface">{live.last_line}</p>
+                  ))}
                 {askingWords(live.asking).map((one, i) => (
                   <p key={i} className="mt-1 break-words font-body-md text-body-md text-warning">
                     It asks: {one.question}
@@ -670,6 +705,9 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
               </p>
             )}
           </section>
+
+          {contentFirst && status}
+          {contentFirst && file}
 
           {live && live.session !== null && (
             <section className="mb-6" aria-label="The session's terminal">
@@ -783,23 +821,7 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
             ))}
           </section>
 
-          <section className="mb-6" aria-label="The task's file">
-            <h3 className="mb-2 font-headline-md text-headline-md">The task's file</h3>
-            <p className="mb-2 break-words font-code-sm text-code-sm text-muted">
-              {row.file_path} · read from the library just now. A session is started from the file as it is at that moment.
-            </p>
-            {page.file_problem && <p className="break-words font-body-md text-body-md text-error">{page.file_problem}</p>}
-            {page.file && (
-              <div className="space-y-3">
-                {page.file.source && (
-                  <p className="break-words font-code-sm text-code-sm text-on-surface-variant">From: {page.file.source}</p>
-                )}
-                <FilePart heading="Brief" body={page.file.brief} empty="It has no brief yet: a session cannot be started with nothing to do." />
-                <FilePart heading="Decisions" body={page.file.decisions} empty="None is noted." />
-                <FilePart heading="Log" body={page.file.log} empty="Nothing is noted yet." />
-              </div>
-            )}
-          </section>
+          {!contentFirst && file}
 
           <ArchiveHistory events={detail.archive} />
           <StartRequests requests={detail.start_requests} />
@@ -839,7 +861,14 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
         onConfirm={confirmed}
         onCancel={() => setAsking(null)}
       />
+    </>
+  );
+  return contentFirst ? (
+    <div className="h-full overflow-y-auto overflow-x-hidden">
+      <div className="mx-auto max-w-4xl px-6 py-6">{body}</div>
     </div>
+  ) : (
+    <div className="mx-auto h-full max-w-4xl overflow-y-auto overflow-x-hidden px-6 py-6">{body}</div>
   );
 }
 

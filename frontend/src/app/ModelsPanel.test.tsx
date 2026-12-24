@@ -76,11 +76,11 @@ function mockBackend(
 
 /** `retry` defaults to off here; pass the app's own default (`Providers.tsx`:
  *  1) where a query's own retry setting is what is under test. */
-function renderPanel(retry: number | false = false) {
+function renderPanel(retry: number | false = false, wholeIds?: boolean) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry } } });
   return render(
     <QueryClientProvider client={qc}>
-      <ModelsPanel />
+      <ModelsPanel wholeIds={wholeIds} />
     </QueryClientProvider>,
   );
 }
@@ -152,6 +152,19 @@ describe("Settings → Models — a model row's Claude config dir (0090)", () =>
     expect(chips).toHaveLength(1);
     expect(chips[0]).toHaveTextContent(".claude-acct-2");
     expect(chips[0]).toHaveAttribute("title", "Claude config dir: /Users/me/.claude-acct-2");
+  });
+
+  it("cuts a long model id short on the classic page and writes it whole for Relay", async () => {
+    mockBackend([{ ...OPUS, claude_config_dir: "/Users/me/.claude-acct-2" }]);
+    const { unmount } = renderPanel();
+    expect(await screen.findByText(OPUS.model_name)).toHaveClass("truncate");
+    unmount();
+    renderPanel(false, true);
+    const id = await screen.findByText(OPUS.model_name);
+    expect(id).not.toHaveClass("truncate");
+    expect(id).toHaveClass("break-all");
+    // The account stands under the id instead of taking its room.
+    expect(screen.getByTestId("model-account").parentElement).toHaveClass("flex-col");
   });
 
   it("the dialog's dir field shows the backend's setup commands for the dir typed, and sends the dir on save", async () => {

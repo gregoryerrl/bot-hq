@@ -35,12 +35,12 @@ function mockBackend(settings: Record<string, string | null> = {}) {
   });
 }
 
-function renderSettings(entry = "/") {
+function renderSettings(entry = "/", rail?: "classic" | "relay") {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={[entry]}>
-        <Settings />
+        <Settings rail={rail} />
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -189,6 +189,17 @@ describe("Settings", () => {
     );
     await openPolicy();
     expect(screen.getAllByRole("radio", { name: /^Relay/ })).toHaveLength(1);
+  });
+
+  it("heads the Tool Gate page with its name in Relay only", async () => {
+    mockBackend();
+    const { unmount } = renderSettings("/?tab=toolgate");
+    expect((await screen.findByRole("heading", { name: "Gated Bash Keywords" })).closest("section")).toHaveClass("mt-10");
+    expect(screen.queryByRole("heading", { name: "Tool Gate" })).not.toBeInTheDocument();
+    unmount();
+    renderSettings("/?tab=toolgate", "relay");
+    expect(await screen.findByRole("heading", { name: "Tool Gate" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Gated Bash Keywords" }).closest("section")).not.toHaveClass("mt-10");
   });
 
   it("opens the Interface tab from ?tab=interface", async () => {

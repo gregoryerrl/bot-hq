@@ -165,7 +165,7 @@ export function Settings({ rail = "classic" }: { rail?: "classic" | "relay" } = 
           role="tabpanel"
           className={cn("h-full", tab !== "models" && "hidden")}
         >
-          {visited.has("models") && <ModelsPanel />}
+          {visited.has("models") && <ModelsPanel wholeIds={rail === "relay"} />}
         </div>
         <div
           id="settings-tab-claude"
@@ -179,7 +179,7 @@ export function Settings({ rail = "classic" }: { rail?: "classic" | "relay" } = 
           role="tabpanel"
           className={cn("h-full", tab !== "toolgate" && "hidden")}
         >
-          {visited.has("toolgate") && <ToolGatePanel />}
+          {visited.has("toolgate") && <ToolGatePanel titled={rail === "relay"} />}
         </div>
         <div
           id="settings-tab-policy"
@@ -245,11 +245,14 @@ function InterfacePanel() {
   );
 }
 
-function ToolGatePanel() {
+/** `titled` (Relay's Settings) heads the page with its name, as the other
+ *  panels are, and closes the gap the classic page keeps for the offer card. */
+function ToolGatePanel({ titled }: { titled: boolean }) {
   return (
     <SettingsPage>
+      {titled && <h2 className="mb-6 font-headline-lg text-headline-lg text-on-surface">Tool Gate</h2>}
       <PresetOfferCard kind="gates" />
-      <ToolGateSection />
+      <ToolGateSection className={titled ? undefined : "mt-10 border-t border-outline-variant/30 pt-6"} />
     </SettingsPage>
   );
 }
@@ -608,7 +611,7 @@ function UpdatesPanel() {
 // Tool Gate — global gated-Bash keywords
 // ============================================================================
 
-function ToolGateSection() {
+function ToolGateSection({ className }: { className?: string }) {
   const { data: keywords = [], refetch, isLoading } =
     useTauriQuery<GatedKeyword[]>("get_tool_gate_keywords");
   const save = useTauriMutation<void, { keywords: GatedKeyword[] }>(
@@ -633,7 +636,7 @@ function ToolGateSection() {
   };
 
   return (
-    <section className="mt-10 border-t border-outline-variant/30 pt-6">
+    <section className={className}>
       <div className="mb-4 flex items-start justify-between gap-4">
         <div>
           <h3 className="font-headline-md text-headline-md text-on-surface">
