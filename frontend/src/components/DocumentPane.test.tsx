@@ -158,7 +158,7 @@ describe("opening on the newest document (openNewest)", () => {
     const view = render(ui(first));
     return { qc, set: (props: Props) => view.rerender(ui(props)) };
   };
-  const DOCS = [doc("investigate", "investigate", 3), doc("plan@2", null, 28), doc("plan", "plan", 9), doc("notes", null, 5)];
+  const DOCS = [doc("investigate", "investigate", 3), doc("plan@2", null, 28), doc("handoff-hands", null, 27), doc("plan", "plan", 9), doc("notes", null, 5)];
 
   it("shows the newest one whatever its phase, and stays there", async () => {
     const pane = open(DOCS);

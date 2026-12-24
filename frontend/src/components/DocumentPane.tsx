@@ -225,8 +225,9 @@ export const DocumentPane = memo(function DocumentPane({
       setShowTray(true);
       return;
     }
+    // A participant's handoff is its note to itself, and often the newest.
     const newest = allDocs
-      .filter((d) => !isArchivedVersion(d.slug))
+      .filter((d) => !isArchivedVersion(d.slug) && !d.slug.startsWith("handoff-"))
       .reduce<SessionDocumentView | null>((a, d) => (a && a.updated_at >= d.updated_at ? a : d), null);
     if (!newest) return;
     chosen.current = true;
