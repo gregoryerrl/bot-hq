@@ -66,6 +66,9 @@ let controllersFail = false;
 let noProject = false;
 let cardless = false;
 let pending: unknown[];
+/** What is staged, as the backend holds it. */
+let slot: unknown;
+let tasks: unknown[] = [];
 let docs: unknown[] = [];
 let dirty = 0;
 let watches: unknown[] = [];
@@ -105,6 +108,8 @@ beforeEach(() => {
   controllersFail = false;
   noProject = false;
   cardless = false;
+  slot = null;
+  tasks = [];
   pending = [tray("s-1", "approval", "Push the branch?"), tray("s-drv", "choice", "Which slice next?")];
   docs = [];
   dirty = 0;
@@ -135,6 +140,14 @@ beforeEach(() => {
         return cardless ? [] : pending;
       case "resolve_choice":
         return { kind: "resolved" };
+      case "get_staged_response":
+        return slot;
+      case "stage_user_response":
+        slot = { text: a["text"], picks: a["picks"] };
+        return null;
+      case "unstage_user_response":
+        slot = null;
+        return null;
       case "list_session_halts":
         return halts;
       case "get_session_runtime":
@@ -156,7 +169,9 @@ beforeEach(() => {
       case "get_session_messages":
         return messages;
       case "native_projects":
-        return [];
+        return tasks.length > 0 ? [{ project: "alpha" }] : [];
+      case "native_tasks":
+        return { project: { project: "alpha" }, tasks };
       case "session_doc_search":
         return a["sessionId"] === "s-drv" ? docs : [];
       case "list_session_participants":
@@ -393,7 +408,7 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(radio().queryByText(/Enter sends/)).toBeNull());
   });
 
-  it("sends nothing while the Driver is working, and points to Stage in the session", async () => {
+  it("stages a message while the Driver is working, shows it until it is delivered, and gives it back", async () => {
     runtime = [
       { session_id: "s-drv", activity: "busy", pause_detail: null, slot0_busy: true, slot1_busy: false, busy_slots: [0], slot0_health: null, slot1_health: null, attention: null },
     ];
@@ -401,11 +416,81 @@ describe("the Driver radio", () => {
     const box = await radio().findByRole("textbox", { name: "Message this Driver" });
     await waitFor(() => expect(radio().getByRole("status")).toHaveTextContent(/This Driver is working/));
     fireEvent.change(box, { target: { value: "Stop that." } });
-    expect(radio().getByRole("button", { name: "Send to Driver" })).toBeDisabled();
+    fireEvent.click(await radio().findByRole("button", { name: "Stage" }));
+    expect(await radio().findByText("Staged: delivered when its turn ends.")).toBeInTheDocument();
+    expect(slot).toEqual({ text: "Stop that.", picks: [] });
+    expect(box).toHaveValue("");
+    // The slot is full: the next words wait in the field, and nothing replaces it.
+    fireEvent.change(box, { target: { value: "And then the docs." } });
+    expect(radio().getByRole("button", { name: "Stage" })).toBeDisabled();
     fireEvent.submit(box.closest("form")!);
-    expect(radio().getByRole("link", { name: "Stage it in the session" })).toBeInTheDocument();
-    await new Promise((r) => setTimeout(r, 50));
+    // Taken back, it stands before them.
+    fireEvent.click(radio().getByRole("button", { name: "Take it back" }));
+    await waitFor(() => expect(box).toHaveValue("Stop that.\n\nAnd then the docs."));
+    expect(slot).toBeNull();
+    fireEvent.submit(box.closest("form")!);
+    await radio().findByText("Staged: delivered when its turn ends.");
+    expect(calls("stage_user_response")).toHaveLength(2);
+    // Delivered: the note goes, and what was typed since stays.
+    fireEvent.change(box, { target: { value: "One more." } });
+    slot = null;
+    act(() => fire("session:stage_delivered", { session_id: "s-drv" }));
+    await waitFor(() => expect(radio().queryByText(/^Staged/)).toBeNull());
+    expect(box).toHaveValue("One more.");
     expect(calls("broadcast_message")).toHaveLength(0);
+  });
+
+  it("shows every question of a planner task whole, and leads to its page", async () => {
+    const asking = JSON.stringify({ asked: [{ question: "Which branch?", options: ["main", "next"] }, { question: "Keep the copy?", options: [] }] });
+    tasks = [{ id: 30, number: 3, title: "sort the shelf", status: "running", hold: false, archived_at: null, run: { sight: "waiting", asking, last_line: null } }];
+    cardless = true;
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(await within(station).findByRole("button", { name: "Yours 1" }));
+    const row = await radio().findByRole("button", { name: /^sort the shelf/ });
+    expect(row).toHaveTextContent("asks: Which branch?main · nextasks: Keep the copy?");
+  });
+
+  it("does not hand back a message that was delivered before the click", async () => {
+    runtime = [
+      { session_id: "s-drv", activity: "busy", pause_detail: null, slot0_busy: true, slot1_busy: false, busy_slots: [0], slot0_health: null, slot1_health: null, attention: null },
+    ];
+    slot = { text: "Stop that.", picks: [] };
+    renderRelay();
+    const back = await radio().findByRole("button", { name: "Take it back" });
+    slot = null;
+    fireEvent.click(back);
+    expect(await radio().findByText("Not taken back: it was delivered already")).toBeInTheDocument();
+    expect(radio().getByRole("textbox", { name: "Message this Driver" })).toHaveValue("");
+    expect(calls("unstage_user_response")).toHaveLength(0);
+  });
+
+  it("answers a halted session in place, with its halt whole, and sends the Driver's own halt to the chat", async () => {
+    cardless = true;
+    drivers = [{ session_id: "s-1", driver: "s-drv" }];
+    const halt = (session_id: string, reason: string) => ({ session_id, declared_by: "hands", reason, declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: false, driver: null });
+    halts = [halt("s-1", "Two ways to split it.\nWhich one?"), halt("s-drv", "Pick the slice.")];
+    const router = renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(await within(station).findByRole("button", { name: "Yours 2" }));
+    const row = await radio().findByRole("button", { name: /^fix the parser #7/ });
+    fireEvent.click(row);
+    expect(radio().getByText((_, el) => el?.tagName === "P" && el.textContent === "Two ways to split it.\nWhich one?")).toBeInTheDocument();
+    expect(radio().getByText(/A message ends the halt\. It goes past the Driver/)).toBeInTheDocument();
+    const box = radio().getByRole("textbox", { name: "Message fix the parser #7" });
+    fireEvent.change(box, { target: { value: "By module." } });
+    // Its Driver answers first: the box stays with what is typed in it.
+    halts = halts.slice(1);
+    act(() => fire("session:halt_cleared", { session_id: "s-1" }));
+    expect(await radio().findByText(/^It is not halted any more/)).toBeInTheDocument();
+    expect(box).toHaveValue("By module.");
+    fireEvent.click(radio().getByRole("button", { name: "Send" }));
+    expect(await radio().findByText("Sent to “fix the parser #7”.")).toBeInTheDocument();
+    expect(calls("broadcast_message").map(([, a]) => a)).toEqual([{ sessionId: "s-1", text: "By module." }]);
+    expect(radio().queryByRole("textbox")).toBeNull();
+    fireEvent.click(radio().getByRole("button", { name: /^alpha driver/ }));
+    expect(await radio().findByRole("textbox", { name: "Message this Driver" })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/relay");
   });
 
   it("re-reads the chat when the Driver's session posts", async () => {

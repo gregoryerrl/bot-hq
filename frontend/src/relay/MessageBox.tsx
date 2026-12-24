@@ -1,0 +1,241 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type SyntheticEvent } from "react";
+import { Link } from "react-router-dom";
+import { errorMessage } from "../hooks/useInvoke";
+import { usePromptcodes } from "../hooks/usePromptcodes";
+import type { StagedResponseView } from "../lib/bindings";
+import { expandComposerTokens } from "../lib/tokenExpand";
+import { relaySessionPath } from "./shellSetting";
+import { useStaged, useWorking } from "./useStaged";
+
+/** How tall the message field grows before it scrolls. */
+const FIELD_MAX_PX = 180;
+
+/**
+ * The field's help shows while the field has the focus. It stands in the flow,
+ * so taking it away moves the chat; a press takes the focus before the click
+ * is made, and a chat that moves in between loses the click. So a focus lost
+ * to a press keeps the help until the press is over and its click delivered.
+ */
+function useHelpWhileFocused() {
+  const [helping, setHelping] = useState(false);
+  const focused = useRef(false);
+  const pressed = useRef(false);
+  useEffect(() => {
+    let after: number | undefined;
+    const down = () => {
+      pressed.current = true;
+    };
+    const up = () => {
+      pressed.current = false;
+      // The click follows the pointer's release in the same task.
+      window.clearTimeout(after);
+      after = window.setTimeout(() => setHelping(focused.current), 0);
+    };
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("pointercancel", up, true);
+    return () => {
+      window.clearTimeout(after);
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("pointercancel", up, true);
+    };
+  }, []);
+  return {
+    helping,
+    onFocus: () => {
+      focused.current = true;
+      setHelping(true);
+    },
+    onBlur: () => {
+      focused.current = false;
+      if (!pressed.current) setHelping(false);
+    },
+  };
+}
+
+/**
+ * One message to one session, sent in place with `broadcast_message` — the
+ * classic session's Send — or, while a turn runs there, staged for the turn's
+ * end: a Send would cut it, and Pause stays the only interrupt. A message never
+ * answers a card (only a card's own controls do).
+ */
+export function MessageBox({
+  sessionId,
+  whose,
+  label,
+  sendLabel,
+  placeholder,
+  effect,
+  onSent,
+  onGrow,
+}: {
+  sessionId: string;
+  /** The session as its notes name it: "This Driver", "This session". */
+  whose: string;
+  label: string;
+  sendLabel: string;
+  placeholder: string;
+  /** What sending does to the session as it stands, said before the click. */
+  effect: string | null;
+  /** Told once a message was sent; not when it was staged. */
+  onSent?: () => void;
+  /** Told when the box's height may have changed. */
+  onGrow?: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);
+  const [error, setError] = useState<string | null>(null);
+  const working = useWorking(sessionId);
+  const { staged, free, stage, takeBack } = useStaged(sessionId);
+  const promptcodes = usePromptcodes();
+  const helpId = useId();
+  // The field grows with its text, upwards, up to a height it then scrolls in.
+  const field = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = field.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight + 2, FIELD_MAX_PX)}px`;
+  }, [text]);
+  const { helping, onFocus, onBlur } = useHelpWhileFocused();
+  useLayoutEffect(() => onGrow?.(), [working, staged, error, helping, text, onGrow]);
+
+  const act = async (what: string, run: () => Promise<void>) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await run();
+    } catch (e) {
+      setError(`${what}: ${errorMessage(e)}`);
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  };
+
+  const send = (e: SyntheticEvent) => {
+    e.preventDefault();
+    if (!text.trim() || staged || (working && !free)) return;
+    // `/` promptcodes as in the session's composer; `#` documents stay there
+    // (that read brings every document of the session whole).
+    const body = expandComposerTokens(text.trim(), [], promptcodes);
+    void act(working ? "Not staged" : "Not sent", async () => {
+      if (working) {
+        await stage(body, []);
+        setText("");
+        return;
+      }
+      await invoke("broadcast_message", { sessionId, text: body });
+      setText("");
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["get_session_user_words", { sessionId }] }),
+        queryClient.invalidateQueries({ queryKey: ["get_session_messages", { sessionId }] }),
+      ]);
+      onSent?.();
+    });
+  };
+
+  return (
+    <form className="rl-outbox" onSubmit={send}>
+      {/* Above the field, and with no link in it: it comes and goes with the
+          focus, which must never move what is being clicked
+          (`useHelpWhileFocused`). */}
+      {helping && (
+        <small id={helpId} className="rl-help">
+          Enter sends, Shift+Enter starts a new line; a /promptcode is sent as its prompt. Only a card&apos;s own
+          controls answer a card; a message never does. Sending starts the session if it is not running.
+        </small>
+      )}
+      {staged && (
+        <StagedNote
+          staged={staged}
+          working={working}
+          busy={busy}
+          onTakeBack={() =>
+            void act("Not taken back", async () => {
+              const was = await takeBack();
+              setText((now) => [was.text, now].filter((t) => t.trim()).join("\n\n"));
+            })
+          }
+        />
+      )}
+      <div className="rl-compose">
+        <textarea
+          ref={field}
+          className="rl-input"
+          rows={1}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) send(e);
+          }}
+          onFocus={onFocus}
+          onBlur={onBlur}
+          aria-describedby={helping ? helpId : undefined}
+          placeholder={placeholder}
+          aria-label={label}
+          // Not `disabled`: that would drop the focus with every message sent.
+          readOnly={busy}
+        />
+        <button
+          type="submit"
+          className="rl-solid"
+          disabled={busy || !text.trim() || !!staged || (working && !free)}
+        >
+          {working ? (busy ? "Staging…" : "Stage") : busy ? "Sending…" : sendLabel}
+        </button>
+      </div>
+      {error && (
+        <p className="rl-alert" role="alert">
+          {error}
+        </p>
+      )}
+      {working && !staged && (
+        <p className="rl-claim" role="status">
+          {whose} is working: Stage holds your message until its turn ends, so it cuts nothing.
+        </p>
+      )}
+      <small>
+        {effect ? `${effect} ` : ""}
+        <Link to={relaySessionPath(sessionId)}>Open the whole session</Link>
+      </small>
+    </form>
+  );
+}
+
+/** What the one slot holds, and the way to take it back, where this is the
+ *  place for it. */
+export function StagedNote({
+  staged,
+  working,
+  busy,
+  onTakeBack,
+}: {
+  staged: StagedResponseView;
+  working: boolean;
+  busy: boolean;
+  onTakeBack?: () => void;
+}) {
+  const answers = staged.picks.map((p) => `“${p.picked}”`).join(", ");
+  return (
+    <div className="rl-staged" role="status">
+      <small>{working ? "Staged: delivered when its turn ends." : "Staged, and not delivered yet."}</small>
+      {staged.text.trim() && <p>{staged.text.trim()}</p>}
+      {answers && <p>Answer: {answers}</p>}
+      {onTakeBack ? (
+        <button type="button" className="rl-soft" disabled={busy} onClick={onTakeBack}>
+          Take it back
+        </button>
+      ) : (
+        <small>A session holds one at a time. It can be taken back on the session&apos;s own page.</small>
+      )}
+    </div>
+  );
+}

@@ -4,8 +4,10 @@ import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { formatShort } from "../lib/time";
+import type { StagedPick, StagedResponseView } from "../lib/bindings";
 import type { Card } from "./cards";
 import { useActivityStore } from "../stores/activity";
+import { useTrayStaging } from "../stores/trayStaging";
 import { LEDGER_STEP, Queue } from "./Queue";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -57,6 +59,8 @@ let pending: Card[];
 let trayFails: boolean;
 let settled: Card[];
 let discarded: boolean;
+/** The session's one staged slot, as the backend holds it. */
+let slot: StagedResponseView | null;
 let resolveReply: (args: Record<string, unknown>) => unknown;
 let queryClient: QueryClient;
 
@@ -65,6 +69,8 @@ beforeEach(() => {
   pending = [];
   settled = [];
   discarded = true;
+  slot = null;
+  useTrayStaging.setState({ staged: {} });
   trayFails = false;
   resolveReply = () => ({ kind: "resolved" });
   mockInvoke.mockReset();
@@ -88,6 +94,14 @@ beforeEach(() => {
         return null;
       case "discard_choice":
         return discarded;
+      case "get_staged_response":
+        return slot;
+      case "stage_user_response":
+        slot = { text: a.text as string, picks: a.picks as StagedPick[] };
+        return null;
+      case "unstage_user_response":
+        slot = null;
+        return null;
     }
     if (command.startsWith("list_")) return [];
     return null;
@@ -253,21 +267,68 @@ describe("a question", () => {
     });
   });
 
-  it("sends no answer while the session is working, by click or key", async () => {
+  it("stages the answer while the session is working, never over what is staged, and takes it back", async () => {
     useActivityStore.setState({ bySession: { "s-1": "busy" }, busyBySession: {}, pauseDetailBySession: {} });
     pending = [card({ options: ["main", "next"] })];
     renderQueue();
     const cardEl = await screen.findByRole("region", { name: /Question from/ });
-    expect(within(cardEl).getByRole("status")).toHaveTextContent(/The session is working/);
+    expect(within(cardEl).getByRole("status")).toHaveTextContent(/The session is working: your answer is staged/);
     const next = within(cardEl).getByRole("button", { name: /next/ });
-    expect(next).toBeDisabled();
-    fireEvent.click(next);
+    await waitFor(() => expect(next).toBeEnabled());
     cardEl.focus();
     fireEvent.keyDown(cardEl, { key: "2" });
+    await waitFor(() =>
+      expect(calls("stage_user_response").map(([, a]) => a)).toEqual([
+        { sessionId: "s-1", text: "", picks: [{ choice_id: "c-1", picked: "next" }] },
+      ]),
+    );
+    expect(await within(cardEl).findByText("Answer: “next”")).toBeInTheDocument();
+    // The session's own page reads the same pick as staged.
+    expect(useTrayStaging.getState().staged["s-1"]).toEqual({ "c-1": "next" });
+    // One at a time, and no Discard under a staged answer.
+    fireEvent.keyDown(cardEl, { key: "1" });
+    expect(within(cardEl).getByRole("button", { name: /main/ })).toBeDisabled();
+    expect(within(cardEl).getByRole("button", { name: "Discard" })).toBeDisabled();
+    fireEvent.click(within(cardEl).getByRole("button", { name: "Take it back" }));
+    await waitFor(() => expect(within(cardEl).getByRole("button", { name: /main/ })).toBeEnabled());
+    await waitFor(() => expect(useTrayStaging.getState().staged["s-1"]).toEqual({}));
+    expect(slot).toBeNull();
+    // Own words the same way; taken back, they stand in the field again.
+    fireEvent.change(within(cardEl).getByRole("textbox"), { target: { value: "neither" } });
+    fireEvent.click(within(cardEl).getByRole("button", { name: "Stage answer" }));
+    fireEvent.click(await within(cardEl).findByRole("button", { name: "Take it back" }));
+    await waitFor(() => expect(within(cardEl).getByRole("textbox")).toHaveValue("neither"));
+    expect(calls("stage_user_response")).toHaveLength(2);
     expect(calls("send_user_response")).toHaveLength(0);
-    // Once the turn stops, the card answers.
+    // Once the turn stops, the card sends.
     act(() => useActivityStore.setState({ bySession: { "s-1": "idle" } }));
-    await waitFor(() => expect(next).toBeEnabled());
+    fireEvent.click(await within(cardEl).findByRole("button", { name: "Send answer" }));
+    await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+  });
+
+  it("shows a message that is staged already, writes nothing over it, and leaves it to its own page", async () => {
+    useActivityStore.setState({ bySession: { "s-1": "busy" }, busyBySession: {}, pauseDetailBySession: {} });
+    slot = { text: "after this, the docs", picks: [] };
+    pending = [card()];
+    renderQueue();
+    const cardEl = await screen.findByRole("region", { name: /Question from/ });
+    expect(await within(cardEl).findByText("after this, the docs")).toBeInTheDocument();
+    expect(within(cardEl).getByRole("button", { name: /Yes/ })).toBeDisabled();
+    expect(within(cardEl).queryByRole("button", { name: "Take it back" })).toBeNull();
+    expect(calls("stage_user_response")).toHaveLength(0);
+  });
+
+  it("sees a slot that was filled elsewhere since it was read", async () => {
+    useActivityStore.setState({ bySession: { "s-1": "busy" }, busyBySession: {}, pauseDetailBySession: {} });
+    pending = [card()];
+    renderQueue();
+    const yes = await screen.findByRole("button", { name: /Yes/ });
+    await waitFor(() => expect(yes).toBeEnabled());
+    slot = { text: "from the session's page", picks: [] };
+    fireEvent.click(yes);
+    expect(await screen.findByText("Not staged: something is staged for this session already")).toBeInTheDocument();
+    expect(screen.getByText("from the session's page")).toBeInTheDocument();
+    expect(calls("stage_user_response")).toHaveLength(0);
   });
 
   it("picks by number on the focused card", async () => {

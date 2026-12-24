@@ -9,6 +9,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: cards are answered at the Driver's station.** A row in the radio's Cards pane opens the whole card under it, with the exact command, the reviewer's read and the same buttons and keys as in the Queue; a card on the Desk opens there too. A last station, "No Driver", holds the sessions and tasks no open Driver directs, while there are any.
 
+**Relay: write to a session where it stands.** A halted session under a Driver's station opens in place, with its whole reason and a message box. While a session works, the box and a question's card stage what you send instead of refusing it: it is delivered when the turn ends, and until then it stands there with "Take it back". Something staged already is never replaced.
+
 **Relay: a question takes your own words, and a card can be discarded.** Both needed the session's page before. Your words are sent as the answer by the button beside them. Discard asks first and sends nothing to the agent.
 
 **Relay: a session stays its Driver's after you answer a card in it.** An answer made the session's next halt read "Your move", although its Driver goes on directing it. Only a message you write to the session does that now.

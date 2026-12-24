@@ -4,7 +4,7 @@ import { FileViewerDialog } from "../components/FileViewerDialog";
 import { useNow } from "../hooks/useNow";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { wakesLabel } from "../lib/attention";
-import type { SessionPause } from "../lib/bindings";
+import type { OpenSessionHalt, SessionPause } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { haltAuthor } from "../lib/heldBy";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
@@ -12,14 +12,14 @@ import { pausedByLine } from "../lib/pause";
 import { formatShort } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
 import { KIND_LABEL, cardKind, cardLine, type Card, type Outcome } from "./cards";
-import { MOVE_LABEL, refLabel, type Move, type WorkItem } from "./model";
+import { MessageBox } from "./MessageBox";
+import { MOVE_LABEL, refLabel, type Member, type Move, type WorkItem } from "./model";
 import { Icon, Sprite } from "./Pixels";
 import { CardAfter, QueueCard } from "./QueueCard";
 import { RadioChat } from "./RadioChat";
 import { RadioControl, RadioLog } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
-import { relaySessionPath } from "./shellSetting";
-import { NO_DRIVER, noDriver, stations, wakesLater, type Counts, type Station, type Undriven } from "./stations";
+import { NO_DRIVER, noDriver, stations, wakesLater, type Counts, type DriverOf, type Station, type Undriven } from "./stations";
 import { memberPath } from "./Tile";
 import { readState, useDesk, useSessionProjects } from "./useRelayData";
 import { When } from "./When";
@@ -209,6 +209,8 @@ export function Radio() {
             titleOf: (id) => desk.sessions.find((s) => s.id === id)?.title ?? id,
             onOpen: (id) => tune(place.sessionId, "cards", id),
           }}
+          halts={desk.halts}
+          driverOf={desk.driverOf}
           now={now}
         />
       )}
@@ -244,6 +246,8 @@ function Tuned({
   pane: asked,
   onPane,
   card,
+  halts,
+  driverOf,
   now,
 }: {
   place: Station | Undriven;
@@ -252,6 +256,8 @@ function Tuned({
   pane: Pane;
   onPane: (p: Pane) => void;
   card: OpenCard;
+  halts: OpenSessionHalt[];
+  driverOf: DriverOf;
   now: number;
 }) {
   const open = place.yours.cards;
@@ -280,7 +286,14 @@ function Tuned({
       {pane === "standing" && (
         <div className="rl-rscroll">
           {station && <DriverRecord station={station} now={now} />}
-          <Moves place={place} station={station} onCard={card.onOpen} />
+          <Moves
+            place={place}
+            station={station}
+            halts={halts}
+            driverOf={driverOf}
+            onCard={card.onOpen}
+            onChat={() => onPane("chat")}
+          />
         </div>
       )}
       {pane === "cards" && <Cards cards={open} open={card} />}
@@ -339,13 +352,27 @@ function DriverRecord({ station, now }: { station: Station; now: number }) {
 function Moves({
   place,
   station,
+  halts,
+  driverOf,
   onCard,
+  onChat,
 }: {
   place: Station | Undriven;
   station: Station | null;
+  halts: OpenSessionHalt[];
+  driverOf: DriverOf;
   onCard: (choiceId: string) => void;
+  onChat: () => void;
 }) {
   const navigate = useNavigate();
+  // A halted session opens in place, one at a time; the one being answered
+  // stays, with what is typed to it, also when it is no longer the user's move.
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [replied, setReplied] = useState<string | null>(null);
+  const halted = place.items
+    .flatMap((i) => i.members)
+    .filter((who) => who.kind === "session")
+    .filter((who) => who.id === openId || place.yours.members.includes(who));
   const open = (item: WorkItem) => navigate(memberPath(item.members.find((m) => m.move === item.move) ?? item.members[0]));
   const rowsOf = (m: Move) => (m === "yours" ? [] : place.items.filter((i) => i.move === m));
   const elsewhere = (project: string | null | undefined) =>
@@ -362,21 +389,69 @@ function Moves({
           </h3>
           {place.counts[m] === 0 && <p className="rl-empty">Nothing here.</p>}
           {m === "yours" && station?.yours.ownHalt && (
-            <button type="button" className="rl-rcard" onClick={() => navigate(relaySessionPath(station.sessionId))}>
+            // Its reason stands whole above; the chat is where it is answered.
+            <button type="button" className="rl-rcard" onClick={onChat}>
               {station.title}
               <span>{station.haltWords}</span>
             </button>
           )}
           {m === "yours" &&
             place.yours.cards.map((c) => <CardRow key={c.choice_id} card={c} onClick={() => onCard(c.choice_id)} />)}
+          {m === "yours" && replied && (
+            <p className="rl-note" role="status">
+              Sent to “{replied}”.
+            </p>
+          )}
           {m === "yours" &&
-            place.yours.members.map((who) => (
-              <button key={memberPath(who)} type="button" className="rl-rcard" onClick={() => navigate(memberPath(who))}>
-                {elsewhere(who.project)}
-                {who.title}
-                <span>{who.reason}</span>
-              </button>
+            halted.map((who) => (
+              <Fragment key={who.id}>
+                <button
+                  type="button"
+                  className="rl-rcard"
+                  aria-expanded={who.id === openId}
+                  onClick={(e) => {
+                    if (e.detail > 1) return;
+                    setReplied(null);
+                    setOpenId(who.id === openId ? null : who.id);
+                  }}
+                >
+                  {elsewhere(who.project)}
+                  {who.title}
+                  {who.id !== openId && <span>{who.reason}</span>}
+                </button>
+                {who.id === openId && (
+                  <WorkerHalt
+                    who={who}
+                    halt={halts.find((h) => h.session_id === who.id)}
+                    directed={!!station && !!driverOf[who.id]}
+                    onSent={() => {
+                      setOpenId(null);
+                      setReplied(who.title);
+                    }}
+                  />
+                )}
+              </Fragment>
             ))}
+          {m === "yours" &&
+            place.yours.members
+              .filter((who) => who.kind === "task")
+              .map((who) => (
+                <button key={memberPath(who)} type="button" className="rl-rcard" onClick={() => navigate(memberPath(who))}>
+                  {elsewhere(who.project)}
+                  {who.title}
+                  {who.asks ? (
+                    // Whole here; it is answered on the task's page.
+                    who.asks.map((a, i) => (
+                      <span key={i}>
+                        asks: {a.question}
+                        {a.options.length > 0 && <small>{a.options.join(" · ")}</small>}
+                      </span>
+                    ))
+                  ) : (
+                    <span>{who.reason}</span>
+                  )}
+                </button>
+              ))}
           {rowsOf(m).map((i) => (
             <button key={i.key} type="button" className="rl-rcard" onClick={() => open(i)}>
               {elsewhere(i.project)}
@@ -395,6 +470,54 @@ function Moves({
         </p>
       )}
     </>
+  );
+}
+
+/** A halted session answered in place: its halt whole, and one message to it. */
+function WorkerHalt({
+  who,
+  halt,
+  directed,
+  onSent,
+}: {
+  who: Extract<Member, { kind: "session" }>;
+  halt: OpenSessionHalt | undefined;
+  /** Does a Driver direct it? */
+  directed: boolean;
+  onSent: () => void;
+}) {
+  const { labels } = useParticipantLabels(who.id);
+  return (
+    <div className="rl-reply">
+      {halt ? (
+        <>
+          <small>
+            Halted by {haltAuthor(halt.declared_by, (by) => authorLabel(by, labels)) || "a participant"} at{" "}
+            <When at={halt.declared_at} />
+            {halt.driver?.cannot_be_woken && ` · its Driver cannot be woken: ${halt.driver.cannot_be_woken}`}
+          </small>
+          <p>{halt.reason}</p>
+        </>
+      ) : (
+        <p>It is not halted any more: {who.reason}</p>
+      )}
+      <MessageBox
+        sessionId={who.id}
+        whose="This session"
+        label={`Message ${who.title}`}
+        sendLabel="Send"
+        placeholder="Message this session…"
+        effect={
+          [
+            halt && "A message ends the halt.",
+            directed && "It goes past the Driver: the session's next halt is your move, until its Driver writes to it again.",
+          ]
+            .filter(Boolean)
+            .join(" ") || null
+        }
+        onSent={onSent}
+      />
+    </div>
   );
 }
 

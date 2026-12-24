@@ -463,7 +463,12 @@
 .relay .rl-compose textarea.rl-input { flex: 1; resize: none; overflow-y: auto; line-height: 1.45; }
 .relay .rl-compose .rl-solid { flex: none; }
 .relay .rl-outbox small { display: block; margin-top: 9px; color: var(--dim); font-size: 11.5px; }
-.relay .rl-outbox small[id="rl-radio-help"] { margin: 0 0 9px; }
+.relay .rl-outbox small.rl-help { margin: 0 0 9px; }
+/* What waits in a session's one slot for its turn to end. */
+.relay .rl-staged { display: grid; justify-items: start; gap: 6px; margin-bottom: 9px; padding: 9px 12px; border-radius: 9px; border: 1px dashed var(--line2); font-size: 13px; }
+.relay .rl-staged small { margin: 0; color: var(--driver); font-size: 12px; }
+.relay .rl-staged p { margin: 0; max-height: 9em; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.relay .rl-staged .rl-soft { padding: 3px 9px; font-size: 12px; box-shadow: none; }
 .relay .rl-outbox .rl-alert,
 .relay .rl-outbox .rl-claim { margin: 8px 0 0; }
 .relay .rl-record { margin: 12px 16px 4px; padding: 11px 13px; border-radius: 10px; background: var(--surf2); }
@@ -483,10 +488,16 @@
 /* A card opened in place, in the radio's width. */
 .relay .rl-rcard[aria-expanded="true"] { border-bottom: 0; color: var(--grape); }
 .relay .rl-rscroll .rl-qcard { margin: 0 14px 14px; overflow-wrap: anywhere; }
+/* A halted session answered in place: its halt whole, and a message box. */
+.relay .rl-reply { margin: 0 14px 14px; padding: 11px 13px 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--surf); }
+.relay .rl-reply > small { color: var(--dim); font-size: 11.5px; }
+.relay .rl-reply > p { margin: 6px 0 12px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.relay .rl-reply .rl-outbox { padding: 0; box-shadow: none; }
+.relay .rl-rscroll .rl-note { margin: 0; padding: 4px 19px 12px; }
 .relay .rl-rscroll .rl-q { font-size: 16px; letter-spacing: -0.2px; }
 .relay .rl-rscroll .rl-after { padding: 26px 19px; border-bottom: 1px solid var(--line); }
 .relay .rl-rcard small { display: block; font-size: 12px; color: var(--dim); }
-.relay .rl-rcard span { display: block; margin-top: 6px; font-size: 12px; color: var(--driver); }
+.relay .rl-rcard span { display: block; margin-top: 6px; font-size: 12px; color: var(--driver); white-space: pre-line; overflow-wrap: anywhere; }
 @media (max-height: 800px) {
   .relay .rl-station { padding-block: 6px; }
   .relay .rl-standing { padding-top: 10px; }

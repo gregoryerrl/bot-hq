@@ -13,7 +13,7 @@
  */
 import { yourMoveWords, type NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
-import { askingWords, hasSession, sightWords, tasksByStatus, type TaskGroup } from "../lib/nativeTasks";
+import { askingWords, hasSession, sightWords, tasksByStatus, type Asked, type TaskGroup } from "../lib/nativeTasks";
 import { plainLine } from "../lib/plainLine";
 import { haltStanding, openCards, standingWords, usersMove } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
@@ -77,6 +77,8 @@ export type Member =
       move: Move;
       reason: string;
       held: boolean;
+      /** Every question its session asks its user, with the choices offered. */
+      asks?: Asked[];
     };
 
 export interface WorkItem {
@@ -145,7 +147,7 @@ export function runIsLive(run: TaskView["run"]): boolean {
 export function taskMember(project: string, t: TaskView): Member {
   const base = { kind: "task" as const, project, id: t.id, number: t.number, title: t.title, held: t.hold };
   const asked = askingWords(t.run?.asking ?? null);
-  if (asked.length > 0) return { ...base, move: "yours", reason: `asks: ${asked[0].question}` };
+  if (asked.length > 0) return { ...base, move: "yours", reason: `asks: ${asked[0].question}`, asks: asked };
   // Claude Code's own "waiting" is a prompt at its user; a Codex thread's is
   // something within its turn.
   if (t.run?.sight === "waiting" && !t.run.codex) {

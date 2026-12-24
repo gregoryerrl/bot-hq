@@ -925,8 +925,10 @@ instructed, and what stands under none has a last entry, "No Driver"; its Pause 
 recorded — a Driver whose ring stopped by itself, on consensus, a full lap of
 passes or the round cap, reads "at rest" and counts only for its cards
 (`OpenSessionHalt.at_rest`); a chat of the user's recorded words, `get_session_user_words`, and
-the Driver's prose, sending with `broadcast_message` and never while a turn
-runs; since slice 2 also its `driver-log` document, and a Control pane that
+the Driver's prose, sending with `broadcast_message`; a worker's halt that is
+the user's is answered under its row with the same box; while a turn runs the
+words, or a question's answer, are staged with `stage_user_response` instead,
+into an empty slot only; since slice 2 also its `driver-log` document, and a Control pane that
 pauses with `cancel_session_turn`, resumes with `resume_session` and closes
 with the classic Close's probe, confirmation and `close_session`, beside each
 Driver participant's context meter and handoff document), an Agents page

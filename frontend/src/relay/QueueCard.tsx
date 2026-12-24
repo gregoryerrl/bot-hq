@@ -6,7 +6,6 @@ import { fileArgsInCommand } from "../components/FileViewerDialog";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { formatRelative } from "../lib/time";
 import { cn } from "../lib/cn";
-import { isLocked, useActivityStore } from "../stores/activity";
 import {
   KIND_LABEL,
   answerQuestion,
@@ -21,7 +20,9 @@ import {
   type Card,
   type Outcome,
 } from "./cards";
+import { StagedNote } from "./MessageBox";
 import { relaySessionPath } from "./shellSetting";
+import { useStaged, useWorking } from "./useStaged";
 import { When } from "./When";
 
 /**
@@ -64,19 +65,26 @@ export function QueueCard({
 
   const [busy, setBusy] = useState<string | null>(null);
   const inFlight = useRef(false);
-  const [error, setError] = useState<{ what: string; why: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [own, setOwn] = useState("");
   const [discarding, setDiscarding] = useState(false);
   const [stale, setStale] = useState<{ picked: string; command: string; askedAt: string | null } | null>(null);
   const [reason, setReason] = useState("");
   // The classic composer's lock: while a turn runs nothing the user sends
-  // lands mid-turn (it is staged for the boundary in the session). An answer
-  // to a question is a send; a gate's answer is not (the gate holds the turn).
-  const activity = useActivityStore((s) => s.bySession[card.session_id]);
-  const busyFlags = useActivityStore((s) => s.busyBySession[card.session_id]);
-  const working = !gate && isLocked(activity, busyFlags);
+  // lands mid-turn, it is staged for the turn's end. An answer to a question is
+  // a send; a gate's answer is not (the gate holds the turn).
+  const working = useWorking(card.session_id) && !gate;
+  const { staged, free, stage, takeBack } = useStaged(card.session_id);
+  // The session's one slot holds something already, this answer perhaps.
+  const held = !gate && (!!staged || (working && !free));
+  const stagedHere = !!staged?.picks.some((p) => p.choice_id === card.choice_id);
 
-  const settle = async (send: () => Promise<boolean>, label: string, outcome: Outcome = "sent") => {
+  const settle = async (
+    send: () => Promise<boolean>,
+    label: string,
+    refused = "Not sent",
+    outcome: Outcome = "sent",
+  ) => {
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(label);
@@ -90,7 +98,7 @@ export function QueueCard({
         onAnswered(card.choice_id, outcome);
       }
     } catch (e) {
-      setError({ what: outcome === "sent" ? "Not sent" : "Not discarded", why: errorMessage(e) });
+      setError(`${refused}: ${errorMessage(e)}`);
     } finally {
       inFlight.current = false;
       setBusy(null);
@@ -108,10 +116,32 @@ export function QueueCard({
     }, picked);
 
   const pick = (option: string) =>
-    settle(async () => {
-      await answerQuestion(card.session_id, card.choice_id, option);
-      return true;
-    }, option);
+    working
+      ? settle(
+          async () => {
+            await stage("", [{ choice_id: card.choice_id, picked: option }]);
+            setOwn("");
+            // The card stays open until the turn's end delivers the answer.
+            return false;
+          },
+          option,
+          "Not staged",
+        )
+      : settle(async () => {
+          await answerQuestion(card.session_id, card.choice_id, option);
+          return true;
+        }, option);
+
+  const undoStage = () =>
+    settle(
+      async () => {
+        const mine = (await takeBack()).picks.find((p) => p.choice_id === card.choice_id);
+        if (mine && !card.options.includes(mine.picked)) setOwn(mine.picked);
+        return false;
+      },
+      "take back",
+      "Not taken back",
+    );
 
   const discard = () =>
     settle(
@@ -120,6 +150,7 @@ export function QueueCard({
         return true;
       },
       "discard",
+      "Not discarded",
       "discarded",
     );
 
@@ -136,7 +167,7 @@ export function QueueCard({
         e.preventDefault();
         void resolve(rejectPick(reason));
       }
-    } else if (!gate && !working && /^[1-9]$/.test(k)) {
+    } else if (!gate && !held && /^[1-9]$/.test(k)) {
       const option = card.options[Number(k) - 1];
       if (option !== undefined) {
         e.preventDefault();
@@ -251,10 +282,18 @@ export function QueueCard({
       ) : (
         <>
           {!gate &&
-            (working ? (
+            (staged ? (
+              // With a message in the slot, that message's own box takes it
+              // back: here its words would be lost.
+              <StagedNote
+                staged={staged}
+                working={working}
+                busy={!!busy}
+                onTakeBack={staged.text.trim() ? undefined : () => void undoStage()}
+              />
+            ) : working ? (
               <p className="rl-claim" role="status">
-                The session is working: an answer would land mid-turn. Stage it in the session to deliver it when the
-                turn ends, or answer here once it stops.
+                The session is working: your answer is staged and delivered when its turn ends, so it cuts nothing.
               </p>
             ) : (
               <p className="rl-claim">
@@ -269,11 +308,11 @@ export function QueueCard({
                   key={option}
                   type="button"
                   className="rl-opt"
-                  disabled={!!busy || working}
+                  disabled={!!busy || held}
                   onClick={() => void (gate ? resolve(option) : pick(option))}
                 >
                   {i < 9 && <kbd>{i + 1}</kbd>}
-                  {busy === option ? "Sending…" : option}
+                  {busy === option ? (working ? "Staging…" : "Sending…") : option}
                 </button>
               ))}
             </div>
@@ -294,10 +333,10 @@ export function QueueCard({
               <button
                 type="button"
                 className="rl-soft"
-                disabled={!!busy || working || !own.trim()}
+                disabled={!!busy || held || !own.trim()}
                 onClick={() => void pick(own.trim())}
               >
-                Send answer
+                {working ? "Stage answer" : "Send answer"}
               </button>
             </div>
           )}
@@ -305,13 +344,18 @@ export function QueueCard({
       )}
       {error && (
         <p className="rl-alert" role="alert">
-          {error.what}: {error.why}
+          {error}
         </p>
       )}
       <div className="rl-ctx">
         {linkSession && <Link to={relaySessionPath(card.session_id)}>Open the session</Link>}
         {!discarding && (
-          <button type="button" disabled={!!busy} onClick={() => setDiscarding(true)}>
+          <button
+            type="button"
+            disabled={!!busy || stagedHere}
+            title={stagedHere ? "Take the staged answer back first" : undefined}
+            onClick={() => setDiscarding(true)}
+          >
             Discard
           </button>
         )}
@@ -327,7 +371,7 @@ export const CardAfter = forwardRef<HTMLDivElement, { outcome: Outcome | undefin
     <strong>{outcome === "sent" ? "Sent." : outcome ? "Discarded." : "This card is not open any more."}</strong>
     <span>
       {outcome === undefined
-        ? "It was answered elsewhere, withdrawn or replaced; the Queue's Answered tab says which."
+        ? "It was answered, withdrawn or replaced; the Queue's Answered tab says which."
         : `${outcome === "sent" ? "" : "Nothing was sent to the agent. "}Nothing else acts until you pick the next card.`}
     </span>
   </div>
