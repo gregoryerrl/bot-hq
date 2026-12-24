@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { forwardRef, useRef, useState, type KeyboardEvent } from "react";
+import { forwardRef, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { fileArgsInCommand } from "../components/FileViewerDialog";
@@ -26,13 +26,20 @@ import { relaySessionPath } from "./shellSetting";
 import { useStaged, useWorking } from "./useStaged";
 import { When } from "./When";
 
+/** A click that decides, and not the second one of a double click: by then
+ *  something else can stand under the pointer than what was aimed at. */
+export const once = (act: () => void) => (e: MouseEvent) => {
+  if (e.detail < 2) act();
+};
+
 /**
  * One open card, answered on the spot. Keyed by its `choice_id` by the
  * caller, so nothing typed or confirmed here can carry to another card.
  *
  * The truths it keeps (the brief, §2): a key acts only while this card holds
  * the focus and never while typing; one click sends exactly one answer (the
- * buttons lock while it is in flight); an aged gate shows its exact command
+ * buttons lock while it is in flight), and the second click of a double click
+ * none (`once`); an aged gate shows its exact command
  * and asks again before the second call; Approve stays locked while the
  * reviewer has not read the request. Words typed in the card's own field
  * answer it only through the button beside them.
@@ -236,7 +243,7 @@ export function QueueCard({
               : gate && " It counts as not approved, so what it asks for does not run."}
           </p>
           <div className="rl-acts">
-            <button type="button" className="rl-solid" disabled={!!busy} onClick={() => void discard()}>
+            <button type="button" className="rl-solid" disabled={!!busy} onClick={once(() => void discard())}>
               {busy ? "Discarding…" : "Discard it"}
             </button>
             <button type="button" className="rl-soft" disabled={!!busy} onClick={() => setDiscarding(false)}>
@@ -253,7 +260,7 @@ export function QueueCard({
           <pre className="rl-cmd">{stale.command}</pre>
           <ViewFiles command={stale.command} onViewFile={onViewFile} />
           <div className="rl-acts">
-            <button type="button" className="rl-solid" disabled={!!busy} onClick={() => void resolve(stale.picked, true)}>
+            <button type="button" className="rl-solid" disabled={!!busy} onClick={once(() => void resolve(stale.picked, true))}>
               {stale.picked === "Approve" ? "Approve it as it stands" : "Send it as it stands"}
             </button>
             <button type="button" className="rl-soft" disabled={!!busy} onClick={() => setStale(null)}>
@@ -269,12 +276,12 @@ export function QueueCard({
               className="rl-solid"
               disabled={!!busy || locked}
               title={locked ? "Waiting for the reviewer's read" : undefined}
-              onClick={() => void resolve("Approve")}
+              onClick={once(() => void resolve("Approve"))}
             >
               {busy === "Approve" ? (close ? "Closing…" : "Approving…") : close ? "Close the session" : "Approve"}
               <kbd>A</kbd>
             </button>
-            <button type="button" className="rl-soft" disabled={!!busy} onClick={() => void resolve(rejectPick(reason))}>
+            <button type="button" className="rl-soft" disabled={!!busy} onClick={once(() => void resolve(rejectPick(reason)))}>
               {busy?.startsWith("Reject") ? (close ? "Keeping open…" : "Rejecting…") : close ? "Keep open" : "Reject"}
               <kbd>X</kbd>
             </button>
@@ -318,7 +325,7 @@ export function QueueCard({
                   type="button"
                   className="rl-opt"
                   disabled={!!busy || held}
-                  onClick={() => void (gate ? resolve(option) : pick(option))}
+                  onClick={once(() => void (gate ? resolve(option) : pick(option)))}
                 >
                   {i < 9 && <kbd>{i + 1}</kbd>}
                   {busy === option ? (working ? "Staging…" : "Sending…") : option}
@@ -343,7 +350,7 @@ export function QueueCard({
                 type="button"
                 className="rl-soft"
                 disabled={!!busy || held || !own.trim()}
-                onClick={() => void pick(own.trim())}
+                onClick={once(() => void pick(own.trim()))}
               >
                 {working ? "Stage answer" : "Send answer"}
               </button>

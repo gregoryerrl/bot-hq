@@ -65,6 +65,9 @@ let messages: unknown[];
 let controllersFail = false;
 let noProject = false;
 let cardless = false;
+/** Sessions made while the test runs, and the read of `s-new`'s project. */
+let created: unknown[] = [];
+let projectOfNew: Promise<unknown>;
 let pending: unknown[];
 /** What is staged, as the backend holds it. */
 let slot: unknown;
@@ -108,6 +111,7 @@ beforeEach(() => {
   controllersFail = false;
   noProject = false;
   cardless = false;
+  created = [];
   slot = null;
   tasks = [];
   pending = [tray("s-1", "approval", "Push the branch?"), tray("s-drv", "choice", "Which slice next?")];
@@ -125,6 +129,7 @@ beforeEach(() => {
           session("s-drv", "alpha driver", "watching the queue"),
           session("s-1", "fix the parser #7", "working"),
           session("s-b", "beta chore", "working"),
+          ...created,
         ];
       case "list_controller_sessions":
         if (controllersFail) throw { kind: "DbError", message: "unreadable" };
@@ -132,6 +137,7 @@ beforeEach(() => {
       case "list_session_drivers":
         return drivers;
       case "get_session_project_info":
+        if (a["sessionId"] === "s-new") return projectOfNew;
         if (noProject && a["sessionId"] === "s-drv") return { project: null, provenance: "none" };
         return { project: a["sessionId"] === "s-b" ? "beta" : "alpha", provenance: "explicit" };
       case "list_projects":
@@ -636,6 +642,38 @@ describe("the Driver radio", () => {
     expect(none.getByText("1 open card · No Driver session open for beta")).toBeInTheDocument();
     fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
     expect(radio().getAllByRole("tab").map((t) => t.textContent)).toEqual(["Standing", "Cards 1"]);
+  it("keeps the open card and what is typed while a new session's read is pending, and takes no focus from another field", async () => {
+    const router = renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Cards 2" }));
+    fireEvent.click(await radio().findByRole("button", { name: /Push the branch\?/ }));
+    const reason = await radio().findByLabelText("Rejection reason");
+    fireEvent.change(reason, { target: { value: "not yet" } });
+    const elsewhere = document.body.appendChild(document.createElement("input"));
+    try {
+      elsewhere.focus();
+      // A session is made; the answer about its project is slow.
+      let answer = () => {};
+      projectOfNew = new Promise((done) => (answer = () => done({ project: "gamma", provenance: "explicit" })));
+      created = [session("s-new", "a new one", "starting")];
+      act(() => fire("session:created", { session_id: "s-new" }));
+      await waitFor(() => expect(calls("get_session_project_info").some(([, a]) => (a as { sessionId: string }).sessionId === "s-new")).toBe(true));
+      expect(radio().queryByText("Tuning in…")).toBeNull();
+      expect(radio().getByLabelText("Rejection reason")).toBe(reason);
+      await act(async () => answer());
+      expect(await radio().findByText(/No Driver session open for beta, gamma|gamma/)).toBeInTheDocument();
+      expect(radio().getByLabelText("Rejection reason")).toBe(reason);
+      expect(reason).toHaveValue("not yet");
+      expect(elsewhere).toHaveFocus();
+      // A link opens a card, and leaves the field its keys too.
+      await act(() => router.navigate("/relay?open=c-s-drv"));
+      expect(await radio().findByRole("region", { name: /^Question from/ })).toBeInTheDocument();
+      expect(elsewhere).toHaveFocus();
+    } finally {
+      elsewhere.remove();
+    }
+  });
+
     fireEvent.click(await radio().findByRole("button", { name: /Which colour\?/ }));
     fireEvent.click(within(await radio().findByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ }));
     await waitFor(() => expect(calls("send_user_response").map(([, a]) => a)).toEqual([{ sessionId: "s-b", text: "", picks: [{ choice_id: "c-s-b", picked: "Yes" }] }]));

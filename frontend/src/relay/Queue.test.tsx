@@ -353,6 +353,19 @@ describe("a question", () => {
   });
 });
 
+  it("decides nothing by the second click of a double click", async () => {
+    pending = [gate({ choice_id: "g-1" }), card()];
+    const router = renderQueue("/relay/queue?card=g-1");
+    for (const name of [/^Approve/, /^Reject/]) {
+      fireEvent.click(await screen.findByRole("button", { name }), { detail: 2 });
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard it" }), { detail: 2 });
+    await act(() => router.navigate("/relay/queue?card=c-1"));
+    fireEvent.click(await screen.findByRole("button", { name: /Yes/ }), { detail: 2 });
+    for (const command of ["resolve_choice", "discard_choice", "send_user_response"]) expect(calls(command)).toHaveLength(0);
+  });
+
 describe("Discard", () => {
   it("asks first, sends no answer, and says so", async () => {
     pending = [gate()];

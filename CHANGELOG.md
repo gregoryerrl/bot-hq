@@ -7,7 +7,7 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
-**Relay: cards are answered at the Driver's station.** A row in the radio's Cards pane opens the whole card under it, with the exact command, the reviewer's read and the same buttons and keys as in the Queue; a card on the Desk opens there too. A last station, "No Driver", holds the sessions and tasks no open Driver directs, while there are any.
+**Relay: cards are answered at the Driver's station.** A row in the radio's Cards pane opens the whole card under it, with the exact command, the reviewer's read and the same buttons and keys as in the Queue; a card on the Desk opens there too. An open card and what you typed on it stay while a new session is read, a card takes the keyboard only when you pick it, and the second click of a double click decides nothing. A last station, "No Driver", holds the sessions and tasks no open Driver directs, while there are any.
 
 **A Driver can tell you what it would pick on a card.** `app_control note` puts a Driver's read beside another session's card: what it would pick and why, in at most 600 characters. You see it on the card in both interfaces, as text. It answers nothing and releases nothing, and the session that asked never sees it.
 

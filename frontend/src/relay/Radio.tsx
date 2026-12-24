@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { useNow } from "../hooks/useNow";
@@ -15,7 +15,7 @@ import { cardRow, type Card, type Outcome } from "./cards";
 import { MessageBox } from "./MessageBox";
 import { MOVE_LABEL, refLabel, type Member, type Move, type WorkItem } from "./model";
 import { Icon, Sprite } from "./Pixels";
-import { CardAfter, QueueCard } from "./QueueCard";
+import { CardAfter, once, QueueCard } from "./QueueCard";
 import { RadioChat } from "./RadioChat";
 import { RadioControl, RadioLog } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
@@ -62,26 +62,31 @@ export function Radio() {
   // A card asked for by a link, until the station it stands under is known.
   const [wanted, setWanted] = useState<string | null>(null);
   const [gone, setGone] = useState(false);
+  // The card the user picked a moment ago: opened, it takes the focus, once.
+  const picked = useRef<string | null>(null);
 
   // Nothing is drawn from partial reads: a station's counts rest on the
-  // Desk's reads, its name on its project's.
+  // Desk's reads, its name on its project's. A read that starts later (a new
+  // session's project) leaves the stations as they last stood, so what is open
+  // and typed in the tuned one stays.
   const state = desk.reads.state !== "ready" ? desk.reads : readState(projectReads);
-  const list =
-    state.state === "ready"
-      ? stations({
-          controllers: desk.controllers,
-          sessions: desk.sessions,
-          projectOf,
-          halts: desk.halts,
-          needs: desk.needs,
-          cards: desk.cards,
-          paused: (id) => activity[id] === "paused",
-          items: desk.items,
-          driverOf: desk.driverOf,
-          now,
-        })
-      : [];
-  const rest = state.state === "ready" ? noDriver(desk.items, list, desk.driverOf, desk.cards) : null;
+  const stood = useRef<{ list: Station[]; rest: Undriven | null } | null>(null);
+  if (state.state === "ready") {
+    const list = stations({
+      controllers: desk.controllers,
+      sessions: desk.sessions,
+      projectOf,
+      halts: desk.halts,
+      needs: desk.needs,
+      cards: desk.cards,
+      paused: (id) => activity[id] === "paused",
+      items: desk.items,
+      driverOf: desk.driverOf,
+      now,
+    });
+    stood.current = { list, rest: noDriver(desk.items, list, desk.driverOf, desk.cards) };
+  }
+  const { list, rest } = stood.current ?? { list: [], rest: null };
   const places: (Station | Undriven)[] = rest ? [...list, rest] : list;
   const place = places.find((p) => p.sessionId === tuned) ?? (requested ? undefined : places[0]);
   const tune = (id: string, to: Pane, card: string | null = null) => {
@@ -105,7 +110,11 @@ export function Radio() {
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     const card = params.get("open");
-    if (card) setWanted(card);
+    if (card) {
+      setWanted(card);
+      // Opened by a read that answers later, it is not what the user is at.
+      picked.current = state.state === "ready" ? card : null;
+    }
     const id = params.get("radio");
     if (!id) return;
     const to = params.get("pane") as Pane | null;
@@ -121,10 +130,11 @@ export function Radio() {
         <h2 className="rl-radiotitle">
           <Icon name="signal" /> Driver radio
         </h2>
-        {state.state === "loading" && <p className="rl-empty">Tuning in…</p>}
+        {state.state === "loading" && !stood.current && <p className="rl-empty">Tuning in…</p>}
         {state.state === "failed" && (
           <p className="rl-alert" role="alert">
-            No answer from {state.what.join(", ")}: the stations are not shown.
+            No answer from {state.what.join(", ")}: the stations are{" "}
+            {stood.current ? "shown as they last stood" : "not shown"}.
           </p>
         )}
         {state.state === "ready" && list.length === 0 && <p className="rl-empty">No Driver session open.</p>}
@@ -207,7 +217,11 @@ export function Radio() {
             id: tuned === place.sessionId ? cardId : null,
             all: desk.cards,
             titleOf: (id) => desk.sessions.find((s) => s.id === id)?.title ?? id,
-            onOpen: (id) => tune(place.sessionId, "cards", id),
+            onOpen: (id) => {
+              picked.current = id;
+              tune(place.sessionId, "cards", id);
+            },
+            picked,
           }}
           halts={desk.halts}
           driverOf={desk.driverOf}
@@ -238,6 +252,13 @@ interface OpenCard {
   all: Card[];
   titleOf: (sessionId: string) => string;
   onOpen: (choiceId: string | null) => void;
+  /** The card the user picked and whose focus is still owed. */
+  picked: MutableRefObject<string | null>;
+}
+
+/** Hands `el` the focus, unless the user is typing somewhere. */
+function focusOf(el: HTMLElement | null | undefined) {
+  if (!document.activeElement?.matches("input, textarea, select, [contenteditable]")) el?.focus();
 }
 
 function Tuned({
@@ -260,7 +281,8 @@ function Tuned({
   driverOf: DriverOf;
   now: number;
 }) {
-  const open = place.yours.cards;
+  // The place can be as it last stood; the cards that are open are known.
+  const open = card.all.filter((c) => place.yours.cards.some((y) => y.choice_id === c.choice_id));
   const pane = station || UNDRIVEN_PANES.includes(asked) ? asked : "standing";
   const tabs: [Pane, string][] = [
     ["chat", "Chat"],
@@ -524,7 +546,8 @@ function WorkerHalt({
 /**
  * The open cards of what stands here, the queue's urgent ones first. A row
  * opens its whole card under it, one at a time, and hands it the focus: its
- * keys act on the card the user just picked. After an answer nothing opens by
+ * keys act on the card the user just picked, and on no card that comes back or
+ * opens while the user is typing elsewhere. After an answer nothing opens by
  * itself.
  */
 function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
@@ -534,12 +557,15 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
   const [viewFile, setViewFile] = useState<{ sessionId: string; path: string } | null>(null);
   const opened = open.all.find((c) => c.choice_id === open.id);
   const rows = opened && !cards.includes(opened) ? [opened, ...cards] : cards;
+  const { picked } = open;
   useEffect(() => {
-    if (open.id) pane.current?.querySelector<HTMLElement>(".rl-qcard")?.focus();
-  }, [open.id]);
+    if (!open.id || picked.current !== open.id) return;
+    picked.current = null;
+    focusOf(pane.current?.querySelector<HTMLElement>(".rl-qcard"));
+  }, [open.id, picked]);
   const outcome = !opened && open.id ? settled[open.id] : undefined;
   useEffect(() => {
-    if (outcome) after.current?.focus();
+    if (outcome) focusOf(after.current);
   }, [outcome]);
   // A row that comes or goes above the open card must not move the card's
   // buttons under the pointer (WebKit does not anchor a scroll by itself).
@@ -581,8 +607,7 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
   );
 }
 
-/** One open card on one line. The second click of a double click does nothing:
- *  by then the row has opened or closed its card. */
+/** One open card on one line; a double click opens it and no more. */
 function CardRow({ card, expanded, onClick }: { card: Card; expanded?: boolean; onClick: () => void }) {
   const { what, line } = cardRow(card);
   return (
@@ -590,9 +615,7 @@ function CardRow({ card, expanded, onClick }: { card: Card; expanded?: boolean; 
       type="button"
       className="rl-rcard rl-opens"
       aria-expanded={expanded}
-      onClick={(e) => {
-        if (e.detail < 2) onClick();
-      }}
+      onClick={once(onClick)}
     >
       <small>{what}</small>
       {line}
