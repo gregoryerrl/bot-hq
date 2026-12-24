@@ -72,7 +72,7 @@ describe("a session's move", () => {
   });
 
   const drv = { session_id: "d", held: false, cannot_be_woken: null };
-  const halted =(driver: HaltDriver | null): NeedsYou => ({ ...none, halt: { reason: "r", declaredBy: "hands", driver } });
+  const halted = (driver: HaltDriver | null): NeedsYou => ({ ...none, halt: { reason: "r", declaredBy: "hands", driver } });
   const held: NeedsYou = { ...none, held: { reason: "r" } };
 
   it("is its Driver's when it is halted with no card and a Driver directs or holds it", () => {

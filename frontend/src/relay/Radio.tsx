@@ -124,7 +124,8 @@ export function Radio() {
   useEffect(() => {
     if (wanted === null || state.state !== "ready") return;
     if (typeof wanted === "number") {
-      if (!docs.items && !docs.failed) return;
+      // Not read yet, or unreadable, which Standing says: neither is "gone".
+      if (!docs.items) return;
       setWanted(null);
       const at = places.find((p) => p.yours.docs.some((d) => d.id === wanted));
       if (at) tune(at.sessionId, "docs", null, wanted);

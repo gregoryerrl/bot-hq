@@ -6,6 +6,7 @@ import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import type { WatchView } from "../lib/bindings";
 import { useActivityStore } from "../stores/activity";
+import { CriticalStrip } from "./CriticalStrip";
 import { watchSentence } from "./RadioWatches";
 import RelayApp from "./RelayApp";
 
@@ -888,6 +889,17 @@ describe("the Driver radio", () => {
     fireEvent.click(head);
     fireEvent.keyDown(head, { key: "Escape" });
     expect(strip.queryByRole("listitem")).toBeNull();
+  });
+
+  it("never opens the critical list by itself: one that emptied is closed for the next row", () => {
+    const row = { key: "d", title: "a Driver", what: "at its provider's limit", counted: true, step: null };
+    const strip = (rows: (typeof row)[]) => <CriticalStrip critical={{ rows, unread: [], pending: false }} onGo={() => {}} />;
+    const { rerender } = render(strip([row]));
+    fireEvent.click(screen.getByRole("button"));
+    expect(screen.getByRole("listitem")).toBeInTheDocument();
+    rerender(strip([]));
+    rerender(strip([row]));
+    expect(screen.queryByRole("listitem")).toBeNull();
   });
 
   it("keeps its critical line while nothing is, and says when a read behind it gave no answer", async () => {

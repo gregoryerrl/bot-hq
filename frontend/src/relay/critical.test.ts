@@ -59,6 +59,9 @@ describe("what is critical", () => {
       { what: `at its provider's limit, ${wakesLabel(wakesAt, NOW)}`, counted: true, step: { kind: "driver", id: "d" } },
     ]);
     expect(read({ stuck })).toMatchObject([{ what: "at its provider's limit, and bot-hq no longer resumes it by itself" }]);
+    // The moment after the wake time, before the wake is read here.
+    const overdue = { ...halt, halt: { ...halt.halt, overdue: true } } as unknown as NeedsYou;
+    expect(read({ stuck, needs: { d: overdue } })).toMatchObject([{ what: "at its provider's limit, and its wake time has passed" }]);
   });
 
   it("lists a Driver nothing wakes only while a session's halt is its move", () => {

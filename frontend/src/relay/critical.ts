@@ -73,8 +73,13 @@ function ofSession(id: string, title: string, input: CriticalInput): CriticalRow
   const stuck = paused ? undefined : input.stuck.find((d) => d.session_id === id);
   if (heard("dead") || stuck?.kind === "dead") return row("a participant stopped after errors");
   if (stuck?.kind === "provider_limit") {
-    const at = input.needs[id]?.wakesAt;
-    return row(`at its provider's limit, ${at ? wakesLabel(at, input.now) : "and bot-hq no longer resumes it by itself"}`);
+    const need = input.needs[id];
+    const next = need?.wakesAt
+      ? wakesLabel(need.wakesAt, input.now)
+      : need?.halt?.overdue
+        ? "and its wake time has passed"
+        : "and bot-hq no longer resumes it by itself";
+    return row(`at its provider's limit, ${next}`);
   }
   if (stuck?.kind === "no_watch" && Object.values(input.needs).some((n) => n.halt?.driver?.session_id === id))
     return row("halted with nothing to wake it, and a session under it waits for it");

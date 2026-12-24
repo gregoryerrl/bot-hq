@@ -20,6 +20,8 @@ export function CriticalStrip({ critical, onGo }: { critical: Critical; onGo: (s
   const [open, setOpen] = useState(false);
   const { words, first } = criticalHead(critical);
   const some = rows.length > 0 || unread.length > 0;
+  // A list that emptied is closed: the next row must not open it by itself.
+  if (open && !some) setOpen(false);
   return (
     <section
       className={cn("rl-critical", rows.some((r) => r.counted) && "rl-counted")}
