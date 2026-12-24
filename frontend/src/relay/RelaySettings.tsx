@@ -5,8 +5,8 @@ import { HOSTED_BASE } from "./shellSetting";
 /**
  * Relay's Settings page (`/relay/settings`, `?tab=` as the classic page):
  * Relay's tab rail over the classic Settings panels themselves — one
- * implementation of every form, drawn on the classic background. The
- * classic Settings page stays reachable, hosted.
+ * implementation of every form, in Relay's palette (`rl-skin`). The classic
+ * Settings page stays reachable, hosted.
  */
 export function RelaySettings() {
   return (
@@ -17,7 +17,7 @@ export function RelaySettings() {
           Open the classic page
         </Link>
       </header>
-      <div className="rl-settbody rl-hosted bg-background text-on-surface">
+      <div className="rl-settbody rl-hosted rl-skin">
         <Settings rail="relay" />
       </div>
     </div>

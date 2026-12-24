@@ -239,7 +239,16 @@ function SessionTileLoader({
   );
 }
 
-export function Dashboard() {
+/**
+ * The sessions, and the New session dialog. `dialogOnly` (Relay's "+ Session",
+ * over whatever page it was pressed on) draws that dialog alone, open from the
+ * start; the classic UI passes nothing.
+ */
+export function Dashboard({
+  dialogOnly,
+}: {
+  dialogOnly?: { onClose: () => void; onCreated: (sessionId: string) => void };
+}) {
   const {
     data: sessions = [],
     refetch,
@@ -432,13 +441,17 @@ export function Dashboard() {
   // user's, as on every other Relay page; null in the classic UI.
   const relayDrivers = useRelayDrivers();
 
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState(dialogOnly !== undefined);
   // Inline create-session error so a rejected mutation doesn't leave the dialog
   // silently stuck on "Creating…" (the dialog stays open on failure to show it).
   const [createError, setCreateError] = useState<string | null>(null);
   // Every way out of the dialog — Escape, the scrim, the close button, Cancel.
   // Stable, so the Dialog's Escape listener is not re-bound on every render.
-  const closeCreate = useCallback(() => setCreating(false), []);
+  const dialogClosed = dialogOnly?.onClose;
+  const closeCreate = useCallback(() => {
+    setCreating(false);
+    dialogClosed?.();
+  }, [dialogClosed]);
 
   // ⌘/Ctrl-N lands here as `/?new=1` (see Shell) — open the dialog and eat
   // the param so refresh/back doesn't re-open it.
@@ -489,6 +502,12 @@ export function Dashboard() {
     // them on Default, so there is nothing else to clear here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [creating]);
+
+  // A dialog that opens with its page (`dialogOnly`, `?new=1`) is reset before
+  // the worktree default has been read: take it when it lands.
+  useEffect(() => {
+    if (worktreeDefault !== undefined) setUseWorktree(worktreeDefault !== "0");
+  }, [worktreeDefault]);
 
   // Every row has a role. Until then Create is disabled — a participant with no
   // role is a participant with no capabilities, and guessing one for the user
@@ -627,6 +646,7 @@ export function Dashboard() {
         setSelectedProject("");
         setCreating(false);
         refetch();
+        dialogOnly?.onCreated(id);
       }
     }
   };
@@ -642,7 +662,9 @@ export function Dashboard() {
   }, [creating]);
 
   return (
-    <div className="mx-auto h-full max-w-6xl overflow-y-auto overflow-x-hidden px-6 py-6">
+    <div className={dialogOnly ? undefined : "mx-auto h-full max-w-6xl overflow-y-auto overflow-x-hidden px-6 py-6"}>
+      {!dialogOnly && (
+      <>
       <div className="mb-6 flex items-center justify-between">
         <div>
           <h2 className="font-headline-lg text-headline-lg text-on-surface">Sessions</h2>
@@ -657,6 +679,8 @@ export function Dashboard() {
         </Button>
       </div>
       <PresetOfferBanner />
+      </>
+      )}
       {/* The `lg` Dialog: the FIXED frame (user 2026-08-25), shared with the
           model dialog — adding participants scrolls the roster list instead of
           growing the dialog; the full rationale sits on `ui/Dialog`'s `lg`. Its
@@ -1161,6 +1185,8 @@ export function Dashboard() {
           </div>
         </Dialog>
       )}
+      {!dialogOnly && (
+      <>
       {sessions.length > 0 && (
         <div className="relative mb-4">
           <Input
@@ -1292,6 +1318,8 @@ export function Dashboard() {
             </div>
           ))}
         </div>
+      )}
+      </>
       )}
     </div>
   );

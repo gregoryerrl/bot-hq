@@ -292,7 +292,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
         </div>
         {!closed && <SessionControls sessionId={sessionId} noun="session" />}
       </header>
-      <div className="rl-sessbody rl-hosted bg-background text-on-surface">
+      <div className="rl-sessbody rl-hosted rl-skin">
         <section className="rl-sesschat" aria-label="Chat">
           <div className="rl-sesslog">
             <ChatPane sessionId={sessionId} onViewFile={onViewFile} />

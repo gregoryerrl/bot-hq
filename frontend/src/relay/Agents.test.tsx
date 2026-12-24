@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { createMemoryRouter, RouterProvider, useLocation } from "react-router-dom";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -71,6 +71,14 @@ beforeEach(() => {
         return { project: "alpha", provenance: "explicit" };
       case "list_controller_sessions":
         return [{ session_id: "s-drv", slugs: ["driver"] }];
+      case "list_projects":
+        return [{ name: "alpha", display_name: "alpha", working_repo_path: "/repo/alpha" }];
+      case "list_roles":
+        return [{ id: 1, slug: "hands", display_name: "HANDS", capabilities: ["edit_files"], default_model_id: null }];
+      case "get_app_setting":
+        return a["key"] === "worktree_default" ? "0" : null;
+      case "create_session":
+        return session(a["id"] as string, a["title"] as string);
       case "native_projects":
         return [{ project: "alpha" }];
       case "native_tasks":
@@ -93,10 +101,6 @@ beforeEach(() => {
   vi.mocked(listen).mockImplementation(async () => () => {});
 });
 
-function HostedHome() {
-  return <p>the hosted dashboard {useLocation().search}</p>;
-}
-
 function renderAgents() {
   const router = createMemoryRouter(
     [
@@ -105,7 +109,6 @@ function renderAgents() {
         element: (
           <RelayApp
             classicPages={[
-              { index: true, element: <HostedHome /> },
               { path: "sessions/:id", element: <p>a hosted session</p> },
               { path: "projects/:project/tasks/:task", element: <p>a hosted task</p> },
             ]}
@@ -198,12 +201,37 @@ describe("Agents", () => {
     expect(main().queryByText("a dormant one")).not.toBeInTheDocument();
   });
 
-  it("opens the classic new-session dialog from \"+ Session\", on the hosted dashboard", async () => {
+  it("opens the classic New session dialog from \"+ Session\" over the page, which stays when it is cancelled", async () => {
     const router = renderAgents();
-    screen.getByRole("button", { name: "+ Session" }).click();
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/classic"));
-    expect(router.state.location.search).toBe("?new=1");
-    expect(await screen.findByText("the hosted dashboard ?new=1")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "+ Session" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New session" }));
+    expect(router.state.location.pathname).toBe("/relay/agents");
+    // The dialog alone: no second list of the sessions under it.
+    expect(screen.queryByRole("button", { name: "+ New session" })).toBeNull();
+    // Its keys are its own: a page-wide key leads nowhere while it is open.
+    fireEvent.keyDown(dialog.getByRole("button", { name: "Cancel" }), { key: "h" });
+    expect(router.state.location.pathname).toBe("/relay/agents");
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(router.state.location.pathname).toBe("/relay/agents");
+  });
+
+  it("opens the page of a session it created", async () => {
+    const router = renderAgents();
+    fireEvent.click(screen.getByRole("button", { name: "+ Session" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New session" }));
+    fireEvent.change(dialog.getByRole("textbox", { name: "Title" }), { target: { value: "a new one" } });
+    await dialog.findByRole("option", { name: "HANDS" });
+    fireEvent.change(dialog.getByRole("combobox", { name: "Participant 1 role" }), { target: { value: "1" } });
+    // The user's own default for a worktree, though the dialog opened before it was read.
+    fireEvent.change(dialog.getByRole("combobox", { name: /^Project/ }), { target: { value: "alpha" } });
+    expect(dialog.getByRole("checkbox", { name: /Isolated git worktree/ })).not.toBeChecked();
+    fireEvent.click(dialog.getByRole("button", { name: "Create session" }));
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/relay\/sessions\/s-/));
+    const made = mockInvoke.mock.calls.find(([c]) => c === "create_session")?.[1] as { id: string; title: string };
+    expect(made.title).toBe("a new one");
+    expect(router.state.location.pathname).toBe(`/relay/sessions/${made.id}`);
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("takes the state from the runtime snapshot, re-read on a live event, never from an older store entry", async () => {

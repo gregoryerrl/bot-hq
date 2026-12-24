@@ -1,6 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Navigate, Outlet, useLocation, useNavigate, useRoutes, type RouteObject } from "react-router-dom";
+import { Dashboard } from "../app/Dashboard";
 import { HostedInRelay } from "../hooks/useHostedInRelay";
 import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
@@ -17,7 +18,7 @@ import { SessionPage } from "./SessionPage";
 import { RelayTask } from "./RelayTask";
 import { RelaySettings } from "./RelaySettings";
 import "./relay.css";
-import { HOSTED_BASE, RELAY_BASE, UI_SHELL_QUERY_KEY, setUiShell } from "./shellSetting";
+import { HOSTED_BASE, RELAY_BASE, UI_SHELL_QUERY_KEY, relaySessionPath, setUiShell } from "./shellSetting";
 import { Ticker, useTickerFeed } from "./Ticker";
 import { TopBar } from "./TopBar";
 
@@ -41,13 +42,14 @@ export function useBackToClassic() {
 
 const SETTINGS_PATH = `${RELAY_BASE}/settings`;
 
-/** A hosted classic page sits on the classic background, as it would at home,
- *  and gets the pane's height, as the classic shell's `main` gives it. It is
- *  told it is hosted, so a halt reads there as it does on Relay's own pages. */
+/** A hosted classic page takes Relay's palette (`rl-skin`: its colours, nothing
+ *  of its markup), and gets the pane's height, as the classic shell's `main`
+ *  gives it. It is told it is hosted, so a halt reads there as it does on
+ *  Relay's own pages. */
 function Hosted() {
   return (
     <HostedInRelay.Provider value={true}>
-      <div className="rl-hosted bg-background text-on-surface">
+      <div className="rl-hosted rl-skin">
         <Outlet />
       </div>
     </HostedInRelay.Provider>
@@ -63,6 +65,9 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   const { back, error } = useBackToClassic();
   const [calm, setCalm] = useState(false);
   const [help, setHelp] = useState(false);
+  // "+ Session": the New session dialog, over the page he is on.
+  const [creating, setCreating] = useState(false);
+  const closeCreating = useCallback(() => setCreating(false), []);
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
   const hosted = pathname.startsWith(HOSTED_BASE);
@@ -94,7 +99,8 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
-      const action = keyAction(e, hosted);
+      // An open dialog keeps its keys, as a hosted page does.
+      const action = keyAction(e, hosted || creating);
       if (!action) return;
       if (action === "escape") {
         if (help) {
@@ -120,7 +126,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [hosted, help, navigate]);
+  }, [hosted, help, creating, navigate]);
   const page = useRoutes([
     { index: true, element: <Desk /> },
     { path: "queue", element: <Queue /> },
@@ -140,6 +146,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
         onCalm={() => setCalm((c) => !c)}
         onHelp={() => setHelp((h) => !h)}
         onBack={() => void back()} backError={error}
+        onNewSession={() => setCreating(true)}
         settingsPath={settingsPath}
         settingsOpen={pathname === SETTINGS_PATH} />
       <div className="rl-main">
@@ -153,6 +160,19 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
           <Radio />
         </aside>
       </div>
+      {creating && (
+        <div className="rl-skin rl-over">
+          <Dashboard
+            dialogOnly={{
+              onClose: closeCreating,
+              onCreated: (id) => {
+                closeCreating();
+                navigate(relaySessionPath(id));
+              },
+            }}
+          />
+        </div>
+      )}
       {help && <KeyHelp onClose={() => setHelp(false)} />}
     </div>
   );

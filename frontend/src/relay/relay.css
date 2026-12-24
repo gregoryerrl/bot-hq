@@ -656,15 +656,23 @@
 .relay .rl-taskhead { display: grid; gap: 6px; padding-bottom: 12px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
 .relay .rl-taskhead .rl-sessline a { color: var(--info); }
 
-/* ---- Relay's skin over a classic body (`rl-skin`; the task page) ----
-   The classic components keep their markup, reads, controls and guards; only
-   their colour and type utilities are mapped to Relay's palette here, so the
-   body reads as Relay's without a second implementation. Every utility the
-   task page's body uses is listed (TaskPage, CheckoutTrust, PlannerParts,
-   Markdown, ConfirmDialog, ui/Dialog, ui/Button, ui/Chip, ui/Textarea); a
+/* ---- Relay's skin over a classic body (`rl-skin`) ----
+   The task and session pages' bodies, Settings, the hosted classic pages and
+   the New session dialog. The classic components keep their markup, reads,
+   controls and guards; only their colour and type utilities are mapped to
+   Relay's palette here, so a body reads as Relay's without a second
+   implementation. Every utility of `app/` and `components/` is listed
+   (`relayCss.test.ts`), but for the participants' own colours (`author-*`); a
    hover or focus variant is listed beside its base, which would otherwise
    outrank it. A dialog draws in place (no portal), so it takes the skin too. */
 .relay .rl-skin { background: var(--bg); color: var(--text); font-family: var(--sans); }
+/* A border with no colour class (Tailwind's default). No weight of its own, so
+   every border utility still wins over it. */
+:where(.relay .rl-skin) *,
+:where(.relay .rl-skin) *::before,
+:where(.relay .rl-skin) *::after { border-color: var(--line); }
+/* A classic dialog drawn over a Relay page: no box of its own in the frame. */
+.relay .rl-over { display: contents; }
 /* Markdown inside a Relay panel or bubble: its ground, and its type scaled to it. */
 .relay .rl-skin.rl-md:not(.rl-bubble) { background: none; }
 .relay .rl-md .text-body-md { font-size: 13px; line-height: 1.5; }
@@ -672,9 +680,16 @@
 .relay .rl-md .text-headline-md { font-size: 15px; line-height: 1.35; font-weight: 700; }
 .relay .rl-skin .font-body-md,
 .relay .rl-skin .font-headline-md,
-.relay .rl-skin .font-headline-lg { font-family: var(--sans); }
-.relay .rl-skin .font-code-sm,
-.relay .rl-skin .font-label-caps { font-family: var(--mono); }
+.relay .rl-skin .font-headline-lg,
+.relay .rl-skin .font-label-caps { font-family: var(--sans); }
+.relay .rl-skin .font-code-sm { font-family: var(--mono); }
+/* Sentences and what is pressed read as Relay's do; ids, paths and commands
+   (a span, a <code>, a <pre>) stay mono. */
+.relay .rl-skin p.font-code-sm,
+.relay .rl-skin button.font-code-sm,
+.relay .rl-skin button .font-code-sm,
+.relay .rl-skin label.font-code-sm { font-family: var(--sans); }
+.relay .rl-skin .rounded { border-radius: 6px; }
 .relay .rl-skin .bg-background,
 .relay .rl-skin .bg-surface { background-color: var(--bg); }
 .relay .rl-skin .bg-surface-container-lowest { background-color: var(--bg2); }
@@ -722,6 +737,101 @@
 .relay .rl-skin .hover\:bg-error-container\/80:hover { background-color: color-mix(in srgb, var(--bad-dim) 80%, var(--surf3)); }
 .relay .rl-skin .border-error-container,
 .relay .rl-skin .hover\:border-error-container\/80:hover { border-color: var(--bad); }
+/* What the other classic bodies use beyond the task page's: grounds, dots. */
+.relay .rl-skin .bg-surface-container-low { background-color: color-mix(in srgb, var(--surf) 60%, var(--bg2)); }
+.relay .rl-skin .bg-secondary { background-color: var(--halt); }
+.relay .rl-skin .bg-tertiary { background-color: var(--info); }
+.relay .rl-skin .bg-success { background-color: var(--ok); }
+.relay .rl-skin .bg-warning { background-color: var(--warn); }
+.relay .rl-skin .bg-error { background-color: var(--bad); }
+.relay .rl-skin .bg-background\/95 { background-color: color-mix(in srgb, var(--bg) 95%, var(--clear)); }
+.relay .rl-skin .bg-surface-container-lowest\/50 { background-color: color-mix(in srgb, var(--bg2) 50%, var(--clear)); }
+.relay .rl-skin .bg-surface-container\/40 { background-color: color-mix(in srgb, var(--surf) 40%, var(--clear)); }
+.relay .rl-skin .bg-surface-container\/50 { background-color: color-mix(in srgb, var(--surf) 50%, var(--clear)); }
+.relay .rl-skin .bg-surface-container\/60 { background-color: color-mix(in srgb, var(--surf) 60%, var(--clear)); }
+.relay .rl-skin .bg-surface-container-highest,
+.relay .rl-skin .hover\:bg-surface-container-highest:hover { background-color: var(--surf3); }
+.relay .rl-skin .hover\:bg-surface-container-high\/50:hover { background-color: color-mix(in srgb, var(--surf2) 50%, var(--clear)); }
+.relay .rl-skin .hover\:bg-surface-container-high\/60:hover { background-color: color-mix(in srgb, var(--surf2) 60%, var(--clear)); }
+.relay .rl-skin .hover\:bg-surface-variant\/50:hover { background-color: color-mix(in srgb, var(--surf3) 50%, var(--clear)); }
+.relay .rl-skin .bg-outline-variant { background-color: var(--line2); }
+.relay .rl-skin .bg-outline-variant\/15 { background-color: color-mix(in srgb, var(--line2) 25%, var(--clear)); }
+.relay .rl-skin .bg-on-surface-variant { background-color: var(--mute); }
+.relay .rl-skin .bg-on-primary { background-color: var(--inverse); }
+.relay .rl-skin .bg-scrim\/40 { background-color: color-mix(in srgb, var(--scrim) 60%, var(--clear)); }
+/* … text and carets … */
+.relay .rl-skin .text-on-background,
+.relay .rl-skin .hover\:text-on-surface:hover { color: var(--text); }
+.relay .rl-skin .hover\:text-on-surface-variant:hover { color: var(--mute); }
+.relay .rl-skin .text-on-surface-variant\/70 { color: color-mix(in srgb, var(--mute) 75%, var(--clear)); }
+.relay .rl-skin .text-on-surface-variant\/60 { color: color-mix(in srgb, var(--mute) 68%, var(--clear)); }
+.relay .rl-skin .text-on-surface-variant\/40 { color: color-mix(in srgb, var(--mute) 50%, var(--clear)); }
+.relay .rl-skin .text-subtle,
+.relay .rl-skin .text-outline { color: var(--dim); }
+.relay .rl-skin .text-outline-variant { color: var(--line2); }
+.relay .rl-skin .placeholder\:text-on-surface-variant::placeholder,
+.relay .rl-skin .placeholder\:text-subtle::placeholder { color: var(--dim); }
+.relay .rl-skin .hover\:text-primary:hover { color: var(--grape); }
+.relay .rl-skin .hover\:text-success:hover { color: var(--ok); }
+.relay .rl-skin .hover\:text-error:hover,
+.relay .rl-skin .hover\:text-on-error-container:hover { color: var(--bad); }
+.relay .rl-skin .caret-primary { caret-color: var(--grape); }
+.relay .rl-skin .accent-primary { accent-color: var(--grape); }
+/* … tints … */
+.relay .rl-skin .bg-primary\/5 { background-color: color-mix(in srgb, var(--grape) 5%, var(--clear)); }
+.relay .rl-skin .bg-primary\/10 { background-color: color-mix(in srgb, var(--grape) 10%, var(--clear)); }
+.relay .rl-skin .hover\:bg-primary\/15:hover { background-color: color-mix(in srgb, var(--grape) 15%, var(--clear)); }
+.relay .rl-skin .bg-primary\/20 { background-color: color-mix(in srgb, var(--grape) 20%, var(--clear)); }
+.relay .rl-skin .hover\:bg-primary\/40:hover { background-color: color-mix(in srgb, var(--grape) 40%, var(--clear)); }
+.relay .rl-skin .bg-secondary\/5 { background-color: color-mix(in srgb, var(--halt) 5%, var(--clear)); }
+.relay .rl-skin .bg-secondary\/25 { background-color: color-mix(in srgb, var(--halt) 25%, var(--clear)); }
+.relay .rl-skin .bg-tertiary\/10 { background-color: color-mix(in srgb, var(--info) 10%, var(--clear)); }
+.relay .rl-skin .bg-tertiary\/20 { background-color: color-mix(in srgb, var(--info) 20%, var(--clear)); }
+.relay .rl-skin .bg-tertiary-container\/30 { background-color: color-mix(in srgb, var(--info) 10%, var(--clear)); }
+.relay .rl-skin .bg-success\/10 { background-color: color-mix(in srgb, var(--ok) 10%, var(--clear)); }
+.relay .rl-skin .hover\:bg-success\/15:hover { background-color: color-mix(in srgb, var(--ok) 15%, var(--clear)); }
+.relay .rl-skin .bg-success\/20 { background-color: color-mix(in srgb, var(--ok) 20%, var(--clear)); }
+.relay .rl-skin .bg-warning\/10,
+.relay .rl-skin .bg-warning-container\/20 { background-color: color-mix(in srgb, var(--warn) 10%, var(--clear)); }
+.relay .rl-skin .bg-error\/20 { background-color: color-mix(in srgb, var(--bad) 20%, var(--clear)); }
+.relay .rl-skin .bg-error-container\/20 { background-color: color-mix(in srgb, var(--bad-dim) 40%, var(--clear)); }
+.relay .rl-skin .bg-error-container\/30 { background-color: color-mix(in srgb, var(--bad-dim) 50%, var(--clear)); }
+/* … borders, dividers and rings. */
+.relay .rl-skin .border-outline-variant\/30,
+.relay .rl-skin .border-outline-variant\/50,
+.relay .rl-skin .border-outline-variant\/60,
+.relay .rl-skin .border-outline\/40,
+.relay .rl-skin .hover\:border-outline-variant:hover { border-color: var(--line); }
+.relay .rl-skin .border-outline,
+.relay .rl-skin .hover\:border-outline:hover { border-color: var(--line2); }
+.relay .rl-skin .hover\:border-primary:hover { border-color: var(--accent-line); }
+.relay .rl-skin .border-secondary { border-color: var(--halt); }
+.relay .rl-skin .border-tertiary { border-color: var(--info); }
+.relay .rl-skin .border-error,
+.relay .rl-skin .hover\:border-error:hover { border-color: var(--bad); }
+.relay .rl-skin .border-r-outline-variant\/40 { border-right-color: var(--line); }
+.relay .rl-skin .border-b-primary { border-bottom-color: var(--grape); }
+.relay .rl-skin .divide-outline-variant\/40 > :not([hidden]) ~ :not([hidden]) { border-color: var(--line); }
+.relay .rl-skin .border-primary\/30 { border-color: color-mix(in srgb, var(--grape) 30%, var(--clear)); }
+.relay .rl-skin .border-primary\/50 { border-color: color-mix(in srgb, var(--grape) 50%, var(--clear)); }
+.relay .rl-skin .border-primary\/60,
+.relay .rl-skin .hover\:border-primary\/60:hover { border-color: color-mix(in srgb, var(--grape) 60%, var(--clear)); }
+.relay .rl-skin .border-secondary\/30 { border-color: color-mix(in srgb, var(--halt) 30%, var(--clear)); }
+.relay .rl-skin .border-secondary\/60,
+.relay .rl-skin .hover\:border-secondary\/60:hover { border-color: color-mix(in srgb, var(--halt) 60%, var(--clear)); }
+.relay .rl-skin .border-tertiary\/30 { border-color: color-mix(in srgb, var(--info) 30%, var(--clear)); }
+.relay .rl-skin .border-tertiary\/50 { border-color: color-mix(in srgb, var(--info) 50%, var(--clear)); }
+.relay .rl-skin .border-tertiary\/60,
+.relay .rl-skin .hover\:border-tertiary\/60:hover { border-color: color-mix(in srgb, var(--info) 60%, var(--clear)); }
+.relay .rl-skin .border-success\/30 { border-color: color-mix(in srgb, var(--ok) 30%, var(--clear)); }
+.relay .rl-skin .border-error\/30 { border-color: color-mix(in srgb, var(--bad) 30%, var(--clear)); }
+.relay .rl-skin .border-error\/50 { border-color: color-mix(in srgb, var(--bad) 50%, var(--clear)); }
+.relay .rl-skin .border-error\/70 { border-color: color-mix(in srgb, var(--bad) 70%, var(--clear)); }
+.relay .rl-skin .ring-primary { --tw-ring-color: var(--grape); }
+.relay .rl-skin .ring-primary\/30 { --tw-ring-color: color-mix(in srgb, var(--grape) 30%, var(--clear)); }
+.relay .rl-skin .ring-primary\/60 { --tw-ring-color: color-mix(in srgb, var(--grape) 60%, var(--clear)); }
+.relay .rl-skin .ring-secondary\/35 { --tw-ring-color: color-mix(in srgb, var(--halt) 35%, var(--clear)); }
+.relay .rl-skin .ring-tertiary\/30 { --tw-ring-color: color-mix(in srgb, var(--info) 30%, var(--clear)); }
 
 /* ---- Settings (RelaySettings.tsx): Relay's rail over the classic panels ---- */
 .relay .rl-settings { height: 100%; min-height: 0; display: flex; flex-direction: column; }
