@@ -1285,7 +1285,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn wait_settle_times_out_on_endless_output() {
         let term = spawn_shell(script::ENDLESS_OUTPUT);
-        let settled = term.wait_settle(0, 400, 1_200).await;
+        assert!(wait_for(&term, |t| t.current_offset() > 0, 10_000).await);
+        // The window is just under the cap: only a gap of four seconds in what
+        // prints every 50 ms reads as quiet, however slow the machine, while a
+        // wait that did not start again at each output would still end early.
+        let settled = term.wait_settle(0, 4_000, 5_000).await;
         let (out, timed_out) = (settled.bytes, settled.timed_out);
         assert!(timed_out, "endless output must hit the max_ms cap");
         assert!(!out.is_empty());
