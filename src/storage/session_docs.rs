@@ -852,37 +852,64 @@ pub struct UserActionDoc {
 }
 
 impl UserActionDoc {
-    /// The body's first non-blank line, cut at 200 bytes on a character
-    /// boundary — what the FOR YOU list shows of a document.
+    /// The body's first line that says what it is, cut at 200 bytes on a
+    /// character boundary — what the FOR YOU list shows of a document. In a
+    /// script (it opens with `#!` or a code fence) that is its first command:
+    /// the shebang, comments and `set -…` are passed over, unless there is
+    /// nothing else.
     pub fn first_line(&self) -> &str {
-        let first = self.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let fence = |l: &str| l.starts_with("```") || l.starts_with("~~~");
+        let mut lines = self.body.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+        let fenced = lines.next_if(|l| fence(l)).is_some_and(|l| !matches!(l[3..].trim(), "md" | "markdown"));
+        let first = lines.peek().copied().unwrap_or("");
+        let command = (fenced || first.starts_with("#!"))
+            .then(|| lines.find(|l| !(l.starts_with('#') || l.starts_with("set -") || fence(l))))
+            .flatten();
+        let first = command.unwrap_or(first);
         &first[..crate::text::floor_char_boundary(first, 200)]
     }
 }
 
+/// Which order a page of FOR YOU documents is in, newest first, and the row it
+/// follows (`None` for the first page).
+#[derive(Debug, Clone, Copy)]
+pub enum UserActionPage<'a> {
+    /// As they were first written: `app_control action_items`.
+    ById(Option<i64>),
+    /// As they were last written, the time Relay's Day shows: `(updated_at, id)`.
+    ByWritten(Option<(&'a str, i64)>),
+}
+
 impl Storage {
-    /// The FOR YOU documents of open, unarchived sessions, newest first:
-    /// up to `limit` rows with an id below `before_id` (when given), only the
-    /// done or only the open ones when `done` says which. The one read behind
-    /// `app_control action_items` and Relay's Day; an archived version's slug
-    /// is the caller's to drop, as it is today.
+    /// The FOR YOU documents of open, unarchived sessions: up to `limit` rows
+    /// of `page`, only the done or only the open ones when `done` says which.
+    /// The one read behind `app_control action_items` and Relay's Day; an
+    /// archived version's slug is the caller's to drop.
     pub async fn user_action_docs_page(
         &self,
-        before_id: Option<i64>,
+        page: UserActionPage<'_>,
         done: Option<bool>,
         limit: i64,
     ) -> Result<Vec<UserActionDoc>> {
-        Ok(sqlx::query_as(
+        let (after, order, at, id) = match page {
+            UserActionPage::ById(id) => ("?3 IS NULL OR d.id < ?3", "d.id DESC", None, id),
+            UserActionPage::ByWritten(row) => (
+                "?3 IS NULL OR (d.updated_at, d.id) < (?2, ?3)",
+                "d.updated_at DESC, d.id DESC",
+                row.map(|(at, _)| at),
+                row.map(|(_, id)| id),
+            ),
+        };
+        Ok(sqlx::query_as(&format!(
             "SELECT d.id, d.session_id, s.title, d.slug, d.updated_at, d.dismissed_at IS NOT NULL AS done, d.body \
              FROM session_documents d JOIN sessions s ON s.id = d.session_id \
-             WHERE d.kind = ? AND s.closed_at IS NULL AND s.archived = 0 AND (? IS NULL OR d.id < ?) \
-               AND (? IS NULL OR (d.dismissed_at IS NOT NULL) = ?) \
-             ORDER BY d.id DESC LIMIT ?",
-        )
+             WHERE d.kind = ?1 AND s.closed_at IS NULL AND s.archived = 0 AND ({after}) \
+               AND (?4 IS NULL OR (d.dismissed_at IS NOT NULL) = ?4) \
+             ORDER BY {order} LIMIT ?5"
+        ))
         .bind(DOC_KIND_USER_ACTION)
-        .bind(before_id)
-        .bind(before_id)
-        .bind(done)
+        .bind(at)
+        .bind(id)
         .bind(done)
         .bind(limit)
         .fetch_all(&self.pool)
@@ -890,16 +917,43 @@ impl Storage {
         .context("read the user_action documents")?)
     }
 
-    /// The slugs of the done FOR YOU documents of open, unarchived sessions,
-    /// for a count (archived versions are the caller's to drop, as above).
-    pub async fn done_user_action_slugs(&self) -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT d.slug FROM session_documents d JOIN sessions s ON s.id = d.session_id \
-             WHERE d.kind = ? AND s.closed_at IS NULL AND s.archived = 0 AND d.dismissed_at IS NOT NULL",
+    /// Every FOR YOU document of open, unarchived sessions as `(slug, done)`,
+    /// for the counts (archived versions are the caller's to drop, as above).
+    pub async fn user_action_slugs(&self) -> Result<Vec<(String, bool)>> {
+        Ok(sqlx::query_as(
+            "SELECT d.slug, d.dismissed_at IS NOT NULL FROM session_documents d JOIN sessions s ON s.id = d.session_id \
+             WHERE d.kind = ? AND s.closed_at IS NULL AND s.archived = 0",
         )
         .bind(DOC_KIND_USER_ACTION)
         .fetch_all(&self.pool)
         .await
-        .context("count the done user_action documents")?)
+        .context("count the user_action documents")?)
+    }
+}
+
+#[cfg(test)]
+mod first_line_tests {
+    use super::UserActionDoc;
+
+    #[test]
+    fn a_documents_first_line_is_what_it_says_and_a_scripts_its_first_command() {
+        let first = |body: &str| {
+            let doc = UserActionDoc {
+                id: 1,
+                session_id: "s".into(),
+                title: "t".into(),
+                slug: "d".into(),
+                updated_at: "t".into(),
+                done: false,
+                body: body.into(),
+            };
+            doc.first_line().to_string()
+        };
+        assert_eq!(first("\n  # Deploy\nrun this"), "# Deploy", "a heading is no comment");
+        assert_eq!(first("#!/bin/bash\n# what it does\nset -euo pipefail\n\ngit push"), "git push");
+        assert_eq!(first("```sh\n# first\nmake deploy\n```"), "make deploy");
+        assert_eq!(first("```markdown\n# Title\ntext\n```"), "# Title");
+        assert_eq!(first("#!/bin/sh\n# only this"), "#!/bin/sh");
+        assert_eq!(first(" \n"), "");
     }
 }

@@ -176,7 +176,8 @@
   margin: 7px 0 17px;
 }
 .relay .rl-vsub { color: var(--mute); font-size: 13px; margin: -10px 0 14px; }
-.relay .rl-vactions { display: flex; align-items: center; gap: 10px; min-height: 38px; }
+.relay .rl-vactions { display: flex; align-items: center; gap: 16px; min-height: 38px; }
+.relay .rl-vlink { color: var(--ink); font-size: 13.5px; text-decoration: underline; text-underline-offset: 3px; }
 @media (max-height: 950px) {
   .relay .rl-desk { padding: 18px 24px 6px; }
   .relay .rl-vista { padding: 19px 26px; }

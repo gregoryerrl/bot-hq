@@ -7,12 +7,12 @@
 
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use super::error::AppError;
 use crate::signaling::SignalingBridge;
-use crate::storage::{ControlEvent, Storage, CONDITION_EVENT_PREFIX};
+use crate::storage::{ControlEvent, Storage, UserActionPage, CONDITION_EVENT_PREFIX};
 
 /// One FOR YOU document row, as `app_control action_items` shows it.
 #[derive(Debug, Clone, Serialize, Type, PartialEq)]
@@ -25,15 +25,24 @@ pub struct ActionItemView {
     pub updated_at: String,
     /// The user marked it done.
     pub done: bool,
-    /// The body's first non-blank line, at most 200 bytes.
+    /// The body's first line, a script's first command; at most 200 bytes.
     pub first_line: String,
+}
+
+/// The row a page of FOR YOU documents ended at.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+pub struct ActionItemsCursor {
+    pub updated_at: String,
+    pub id: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Type, PartialEq)]
 pub struct ActionItemsPageView {
     pub items: Vec<ActionItemView>,
-    /// Pass as `before_id` for the next (older) page; `None` at the end.
-    pub next_before_id: Option<i64>,
+    /// Pass as `before` for the next (older) page; `None` at the end.
+    pub next: Option<ActionItemsCursor>,
+    /// How many items wait on the user, on any page.
+    pub open_count: u32,
     /// How many items the user has marked done, on any page.
     pub done_count: u32,
 }
@@ -94,15 +103,17 @@ const ACTION_PAGE: usize = 20;
 
 pub(crate) async fn action_items_page(
     storage: &Storage,
-    before_id: Option<i64>,
+    before: Option<ActionItemsCursor>,
     done: Option<bool>,
 ) -> anyhow::Result<ActionItemsPageView> {
-    let done_slugs = storage.done_user_action_slugs().await?;
-    let done_count = done_slugs.iter().filter(|s| !crate::signaling::is_archive_slug(s)).count() as u32;
-    let rows = storage.user_action_docs_page(before_id, done, ACTION_PAGE as i64 + 1).await?;
+    let slugs = storage.user_action_slugs().await?;
+    let (done_slugs, open_slugs): (Vec<_>, Vec<_>) =
+        slugs.iter().filter(|(slug, _)| !crate::signaling::is_archive_slug(slug)).partition(|(_, done)| *done);
+    let page = UserActionPage::ByWritten(before.as_ref().map(|b| (b.updated_at.as_str(), b.id)));
+    let rows = storage.user_action_docs_page(page, done, ACTION_PAGE as i64 + 1).await?;
     let more = rows.len() > ACTION_PAGE;
     let rows: Vec<_> = rows.into_iter().take(ACTION_PAGE).collect();
-    let next_before_id = more.then(|| rows.last().map(|r| r.id)).flatten();
+    let last = rows.last().map(|r| ActionItemsCursor { updated_at: r.updated_at.clone(), id: r.id });
     let items = rows
         .iter()
         .filter(|r| !crate::signaling::is_archive_slug(&r.slug))
@@ -116,7 +127,12 @@ pub(crate) async fn action_items_page(
             first_line: r.first_line().to_string(),
         })
         .collect();
-    Ok(ActionItemsPageView { items, next_before_id, done_count })
+    Ok(ActionItemsPageView {
+        items,
+        next: last.filter(|_| more),
+        open_count: open_slugs.len() as u32,
+        done_count: done_slugs.len() as u32,
+    })
 }
 
 pub(crate) async fn control_events(
@@ -149,17 +165,17 @@ pub(crate) async fn control_events(
     Ok(ControlEventsPageView { withheld: (read - events.len()) as u32, events, next_before_id, truncated })
 }
 
-/// The FOR YOU documents of open sessions, newest first, 20 a page — the
+/// The FOR YOU documents of open sessions, last written first, 20 a page — the
 /// read behind `app_control action_items`; `done` narrows it to the done or
 /// the open ones. Read only.
 #[tauri::command]
 #[specta::specta]
 pub async fn list_action_items(
     storage: tauri::State<'_, Arc<Storage>>,
-    before_id: Option<i64>,
+    before: Option<ActionItemsCursor>,
     done: Option<bool>,
 ) -> Result<ActionItemsPageView, AppError> {
-    action_items_page(&storage, before_id, done).await.map_err(|e| AppError::DbError(e.to_string()))
+    action_items_page(&storage, before, done).await.map_err(|e| AppError::DbError(e.to_string()))
 }
 
 /// The user marks a FOR YOU document done, or takes that back (feedback
@@ -233,7 +249,7 @@ mod tests {
         let slugs: Vec<_> = page.items.iter().map(|i| (i.slug.as_str(), i.title.as_str())).collect();
         assert_eq!(slugs, vec![("rule-block", "second"), ("deploy-command", "first")]);
         assert_eq!(page.items[0].first_line, "run this");
-        assert_eq!(page.next_before_id, None);
+        assert_eq!((page.next, page.open_count, page.done_count), (None, 2, 0), "an archived version is no item");
         db.close_session("s-b", false).await.unwrap();
         let page = action_items_page(&db, None, None).await.unwrap();
         assert_eq!(page.items.iter().map(|i| i.slug.as_str()).collect::<Vec<_>>(), vec!["deploy-command"]);
@@ -269,6 +285,7 @@ mod tests {
             let db = db.clone();
             async move {
                 let page = action_items_page(&db, None, Some(done)).await.unwrap();
+                assert_eq!(page.open_count + page.done_count, 2, "the two counts are of every page and every state");
                 (page.items.into_iter().map(|i| i.slug).collect::<Vec<_>>(), page.done_count)
             }
         };
@@ -298,11 +315,22 @@ mod tests {
             db.upsert_session_document("s-a", &slug, "x", None).await.unwrap();
             db.set_session_document_kind("s-a", &slug, Some(DOC_KIND_USER_ACTION)).await.unwrap();
         }
+        let at = |slug: &'static str, at: &'static str| {
+            sqlx::query("UPDATE session_documents SET updated_at = ? WHERE slug LIKE ?").bind(at).bind(slug).execute(db.pool())
+        };
+        // The list is in the order of the time it shows: one written long ago
+        // and rewritten since is the newest; the rest share one instant.
+        at("item-%", "2026-01-01T00:00:00.000Z").await.unwrap();
+        at("item-3", "2026-01-02T00:00:00.000Z").await.unwrap();
         let first = action_items_page(&db, None, Some(false)).await.unwrap();
-        assert_eq!(first.items.len(), 20);
-        let second = action_items_page(&db, first.next_before_id, Some(false)).await.unwrap();
-        assert_eq!(second.items.len(), 5);
-        assert_eq!(second.next_before_id, None);
+        assert_eq!((first.items.len(), first.open_count), (20, 25), "the count is of every page");
+        assert_eq!([&first.items[0].slug, &first.items[1].slug], ["item-3", "item-24"]);
+        let second = action_items_page(&db, first.next.clone(), Some(false)).await.unwrap();
+        assert_eq!(second.next, None);
+        let mut all: Vec<_> = first.items.iter().chain(&second.items).map(|i| i.id).collect();
+        all.sort();
+        all.dedup();
+        assert_eq!((second.items.len(), all.len()), (5, 25), "none twice, none missed");
     }
 
     #[tokio::test]

@@ -104,7 +104,7 @@ describe("the frame", () => {
     renderRelay();
     expect(await screen.findByText("Nothing has happened since Relay opened")).toBeInTheDocument();
     await waitFor(() => expect(handlers.has("session:closed")).toBe(true));
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    await screen.findByRole("heading", { name: "No session or task waits on you" });
     // As in the app: the session leaves the open list, and the list refreshes.
     openSessions = [];
     act(() => handlers.get("session:closed")!({ session_id: "s-one" }));
@@ -198,7 +198,7 @@ describe("Relay's Settings page", () => {
 describe("the page scroller", () => {
   it("starts a page at its top, and stays put when only the address's query changes", async () => {
     const router = renderRelay();
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    await screen.findByRole("heading", { name: "No session or task waits on you" });
     const scroller = document.querySelector(".rl-center > .rl-scroll")!;
     scroller.scrollTop = 300;
     fireEvent.click(screen.getByRole("link", { name: /^Agents/ }));
@@ -215,7 +215,7 @@ describe("the keyboard", () => {
 
   it("goes to the Queue and the Desk with Q and H, and not while typing", async () => {
     const router = renderRelay();
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    await screen.findByRole("heading", { name: "No session or task waits on you" });
     key("q");
     await waitFor(() => expect(router.state.location.pathname).toBe("/relay/queue"));
     key("h");
@@ -232,7 +232,7 @@ describe("the keyboard", () => {
 
   it("opens the map with ? and closes it with Esc", async () => {
     renderRelay();
-    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    await screen.findByRole("heading", { name: "No session or task waits on you" });
     key("?");
     const map = await screen.findByRole("dialog", { name: "Keyboard map" });
     expect(map).toHaveTextContent("Ctrl+Shift+K");

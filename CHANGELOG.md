@@ -9,6 +9,8 @@ and in `docs/rebuild-archive/`.
 
 **"Passed — nothing to add this round" no longer stands as a session's last word.** An agent's pass was shown as the latest line of a session on the Desk, on the Sessions list and at the Driver radio's stations, and as whole bubbles in the radio's chat. They show the last thing somebody said.
 
+**Relay counts the documents that wait for you.** The Desk could say "Nothing waits on you" while For you documents were open. Their number now stands on the Day tab, on Day's heading and beside the Desk's headline, which says "No session or task waits on you" when that is all it means. Documents of closed sessions are not in the number. Day lists the documents in the order of the time it shows, and a script shows its first command instead of `#!/bin/bash`.
+
 **Relay: a session stands under the Driver that directs it.** The radio put every session under its project's Driver, so a Driver that works across projects showed "Yours 0 · Watching 0", and "No Driver session open for …" named projects a Driver was working on. A session now stands under the last Driver that instructed it, while that Driver's session is open; what you type or answer in it does not move it. Standing says which project a session of another project belongs to.
 
 **Relay: a paused tile says who paused it and since when.** It said only "paused". A planner task that is finished and still on hold says "done · on hold" instead of "held".

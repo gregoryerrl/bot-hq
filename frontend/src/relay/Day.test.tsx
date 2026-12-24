@@ -56,6 +56,9 @@ const doc = (id: number, slug: string) => ({
   first_line: `the first line of ${slug}`,
 });
 
+/** Where the first page of open documents ends. */
+const CURSOR = { updated_at: "2026-12-21T12:00:00Z", id: 7 };
+
 let last: unknown;
 let journalCalls: Record<string, unknown>[];
 let itemCalls: Record<string, unknown>[];
@@ -90,14 +93,16 @@ beforeEach(() => {
           next_before_id: 91,
           withheld: 48,
         });
-      case "list_action_items":
+      case "list_action_items": {
         itemCalls.push(a);
-        if (a["done"]) return { items: doneIds.map((id) => ({ ...doc(id, itemNames[id]), done: true })), next_before_id: null, done_count: doneIds.length };
-        return a["beforeId"] === 7
-          ? { items: [doc(5, "older-doc")], next_before_id: null, done_count: doneIds.length }
-          : doneIds.includes(9)
-            ? { items: [], next_before_id: null, done_count: doneIds.length }
-            : { items: [doc(9, "deploy-command")], next_before_id: 7, done_count: doneIds.length };
+        // `open_count` is of every page, whichever page or state was asked for.
+        const counts = { next: null, open_count: doneIds.includes(9) ? 0 : 2, done_count: doneIds.length };
+        if (a["done"]) return { ...counts, items: doneIds.map((id) => ({ ...doc(id, itemNames[id]), done: true })) };
+        if (a["before"]) return { ...counts, items: [doc(5, "older-doc")] };
+        return doneIds.includes(9)
+          ? { ...counts, items: [] }
+          : { ...counts, items: [doc(9, "deploy-command")], next: CURSOR };
+      }
       case "set_action_item_done":
         if (doneFails) throw { kind: "Unknown", message: "document 9 is no FOR YOU document any more" };
         doneIds = a["done"] ? [...doneIds, a["id"] as number] : doneIds.filter((id) => id !== a["id"]);
@@ -215,7 +220,7 @@ describe("Day", () => {
   it("puts his list and the Drivers' cards before the journal, and reads no journal until it is opened", async () => {
     renderDay();
     await main().findByRole("listitem", { name: "Driver alpha driver" });
-    expect(main().getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual(["For you", "Drivers", "The journal"]);
+    expect(main().getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual(["For you · 2 open", "Drivers", "The journal"]);
     expect(journalCalls).toEqual([]);
     await openJournal();
     await waitFor(() => expect(journalCalls).toHaveLength(1));
@@ -277,12 +282,26 @@ describe("Day", () => {
     expect(router.state.location.search).toBe("?doc=deploy-command");
   });
 
-  it("pages the FOR YOU documents back by id", async () => {
+  it("says one number of open documents, on the tab, over the list and on the Desk", async () => {
+    const router = renderDay();
+    expect(await main().findByRole("heading", { name: "For you · 2 open" })).toBeInTheDocument();
+    const tab = within(screen.getByRole("navigation", { name: "Relay pages" }));
+    expect(tab.getByLabelText("2 documents for you")).toHaveTextContent("2");
+    fireEvent.click(tab.getByRole("link", { name: "Desk" }));
+    fireEvent.click(await main().findByRole("link", { name: "2 documents for you" }));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/day"));
+    // None left: the number goes, and is not said as a zero on the tab.
+    fireEvent.click(await main().findByRole("button", { name: "Done: deploy-command" }));
+    expect(await main().findByRole("heading", { name: "For you · 0 open" })).toBeInTheDocument();
+    expect(screen.queryByLabelText(/documents? for you$/)).toBeNull();
+  });
+
+  it("pages the FOR YOU documents back from the last one read", async () => {
     renderDay();
     expect(await main().findByText("deploy-command")).toBeInTheDocument();
     fireEvent.click(main().getByRole("button", { name: "Older documents" }));
     expect(await main().findByText("older-doc")).toBeInTheDocument();
-    expect(itemCalls).toEqual([{ beforeId: null, done: false }, { beforeId: 7, done: false }]);
+    expect(itemCalls).toEqual([{ before: null, done: false }, { before: CURSOR, done: false }]);
     expect(main().queryByRole("button", { name: "Older documents" })).not.toBeInTheDocument();
   });
 

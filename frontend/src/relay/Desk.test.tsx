@@ -196,7 +196,7 @@ describe("the Desk", () => {
     cards = [];
     halts = ["s-1", "s-2"].map((id) => ({ ...halt(id), driver: driver() }));
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "No session or task waits on you" })).toBeInTheDocument();
     expect(screen.getByTitle(/^fix the parser #7 — halted · its Driver's move — done with this part \(opened /)).toBeInTheDocument();
     expect(screen.queryByText(/your move$/)).toBeNull();
   });
@@ -205,7 +205,7 @@ describe("the Desk", () => {
     cards = [];
     halts = ["s-1", "s-2"].map((id) => ({ ...halt(id, "controller:s-drv/hands"), driver: driver({ held: true }) }));
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "No session or task waits on you" })).toBeInTheDocument();
     expect(screen.getByTitle(/^fix the parser #7 — held at rest by its Driver — done with this part \(opened /)).toBeInTheDocument();
     cleanup();
     halts = [{ ...halt("s-1", "controller:s-drv/hands"), driver: driver({ held: true, cannot_be_woken: "no runtime" }) }];
@@ -220,7 +220,7 @@ describe("the Desk", () => {
     cards = [];
     halts = [{ ...halt("s-drv", "system"), at_rest: true }];
     renderDesk();
-    expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "No session or task waits on you" })).toBeInTheDocument();
     cleanup();
     halts = [halt("s-drv", "driver")];
     renderDesk();
@@ -276,7 +276,7 @@ describe("the Desk", () => {
     ).toBeInTheDocument();
     // The radio says it too; this is the Desk's own.
     expect(within(screen.getByRole("main")).getByRole("alert")).toHaveTextContent("No answer from the tray");
-    expect(screen.queryByRole("heading", { name: "Nothing waits on you" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "No session or task waits on you" })).toBeNull();
     expect(screen.queryAllByRole("article")).toHaveLength(0);
   });
 

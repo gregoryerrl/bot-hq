@@ -470,13 +470,13 @@ async getSessionUserWords(sessionId: string, limit: number) : Promise<Result<Use
 }
 },
 /**
- * The FOR YOU documents of open sessions, newest first, 20 a page — the
+ * The FOR YOU documents of open sessions, last written first, 20 a page — the
  * read behind `app_control action_items`; `done` narrows it to the done or
  * the open ones. Read only.
  */
-async listActionItems(beforeId: number | null, done: boolean | null) : Promise<Result<ActionItemsPageView, AppError>> {
+async listActionItems(before: ActionItemsCursor | null, done: boolean | null) : Promise<Result<ActionItemsPageView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("list_action_items", { beforeId, done }) };
+    return { status: "ok", data: await TAURI_INVOKE("list_action_items", { before, done }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2303,14 +2303,22 @@ title: string; slug: string; updated_at: string;
  */
 done: boolean; 
 /**
- * The body's first non-blank line, at most 200 bytes.
+ * The body's first line, a script's first command; at most 200 bytes.
  */
 first_line: string }
+/**
+ * The row a page of FOR YOU documents ended at.
+ */
+export type ActionItemsCursor = { updated_at: string; id: number }
 export type ActionItemsPageView = { items: ActionItemView[]; 
 /**
- * Pass as `before_id` for the next (older) page; `None` at the end.
+ * Pass as `before` for the next (older) page; `None` at the end.
  */
-next_before_id: number | null; 
+next: ActionItemsCursor | null; 
+/**
+ * How many items wait on the user, on any page.
+ */
+open_count: number; 
 /**
  * How many items the user has marked done, on any page.
  */

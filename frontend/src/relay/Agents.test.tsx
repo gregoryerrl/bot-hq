@@ -137,7 +137,7 @@ describe("Agents", () => {
     const held = within(await main().findByRole("region", { name: "Its Driver's move" }));
     expect(held.getByText("review the cache")).toBeInTheDocument();
     expect(held.getByText("halted · its Driver's move")).toBeInTheDocument();
-    expect(await main().findByText("Nothing waits on you")).toBeInTheDocument();
+    expect(await main().findByText("No session or task waits on you")).toBeInTheDocument();
     expect(main().queryByRole("region", { name: "Your move" })).toBeNull();
   });
 

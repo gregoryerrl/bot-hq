@@ -1,15 +1,15 @@
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
-import type { ActionItemView, ActionItemsPageView, LastUserActivityView, SessionInfo } from "../lib/bindings";
+import type { ActionItemView, LastUserActivityView, SessionInfo } from "../lib/bindings";
 import { formatShort } from "../lib/time";
 import { KIND_LABEL, cardKind, cardLine } from "./cards";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
 import { docPreview } from "./plainLine";
 import { RELAY_BASE, relayDocPath } from "./shellSetting";
-import { useControllers, useNeeds } from "./useRelayData";
+import { useControllers, useDocPages, useNeeds, useOpenDocs } from "./useRelayData";
 import { When } from "./When";
 
 /** The spans Day offers beside "since your last words", in hours. */
@@ -33,13 +33,15 @@ export function dayStart(span: Span, last: LastUserActivityView | null, pickedAt
  */
 export function Day() {
   const [journalOpen, setJournalOpen] = useState(false);
+  const docs = useOpenDocs();
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title || undefined;
   return (
     <div className="rl-agents rl-day">
       <h2>While you were away</h2>
       <section aria-labelledby="rl-day-foryou">
-        <h3 id="rl-day-foryou">For you</h3>
+        <h3 id="rl-day-foryou">For you{docs.count !== undefined && ` · ${docs.count} open`}</h3>
+        <p className="rl-note">Documents of the open sessions. A closed session keeps its own on its page.</p>
         <ForYou />
       </section>
       <section aria-labelledby="rl-day-drivers">
@@ -118,17 +120,12 @@ function ForYou() {
   );
 }
 
-/** The open or the done FOR YOU documents of the open sessions, newest first,
- *  a page at a time — two reads, so a page of done ones cannot hide an open
- *  one. Done is the user's own mark, and nothing but this page sets it. */
+/** The open or the done FOR YOU documents of the open sessions, last written
+ *  first, a page at a time — two reads, so a page of done ones cannot hide an
+ *  open one. Done is the user's own mark, and nothing but this page sets it. */
 function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) => void }) {
   const client = useQueryClient();
-  const q = useInfiniteQuery({
-    queryKey: ["list_action_items", { done }],
-    initialPageParam: null as number | null,
-    queryFn: ({ pageParam }) => invoke<ActionItemsPageView>("list_action_items", { beforeId: pageParam, done }),
-    getNextPageParam: (last) => last.next_before_id ?? undefined,
-  });
+  const q = useDocPages(done);
   const mark = useMutation({
     mutationFn: (d: ActionItemView) => invoke("set_action_item_done", { id: d.id, done: !done }),
     onSettled: () => client.invalidateQueries({ queryKey: ["list_action_items"] }),

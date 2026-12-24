@@ -1,8 +1,9 @@
 import { NavLink, useNavigate } from "react-router-dom";
-import { cardsWords } from "../lib/standing";
+import { cardsWords, docsWords } from "../lib/standing";
 import { Icon, Sprite } from "./Pixels";
 import { useQueue } from "./Queue";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
+import { useOpenDocs } from "./useRelayData";
 
 /**
  * Relay's top bar: the name, Relay's pages, the classic pages it hosts
@@ -34,6 +35,7 @@ export function TopBar({
 }) {
   const navigate = useNavigate();
   const { cards, reads } = useQueue();
+  const docs = useOpenDocs();
   return (
     <header className="rl-top">
       <button type="button" className="rl-nav rl-logo" onClick={() => navigate(RELAY_BASE)}>
@@ -65,6 +67,15 @@ export function TopBar({
         <NavLink to={`${RELAY_BASE}/day`} className="rl-nav">
           <Icon name="day" />
           Day
+          {docs.failed ? (
+            <b aria-label="the documents for you could not be read">?</b>
+          ) : (
+            !!docs.count && (
+              <b aria-label={docsWords(docs.count)} title={docsWords(docs.count)}>
+                {docs.count}
+              </b>
+            )
+          )}
         </NavLink>
         <NavLink to={`${RELAY_BASE}/records`} className="rl-nav">
           <Icon name="records" />

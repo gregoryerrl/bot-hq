@@ -109,12 +109,16 @@ export function waitingOf(
 /** `1 card to answer`: the one way the queue's number is said. */
 export const cardsWords = (n: number): string => `${n} card${n === 1 ? "" : "s"} to answer`;
 
-/** `1 card to answer · 10 halted · 1 task asks`, or that nothing waits. */
+/** `9 documents for you`: the one way the count of open FOR YOU documents is said. */
+export const docsWords = (n: number): string => `${n} document${n === 1 ? "" : "s"} for you`;
+
+/** `1 card to answer · 10 halted · 1 task asks`, or that no session or task
+ *  waits. Documents are no part of it: they are counted apart (`docsWords`). */
 export function waitingWords(w: Waiting): string {
   const parts = [
     ...(w.cards > 0 ? [cardsWords(w.cards)] : []),
     ...(w.halted > 0 ? [`${w.halted} halted`] : []),
     ...(w.asking > 0 ? [w.asking === 1 ? "1 task asks" : `${w.asking} tasks ask`] : []),
   ];
-  return parts.length > 0 ? parts.join(" · ") : "Nothing waits on you";
+  return parts.length > 0 ? parts.join(" · ") : "No session or task waits on you";
 }

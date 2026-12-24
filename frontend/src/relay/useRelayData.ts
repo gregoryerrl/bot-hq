@@ -1,4 +1,4 @@
-import { useQueries } from "@tanstack/react-query";
+import { useInfiniteQuery, useQueries } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useTauriEvent } from "../hooks/useTauriEvent";
@@ -8,6 +8,8 @@ import { useTauriQuery } from "../hooks/useInvoke";
 import { needsYouBySession, type NeedsYou } from "../lib/attention";
 import { haltStanding, haltWords, openCards, waitingOf, type Waiting } from "../lib/standing";
 import type {
+  ActionItemsCursor,
+  ActionItemsPageView,
   AgentMessage,
   Board,
   ControllerSessionView,
@@ -70,6 +72,25 @@ export function useNeeds() {
 export function useControllers() {
   const read = useTauriQuery<ControllerSessionView[]>("list_controller_sessions", {});
   return { controllers: read.data ?? [], read };
+}
+
+/** The open or the done FOR YOU documents of the open sessions, last written
+ *  first, a page at a time. */
+export function useDocPages(done: boolean) {
+  return useInfiniteQuery({
+    queryKey: ["list_action_items", { done }],
+    initialPageParam: null as ActionItemsCursor | null,
+    queryFn: ({ pageParam }) => invoke<ActionItemsPageView>("list_action_items", { before: pageParam, done }),
+    getNextPageParam: (last) => last.next ?? undefined,
+  });
+}
+
+/** How many of them wait on the user, on any page: the one number the Day
+ *  tab, Day's heading and the Desk show. A closed session's documents are not
+ *  in it. */
+export function useOpenDocs(): { count: number | undefined; failed: boolean } {
+  const read = useDocPages(false);
+  return { count: read.data?.pages[0]?.open_count, failed: read.isError };
 }
 
 /** Which open Driver session last instructed each open session. A Driver's

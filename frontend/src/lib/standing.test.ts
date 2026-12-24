@@ -3,6 +3,7 @@ import { needsYouBySession, type NeedsYou } from "./attention";
 import type { HaltDriver } from "./bindings";
 import {
   cardsWords,
+  docsWords,
   haltStanding,
   haltWords,
   standingWords,
@@ -116,6 +117,7 @@ describe("the count of what waits", () => {
     expect(cardsWords(1)).toBe("1 card to answer");
     expect(cardsWords(3)).toBe("3 cards to answer");
     expect(waitingWords({ cards: 0, halted: 10, asking: 1 })).toBe("10 halted · 1 task asks");
-    expect(waitingWords({ cards: 0, halted: 0, asking: 0 })).toBe("Nothing waits on you");
+    expect(waitingWords({ cards: 0, halted: 0, asking: 0 })).toBe("No session or task waits on you");
+    expect([docsWords(1), docsWords(9)]).toEqual(["1 document for you", "9 documents for you"]);
   });
 });

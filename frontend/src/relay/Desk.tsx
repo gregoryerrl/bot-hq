@@ -1,12 +1,12 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { cardsWords } from "../lib/standing";
+import { Link, useNavigate } from "react-router-dom";
+import { cardsWords, docsWords } from "../lib/standing";
 import { filterItems, type DeskFilter } from "./model";
 import { projectTone } from "./pixelArt";
 import { RELAY_BASE } from "./shellSetting";
 import { Icon } from "./Pixels";
 import { Tile } from "./Tile";
-import { useDesk } from "./useRelayData";
+import { useDesk, useOpenDocs } from "./useRelayData";
 import { Vista } from "./Vista";
 
 /** A project's colour by its place in `list_projects`; no project is dim. */
@@ -20,6 +20,7 @@ const same = (a: DeskFilter, b: DeskFilter) =>
 /** The Desk: the vista, and the work items under it. */
 export function Desk() {
   const desk = useDesk();
+  const docs = useOpenDocs();
   const navigate = useNavigate();
   /** An item's first open card in queue order, if any of its sessions has one. */
   const firstCard = (sessionIds: string[]) => desk.cards.find((c) => sessionIds.includes(c.session_id));
@@ -41,6 +42,11 @@ export function Desk() {
           <button type="button" className="rl-solid" onClick={() => navigate(`${RELAY_BASE}/queue`)}>
             {desk.cards.length > 0 ? `Queue · ${cardsWords(desk.cards.length)}` : "Queue · no open card"} <Icon name="arrow" />
           </button>
+        )}
+        {!!docs.count && (
+          <Link to={`${RELAY_BASE}/day`} className="rl-vlink">
+            {docsWords(docs.count)}
+          </Link>
         )}
       </Vista>
       {desk.reads.state === "ready" ? (

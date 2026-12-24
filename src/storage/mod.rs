@@ -85,7 +85,7 @@ pub use participants::{
 pub use participant_changes::{ParticipantChange, ParticipantChangeOrigin, ParticipantChangeRequest};
 pub use participant_mutations::{PreparedParticipantChange, ParticipantSpawnMetadata};
 pub use feedback::FEEDBACK_KINDS;
-pub use session_docs::{phase_doc_slug, reviewer_codoc_phase, UserActionDoc, DOC_KIND_USER_ACTION, REVIEWER_CODOC_SLUGS};
+pub use session_docs::{phase_doc_slug, reviewer_codoc_phase, UserActionDoc, UserActionPage, DOC_KIND_USER_ACTION, REVIEWER_CODOC_SLUGS};
 pub use session_history::{HistoryRequest, HistorySource, HistoryPage, HistoryRecord, HISTORY_REPLY_BYTES};
 #[cfg(test)]
 pub(crate) use participants::untimed_wire;
