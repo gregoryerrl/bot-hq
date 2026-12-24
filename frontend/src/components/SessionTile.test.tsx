@@ -19,7 +19,7 @@ const session: SessionInfo = {
   last_author: null,
 };
 
-const NONE = { questions: 0, approvals: 0, urgent: 0, halt: null, wakesAt: null };
+const NONE = { questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null };
 
 function renderTile(props: Partial<React.ComponentProps<typeof SessionTile>> = {}) {
   return render(
@@ -58,11 +58,17 @@ describe("SessionTile", () => {
   // The user, 2026-09-25: a gate and a halt showed nothing on the card.
   it("names an approval gate and a halt, each on its own", () => {
     renderTile({
-      needs: { ...NONE, approvals: 1, halt: { reason: "First launch passed", declaredBy: "hands" } },
+      needs: { ...NONE, approvals: 1, halt: { reason: "First launch passed", declaredBy: "hands", driver: null } },
     });
     const pill = screen.getByTestId("needs-you");
     expect(pill).toHaveTextContent("Needs you · approval waiting · halted — your move");
     expect(pill).toHaveAttribute("title", "Halted by hands: First launch passed");
+  });
+
+  it("shows a hold muted, not as needs-you", () => {
+    renderTile({ needs: { ...NONE, held: { reason: "until the review is in" } } });
+    expect(screen.queryByTestId("needs-you")).not.toBeInTheDocument();
+    expect(screen.getByTestId("held-at-rest")).toHaveTextContent("held at rest by its Driver");
   });
 
   it("shows a temporary halt's wake time muted, not as needs-you", () => {

@@ -14,6 +14,7 @@
 import { askingWords } from "../lib/nativeTasks";
 import { needsYou, needsYouParts, wakesLabel, type NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
+import { driverMoves } from "../lib/heldBy";
 
 /** Whose move an item is. */
 export type Move = "yours" | "watching" | "parked";
@@ -89,27 +90,28 @@ export interface WorkItem {
 const firstLine = (s: string) => s.split("\n").find((l) => l.trim())?.trim() ?? "";
 
 /** A session's move: what the tray and halt say, then a Pause, then its
- *  latest line. `driven` says its project has an open Driver session: a
- *  plain halt with no open card is then that Driver's to answer, not the
- *  user's (feedback #248). A card is the user's wherever it is. */
+ *  latest line. A halt with no open card is its Driver's while a Driver holds
+ *  or directs the session and can be woken (`needs.held`, `halt.driver`;
+ *  feedback #248). A card is the user's wherever it is. */
 export function sessionMember(
   s: Pick<SessionInfo, "id" | "title" | "last_message">,
   project: string | null | undefined,
   needs: NeedsYou | undefined,
   paused: boolean,
   now: number,
-  driven = false,
 ): Member {
   const base = { kind: "session" as const, id: s.id, title: s.title, project };
   const cards = needs ? needs.approvals + needs.questions : 0;
-  const halted = !!needs?.halt || !!needs?.wakesAt;
-  const held = driven && !!needs?.halt;
-  if (needsYou(needs) && !(held && cards === 0)) {
-    const parts = held ? [...needsYouParts({ ...needs!, halt: null }), "halted"] : needsYouParts(needs!);
+  const halted = !!needs?.halt || !!needs?.held || !!needs?.wakesAt;
+  const drivers = !!needs?.held || driverMoves(needs?.halt?.driver);
+  if (cards > 0 || (needsYou(needs) && !drivers)) {
+    const words = needs!.held ? "held at rest" : "halted";
+    const parts = drivers ? [...needsYouParts({ ...needs!, halt: null }), words] : needsYouParts(needs!);
     return { ...base, cards, halted, move: "yours", reason: parts.join(" · ") };
   }
   if (paused) return { ...base, cards, halted, move: "parked", reason: "paused" };
-  if (held) return { ...base, cards, halted, move: "parked", reason: "halted · its Driver's move" };
+  if (needs?.held) return { ...base, cards, halted, move: "parked", reason: "held at rest by its Driver" };
+  if (drivers) return { ...base, cards, halted, move: "parked", reason: "halted · its Driver's move" };
   if (needs?.wakesAt) return { ...base, cards, halted, move: "parked", reason: `halted · ${wakesLabel(needs.wakesAt, now)}` };
   // The line alone: `last_author` is a participant slug, which rc3 D10 keeps
   // off the screen (the classic tile maps it through the roster).

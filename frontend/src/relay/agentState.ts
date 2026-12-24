@@ -1,4 +1,6 @@
+import { yourMoveWords } from "../lib/attention";
 import type { OpenSessionHalt, SessionInfo } from "../lib/bindings";
+import { driverMoves } from "../lib/heldBy";
 import type { SessionRuntime } from "../stores/runtime";
 import { wakesLater } from "./stations";
 
@@ -14,8 +16,9 @@ import { wakesLater } from "./stations";
  * 1. `dead` — a participant's runtime reads dead;
  * 2. `paused` — the session is paused;
  * 3. `busy` — a turn runs (or is being cancelled);
- * 4. `held` — such a halt as in 5 with no open card, in a project that has an
- *    open Driver session: the Driver's to answer, as the Desk says (#248);
+ * 4. `held` — such a halt as in 5 with no open card, in a session a Driver
+ *    holds or directs and that can be woken (`halt.driver`): the Driver's to
+ *    answer, as the Desk says (#248);
  * 5. `awaiting` — an ordinary halt, or a temporary one whose wake time has
  *    passed, or the backend says the session awaits the user — with or
  *    without a runtime. A Driver session whose ring stopped by itself
@@ -62,8 +65,6 @@ export interface AgentInputs {
   runtime: SessionRuntime[];
   halts: OpenSessionHalt[];
   drivers: Set<string>;
-  /** Does this session's project have an open Driver? */
-  driven: (sessionId: string) => boolean;
   /** Does this session have a card open for the user? */
   cards: (sessionId: string) => boolean;
   now: number;
@@ -93,12 +94,13 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   }
   if (halt && !ahead) {
     const overdue = halt.wake_at ? " (its wake time has passed)" : "";
-    if (!driver && input.driven(session.id)) {
+    if (driverMoves(halt.driver)) {
+      const words = halt.driver!.held ? "held at rest" : "halted";
       return input.cards(session.id)
-        ? make("awaiting", `halted, with an open card${overdue}${noRuntime}`)
-        : make("held", `halted${overdue}${noRuntime}`);
+        ? make("awaiting", `${words}, with an open card${overdue}${noRuntime}`)
+        : make("held", `${words}${overdue}${noRuntime}`);
     }
-    return make("awaiting", `halted — your move${overdue}${noRuntime}`);
+    return make("awaiting", `${yourMoveWords(halt.driver)}${overdue}${noRuntime}`);
   }
   if (row?.activity === "awaiting_user" && !ahead) return make("awaiting", null);
   const wakes = ahead ? `halted · ${input.wakes(halt!.wake_at!)}` : null;

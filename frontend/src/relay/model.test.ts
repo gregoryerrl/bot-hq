@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { NeedsYou } from "../lib/attention";
-import type { TaskView } from "../lib/bindings";
+import type { HaltDriver, TaskView } from "../lib/bindings";
 import { filterItems, onDesk, parseRef, sessionMember, taskMember, workItems, type Member } from "./model";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
-const none: NeedsYou = { questions: 0, approvals: 0, urgent: 0, halt: null, wakesAt: null };
+const none: NeedsYou = { questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null };
 const sess = (id: string, title: string, extra: Partial<{ last_message: string; last_author: string }> = {}) => ({
   id,
   title,
@@ -46,26 +46,44 @@ describe("a session's move", () => {
   it("is yours for a card or an ordinary halt, named by kind", () => {
     const gate = sessionMember(sess("s-1", "t"), "p", { ...none, approvals: 1 }, false, NOW);
     expect(gate).toMatchObject({ move: "yours", reason: "approval waiting", cards: 1 });
-    const halt = sessionMember(sess("s-1", "t"), "p", { ...none, halt: { reason: "r", declaredBy: "hands" } }, false, NOW);
+    const halt = sessionMember(sess("s-1", "t"), "p", { ...none, halt: { reason: "r", declaredBy: "hands", driver: null } }, false, NOW);
     expect(halt).toMatchObject({ move: "yours", reason: "halted — your move", halted: true });
   });
 
-  it("is its Driver's when it is plainly halted with no card and its project has one", () => {
-    const halted: NeedsYou = { ...none, halt: { reason: "r", declaredBy: "hands" } };
-    const m = sessionMember(sess("s-1", "t"), "p", halted, false, NOW, true);
+  const drv = { session_id: "d", held: false, cannot_be_woken: null };
+  const halted = (driver: HaltDriver | null): NeedsYou => ({ ...none, halt: { reason: "r", declaredBy: "hands", driver } });
+  const held: NeedsYou = { ...none, held: { reason: "r" } };
+
+  it("is its Driver's when it is halted with no card and a Driver directs or holds it", () => {
+    const m = sessionMember(sess("s-1", "t"), "p", halted(drv), false, NOW);
     expect(m).toMatchObject({ move: "parked", reason: "halted · its Driver's move", halted: true });
+    expect(sessionMember(sess("s-1", "t"), "p", held, false, NOW)).toMatchObject({
+      move: "parked",
+      reason: "held at rest by its Driver",
+      halted: true,
+    });
     // A Pause is said first, as for any parked session.
-    expect(sessionMember(sess("s-1", "t"), "p", halted, true, NOW, true)).toMatchObject({ move: "parked", reason: "paused" });
+    expect(sessionMember(sess("s-1", "t"), "p", halted(drv), true, NOW)).toMatchObject({ move: "parked", reason: "paused" });
   });
 
-  it("stays yours for a card whatever Driver its project has, and the halt beside it is not called yours", () => {
-    const both: NeedsYou = { ...none, questions: 1, halt: { reason: "r", declaredBy: "hands" } };
-    expect(sessionMember(sess("s-1", "t"), "p", both, false, NOW, true)).toMatchObject({ move: "yours", reason: "1 question · halted" });
-    expect(sessionMember(sess("s-1", "t"), "p", { ...none, approvals: 1 }, false, NOW, true)).toMatchObject({
+  it("is yours again, with the reason, while its Driver cannot be woken", () => {
+    const stuck = { ...drv, cannot_be_woken: "paused" };
+    expect(sessionMember(sess("s-1", "t"), "p", halted(stuck), false, NOW)).toMatchObject({
       move: "yours",
-      reason: "approval waiting",
+      reason: "halted — its Driver cannot be woken: paused",
     });
-    expect(sessionMember(sess("s-1", "t"), "p", both, false, NOW)).toMatchObject({ reason: "1 question · halted — your move" });
+  });
+
+  it("stays yours for a card whoever directs it, and the halt beside it is not called yours", () => {
+    const both = { ...halted(drv), questions: 1 };
+    expect(sessionMember(sess("s-1", "t"), "p", both, false, NOW)).toMatchObject({ move: "yours", reason: "1 question · halted" });
+    expect(sessionMember(sess("s-1", "t"), "p", { ...held, approvals: 1 }, false, NOW)).toMatchObject({
+      move: "yours",
+      reason: "approval waiting · held at rest",
+    });
+    expect(sessionMember(sess("s-1", "t"), "p", { ...halted(null), questions: 1 }, false, NOW)).toMatchObject({
+      reason: "1 question · halted — your move",
+    });
   });
 
   it("is parked while paused or before a temporary halt's wake", () => {

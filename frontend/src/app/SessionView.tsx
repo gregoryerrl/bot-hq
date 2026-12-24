@@ -16,11 +16,11 @@ import { useChatStore } from "../stores/chat";
 import { formatTimestamp } from "../lib/time";
 import { ChatInput } from "../components/ChatInput";
 import { useSessionComposer } from "../hooks/useSessionComposer";
+import { useSessionHalt } from "../hooks/useSessionHalts";
 import { ClosedSessionBar } from "../components/ClosedSessionBar";
 import { ErrorBanner } from "../components/ErrorBanner";
 import {
   HaltBanner,
-  type SessionHalt,
   type TrayRow,
 } from "../components/HaltBanner";
 import { ApprovalGate } from "../components/ApprovalGate";
@@ -177,10 +177,7 @@ export function SessionView() {
   });
   // rc3 D35: the halt is SESSION state — its own slot, its own query, nothing
   // to do with the tray. Invalidated by the same awaiting/halt-cleared events.
-  const { data: sessionHalt = null } = useTauriQuery<SessionHalt | null>(
-    "get_session_halt",
-    { sessionId },
-  );
+  const { data: sessionHalt = null } = useSessionHalt(sessionId);
   // The composer's wiring — pickers, Stage, send/stage/unstage/cancel/resume —
   // shared with Relay's session page so the two pages never send differently.
   const { pendingApprovals, inputProps: composerProps } = useSessionComposer(

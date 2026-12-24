@@ -12,6 +12,7 @@ import { useTauriQuery, useTauriMutation, errorMessage } from "../hooks/useInvok
 import { SessionTile } from "../components/SessionTile";
 import { needsYouBySession, type NeedsYou } from "../lib/attention";
 import { useNow } from "../hooks/useNow";
+import { useSessionHalts } from "../hooks/useSessionHalts";
 import { usePointerSwap } from "../hooks/usePointerSwap";
 import { Button } from "../components/ui/Button";
 import { Input } from "../components/ui/Input";
@@ -19,7 +20,6 @@ import type {
   AccountMark,
   ClaudeOverrides,
   ModelView,
-  OpenSessionHalt,
   ProjectView,
   RoleView,
   SessionInfo,
@@ -286,10 +286,7 @@ export function Dashboard() {
   // Every open session's halt (the user, 2026-09-25: a halted session showed
   // "your move" nowhere on the dashboard). The clock re-reads temporary halts
   // whose wake time passes without a wake — nothing announces that.
-  const { data: haltRows } = useTauriQuery<OpenSessionHalt[] | null>(
-    "list_session_halts",
-    {},
-  );
+  const { data: haltRows } = useSessionHalts();
   const halts = useMemo(() => haltRows ?? [], [haltRows]);
   const now = useNow(30_000);
 

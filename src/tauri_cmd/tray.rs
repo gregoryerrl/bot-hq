@@ -1,7 +1,7 @@
 //! Pending choice / question commands.
 
 use crate::core::AppState as CoreAppState;
-use crate::signaling::SignalingBridge;
+use crate::signaling::{HaltDriver, SignalingBridge};
 use crate::tauri_cmd::error::AppError;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -51,6 +51,8 @@ pub struct SessionHaltView {
     /// A TEMPORARY halt's wake instant (RFC3339-Z; round 12) — the banner
     /// counts down to it. `None` = an ordinary halt, until the user's message.
     pub wake_at: Option<String>,
+    /// Whose move it is, when not the user's (`bridge.halt_drivers`).
+    pub driver: Option<HaltDriver>,
 }
 
 #[tauri::command]
@@ -66,11 +68,13 @@ pub async fn get_session_halt(
         return Ok(None);
     };
     let wake_at = storage.session_halt_wake_at(&session_id).await?;
+    let driver = bridge.halt_drivers(&storage, &[(&session_id, &declared_by)]).await?.pop().flatten();
     Ok(Some(SessionHaltView {
         declared_by,
         reason,
         declared_at,
         wake_at,
+        driver,
     }))
 }
 
@@ -88,6 +92,8 @@ pub struct OpenSessionHalt {
     /// The ring stopped by itself and nobody asked anything: consensus, a full
     /// lap of passes, or the round cap (`core::sequencer::halt_is_at_rest`).
     pub at_rest: bool,
+    /// Whose move it is, when not the user's (`bridge.halt_drivers`).
+    pub driver: Option<HaltDriver>,
 }
 
 #[tauri::command]
@@ -98,17 +104,20 @@ pub async fn list_session_halts(
     let Some(storage) = bridge.storage_handle().await else {
         return Ok(Vec::new());
     };
-    Ok(storage
-        .open_session_halts()
-        .await?
+    let halts = storage.open_session_halts().await?;
+    let whose: Vec<(&str, &str)> = halts.iter().map(|(session, by, ..)| (session.as_str(), by.as_str())).collect();
+    let drivers = bridge.halt_drivers(&storage, &whose).await?;
+    Ok(halts
         .into_iter()
-        .map(|(session_id, declared_by, reason, declared_at, wake_at)| OpenSessionHalt {
+        .zip(drivers)
+        .map(|((session_id, declared_by, reason, declared_at, wake_at), driver)| OpenSessionHalt {
             at_rest: crate::core::sequencer::halt_is_at_rest(&declared_by, &reason),
             session_id,
             declared_by,
             reason,
             declared_at,
             wake_at,
+            driver,
         })
         .collect())
 }

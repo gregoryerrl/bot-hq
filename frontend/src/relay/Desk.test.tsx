@@ -46,7 +46,6 @@ let controllersFail = false;
 let lastLine = "working on it";
 let cards: unknown[];
 let halts: unknown[];
-let projects: Record<string, string>;
 const halt = (session_id: string, declared_by = "hands") => ({
   session_id,
   declared_by,
@@ -54,6 +53,7 @@ const halt = (session_id: string, declared_by = "hands") => ({
   declared_at: "2026-12-21T10:00:00Z",
   wake_at: null,
   at_rest: false,
+  driver: null as { session_id: string; held: boolean; cannot_be_woken: string | null } | null,
 });
 
 beforeEach(() => {
@@ -64,7 +64,6 @@ beforeEach(() => {
   lastLine = "working on it";
   cards = [tray("s-1", "approval"), tray("s-drv", "choice")];
   halts = [];
-  projects = {};
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -75,7 +74,7 @@ beforeEach(() => {
         if (controllersFail) throw { kind: "DbError", message: "unreadable" };
         return controllers;
       case "get_session_project_info":
-        return { project: projects[String(a["sessionId"])] ?? "alpha", provenance: "explicit" };
+        return { project: "alpha", provenance: "explicit" };
       case "list_projects":
         return [{ name: "alpha" }];
       case "list_pending_tray":
@@ -165,13 +164,28 @@ describe("the Desk", () => {
     expect(screen.queryByRole("article", { name: "alpha driver" })).toBeNull();
   });
 
-  it("leaves a halted session with no card to its project's Driver, out of the count", async () => {
+  const driver = (over = {}) => ({ session_id: "s-drv", held: false, cannot_be_woken: null, ...over });
+
+  it("leaves a halted session with no card to the Driver that directs it, out of the count", async () => {
     cards = [];
-    halts = [halt("s-1"), halt("s-2")];
+    halts = ["s-1", "s-2"].map((id) => ({ ...halt(id), driver: driver() }));
     renderDesk();
     expect(await screen.findByRole("heading", { name: "No items blocked on you" })).toBeInTheDocument();
     expect(screen.getByTitle("fix the parser #7 — halted · its Driver's move")).toBeInTheDocument();
     expect(screen.queryByText(/your move$/)).toBeNull();
+  });
+
+  it("says a session is held at rest, and hands it back when its Driver cannot be woken", async () => {
+    cards = [];
+    halts = ["s-1", "s-2"].map((id) => ({ ...halt(id, "controller:s-drv/hands"), driver: driver({ held: true }) }));
+    renderDesk();
+    expect(await screen.findByRole("heading", { name: "No items blocked on you" })).toBeInTheDocument();
+    expect(screen.getByTitle("fix the parser #7 — held at rest by its Driver")).toBeInTheDocument();
+    cleanup();
+    halts = [{ ...halt("s-1", "controller:s-drv/hands"), driver: driver({ held: true, cannot_be_woken: "no runtime" }) }];
+    renderDesk();
+    expect(await screen.findByRole("heading", { name: "1 item needs you" })).toBeInTheDocument();
+    expect(screen.getByText("held at rest — its Driver cannot be woken: no runtime")).toBeInTheDocument();
   });
 
   it("leaves a Driver at rest out of the count, and counts the halt it declared or a card", async () => {
@@ -191,10 +205,9 @@ describe("the Desk", () => {
     expect(await screen.findByText("and 1 Driver session needs you")).toBeInTheDocument();
   });
 
-  it("counts the same halt as the user's when the project has no Driver", async () => {
+  it("counts the same halt as the user's when no Driver directs the session, though its project has one", async () => {
     cards = [];
     halts = [halt("s-1")];
-    projects = { "s-drv": "beta" };
     renderDesk();
     expect(await screen.findByRole("heading", { name: "1 item needs you" })).toBeInTheDocument();
     expect(screen.getByText("halted — your move")).toBeInTheDocument();

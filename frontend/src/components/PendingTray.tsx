@@ -5,7 +5,8 @@ import { cn } from "../lib/cn";
 import { BellIcon } from "./icons";
 import { needsYou, needsYouBySession, needsYouParts } from "../lib/attention";
 import { useNow } from "../hooks/useNow";
-import type { OpenSessionHalt, SessionInfo } from "../lib/bindings";
+import { useSessionHalts } from "../hooks/useSessionHalts";
+import type { SessionInfo } from "../lib/bindings";
 import { shortSessionId } from "../lib/sessionId";
 
 // `list_pending_tray` returns durable pending session_tray rows for open
@@ -42,7 +43,7 @@ export function PendingTray() {
 
   // Every open session's halt, and a clock for temporary halts whose wake
   // time passes without a wake (nothing announces that).
-  const { data: haltRows } = useTauriQuery<OpenSessionHalt[] | null>("list_session_halts", {});
+  const { data: haltRows } = useSessionHalts();
   const halts = haltRows ?? [];
   const now = useNow(30_000);
   // The sessions' titles: the same query the dashboard holds, so a row names

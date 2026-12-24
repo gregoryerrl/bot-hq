@@ -126,6 +126,40 @@ async fn a_hold_is_refused_on_a_session_its_controller_does_not_direct() {
     h.f.end().await;
 }
 
+/// Whose move the window calls a halt: the Driver's while it directs or holds
+/// the session, with the reason when bot-hq cannot give the Driver a turn.
+#[tokio::test]
+async fn a_halt_names_the_driver_whose_move_it_is() {
+    let h = Held::new().await;
+    let (s, bridge) = (&h.f.state.storage, &h.f.state.bridge);
+    for id in ["plain", "kept", "users"] {
+        h.room(id).await;
+        s.declare_session_halt(id, "hands", "Which colour should it be?").await.unwrap();
+    }
+    s.record_user_words("users", 1, "wait for me").await.unwrap();
+    s.declare_session_halt("driver", "hands", "your move").await.unwrap();
+    h.hold("kept").await.unwrap();
+    let read = || async {
+        let halts = [("plain", "hands"), ("kept", HOLDER), ("users", "hands"), ("driver", "hands"), ("s1", "hands")];
+        let drivers = bridge.halt_drivers(s, &halts).await.unwrap();
+        assert_eq!((&drivers[2], &drivers[3], &drivers[4]), (&None, &None, &None), "the user's words, a controller, nobody's");
+        drivers.into_iter().take(2).map(|d| d.map(|d| (d.session_id, d.held, d.cannot_be_woken))).collect::<Vec<_>>()
+    };
+    let both = |why: Option<&str>| [false, true].map(|held| Some(("driver".to_string(), held, why.map(String::from)))).to_vec();
+    assert_eq!(read().await, both(Some("no runtime")));
+    let (ring, _commands) = tokio::sync::mpsc::channel(4);
+    bridge.register_session_sequencer("driver".into(), ring).await;
+    assert_eq!(read().await, both(Some("halted, with no watch to wake it")));
+    s.clear_session_halt("driver").await.unwrap();
+    assert_eq!(read().await, both(None));
+    // An answer to a card in it leaves the hold its Driver's.
+    s.record_user_words("kept", 1, "blue").await.unwrap();
+    assert_eq!(read().await, both(None));
+    s.close_session("driver", false).await.unwrap();
+    assert_eq!(read().await, [None, Some(("driver".into(), true, Some("its session is closed or holds no controller".into())))]);
+    h.f.end().await;
+}
+
 /// What a hold never takes the place of.
 #[tokio::test]
 async fn a_hold_does_not_replace_a_halt_with_a_release_of_its_own() {

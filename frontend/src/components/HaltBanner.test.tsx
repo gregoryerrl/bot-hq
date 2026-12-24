@@ -56,6 +56,25 @@ describe("HaltBanner", () => {
     expect(screen.getByRole("status")).toHaveTextContent("HALT");
   });
 
+  it("says whose move a halt is when a Driver holds or directs the session", () => {
+    const driver = { session_id: "d", held: false, cannot_be_woken: null as string | null };
+    const says = (o: Partial<SessionHalt>, driversMove = false) => {
+      const { unmount } = render(<HaltBanner halt={halt(o)} rows={[]} driversMove={driversMove} />);
+      const text = screen.getByRole("status").textContent ?? "";
+      unmount();
+      return text;
+    };
+    const held = { declared_by: "controller:d/hands", driver: { ...driver, held: true } };
+    expect(says(held)).toMatch(/HELD AT REST.*by its Driver.*its Driver —.*Your message releases it/);
+    expect(says({ ...held, driver: { ...held.driver, cannot_be_woken: "paused" } })).toContain("its Driver cannot be woken: paused");
+    // A participant's own halt: the classic page leaves it the user's, Relay the Driver's.
+    expect(says({ driver })).toContain("the session is waiting on you");
+    expect(says({ driver }, true)).toContain("its Driver's move");
+    expect(says({ driver: { ...driver, cannot_be_woken: "paused" } })).toContain(
+      "the session is waiting on you — its Driver cannot be woken: paused",
+    );
+  });
+
   it("holds exactly ONE halt — the slot, not a list", () => {
     // The user's original design goal, finally by construction: "in this way
     // there can never be 2 halts parked anymore." The session row holds one

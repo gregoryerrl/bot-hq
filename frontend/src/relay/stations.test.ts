@@ -11,6 +11,7 @@ const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessi
   declared_at: "2026-12-21T11:00:00Z",
   wake_at,
   at_rest: false,
+  driver: null,
 });
 const item = (project: string | null | undefined, move: WorkItem["move"], sessionId = "x"): WorkItem => ({
   key: `${project}|${sessionId}`,

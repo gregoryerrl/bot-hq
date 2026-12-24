@@ -9,15 +9,7 @@ import { useHealthStore } from "../stores/health";
 import type { SessionRuntime } from "../stores/runtime";
 import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
-import {
-  drivenProjects,
-  readState,
-  useBatchRefresh,
-  useControllers,
-  useNativeBoards,
-  useNeeds,
-  useSessionProjects,
-} from "./useRelayData";
+import { readState, useBatchRefresh, useControllers, useNativeBoards, useNeeds } from "./useRelayData";
 
 /** How often Relay re-reads the runtime snapshot besides on every live
  *  activity or health event: a runtime that stops, or an event that was
@@ -48,13 +40,7 @@ export function Agents() {
   const native = useNativeBoards();
   useBatchRefresh(sessionRead.refetch);
 
-  // Whose move a halted session is rests on its project having a Driver, so
-  // only the halted sessions' projects and the Drivers' are read.
   const drivers = new Set(controllers.map((c) => c.session_id));
-  const { projectOf, reads: projectReads } = useSessionProjects([
-    ...new Set([...drivers, ...needs.halts.map((h) => h.session_id)]),
-  ]);
-  const covered = drivenProjects(controllers, projectOf);
 
   const sessionReads = readState([
     ["the sessions", sessionRead],
@@ -62,9 +48,6 @@ export function Agents() {
     ["the Driver sessions", controllerRead],
     ...needs.reads,
   ]);
-  // A project not read (yet) leaves a halted row at "Awaiting you", the
-  // user's side; it never hides the list.
-  const projectsFailed = readState(projectReads).state === "failed";
   const taskReads = readState(native.reads);
   const groups =
     sessionReads.state === "ready"
@@ -74,7 +57,6 @@ export function Agents() {
           halts: needs.halts,
           now: needs.now,
           drivers,
-          driven: (id) => covered.has(projectOf[id] ?? ""),
           cards: (id) => {
             const n = needs.bySession[id];
             return !!n && n.approvals + n.questions > 0;
@@ -96,11 +78,6 @@ export function Agents() {
           </p>
         )}
         {sessionReads.state === "loading" && <p className="rl-empty">Reading the sessions…</p>}
-        {sessionReads.state === "ready" && projectsFailed && (
-          <p role="alert" className="rl-alert">
-            Could not read the project of every halted session and Driver; a halt whose Driver is not known is shown as awaiting you.
-          </p>
-        )}
         {sessionReads.state === "ready" && groups.length === 0 && <p className="rl-empty">No open sessions.</p>}
         {groups.map((g) => (
           <section key={g.state} className="rl-agroup" data-state={g.state} aria-label={AGENT_STATE_LABEL[g.state]}>

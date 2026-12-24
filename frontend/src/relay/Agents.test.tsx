@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -40,13 +40,11 @@ const live = (session_id: string, activity: string, pause_detail: string | null 
 let runtimeFails = false;
 let busyDone = false;
 let cards: unknown[];
-let driverProject = "beta";
-let projectRead: "answers" | "fails" | "waits" = "answers";
+let haltDriver: unknown = null;
 
 beforeEach(() => {
   cards = [];
-  driverProject = "beta";
-  projectRead = "answers";
+  haltDriver = null;
   runtimeFails = false;
   busyDone = false;
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
@@ -66,13 +64,11 @@ beforeEach(() => {
         if (runtimeFails) throw { kind: "DbError", message: "unreadable" };
         return [live("s-drv", "idle"), live("s-busy", busyDone ? "idle" : "busy"), live("s-halt", "idle"), live("s-rest", "paused", "at_rest")];
       case "list_session_halts":
-        return [{ session_id: "s-halt", declared_by: "hands", reason: "pick one", declared_at: "2026-12-21T10:00:00Z", wake_at: null }];
+        return [{ session_id: "s-halt", declared_by: "hands", reason: "pick one", declared_at: "2026-12-21T10:00:00Z", wake_at: null, driver: haltDriver }];
       case "list_pending_tray":
         return cards;
       case "get_session_project_info":
-        if (projectRead === "fails") throw { kind: "DbError", message: "unreadable" };
-        if (projectRead === "waits") return new Promise(() => {});
-        return { project: a["sessionId"] === "s-drv" ? driverProject : "alpha", provenance: "explicit" };
+        return { project: "alpha", provenance: "explicit" };
       case "list_controller_sessions":
         return [{ session_id: "s-drv", slugs: ["driver"] }];
       case "native_projects":
@@ -128,8 +124,10 @@ function renderAgents() {
 const main = () => within(screen.getByRole("main"));
 
 describe("Agents", () => {
-  it("puts a halted session under its Driver's move while the project has one, and an open card under the user's", async () => {
-    driverProject = "alpha";
+  const driver = { session_id: "s-drv", held: false, cannot_be_woken: null };
+
+  it("puts a halted session under its Driver's move while a Driver directs it", async () => {
+    haltDriver = driver;
     renderAgents();
     const held = within(await main().findByRole("region", { name: "Its Driver's move" }));
     expect(held.getByText("review the cache")).toBeInTheDocument();
@@ -137,22 +135,8 @@ describe("Agents", () => {
     expect(main().queryByRole("region", { name: "Awaiting you" })).toBeNull();
   });
 
-  it("lists every session while a project read waits or after it failed, the halted one as the user's", async () => {
-    driverProject = "alpha";
-    projectRead = "waits";
-    renderAgents();
-    expect(within(await main().findByRole("region", { name: "Awaiting you" })).getByText("review the cache")).toBeInTheDocument();
-    expect(main().queryByRole("alert")).toBeNull();
-    cleanup();
-    projectRead = "fails";
-    renderAgents();
-    expect(await main().findByRole("alert", {}, { timeout: 4000 })).toHaveTextContent("Could not read the project of every halted session");
-    expect(within(main().getByRole("region", { name: "Awaiting you" })).getByText("review the cache")).toBeInTheDocument();
-    expect(main().getByRole("region", { name: "Busy" })).toBeInTheDocument();
-  });
-
   it("keeps a halted session with an open card under the user's move", async () => {
-    driverProject = "alpha";
+    haltDriver = driver;
     cards = [
       { id: 1, session_id: "s-halt", choice_id: "c", agent: "hands", kind: "choice", prompt: "p", options: ["A"], status: "pending", asked_at: "2026-12-21T10:00:00Z" },
     ];

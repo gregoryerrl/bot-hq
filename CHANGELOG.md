@@ -7,7 +7,7 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
-**Relay: a halted session with a Driver no longer counts as yours (#248).** A session that halted with no open card, in a project that has an open Driver session, now reads "halted · its Driver's move": parked on the Desk, out of the landscape's count, and in a group of its own on the Agents page. An open card or approval is still yours wherever it is, and so is a halt in a project with no Driver. When a session's project cannot be read, the Agents page still lists every session, says so, and shows that halt as yours.
+**Relay: a halted session with a Driver no longer counts as yours (#248).** A session that halted with no open card, and whose newest instruction came from an open Driver session, now reads "halted · its Driver's move": parked on the Desk, out of the landscape's count, and in a group of its own on the Agents page. An open card or approval is still yours wherever it is, and so is a halt in a session you directed last. While its Driver cannot be given a turn (paused, stopped by its provider's limit, not running, halted with nothing to wake it), the halt is yours again and says why.
 
 **Relay: a Driver that stopped with nothing to ask reads "at rest".** When a Driver session's turns ended by themselves — everyone passed a full lap, everyone voted done, or the round cap was reached — its station, its Standing pane and the Agents page say "At rest", and it is left out of "N Driver sessions need you". A halt the Driver declared itself, a fault bot-hq reports, and its open cards count as before.
 
@@ -17,7 +17,7 @@ and in `docs/rebuild-archive/`.
 
 **A Pause checks that a runtime really stopped (#250).** Where a Pause stops a Claude Code process (one its guard does not cover), a stop signal could be lost while that process was just starting, and the session still read as paused and at rest. bot-hq now reads the processes' state back, sends the stop again if one still runs, and says so in the chat and in the paused bar when it cannot confirm the stop.
 
-**A controller can hold a session at rest.** `app_control hold` puts a session its Driver directs under that Driver's own halt, with a reason, without giving any agent a turn. It is refused where your words are the newest instruction, and it never replaces an approval, a Pause, a countdown or a provider limit's halt. A halt it does replace stays readable in the session's chat. Your message still releases the session; no desktop notification asks for you.
+**A controller can hold a session at rest.** `app_control hold` puts a session its Driver directs under that Driver's own halt, with a reason, without giving any agent a turn. It is refused where your words are the newest instruction, and it never replaces an approval, a Pause, a countdown or a provider limit's halt. A halt it does replace stays readable in the session's chat. Your message still releases the session; no desktop notification asks for you. Both interfaces show it as "held at rest by its Driver" and leave it out of what needs you, unless that Driver cannot be given a turn: then it counts as yours, with the reason.
 
 **A controller is told when a provider's limit stops a participant.** When a participant is stopped by its provider's limit, and again when it works after it, a controller's watch wakes with the account's folder, the reset and the time bot-hq resumes the participant (`provider_limit`, among a watch's default kinds). A stopped Driver is told to the other Drivers the same way.
 

@@ -1,4 +1,6 @@
 import { isApproval, isTrayItem } from "../components/HaltBanner";
+import type { HaltDriver } from "./bindings";
+import { driverMoves } from "./heldBy";
 import { parseUtcMs } from "./time";
 
 // Single source of the idle-unflagged attention badge — the label AND the
@@ -53,8 +55,12 @@ export interface NeedsYou {
   /** Halted and waiting for the user: an ordinary halt, or a temporary one
    *  whose wake time has PASSED — the wake is held while the session is
    *  paused, stopped or behind a pending gate, and then it is the user's move
-   *  (EYES Q1). */
-  halt: { reason: string; declaredBy: string } | null;
+   *  (EYES Q1). `driver` is set when a Driver holds or directs the session:
+   *  Relay leaves the halt to it while it can be woken (`driverMoves`). */
+  halt: { reason: string; declaredBy: string; driver: HaltDriver | null } | null;
+  /** Held at rest by its Driver (`app_control hold`): the Driver's move, not
+   *  the user's. While the Driver cannot be woken it is a `halt` instead. */
+  held: { reason: string } | null;
   /** A temporary halt still ahead of its wake time: waiting on something
    *  external, not on the user. */
   wakesAt: string | null;
@@ -78,12 +84,13 @@ export function needsYouBySession(
     declared_by: string;
     reason: string;
     wake_at: string | null;
+    driver?: HaltDriver | null;
   }[],
   now: number,
 ): Record<string, NeedsYou> {
   const out: Record<string, NeedsYou> = {};
   const entry = (sid: string) =>
-    (out[sid] ??= { questions: 0, approvals: 0, urgent: 0, halt: null, wakesAt: null });
+    (out[sid] ??= { questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null });
   for (const p of pending) {
     if (isApproval(p)) {
       const e = entry(p.session_id);
@@ -94,7 +101,8 @@ export function needsYouBySession(
   for (const h of halts) {
     const wake = h.wake_at ? parseUtcMs(h.wake_at) : Number.NaN;
     if (!Number.isNaN(wake) && wake > now) entry(h.session_id).wakesAt = h.wake_at;
-    else entry(h.session_id).halt = { reason: h.reason, declaredBy: h.declared_by };
+    else if (h.driver?.held && driverMoves(h.driver)) entry(h.session_id).held = { reason: h.reason };
+    else entry(h.session_id).halt = { reason: h.reason, declaredBy: h.declared_by, driver: h.driver ?? null };
   }
   return out;
 }
@@ -116,9 +124,16 @@ export function needsYouParts(n: NeedsYou): string[] {
     parts.push(ordinary === 1 ? "approval waiting" : `${ordinary} approvals waiting`);
   }
   if (n.questions > 0) parts.push(n.questions === 1 ? "1 question" : `${n.questions} questions`);
-  if (n.halt) parts.push("halted — your move");
+  if (n.halt) parts.push(yourMoveWords(n.halt.driver));
   return parts;
 }
+
+/** A halt that is the user's move, in words: why it is when a Driver holds or
+ *  directs the session. */
+export const yourMoveWords = (driver: HaltDriver | null | undefined): string =>
+  driver?.cannot_be_woken
+    ? `${driver.held ? "held at rest" : "halted"} — its Driver cannot be woken: ${driver.cannot_be_woken}`
+    : "halted — your move";
 
 /** `wakes 14:05` — a temporary halt's wake time, in the user's local clock.
  *  A halt may now run up to 48 hours (feedback #53), so a wake that is not

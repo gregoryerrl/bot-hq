@@ -2832,6 +2832,20 @@ export type GatedKeyword = {
  */
 keyword: string; mode: GateMode }
 /**
+ * The Driver whose move a session's halt is: the controller that holds the
+ * session, or the one that directs it.
+ */
+export type HaltDriver = { session_id: string; 
+/**
+ * Whether the halt is the Driver's own hold.
+ */
+held: boolean; 
+/**
+ * Why bot-hq cannot give the Driver a turn by itself now. While it
+ * cannot, the halt is the user's move again.
+ */
+cannot_be_woken: string | null }
+/**
  * The hold as the UI and the Driver see it.
  */
 export type HoldView = { active: boolean; since: string | null; 
@@ -3284,7 +3298,11 @@ wake_at: string | null;
  * The ring stopped by itself and nobody asked anything: consensus, a full
  * lap of passes, or the round cap (`core::sequencer::halt_is_at_rest`).
  */
-at_rest: boolean }
+at_rest: boolean; 
+/**
+ * Whose move it is, when not the user's (`bridge.halt_drivers`).
+ */
+driver: HaltDriver | null }
 /**
  * The answer to `meeting_orient`.
  */
@@ -4137,7 +4155,11 @@ export type SessionHaltView = { declared_by: string; reason: string; declared_at
  * A TEMPORARY halt's wake instant (RFC3339-Z; round 12) — the banner
  * counts down to it. `None` = an ordinary halt, until the user's message.
  */
-wake_at: string | null }
+wake_at: string | null; 
+/**
+ * Whose move it is, when not the user's (`bridge.halt_drivers`).
+ */
+driver: HaltDriver | null }
 export type SessionInfo = { id: string; title: string; working_repo_path: string | null; 
 /**
  * Set when the session runs in an isolated git worktree —

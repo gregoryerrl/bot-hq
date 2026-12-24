@@ -5,12 +5,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useSessionComposer } from "../hooks/useSessionComposer";
+import { useSessionHalt } from "../hooks/useSessionHalts";
 import { ChatPane } from "../components/ChatPane";
 import { ChatInput } from "../components/ChatInput";
 import { ClosedSessionBar } from "../components/ClosedSessionBar";
 import { ContextMeter } from "../components/ContextMeter";
 import { DocumentPane } from "../components/DocumentPane";
-import { HaltBanner, isTrayItem, type SessionHalt, type TrayRow } from "../components/HaltBanner";
+import { HaltBanner, isTrayItem, type TrayRow } from "../components/HaltBanner";
 import { HealthDot } from "../components/HealthDot";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { MeetingDialog } from "../components/MeetingDialog";
@@ -21,7 +22,8 @@ import { type Phase } from "../components/PhasePill";
 import { SessionPolicyPanel } from "../app/SessionPolicyPanel";
 import { PHASE_NAMES } from "../lib/phase";
 import type { SessionInfo } from "../lib/bindings";
-import { authorLabel, participantLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
+import { driverMoves } from "../lib/heldBy";
+import { authorLabel, participantLabel,participantRuntime, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
 import { useStoredPause } from "../hooks/useStoredPause";
 import { useActivityStore } from "../stores/activity";
@@ -76,7 +78,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   // whether an approval holds the session, so the composer is not offered:
   // an unread approval must not look like "none" (rc3 D33).
   const trayKnown = tray.data !== undefined && !tray.isError;
-  const { data: halt = null } = useTauriQuery<SessionHalt | null>("get_session_halt", { sessionId });
+  const { data: halt = null } = useSessionHalt(sessionId);
   const { data: phaseRaw = null } = useTauriQuery<string | null>("get_session_phase", { sessionId });
   const phase = asPhase(phaseRaw);
   const { projectOf } = useSessionProjects(sessionId ? [sessionId] : []);
@@ -280,6 +282,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
               />
               <HaltBanner
                 halt={halt}
+                driversMove={driverMoves(halt?.driver)}
                 rows={trayRows}
                 label={(agent) => authorLabel(agent, labels)}
                 hues={hues}

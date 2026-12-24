@@ -12,6 +12,7 @@ import {
   type NeedsYou,
 } from "../lib/attention";
 import type { SessionInfo } from "../lib/bindings";
+import { haltAuthor } from "../lib/heldBy";
 import { SessionPhaseChip, phaseTintClasses } from "./SessionPhaseChip";
 import { useHealthStore, worstHealth } from "../stores/health";
 import { HealthDot } from "./HealthDot";
@@ -167,7 +168,7 @@ function SessionTileImpl({
             className="mt-3 inline-flex max-w-full items-start gap-1.5 rounded border border-error/30 bg-error-container/20 px-2 py-1 font-label-caps text-label-caps text-error"
             title={
               needs.halt
-                ? `Halted by ${needs.halt.declaredBy}: ${needs.halt.reason}`
+                ? `Halted by ${haltAuthor(needs.halt.declaredBy)}: ${needs.halt.reason}`
                 : "Open the session to respond"
             }
             data-testid="needs-you"
@@ -185,6 +186,16 @@ function SessionTileImpl({
             data-testid="wakes-at"
           >
             {wakesLabel(needs.wakesAt)}
+          </div>
+        )}
+        {/* Its Driver keeps it at rest, and can act: not the user's move. */}
+        {!needsInput && needs?.held && (
+          <div
+            className="mt-3 inline-flex items-center rounded border border-outline-variant px-2 py-1 font-label-caps text-label-caps text-on-surface-variant"
+            title={needs.held.reason}
+            data-testid="held-at-rest"
+          >
+            held at rest by its Driver
           </div>
         )}
       </div>

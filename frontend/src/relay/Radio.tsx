@@ -5,6 +5,7 @@ import { useTauriQuery } from "../hooks/useInvoke";
 import { wakesLabel } from "../lib/attention";
 import type { SessionPause } from "../lib/bindings";
 import { cn } from "../lib/cn";
+import { haltAuthor } from "../lib/heldBy";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
 import { formatTimestamp } from "../lib/time";
@@ -239,7 +240,7 @@ function Standing({ station, items, cards, now }: { station: Station; items: Wor
                 : "Halted — your move"}
           </h3>
           <small>
-            Declared by {authorLabel(h.declared_by, labels) || "a participant"} at {formatTimestamp(h.declared_at)}
+            Declared by {haltAuthor(h.declared_by, (by) => authorLabel(by, labels)) || "a participant"} at {formatTimestamp(h.declared_at)}
             {h.wake_at && !wakesLater(h, now) ? ` · its wake time ${formatTimestamp(h.wake_at)} has passed` : ""}
           </small>
           <p>{h.reason}</p>

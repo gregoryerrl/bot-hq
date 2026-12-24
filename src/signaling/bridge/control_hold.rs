@@ -30,6 +30,18 @@ pub(crate) struct HoldSet {
     pub replaced: Option<HaltSnapshot>,
 }
 
+/// The Driver whose move a session's halt is: the controller that holds the
+/// session, or the one that directs it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct HaltDriver {
+    pub session_id: String,
+    /// Whether the halt is the Driver's own hold.
+    pub held: bool,
+    /// Why bot-hq cannot give the Driver a turn by itself now. While it
+    /// cannot, the halt is the user's move again.
+    pub cannot_be_woken: Option<String>,
+}
+
 const MAX_REASON_BYTES: usize = 4_000;
 /// How long the caller waits for the ring's answer.
 const RING_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
@@ -143,6 +155,57 @@ impl SignalingBridge {
             halt_id: Some(halt_id.clone()),
         });
         Ok(HoldSet { halt_id, reason, replaced: standing })
+    }
+
+    /// For each `(session, halt_declared_by)`, whose halt it is by the rule a
+    /// hold is admitted with (`session_directed_by`). `None` is the user's
+    /// move: the user directs the session, its Driver holds no controller any
+    /// more, it holds a controller itself, or the record could not be read. A
+    /// hold stays its Driver's, whoever answered a card in it since.
+    pub(crate) async fn halt_drivers(&self, storage: &Storage, halts: &[(&str, &str)]) -> Result<Vec<Option<HaltDriver>>> {
+        let controllers = storage.controller_participants_open().await?;
+        let mut woken: HashMap<String, Option<String>> = HashMap::new();
+        let mut drivers = Vec::with_capacity(halts.len());
+        for (session, declared_by) in halts {
+            if controllers.iter().any(|(s, _)| s == session) {
+                drivers.push(None);
+                continue;
+            }
+            let (driver, held) = match crate::storage::held_by(declared_by) {
+                Some((driver, _)) => (driver.to_string(), true),
+                None => match storage.session_directed_by(session).await {
+                    Ok(DirectedBy::Controller(driver)) if controllers.iter().any(|(s, _)| *s == driver) => (driver, false),
+                    Ok(_) => {
+                        drivers.push(None);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%session, %error, "who directs a halted session could not be read; its halt counts as the user's move");
+                        drivers.push(None);
+                        continue;
+                    }
+                },
+            };
+            let cannot_be_woken = match woken.get(&driver) {
+                Some(known) => known.clone(),
+                None => {
+                    let why = self.driver_cannot_be_woken(storage, &controllers, &driver).await;
+                    woken.insert(driver.clone(), why.clone());
+                    why
+                }
+            };
+            drivers.push(Some(HaltDriver { session_id: driver, held, cannot_be_woken }));
+        }
+        Ok(drivers)
+    }
+
+    /// A Driver session can be woken while one of its controllers can.
+    async fn driver_cannot_be_woken(&self, storage: &Storage, controllers: &[(String, String)], driver: &str) -> Option<String> {
+        let mut why = "its session is closed or holds no controller".to_string();
+        for (session, slug) in controllers.iter().filter(|(s, _)| s == driver) {
+            why = self.controller_cannot_be_woken(storage, session, slug).await?;
+        }
+        Some(why)
     }
 
     /// Whether a controller holds the session. Unreadable reads as not held.

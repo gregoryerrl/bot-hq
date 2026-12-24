@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useNow } from "../hooks/useNow";
+import { useSessionHalts } from "../hooks/useSessionHalts";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { needsYou, needsYouBySession, type NeedsYou } from "../lib/attention";
 import type {
@@ -42,7 +43,7 @@ export function readState(reads: [string, Q][]): ReadState {
  */
 export function useNeeds() {
   const tray = useTauriQuery<SessionTrayView[]>("list_pending_tray", {});
-  const haltRead = useTauriQuery<OpenSessionHalt[] | null>("list_session_halts", {});
+  const haltRead = useSessionHalts();
   const pending = tray.data;
   const halts = haltRead.data;
   const now = useNow(30_000);
@@ -87,15 +88,6 @@ export function useSessionProjects(ids: string[]): {
   });
   // Items group by project, so the count waits for these reads too.
   return { projectOf: out, reads: results.map((r, i): [string, Q] => [`the project of ${ids[i]}`, r]) };
-}
-
-/** The projects that have an open Driver session. A Driver whose project has
- *  not been read yet, or that has none, covers nothing. */
-export function drivenProjects(
-  controllers: ControllerSessionView[],
-  projectOf: Record<string, string | null | undefined>,
-): Set<string> {
-  return new Set(controllers.flatMap((c) => projectOf[c.session_id] ?? []));
 }
 
 /** Every planner project's tasks (`native_tasks` per `native_projects` row). */
@@ -184,9 +176,7 @@ export function useDesk(): Desk {
   const sessions = (sessionRead.data ?? []).filter((s) => !s.archived && !s.closed_at);
   const drivers = new Set(controllers.map((c) => c.session_id));
   const deskSessions = sessions.filter((s) => !drivers.has(s.id));
-  // The Drivers' projects too: whose move a halted session is rests on them.
-  const { projectOf, reads: projectReads } = useSessionProjects([...deskSessions.map((s) => s.id), ...drivers]);
-  const driven = drivenProjects(controllers, projectOf);
+  const { projectOf, reads: projectReads } = useSessionProjects(deskSessions.map((s) => s.id));
 
   // A Driver whose ring stopped by itself asks nothing: only its cards count.
   const resting = new Set(needs.halts.filter((h) => h.at_rest).map((h) => h.session_id));
@@ -194,11 +184,7 @@ export function useDesk(): Desk {
     drivers.has(sid) && needsYou(resting.has(sid) ? { ...bySession[sid], halt: null } : bySession[sid]);
 
   const members: Member[] = [
-    ...deskSessions.map((s) => {
-      const project = projectOf[s.id];
-      const hasDriver = typeof project === "string" && driven.has(project);
-      return sessionMember(s, project, bySession[s.id], activity[s.id] === "paused", now, hasDriver);
-    }),
+    ...deskSessions.map((s) => sessionMember(s, projectOf[s.id], bySession[s.id], activity[s.id] === "paused", now)),
     ...native.boards.flatMap((b) => b.tasks.filter(onDesk).map((t) => taskMember(b.project.project, t))),
   ];
   return {

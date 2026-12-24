@@ -888,8 +888,8 @@ stylesheet (`relay.css`, every rule scoped `.relay … .rl-*`, system fonts, no
 network). It has a Desk (work items folded from issue and pull-request numbers
 in session and task titles; whose move each is from the same tray and halt
 reads as the classic bell, except that a plain halt with no open card in a
-project with an open Driver session is that Driver's move, parked and out of
-the count), a Queue (one card at a time, answered with the
+session a Driver directs is that Driver's move while it can be woken, parked and
+out of the count), a Queue (one card at a time, answered with the
 classic answer paths: `resolve_choice` for gates and close cards,
 `send_user_response` with one pick and no text for questions; keys act only on
 the focused card), a Driver radio (one station per open session that holds
@@ -1277,7 +1277,13 @@ and the reply. Refused on a session that holds a controller, is closed or
 paused, has a gate pending or a staged user message, has a turn in flight, or
 rests under a countdown, a provider limit or a restart's halt. The user's message
 or a `resume` releases it; an answer to a question is recorded and releases
-nothing.
+nothing. The window reads whose move a halt is by the same derivation: each halt
+(`list_session_halts`, `get_session_halt`) carries `driver` — the open controller
+session that holds or directs its session, and why that one cannot be woken
+(`bridge.halt_drivers`; `machine_state`'s own reasons). A hold is not the user's
+move in either interface, and Relay leaves a participant's own halt in a directed
+session to its Driver too. While no controller of that Driver can be woken both
+are the user's move again, with the reason.
 `create` shares the dialog's roster/placement validation and row setup. It takes
 an explicit roster and a new caller-chosen ID, refuses duplicates, and records a
 system-attributed creation notice with the row in the same authority-checked

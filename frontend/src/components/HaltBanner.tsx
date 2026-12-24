@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { clampOverflows, useMeasuredClampOverflow } from "../hooks/useClampOverflow";
+import type { HaltDriver } from "../lib/bindings";
 import { cn } from "../lib/cn";
+import { haltAuthor, heldBy } from "../lib/heldBy";
 import { parseUtcMs } from "../lib/time";
 import { authorColorClass } from "./authorColor";
 import { PauseIcon } from "./icons";
@@ -166,7 +168,17 @@ export type SessionHalt = {
    *  the user's own words: "TEMPORARY HALT 00:03:57". Null/absent = an
    *  ordinary halt, until the user's next message. */
   wake_at?: string | null;
+  /** The Driver that holds or directs the session, when one does. */
+  driver?: HaltDriver | null;
 };
+
+/** What the header says of a halt with no countdown. */
+function haltHeader(driver: HaltDriver | null | undefined, driversMove: boolean): [title: string, words: string] {
+  const stuck = driver?.cannot_be_woken ? `its Driver cannot be woken: ${driver.cannot_be_woken}` : null;
+  if (driver?.held) return ["HELD AT REST", stuck ?? "by its Driver"];
+  if (driversMove) return ["HALT", "its Driver's move"];
+  return ["HALT", stuck ? `the session is waiting on you — ${stuck}` : "the session is waiting on you"];
+}
 
 /** `mm:ss` (or `h:mm:ss` past an hour) until `wakeAtMs`, floored at zero. */
 export function countdownLabel(wakeAtMs: number, nowMs: number): string {
@@ -199,9 +211,13 @@ export function HaltBanner({
   label,
   hues,
   onOpenTray,
+  driversMove = false,
 }: {
   /** The session's halt slot, from `get_session_halt`. Null = not halted. */
   halt?: SessionHalt | null;
+  /** Relay: a participant's halt in a session a Driver directs is that
+   *  Driver's move. The classic page leaves it the user's. */
+  driversMove?: boolean;
   /** Every tray row for this session — read ONLY for the questions pointer.
    *  Halts are not rows (rc3 D35); approvals belong to the gate. */
   rows: readonly TrayRow[];
@@ -274,7 +290,10 @@ export function HaltBanner({
   }
 
   // From here down the session is HALTED — the one state that genuinely
-  // waits on the user, and the only surface allowed to say so.
+  // waits on the user, and the only surface allowed to say so. A hold waits
+  // on the Driver that set it instead, and says that.
+  const [title, words] = haltHeader(activeHalt.driver, driversMove);
+  const author = haltAuthor(activeHalt.declared_by, label);
   return (
     <div
       role="status"
@@ -304,13 +323,11 @@ export function HaltBanner({
           <>
             <span className="font-label-caps text-label-caps text-primary">
               <PauseIcon className="mr-1 inline-block size-3 align-middle" />
-              HALT
+              {title}
             </span>
-            <span className="font-code-sm text-code-sm text-muted">
-              {/* rc3 D35 made "waiting on you" literal: a declared halt stops the
-                  ring where it stands — nobody keeps working under this header. */}
-              the session is waiting on you
-            </span>
+            {/* rc3 D35 made "waiting on you" literal: a declared halt stops the
+                ring where it stands — nobody keeps working under this header. */}
+            <span className="font-code-sm text-code-sm text-muted">{words}</span>
           </>
         )}
       </div>
@@ -319,17 +336,7 @@ export function HaltBanner({
           is always the one on screen. */}
       {activeHalt && (
         <div className="mt-1 font-body-md text-body-md text-on-surface">
-          <span
-            className={cn(
-              "font-semibold",
-              authorColorClass(
-                label?.(activeHalt.declared_by) ?? activeHalt.declared_by,
-                hues,
-              ),
-            )}
-          >
-            {label?.(activeHalt.declared_by) ?? activeHalt.declared_by}
-          </span>
+          <span className={cn("font-semibold", authorColorClass(author, hues))}>{author}</span>
           <span className="text-on-surface-variant"> — </span>
           {/* Clamped, not truncated: the full text is in the DOM and one click
               away. A recap the user cannot finish reading is the same failure
@@ -373,7 +380,9 @@ export function HaltBanner({
             another halts. */}
         {approvals.length > 0
           ? "Answer the approval below first — something is blocked on it."
-          : "Answering — here or in the tray — clears this and resumes the session."}
+          : heldBy(activeHalt.declared_by)
+            ? "Your message releases it and resumes the session. An answer in the tray is recorded and leaves it at rest."
+            : "Answering — here or in the tray — clears this and resumes the session."}
       </p>
     </div>
   );
