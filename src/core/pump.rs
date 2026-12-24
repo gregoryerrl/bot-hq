@@ -416,8 +416,9 @@ fn is_pass_turn_tool(name: &str) -> bool {
 /// five injections at one-line sizing.
 ///
 /// Phrased as the participant's own line because that is whose row it is: the
-/// author header above it names them.
-const PASS_NOTICE: &str = "(passed — nothing to add this round)";
+/// author header above it names them. A session's latest line leaves it out
+/// (`storage::sessions`, the preview read).
+pub(crate) const PASS_NOTICE: &str = "(passed — nothing to add this round)";
 
 /// The transient-error retry ladder — 30 s, 2 min, 10 min (round 12): an
 /// errored turn whose last line names a transient network / upstream failure

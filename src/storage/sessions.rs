@@ -51,6 +51,8 @@ fn session_order_by(prefix: &str) -> String {
 /// function so a test can EXPLAIN the production string (see
 /// [`Storage::list_active_sessions_with_preview`]).
 fn list_active_sessions_with_preview_sql() -> String {
+    // A pass says nothing: the preview is the line before it.
+    use crate::core::pump::PASS_NOTICE;
     let order = session_order_by("s.");
     format!(
         "SELECT s.*, substr(m.content, 1, 200) AS last_message, m.author AS last_author \
@@ -58,7 +60,7 @@ fn list_active_sessions_with_preview_sql() -> String {
                WHERE archived = 0 AND closed_at IS NULL) AS s \
          LEFT JOIN messages m ON m.id = \
              (SELECT MAX(m2.id) FROM messages m2 \
-               WHERE m2.session_id = s.id AND m2.kind = 'text') \
+               WHERE m2.session_id = s.id AND m2.kind = 'text' AND m2.content <> '{PASS_NOTICE}') \
          {order}"
     )
 }
@@ -1359,6 +1361,10 @@ mod tests {
             .await
             .unwrap();
         s.post_to_channel("s-msg", "participant", Some("hands"), MessageKind::ToolUse.as_str(), "{\"tool\":\"x\"}", None)
+            .await
+            .unwrap();
+        // A pass is a text row too, and never the latest line.
+        s.post_to_channel("s-msg", "participant", Some("eyes"), MessageKind::Text.as_str(), crate::core::pump::PASS_NOTICE, None)
             .await
             .unwrap();
 

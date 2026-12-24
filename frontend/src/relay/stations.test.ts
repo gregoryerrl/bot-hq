@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { NeedsYou } from "../lib/attention";
 import type { AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindings";
+import { PASS_NOTICE } from "../lib/chatRows";
 import type { Card } from "./cards";
 import type { WorkItem } from "./model";
 import { chatRows, countsOf, stationLine, stations, stationSessions, stationYours, uncovered } from "./stations";
@@ -147,6 +148,11 @@ describe("chatRows", () => {
     const { rows, cut } = chatRows([word(2)], 10, [row(1), row(2, "user"), row(3, "eyes"), row(4)], 10, ["driver"]);
     expect(rows.map((r) => r.text)).toEqual(["driver 1", "you 2", "driver 4"]);
     expect(cut).toBe(false);
+  });
+
+  it("leaves a Driver's pass out", () => {
+    const pass = { ...row(3), content: PASS_NOTICE };
+    expect(chatRows([], 10, [row(1), pass], 10, ["driver"]).rows.map((r) => r.id)).toEqual([1]);
   });
 
   it("drops rows older than the oldest of a cut window, so a gap never reads as silence", () => {

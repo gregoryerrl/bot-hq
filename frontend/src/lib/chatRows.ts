@@ -50,7 +50,8 @@ export type BurstRow = { kind: "burst"; key: number; author: string; calls: Tool
 /** A row of the chat with its tool calls grouped into bursts. */
 export type ChatRowWithBursts = ChatRow | BurstRow;
 
-function isPassNotice(m: AgentMessage): boolean {
+/** Is the row a pass: somebody had nothing to add. */
+export function isPassNotice(m: Pick<AgentMessage, "kind" | "content">): boolean {
   return m.kind === "text" && m.content.trim() === PASS_NOTICE;
 }
 

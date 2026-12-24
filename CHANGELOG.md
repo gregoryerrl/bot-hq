@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**"Passed — nothing to add this round" no longer stands as a session's last word.** An agent's pass was shown as the latest line of a session on the Desk, on the Sessions list and at the Driver radio's stations, and as whole bubbles in the radio's chat. They show the last thing somebody said.
+
 **A Driver's message can start or resume its session in the same call.** `app_control send` takes `deliver: "now"`: the message is stored, a session that is not running is started, and one that rests under a halt or under that Driver's own Pause is resumed. The reply says what was released: who declared the halt, when, and the start of its reason. It never releases an approval gate, the user's Pause, another Driver's Pause or hold, a meeting's hold, a halt that waits for a restart, or a provider limit's countdown; the message then waits, and the reply says for what. Without the field, `send` works as before.
 
 **A Driver can wait for one job of a CI run.** `app_control watch` on a `ci_run` takes `job`, with `until: started` or `ended`, and `after_attempt`. A Driver that waits for the macOS job hears when it gets a runner or ends, without waiting for the others, and an attempt it already knows does not wake it. The ending says which step failed, or that GitHub cancelled the job in its queue and why; a watch that runs out of time says where the job stood.

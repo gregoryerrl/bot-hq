@@ -8,6 +8,7 @@
  */
 import { wakesLabel, type NeedsYou } from "../lib/attention";
 import type { AgentMessage, ControllerSessionView, OpenSessionHalt, UserWordsView } from "../lib/bindings";
+import { isPassNotice } from "../lib/chatRows";
 import { haltStanding, haltWords, openCards } from "../lib/standing";
 import { formatShort, parseUtcMs } from "../lib/time";
 import type { Card } from "./cards";
@@ -197,7 +198,8 @@ export interface ChatRow {
  * `user`-origin channel row is not always the user — host notices, plugin
  * sends and a gate's output post as `user` too, and a gate answer's row can
  * carry the command's output under the words), and the Driver participants'
- * prose rows. Everything else is the whole session's, one link away.
+ * prose rows but for a pass, which says nothing. Everything else is the whole
+ * session's, one link away.
  *
  * Both reads are newest-first windows; where one was cut, rows older than
  * its oldest are dropped from the other too, so a gap in one is never shown
@@ -220,7 +222,7 @@ export function chatRows(
   const rows: ChatRow[] = [
     ...words.map((w) => ({ id: w.message_id, at: w.created_at, slug: null, text: w.text })),
     ...messages
-      .filter((m) => m.kind === "text" && slugs.includes(m.author))
+      .filter((m) => m.kind === "text" && slugs.includes(m.author) && !isPassNotice(m))
       .map((m) => ({ id: m.id, at: m.created_at, slug: m.author, text: m.content })),
   ]
     .filter((r) => r.id >= from)
