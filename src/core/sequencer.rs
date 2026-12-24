@@ -5390,6 +5390,18 @@ async fn deliver_backlog(
             (0, Some(bridge)) => bridge.turn_digest(&deps.session_id, &to.slug, to.id).await,
             _ => None,
         };
+        // Before the rows, what the participant wrote and nobody was shown
+        // (feedback #244), when no tool call has told it. The count is taken
+        // off only once the page lands, below.
+        let unposted = (batch == 0).then(|| deps.storage.unposted(&deps.session_id, &to.slug)).flatten();
+        let preface = {
+            let parts: Vec<String> = digest
+                .iter()
+                .map(|d| d.text.clone())
+                .chain(unposted.map(crate::agents::handoff::unposted_text))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(crate::storage::WIRE_JOIN))
+        };
         // The prompt gate (#216) recognises this page by the id its first
         // line carries when the participant's hook asks, and accepts it when
         // the runtime echoes that id — recorded BEFORE the write, so the hook
@@ -5401,7 +5413,7 @@ async fn deliver_backlog(
             .filter(|activity| activity.prompt_gate.gated(&to.slug))
             .map(|activity| {
                 let id = uuid::Uuid::new_v4();
-                let text = crate::agents::spawn::turn_page_text(Some(&id), digest.as_ref().map(|d| d.text.as_str()), &receipts);
+                let text = crate::agents::spawn::turn_page_text(Some(&id), preface.as_deref(), &receipts);
                 activity.prompt_gate.record_dealt(&to.slug, epoch, &id.to_string(), &text);
                 id
             });
@@ -5497,7 +5509,7 @@ async fn deliver_backlog(
                     }
                 },
                 landed_ok = input.deliver_turn_page(
-                    digest.as_ref().map(|d| d.text.as_str()), &receipts,
+                    preface.as_deref(), &receipts,
                     Some(crate::agents::spawn::PageEpoch { number: epoch, cell: deps.epochs.get(&to.id).map(Arc::as_ref), id: page_id }),
                 ) => {
                     if !landed_ok {
@@ -5508,6 +5520,9 @@ async fn deliver_backlog(
                         if let Some(bridge) = deps.bridge.as_ref() {
                             bridge.clear_host_halt_after_delivery(&deps.session_id).await;
                         }
+                    }
+                    if let Some(told) = unposted {
+                        deps.storage.settle_unposted(&deps.session_id, &to.slug, told);
                     }
                     if let (Some(digest), Some(bridge)) = (digest.clone(), deps.bridge.as_ref()) {
                         bridge.commit_turn_digest(&deps.session_id, &to.slug, digest);
@@ -10819,6 +10834,35 @@ mod tests {
         assert_eq!(seats[1].expect_raw(1).await, vec!["[hands] next".to_string()], "no digest: nothing new");
         drop(tx);
         bridge.unregister_session("s1").await;
+        assert!(exited(task).await);
+    }
+
+    /// Feedback #244: what a participant wrote and nobody was shown is told in
+    /// front of its next page, once — to it alone, never as a row — and a
+    /// count file that holds no number changes nothing about the page.
+    #[tokio::test]
+    async fn a_page_opens_with_what_its_participant_wrote_and_was_not_posted() {
+        let (mut deps, storage, mut seats) = ring(&[("hands", "active"), ("eyes", "active")]).await;
+        let dir = tempdir().unwrap();
+        let handoffs = storage.clone().with_handoff_dir(dir.path().to_path_buf());
+        deps.storage = handoffs.clone();
+        handoffs.add_unposted("s1", "hands", 213);
+        let garbage = crate::agents::handoff::unposted_path(dir.path(), "s1", "eyes").unwrap();
+        crate::agents::handoff::write_file(&garbage, "not a count").unwrap();
+        post(&storage, "user", None, "go").await;
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, user_message()).await;
+        let wires = seats[0].expect_raw(1).await;
+        assert_eq!(wires[0], format!("{}{}[user] go", crate::agents::handoff::unposted_text(213), crate::storage::WIRE_JOIN));
+        post(&storage, "participant", Some("hands"), "done").await;
+        send(&tx, SequencerCommand::TurnComplete { participant_id: seats[0].id, epoch: 1, ending: SPOKE }).await;
+        assert_eq!(seats[1].expect_raw(1).await, vec![["[user] go", "[hands] done"].join(crate::storage::WIRE_JOIN)]);
+        assert_eq!(handoffs.unposted("s1", "hands"), None, "told once the page landed");
+        post(&storage, "participant", Some("eyes"), "reviewed").await;
+        send(&tx, SequencerCommand::TurnComplete { participant_id: seats[1].id, epoch: 2, ending: SPOKE }).await;
+        assert_eq!(seats[0].expect_raw(1).await, vec!["[eyes] reviewed".to_string()]);
+        drop(tx);
         assert!(exited(task).await);
     }
 

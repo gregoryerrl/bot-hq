@@ -542,6 +542,51 @@ fn the_native_checks_fail_closed_and_say_a_pass() {
     assert!(!ok && said.contains("BLOCKED"), "a commit under an unreadable policy: {said}");
 }
 
+/// Feedback #244, as claude-code runs it: the `handoff-due` hook prints the
+/// unposted count once as context, and exits 0 with nothing on stdout for a
+/// helper's call, a bad count file, a folder where the file should be, and no
+/// file. Never a permission decision.
+#[test]
+fn handoff_due_tells_an_unposted_count_once_and_fails_open() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path().join(".local/handoffs/s-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let count = dir.join("hands.unposted");
+    let run = |payload: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bot-hq"))
+            .args(["policy-check", "handoff-due", "--data-dir", data.path().to_str().unwrap(), "--session", "s-1"])
+            .env("BOT_HQ_AGENT", "hands")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the built binary runs");
+        // The hook may exit without reading: a broken pipe is not a failure.
+        let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
+        let out = child.wait_with_output().unwrap();
+        (out.status.code(), String::from_utf8(out.stdout).unwrap())
+    };
+    let own = r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#;
+    let quiet = (Some(0), String::new());
+    assert_eq!(run(own), quiet, "no file");
+    std::fs::write(&count, "213").unwrap();
+    assert_eq!(run(r#"{"tool_name":"Bash","agent_id":"a1","agent_type":"Explore"}"#), quiet, "a helper's call");
+    let (code, out) = run(own);
+    assert_eq!(code, Some(0));
+    let said: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let hook = &said["hookSpecificOutput"];
+    assert!(hook["additionalContext"].as_str().unwrap().starts_with("[bot-hq] 213 characters"), "{out}");
+    assert!(hook.get("permissionDecision").is_none());
+    assert_eq!(run(own), quiet, "told once");
+    std::fs::write(&count, "garbage").unwrap();
+    assert_eq!(run(own), quiet, "garbage");
+    std::fs::create_dir(&count).unwrap();
+    assert_eq!(run(own), quiet, "a folder in its place");
+    std::fs::write(&count, "7").unwrap();
+    let (code, out) = run("not json");
+    assert!(code == Some(0) && out.contains("7 characters"), "an unreadable payload is the participant's: {out}");
+}
+
 /// Before the first commit there is no HEAD: the index is screened against the empty tree.
 #[cfg(unix)]
 #[test]

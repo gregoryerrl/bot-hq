@@ -309,6 +309,31 @@ impl Storage {
         }
     }
 
+    fn unposted_path(&self, session_id: &str, participant: &str) -> Option<std::path::PathBuf> {
+        crate::agents::handoff::unposted_path(self.handoff_dir.as_deref()?, session_id, participant)
+    }
+
+    /// Count characters `participant` wrote that were never posted (feedback
+    /// #244, `agents::handoff::unposted_path`). Best-effort, like its two
+    /// readers below.
+    pub fn add_unposted(&self, session_id: &str, participant: &str, chars: u64) {
+        if let Some(path) = self.unposted_path(session_id, participant) {
+            crate::agents::handoff::add_unposted(&path, chars);
+        }
+    }
+
+    /// The count not told yet, left in place until a page that tells it lands.
+    pub fn unposted(&self, session_id: &str, participant: &str) -> Option<u64> {
+        crate::agents::handoff::peek_unposted(&self.unposted_path(session_id, participant)?)
+    }
+
+    /// That page landed: `told` characters are off the count.
+    pub fn settle_unposted(&self, session_id: &str, participant: &str, told: u64) {
+        if let Some(path) = self.unposted_path(session_id, participant) {
+            crate::agents::handoff::settle_unposted(&path, told);
+        }
+    }
+
     /// Remove a session's rendered handoff files — at close, when no
     /// participant is left to be compacted. Best-effort; a reopen re-renders
     /// them at spawn.

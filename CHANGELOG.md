@@ -11,7 +11,9 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a Driver that stopped with nothing to ask reads "at rest".** When a Driver session's turns ended by themselves — everyone passed a full lap, everyone voted done, or the round cap was reached — its station, its Standing pane and the Agents page say "At rest", and it is left out of "N Driver sessions need you". A halt the Driver declared itself, a fault bot-hq reports, and its open cards count as before.
 
-**The general rules say where a line that must be seen goes (#244).** A line an agent writes just before a tool call can arrive as thinking, which bot-hq never posts, and nothing tells its writer. The rules every classic participant starts with now say to put what matters in the turn's closing text or the halt's reason.
+**An agent is told when a line it wrote was not posted (#244).** When a Claude agent's line before a tool call arrives as thinking, bot-hq now tells that agent, with its next tool call or at its next turn, how many characters nobody saw, so it can say them again. The line itself is still not posted. Codex agents and gateway models never get the notice.
+
+**The general rules say where a line that must be seen goes (#244).** A line an agent writes just before a tool call can arrive as thinking, which bot-hq never posts. The rules every classic participant starts with now say to put what matters in the turn's closing text or the halt's reason.
 
 **Relay: mark a FOR YOU document done (#249).** Each document in Day's "For you" list has a Done button. The done ones leave the list and stay behind "Done · N", where Not done brings one back. The document itself is not touched, and only you can mark one: agents have no command for it.
 

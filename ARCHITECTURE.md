@@ -818,6 +818,21 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   handoff-doc write passes — removes the file. A compaction removes it and
   re-arms the fill; so does a reading under half the first threshold. One
   reminder per threshold per fill (the first row and the last call).
+- **What was written and not posted (feedback #244).** A line a Claude
+  participant writes before a tool call can arrive as a thinking block, which
+  is never posted. A Claude model's own reasoning arrives as a signed block
+  with an empty `thinking`, so a block that carries text is such a line:
+  `events::UnpostedLines` counts it and reports `AgentEvent::Unposted` at the
+  call or the turn's end. It stays silent for a model that is not Claude's,
+  for a runtime that has sent no empty signed block, after a posted line since
+  the last tool result, and for good once thinking text was followed directly
+  by posted text (shown reasoning summaries). The pump adds the COUNT, never
+  the text, to `<data_dir>/.local/handoffs/<session>/<participant>.unposted`;
+  the `handoff-due` hook claims it on the participant's next tool call (rename,
+  read, delete: told once; a helper's call leaves it), or the next dealt page
+  opens with it and takes it off the count once the page has landed. Every
+  failure on this path is logged and dropped: no turn, tool call or delivery
+  depends on it. The Codex connector never reports one.
 
 The hooks fail open: with no file they print nothing and exit 0. The files are
 rendered at spawn too (the doc's as "you have no handoff doc" until one is

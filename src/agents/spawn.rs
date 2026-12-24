@@ -388,6 +388,10 @@ pub enum AgentEvent {
     },
     /// Plain prose chunk from the assistant.
     Text(String),
+    /// Characters the participant wrote that arrived as a thinking block and
+    /// so are not posted (`events::UnpostedLines`, feedback #244). The count
+    /// alone: the pump keeps it until the participant is told.
+    Unposted { chars: u64 },
     /// Text that is NOT the model's speech: claude-code's own synthetic
     /// message (`message.model == "<synthetic>"` — an API error, a usage
     /// limit) and this supervisor's notes. Persisted as a system notice that

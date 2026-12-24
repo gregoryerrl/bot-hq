@@ -1547,6 +1547,12 @@ pub async fn pump_agent(
             user_words_injected = Some(count);
             continue;
         }
+        // Not speech, and nothing the turn logic may read (feedback #244).
+        if let AgentEvent::Unposted { chars } = event {
+            tracing::info!(agent = %cfg.slug, chars, "characters arrived as thinking and were not posted");
+            storage.add_unposted(&cfg.session_id, &cfg.slug, chars);
+            continue;
+        }
         // A mid-turn reading (B1e): compared with the last reported window;
         // crossing a context-row threshold inside the turn writes the due file
         // the `handoff-due` hook reads on every tool call. State, not speech.
@@ -1963,6 +1969,7 @@ pub async fn pump_agent(
             | AgentEvent::EffortObserved { .. }
             | AgentEvent::BackgroundTasks { .. }
             | AgentEvent::AssistantUsage { .. }
+            | AgentEvent::Unposted { .. }
             | AgentEvent::Compacted { .. }
             | AgentEvent::HandoffInjected { .. }
             | AgentEvent::HandoffHeld { .. }
@@ -5570,6 +5577,35 @@ mod tests {
         assert!(due.exists(), "the next fill's crossing writes it again");
         drop(ev_tx);
         task.await.unwrap();
+    }
+
+    /// Feedback #244, the wire: characters that arrived as thinking are counted
+    /// for the hook and the next page, and nothing of it is posted. With the
+    /// folder unwritable the pump goes on, and the next line is posted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn unposted_characters_are_counted_and_never_posted() {
+        let dir = tempfile::tempdir().unwrap();
+        for writable in [true, false] {
+            let handoffs = dir.path().join(if writable { "handoffs" } else { "blocked" });
+            if !writable {
+                std::fs::write(&handoffs, "not a folder").unwrap();
+            }
+            let (storage, state) = setup().await;
+            let storage = storage.with_handoff_dir(handoffs);
+            let (cfg, _ring_rx) = cfg_with_ring("hands");
+            let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(16);
+            let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+            ev_tx.send(AgentEvent::Unposted { chars: 200 }).await.unwrap();
+            ev_tx.send(AgentEvent::Unposted { chars: 13 }).await.unwrap();
+            ev_tx.send(AgentEvent::Text("the closing line".into())).await.unwrap();
+            drop(ev_tx);
+            task.await.unwrap();
+            assert_eq!(storage.unposted("s1", "hands"), writable.then_some(213));
+            let rows = storage.messages_for_session("s1", None).await.unwrap();
+            let said: Vec<&str> = rows.iter().filter(|m| m.kind == "text").map(|m| m.content.as_str()).collect();
+            assert_eq!(said, ["the closing line"]);
+            assert!(!rows.iter().any(|m| m.content.contains("213") || m.content.contains("thinking")));
+        }
     }
 
     /// What the compaction row says, case by case — and that it stays a state

@@ -236,8 +236,13 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
         // nothing; always exit 0 and never a permission decision — the Tool
         // Gate and the read-only deny list decide the call, not this.
         "handoff-due" => {
-            if let Some(text) = handoff_due_text(&data_dir, sid, &hook_agent()) {
-                print!("{}", crate::agents::handoff::due_hook_output(&text));
+            // The same hook tells what was written and not posted (#244).
+            let agent = hook_agent();
+            let due = handoff_due_text(&data_dir, sid, &agent);
+            let unposted = unposted_claim_text(&data_dir, sid, &agent, a_helper_calls);
+            let parts: Vec<String> = due.into_iter().chain(unposted).collect();
+            if !parts.is_empty() {
+                print!("{}", crate::agents::handoff::due_hook_output(&parts.join("\n\n")));
             }
             Ok(0)
         }
@@ -1025,6 +1030,40 @@ fn handoff_due_text(data_dir: &Path, session_id: Option<&str>, agent: &str) -> O
     );
     let path = crate::agents::handoff::due_path(&dir, session_id?, agent)?;
     std::fs::read_to_string(path).ok().filter(|t| !t.trim().is_empty())
+}
+
+/// What the `handoff-due` hook adds when characters the participant wrote
+/// were not posted (feedback #244): the count is claimed, so of two tool
+/// calls at once only one says it. A helper's call leaves it: the context
+/// would reach the helper, not the participant that wrote the line. `helper`
+/// is asked only when there is a count, since it reads stdin. `None` on
+/// anything that goes wrong.
+fn unposted_claim_text(
+    data_dir: &Path,
+    session_id: Option<&str>,
+    agent: &str,
+    helper: impl FnOnce() -> bool,
+) -> Option<String> {
+    use crate::agents::handoff;
+    let dir = handoff::dir_under(&crate::paths::Paths::for_data_dir(data_dir.to_path_buf()).local_dir);
+    let path = handoff::unposted_path(&dir, session_id?, agent)?;
+    if !path.exists() || helper() {
+        return None;
+    }
+    handoff::claim_unposted(&path).map(handoff::unposted_text)
+}
+
+/// Does the PreToolUse payload on stdin come from a helper's tool call?
+/// claude-code names the helper in `agent_id`, which the participant's own
+/// calls do not carry. Anything unreadable reads as the participant's.
+fn a_helper_calls() -> bool {
+    use std::io::{IsTerminal, Read};
+    let mut stdin = std::io::stdin();
+    let mut buf = String::new();
+    if stdin.is_terminal() || stdin.read_to_string(&mut buf).is_err() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(&buf).is_ok_and(|v| v["agent_id"].is_string())
 }
 
 /// What the `compact-user-words` hook prints: the user's own words of the
@@ -4683,6 +4722,28 @@ mod tests {
         };
         assert_eq!(run_cli(&args("s-1")).unwrap(), 0);
         assert_eq!(run_cli(&args("s-none")).unwrap(), 0);
+    }
+
+    /// Feedback #244: the same hook claims the unposted count — told once, to
+    /// the participant that wrote it, not to a helper's call — and a missing
+    /// or garbage file is nothing to say.
+    #[test]
+    fn the_unposted_count_is_claimed_by_the_participants_own_call() {
+        use crate::agents::handoff;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = handoff::dir_under(&crate::paths::Paths::for_data_dir(tmp.path().to_path_buf()).local_dir);
+        let path = handoff::unposted_path(&dir, "s-1", "hands").unwrap();
+        let claim = |sid: Option<&str>, agent: &str, helper: bool| unposted_claim_text(tmp.path(), sid, agent, || helper);
+        let unasked = || -> bool { panic!("stdin is read only when there is a count") };
+        assert_eq!(unposted_claim_text(tmp.path(), Some("s-1"), "hands", unasked), None);
+        handoff::add_unposted(&path, 213);
+        assert_eq!(claim(None, "hands", false), None);
+        assert_eq!(claim(Some("s-1"), "eyes", false), None, "another participant's");
+        assert_eq!(claim(Some("s-1"), "hands", true), None, "a helper's call leaves it");
+        assert_eq!(claim(Some("s-1"), "hands", false), Some(handoff::unposted_text(213)));
+        assert_eq!(claim(Some("s-1"), "hands", false), None, "told once");
+        handoff::write_file(&path, "garbage").unwrap();
+        assert_eq!(claim(Some("s-1"), "hands", false), None);
     }
 
     /// The second compaction hook prints the user's words from after the

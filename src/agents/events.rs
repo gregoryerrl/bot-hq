@@ -7,6 +7,85 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+/// Finds the lines a participant wrote that arrived as thinking (feedback
+/// #244). A Claude model's own reasoning reaches this stream as a signed
+/// thinking block with an EMPTY `thinking`; a block that carries text is a
+/// line written before a tool call, which nobody is shown (#46: thinking is
+/// never posted). Measured over 77 transcripts, December 2026: 1,020 such
+/// blocks, every one with no posted text between it and what it stood before.
+///
+/// It says so only where that reading holds, and stays silent otherwise:
+/// - the model is a Claude one: a gateway model may send real reasoning as text;
+/// - this runtime has sent an empty signed block, so its reasoning is hidden;
+/// - no thinking text was ever followed directly by posted text, which is what
+///   shown reasoning summaries look like (`showThinkingSummaries`).
+#[derive(Default)]
+struct UnpostedLines {
+    reasoning_hidden: bool,
+    summaries_shown: bool,
+    /// Characters of thinking text since the last tool result, not told yet.
+    chars: u64,
+    /// Text was posted since the last tool result.
+    posted: bool,
+    /// The last block was thinking with text.
+    after_text: bool,
+}
+
+impl UnpostedLines {
+    /// The characters to report, at a tool call or a turn's end.
+    fn observe(&mut self, ev: &StreamEvent) -> Option<u64> {
+        match ev {
+            StreamEvent::Assistant(a) if a.parent_tool_use_id.is_none() => {
+                if !a.message.model.as_deref().is_some_and(|m| m.starts_with("claude-")) {
+                    return None;
+                }
+                let mut found = None;
+                for block in &a.message.content {
+                    let was_after_text = std::mem::take(&mut self.after_text);
+                    match block {
+                        ContentBlock::Thinking { thinking, signature } => match thinking.trim().chars().count() {
+                            0 => self.reasoning_hidden |= signature.as_deref().is_some_and(|s| !s.is_empty()),
+                            n => {
+                                self.chars = self.chars.saturating_add(n as u64);
+                                self.after_text = true;
+                            }
+                        },
+                        ContentBlock::Text { text } if !text.trim().is_empty() => {
+                            self.summaries_shown |= was_after_text;
+                            self.posted = true;
+                        }
+                        ContentBlock::ToolUse { .. } => found = found.or(self.take()),
+                        _ => {}
+                    }
+                }
+                found
+            }
+            StreamEvent::User(u) if u.parent_tool_use_id.is_none() => {
+                self.reset();
+                None
+            }
+            StreamEvent::Result(_) => {
+                let found = self.take();
+                self.reset();
+                found
+            }
+            _ => None,
+        }
+    }
+
+    fn take(&mut self) -> Option<u64> {
+        let chars = std::mem::take(&mut self.chars);
+        (chars > 0 && self.reasoning_hidden && !self.summaries_shown && !self.posted).then_some(chars)
+    }
+
+    /// A tool result, or the turn's end: what follows is a new stretch.
+    fn reset(&mut self) {
+        self.chars = 0;
+        self.posted = false;
+        self.after_text = false;
+    }
+}
+
 /// Pump stdout-like stream until EOF; send translated events to `tx`.
 /// Generic over the reader type so this is testable with `tokio::io::duplex`.
 pub async fn pump_events<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<AgentEvent>) {
@@ -23,6 +102,7 @@ pub(crate) async fn pump_events_with_controls<R: AsyncRead + Unpin>(reader: R, t
     // Lives out here because the correct context numerator arrives on a
     // DIFFERENT event than the one that reports the turn is over.
     let mut last_assistant_usage: Option<serde_json::Value> = None;
+    let mut unposted = UnpostedLines::default();
     loop {
         match lines.next_line().await {
             Ok(Some(line)) => {
@@ -49,6 +129,10 @@ pub(crate) async fn pump_events_with_controls<R: AsyncRead + Unpin>(reader: R, t
                 }
                 match serde_json::from_str::<StreamEvent>(trimmed) {
                     Ok(ev) => {
+                        // Told before the call it was written in front of.
+                        if let Some(chars) = unposted.observe(&ev) {
+                            if tx.send(AgentEvent::Unposted { chars }).await.is_err() { return; }
+                        }
                         for app_ev in translate(ev, &mut last_assistant_usage) {
                             if tx.send(app_ev).await.is_err() {
                                 return; // receiver dropped, peer is gone
@@ -458,6 +542,94 @@ fn extract_api_status(v: &Option<serde_json::Value>) -> Option<u16> {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    /// One block a stream line, as claude-code sends them (feedback #244).
+    fn said(model: &str, block: serde_json::Value) -> String {
+        serde_json::json!({"type": "assistant", "message": {"id": "m", "model": model, "content": [block]}}).to_string()
+    }
+    fn hidden() -> serde_json::Value {
+        serde_json::json!({"type": "thinking", "thinking": "", "signature": "sig"})
+    }
+    fn thought(text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "thinking", "thinking": text, "signature": "sig"})
+    }
+    fn spoke(text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "text", "text": text})
+    }
+    fn call() -> serde_json::Value {
+        serde_json::json!({"type": "tool_use", "id": "t", "name": "Bash", "input": {}})
+    }
+    const RESULT: &str = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ok"}]}}"#;
+    const END: &str = r#"{"type":"result","stop_reason":"end_turn","subtype":"success"}"#;
+
+    fn reported(lines: &[String]) -> Vec<u64> {
+        let mut tracker = UnpostedLines::default();
+        lines.iter().filter_map(|l| tracker.observe(&serde_json::from_str(l).unwrap())).collect()
+    }
+
+    const CLAUDE: &str = "claude-opus-5-6";
+
+    #[test]
+    fn a_line_that_arrived_as_thinking_is_reported_at_the_call_it_stood_before() {
+        let c = |b| said(CLAUDE, b);
+        // Characters, not bytes; once for two parallel calls; again after the result.
+        assert_eq!(
+            reported(&[c(hidden()), c(thought("né à dire")), c(call()), c(call()), RESULT.into(), c(thought("four")), c(call())]),
+            [9, 4]
+        );
+        // At the turn's end when no call follows, and nothing carries into the next turn.
+        assert_eq!(reported(&[c(hidden()), c(thought("four")), END.into(), c(call())]), [4]);
+        // Two blocks before one call add up; an empty one between them changes nothing.
+        assert_eq!(reported(&[c(hidden()), c(thought("four")), c(hidden()), c(thought("five!")), c(call())]), [9]);
+    }
+
+    #[test]
+    fn it_stays_silent_where_thinking_may_be_reasoning_or_the_line_was_posted() {
+        let c = |b| said(CLAUDE, b);
+        // A runtime that never sent an empty signed block: is its reasoning hidden at all?
+        assert!(reported(&[c(thought("four")), c(call()), RESULT.into(), c(thought("more")), END.into()]).is_empty());
+        let unsigned = serde_json::json!({"type": "thinking", "thinking": ""});
+        assert!(reported(&[c(unsigned), c(thought("four")), c(call())]).is_empty());
+        // Shown summaries: thinking text followed directly by posted text turns it off for good.
+        assert!(reported(&[c(hidden()), c(thought("a summary")), c(spoke("hello")), c(call()), RESULT.into(), c(thought("four")), c(call())]).is_empty());
+        // Something was posted since the last result.
+        assert!(reported(&[c(hidden()), c(spoke("hello")), c(hidden()), c(thought("four")), c(call())]).is_empty());
+        // A gateway model, claude-code's own message, a message naming no model.
+        for model in ["deepseek-v4", "<synthetic>", ""] {
+            assert!(reported(&[said(model, hidden()), said(model, thought("four")), said(model, call())]).is_empty(), "{model}");
+        }
+        // A helper's messages are its own, and leave the participant's count alone.
+        let helper = |b| {
+            let mut v: serde_json::Value = serde_json::from_str(&said(CLAUDE, b)).unwrap();
+            v["parent_tool_use_id"] = "toolu_1".into();
+            v.to_string()
+        };
+        assert!(reported(&[c(hidden()), helper(thought("four")), helper(call())]).is_empty());
+        assert_eq!(reported(&[c(hidden()), c(thought("four")), helper(spoke("x")), c(call())]), [4]);
+    }
+
+    /// Through the pump: the count goes out in front of the call, the text goes
+    /// nowhere, and what the stream carried before is unchanged.
+    #[tokio::test]
+    async fn the_pump_reports_the_count_before_the_call_and_never_the_text() {
+        let (read, mut write) = tokio::io::duplex(4096);
+        let (tx, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(pump_events(read, tx));
+        for line in [said(CLAUDE, hidden()), said(CLAUDE, thought("a lost line")), said(CLAUDE, call()), END.into()] {
+            write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        }
+        drop(write);
+        let mut events = Vec::new();
+        while let Some(e) = rx.recv().await {
+            events.push(e);
+        }
+        task.await.unwrap();
+        assert!(
+            matches!(&events[..], [AgentEvent::Unposted { chars: 11 }, AgentEvent::ToolUse { .. }, AgentEvent::TurnComplete { .. }]),
+            "{events:?}"
+        );
+        assert!(!format!("{events:?}").contains("a lost line"));
+    }
 
     #[tokio::test]
     async fn pump_events_emits_text() {

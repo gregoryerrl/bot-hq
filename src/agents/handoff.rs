@@ -418,6 +418,92 @@ pub fn clear_due(path: &Path) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// What a participant wrote and nobody was shown (feedback #244)
+//
+// A line written before a tool call can arrive as a thinking block, which is
+// never posted (#46), and nothing in the writer's own context shows it. The
+// pump counts such characters (`events::UnpostedLines`) into this file — the
+// COUNT, never the text — and one of two readers tells the participant: the
+// `handoff-due` hook on a tool call, or the preface of its next dealt page.
+// Whatever goes wrong here is logged and dropped: a turn, a tool call or a
+// delivery never fails on it.
+// ---------------------------------------------------------------------------
+
+/// The count file for one participant of one session, or `None` when either
+/// name is not a safe path segment.
+pub fn unposted_path(handoff_dir: &Path, session_id: &str, participant: &str) -> Option<PathBuf> {
+    (safe_segment(session_id) && safe_segment(participant))
+        .then(|| handoff_dir.join(session_id).join(format!("{participant}.unposted")))
+}
+
+fn read_unposted(path: &Path) -> Option<u64> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.trim().parse().ok().filter(|n| *n > 0),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(?e, path = %path.display(), "reading an unposted count");
+            }
+            None
+        }
+    }
+}
+
+/// The count as it stands, left in place; `None` for none, or for a file that
+/// cannot be read as one.
+pub fn peek_unposted(path: &Path) -> Option<u64> {
+    read_unposted(path)
+}
+
+/// Take the count: the file is renamed away first, so of two claims at once
+/// only one gets it. `None` for none; a file that holds no count is dropped.
+pub fn claim_unposted(path: &Path) -> Option<u64> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mine = path.with_extension(format!("claimed-{}-{n}", std::process::id()));
+    if let Err(e) = std::fs::rename(path, &mine) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(?e, path = %path.display(), "claiming an unposted count");
+        }
+        return None;
+    }
+    let count = read_unposted(&mine);
+    if let Err(e) = std::fs::remove_file(&mine) {
+        tracing::warn!(?e, path = %mine.display(), "removing a claimed unposted count");
+    }
+    count
+}
+
+/// Add `chars` to the count nobody has told yet. It claims what is there
+/// first, so a reader that takes the count meanwhile is never followed by a
+/// file that counts the same characters again.
+pub fn add_unposted(path: &Path, chars: u64) {
+    let total = claim_unposted(path).unwrap_or(0).saturating_add(chars);
+    if total == 0 {
+        return;
+    }
+    if let Err(e) = write_file(path, &total.to_string()) {
+        tracing::warn!(?e, path = %path.display(), "writing an unposted count");
+    }
+}
+
+/// `told` of the count reached the participant: the rest, if more came since,
+/// stays for the next reader.
+pub fn settle_unposted(path: &Path, told: u64) {
+    if let Some(rest) = claim_unposted(path).map(|n| n.saturating_sub(told)).filter(|n| *n > 0) {
+        add_unposted(path, rest);
+    }
+}
+
+/// What the participant is told.
+pub fn unposted_text(chars: u64) -> String {
+    format!(
+        "[bot-hq] {} characters you wrote arrived as thinking and were NOT posted: neither the user nor \
+         your peers saw them. If they matter, say them in your turn's closing text or the halt reason.",
+        crate::core::pump::group_thousands(chars)
+    )
+}
+
 /// The user-words file of one session, or `None` when the id is not a safe
 /// path segment.
 pub fn user_words_path(handoff_dir: &Path, session_id: &str) -> Option<PathBuf> {
@@ -571,6 +657,63 @@ mod tests {
     }
 
     use super::*;
+
+    /// Feedback #244: the count adds up until it is told, is told once however
+    /// many claim it at the same moment, and a file that is missing, holds no
+    /// number or cannot be read says nothing, breaks nothing and does not stay
+    /// in the way of the next count.
+    #[test]
+    fn an_unposted_count_is_told_once_and_a_bad_file_says_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = unposted_path(tmp.path(), "s-1", "hands").unwrap();
+        assert_eq!(unposted_path(tmp.path(), "../s-1", "hands"), None);
+        // Missing, directory and all.
+        assert_eq!((peek_unposted(&path), claim_unposted(&path)), (None, None));
+        settle_unposted(&path, 5);
+        assert!(!path.exists());
+        add_unposted(&path, 0);
+        assert!(!path.exists(), "nothing to tell is no file");
+        add_unposted(&path, 200);
+        add_unposted(&path, 13);
+        assert_eq!(peek_unposted(&path), Some(213));
+        assert!(unposted_text(213).starts_with("[bot-hq] 213 characters you wrote arrived as thinking and were NOT posted"));
+        // More came between the telling and the landing: the rest stays.
+        add_unposted(&path, 7);
+        settle_unposted(&path, 213);
+        assert_eq!(peek_unposted(&path), Some(7));
+        settle_unposted(&path, 7);
+        assert!(!path.exists());
+        // Claims at once: one gets it.
+        for _ in 0..20 {
+            add_unposted(&path, 99);
+            let start = std::sync::Barrier::new(4);
+            let got: Vec<u64> = std::thread::scope(|s| {
+                let claims: Vec<_> = (0..4).map(|_| s.spawn(|| { start.wait(); claim_unposted(&path) })).collect();
+                claims.into_iter().filter_map(|c| c.join().unwrap()).collect()
+            });
+            assert_eq!(got, [99]);
+        }
+        // Garbage is dropped at the claim, and the next count starts clean.
+        for garbage in ["", "many", "-4", "12 characters", "99999999999999999999999"] {
+            write_file(&path, garbage).unwrap();
+            assert_eq!((peek_unposted(&path), claim_unposted(&path)), (None, None), "{garbage:?}");
+            assert!(!path.exists());
+        }
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        add_unposted(&path, 8);
+        assert_eq!(claim_unposted(&path), Some(8));
+        // Unreadable: a directory where the file should be, on every platform.
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!((peek_unposted(&path), claim_unposted(&path)), (None, None));
+        add_unposted(&path, 9);
+        assert_eq!(claim_unposted(&path), Some(9), "it is out of the way");
+        // Unwritable: the session's own folder is a file.
+        let blocked = unposted_path(tmp.path(), "s-2", "hands").unwrap();
+        std::fs::write(tmp.path().join("s-2"), "not a folder").unwrap();
+        add_unposted(&blocked, 9);
+        settle_unposted(&blocked, 9);
+        assert_eq!((peek_unposted(&blocked), claim_unposted(&blocked)), (None, None));
+    }
 
     #[test]
     fn a_handoff_slug_names_its_participant_and_nothing_else_does() {
