@@ -138,11 +138,9 @@
 .relay .rl-backlink:hover { text-decoration: underline; }
 .relay .rl-backlink .rl-icon { width: 13px; height: 13px; }
 /* The window opens at 1400: the bar closes up first, so every page keeps its
-   word there; then the classic pages keep their icons only. The way back to the
-   classic UI is the last thing to give way, never the first. */
+   word there; then the classic pages keep their icons only. */
 .relay .rl-top > * { flex-shrink: 0; }
 .relay .rl-top > .rl-hostednav { flex-shrink: 1; min-width: 0; overflow: hidden; }
-.relay .rl-top > .rl-alert { flex-shrink: 1000; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 1520px) {
   .relay .rl-top { padding: 0 12px; gap: 4px; }
   .relay .rl-top .rl-nav { padding: 9px; }

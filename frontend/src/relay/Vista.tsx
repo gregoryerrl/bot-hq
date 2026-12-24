@@ -45,7 +45,7 @@ export function Vista({
       <h1>{headline}</h1>
       {reads.state === "failed" && (
         <p className="rl-vsub" role="alert">
-          No answer from {reads.what.join(", ")}. The classic UI reads the same records.
+          No answer from {reads.what.join(", ")}.
         </p>
       )}
       <div className="rl-vactions">{children}</div>

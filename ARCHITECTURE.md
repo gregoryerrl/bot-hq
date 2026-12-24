@@ -964,10 +964,10 @@ same session id for a hosted session page and for Relay's own session page as
 for `/sessions/<id>`, while
 `expected_route` still compares the literal path. Rollback has three layers: the classic
 shell is untouched behind `ui_shell = classic`; the way back does not need
-Relay to render (Relay's own "Back to the classic UI" and Ctrl+Shift+K, an
-error boundary around the lazy chunk with a plain button, and
+Relay to render (beside the Interface choice in Settings, an error boundary
+around the lazy chunk with a plain button, and
 `app_control admin set_setting ui_shell classic`, which flips an open window
-through `configuration:changed`); and the slice adds no migration, so the
+through `configuration:changed`; Relay's frame has no control or key for it); and the slice adds no migration, so the
 previous build reinstalls as it was.
 
 **Topbar:** `Dashboard | Context Library | Plugins | Settings`.

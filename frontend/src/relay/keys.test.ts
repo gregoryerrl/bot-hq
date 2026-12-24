@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { keyAction, step, typingIn, type KeyLike } from "./keys";
+import { KEY_MAP, keyAction, step, typingIn, type KeyLike } from "./keys";
 
 const ev = (key: string, over: Partial<KeyLike> = {}): KeyLike => ({
   key,
@@ -48,14 +48,12 @@ describe("the keyboard map", () => {
     const button = dialog.appendChild(document.createElement("button"));
     expect(keyAction(ev("h", { target: button }), false)).toBeNull();
     expect(keyAction(ev("j", { target: dialog }), false)).toBeNull();
-    expect(keyAction(ev("K", { ctrlKey: true, shiftKey: true, target: button }), false)).toBe("classic");
   });
 
-  it("takes Ctrl+Shift+K back to the classic UI from anywhere, a field or a hosted page included", () => {
-    const input = document.createElement("input");
-    expect(keyAction(ev("K", { ctrlKey: true, shiftKey: true }), false)).toBe("classic");
-    expect(keyAction(ev("K", { ctrlKey: true, shiftKey: true, target: input }), true)).toBe("classic");
-    expect(keyAction(ev("K", { ctrlKey: true, shiftKey: true, metaKey: true }), false)).toBeNull();
+  it("has no key that leaves Relay", () => {
+    expect(keyAction(ev("K", { ctrlKey: true, shiftKey: true }), false)).toBeNull();
+    expect(keyAction(ev("K", { ctrlKey: true, shiftKey: true }), true)).toBeNull();
+    expect(KEY_MAP.map(([keys]) => keys).filter((k) => k.includes("Ctrl"))).toEqual([]);
   });
 
   it("steps through items, wrapping, from the focused one", () => {

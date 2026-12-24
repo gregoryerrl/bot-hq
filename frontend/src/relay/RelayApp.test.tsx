@@ -159,7 +159,8 @@ describe("the frame", () => {
     fireEvent.click(screen.getByRole("link", { name: "Open the classic page" }));
     expect(await screen.findByText("classic settings page")).toBeInTheDocument();
     expect(router.state.location.pathname).toBe("/relay/classic/settings");
-    expect(screen.getByRole("button", { name: "Back to the classic UI" })).toBeInTheDocument();
+    // Relay's frame has no control that leaves it; Settings' Interface tab does.
+    expect(within(screen.getByRole("banner")).queryByRole("button", { name: /classic ui/i })).toBeNull();
   });
 });
 
@@ -235,23 +236,18 @@ describe("the keyboard", () => {
     await screen.findByRole("heading", { name: "No session or task waits on you" });
     key("?");
     const map = await screen.findByRole("dialog", { name: "Keyboard map" });
-    expect(map).toHaveTextContent("Ctrl+Shift+K");
     expect(map).toHaveTextContent("Approve / reject the focused gate");
     key("Escape");
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Keyboard map" })).toBeNull());
   });
 
-  it("goes back to the classic UI with Ctrl+Shift+K, even on a hosted page", async () => {
+  it("leaves a hosted page its own keys, and has none that switches the interface", async () => {
     const router = renderRelay("/relay/classic/settings");
     await screen.findByText("classic settings page");
-    // The hosted page keeps its own keys.
     key("q");
-    expect(router.state.location.pathname).toBe("/relay/classic/settings");
     key("K", { ctrlKey: true, shiftKey: true });
-    await waitFor(() =>
-      expect(mockInvoke).toHaveBeenCalledWith("set_app_setting", { key: "ui_shell", value: "classic" }),
-    );
-    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(router.state.location.pathname).toBe("/relay/classic/settings");
+    expect(mockInvoke).not.toHaveBeenCalledWith("set_app_setting", expect.anything());
   });
 
   it("steps through the queue with J and K; Enter picks a card and hands it the focus", async () => {

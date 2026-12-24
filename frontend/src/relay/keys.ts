@@ -3,7 +3,7 @@
  * not here: they belong to the Queue card that holds the focus
  * (`QueueCard.tsx`), so no page-wide key can decide a card.
  */
-export type KeyAction = "desk" | "queue" | "agents" | "day" | "records" | "next" | "prev" | "help" | "escape" | "classic";
+export type KeyAction = "desk" | "queue" | "agents" | "day" | "records" | "next" | "prev" | "help" | "escape";
 
 export interface KeyLike {
   key: string;
@@ -25,12 +25,9 @@ const inDialog = (t: EventTarget | null) => t instanceof Element && t.closest('[
 
 /**
  * What a key does in Relay. `hosted` is true on a classic page hosted inside
- * Relay: that page keeps its own keys, as an open dialog does, and only the
- * way back to the classic UI works there.
+ * Relay: that page keeps its own keys, as an open dialog does.
  */
 export function keyAction(e: KeyLike, hosted: boolean): KeyAction | null {
-  // The way back works everywhere, even in a field: it is the escape hatch.
-  if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === "k") return "classic";
   if (hosted || inDialog(e.target) || typingIn(e.target) || e.ctrlKey || e.metaKey || e.altKey) return null;
   switch (e.key) {
     case "h":
@@ -76,7 +73,6 @@ export const KEY_MAP: [string, string][] = [
   ["1–9", "Pick an option of the focused question"],
   ["?", "This map"],
   ["Esc", "Close this map"],
-  ["Ctrl+Shift+K", "Back to the classic UI"],
 ];
 
 /** The next or previous of `items` from the focused one (wrapping); the

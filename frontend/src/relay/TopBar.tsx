@@ -9,16 +9,13 @@ import { useOpenDocs } from "./useRelayData";
  * Relay's top bar: the name, Relay's pages, the classic pages it hosts
  * (sessions, planner, library, plugins), "+ Session" (the classic New session
  * dialog, over the page it is pressed on), the motion switch, the
- * keyboard map, the settings (Relay's Settings page: its rail over the classic
- * panels) and the way
- * back to the classic UI (rollback layer 2(a)).
+ * keyboard map and the settings (Relay's Settings page: its rail over the
+ * classic panels, the Interface choice among them).
  */
 export function TopBar({
   calm,
   onCalm,
   onHelp,
-  onBack,
-  backError,
   settingsPath,
   settingsOpen,
   onNewSession,
@@ -30,8 +27,6 @@ export function TopBar({
   calm: boolean;
   onCalm: () => void;
   onHelp: () => void;
-  onBack: () => void;
-  backError: string | null;
 }) {
   const navigate = useNavigate();
   const { cards, reads } = useQueue();
@@ -102,11 +97,6 @@ export function TopBar({
         + Session
       </button>
       <span className="rl-topsp" />
-      {backError && (
-        <span role="alert" className="rl-alert">
-          Could not switch: {backError}
-        </span>
-      )}
       <button
         type="button"
         className="rl-tool"
@@ -129,16 +119,6 @@ export function TopBar({
         onClick={() => navigate(settingsPath)}
       >
         <Icon name="tune" />
-      </button>
-      <button
-        type="button"
-        className="rl-soft"
-        aria-label="Back to the classic UI"
-        title="Back to the classic UI (Ctrl+Shift+K)"
-        onClick={onBack}
-      >
-        <Icon name="back" />
-        Classic UI
       </button>
     </header>
   );

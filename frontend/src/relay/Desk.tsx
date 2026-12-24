@@ -93,7 +93,7 @@ export function Desk() {
         <p className="rl-empty">
           {desk.reads.state === "loading"
             ? "Reading the desk…"
-            : "The desk is not shown while a read it needs has no answer. The classic UI reads the same records."}
+            : "The desk is not shown while a read it needs has no answer. The classic interface (Settings, Interface) reads the same records."}
         </p>
       )}
     </div>

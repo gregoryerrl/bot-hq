@@ -193,7 +193,7 @@ export function Queue() {
         <p className="rl-empty" role={reads.state === "failed" ? "alert" : undefined}>
           {reads.state === "loading"
             ? "Reading the queue…"
-            : `No answer from ${reads.what.join(", ")}: the queue is not shown. The classic UI reads the same records.`}
+            : `No answer from ${reads.what.join(", ")}: the queue is not shown. The classic interface (Settings, Interface) reads the same records.`}
         </p>
       ) : (
         <div className="rl-inbox">

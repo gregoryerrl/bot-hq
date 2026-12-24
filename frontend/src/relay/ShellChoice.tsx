@@ -6,7 +6,7 @@ import { UI_SHELL_KEY, UI_SHELL_QUERY_KEY, parseUiShell, setUiShell, type UiShel
 /**
  * Settings' one Relay control, on the same tab in both interfaces: which one
  * the window shows, the one in use marked. Choosing Relay moves the window there (the shell gate follows the
- * cached setting); the way back is the same control inside Relay.
+ * cached setting); inside Relay it is the way back (rollback layer 2(a)).
  */
 export function ShellChoice() {
   const queryClient = useQueryClient();
@@ -30,7 +30,7 @@ export function ShellChoice() {
         {(
           [
             ["classic", "Classic — the dashboard, the planner and a page per session"],
-            ["relay", "Relay — the desk, the queue and the Driver radio; the classic interface stays one click away"],
+            ["relay", "Relay — the desk, the queue and the Driver radio; you switch back here"],
           ] as const
         ).map(([value, label]) => (
           <label key={value} className="flex items-center gap-2">

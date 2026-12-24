@@ -202,10 +202,11 @@ describe("under relay", () => {
 });
 
 describe("rollback layer 2", () => {
-  it("(a) Relay's own control writes classic and returns to the classic home", async () => {
+  it("(a) the Interface choice in Relay's Settings writes classic and returns to the classic home", async () => {
     setting = "relay";
-    const router = renderAt({ pathname: "/relay" });
-    fireEvent.click(await screen.findByRole("button", { name: "Back to the classic UI" }));
+    const router = renderAt({ pathname: "/relay/settings", search: "?tab=interface" });
+    await waitFor(() => expect(screen.getByRole("radio", { name: /^Relay.* in use$/ })).toBeChecked());
+    fireEvent.click(screen.getByRole("radio", { name: /^Classic/ }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
     expect(mockInvoke).toHaveBeenCalledWith("set_app_setting", { key: "ui_shell", value: "classic" });
     expect(await screen.findByText("classic home")).toBeInTheDocument();

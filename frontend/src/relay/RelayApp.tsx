@@ -1,9 +1,7 @@
-import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Navigate, Outlet, useLocation, useNavigate, useRoutes, type RouteObject } from "react-router-dom";
 import { Dashboard } from "../app/Dashboard";
 import { HostedInRelay } from "../hooks/useHostedInRelay";
-import { errorMessage } from "../hooks/useInvoke";
 import { cn } from "../lib/cn";
 import { DESK, OriginContext, originOf } from "./BackLink";
 import { Desk } from "./Desk";
@@ -18,27 +16,9 @@ import { SessionPage } from "./SessionPage";
 import { RelayTask } from "./RelayTask";
 import { RelaySettings } from "./RelaySettings";
 import "./relay.css";
-import { HOSTED_BASE, RELAY_BASE, UI_SHELL_QUERY_KEY, relaySessionPath, setUiShell } from "./shellSetting";
+import { HOSTED_BASE, RELAY_BASE, relaySessionPath } from "./shellSetting";
 import { Ticker, useTickerFeed } from "./Ticker";
 import { TopBar } from "./TopBar";
-
-/** Rollback layer 2(a): Relay's own way back to the classic interface. */
-export function useBackToClassic() {
-  const queryClient = useQueryClient();
-  const navigate = useNavigate();
-  const [error, setError] = useState<string | null>(null);
-  const back = async () => {
-    setError(null);
-    try {
-      await setUiShell("classic");
-      queryClient.setQueryData(UI_SHELL_QUERY_KEY, "classic");
-      navigate("/", { replace: true });
-    } catch (e) {
-      setError(errorMessage(e));
-    }
-  };
-  return { back, error };
-}
 
 const SETTINGS_PATH = `${RELAY_BASE}/settings`;
 
@@ -62,7 +42,6 @@ function Hosted() {
  * imported unchanged.
  */
 export default function RelayApp({ classicPages }: { classicPages: RouteObject[] }) {
-  const { back, error } = useBackToClassic();
   const [calm, setCalm] = useState(false);
   const [help, setHelp] = useState(false);
   // "+ Session": the New session dialog, over the page he is on.
@@ -71,8 +50,6 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
   const hosted = pathname.startsWith(HOSTED_BASE);
-  const backNow = useRef(back);
-  backNow.current = back;
   useTickerFeed();
 
   // Every page is drawn in the one scroller, so a new page starts at its top
@@ -110,8 +87,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
         return;
       }
       e.preventDefault();
-      if (action === "classic") void backNow.current();
-      else if (action === "desk") navigate(RELAY_BASE);
+      if (action === "desk") navigate(RELAY_BASE);
       else if (action === "queue") navigate(`${RELAY_BASE}/queue`);
       else if (action === "agents") navigate(`${RELAY_BASE}/agents`);
       else if (action === "day") navigate(`${RELAY_BASE}/day`);
@@ -145,7 +121,6 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
         calm={calm}
         onCalm={() => setCalm((c) => !c)}
         onHelp={() => setHelp((h) => !h)}
-        onBack={() => void back()} backError={error}
         onNewSession={() => setCreating(true)}
         settingsPath={settingsPath}
         settingsOpen={pathname === SETTINGS_PATH} />
