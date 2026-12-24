@@ -332,6 +332,24 @@ describe("the queue's reads", () => {
     expect(screen.queryByText("still running")).toBeNull();
   });
 
+  it("tells the user's own answers from the Drivers'", async () => {
+    settled = [
+      card({ choice_id: "a", prompt: "Mine?", status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: "2026-12-21T10:00:00Z" }),
+      card({ choice_id: "b", prompt: "Its?", status: "answered", picked_option: "No", decided_by: "driver of s-1 (delegated controller)", answered_at: "2026-12-21T11:00:00Z" }),
+      card({ choice_id: "c", prompt: "Nobody's?", status: "withdrawn", answered_at: "2026-12-21T09:00:00Z" }),
+    ];
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
+    const shown = () => screen.getAllByRole("article").map((a) => a.getAttribute("aria-label"));
+    await waitFor(() => expect(shown()).toEqual(["Its?", "Mine?", "Nobody's?"]));
+    fireEvent.click(screen.getByRole("button", { name: "Answered by you · 1" }));
+    expect(shown()).toEqual(["Mine?"]);
+    fireEvent.click(screen.getByRole("button", { name: "Answered by a Driver · 1" }));
+    expect(shown()).toEqual(["Its?"]);
+    fireEvent.click(screen.getByRole("button", { name: "All · 3" }));
+    expect(shown()).toHaveLength(3);
+  });
+
   it("gives an answered row its command, its session's link and a time, and no key hint", async () => {
     settled = [
       gate({ choice_id: "g", status: "answered", picked_option: "Approve", decided_by: "driver of s-1 (delegated controller)", answered_at: "2026-12-21T10:00:00Z" }),

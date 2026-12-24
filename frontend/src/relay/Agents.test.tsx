@@ -159,6 +159,8 @@ describe("Agents", () => {
     expect((await group("Your move")).getByText("review the cache")).toBeInTheDocument();
     expect((await group("Your move")).getByText("halted — your move")).toBeInTheDocument();
     expect((await group("Busy")).getByText("fix the parser")).toBeInTheDocument();
+    // Each row names its session's project.
+    expect(await (await group("Busy")).findByText("alpha")).toBeInTheDocument();
     expect((await group("Paused")).getByText("at rest")).toBeInTheDocument();
     expect((await group("Dormant")).getByText("a dormant one")).toBeInTheDocument();
     const idle = await group("Idle");

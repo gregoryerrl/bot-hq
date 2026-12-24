@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
-import { KIND_LABEL, cardKind, cardLine, ledger, ledgerWords, queueOrder } from "./cards";
+import { KIND_LABEL, cardKind, cardLine, decidedBy, ledger, ledgerWords, queueOrder } from "./cards";
 import { QueueCard } from "./QueueCard";
 import { relaySessionPath } from "./shellSetting";
 import { FileViewerDialog } from "../components/FileViewerDialog";
@@ -26,20 +26,52 @@ function useLedger(sessions: SessionInfo[]) {
     })),
   });
   const reads = readState(results.map((r, i) => [`the cards of ${sessions[i]?.title ?? "a session"}`, r]));
-  return { rows: ledger(results.flatMap((r) => r.data ?? [])), reads };
+  return { all: ledger(results.flatMap((r) => r.data ?? [])), reads };
 }
 
+/** How many answered cards are drawn: the newest of those chosen. */
+const LEDGER_ROWS = 50;
+const WHOSE = [
+  ["all", "All"],
+  ["you", "Answered by you"],
+  ["driver", "Answered by a Driver"],
+] as const;
+
 function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: string) => string }) {
-  const { rows, reads } = useLedger(sessions);
+  const { all, reads } = useLedger(sessions);
+  const [whose, setWhose] = useState<(typeof WHOSE)[number][0]>("all");
   if (reads.state === "loading") return <p className="rl-empty">Reading the answered cards…</p>;
+  const of = (who: typeof whose) => (who === "all" ? all : all.filter((r) => decidedBy(r) === who));
+  const chosen = of(whose);
+  const rows = chosen.slice(0, LEDGER_ROWS);
   return (
     <div className="rl-ledger">
+      {all.length > 0 && (
+        <div className="rl-span" role="group" aria-label="Whose answers">
+          {WHOSE.map(([who, words]) => (
+            <button key={who} type="button" aria-pressed={whose === who} onClick={() => setWhose(who)}>
+              {words} · {of(who).length}
+            </button>
+          ))}
+        </div>
+      )}
       {reads.state === "failed" && (
         <p className="rl-alert" role="alert">
           No answer from {reads.what.join(", ")}; their cards are not listed.
         </p>
       )}
-      {rows.length === 0 && <p className="rl-empty">No answered cards in the open sessions.</p>}
+      {rows.length === 0 && (
+        <p className="rl-empty">
+          {all.length === 0
+            ? "No answered cards in the open sessions."
+            : `No card of the open sessions was answered by ${whose === "you" ? "you" : "a Driver"}.`}
+        </p>
+      )}
+      {chosen.length > rows.length && (
+        <p className="rl-note">
+          The newest {rows.length} of {chosen.length}.
+        </p>
+      )}
       {rows.map((r) => {
         const { what, who } = ledgerWords(r, titleOf);
         const line = cardLine(r);

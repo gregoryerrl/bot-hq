@@ -556,8 +556,16 @@
 .relay .rl-arow:hover, .relay .rl-arow:focus-visible { border-color: var(--accent-line); outline: none; }
 .relay .rl-atitle { font-weight: 600; color: var(--ink); }
 .relay .rl-anum { font: 600 12px var(--mono); color: var(--dim); }
-.relay .rl-anote { color: var(--dim); font-size: 13px; margin-left: auto; text-align: right; }
-.relay .rl-achip { font: 600 11px var(--mono); color: var(--grape); border: 1px solid var(--line2); border-radius: 5px; padding: 1px 6px; }
+.relay .rl-anote { color: var(--dim); font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+.relay .rl-arow .rl-anote { margin-left: auto; text-align: right; }
+.relay .rl-srow .rl-anote,
+.relay .rl-trow .rl-anote { margin-left: 0; text-align: left; }
+.relay .rl-aproj { color: var(--mute); font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Fixed columns, so a list's rows line up: title, project, mark, note; and a
+   task's number, title, mark, note. An empty cell keeps its place. */
+.relay .rl-srow { display: grid; grid-template-columns: minmax(0, 2.4fr) minmax(0, 0.9fr) 72px minmax(0, 1.7fr); }
+.relay .rl-trow { display: grid; grid-template-columns: 44px minmax(0, 2.6fr) 72px minmax(0, 1.7fr); }
+.relay .rl-achip { flex-shrink: 0; white-space: nowrap; font: 600 11px var(--mono); color: var(--grape); border: 1px solid var(--line2); border-radius: 5px; padding: 1px 6px; }
 .relay .rl-agroup[data-state="awaiting"] h3 { color: var(--warn); }
 .relay .rl-agroup[data-state="dead"] h3 { color: var(--bad); }
 .relay .rl-agroup[data-state="paused"] h3,

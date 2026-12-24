@@ -103,6 +103,11 @@ export function useSessionProjects(ids: string[]): {
   return { projectOf: out, reads: results.map((r, i): [string, Q] => [`the project of ${ids[i]}`, r]) };
 }
 
+/** A row's project cell: its name, that it has none, or nothing before (or
+ *  without) the read's answer. */
+export const projectWords = (project: string | null | undefined) =>
+  project === undefined ? "" : (project ?? "No project");
+
 /** Every planner project's tasks (`native_tasks` per `native_projects` row). */
 export function useNativeBoards(): { boards: Board[]; reads: [string, Q][] } {
   const projects = useTauriQuery<NativeProjectView[]>("native_projects", {});

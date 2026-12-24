@@ -117,8 +117,16 @@ export const approveLocked = (c: Pick<Card, "review_state">) => c.review_state =
 /** A row's recorded decider with its session by title: the backend names a
  *  controller `<slug> of <session> (delegated controller)`. */
 export function deciderWords(by: string, titleOf: (sessionId: string) => string): string {
-  const controller = /^\S+ of (\S+) \(delegated controller\)$/.exec(by);
+  const controller = CONTROLLER.exec(by);
   return controller ? `the Driver “${titleOf(controller[1])}”` : by;
+}
+const CONTROLLER = /^\S+ of (\S+) \(delegated controller\)$/;
+
+/** Who answered a settled row: the user, a Driver, or nobody on record (it was
+ *  withdrawn, settled by a rule, or its decider cannot be read). */
+export function decidedBy(c: Pick<Card, "status" | "decided_by">): "you" | "driver" | null {
+  if (c.status !== "answered" || c.decided_by === null) return null;
+  return CONTROLLER.test(c.decided_by) ? "driver" : c.decided_by === "the user" ? "you" : null;
 }
 
 /** How a settled row reads on the Answered ledger, and who decided it.
@@ -169,11 +177,10 @@ export function ledgerWords(c: Card, titleOf: (sessionId: string) => string): { 
 const SETTLED = new Set(["answered", "withdrawn", "superseded", "auto_resolved"]);
 
 /** The ledger: settled rows across sessions, newest first. */
-export function ledger(rows: readonly Card[], keep = 50): Card[] {
+export function ledger(rows: readonly Card[]): Card[] {
   return rows
     .filter((r) => SETTLED.has(r.status) && isCard(r))
-    .sort((a, b) => (b.answered_at ?? b.asked_at).localeCompare(a.answered_at ?? a.asked_at))
-    .slice(0, keep);
+    .sort((a, b) => (b.answered_at ?? b.asked_at).localeCompare(a.answered_at ?? a.asked_at));
 }
 
 /** Answer a gate. */

@@ -14,12 +14,14 @@ import { taskGroups } from "./model";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
 import {
   askingIn,
+  projectWords,
   readState,
   taskMembers,
   useBatchRefresh,
   useControllers,
   useNativeBoards,
   useNeeds,
+  useSessionProjects,
 } from "./useRelayData";
 
 /** How often Relay re-reads the runtime snapshot besides on every live
@@ -54,16 +56,14 @@ function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {
         const sight = t.run ? sightWords(t.run) : null;
         return (
           <li key={t.id}>
-            <Link to={taskPath(project, t)} className="rl-arow" data-rl-item>
+            <Link to={taskPath(project, t)} className="rl-arow rl-trow" data-rl-item>
               <span className="rl-anum">#{t.number}</span>
               <span className="rl-atitle">{t.title}</span>
-              {t.hold && <span className="rl-achip">Held</span>}
-              {sight && (
-                <span className="rl-anote">
-                  {sight.label}
-                  {sight.detail ? ` — ${sight.detail}` : ""}
-                </span>
-              )}
+              <span>{t.hold && <span className="rl-achip">Held</span>}</span>
+              <span className="rl-anote">
+                {sight?.label}
+                {sight?.detail ? ` — ${sight.detail}` : ""}
+              </span>
             </Link>
           </li>
         );
@@ -102,6 +102,10 @@ export function Agents() {
     ["the Driver sessions", controllerRead],
     ...needs.reads,
   ]);
+  // A row's project is said when its read lands; no row waits for it.
+  const { projectOf } = useSessionProjects(
+    (sessionRead.data ?? []).filter((s) => !s.closed_at && !s.archived).map((s) => s.id),
+  );
   const taskReads = readState(native.reads);
   const groups =
     sessionReads.state === "ready"
@@ -145,10 +149,11 @@ export function Agents() {
             <ul>
               {g.rows.map((r) => (
                 <li key={r.session.id}>
-                  <Link to={sessionPath(r.session.id)} className="rl-arow" data-rl-item>
+                  <Link to={sessionPath(r.session.id)} className="rl-arow rl-srow" data-rl-item>
                     <span className="rl-atitle">{r.session.title || "Untitled session"}</span>
-                    {r.driver && <span className="rl-achip">Driver</span>}
-                    {r.note && <span className="rl-anote">{r.note}</span>}
+                    <span className="rl-aproj">{projectWords(projectOf[r.session.id])}</span>
+                    <span>{r.driver && <span className="rl-achip">Driver</span>}</span>
+                    <span className="rl-anote">{r.note}</span>
                   </Link>
                 </li>
               ))}

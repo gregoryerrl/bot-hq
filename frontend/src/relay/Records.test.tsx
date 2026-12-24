@@ -59,6 +59,8 @@ beforeEach(() => {
         throw { kind: "Internal", message: "unreadable" };
       case "list_closed_sessions":
         return Array.from({ length: closedCount }, (_, i) => closed(i));
+      case "get_session_project_info":
+        return { project: a["sessionId"] === "s-c0" ? "alpha" : null, provenance: "explicit" };
       case "native_projects":
         return [{ project: "alpha" }];
       case "native_tasks":
@@ -180,6 +182,11 @@ describe("Records", () => {
     expect(await main().findByText("closed 0")).toBeInTheDocument();
     expect(main().getByRole("link", { name: /closed 0/ })).toHaveAttribute("href", "/relay/sessions/s-c0");
     expect(within(main().getByRole("link", { name: /closed 0/ })).getByText("Archived")).toBeInTheDocument();
+    expect(main().getByText(/^Every session here is closed\./)).toBeInTheDocument();
+    expect(await within(main().getByRole("link", { name: /closed 0/ })).findByText("alpha")).toBeInTheDocument();
+    expect(await within(main().getByRole("link", { name: /closed 1 / })).findByText("No project")).toBeInTheDocument();
+    // Only the drawn rows' projects are read.
+    expect(mockInvoke.mock.calls.filter(([c]) => c === "get_session_project_info").length).toBe(CLOSED_STEP);
     expect(main().queryByText(`closed ${CLOSED_STEP}`)).not.toBeInTheDocument();
     fireEvent.click(main().getByRole("button", { name: "3 more" }));
     expect(main().getByText(`closed ${CLOSED_STEP + 2}`)).toBeInTheDocument();

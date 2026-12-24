@@ -9,7 +9,7 @@ import { Fold } from "./Fold";
 import { JournalView, useJournal } from "./Journal";
 import { taskGroups } from "./model";
 import { HOSTED_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
-import { readState, useNativeBoards } from "./useRelayData";
+import { projectWords, readState, useNativeBoards, useSessionProjects } from "./useRelayData";
 import { When } from "./When";
 
 /** Closed sessions drawn at a time (the read itself is whole). */
@@ -214,6 +214,8 @@ function Focus({ file, outline: { scopes, dated } }: { file: ClFileContentView; 
 function Closed() {
   const read = useTauriQuery<SessionInfo[]>("list_closed_sessions");
   const [shown, setShown] = useState(CLOSED_STEP);
+  // Only the rows drawn: one read each.
+  const { projectOf } = useSessionProjects((read.data ?? []).slice(0, shown).map((s) => s.id));
   if (read.isPending) return <p className="rl-empty">Reading the closed sessions…</p>;
   if (read.isError)
     return (
@@ -225,12 +227,17 @@ function Closed() {
   if (all.length === 0) return <p className="rl-empty">No closed sessions.</p>;
   return (
     <>
+      <p className="rl-note">
+        Every session here is closed. &quot;Archived&quot; marks one that was also put away when it closed; nothing in it
+        differs, and Reopen on its page brings back either.
+      </p>
       <ul>
         {all.slice(0, shown).map((s) => (
           <li key={s.id}>
-            <Link to={sessionPath(s.id)} className="rl-arow" data-rl-item>
+            <Link to={sessionPath(s.id)} className="rl-arow rl-srow" data-rl-item>
               <span className="rl-atitle">{s.title || "Untitled session"}</span>
-              {s.archived && <span className="rl-achip">Archived</span>}
+              <span className="rl-aproj">{projectWords(projectOf[s.id])}</span>
+              <span>{s.archived && <span className="rl-achip">Archived</span>}</span>
               <span className="rl-anote">{s.closed_at && <>closed <When at={s.closed_at} /></>}</span>
             </Link>
           </li>
@@ -275,11 +282,11 @@ function Tasks() {
                   const sight = t.run ? sightWords(t.run) : null;
                   return (
                     <li key={t.id}>
-                      <Link to={taskPath(b.project.project, t)} className="rl-arow" data-rl-item>
+                      <Link to={taskPath(b.project.project, t)} className="rl-arow rl-trow" data-rl-item>
                         <span className="rl-anum">#{t.number}</span>
                         <span className="rl-atitle">{t.title}</span>
-                        {t.archived_at && <span className="rl-achip">Archived</span>}
-                        {sight && <span className="rl-anote">{sight.label}</span>}
+                        <span>{t.archived_at && <span className="rl-achip">Archived</span>}</span>
+                        <span className="rl-anote">{sight?.label}</span>
                       </Link>
                     </li>
                   );
