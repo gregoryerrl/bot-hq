@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -72,12 +72,21 @@ beforeEach(() => {
       case "list_control_events":
         journalCalls.push(a);
         return {
-          mark: 0,
-          events: [{ id: 1, at: "2026-12-01T10:00:00Z", session_id: "*", kind: "journal_restart", agent: null, ref_id: null, detail: null, source_session: null, source_slug: null }],
-          scanned: 1,
-          next_since_id: 1,
+          events: [
+            {
+              id: a["beforeId"] ? 1 : 60,
+              at: a["beforeId"] ? "2026-12-01T10:00:00Z" : "2026-12-07T10:00:00Z",
+              session_id: "*",
+              kind: a["beforeId"] ? "journal_restart" : "a_new_kind",
+              agent: null,
+              ref_id: null,
+              detail: null,
+              source_session: null,
+              source_slug: null,
+            },
+          ],
+          next_before_id: a["beforeId"] ? null : 11,
           truncated: true,
-          markers: [],
           withheld: 0,
         };
     }
@@ -105,28 +114,63 @@ const main = () => within(screen.getByRole("main"));
 
 describe("focusOutline", () => {
   it("keeps the scope headings and the ⛔ lines verbatim, nothing else", () => {
-    expect(focusOutline(FOCUS)).toEqual([
-      { heading: "Build the parser", bounds: ["**⛔ Not this scope.** No schema change; nothing in client projects."] },
-      { heading: "Watch the month end", bounds: [] },
-    ]);
-    expect(focusOutline("⛔ before any scope\n## A")).toEqual([
+    expect(focusOutline(FOCUS)).toEqual({
+      scopes: [
+        { heading: "Build the parser", bounds: ["**⛔ Not this scope.** No schema change; nothing in client projects."] },
+        { heading: "Watch the month end", bounds: [] },
+      ],
+      dated: 0,
+    });
+    expect(focusOutline("⛔ before any scope\n## A").scopes).toEqual([
       { heading: null, bounds: ["⛔ before any scope"] },
       { heading: "A", bounds: [] },
+    ]);
+  });
+
+  it("counts dated entries instead of listing them, and reads no heading inside a fence", () => {
+    const file = [
+      "## Build the parser",
+      "```",
+      "## not a heading",
+      "```",
+      "## Slice 1 done (2026-12-03)",
+      "⛔ said on that day",
+      "## Update, December 4: tests",
+      "## Marching orders 7",
+    ].join("\n");
+    expect(focusOutline(file)).toEqual({
+      scopes: [
+        { heading: "Build the parser", bounds: [] },
+        { heading: "Marching orders 7", bounds: [] },
+      ],
+      dated: 2,
+    });
+  });
+
+  it("puts a 'not this scope' section under the scope it bounds, with all it says", () => {
+    const file = "## Build the parser\n## ⛔ Not this scope\n\n- the lexer\n- the printer\n## Next\nplain";
+    expect(focusOutline(file).scopes).toEqual([
+      { heading: "Build the parser", bounds: ["⛔ Not this scope", "- the lexer", "- the printer"] },
+      { heading: "Next", bounds: [] },
     ]);
   });
 });
 
 describe("Records", () => {
-  it("shows each project's scopes and ⛔ lines as written, and says when there is no file or no read", async () => {
+  it("shows a project collapsed to its count, its scopes and ⛔ lines as written once opened", async () => {
     renderRecords();
     const alpha = within(await main().findByRole("region", { name: "Project alpha" }));
-    expect(await alpha.findByText("Build the parser")).toBeInTheDocument();
+    expect(alpha.queryByText("Build the parser")).toBeNull();
+    const head = alpha.getByRole("button", { name: "alpha 2 scopes" });
+    expect(head).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(head);
+    expect(head).toHaveAttribute("aria-expanded", "true");
+    expect(alpha.getByText("Build the parser")).toBeInTheDocument();
     expect(alpha.getByText("**⛔ Not this scope.** No schema change; nothing in client projects.")).toBeInTheDocument();
     expect(alpha.queryByText("Some truths, not shown.")).not.toBeInTheDocument();
-    const beta = within(main().getByRole("region", { name: "Project beta" }));
-    expect(await beta.findByText("No focus.md: no open scope is recorded.")).toBeInTheDocument();
-    const gamma = within(main().getByRole("region", { name: "Project gamma" }));
-    expect(await gamma.findByRole("alert", {}, { timeout: 4000 })).toHaveTextContent("Could not read its focus.md");
+    // No file is one line for all such projects; a failed read is its own alert.
+    expect(await main().findByText("No focus.md, so no open scope on record: beta.")).toBeInTheDocument();
+    expect(await main().findByRole("alert", {}, { timeout: 4000 })).toHaveTextContent("Could not read the focus.md of gamma");
     expect(main().getByRole("link", { name: "Context Library" })).toHaveAttribute("href", "/relay/classic/cl");
   });
 
@@ -144,16 +188,37 @@ describe("Records", () => {
   it("lists every planner task, archived included, each on its page", async () => {
     renderRecords();
     const tasks = within(await main().findByRole("region", { name: "Tasks of alpha" }));
+    expect(tasks.queryByRole("link", { name: /an archived task/ })).toBeNull();
+    fireEvent.click(tasks.getByRole("button", { name: "alpha 2 tasks" }));
     const archived = tasks.getByRole("link", { name: /an archived task/ });
     expect(archived).toHaveAttribute("href", "/relay/tasks/alpha/41");
     expect(within(archived).getByText("Archived")).toBeInTheDocument();
     expect(tasks.getByRole("link", { name: /an idea/ })).toHaveAttribute("href", "/relay/tasks/alpha/42");
   });
 
-  it("reads the whole journal from its start", async () => {
+  it("opens the whole journal at its newest rows and goes back a page at a time", async () => {
     renderRecords();
-    expect(await main().findByRole("list", { name: "The whole journal" })).toBeInTheDocument();
-    await waitFor(() => expect(journalCalls[0]).toEqual({ sinceId: 0, sinceAt: null, limit: 50 }));
-    expect(main().getByText(/swept from the journal/)).toBeInTheDocument();
+    const rows = within(await main().findByRole("list", { name: "The whole journal" }));
+    expect(journalCalls).toEqual([{ sinceAt: null, beforeId: null, limit: 50 }]);
+    expect(rows.getByText("a_new_kind")).toBeInTheDocument();
+    expect(main().queryByText(/older rows are gone/)).toBeNull();
+    fireEvent.click(main().getByRole("button", { name: "Older rows" }));
+    expect(await rows.findByText("bot-hq started")).toBeInTheDocument();
+    expect(journalCalls[1]).toEqual({ sinceAt: null, beforeId: 11, limit: 50 });
+    expect(rows.getAllByRole("listitem")[0]).toHaveTextContent("a_new_kind");
+    expect(main().queryByRole("button", { name: "Older rows" })).toBeNull();
+    expect(main().getByText(/older rows are gone/)).toBeInTheDocument();
+  });
+
+  it("goes to a part of the page and puts the focus on its heading", async () => {
+    const seen: string[] = [];
+    Element.prototype.scrollIntoView = function () {
+      seen.push(this.id);
+    };
+    renderRecords();
+    const parts = within(await main().findByRole("navigation", { name: "Parts of this page" }));
+    fireEvent.click(parts.getByRole("button", { name: "The journal" }));
+    expect(seen).toEqual(["rl-rec-journal"]);
+    expect(main().getByRole("heading", { name: "The journal" })).toHaveFocus();
   });
 });

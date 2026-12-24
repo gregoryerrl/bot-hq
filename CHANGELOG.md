@@ -11,6 +11,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a task with nothing running no longer looks watched.** A planner task whose session is asleep, retired or gone is parked on the Desk, and stands under "Started, nothing running now" on Agents and Records. A task whose session asks you something is your move.
 
+**Relay: Day starts with what is yours, and the journal starts at now.** Day shows your For you list first, then the Drivers' cards; what happened, row by row, is behind a button below them. There and on Records the newest row stands on top, "Older rows" goes back, and each row says what happened in words. Records has a button to each of its parts, shows each project as one line you can open, lists only real scopes (dated log entries are counted), and names the projects without a focus file on one line.
+
 **Relay: pages open at their top and stay in place.** A page used to open wherever the last one was scrolled to; it now starts at its top. The Library, Sessions, Planner and Plugins pages fill the window and scroll inside it, so the Library's tabs and search box no longer leave the screen. The Queue's heading and its Open / Answered switch stay in sight above a long list. The landscape's clock and the "… ago" labels are right the moment you come back to a page. Settings opens at the tab you had open last.
 
 **Relay: each Send says where it goes, and a phase change asks first.** On a session's page two message boxes stand side by side: the session's now says "Send to session" and the Driver radio's "Send to Driver", and each box names its reader. Picking another phase in the menu no longer changes it at once; the page asks, and only the button moves it.

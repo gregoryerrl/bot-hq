@@ -211,6 +211,34 @@ impl Storage {
         Ok(ControlEventPage { events, scanned, next_since_id, truncated, markers })
     }
 
+    /// The newest rows first: at most `limit` rows after `mark`, below
+    /// `before_id` when one is given, with whether older ones remain after
+    /// `mark` and whether rows after it were swept — what a reader who wants
+    /// today first pages back through (Relay's Day and Records).
+    pub async fn control_events_back(
+        &self,
+        mark: i64,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<(Vec<ControlEvent>, bool, bool)> {
+        let limit = limit.clamp(1, CONTROL_EVENT_PAGE_MAX);
+        let mut rows: Vec<ControlEvent> = sqlx::query_as(
+            "SELECT id, at, session_id, kind, agent, ref_id, detail, source_session, source_slug \
+             FROM control_events WHERE id > ? AND id < ? ORDER BY id DESC LIMIT ?",
+        )
+        .bind(mark)
+        .bind(before_id.unwrap_or(i64::MAX))
+        .bind(limit as i64 + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let oldest: Option<i64> = sqlx::query_scalar("SELECT MIN(id) FROM control_events")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok((rows, more, oldest.is_some_and(|oldest| mark.saturating_add(1) < oldest)))
+    }
+
     /// The last journal id at or below `frontier` stamped before `at` (an
     /// RFC 3339 instant in the journal's own format), or 0: the mark a
     /// `since_at` read starts after (`app_control since`, Relay's Day).

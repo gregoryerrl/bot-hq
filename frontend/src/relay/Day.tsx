@@ -6,7 +6,7 @@ import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ActionItemView, ActionItemsPageView, LastUserActivityView, SessionInfo } from "../lib/bindings";
 import { formatTimestamp } from "../lib/time";
 import { KIND_LABEL, cardKind, gateQuestion } from "./cards";
-import { JournalView, useJournal, type JournalStart } from "./Journal";
+import { JournalView, useJournal, type JournalSpan } from "./Journal";
 import { RELAY_BASE, relaySessionPath } from "./shellSetting";
 import { useControllers, useNeeds } from "./useRelayData";
 
@@ -17,26 +17,50 @@ type Span = "words" | (typeof DAY_SPANS)[number];
 const sessionPath = relaySessionPath;
 
 /**
- * Where Day's journal starts. "Since your last words" is the instant of the
- * user's last recorded words (`get_last_user_activity`); with none on record
- * the journal is read from its start. A fixed span is `hours` back from the
- * moment it was picked, held there so the page does not drift.
+ * How far back Day's journal goes. "Since your last words" is the instant of
+ * the user's last recorded words (`get_last_user_activity`); with none on
+ * record, all of the journal. A fixed span is `hours` back from the moment it
+ * was picked, held there so the page does not drift.
  */
-export function dayStart(span: Span, last: LastUserActivityView | null, pickedAt: number): JournalStart {
-  if (span === "words") return last ? { sinceAt: last.at } : { sinceId: 0 };
+export function dayStart(span: Span, last: LastUserActivityView | null, pickedAt: number): JournalSpan {
+  if (span === "words") return { sinceAt: last?.at ?? null };
   return { sinceAt: new Date(pickedAt - span * 3_600_000).toISOString() };
 }
 
 /**
- * Day — "While you were away": the journal since the user last spoke (or a
- * span the user picks), the FOR YOU documents, and each Driver's open cards
- * with the way to its Log.
+ * Day — "While you were away": the FOR YOU documents, each Driver's open cards
+ * with the way to its Log, and after them the journal, collapsed.
  */
 export function Day() {
-  const [span, setSpan] = useState<{ span: Span; at: number }>({ span: "words", at: Date.now() });
-  const lastRead = useTauriQuery<LastUserActivityView | null>("get_last_user_activity");
+  const [journalOpen, setJournalOpen] = useState(false);
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title || undefined;
+  return (
+    <div className="rl-agents rl-day">
+      <h2>While you were away</h2>
+      <section aria-labelledby="rl-day-foryou">
+        <h3 id="rl-day-foryou">For you</h3>
+        <ForYou />
+      </section>
+      <section aria-labelledby="rl-day-drivers">
+        <h3 id="rl-day-drivers">Drivers</h3>
+        <Drivers titleOf={titleOf} />
+      </section>
+      <section aria-labelledby="rl-day-journal">
+        <h3 id="rl-day-journal">The journal</h3>
+        <button type="button" className="rl-soft" aria-expanded={journalOpen} onClick={() => setJournalOpen((o) => !o)}>
+          {journalOpen ? "Hide what happened" : "Show what happened, row by row"}
+        </button>
+        {journalOpen && <DayJournal titleOf={titleOf} />}
+      </section>
+    </div>
+  );
+}
+
+/** The journal since the user last spoke, or over a span the user picks. */
+function DayJournal({ titleOf }: { titleOf: (id: string) => string | undefined }) {
+  const [span, setSpan] = useState<{ span: Span; at: number }>({ span: "words", at: Date.now() });
+  const lastRead = useTauriQuery<LastUserActivityView | null>("get_last_user_activity");
   const ready = span.span !== "words" || lastRead.isSuccess;
   const start = ready ? dayStart(span.span, lastRead.data ?? null, span.at) : null;
   const journal = useJournal(start);
@@ -48,15 +72,14 @@ export function Day() {
             titleOf(lastRead.data.session_id) ? ` in ${titleOf(lastRead.data.session_id)}` : ""
           }`
         : lastRead.isSuccess
-          ? "No words of yours on record: the journal from its start"
+          ? "No words of yours on record: the whole journal"
           : null
       : `The last ${span.span} hour${span.span === 1 ? "" : "s"}, since ${formatTimestamp(
           new Date(span.at - span.span * 3_600_000).toISOString(),
         )}`;
 
   return (
-    <div className="rl-agents rl-day">
-      <h2>While you were away</h2>
+    <>
       <div className="rl-span" role="group" aria-label="Span">
         <button type="button" aria-pressed={span.span === "words"} onClick={() => setSpan({ span: "words", at: Date.now() })}>
           Since your last words
@@ -73,19 +96,8 @@ export function Day() {
         </p>
       )}
       {shown && <p className="rl-shown">Shown: {shown}.</p>}
-      <section aria-labelledby="rl-day-journal">
-        <h3 id="rl-day-journal">The journal</h3>
-        {start && <JournalView journal={journal} titleOf={titleOf} label="Journal rows" />}
-      </section>
-      <section aria-labelledby="rl-day-foryou">
-        <h3 id="rl-day-foryou">For you</h3>
-        <ForYou />
-      </section>
-      <section aria-labelledby="rl-day-drivers">
-        <h3 id="rl-day-drivers">Drivers</h3>
-        <Drivers titleOf={titleOf} />
-      </section>
-    </div>
+      {start && <JournalView journal={journal} titleOf={titleOf} label="Journal rows" />}
+    </>
   );
 }
 

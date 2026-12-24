@@ -75,20 +75,16 @@ impl From<ControlEvent> for ControlEventView {
     }
 }
 
-/// A forward page of the journal.
+/// A page of the journal, newest row first.
 #[derive(Debug, Clone, Serialize, Type, PartialEq)]
 pub struct ControlEventsPageView {
-    /// The id the page started after (a `since_at` resolved to its mark).
-    pub mark: i64,
     pub events: Vec<ControlEventView>,
-    /// Rows scanned, condition rows included.
-    pub scanned: u32,
-    /// Pass as `since_id` for the next page; equal to `mark` at the end.
-    pub next_since_id: i64,
-    /// Rows between the mark and the oldest retained row were swept.
+    /// Pass as `before_id` for the next (older) page; `None` once the span's
+    /// oldest row was read. A page can withhold every row it read and still
+    /// have older ones.
+    pub next_before_id: Option<i64>,
+    /// Rows of the asked span older than the journal's oldest were swept.
     pub truncated: bool,
-    /// `journal_restart` / `journal_gap` rows among the scanned ones.
-    pub markers: Vec<ControlEventView>,
     /// Condition-watch rows withheld from this page: they are their
     /// controller's alone, and the user's read is no controller's.
     pub withheld: u32,
@@ -125,18 +121,13 @@ pub(crate) async fn action_items_page(
 
 pub(crate) async fn control_events(
     storage: &Storage,
-    since_id: Option<i64>,
     since_at: Option<String>,
+    before_id: Option<i64>,
     limit: Option<u32>,
 ) -> anyhow::Result<ControlEventsPageView> {
     use anyhow::Context;
-    let mark = match (since_id, since_at) {
-        (Some(_), Some(_)) => anyhow::bail!("since_id and since_at are one or the other"),
-        (Some(id), None) => {
-            anyhow::ensure!(id >= 0, "since_id must be 0 or a journal id");
-            id
-        }
-        (None, Some(text)) => {
+    let mark = match since_at {
+        Some(text) => {
             let at = chrono::DateTime::parse_from_rfc3339(&text)
                 .context("since_at must be an RFC 3339 instant such as 2026-12-06T01:30:00Z")?
                 .with_timezone(&chrono::Utc)
@@ -144,25 +135,18 @@ pub(crate) async fn control_events(
             let frontier = storage.last_control_event().await?.map_or(0, |(id, _)| id);
             storage.control_event_mark_before(&at, frontier).await?
         }
-        (None, None) => 0,
+        None => 0,
     };
-    let page = storage.control_events_page(mark, None, None, limit.unwrap_or(50) as usize).await?;
-    let before = page.events.len();
-    let events: Vec<ControlEventView> = page
-        .events
+    let (rows, more, truncated) =
+        storage.control_events_back(mark, before_id, limit.unwrap_or(50) as usize).await?;
+    let read = rows.len();
+    let next_before_id = more.then(|| rows.last().map(|r| r.id)).flatten();
+    let events: Vec<ControlEventView> = rows
         .into_iter()
         .filter(|e| !e.session_id.starts_with(CONDITION_EVENT_PREFIX))
         .map(Into::into)
         .collect();
-    Ok(ControlEventsPageView {
-        mark,
-        withheld: (before - events.len()) as u32,
-        events,
-        scanned: page.scanned as u32,
-        next_since_id: page.next_since_id,
-        truncated: page.truncated,
-        markers: page.markers.into_iter().map(Into::into).collect(),
-    })
+    Ok(ControlEventsPageView { withheld: (read - events.len()) as u32, events, next_before_id, truncated })
 }
 
 /// The FOR YOU documents of open sessions, newest first, 20 a page — the
@@ -206,19 +190,20 @@ pub async fn get_last_user_activity(
         .map_err(|e| AppError::DbError(e.to_string()))
 }
 
-/// A forward page of the control-events journal after `since_id`, or after
-/// the last row stamped before `since_at` (neither: from the start); at most
-/// 100 rows a page (default 50). The read behind `app_control events`, with
-/// condition-watch rows withheld (they are their controller's). Read only.
+/// The control-events journal, newest row first: a page of the rows since
+/// `since_at` (without one, of the whole journal), below `before_id` for the
+/// next older page; at most 100 rows a page (default 50). The rows
+/// `app_control events` pages forward, with condition-watch rows withheld
+/// (they are their controller's). Read only.
 #[tauri::command]
 #[specta::specta]
 pub async fn list_control_events(
     storage: tauri::State<'_, Arc<Storage>>,
-    since_id: Option<i64>,
     since_at: Option<String>,
+    before_id: Option<i64>,
     limit: Option<u32>,
 ) -> Result<ControlEventsPageView, AppError> {
-    control_events(&storage, since_id, since_at, limit)
+    control_events(&storage, since_at, before_id, limit)
         .await
         .map_err(|e| AppError::Validation(e.to_string()))
 }
@@ -335,32 +320,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_events_page_forward_withhold_condition_rows() {
+    async fn control_events_open_at_the_newest_and_withhold_condition_rows() {
         let db = storage().await;
         let first = db.insert_control_event(&ev("s-a", "activity")).await.unwrap();
-        db.insert_control_event(&ev(&format!("{CONDITION_EVENT_PREFIX}r1"), "condition_met")).await.unwrap();
+        let condition = format!("{CONDITION_EVENT_PREFIX}r1");
+        db.insert_control_event(&ev(&condition, "condition_met")).await.unwrap();
         let third = db.insert_control_event(&ev("s-b", "halt")).await.unwrap();
+        let ids = |p: &ControlEventsPageView| p.events.iter().map(|e| e.id).collect::<Vec<_>>();
         let page = control_events(&db, None, None, Some(2)).await.unwrap();
-        assert_eq!(page.mark, 0);
-        assert_eq!(page.events.iter().map(|e| e.id).collect::<Vec<_>>(), vec![first]);
-        assert_eq!((page.scanned, page.withheld), (2, 1));
-        let next = control_events(&db, Some(page.next_since_id), None, Some(2)).await.unwrap();
-        assert_eq!(next.events.iter().map(|e| e.id).collect::<Vec<_>>(), vec![third]);
-        let end = control_events(&db, Some(next.next_since_id), None, None).await.unwrap();
-        assert!(end.events.is_empty());
-        assert_eq!(end.next_since_id, next.next_since_id);
+        assert_eq!((ids(&page), page.withheld), (vec![third], 1));
+        // The page's oldest row was withheld; the cursor still names it.
+        let next = control_events(&db, None, page.next_before_id, Some(2)).await.unwrap();
+        assert_eq!((ids(&next), next.next_before_id), (vec![first], None));
+        // Exactly one page of rows: nothing older is offered.
+        assert_eq!(control_events(&db, None, None, Some(3)).await.unwrap().next_before_id, None);
+        // A page that shows nothing still leads to the older ones.
+        let hidden = control_events(&db, None, Some(third), Some(1)).await.unwrap();
+        assert!(hidden.events.is_empty());
+        assert_eq!(ids(&control_events(&db, None, hidden.next_before_id, None).await.unwrap()), vec![first]);
     }
 
     #[tokio::test]
-    async fn control_events_since_at_starts_after_the_last_row_before_it() {
+    async fn control_events_stop_at_the_span_and_say_what_was_swept() {
         let db = storage().await;
-        db.insert_control_event(&ev("s-a", "activity")).await.unwrap();
-        let all = control_events(&db, None, Some("2001-01-01T00:00:00Z".into()), None).await.unwrap();
-        assert_eq!((all.mark, all.events.len()), (0, 1));
-        let none = control_events(&db, None, Some("2999-01-01T00:00:00Z".into()), None).await.unwrap();
-        assert!(none.events.is_empty());
-        assert!(none.mark > 0);
-        assert!(control_events(&db, Some(0), Some("2001-01-01T00:00:00Z".into()), None).await.is_err());
-        assert!(control_events(&db, None, Some("yesterday".into()), None).await.is_err());
+        for kind in ["activity", "halt", "activity"] {
+            db.insert_control_event(&ev("s-a", kind)).await.unwrap();
+        }
+        let since = |at: &str| control_events(&db, Some(at.to_string()), None, None);
+        let all = since("2001-01-01T00:00:00Z").await.unwrap();
+        assert_eq!((all.events.len(), all.truncated), (3, false));
+        assert!(since("2999-01-01T00:00:00Z").await.unwrap().events.is_empty());
+        assert!(since("yesterday").await.is_err());
+        db.purge_control_events("2000-01-01T00:00:00.000Z", 1).await.unwrap();
+        assert!(control_events(&db, None, None, None).await.unwrap().truncated);
+        assert!(!since("2999-01-01T00:00:00Z").await.unwrap().truncated);
     }
 }

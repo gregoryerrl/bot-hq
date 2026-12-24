@@ -40,12 +40,9 @@ const event = (id: number, kind: string, detail: string | null, session_id = "s-
   source_slug: null,
 });
 const page = (over: Record<string, unknown>) => ({
-  mark: 0,
   events: [],
-  scanned: 0,
-  next_since_id: 0,
+  next_before_id: null,
   truncated: false,
-  markers: [],
   withheld: 0,
   ...over,
 });
@@ -82,20 +79,15 @@ beforeEach(() => {
         return last;
       case "list_control_events":
         journalCalls.push(a);
-        // The first page scanned a whole page but shows one row: the rest
-        // were watch rows, withheld. More may follow all the same.
-        if (a["sinceId"] === 140)
+        // The first page read a whole page but shows two rows: the rest were
+        // watch rows, withheld. Older ones follow all the same.
+        if (a["beforeId"] === 91)
           return page({
-            mark: 140,
-            events: [event(141, "native_turn_end", "run 3", "native:alpha"), event(142, "journal_gap", "12 dropped", "*")],
-            scanned: 2,
-            next_since_id: 142,
+            events: [event(42, "journal_gap", "12 dropped", "*"), event(41, "native_turn_end", "run 3", "native:alpha")],
           });
         return page({
-          mark: 90,
-          events: [event(91, "gate_parked", "push the branch\nsecond line kept"), event(92, "turn_end", null)],
-          scanned: 50,
-          next_since_id: 140,
+          events: [event(140, "turn_end", null), event(139, "gate_parked", "push the branch\nsecond line kept")],
+          next_before_id: 91,
           withheld: 48,
         });
       case "list_action_items":
@@ -170,11 +162,11 @@ function renderDay() {
 const main = () => within(screen.getByRole("main"));
 
 describe("dayStart", () => {
-  it("starts at the last words, at the journal's start when none, or hours back from the pick", () => {
+  it("goes back to the last words, over the whole journal when none, or hours back from the pick", () => {
     expect(dayStart("words", { session_id: "s", at: "2026-12-21T10:30:00Z" }, 0)).toEqual({
       sinceAt: "2026-12-21T10:30:00Z",
     });
-    expect(dayStart("words", null, 0)).toEqual({ sinceId: 0 });
+    expect(dayStart("words", null, 0)).toEqual({ sinceAt: null });
     const at = Date.parse("2026-12-22T04:00:00Z");
     expect(dayStart(4, null, at)).toEqual({ sinceAt: "2026-12-22T00:00:00.000Z" });
   });
@@ -199,25 +191,39 @@ describe("journalTarget", () => {
   });
 });
 
+const openJournal = async () =>
+  fireEvent.click(await main().findByRole("button", { name: "Show what happened, row by row" }));
+
 describe("Day", () => {
+  it("puts his list and the Drivers' cards before the journal, and reads no journal until it is opened", async () => {
+    renderDay();
+    await main().findByRole("listitem", { name: "Driver alpha driver" });
+    expect(main().getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual(["For you", "Drivers", "The journal"]);
+    expect(journalCalls).toEqual([]);
+    await openJournal();
+    await waitFor(() => expect(journalCalls).toHaveLength(1));
+  });
+
   it("reads the journal since the last words and shows its rows whole", async () => {
     renderDay();
+    await openJournal();
     expect(await main().findByText(/Shown: Since your last words, .* in fix the parser\./)).toBeInTheDocument();
     const rows = within(await main().findByRole("list", { name: "Journal rows" }));
     expect(rows.getByText(/push the branch\s+second line kept/)).toBeInTheDocument();
     expect(rows.getByText("g-1")).toBeInTheDocument();
-    expect(journalCalls[0]).toEqual({ sinceId: null, sinceAt: "2026-12-21T10:30:00Z", limit: 50 });
+    expect(journalCalls[0]).toEqual({ sinceAt: "2026-12-21T10:30:00Z", beforeId: null, limit: 50 });
     const kinds = within(main().getByRole("region", { name: "Journal rows: counts by kind" }));
     expect(kinds.getByText(/over the 2 rows read so far/)).toBeInTheDocument();
     expect(kinds.getByText(/48 watch rows withheld/)).toBeInTheDocument();
   });
 
-  it("asks for more while the last page scanned a whole page, whatever it showed", async () => {
+  it("offers older rows while the backend says there are some, whatever the page showed", async () => {
     renderDay();
-    fireEvent.click(await main().findByRole("button", { name: "Load more" }));
-    await waitFor(() => expect(journalCalls).toContainEqual({ sinceId: 140, sinceAt: null, limit: 50 }));
-    expect(await main().findByRole("button", { name: "Read newer rows" })).toBeInTheDocument();
-    expect(main().getByText(/over the 4 rows read so far/)).toBeInTheDocument();
+    await openJournal();
+    fireEvent.click(await main().findByRole("button", { name: "Older rows" }));
+    expect(await main().findByText(/over the 4 rows read so far/)).toBeInTheDocument();
+    expect(journalCalls[1]).toEqual({ sinceAt: "2026-12-21T10:30:00Z", beforeId: 91, limit: 50 });
+    expect(main().queryByRole("button", { name: "Older rows" })).toBeNull();
     const rows = within(main().getByRole("list", { name: "Journal rows" }));
     expect(rows.getAllByRole("link", { name: "fix the parser" })[0]).toHaveAttribute("href", "/relay/sessions/s-1");
     expect(rows.getByRole("link", { name: "planner · alpha" })).toHaveAttribute("href", "/relay/classic/projects/alpha");
@@ -226,6 +232,7 @@ describe("Day", () => {
 
   it("reads a fixed span back from the moment it is picked, and says so", async () => {
     renderDay();
+    await openJournal();
     await main().findByRole("list", { name: "Journal rows" });
     const before = Date.now();
     fireEvent.click(main().getByRole("button", { name: "4 h" }));
@@ -236,11 +243,12 @@ describe("Day", () => {
     expect(at).toBeLessThanOrEqual(Date.now() - 4 * 3_600_000);
   });
 
-  it("reads from the journal's start when no words are on record", async () => {
+  it("reads the whole journal when no words are on record", async () => {
     last = null;
     renderDay();
+    await openJournal();
     expect(await main().findByText(/No words of yours on record/)).toBeInTheDocument();
-    await waitFor(() => expect(journalCalls[0]).toEqual({ sinceId: 0, sinceAt: null, limit: 50 }));
+    await waitFor(() => expect(journalCalls[0]).toEqual({ sinceAt: null, beforeId: null, limit: 50 }));
   });
 
   it("pages the FOR YOU documents back by id", async () => {

@@ -1,6 +1,6 @@
 import { useQueries } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ClFileContentView, ProjectView, SessionInfo, TaskView } from "../lib/bindings";
@@ -14,7 +14,7 @@ import { readState, useNativeBoards } from "./useRelayData";
 /** Closed sessions drawn at a time (the read itself is whole). */
 export const CLOSED_STEP = 50;
 const FOCUS_FILE = "focus.md";
-const JOURNAL_START = { sinceId: 0 };
+const WHOLE_JOURNAL = { sinceAt: null };
 
 const sessionPath = relaySessionPath;
 const taskPath = (project: string, task: TaskView) => relayTaskPath(project, task.id);
@@ -25,61 +25,121 @@ export interface FocusScope {
   bounds: string[];
 }
 
+/** A heading with a day in it: an entry of a log kept in the file, not a scope. */
+const DATED =
+  /\b20\d\d-\d\d(-\d\d)?\b|\b(Jan(uary)?|Feb(ruary)?|Mar(ch)?|Apr(il)?|May|June?|July?|Aug(ust)?|Sept?(ember)?|Oct(ober)?|Nov(ember)?|Dec(ember)?)\.? \d/;
+/** A heading that bounds the scope above it: what is under it is its bounds. */
+const BOUNDARY = /^\W*⛔|\bnot (in )?this scope\b/i;
+
 /**
- * The scope headings (`## `) of a focus.md and the lines that carry ⛔,
- * verbatim and in the file's order: no summary, nothing reworded. ⛔ lines
- * before the first scope heading stand under `heading: null`.
+ * The scope headings (`## `) of a focus.md and what bounds each — its ⛔ lines,
+ * and all of a "not this scope" section — verbatim and in the file's order: no
+ * summary, nothing reworded. Bounds before the first scope stand under
+ * `heading: null`. Headings with a day in them are log entries: they and what
+ * is under them are counted (`dated`), not listed. Fenced text holds no heading.
  */
-export function focusOutline(content: string): FocusScope[] {
-  const out: FocusScope[] = [];
-  let current: FocusScope | null = null;
+export function focusOutline(content: string): { scopes: FocusScope[]; dated: number } {
+  const scopes: FocusScope[] = [];
+  let dated = 0;
+  let inside: "scope" | "bounds" | "dated" = "scope";
+  let fenced = false;
+  const bound = (line: string) => {
+    if (scopes.length === 0) scopes.push({ heading: null, bounds: [] });
+    scopes[scopes.length - 1].bounds.push(line);
+  };
   for (const line of content.split("\n")) {
-    if (line.startsWith("## ")) {
-      current = { heading: line.slice(3).trim(), bounds: [] };
-      out.push(current);
-    } else if (line.includes("⛔")) {
-      if (!current) {
-        current = { heading: null, bounds: [] };
-        out.push(current);
+    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+    if (!fenced && line.startsWith("## ")) {
+      const heading = line.slice(3).trim();
+      if (BOUNDARY.test(heading)) {
+        inside = "bounds";
+        bound(heading);
+      } else if (DATED.test(heading)) {
+        inside = "dated";
+        dated += 1;
+      } else {
+        inside = "scope";
+        scopes.push({ heading, bounds: [] });
       }
-      current.bounds.push(line);
+    } else if (inside === "bounds" ? line.trim() !== "" : inside === "scope" && line.includes("⛔")) {
+      bound(line);
     }
   }
-  return out;
+  return { scopes, dated };
+}
+
+const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** What a project's collapsed row says of its focus.md. */
+function outlineWords({ scopes, dated }: ReturnType<typeof focusOutline>): string {
+  const named = scopes.filter((s) => s.heading !== null).length;
+  const parts = [named ? count(named, "scope") : "no scope heading"];
+  if (dated > 0) parts.push(count(dated, "dated entry", "dated entries"));
+  return parts.join(" · ");
 }
 
 const isNotFound = (e: unknown) => typeof e === "object" && e !== null && (e as { kind?: string }).kind === "NotFound";
 
 /**
  * Records: the projects with their open scopes as focus.md states them, the
- * closed and archived sessions, every planner task, and the whole journal.
- * Each record opens on its classic page, hosted; nothing is excerpted into a
- * summary.
+ * closed and archived sessions, every planner task, and the whole journal from
+ * its newest row, with a button to each part. Projects are drawn collapsed.
+ * Each record opens on its own page; nothing is excerpted into a summary.
  */
 export function Records() {
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title || undefined;
-  const journal = useJournal(JOURNAL_START);
+  const journal = useJournal(WHOLE_JOURNAL);
+  const parts: [string, string, ReactNode][] = [
+    ["rl-rec-projects", "Projects", <Projects />],
+    ["rl-rec-sessions", "Closed sessions", <Closed />],
+    ["rl-rec-tasks", "Planner tasks", <Tasks />],
+    [
+      "rl-rec-journal",
+      "The journal",
+      <JournalView journal={journal} titleOf={titleOf} label="The whole journal" />,
+    ],
+  ];
+  const goTo = (id: string) => {
+    const heading = document.getElementById(id);
+    heading?.scrollIntoView();
+    heading?.focus({ preventScroll: true });
+  };
   return (
     <div className="rl-agents rl-records">
-      <h2>Records</h2>
-      <section aria-labelledby="rl-rec-projects">
-        <h3 id="rl-rec-projects">Projects</h3>
-        <Projects />
-      </section>
-      <section aria-labelledby="rl-rec-sessions">
-        <h3 id="rl-rec-sessions">Closed sessions</h3>
-        <Closed />
-      </section>
-      <section aria-labelledby="rl-rec-tasks">
-        <h3 id="rl-rec-tasks">Planner tasks</h3>
-        <Tasks />
-      </section>
-      <section aria-labelledby="rl-rec-journal">
-        <h3 id="rl-rec-journal">The journal</h3>
-        <JournalView journal={journal} titleOf={titleOf} label="The whole journal" />
-      </section>
+      <header className="rl-rechead">
+        <h2>Records</h2>
+        <nav className="rl-span" aria-label="Parts of this page">
+          {parts.map(([id, title]) => (
+            <button key={id} type="button" onClick={() => goTo(id)}>
+              {title}
+            </button>
+          ))}
+        </nav>
+      </header>
+      {parts.map(([id, title, body]) => (
+        <section key={id} aria-labelledby={id}>
+          <h3 id={id} tabIndex={-1}>
+            {title}
+          </h3>
+          {body}
+        </section>
+      ))}
     </div>
+  );
+}
+
+/** One project's row: its name and what it holds, drawn whole once opened (so
+ *  J and K do not step through rows nobody sees). */
+function Fold({ name, holds, label, children }: { name: string; holds: string; label: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section aria-label={label} className="rl-fold">
+      <button type="button" className="rl-foldhead" aria-expanded={open} data-rl-item onClick={() => setOpen((o) => !o)}>
+        <b>{name}</b> <span className="rl-anote">{holds}</span>
+      </button>
+      {open && <div className="rl-foldbody">{children}</div>}
+    </section>
   );
 }
 
@@ -101,6 +161,7 @@ function Projects() {
       </p>
     );
   if (list.length === 0) return <p className="rl-empty">No projects.</p>;
+  const bare = list.filter((_, i) => focus[i]?.isError && isNotFound(focus[i].error)).map((p) => p.display_name || p.name);
   return (
     <>
       <p className="rl-note">
@@ -109,34 +170,39 @@ function Projects() {
       </p>
       {list.map((p, i) => {
         const f = focus[i];
+        const name = p.display_name || p.name;
+        if (f?.isError)
+          return isNotFound(f.error) ? null : (
+            <p key={p.name} className="rl-alert" role="alert">
+              Could not read the focus.md of {name}: {errorMessage(f.error)}
+            </p>
+          );
+        if (!f?.data)
+          return (
+            <p key={p.name} className="rl-empty">
+              Reading the focus.md of {name}…
+            </p>
+          );
+        const outline = focusOutline(f.data.content);
         return (
-          <section key={p.name} className="rl-aproject" aria-label={`Project ${p.name}`}>
-            <h4>{p.display_name || p.name}</h4>
-            {f?.isPending && <p className="rl-empty">Reading its focus.md…</p>}
-            {f?.isError &&
-              (isNotFound(f.error) ? (
-                <p className="rl-empty">No focus.md: no open scope is recorded.</p>
-              ) : (
-                <p className="rl-alert" role="alert">
-                  Could not read its focus.md: {errorMessage(f.error)}
-                </p>
-              ))}
-            {f?.data && <Focus file={f.data} />}
-          </section>
+          <Fold key={p.name} name={name} holds={outlineWords(outline)} label={`Project ${p.name}`}>
+            <Focus file={f.data} outline={outline} />
+          </Fold>
         );
       })}
+      {bare.length > 0 && <p className="rl-note">No focus.md, so no open scope on record: {bare.join(", ")}.</p>}
     </>
   );
 }
 
-function Focus({ file }: { file: ClFileContentView }) {
-  const scopes = focusOutline(file.content);
+function Focus({ file, outline: { scopes, dated } }: { file: ClFileContentView; outline: ReturnType<typeof focusOutline> }) {
   return (
     <>
       {file.truncated && (
         <p className="rl-note">The file is larger than the read's 1 MB: only its first 1 MB is outlined here.</p>
       )}
       {scopes.length === 0 && <p className="rl-empty">Its focus.md holds no scope heading.</p>}
+      {dated > 0 && <p className="rl-note">Headings with a date are entries of a log and are not listed: {dated}.</p>}
       <ul className="rl-scopes">
         {scopes.map((s, i) => (
           <li key={i}>
@@ -201,8 +267,12 @@ function Tasks() {
       )}
       {reads.state === "ready" && boards.length === 0 && <p className="rl-empty">No planner tasks.</p>}
       {boards.map((b) => (
-        <section key={b.project.project} className="rl-aproject" aria-label={`Tasks of ${b.project.project}`}>
-          <h4>{b.project.project}</h4>
+        <Fold
+          key={b.project.project}
+          name={b.project.project}
+          holds={count(b.tasks.length, "task")}
+          label={`Tasks of ${b.project.project}`}
+        >
           {taskGroups(b.tasks).map((g) => (
             <div key={g.status} className="rl-agroup" data-state={g.status}>
               <h4>
@@ -225,7 +295,7 @@ function Tasks() {
               </ul>
             </div>
           ))}
-        </section>
+        </Fold>
       ))}
     </>
   );

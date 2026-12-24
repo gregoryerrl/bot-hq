@@ -576,6 +576,15 @@
 .relay .rl-scopes > li { padding: 7px 12px; border-radius: 9px; background: var(--surf); border: 1px solid var(--line); }
 .relay .rl-scopes b { color: var(--ink); }
 .relay .rl-records .rl-note a { color: var(--grape); }
+.relay .rl-rechead { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; margin: -22px 0 0; padding: 14px 0 10px; background: var(--bg); border-bottom: 1px solid var(--line); }
+.relay .rl-rechead h2 { margin: 0; }
+.relay .rl-records h3 { scroll-margin-top: 64px; outline: none; }
+.relay .rl-fold { margin: 4px 0; border-radius: 9px; background: var(--surf); border: 1px solid var(--line); }
+.relay .rl-foldhead { display: flex; align-items: baseline; gap: 10px; width: 100%; padding: 9px 12px; border: 0; border-radius: 9px; background: none; color: var(--ink); text-align: left; }
+.relay .rl-foldhead::before { content: "›"; color: var(--mute); transition: transform 0.12s; }
+.relay .rl-foldhead[aria-expanded="true"]::before { transform: rotate(90deg); }
+.relay .rl-foldhead:hover { background: var(--surf2); }
+.relay .rl-foldbody { padding: 0 12px 12px; }
 
 /* ---- a session (SessionPage.tsx): Relay's header over the classic chat, composer and documents ---- */
 .relay .rl-sess { height: 100%; min-height: 0; display: flex; flex-direction: column; }

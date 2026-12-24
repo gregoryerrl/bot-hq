@@ -9,43 +9,67 @@ import { HOSTED_BASE, relaySessionPath } from "./shellSetting";
 /** Rows asked for per journal page (the backend's cap is 100). */
 export const JOURNAL_PAGE = 50;
 
-/** Where a journal read starts: after a row id, or after the last row
- *  stamped before an instant (`since_at`). */
-export type JournalStart = { sinceId: number } | { sinceAt: string };
+/** How far back a journal read goes: to an instant, or over all of it. */
+export type JournalSpan = { sinceAt: string | null };
 
 /**
- * The control-events journal read forward from `start`, a page at a time
- * (`list_control_events`). More rows may follow while the last page SCANNED a
- * whole page — a page can withhold every row it scanned and still have later
- * ones — so `more` rests on the scan, never on the rows shown.
+ * The control-events journal of `span` (`null`: read nothing yet), newest row
+ * first and back a page at a time (`list_control_events`). Whether older rows
+ * remain is the backend's word (`next_before_id`): a page can withhold every
+ * row it read and still have older ones.
  */
-export function useJournal(start: JournalStart | null) {
+export function useJournal(span: JournalSpan | null) {
   const q = useInfiniteQuery({
-    queryKey: ["list_control_events", start],
-    enabled: start !== null,
-    initialPageParam: start as JournalStart,
+    queryKey: ["list_control_events", span],
+    enabled: span !== null,
+    initialPageParam: null as number | null,
     queryFn: ({ pageParam }) =>
       invoke<ControlEventsPageView>("list_control_events", {
-        sinceId: "sinceId" in pageParam ? pageParam.sinceId : null,
-        sinceAt: "sinceAt" in pageParam ? pageParam.sinceAt : null,
+        sinceAt: span?.sinceAt ?? null,
+        beforeId: pageParam,
         limit: JOURNAL_PAGE,
       }),
-    // The journal keeps growing: a page that reached its end still has a
-    // next one to ask for later.
-    getNextPageParam: (last): JournalStart => ({ sinceId: last.next_since_id }),
+    getNextPageParam: (last) => last.next_before_id ?? undefined,
   });
   const pages = q.data?.pages ?? [];
-  const last = pages[pages.length - 1];
   return {
     query: q,
-    pages,
     events: pages.flatMap((p) => p.events),
     withheld: pages.reduce((n, p) => n + p.withheld, 0),
-    truncated: pages[0]?.truncated ?? false,
-    markers: pages.flatMap((p) => p.markers),
-    more: last ? last.scanned >= JOURNAL_PAGE : false,
+    truncated: pages.some((p) => p.truncated),
   };
 }
+
+/** What a journal kind says happened. One not listed here is shown as the
+ *  journal names it. */
+const KIND_WORDS: Record<string, string> = {
+  message: "message",
+  decision_pending: "card opened",
+  decision_resolved: "card settled",
+  gate_urgent: "urgent approval",
+  halt_declared: "halted",
+  halt_cleared: "halt ended",
+  session_closed: "session closed",
+  health: "runtime health",
+  activity: "activity",
+  participant_changed: "participants changed",
+  doc_changed: "document changed",
+  findings_changed: "review findings changed",
+  phase_vote: "phase vote",
+  user_action: "document for you",
+  paused_usage: "usage while paused",
+  provider_limit: "provider limit",
+  ring_recovered: "stuck turn released",
+  watch_wake: "woken by a watch",
+  watch_dropped: "watch dropped",
+  native_turn_end: "task turn ended",
+  native_api_answers: "provider answers again",
+  native_run_lost: "task run lost",
+  native_review_done: "review done",
+  journal_restart: "bot-hq started",
+  journal_gap: "rows missing here",
+};
+export const kindWords = (kind: string): string => KIND_WORDS[kind] ?? kind;
 
 /** Rows per kind among `events`, most first (ties by name). */
 export function kindCounts(events: ControlEventView[]): [string, number][] {
@@ -80,7 +104,8 @@ export function journalTarget(
 
 /**
  * A journal read on the page: counts by kind over the rows read so far, then
- * every row whole, as stored. `titleOf` names a session it knows.
+ * the rows, newest first, each with all it holds. `titleOf` names a session it
+ * knows.
  */
 export function JournalView({
   journal,
@@ -91,7 +116,7 @@ export function JournalView({
   titleOf: (id: string) => string | undefined;
   label: string;
 }) {
-  const { query, events, withheld, truncated, markers, more } = journal;
+  const { query, events, withheld, truncated } = journal;
   if (query.isPending) return <p className="rl-empty">Reading the journal…</p>;
   if (query.isError && !query.data)
     return (
@@ -99,21 +124,10 @@ export function JournalView({
         Could not read the journal: {errorMessage(query.error)}
       </p>
     );
-  const shown = new Set(events.map((e) => e.id));
   const counts = kindCounts(events);
+  const reading = query.isFetching;
   return (
     <div className="rl-journal">
-      {truncated && (
-        <p className="rl-note">Older rows from this point were swept from the journal; it starts at its oldest kept row.</p>
-      )}
-      {markers
-        .filter((m) => !shown.has(m.id))
-        .map((m) => (
-          <p key={m.id} className="rl-note">
-            {m.kind} at {formatTimestamp(m.at)}
-            {m.detail ? ` — ${m.detail}` : ""}
-          </p>
-        ))}
       <section aria-label={`${label}: counts by kind`} className="rl-kinds">
         <h4>
           By kind, over the {events.length} row{events.length === 1 ? "" : "s"} read so far
@@ -123,8 +137,8 @@ export function JournalView({
         ) : (
           <ul>
             {counts.map(([kind, n]) => (
-              <li key={kind}>
-                {kind} <b>{n}</b>
+              <li key={kind} title={kind}>
+                {kindWords(kind)} <b>{n}</b>
               </li>
             ))}
           </ul>
@@ -134,12 +148,17 @@ export function JournalView({
             {withheld} watch row{withheld === 1 ? "" : "s"} withheld: a condition watch's rows are its controller's.
           </p>
         )}
+        <button type="button" className="rl-soft" disabled={reading} onClick={() => void query.refetch()}>
+          Read again
+        </button>
       </section>
       <ol className="rl-events" aria-label={label}>
         {events.map((e) => (
           <li key={e.id} className="rl-event">
             <span className="rl-evtime">{formatTimestamp(e.at)}</span>
-            <b className="rl-evkind">{e.kind}</b>
+            <b className="rl-evkind" title={e.kind}>
+              {kindWords(e.kind)}
+            </b>
             <Target target={journalTarget(e.session_id, titleOf)} />
             {e.agent && <span className="rl-evagent">{e.agent}</span>}
             {e.ref_id && <span className="rl-evref">{e.ref_id}</span>}
@@ -153,18 +172,16 @@ export function JournalView({
           </li>
         ))}
       </ol>
-      <button
-        type="button"
-        className="rl-soft"
-        disabled={query.isFetchingNextPage}
-        onClick={() => void query.fetchNextPage()}
-      >
-        {query.isFetchingNextPage ? "Reading…" : more ? "Load more" : "Read newer rows"}
-      </button>
-      {!more && !query.isFetchingNextPage && <small className="rl-note"> The end of the journal as last read.</small>}
-      {query.isFetchNextPageError && (
+      {query.hasNextPage ? (
+        <button type="button" className="rl-soft" disabled={reading} onClick={() => void query.fetchNextPage()}>
+          {query.isFetchingNextPage ? "Reading…" : "Older rows"}
+        </button>
+      ) : (
+        truncated && <p className="rl-note">The journal keeps a week at most; older rows are gone.</p>
+      )}
+      {query.isError && (
         <p className="rl-alert" role="alert">
-          Could not read the next page: {errorMessage(query.error)}
+          Could not read the journal further: {errorMessage(query.error)}
         </p>
       )}
     </div>

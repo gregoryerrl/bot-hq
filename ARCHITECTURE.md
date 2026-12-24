@@ -924,13 +924,14 @@ Driver participant's context meter and handoff document), an Agents page
 (every open session in one state — the user's move, runtime stopped, paused,
 busy, its Driver's move, dormant when `get_session_runtime` does not list it,
 idle — and the planner's tasks by status with their run), "+ Session" (the hosted
-Dashboard's own new-session dialog), since slice 3 a Day page (the
-control-events journal since the user's last recorded words or a fixed span,
-`list_control_events` with `since_at`; the FOR YOU documents,
+Dashboard's own new-session dialog), since slice 3 a Day page (the FOR YOU documents,
 `list_action_items`; each Driver's open cards and a link that tunes the radio
-to its Log with `?radio=<session>&pane=log`) and a Records page (each
-project's focus.md scope headings and ⛔ lines verbatim through `cl_read_file`,
-`list_closed_sessions`, every planner task, the journal from its start) — the
+to its Log with `?radio=<session>&pane=log`; after them, read once opened, the
+control-events journal since the user's last recorded words or a fixed span,
+`list_control_events` with `since_at`) and a Records page (each project
+collapsed over its focus.md scope headings and ⛔ lines, verbatim through
+`cl_read_file`, `list_closed_sessions`, every planner task, the whole journal;
+both read the journal newest row first and page back by `before_id`) — the
 three new commands in `src/tauri_cmd/day.rs` wrap the storage reads
 `app_control` uses, and a condition watch's journal rows are withheld from them
 —, since slice 4, a Watches pane on the radio (`list_session_watches`, the

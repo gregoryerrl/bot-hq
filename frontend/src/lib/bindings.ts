@@ -496,14 +496,15 @@ async getLastUserActivity() : Promise<Result<LastUserActivityView | null, AppErr
 }
 },
 /**
- * A forward page of the control-events journal after `since_id`, or after
- * the last row stamped before `since_at` (neither: from the start); at most
- * 100 rows a page (default 50). The read behind `app_control events`, with
- * condition-watch rows withheld (they are their controller's). Read only.
+ * The control-events journal, newest row first: a page of the rows since
+ * `since_at` (without one, of the whole journal), below `before_id` for the
+ * next older page; at most 100 rows a page (default 50). The rows
+ * `app_control events` pages forward, with condition-watch rows withheld
+ * (they are their controller's). Read only.
  */
-async listControlEvents(sinceId: number | null, sinceAt: string | null, limit: number | null) : Promise<Result<ControlEventsPageView, AppError>> {
+async listControlEvents(sinceAt: string | null, beforeId: number | null, limit: number | null) : Promise<Result<ControlEventsPageView, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("list_control_events", { sinceId, sinceAt, limit }) };
+    return { status: "ok", data: await TAURI_INVOKE("list_control_events", { sinceAt, beforeId, limit }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -2638,29 +2639,19 @@ verdict: string; created_at: string }
  */
 export type ControlEventView = { id: number; at: string; session_id: string; kind: string; agent: string | null; ref_id: string | null; detail: string | null; source_session: string | null; source_slug: string | null }
 /**
- * A forward page of the journal.
+ * A page of the journal, newest row first.
  */
-export type ControlEventsPageView = { 
+export type ControlEventsPageView = { events: ControlEventView[]; 
 /**
- * The id the page started after (a `since_at` resolved to its mark).
+ * Pass as `before_id` for the next (older) page; `None` once the span's
+ * oldest row was read. A page can withhold every row it read and still
+ * have older ones.
  */
-mark: number; events: ControlEventView[]; 
+next_before_id: number | null; 
 /**
- * Rows scanned, condition rows included.
- */
-scanned: number; 
-/**
- * Pass as `since_id` for the next page; equal to `mark` at the end.
- */
-next_since_id: number; 
-/**
- * Rows between the mark and the oldest retained row were swept.
+ * Rows of the asked span older than the journal's oldest were swept.
  */
 truncated: boolean; 
-/**
- * `journal_restart` / `journal_gap` rows among the scanned ones.
- */
-markers: ControlEventView[]; 
 /**
  * Condition-watch rows withheld from this page: they are their
  * controller's alone, and the user's read is no controller's.
