@@ -10,7 +10,7 @@ import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
 import { formatTimestamp } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
-import { KIND_LABEL, cardKind, gateQuestion, type Card } from "./cards";
+import { KIND_LABEL, cardKind, cardLine, type Card } from "./cards";
 import { MOVE_LABEL, refLabel, type Move, type WorkItem } from "./model";
 import { Icon, Sprite } from "./Pixels";
 import { RadioChat } from "./RadioChat";
@@ -295,7 +295,7 @@ function CardRows({ cards }: { cards: Card[] }) {
           onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(c.choice_id)}`)}
         >
           <small>{KIND_LABEL[cardKind(c)]}</small>
-          {gateQuestion(c).split("\n")[0]}
+          {cardLine(c)}
         </button>
       ))}
     </>

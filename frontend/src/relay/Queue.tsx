@@ -1,12 +1,13 @@
 import { useQueries } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
-import { formatRelative } from "../lib/time";
-import { KIND_LABEL, cardKind, gateQuestion, ledger, ledgerWords, queueOrder } from "./cards";
+import { formatRelative, formatTimestamp } from "../lib/time";
+import { KIND_LABEL, cardKind, cardLine, ledger, ledgerWords, queueOrder } from "./cards";
 import { QueueCard } from "./QueueCard";
+import { relaySessionPath } from "./shellSetting";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { readState, useNeeds } from "./useRelayData";
 
@@ -40,12 +41,22 @@ function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: 
       )}
       {rows.length === 0 && <p className="rl-empty">No answered cards in the open sessions.</p>}
       {rows.map((r) => {
-        const { what, who } = ledgerWords(r);
+        const { what, who } = ledgerWords(r, titleOf);
+        const line = cardLine(r);
+        // A row withdrawn or replaced can carry no time of its own.
+        const at = r.answered_at ?? r.asked_at;
         return (
-          <article key={r.choice_id} className="rl-receipt" aria-label={gateQuestion(r).split("\n")[0]}>
-            <strong>{gateQuestion(r).split("\n")[0]}</strong>
+          <article key={r.choice_id} className="rl-receipt" aria-label={line}>
+            <strong className="rl-clamp2" title={r.command_text ?? line}>
+              {line}
+            </strong>
+            {r.command_text && !line.startsWith("Run: ") && <code title={r.command_text}>{r.command_text}</code>}
             <small>
-              {KIND_LABEL[cardKind(r)]} · {titleOf(r.session_id)} · {r.answered_at ? formatRelative(r.answered_at) : ""}
+              {KIND_LABEL[cardKind(r)]} · <Link to={relaySessionPath(r.session_id)}>{titleOf(r.session_id)}</Link> ·{" "}
+              <time dateTime={at} title={formatTimestamp(at)}>
+                {r.answered_at ? "" : "asked "}
+                {formatRelative(at)}
+              </time>
             </small>
             <span>
               {what} — {who}
@@ -67,7 +78,9 @@ export function Queue() {
   const { cards, reads } = useQueue();
   const { data: sessions } = useTauriQuery<SessionInfo[]>("list_sessions");
   const open = (sessions ?? []).filter((s) => !s.closed_at && !s.archived);
-  const titleOf = (id: string) => open.find((s) => s.id === id)?.title ?? id;
+  // A decider's session can have closed since; its id is all that is left of
+  // one the list no longer holds.
+  const titleOf = (id: string) => sessions?.find((s) => s.id === id)?.title || id;
   const [params, setParams] = useSearchParams();
   const [tab, setTab] = useState<"open" | "answered">("open");
   const [answered, setAnswered] = useState<string[]>([]);
@@ -125,7 +138,7 @@ export function Queue() {
         <button type="button" aria-pressed={tab === "answered"} onClick={() => setTab("answered")}>
           Answered
         </button>
-        <span>A and X act on a focused gate; 1–9 pick a focused question's option.</span>
+        {tab === "open" && <span>A and X act on a focused gate; 1–9 pick a focused question's option.</span>}
       </div>
       {tab === "answered" ? (
         <div className="rl-scroll rl-qscroll">
@@ -152,7 +165,7 @@ export function Queue() {
                 <small>
                   {KIND_LABEL[cardKind(c)]} · {formatRelative(c.asked_at)}
                 </small>
-                <strong>{gateQuestion(c).split("\n")[0]}</strong>
+                <strong title={cardLine(c)}>{cardLine(c)}</strong>
                 <small>{titleOf(c.session_id)}</small>
               </button>
             ))}

@@ -43,11 +43,14 @@ describe("parseRef", () => {
 });
 
 describe("a session's move", () => {
-  it("is yours for a card or an ordinary halt, named by kind", () => {
+  it("is yours for a card, named by kind, or an ordinary halt, told by its reason's first line", () => {
     const gate = sessionMember(sess("s-1", "t"), "p", { ...none, approvals: 1 }, false, NOW);
     expect(gate).toMatchObject({ move: "yours", reason: "approval waiting", cards: 1 });
-    const halt = sessionMember(sess("s-1", "t"), "p", { ...none, halt: { reason: "r", declaredBy: "hands", driver: null } }, false, NOW);
-    expect(halt).toMatchObject({ move: "yours", reason: "halted — your move", halted: true });
+    const halted = (over: object) =>
+      sessionMember(sess("s-1", "t"), "p", { ...none, halt: { reason: "**Built.** Which way next?\nmore", declaredBy: "hands", driver: null, ...over } }, false, NOW);
+    expect(halted({})).toMatchObject({ move: "yours", reason: "Built. Which way next?", halted: true });
+    expect(halted({ overdue: true }).reason).toBe("halted — your move (its wake time has passed) — Built. Which way next?");
+    expect(halted({ reason: "" }).reason).toBe("halted — your move");
   });
 
   const drv = { session_id: "d", held: false, cannot_be_woken: null };
@@ -56,10 +59,10 @@ describe("a session's move", () => {
 
   it("is its Driver's when it is halted with no card and a Driver directs or holds it", () => {
     const m = sessionMember(sess("s-1", "t"), "p", halted(drv), false, NOW);
-    expect(m).toMatchObject({ move: "parked", reason: "halted · its Driver's move", halted: true });
+    expect(m).toMatchObject({ move: "parked", reason: "halted · its Driver's move — r", halted: true });
     expect(sessionMember(sess("s-1", "t"), "p", held, false, NOW)).toMatchObject({
       move: "parked",
-      reason: "held at rest by its Driver",
+      reason: "held at rest by its Driver — r",
       halted: true,
     });
     // A Pause is said first, as for any parked session.
@@ -70,7 +73,7 @@ describe("a session's move", () => {
     const stuck = { ...drv, cannot_be_woken: "paused" };
     expect(sessionMember(sess("s-1", "t"), "p", halted(stuck), false, NOW)).toMatchObject({
       move: "yours",
-      reason: "halted — its Driver cannot be woken: paused",
+      reason: "halted — its Driver cannot be woken: paused — r",
     });
   });
 
@@ -105,6 +108,9 @@ describe("a session's move", () => {
     // The line alone: the author is a slug, which stays off the screen.
     expect(m).toMatchObject({ move: "watching", reason: "ran the suite", project: null });
     expect(sessionMember(sess("s-1", "t"), null, undefined, false, NOW).reason).toBe("nothing said yet");
+    // A bare number says what it is.
+    const bare = sessionMember(sess("s-1", "t", { last_message: "42" }), null, undefined, false, NOW);
+    expect(bare.reason).toBe("its last line: 42");
   });
 });
 

@@ -1,6 +1,7 @@
 import type { CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
 import { cn } from "../lib/cn";
+import { cardLine, type Card } from "./cards";
 import { MOVE_LABEL, refLabel, type Member, type WorkItem } from "./model";
 import { Icon } from "./Pixels";
 import { RELAY_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
@@ -15,9 +16,12 @@ const memberName = (m: Member) =>
     ? `Session${m.halted ? " · halted" : ""}`
     : `Task ${m.number}${m.held ? " · held" : ""}`;
 
-/** One work item on the Desk. `tone` is its project's colour. */
-export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; firstCard?: string }) {
+/** One work item on the Desk. `tone` is its project's colour; `firstCard` the
+ *  first card it has in the queue. */
+export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; firstCard?: Card }) {
   const navigate = useNavigate();
+  // What is needed: the card's question before the count of cards.
+  const line = firstCard ? cardLine(firstCard) : item.reason;
   // The member the item's move comes from opens first.
   const lead = item.members.find((m) => m.move === item.move) ?? item.members[0];
   return (
@@ -41,10 +45,11 @@ export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; 
         title={item.title}
         onClick={() => navigate(memberPath(lead))}
       >
-        {item.title}
+        {/* The clamp sits on this span: WebKit does not clamp a button. */}
+        <span className="rl-clamp2">{item.title}</span>
       </button>
-      <div className="rl-tileline" title={item.reason}>
-        {item.reason}
+      <div className="rl-tileline rl-clamp2" title={firstCard ? `${item.reason}: ${line}` : line}>
+        {line}
       </div>
       <div className="rl-tfoot">
         {item.members.map((m) => (
@@ -64,7 +69,7 @@ export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; 
             <button
               type="button"
               className="rl-next"
-              onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(firstCard)}`)}
+              onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(firstCard.choice_id)}`)}
             >
               Answer in the queue <Icon name="arrow" />
             </button>

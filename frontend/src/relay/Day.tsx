@@ -5,7 +5,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ActionItemView, ActionItemsPageView, LastUserActivityView, SessionInfo } from "../lib/bindings";
 import { formatTimestamp } from "../lib/time";
-import { KIND_LABEL, cardKind, gateQuestion } from "./cards";
+import { KIND_LABEL, cardKind, cardLine } from "./cards";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
 import { docPreview } from "./plainLine";
 import { RELAY_BASE, relayDocPath } from "./shellSetting";
@@ -225,7 +225,7 @@ function Drivers({ titleOf }: { titleOf: (id: string) => string | undefined }) {
                   onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(card.choice_id)}`)}
                 >
                   <small>{KIND_LABEL[cardKind(card)]}</small>
-                  {gateQuestion(card).split("\n")[0]}
+                  {cardLine(card)}
                 </button>
               ))
             )}

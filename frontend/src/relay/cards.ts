@@ -15,6 +15,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isApproval, isTrayItem } from "../components/HaltBanner";
 import type { ResolveResult, SessionTrayView } from "../lib/bindings";
+import { plainLine } from "./plainLine";
 
 export type Card = SessionTrayView;
 
@@ -78,6 +79,16 @@ export function gateQuestion(c: Pick<Card, "prompt" | "command_text">): string {
   return after ? `${question}\n${after}` : question;
 }
 
+/** What a card asks, on one line: its first line that says something, else its
+ *  kind. The host asks the same thing over every gated command, so such a card
+ *  is told by its command. */
+export function cardLine(c: Pick<Card, "prompt" | "command_text" | "kind" | "options" | "urgent_reason">): string {
+  const asked = plainLine(gateQuestion(c));
+  const command = c.command_text?.trim().split("\n", 1)[0];
+  if (command && /^Run gated command\b/.test(asked)) return `Run: ${command}`;
+  return asked || KIND_LABEL[cardKind(c)];
+}
+
 /** The reviewer's read, as the classic gate says it (`reviewLine`), from the
  *  row's structured state; `null` when there is nothing to say. */
 export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "reviewed_at" | "command_text">): string | null {
@@ -102,25 +113,37 @@ export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "revi
  *  here. */
 export const approveLocked = (c: Pick<Card, "review_state">) => c.review_state === "queued_for_review";
 
-/** How a settled row reads on the Answered ledger, and who decided it. */
-export function ledgerWords(c: Card): { what: string; who: string } {
+/** A row's recorded decider with its session by title: the backend names a
+ *  controller `<slug> of <session> (delegated controller)`. */
+export function deciderWords(by: string, titleOf: (sessionId: string) => string): string {
+  const controller = /^\S+ of (\S+) \(delegated controller\)$/.exec(by);
+  return controller ? `the Driver “${titleOf(controller[1])}”` : by;
+}
+
+/** How a settled row reads on the Answered ledger, and who decided it.
+ *  `titleOf` names a session. */
+export function ledgerWords(c: Card, titleOf: (sessionId: string) => string): { what: string; who: string } {
   switch (c.status) {
     case "answered":
       return {
         what:
           (c.picked_option ? `Answered: ${c.picked_option}` : "Answered") +
           (c.run_refusal ? ` · not run: ${c.run_refusal}` : ""),
-        who: c.decided_by ?? `Who answered is not recorded${c.decided_by_unknown ? ` (${c.decided_by_unknown})` : ""}`,
+        who: c.decided_by !== null
+          ? deciderWords(c.decided_by, titleOf)
+          : `Who answered is not recorded${c.decided_by_unknown ? ` (${c.decided_by_unknown})` : ""}`,
       };
-    case "withdrawn":
+    case "withdrawn": {
+      const why = c.picked_option?.replace(/^withdrawn\b[\s:—-]*/i, "").trim();
       // The asker, the user's Discard, the session's close and a reviewer's
       // finding all withdraw a card; the row names none of them, so neither
       // does the ledger. A queued gate's withdrawal keeps its reason in
       // `picked_option` (as `gate_status` reads it).
       return {
-        what: c.picked_option ? `Withdrawn: ${c.picked_option}` : "Withdrawn",
+        what: why ? `Withdrawn: ${why}` : "Withdrawn",
         who: "nobody answered it; who withdrew it is not recorded",
       };
+    }
     case "superseded":
       return { what: "Replaced by a newer card", who: "nobody answered it" };
     case "auto_resolved":

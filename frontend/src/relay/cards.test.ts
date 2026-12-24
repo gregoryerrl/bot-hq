@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cardKind, gateQuestion, isCard, ledger, ledgerWords, queueOrder, rejectPick, type Card } from "./cards";
+import { cardKind, cardLine, gateQuestion, isCard, ledger, ledgerWords, queueOrder, rejectPick, type Card } from "./cards";
 
 const card = (over: Partial<Card> = {}): Card => ({
   id: 1,
@@ -68,7 +68,19 @@ describe("a gate's words", () => {
   });
 });
 
+describe("a card on one line", () => {
+  it("is its question's first line without Markdown's marks, or the command under the host's own question", () => {
+    expect(cardLine(card({ prompt: "**Which one?**\n\n1. this\n2. that" }))).toBe("Which one?");
+    const gate = { kind: "approval", options: ["Approve", "Reject"], command_text: "git push\norigin x" };
+    expect(cardLine(card({ ...gate, prompt: "Run gated command in this session's repo?\n`git push\norigin x`" }))).toBe("Run: git push");
+    expect(cardLine(card({ ...gate, prompt: "Push the branch?\n`git push\norigin x`" }))).toBe("Push the branch?");
+    expect(cardLine(card({ prompt: "" }))).toBe("Question");
+  });
+});
+
 describe("the ledger", () => {
+  const words = (c: Card) => ledgerWords(c, (id) => (id === "s-x" ? "alpha driver" : id));
+
   it("lists settled cards newest first and says who decided each", () => {
     const rows = [
       card({ choice_id: "a", status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: "2026-12-21T10:00:00Z" }),
@@ -79,24 +91,27 @@ describe("the ledger", () => {
       card({ choice_id: "e", kind: "approval", options: ["Approve", "Reject"], status: "auto_running", asked_at: "2026-12-21T12:00:00Z" }),
     ];
     expect(ledger(rows).map((c) => c.choice_id)).toEqual(["b", "a", "c"]);
-    expect(ledgerWords(rows[0])).toEqual({ what: "Answered: Yes", who: "the user" });
-    expect(ledgerWords(rows[1]).who).toBe("driver of s-x (delegated controller)");
+    expect(words(rows[0])).toEqual({ what: "Answered: Yes", who: "the user" });
+    // A Driver by its session's name, its slug off the screen.
+    expect(words(rows[1]).who).toBe("the Driver “alpha driver”");
+    expect(ledgerWords(rows[1], (id) => id).who).toBe("the Driver “s-x”");
   });
 
   it("names no withdrawer the row does not record, and keeps a recorded reason", () => {
     // The asker, the user's Discard, a close and a reviewer's finding all withdraw.
-    expect(ledgerWords(card({ status: "withdrawn" }))).toEqual({
+    expect(words(card({ status: "withdrawn" }))).toEqual({
       what: "Withdrawn",
       who: "nobody answered it; who withdrew it is not recorded",
     });
-    expect(ledgerWords(card({ status: "withdrawn", picked_option: "withdrawn: blocking finding" })).what).toBe(
-      "Withdrawn: withdrawn: blocking finding",
-    );
-    expect(ledgerWords(card({ status: "withdrawn" })).what).not.toMatch(/participant|asked/);
+    const withdrawn = (why: string) => words(card({ status: "withdrawn", picked_option: why })).what;
+    expect(withdrawn("withdrawn: blocking finding")).toBe("Withdrawn: blocking finding");
+    expect(withdrawn("withdrawn")).toBe("Withdrawn");
+    expect(withdrawn("the asker took it back")).toBe("Withdrawn: the asker took it back");
+    expect(words(card({ status: "withdrawn" })).what).not.toMatch(/participant|asked/);
   });
 
   it("says what an allowed run did: refused, ran with its exit, or not known", () => {
-    const auto = (over: Partial<Card>) => ledgerWords(card({ kind: "approval", options: ["Approve", "Reject"], status: "auto_resolved", ...over }));
+    const auto = (over: Partial<Card>) => words(card({ kind: "approval", options: ["Approve", "Reject"], status: "auto_resolved", ...over }));
     expect(auto({ run_refusal: "the repository moved" }).what).toBe(
       "Allowed by a rule, refused before it ran: the repository moved",
     );
@@ -104,12 +119,12 @@ describe("the ledger", () => {
     expect(auto({}).what).toBe("Settled under an allow rule, without a card; its result is not recorded");
     expect(auto({ run_refusal: "x" }).what).not.toMatch(/^Ran/);
     expect(
-      ledgerWords(card({ status: "answered", picked_option: "Approve", decided_by: "the user", run_refusal: "outside its window" })).what,
+      words(card({ status: "answered", picked_option: "Approve", decided_by: "the user", run_refusal: "outside its window" })).what,
     ).toBe("Answered: Approve · not run: outside its window");
   });
 
   it("never reads an unrecorded decider as the user", () => {
-    const w = ledgerWords(card({ status: "answered", decided_by: null, decided_by_unknown: "actor row unreadable" }));
+    const w = words(card({ status: "answered", decided_by: null, decided_by_unknown: "actor row unreadable" }));
     expect(w.who).toBe("Who answered is not recorded (actor row unreadable)");
   });
 });

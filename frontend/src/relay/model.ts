@@ -11,7 +11,7 @@
  * open sessions that hold application control) are not Desk items: they are
  * the radio's stations.
  */
-import type { NeedsYou } from "../lib/attention";
+import { yourMoveWords, type NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
 import { askingWords, hasSession, sightWords, tasksByStatus, type TaskGroup } from "../lib/nativeTasks";
 import { haltStanding, openCards, standingWords, usersMove } from "../lib/standing";
@@ -103,16 +103,27 @@ export function sessionMember(
   // A Driver's session is a station, never a Desk item.
   const standing = haltStanding(needs, false);
   const halted = standing !== "none";
+  const words = standingWords(needs, false, now);
+  // A halt alone is told by its own reason; beside a card, the card is what is
+  // needed (the tile shows its question).
+  const asks = cards === 0 ? plainLine((needs?.halt ?? needs?.held)?.reason ?? "") : "";
   if (usersMove(needs, false)) {
-    return { ...base, cards, halted, move: "yours", reason: standingWords(needs, false, now) };
+    // "your move" is what the tile's mark says already.
+    const reason = !asks ? words : words === yourMoveWords(null) ? asks : `${words} — ${asks}`;
+    return { ...base, cards, halted, move: "yours", reason };
   }
   if (paused) return { ...base, cards, halted, move: "parked", reason: "paused" };
-  if (halted) return { ...base, cards, halted, move: "parked", reason: standingWords(needs, false, now) };
+  if (halted) return { ...base, cards, halted, move: "parked", reason: asks ? `${words} — ${asks}` : words };
   // The line alone: `last_author` is a participant slug, which rc3 D10 keeps
   // off the screen (the classic tile maps it through the roster).
-  const said = s.last_message ? plainLine(s.last_message) : "";
-  const reason = said || "nothing said yet";
-  return { ...base, cards, halted, move: "watching", reason };
+  return { ...base, cards, halted, move: "watching", reason: lastLine(s.last_message) || "nothing said yet" };
+}
+
+/** A last message as a tile's line; one with no word in it (a bare number)
+ *  is said to be just that. */
+function lastLine(text: string | null): string {
+  const line = plainLine(text ?? "");
+  return !line || /\p{L}/u.test(line) ? line : `its last line: ${line}`;
 }
 
 /** Is a task on the Desk: it has a run and is running or held. */
@@ -138,7 +149,7 @@ export function taskMember(project: string, t: TaskView): Member {
   }
   if (t.hold) return { ...base, move: "parked", reason: "held" };
   const seen = t.run ? sightWords(t.run).label : "Not known";
-  const line = t.run?.last_line ? plainLine(t.run.last_line) : "";
+  const line = lastLine(t.run?.last_line ?? null);
   if (!runIsLive(t.run)) return { ...base, move: "parked", reason: line ? `${seen} · ${line}` : seen };
   return { ...base, move: "watching", reason: line || seen };
 }

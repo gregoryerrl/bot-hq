@@ -22,7 +22,7 @@ export function Desk() {
   const desk = useDesk();
   const navigate = useNavigate();
   /** An item's first open card in queue order, if any of its sessions has one. */
-  const firstCard = (sessionIds: string[]) => desk.cards.find((c) => sessionIds.includes(c.session_id))?.choice_id;
+  const firstCard = (sessionIds: string[]) => desk.cards.find((c) => sessionIds.includes(c.session_id));
   const [filter, setFilter] = useState<DeskFilter>({ kind: "all" });
   // A project still being read is no filter yet.
   const shownProjects = [...new Set(desk.items.map((i) => i.project))].filter((p) => p !== undefined);

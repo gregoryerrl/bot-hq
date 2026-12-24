@@ -330,4 +330,22 @@ describe("the queue's reads", () => {
     expect(screen.getByText("Withdrawn — nobody answered it; who withdrew it is not recorded")).toBeInTheDocument();
     expect(screen.queryByText("still running")).toBeNull();
   });
+
+  it("gives an answered row its command, its session's link and a time, and no key hint", async () => {
+    settled = [
+      gate({ choice_id: "g", status: "answered", picked_option: "Approve", decided_by: "driver of s-1 (delegated controller)", answered_at: "2026-12-21T10:00:00Z" }),
+      card({ choice_id: "w", prompt: "Which key?", status: "withdrawn", picked_option: "withdrawn", answered_at: null }),
+    ];
+    renderQueue();
+    expect(await screen.findByText(/A and X act on a focused gate/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Answered" }));
+    const run = within(await screen.findByRole("article", { name: "Run: git push origin feature" }));
+    expect(run.getByRole("link", { name: "fix the parser #7" })).toHaveAttribute("href", "/relay/sessions/s-1");
+    expect(run.getByText("Answered: Approve — the Driver “fix the parser #7”")).toBeInTheDocument();
+    // A withdrawn row keeps no time of its own: when it was asked is said as that.
+    const gone = within(screen.getByRole("article", { name: "Which key?" }));
+    expect(gone.getByText(/^asked /)).toBeInTheDocument();
+    expect(gone.getByText(/^Withdrawn — nobody/)).toBeInTheDocument();
+    expect(screen.queryByText(/A and X act/)).toBeNull();
+  });
 });

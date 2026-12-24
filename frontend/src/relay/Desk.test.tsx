@@ -143,7 +143,8 @@ describe("the Desk", () => {
     );
     const tile = screen.getByRole("article", { name: "fix the parser #7" });
     expect(within(tile).getByText("#7")).toBeInTheDocument();
-    expect(within(tile).getByText("approval waiting")).toBeInTheDocument();
+    // What the card asks, its kind kept in the hover.
+    expect(within(tile).getByText("p")).toHaveAttribute("title", "approval waiting: p");
     await waitFor(() => expect(within(tile).getByRole("button", { name: "Task 3" })).toBeInTheDocument());
     expect(within(tile).getAllByRole("button", { name: "Session" })).toHaveLength(2);
     // The idea without a run is not on the Desk.
@@ -174,7 +175,7 @@ describe("the Desk", () => {
     halts = ["s-1", "s-2"].map((id) => ({ ...halt(id), driver: driver() }));
     renderDesk();
     expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
-    expect(screen.getByTitle("fix the parser #7 — halted · its Driver's move")).toBeInTheDocument();
+    expect(screen.getByTitle("fix the parser #7 — halted · its Driver's move — done with this part")).toBeInTheDocument();
     expect(screen.queryByText(/your move$/)).toBeNull();
   });
 
@@ -183,12 +184,14 @@ describe("the Desk", () => {
     halts = ["s-1", "s-2"].map((id) => ({ ...halt(id, "controller:s-drv/hands"), driver: driver({ held: true }) }));
     renderDesk();
     expect(await screen.findByRole("heading", { name: "Nothing waits on you" })).toBeInTheDocument();
-    expect(screen.getByTitle("fix the parser #7 — held at rest by its Driver")).toBeInTheDocument();
+    expect(screen.getByTitle("fix the parser #7 — held at rest by its Driver — done with this part")).toBeInTheDocument();
     cleanup();
     halts = [{ ...halt("s-1", "controller:s-drv/hands"), driver: driver({ held: true, cannot_be_woken: "no runtime" }) }];
     renderDesk();
     expect(await screen.findByRole("heading", { name: "1 halted" })).toBeInTheDocument();
-    expect(screen.getByText("held at rest — its Driver cannot be woken: no runtime")).toBeInTheDocument();
+    expect(
+      screen.getByText("held at rest — its Driver cannot be woken: no runtime — done with this part"),
+    ).toBeInTheDocument();
   });
 
   it("leaves a Driver at rest out of the count, and counts the halt it declared or a card", async () => {
@@ -212,7 +215,8 @@ describe("the Desk", () => {
     halts = [halt("s-1")];
     renderDesk();
     expect(await screen.findByRole("heading", { name: "1 halted" })).toBeInTheDocument();
-    expect(screen.getByText("halted — your move")).toBeInTheDocument();
+    // The tile says what the halt says; "Your move" is its mark.
+    expect(screen.getByText("done with this part")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Queue · no open card" })).toBeInTheDocument();
   });
 
