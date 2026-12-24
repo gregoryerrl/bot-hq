@@ -190,6 +190,12 @@ describe("counts and coverage", () => {
     const tasks = { ...item("a", "parked"), members: [task] };
     expect(uncovered([tasks], list.slice(1), {})).toEqual(["a"]);
     expect(uncovered([tasks, items[0]], list.slice(1), { s1: "db" })).toEqual([]);
+    // Those tasks still stand under no station, and the entry says whose they are.
+    expect(noDriver([tasks, items[0]], list.slice(1), { s1: "db" }, [])).toMatchObject({
+      line: "No Driver directs the tasks of a",
+      counts: { yours: 0, watching: 0, parked: 1 },
+    });
+    expect(noDriver([tasks], list.slice(1), {}, [])?.line).toBe("No Driver session open for a");
   });
 });
 

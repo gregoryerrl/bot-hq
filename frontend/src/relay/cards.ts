@@ -90,6 +90,16 @@ export function cardLine(c: Pick<Card, "prompt" | "command_text" | "kind" | "opt
   return asked || KIND_LABEL[cardKind(c)];
 }
 
+/** A card as a row that opens it: what it is, with how many options a question
+ *  offers, and its line, ending in "…" when the card says more. */
+export function cardRow(c: Card): { what: string; line: string } {
+  const kind = cardKind(c);
+  const offered = kind === "question" && c.options.length > 0 ? ` · ${c.options.length} options` : "";
+  const said = gateQuestion(c).split("\n").filter((l) => plainLine(l)).length;
+  const more = said > 1 || /\n\s*\S/.test(c.command_text?.trim() ?? "");
+  return { what: KIND_LABEL[kind] + offered, line: cardLine(c) + (more ? " …" : "") };
+}
+
 /** The reviewer's read, as the classic gate says it (`reviewLine`), from the
  *  row's structured state; `null` when there is nothing to say. */
 export function reviewWords(c: Pick<Card, "review_state" | "reviewed_by" | "reviewed_at" | "command_text">): string | null {

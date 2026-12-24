@@ -212,13 +212,18 @@ export function noDriver(items: WorkItem[], list: Station[], driverOf: DriverOf,
   const own = workItems(left);
   const yours = stationYours({ sessionId: NO_DRIVER, needs: undefined, cards, items: own });
   const projects = uncovered(items, list, driverOf);
+  // Tasks stand by their project: one whose sessions a Driver directs from no
+  // project of its own is not without a Driver, and its tasks still are.
+  const tasksOf = new Set(left.flatMap((m) => (m.kind === "task" && !projects.includes(m.project) ? [m.project] : [])));
   return {
     sessionId: NO_DRIVER,
     title: "what no open Driver directs",
     project: undefined,
     line: withCards(
       yours.cards.length,
-      projects.length > 0 ? `No Driver session open for ${projects.join(", ")}` : "No open Driver directs these",
+      projects.length > 0 ? `No Driver session open for ${projects.join(", ")}` : null,
+      tasksOf.size > 0 ? `No Driver directs the tasks of ${[...tasksOf].join(", ")}` : null,
+      projects.length + tasksOf.size === 0 ? "No open Driver directs these" : null,
     ),
     items: own,
     yours,

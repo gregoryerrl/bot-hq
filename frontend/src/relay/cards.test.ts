@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cardKind, cardLine, gateQuestion, isCard, ledger, ledgerWords, queueOrder, rejectPick, type Card } from "./cards";
+import { cardKind, cardLine, cardRow, gateQuestion, isCard, ledger, ledgerWords, queueOrder, rejectPick, type Card } from "./cards";
 
 const card = (over: Partial<Card> = {}): Card => ({
   id: 1,
@@ -75,6 +75,15 @@ describe("a card on one line", () => {
     expect(cardLine(card({ ...gate, prompt: "Run gated command in this session's repo?\n`git push\norigin x`" }))).toBe("Run: git push");
     expect(cardLine(card({ ...gate, prompt: "Push the branch?\n`git push\norigin x`" }))).toBe("Push the branch?");
     expect(cardLine(card({ prompt: "" }))).toBe("Question");
+  });
+
+  it("says in a row that opens it how much more there is", () => {
+    expect(cardRow(card())).toEqual({ what: "Question · 2 options", line: "Which one?" });
+    expect(cardRow(card({ options: [], prompt: "**Which one?**\n\n1. this\n2. that" }))).toEqual({ what: "Question", line: "Which one? …" });
+    const gate = { kind: "approval", options: ["Approve", "Reject"], prompt: "Push the branch?\n`git push`" };
+    expect(cardRow(card({ ...gate, command_text: "git push" }))).toEqual({ what: "Approval", line: "Push the branch?" });
+    const long = "git push\norigin x";
+    expect(cardRow(card({ ...gate, prompt: `Push it?\n\`${long}\``, command_text: long })).line).toBe("Push it? …");
   });
 });
 

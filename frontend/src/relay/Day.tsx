@@ -5,7 +5,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ActionItemView, LastUserActivityView, SessionInfo } from "../lib/bindings";
 import { formatShort } from "../lib/time";
-import { KIND_LABEL, cardKind, cardLine } from "./cards";
+import { cardRow } from "./cards";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
 import { docPreview } from "../lib/plainLine";
 import { RELAY_BASE, relayDocPath } from "./shellSetting";
@@ -215,17 +215,20 @@ function Drivers({ titleOf }: { titleOf: (id: string) => string | undefined }) {
             {cards.length === 0 ? (
               <p className="rl-empty">No open cards in its session.</p>
             ) : (
-              cards.map((card) => (
-                <button
-                  key={card.choice_id}
-                  type="button"
-                  className="rl-rcard"
-                  onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(card.choice_id)}`)}
-                >
-                  <small>{KIND_LABEL[cardKind(card)]}</small>
-                  {cardLine(card)}
-                </button>
-              ))
+              cards.map((card) => {
+                const { what, line } = cardRow(card);
+                return (
+                  <button
+                    key={card.choice_id}
+                    type="button"
+                    className="rl-rcard rl-opens"
+                    onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(card.choice_id)}`)}
+                  >
+                    <small>{what}</small>
+                    {line}
+                  </button>
+                );
+              })
             )}
           </li>
         );

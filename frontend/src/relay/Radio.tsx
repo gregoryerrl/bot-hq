@@ -11,7 +11,7 @@ import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
 import { formatShort } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
-import { KIND_LABEL, cardKind, cardLine, type Card, type Outcome } from "./cards";
+import { cardRow, type Card, type Outcome } from "./cards";
 import { MessageBox } from "./MessageBox";
 import { MOVE_LABEL, refLabel, type Member, type Move, type WorkItem } from "./model";
 import { Icon, Sprite } from "./Pixels";
@@ -407,7 +407,7 @@ function Moves({
               <Fragment key={who.id}>
                 <button
                   type="button"
-                  className="rl-rcard"
+                  className="rl-rcard rl-opens"
                   aria-expanded={who.id === openId}
                   onClick={(e) => {
                     if (e.detail > 1) return;
@@ -584,17 +584,18 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
 /** One open card on one line. The second click of a double click does nothing:
  *  by then the row has opened or closed its card. */
 function CardRow({ card, expanded, onClick }: { card: Card; expanded?: boolean; onClick: () => void }) {
+  const { what, line } = cardRow(card);
   return (
     <button
       type="button"
-      className="rl-rcard"
+      className="rl-rcard rl-opens"
       aria-expanded={expanded}
       onClick={(e) => {
         if (e.detail < 2) onClick();
       }}
     >
-      <small>{KIND_LABEL[cardKind(card)]}</small>
-      {cardLine(card)}
+      <small>{what}</small>
+      {line}
     </button>
   );
 }
