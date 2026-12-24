@@ -176,9 +176,15 @@ fn read_back(session: &str, agent: &str, group: &mut Group) {
     let until = std::time::Instant::now() + STOP_READBACK;
     let reader = std::thread::Builder::new().name("pause-readback".into()).spawn(move || loop {
         std::thread::sleep(STOP_READ_EVERY);
+        // The read itself is made without the lock: on Linux it goes through
+        // every process of the machine.
+        let Some(held) = groups().get(&key).filter(|g| g.frozen && g.stop == stop).map(Group::held) else { return };
+        let mut running = super::stop_state::running(&held);
         let mut g = groups();
         let Some(group) = g.get_mut(&key).filter(|g| g.frozen && g.stop == stop) else { return };
-        let running: Vec<u32> = group.held().into_iter().filter(|pid| !super::stop_state::reads_stopped(*pid)).collect();
+        // One that ended meanwhile, or is being ended, is owed no stop.
+        let held = group.held();
+        running.retain(|pid| held.contains(pid));
         if running.is_empty() {
             group.readback = StopReadback::Settled;
             return;

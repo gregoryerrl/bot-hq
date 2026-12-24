@@ -3,26 +3,37 @@
 //! reports success (feedback #250): only the processes' own state says that a
 //! Pause's stop took.
 
-/// Every live process of the group `pgid` reads stopped, or none is left.
-/// `false` when one runs, and when the group could not be read.
-pub(super) fn reads_stopped(pgid: u32) -> bool {
-    platform::states(pgid).is_some_and(|states| states.iter().all(|stopped| *stopped))
+/// Those of `groups` that do not read stopped: a live process of the group
+/// runs, or the group could not be read.
+pub(super) fn running(groups: &[u32]) -> Vec<u32> {
+    let states = platform::states(groups);
+    let running = |states: Option<Vec<bool>>| states.is_none_or(|states| states.contains(&false));
+    groups.iter().zip(states).filter_map(|(pgid, states)| running(states).then_some(*pgid)).collect()
 }
 
-/// Whether each live process of a group is stopped. A zombie and a process
-/// that ended during the read are left out; `None` when one cannot be read.
+/// For each group, whether each live process of it is stopped. A zombie and a
+/// process that ended during the read are left out; `None` when one cannot be
+/// read.
 #[cfg(target_os = "macos")]
 mod platform {
-    pub(super) fn states(pgid: u32) -> Option<Vec<bool>> {
-        members(pgid)?.into_iter().filter_map(state).collect()
+    pub(super) fn states(groups: &[u32]) -> Vec<Option<Vec<bool>>> {
+        groups.iter().map(|pgid| members(*pgid)?.into_iter().filter_map(state).collect()).collect()
     }
 
     fn members(pgid: u32) -> Option<Vec<i32>> {
         let mut pids = vec![0i32; 64];
         loop {
             let bytes = i32::try_from(std::mem::size_of_val(pids.as_slice())).ok()?;
-            // SAFETY: the call writes at most `bytes` into the buffer.
-            let n = unsafe { libc::proc_listpgrppids(pgid as i32, pids.as_mut_ptr().cast(), bytes) };
+            // SAFETY: errno is this thread's own; the call writes at most
+            // `bytes` into the buffer. It returns 0 both for a group with no
+            // process and for a failure, which errno tells apart.
+            let n = unsafe {
+                *libc::__error() = 0;
+                libc::proc_listpgrppids(pgid as i32, pids.as_mut_ptr().cast(), bytes)
+            };
+            if n == 0 && !matches!(std::io::Error::last_os_error().raw_os_error(), Some(0 | libc::ESRCH)) {
+                return None;
+            }
             let n = usize::try_from(n).ok()?;
             // A full buffer may have left some out.
             if n < pids.len() {
@@ -54,8 +65,16 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    pub(super) fn states(pgid: u32) -> Option<Vec<bool>> {
-        let mut states = Vec::new();
+    /// One pass over `/proc`, however many groups are asked about.
+    pub(super) fn states(groups: &[u32]) -> Vec<Option<Vec<bool>>> {
+        let processes = processes();
+        let of = |pgid: u32| processes.as_ref().map(|all| all.iter().filter(|(group, _)| *group == pgid).map(|(_, stopped)| *stopped).collect());
+        groups.iter().map(|pgid| of(*pgid)).collect()
+    }
+
+    /// Every live process: its group, and whether it is stopped.
+    fn processes() -> Option<Vec<(u32, bool)>> {
+        let mut all = Vec::new();
         for entry in std::fs::read_dir("/proc").ok()?.flatten() {
             if !entry.file_name().to_str().is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit())) {
                 continue;
@@ -63,11 +82,11 @@ mod platform {
             // One that ended since the listing has no file.
             let Ok(stat) = std::fs::read(entry.path().join("stat")) else { continue };
             let (state, group) = parse(&stat)?;
-            if group == pgid && !matches!(state, b'Z' | b'X' | b'x') {
-                states.push(matches!(state, b'T' | b't'));
+            if !matches!(state, b'Z' | b'X' | b'x') {
+                all.push((group, matches!(state, b'T' | b't')));
             }
         }
-        Some(states)
+        Some(all)
     }
 
     /// The state letter and the process group of a `/proc/<pid>/stat` line.
@@ -83,8 +102,8 @@ mod platform {
 /// No process stop (Windows), or no reader for this system: never "stopped".
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod platform {
-    pub(super) fn states(_: u32) -> Option<Vec<bool>> {
-        None
+    pub(super) fn states(groups: &[u32]) -> Vec<Option<Vec<bool>>> {
+        vec![None; groups.len()]
     }
 }
 
@@ -95,6 +114,10 @@ mod tests {
     fn signal(pid: i32, signal: i32) {
         // SAFETY: a signal to this test's own child, or to its group.
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    fn reads_stopped(pgid: u32) -> bool {
+        running(&[pgid]).is_empty()
     }
 
     /// Read until it says `want`: a signal is applied a moment after `kill`.
@@ -120,6 +143,9 @@ mod tests {
         assert!(becomes(pgid, true));
         signal(leader, libc::SIGCONT);
         assert!(becomes(pgid, false), "one of the group runs");
+        // SAFETY: getpgrp has no failure and touches nothing.
+        let own = unsafe { libc::getpgrp() } as u32;
+        assert_eq!(running(&[own, pgid]), [own, pgid], "each group is read for itself");
         signal(-leader, libc::SIGKILL);
         assert!(becomes(pgid, true), "a zombie does not run");
         child.wait().unwrap();
