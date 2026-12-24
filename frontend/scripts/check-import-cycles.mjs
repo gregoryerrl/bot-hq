@@ -2,7 +2,7 @@
 /**
  * Fail the build on a circular import between source modules.
  *
- * # Why this runs at LAUNCH rather than in the test suite
+ * # Why this is part of the BUILD rather than of the test suite
  *
  * On 2026-08-13 a cycle between `lib/participants` and `components/authorColor`
  * shipped a blank window. `tsc --noEmit` was clean, `vite build` exited 0, and
@@ -11,8 +11,10 @@
  * appears there. The bundle emitted the `RESERVED` map before the constant it
  * keys on, and the app threw `Cannot access 'Bd' before initialization` on load.
  *
- * Every check that could have caught it was green. So the check lives on the one
- * path that always runs before the user sees the app.
+ * Every check that could have caught it was green. So `npm run build` starts with
+ * this one, and CI, the dev launcher and the release script all build that way.
+ * Until 2026-12-24 only the launcher and the release script ran it, and a branch
+ * with a cycle passed CI on three platforms and failed at its install.
  *
  * # What it does and does not prove
  *
