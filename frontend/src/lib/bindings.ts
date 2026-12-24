@@ -90,6 +90,22 @@ async listControllerSessions() : Promise<Result<ControllerSessionView[], AppErro
     else return { status: "error", error: e  as any };
 }
 },
+async listStuckDrivers() : Promise<Result<StuckDriverView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_stuck_drivers") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getRestartTrouble() : Promise<Result<RestartTroubleView | null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_restart_trouble") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 /**
  * Which Driver each open session stands under in Relay's radio, where one
  * that is still open instructed it (`Storage::session_drivers_open`). A
@@ -2303,6 +2319,10 @@ setup: string;
  */
 share: string }
 /**
+ * One FOR YOU document whole, as it stood when it was read.
+ */
+export type ActionItemBodyView = { updated_at: string; body: string }
+/**
  * One FOR YOU document row, as `app_control action_items` shows it.
  */
 export type ActionItemView = { id: number; session_id: string; 
@@ -2318,10 +2338,6 @@ done: boolean;
  * The body's first line, a script's first command; at most 200 bytes.
  */
 first_line: string }
-/**
- * One FOR YOU document whole, as it stood when it was read.
- */
-export type ActionItemBodyView = { updated_at: string; body: string }
 /**
  * The row a page of FOR YOU documents ended at.
  */
@@ -3911,6 +3927,15 @@ export type RequestedView = { model: string | null; effort: string | null }
  */
 export type ResolveResult = { kind: "resolved" } | { kind: "needs_stale_confirm"; command: string; asked_at: string | null }
 /**
+ * The last restart, when it did not end with the asked build running.
+ */
+export type RestartTroubleView = { at: string; what: string; 
+/**
+ * bot-hq is short of something until a person acts; otherwise it went on
+ * as before.
+ */
+needs_you: boolean }
+/**
  * Aggregated `cl_retrieve` telemetry for the Context Library measurement card
  * (Stage 4b). Mirrors [`crate::storage::RetrievalStats`]; the ratios are the
  * "is the CL helping" signals — avg tokens/session is the tokens-per-task
@@ -4574,6 +4599,33 @@ deep: boolean;
  * The lookup still running when a meeting is resumed.
  */
 lookup: LookupView | null }
+/**
+ * What kind of reason keeps bot-hq from giving a controller a turn by itself
+ * ([`SignalingBridge::controller_stuck`]); the words beside it say the rest.
+ */
+export type Stuck = 
+/**
+ * Its runtime stopped after errors.
+ */
+"dead" | "provider_limit" | 
+/**
+ * Halted, and no countdown or watch of its own ends that.
+ */
+"no_watch" | 
+/**
+ * Not running, paused, or behind a gate or a restart: each of them has
+ * a place of its own that says so.
+ */
+"other" | 
+/**
+ * The state could not be read.
+ */
+"unread"
+/**
+ * An open Driver session bot-hq cannot give a turn by itself now, as
+ * `machine_state`'s `cannot_be_woken` lists its controllers.
+ */
+export type StuckDriverView = { session_id: string; kind: Stuck; why: string }
 /**
  * One task, whole.
  */

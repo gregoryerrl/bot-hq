@@ -21,7 +21,7 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 }
 
 use crate::tauri_cmd::{
-    claude_config, cl, day, docs, files, findings, meeting, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate, watches,
+    claude_config, cl, critical, day, docs, files, findings, meeting, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate, watches,
     tray, updates,
 };
 use tauri_specta::{collect_commands, Builder};
@@ -38,6 +38,8 @@ pub fn builder() -> Builder<tauri::Wry> {
         sessions::set_session_accepts_relay,
         // Relay slice 1: which open sessions are Drivers.
         sessions::list_controller_sessions,
+        critical::list_stuck_drivers,
+        critical::get_restart_trouble,
         // Relay R3: which Driver last instructed each open session.
         sessions::list_session_drivers,
         // rc3 D10: the roster read that replaced every brian_*/rain_* pair.
@@ -74,9 +76,9 @@ pub fn builder() -> Builder<tauri::Wry> {
         // last words and the control-events journal, read only but for the
         // user's own Done on a FOR YOU document.
         day::list_action_items,
+        day::read_action_item,
         day::set_action_item_done,
         day::get_last_user_activity,
-        day::read_action_item,
         day::list_control_events,
         watches::list_session_watches,
         // Terminal subtab (per-session PTY)

@@ -13,6 +13,8 @@ import { formatShort } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
 import { docsWords } from "../lib/standing";
 import { cardRow, type Card, type Outcome } from "./cards";
+import { CriticalStrip } from "./CriticalStrip";
+import type { CriticalStep } from "./critical";
 import { StationDocs } from "./ForYouDocs";
 import { MessageBox } from "./MessageBox";
 import { MOVE_LABEL, refLabel, type Member, type Move, type WorkItem } from "./model";
@@ -34,7 +36,7 @@ import {
   type Undriven,
 } from "./stations";
 import { memberPath } from "./Tile";
-import { readState, useDesk, useSessionProjects, useStationDocs, type StationDocsRead } from "./useRelayData";
+import { readState, useCritical, useDesk, useSessionProjects, useStationDocs, type StationDocsRead } from "./useRelayData";
 import { When } from "./When";
 
 type Pane = "chat" | "standing" | "cards" | "docs" | "log" | "watches" | "control";
@@ -62,6 +64,7 @@ const projectName = (p: string | null | undefined) =>
  */
 export function Radio() {
   const desk = useDesk();
+  const critical = useCritical(desk);
   const docs = useStationDocs();
   const { projectOf, reads: projectReads } = useSessionProjects(desk.controllers.map((c) => c.session_id));
   const activity = useActivityStore((s) => s.bySession);
@@ -139,8 +142,15 @@ export function Radio() {
     setCardId(null);
   }, [location.key, location.search]);
 
+  const go = (step: CriticalStep) => {
+    if (step.kind === "driver") return tune(step.id, "chat");
+    picked.current = step.id;
+    setWanted(step.id);
+  };
   return (
     <>
+      {/* Before the Desk's reads answered there is no session to name. */}
+      {desk.reads.state === "ready" && <CriticalStrip {...critical} onGo={go} />}
       <div className="rl-standing" aria-label="Standing lines">
         <h2 className="rl-radiotitle">
           <Icon name="signal" /> Driver radio

@@ -17,14 +17,19 @@ import type {
   NativeProjectView,
   OpenSessionHalt,
   ProjectView,
+  RestartTroubleView,
   SessionDriverView,
   SessionInfo,
   SessionPause,
   SessionProjectInfo,
   SessionTrayView,
+  StuckDriverView,
 } from "../lib/bindings";
 import { useActivityStore } from "../stores/activity";
+import { useHealthStore } from "../stores/health";
+import type { SessionRuntime } from "../stores/runtime";
 import { queueOrder, type Card } from "./cards";
+import { criticalRows, type CriticalRow } from "./critical";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
 import { pauseWords } from "./pauseWords";
 import type { DriverOf } from "./stations";
@@ -66,6 +71,55 @@ export function useNeeds() {
       ["the tray", tray],
       ["the halts", haltRead],
     ] as [string, Q][],
+  };
+}
+
+/** How often Relay re-reads the runtime snapshot besides on every live
+ *  activity or health event: a runtime that stops, or an event that was
+ *  missed, sends nothing else. */
+export const RUNTIME_REFRESH_MS = 15_000;
+
+/** The runtime snapshot, the one source of what a runtime does; a live
+ *  activity, Pause or health event only says when to re-read it (EYES,
+ *  ae9a49bb). */
+export function useRuntimes() {
+  const read = useTauriQuery<SessionRuntime[]>("get_session_runtime", {}, { refetchInterval: RUNTIME_REFRESH_MS });
+  const activity = useActivityStore((s) => s.bySession);
+  const pauseDetail = useActivityStore((s) => s.pauseDetailBySession);
+  const health = useHealthStore((s) => s.bySession);
+  const attention = useHealthStore((s) => s.attentionBySession);
+  const { refetch } = read;
+  useEffect(() => {
+    void refetch();
+  }, [activity, pauseDetail, health, attention, refetch]);
+  return read;
+}
+
+/** What is critical (`critical.ts`), and which of its reads gave no answer:
+ *  while one did not, an empty list does not mean that nothing is. */
+export function useCritical(desk: Desk): { rows: CriticalRow[]; unread: string[] } {
+  const runtimes = useRuntimes();
+  const stuck = useTauriQuery<StuckDriverView[]>("list_stuck_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
+  const restart = useTauriQuery<RestartTroubleView | null>("get_restart_trouble", {});
+  const now = useNow(30_000);
+  const reads: [string, Q][] = [
+    ["the runtimes", runtimes],
+    ["which Driver can go on", stuck],
+    ["the last restart", restart],
+  ];
+  return {
+    rows: criticalRows({
+      sessions: desk.sessions,
+      cards: desk.cards,
+      runtime: runtimes.data ?? [],
+      drivers: new Set(desk.controllers.map((c) => c.session_id)),
+      stuck: stuck.data ?? [],
+      needs: desk.needs,
+      driverOf: desk.driverOf,
+      restart: restart.data ?? null,
+      now,
+    }),
+    unread: reads.filter(([, r]) => r.isError).map(([name]) => name),
   };
 }
 

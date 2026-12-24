@@ -27,6 +27,15 @@ pub const ANSWERED_KIND: &str = "decision_resolved";
 /// a controller's turn (feedback #144).
 pub const DEFAULT_HEALTH_WAKE_DETAIL: &str = "dead";
 
+/// The detail journaled instead when a restart's stop ended the runtime: it
+/// did not fail. A default watch wakes for it all the same, because the
+/// session is left with no runtime.
+pub const ENDED_BY_RESTART: &str = "dead:restart";
+
+/// What a `journal_restart` row says besides when a planned restart started
+/// this process (`restart_status` has its record).
+pub const PLANNED_RESTART: &str = " by a planned restart";
+
 /// Does an event of `kind` with `detail` match a watch that names NO kinds?
 /// The attention kinds, with `health` narrowed to [`DEFAULT_HEALTH_WAKE_DETAIL`].
 /// A watch that names `health` explicitly is matched by kind alone (every
@@ -35,7 +44,7 @@ pub fn default_kind_matches(kind: &str, detail: Option<&str>) -> bool {
     if !ATTENTION_KINDS.contains(&kind) {
         return false;
     }
-    kind != "health" || detail == Some(DEFAULT_HEALTH_WAKE_DETAIL)
+    kind != "health" || detail.is_some_and(|d| d == DEFAULT_HEALTH_WAKE_DETAIL || d == ENDED_BY_RESTART)
 }
 /// Every kind the journal writes that a watch may name.
 pub const WATCHABLE_KINDS: &[&str] = &[

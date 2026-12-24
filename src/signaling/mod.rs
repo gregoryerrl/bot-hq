@@ -28,6 +28,7 @@ mod bridge;
 pub(crate) const MCP_TOOL_TIMEOUT_SECS: u64 = 660;
 pub(crate) use bridge::control_claim::{ControlClaim, StartedRuntime};
 pub use bridge::control_hold::{HaltDriver, HoldRequest};
+pub use bridge::control_watches::Stuck;
 pub(crate) use bridge::control_hold::HoldSet;
 pub(crate) use bridge::is_archive_slug;
 #[cfg(all(unix, test))]

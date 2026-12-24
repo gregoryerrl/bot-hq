@@ -627,6 +627,18 @@
 .relay .rl-foryou { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 .relay .rl-foryou .rl-arow { flex: 1; min-width: 0; flex-direction: column; align-items: stretch; gap: 3px; text-align: left; cursor: pointer; }
 .relay .rl-foryou .rl-arow.rl-opens { padding-right: 34px; }
+/* What is critical, over the stations and in one line on the Desk. */
+.relay .rl-critical { flex: none; max-height: 30%; overflow-y: auto; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.relay .rl-critical.rl-counted { border-left: 3px solid var(--bad); }
+.relay .rl-critical h3 { margin: 0 0 6px; font: 700 12px var(--mono); color: var(--mute); }
+.relay .rl-critical.rl-counted h3, .relay .rl-critline b { color: var(--bad); }
+.relay .rl-critical ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.relay .rl-critical li { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12.5px; }
+.relay .rl-critical li span { min-width: 0; overflow-wrap: anywhere; }
+.relay .rl-critical li a, .relay .rl-critical li button { flex: none; font-size: 12px; }
+.relay .rl-critical li a { color: var(--info); }
+.relay .rl-critical .rl-named { color: var(--mute); }
+.relay .rl-critline { margin: 14px 0 0; font-size: 13px; overflow-wrap: anywhere; }
 /* A document opened in place, and the word that it changed since. */
 .relay .rl-foryou .rl-doc { flex: 1; min-width: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 9px; overflow-wrap: anywhere; }
 .relay .rl-foryou .rl-doc > :first-child { margin-top: 0; }

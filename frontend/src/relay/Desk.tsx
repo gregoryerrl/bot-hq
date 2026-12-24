@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { cardsWords, docsWords } from "../lib/standing";
+import { CriticalLine } from "./CriticalStrip";
 import { filterItems, type DeskFilter } from "./model";
 import { projectTones } from "./pixelArt";
 import { RELAY_BASE } from "./shellSetting";
 import { Icon } from "./Pixels";
 import { Tile } from "./Tile";
-import { useDesk, useOpenDocs } from "./useRelayData";
+import { useCritical, useDesk, useOpenDocs } from "./useRelayData";
 import { Vista } from "./Vista";
 
 const same = (a: DeskFilter, b: DeskFilter) =>
@@ -15,6 +16,7 @@ const same = (a: DeskFilter, b: DeskFilter) =>
 /** The Desk: the vista, and the work items under it. */
 export function Desk() {
   const desk = useDesk();
+  const critical = useCritical(desk);
   const docs = useOpenDocs();
   const navigate = useNavigate();
   /** An item's first open card in queue order, if any of its sessions has one. */
@@ -49,6 +51,7 @@ export function Desk() {
       </Vista>
       {desk.reads.state === "ready" ? (
         <>
+          <CriticalLine rows={critical.rows} />
           <div className="rl-deskbar">
             <h2>Work items</h2>
             {filters.map(([f, label]) => (

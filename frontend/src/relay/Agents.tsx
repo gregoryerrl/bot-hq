@@ -1,12 +1,8 @@
-import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, TaskView } from "../lib/bindings";
 import { sightWords } from "../lib/nativeTasks";
 import { waitingOf, waitingWords } from "../lib/standing";
-import { useActivityStore } from "../stores/activity";
-import { useHealthStore } from "../stores/health";
-import type { SessionRuntime } from "../stores/runtime";
 import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
 import { queueOrder } from "./cards";
 import { Fold } from "./Fold";
@@ -21,13 +17,9 @@ import {
   useControllers,
   useNativeBoards,
   useNeeds,
+  useRuntimes,
   useSessionProjects,
 } from "./useRelayData";
-
-/** How often Relay re-reads the runtime snapshot besides on every live
- *  activity or health event: a runtime that stops, or an event that was
- *  missed, sends nothing else. */
-export const RUNTIME_REFRESH_MS = 15_000;
 
 const sessionPath = relaySessionPath;
 const taskPath = (project: string, task: TaskView) => relayTaskPath(project, task.id);
@@ -79,16 +71,7 @@ function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {
  */
 export function Agents() {
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
-  const runtimeRead = useTauriQuery<SessionRuntime[]>("get_session_runtime", {}, { refetchInterval: RUNTIME_REFRESH_MS });
-  // The snapshot is the one source of state; a live activity, Pause or
-  // health event only says when to re-read it (EYES, ae9a49bb).
-  const activity = useActivityStore((s) => s.bySession);
-  const pauseDetail = useActivityStore((s) => s.pauseDetailBySession);
-  const health = useHealthStore((s) => s.bySession);
-  const refetchRuntime = runtimeRead.refetch;
-  useEffect(() => {
-    void refetchRuntime();
-  }, [activity, pauseDetail, health, refetchRuntime]);
+  const runtimeRead = useRuntimes();
   const needs = useNeeds();
   const { controllers, read: controllerRead } = useControllers();
   const native = useNativeBoards();

@@ -30,6 +30,7 @@
 
 pub mod claude_config;
 pub mod cl;
+pub mod critical;
 pub mod day;
 pub mod watches;
 pub mod docs;

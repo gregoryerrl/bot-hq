@@ -56,6 +56,10 @@ describe("rowWords", () => {
     expect(words("health", { detail: "stalled" })).toMatchObject({ what: "silent, possibly stuck", routine: true });
     expect(words("health", { detail: "running" }).routine).toBe(true);
     expect(words("health", { detail: "dead" })).toMatchObject({ what: "stopped after errors", routine: false });
+    // The rows a restart leaves: its stop ends every runtime, then the start.
+    expect(words("health", { detail: "dead:restart" })).toMatchObject({ what: "stopped for the restart", routine: true });
+    expect(words("journal_restart", { detail: "journal restarted by a planned restart; events before …" }).what).toBe("bot-hq restarted, as planned");
+    expect(words("journal_restart", { detail: "journal restarted; events before …" }).what).toBe("bot-hq started");
     expect(words("paused_usage", { detail: "2026-12-21T11:00:00Z (arrival)" })).toEqual({ what: "usage while paused", text: null, routine: false });
   });
 

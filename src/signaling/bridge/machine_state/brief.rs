@@ -198,6 +198,15 @@ mod tests {
         assert_eq!(why().await.as_deref(), Some("provider limit until 2200-01-01T00:00:00Z"));
         r.storage.declare_session_halt("c", "hands", &limit).await.unwrap();
         assert_eq!(why().await.as_deref(), Some("provider limit, and bot-hq no longer resumes it"));
+        // What Relay reads of the same, a line a Driver session.
+        use crate::signaling::bridge::control_watches::Stuck;
+        assert_eq!(
+            r.bridge.stuck_drivers(&r.storage).await.unwrap(),
+            [
+                ("c".to_string(), Stuck::ProviderLimit, "provider limit, and bot-hq no longer resumes it".to_string()),
+                ("d".to_string(), Stuck::Other, "no runtime".to_string()),
+            ]
+        );
         assert!(r.bridge.control_watch_remove(&r.storage, &r.actor, "w").await.unwrap());
         r.storage.declare_temporary_session_halt_stamped("c", "hands", "a build", "2200-01-01T00:00:00Z").await.unwrap();
         assert_eq!(why().await, None, "its own countdown wakes it");

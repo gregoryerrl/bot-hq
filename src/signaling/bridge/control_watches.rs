@@ -68,6 +68,23 @@ const REARM_PAGE: usize = 500;
 /// periodic retry fires it after the gap.
 pub const WAKE_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// What kind of reason keeps bot-hq from giving a controller a turn by itself
+/// ([`SignalingBridge::controller_stuck`]); the words beside it say the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum Stuck {
+    /// Its runtime stopped after errors.
+    Dead,
+    ProviderLimit,
+    /// Halted, and no countdown or watch of its own ends that.
+    NoWatch,
+    /// Not running, paused, or behind a gate or a restart: each of them has
+    /// a place of its own that says so.
+    Other,
+    /// The state could not be read.
+    Unread,
+}
+
 /// Whether a failed grant check is a CONFIRMED loss of control (the watch is
 /// dropped) rather than a read that failed (nothing decided).
 pub(crate) fn confirmed_loss(text: &str) -> bool {
@@ -855,9 +872,14 @@ impl SignalingBridge {
     /// its halt's own countdown or a watch of its will give it one, and while
     /// it stands idle with no halt, where any message does.
     pub(crate) async fn controller_cannot_be_woken(&self, storage: &Storage, session_id: &str, slug: &str) -> Option<String> {
+        self.controller_stuck(storage, session_id, slug).await.map(|(_, why)| why)
+    }
+
+    /// The same, with the kind of reason beside its words.
+    pub(crate) async fn controller_stuck(&self, storage: &Storage, session_id: &str, slug: &str) -> Option<(Stuck, String)> {
         let admission = self.session_admission(storage, session_id, None).await;
         if admission != Err("no ring") && self.current_agent_health(session_id, slug).as_deref() == Some("dead") {
-            return Some("its runtime is dead".into());
+            return Some((Stuck::Dead, "its runtime is dead".into()));
         }
         let wake_at = || async {
             storage.session_halt_snapshot(session_id).await.ok().flatten().and_then(|h| h.wake_at)
@@ -867,21 +889,25 @@ impl SignalingBridge {
             // A condition watch of its starts it when the condition ends.
             Err("no ring") => match self.conditions_start_it(storage, session_id, slug).await {
                 Ok(true) => None,
-                Ok(false) => Some("no runtime".into()),
-                Err(_) => Some("no runtime; its watches could not be read".into()),
+                Ok(false) => Some((Stuck::Other, "no runtime".into())),
+                Err(_) => Some((Stuck::Other, "no runtime; its watches could not be read".into())),
             },
             Err("paused") => {
                 let tracker = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade)?;
                 // Neither latch: a turn being cut, over in a moment.
-                (tracker.is_paused() || tracker.is_work_held()).then(|| if tracker.is_paused() { "paused" } else { "held by a meeting" }.into())
+                (tracker.is_paused() || tracker.is_work_held())
+                    .then(|| (Stuck::Other, if tracker.is_paused() { "paused" } else { "held by a meeting" }.into()))
             }
-            Err("gate pending") => Some("a gate waits for the user".into()),
-            Err("provider limit") => Some(match wake_at().await {
-                Some(at) => format!("provider limit until {at}"),
-                None => "provider limit, and bot-hq no longer resumes it".into(),
-            }),
-            Err("restart halt") => Some("its halt waits for a restart".into()),
-            Err(unread) => Some(format!("unknown: {unread}")),
+            Err("gate pending") => Some((Stuck::Other, "a gate waits for the user".into())),
+            Err("provider limit") => Some((
+                Stuck::ProviderLimit,
+                match wake_at().await {
+                    Some(at) => format!("provider limit until {at}"),
+                    None => "provider limit, and bot-hq no longer resumes it".into(),
+                },
+            )),
+            Err("restart halt") => Some((Stuck::Other, "its halt waits for a restart".into())),
+            Err(unread) => Some((Stuck::Unread, format!("unknown: {unread}"))),
             Ok(_) if wake_at().await.is_some() => None,
             Ok(_) => {
                 let watches = async {
@@ -890,8 +916,8 @@ impl SignalingBridge {
                 };
                 match watches.await {
                     Ok(watches) if watches.iter().any(|w| w.wake) => None,
-                    Ok(_) => Some("halted, with no watch to wake it".into()),
-                    Err(_) => Some("unknown: watch read failed".into()),
+                    Ok(_) => Some((Stuck::NoWatch, "halted, with no watch to wake it".into())),
+                    Err(_) => Some((Stuck::Unread, "unknown: watch read failed".into())),
                 }
             }
         }
@@ -1141,6 +1167,7 @@ mod tests {
             e
         };
         assert!(watch_matches(&default, &health(Some("dead")), &controllers), "a dead runtime wakes by default");
+        assert!(watch_matches(&default, &health(Some(crate::storage::ENDED_BY_RESTART)), &controllers), "so does one a restart ended");
         assert!(!watch_matches(&default, &health(Some("stalled")), &controllers), "a stall is transient");
         assert!(!watch_matches(&default, &health(Some("running")), &controllers));
         assert!(!watch_matches(&default, &health(Some("retrying")), &controllers), "the supervisor is handling it");

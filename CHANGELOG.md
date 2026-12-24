@@ -11,6 +11,10 @@ and in `docs/rebuild-archive/`.
 
 **Relay: cards are answered at the Driver's station.** A row in the radio's Cards pane opens the whole card under it, with the exact command, the reviewer's read and the same buttons and keys as in the Queue; a card on the Desk opens there too. An open card and what you typed on it stay while a new session is read, a card takes the keyboard only when you pick it, and the second click of a double click decides nothing. A last station, "No Driver", holds the sessions and tasks no open Driver directs, while there are any.
 
+**Relay names what is critical first.** At the top of the Driver radio, and in one line on the Desk, stand the things that stop work until you act: an approval marked urgent, a participant that stopped after errors, a Driver at its provider's limit or with nothing to wake it while a session under it waits, and a restart that left bot-hq short of something. Each has the way to it. A silent runtime, an idle session that asked for nothing and a failed restart that changed nothing are named below, not counted. When a read behind the list gives no answer, that is said.
+
+**The journal no longer shows a restart as a row of failures.** An install's restart ends every runtime, and each of them read "stopped after errors". They now read "stopped for the restart", folded into one line, and the start after it "bot-hq restarted, as planned".
+
 **Relay: the documents for you are read at the Driver's station.** While a session under it has one open, a station shows "Docs" with their number, apart from "Yours", and lists them in a pane of their own. A row there or on Day opens the document in place, and Done stands beside it. When a document is written again while you read it, that is said and your text stays until you ask for the new one.
 
 **A Driver can tell you what it would pick on a card.** `app_control note` puts a Driver's read beside another session's card: what it would pick and why, in at most 600 characters. You see it on the card in both interfaces, as text. It answers nothing and releases nothing, and the session that asked never sees it.

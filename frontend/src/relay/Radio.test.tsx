@@ -86,6 +86,9 @@ const forYouDoc = (id: number, session_id: string, slug: string) => ({
 });
 let forYou: ReturnType<typeof forYouDoc>[];
 let forYouFail: boolean;
+/** The Drivers bot-hq cannot give a turn. */
+let stuck: unknown[];
+let stuckFail: boolean;
 let dirty = 0;
 let watches: unknown[] = [];
 let watchesFail = false;
@@ -131,6 +134,8 @@ beforeEach(() => {
   docs = [];
   forYou = [];
   forYouFail = false;
+  stuck = [];
+  stuckFail = false;
   dirty = 0;
   watches = [];
   watchesFail = false;
@@ -202,6 +207,9 @@ beforeEach(() => {
               { id: 2, slug: "eyes", role_display_name: "EYES", model_display_name: "Model B", turn_position: 1, participation_mode: "active", enabled: true, color: null, label: null },
             ]
           : [];
+      case "list_stuck_drivers":
+        if (stuckFail) throw { kind: "DbError", message: "unreadable" };
+        return stuck;
       case "list_action_items":
         if (forYouFail) throw { kind: "DbError", message: "unreadable" };
         return { items: forYou.filter((d) => !d.done), next: null, open_count: 0, done_count: 0 };
@@ -843,6 +851,38 @@ describe("the Driver radio", () => {
     fireEvent.click(within(radio().getByRole("region", { name: "No Driver" })).getByRole("button", { name: "Docs 1" }));
     expect(await radio().findByRole("button", { name: /^a-note/ })).toBeInTheDocument();
     expect(radio().queryByRole("button", { name: /^deploy-command/ })).toBeNull();
+  });
+
+  it("names what is critical first, there and on the Desk, each with the way to it", async () => {
+    pending = [{ ...tray("s-1", "approval", "Stop the job?"), urgent_reason: "it overruns" }];
+    stuck = [{ session_id: "s-drv", kind: "provider_limit", why: "provider limit until later" }];
+    runtime = [{ session_id: "s-b", activity: "idle", slot0_busy: false, slot1_busy: false, busy_slots: [], pause_detail: null, slot0_health: "dead", slot1_health: null, attention: null }];
+    renderRelay();
+    const strip = within(await radio().findByRole("region", { name: "Critical" }));
+    expect(await strip.findByRole("heading", { name: "3 critical" })).toBeInTheDocument();
+    expect(strip.getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "alpha driver: provider limit until laterWrite to it",
+      "fix the parser #7: urgent approval: it overrunsOpen the card",
+      "beta chore: a participant stopped after errorsOpen the session",
+    ]);
+    expect(strip.getByRole("link", { name: "Open the session" })).toHaveAttribute("href", "/relay/sessions/s-b");
+    expect(within(screen.getByRole("main")).getByRole("status")).toHaveTextContent("3 critical — alpha driver: provider limit until later");
+    fireEvent.click(strip.getByRole("button", { name: "Open the card" }));
+    expect(await radio().findByRole("region", { name: /approval from/i })).toBeInTheDocument();
+    fireEvent.click(strip.getByRole("button", { name: "Write to it" }));
+    expect(radio().getByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("draws nothing critical while nothing is, and says when a read behind it gave no answer", async () => {
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    await waitFor(() => expect(calls("list_stuck_drivers").length).toBeGreaterThan(0));
+    expect(radio().queryByRole("region", { name: "Critical" })).toBeNull();
+    cleanup();
+    stuckFail = true;
+    renderRelay();
+    const strip = await radio().findByRole("region", { name: "Critical" }, { timeout: 4000 });
+    expect(strip).toHaveTextContent("No answer from which Driver can go on: something critical may be missing here.");
   });
 
   it("draws no Docs where there are none, and says when they could not be read", async () => {

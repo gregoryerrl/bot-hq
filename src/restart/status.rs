@@ -327,6 +327,43 @@ fn recent(r: &Record) -> Value {
     }
 }
 
+/// How the last restart ended, where it did not end with the asked build
+/// running and that says something to the user.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Trouble {
+    /// When the outcome was recorded.
+    pub at: String,
+    /// In words: the outcome, never a path or a tool's output.
+    pub what: String,
+    /// bot-hq itself is short of something until a person acts. Otherwise it
+    /// went on as before and the requester has been told.
+    pub needs_you: bool,
+}
+
+/// The newest restart's [`Trouble`]; `None` when it went well, was cancelled,
+/// gave up waiting, still runs, or when there was none.
+pub(crate) fn last_trouble(local: &Path) -> Result<Option<Trouble>> {
+    let Some(record) = records(local)?.into_iter().next() else { return Ok(None) };
+    let steps = record.milestones()?;
+    let Some(end) = outcome(&steps) else { return Ok(None) };
+    let (needs_you, what) = match end.step.as_str() {
+        "window-passed" | "candidate-serving-unsupervised" | "cancelled" | "gave-up" => return Ok(None),
+        "build-failed" => (false, "its build failed, and bot-hq went on with the build it ran".to_owned()),
+        "candidate-refused" => {
+            (false, "the new build did not pass its checks, and bot-hq went on with the build it ran".to_owned())
+        }
+        "old-window-passed" | "old-ready-late" => {
+            (false, "the new build did not start well, and the build before it runs again".to_owned())
+        }
+        "old-degraded" => (true, "the build before it runs again, but without its planner: no planner task works".to_owned()),
+        "schemas-unexpected" => (true, "the new build runs, but its databases are not at the versions it declared".to_owned()),
+        "db-kept-for-decision" => (true, "the databases were kept as the new build left them, for you to decide".to_owned()),
+        "restore-failed" => (true, "putting the databases back failed".to_owned()),
+        step => (false, format!("it ended at the step “{step}”")),
+    };
+    Ok(Some(Trouble { at: end.at.clone(), what, needs_you }))
+}
+
 pub(crate) fn report(local: &Path, id: Option<&str>, before: Option<usize>) -> Result<Value> {
     let history = if id.is_none() {
         records(local)?
@@ -616,6 +653,32 @@ mod tests {
         unchanged(&record);
     }
 
+    /// Only the newest restart counts; one that went well, was given up or
+    /// still runs is no trouble, and the words carry nothing of the detail.
+    #[test]
+    fn the_last_restart_is_trouble_only_when_it_did_not_end_as_asked() {
+        let local = tempfile::tempdir().unwrap();
+        assert_eq!(last_trouble(local.path()).unwrap(), None);
+        let said = |steps: &[&str]| {
+            let local = tempfile::tempdir().unwrap();
+            let owner = Owner::take(local.path()).unwrap();
+            let record = owner.schedule(&crate::restart::record::tests::request()).unwrap();
+            for step in steps {
+                record.mark(step, "/a/path, and more").unwrap();
+            }
+            last_trouble(local.path()).unwrap().map(|t| {
+                assert!(!t.what.contains("/a/path"), "{t:?}");
+                t.needs_you
+            })
+        };
+        assert_eq!(said(&["waiting"]), None);
+        assert_eq!(said(&["window-passed"]), None);
+        assert_eq!(said(&["gave-up"]), None);
+        assert_eq!(said(&["build-failed"]), Some(false));
+        assert_eq!(said(&["window-passed", "crashed-after-window"]), Some(false));
+        assert_eq!(said(&["schemas-unexpected"]), Some(true));
+    }
+
     #[test]
     fn an_orphan_is_left_alone_while_a_legacy_installer_owns_the_installation() {
         let local = tempfile::tempdir().unwrap();
@@ -674,6 +737,8 @@ mod tests {
         assert_eq!(latest["alarm"]["state"], "sent");
         assert_eq!(latest["wake"][0]["state"], "owed");
         assert_eq!(latest["recent"][0]["restart_id"], record.id);
+        let trouble = last_trouble(local.path()).unwrap().unwrap();
+        assert!(!trouble.needs_you && trouble.what.contains("the build before it runs again"), "{trouble:?}");
         assert!(serde_json::to_vec(&latest).unwrap().len() < 49152);
         let previous = report(
             local.path(),

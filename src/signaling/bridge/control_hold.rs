@@ -4,6 +4,7 @@
 //! ring, and its row is written here. The checks on the session and the write
 //! are one transaction under the claim, so nothing said between them is lost.
 use super::control_claim::ControlClaim;
+use super::control_watches::Stuck;
 use super::*;
 use crate::storage::{hold_owner, DirectedBy, HaltSnapshot};
 use anyhow::{ensure, Context};
@@ -195,11 +196,30 @@ impl SignalingBridge {
 
     /// A Driver session can be woken while one of its controllers can.
     async fn driver_cannot_be_woken(&self, storage: &Storage, controllers: &[(String, String)], driver: &str) -> Option<String> {
-        let mut why = "its session is closed or holds no controller".to_string();
+        self.driver_stuck(storage, controllers, driver).await.map(|(_, why)| why)
+    }
+
+    async fn driver_stuck(&self, storage: &Storage, controllers: &[(String, String)], driver: &str) -> Option<(Stuck, String)> {
+        let mut stuck = (Stuck::Other, "its session is closed or holds no controller".to_string());
         for (session, slug) in controllers.iter().filter(|(s, _)| s == driver) {
-            why = self.controller_cannot_be_woken(storage, session, slug).await?;
+            stuck = self.controller_stuck(storage, session, slug).await?;
         }
-        Some(why)
+        Some(stuck)
+    }
+
+    /// Every open Driver session bot-hq cannot give a turn by itself now, with
+    /// the reason: `(session, kind, words)`. Read only.
+    pub(crate) async fn stuck_drivers(&self, storage: &Storage) -> anyhow::Result<Vec<(String, Stuck, String)>> {
+        let controllers = storage.controller_participants_open().await?;
+        let mut sessions: Vec<&String> = controllers.iter().map(|(s, _)| s).collect();
+        sessions.dedup();
+        let mut out = Vec::new();
+        for session in sessions {
+            if let Some((kind, why)) = self.driver_stuck(storage, &controllers, session).await {
+                out.push((session.clone(), kind, why));
+            }
+        }
+        Ok(out)
     }
 
     /// Whether a controller holds the session. Unreadable reads as not held.

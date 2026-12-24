@@ -929,7 +929,11 @@ the Driver's prose, sending with `broadcast_message`; a worker's halt that is
 the user's is answered under its row with the same box; while a turn runs the
 words, or a question's answer, are staged with `stage_user_response` instead,
 added to what the slot holds (one message, one answer a card) and never while
-the session's own composer keeps an unsent draft; since slice 2 also its `driver-log` document, and a Control pane that
+the session's own composer keeps an unsent draft; over the stations, what is
+critical (`relay/critical.ts`, from the tray, `get_session_runtime`,
+`list_stuck_drivers` — the reasons of `cannot_be_woken` with their kind — and
+`get_restart_trouble`, the newest restart record's outcome in words), whose
+number the Desk repeats in one line; since slice 2 also its `driver-log` document, and a Control pane that
 pauses with `cancel_session_turn`, resumes with `resume_session` and closes
 with the classic Close's probe, confirmation and `close_session`, beside each
 Driver participant's context meter and handoff document), an Agents page
@@ -1424,9 +1428,12 @@ progresses, `truncated` says rows between the cursor and the oldest retained row
 were swept (7 days / 50,000 rows), `markers` lists the journal's own
 `journal_restart`/`journal_gap` rows among the scanned ones whatever the filters
 (a filtered page must not consume the only loss evidence), and it moves no
-cursor and delivers nothing. Durability is the broadcast's — it fires after the
+cursor and delivers nothing. A runtime a restart's stop ends is journaled as
+`health` `dead:restart`, not `dead` (the restart barrier parks the deals before
+the stop); a default watch wakes for either. Durability is the broadcast's — it fires after the
 source row exists, so a crash between the two loses the event — hence the task
-writes a `journal_restart` row when it starts and reconciles the two durable
+writes a `journal_restart` row when it starts (it says so when a restart's
+supervisor launched the process) and reconciles the two durable
 attention states into the journal: EVERY pending decision and standing halt of
 every open session, deduped by a stable identity (`ref_id` = the choice id, or
 the halt's `halt_id` — a UUID the declaration mints into the slot (0112) and the

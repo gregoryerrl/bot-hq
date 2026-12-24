@@ -102,10 +102,10 @@ impl ControlEventJournal {
             .insert_control_event(&NewControlEvent {
                 session_id: JOURNAL_SESSION.into(),
                 kind: "journal_restart".into(),
-                detail: Some(
-                    "journal restarted; events before this row may be missing; pending decisions and standing halts not yet journaled are re-listed below"
-                        .into(),
-                ),
+                detail: Some(format!(
+                    "journal restarted{}; events before this row may be missing; pending decisions and standing halts not yet journaled are re-listed below",
+                    if crate::restart::started_by_restart() { crate::storage::PLANNED_RESTART } else { "" }
+                )),
                 ..Default::default()
             })
             .await;
@@ -315,7 +315,14 @@ impl ControlEventJournal {
                 session_id: session_id.clone(),
                 kind: "health".into(),
                 agent: Some(agent.clone()),
-                detail: Some(health.clone()),
+                detail: Some(match health.as_str() {
+                    // Nothing is dealt any more: a restart's stop is ending
+                    // the runtimes, and none of them failed.
+                    "dead" if self.bridge.upgrade().is_some_and(|b| b.restart_barrier.deals_parked()) => {
+                        crate::storage::ENDED_BY_RESTART.into()
+                    }
+                    health => health.into(),
+                }),
                 ..Default::default()
             },
             SignalingEvent::SessionActivity { session_id, state, pause_detail, .. } => {
@@ -1147,6 +1154,24 @@ mod tests {
         journal.record(&SignalingEvent::ParticipantChanged { session_id: "t".into(), agent: "eyes".into(), context_reset: true }).await;
         journal.record(&SignalingEvent::MessagePersisted { session_id: Arc::from("t"), message_id: text }).await;
         assert_eq!(rows(&storage).await.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(), ["halt_declared", "participant_changed", "message"]);
+    }
+
+    /// A restart's stop ends every runtime: its rows say so, and a runtime
+    /// that dies at any other time still reads `dead`, also once a restart
+    /// that did not stop the app has given the deals back.
+    #[tokio::test]
+    async fn a_runtime_a_restart_ends_is_not_journaled_as_one_that_failed() {
+        let (bridge, storage, journal) = fixture().await;
+        let dead = || SignalingEvent::AgentHealth { session_id: "t".into(), agent: "hands".into(), health: "dead".into() };
+        journal.record(&dead()).await;
+        assert!(bridge.restart_barrier.try_close("r-one").unwrap());
+        bridge.restart_barrier.park_deals("r-one").unwrap();
+        journal.record(&dead()).await;
+        journal.record(&SignalingEvent::AgentHealth { session_id: "t".into(), agent: "hands".into(), health: "stalled".into() }).await;
+        assert!(bridge.restart_barrier.open("r-one"));
+        journal.record(&dead()).await;
+        let said: Vec<_> = rows(&storage).await.into_iter().filter(|r| r.kind == "health").filter_map(|r| r.detail).collect();
+        assert_eq!(said, ["dead", crate::storage::ENDED_BY_RESTART, "stalled", "dead"]);
     }
 
     /// The start of the task: a restart marker, then every pending decision

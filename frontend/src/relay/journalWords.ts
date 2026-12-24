@@ -138,6 +138,8 @@ export function rowWords(
     }
     case "health":
       if (detail === "running") return said("running again", null, true);
+      // `storage::ENDED_BY_RESTART`: bot-hq's own stop, no failure.
+      if (detail === "dead:restart") return said("stopped for the restart", null, true);
       // Silent and running again are one pair, folded together: either alone
       // would read as a trouble that never ended.
       return said(HEALTH_WORDS[detail as keyof typeof HEALTH_WORDS] ?? `${kindWords(e.kind)}: ${detail}`, null, detail === "stalled");
@@ -155,7 +157,11 @@ export function rowWords(
       return said(kindWords(e.kind), [asked ? `Asked: ${asked}` : "", answer].filter(Boolean).join("\n") || null);
     }
     case "journal_restart":
-      return said(kindWords(e.kind), "What happened just before may be missing here.");
+      return said(
+        // `storage::PLANNED_RESTART`
+        detail.startsWith("journal restarted by a planned restart") ? "bot-hq restarted, as planned" : kindWords(e.kind),
+        "What happened just before may be missing here.",
+      );
     case "journal_gap": {
       const n = /^\d+/.exec(detail)?.[0];
       return n ? said(kindWords(e.kind), `${n} event${n === "1" ? " was" : "s were"} not recorded.`) : said(kindWords(e.kind), detail || null);
