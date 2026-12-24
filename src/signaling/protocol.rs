@@ -932,7 +932,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     },
                     "budget_tokens": {
                         "type": "integer",
-                        "description": "Optional soft cap on total body tokens returned (~chars/4 estimate). Defaults to 3000. The top atom is always returned even if it alone exceeds the budget."
+                        "description": "Soft cap on the tokens returned, headings included (~chars/4). Defaults to 3000. The top atom is always returned even if it alone exceeds the budget."
                     }
                 },
                 "required": ["project", "query"]

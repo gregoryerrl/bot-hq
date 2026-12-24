@@ -1401,7 +1401,8 @@ kinds `decision_pending`, `halt_declared`, `gate_urgent`, `health`,
 `session_closed`, `paused_usage`, `provider_limit`; `message`/`activity` wake
 only when named), `wake`, a
 `cursor` moved only by the explicit per-watch `ack` (forward, clamped to the
-journal's end; a read never acknowledges; a retry of `watch` keeps it), and a
+journal's end; a read never acknowledges; a retry of `watch` keeps it, and one that
+changes nothing answers `unchanged` with where the watch stands), and a
 `pending_since` armed once with the first unacknowledged match. The journal
 task hands every row it writes to the wake engine; a wake is
 `fire_temporary_halt`'s discipline, not a `Summon` (a summons queues behind a
@@ -3215,8 +3216,8 @@ the source of truth; SQLite carries two DERIVED, disposable layers on top:
   ~≤200-token *atoms* (oversized sections sub-split at bullet/paragraph
   boundaries, code fences kept whole — `util::split_into_atoms`).
   `cl_retrieve` runs ranked BM25 retrieval over them and returns atom
-  BODIES inline under a token budget (convention/decision kinds win
-  ties), replacing the "search → eyeball → Read the whole 38K-token
+  BODIES inline under a token budget that counts each heading and staleness
+  line too (`response::render_atoms`; convention/decision kinds win ties), replacing the "search → eyeball → Read the whole 38K-token
   file" loop. Atoms that cite repo paths carry a `code_hash` of the
   cited source (`bridge/cl_refs.rs`, stamped at rescan); retrieval
   recomputes it and prefixes `⚠ possibly stale` when the code has

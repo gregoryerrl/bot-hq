@@ -31,6 +31,8 @@ and in `docs/rebuild-archive/`.
 
 **Sessions that work on bot-hq can read its feedback queue.** Agents file what gets in their way with `file_feedback`, and nothing could show them the queue. `read_feedback` lists the open rows, newest first, or shows one row whole. It works only in a session on the bot-hq project and changes nothing.
 
+**Some of bot-hq's answers to agents are shorter.** Repeating a `watch` that changes nothing is answered in one line. `cl_retrieve` keeps to the size asked for with its headings counted; before, it could return well over half as much again. The advice to reorganize a long focus.md comes once per session, not with every edit.
+
 **A restart can wait until a message was read.** `app_control restart` takes `after_delivered`, up to eight request ids of the caller's own messages. The restart then also waits until the participants each message calls have been given it, within `max_wait_secs`, and says which are still unread when it gives up. It releases no halt: a halted target still has to be resumed.
 
 **A restart's dry run names what it waits for and what it would cut.** `app_control restart` with `dry_run: true` gave numbers only. It now names each session that holds the restart back and why, each participant with commands still running outside a turn (which the stop would end), and the caller's own messages that nobody they call has read yet, with what each waits behind and whether it needs a `resume`. The last two do not hold the restart back. A scheduled restart writes the same into its record while it waits.

@@ -682,8 +682,14 @@ impl SignalingBridge {
         if file_path == "focus.md" {
             if let Some(root) = self.cl_project_root(&project).await {
                 let library = self.library_root();
-                if let Some(status) = focus_status(&root.join("focus.md"), library.as_deref()) {
+                if let Some((status, due)) = focus_status(&root.join("focus.md"), library.as_deref()) {
                     msg.push_str(&status);
+                    // The advice once per session and file: it counts as given
+                    // when a reply carried it, not at the first write.
+                    if due && self.session_close_gate.lock().await.entry(session_id.clone()).or_default().focus_advised.insert(project.clone()) {
+                        msg.push_str(&format!(" — ⚠ {}", crate::core::session::focus_reorganize_advice()));
+                    }
+                    msg.push('.');
                 }
             }
         }
@@ -894,15 +900,14 @@ fn status_flip_warning(old_body: &str, new_body: &str) -> Option<String> {
 
 /// The focus.md status a write reply ends with (feedback #92): size, line-start
 /// `SUPERSEDES:` count, appends since the file's last replace (read off the
-/// library's own snapshot subjects, which name the kind of write), and the
-/// reorganize advice once the spawn-time thresholds are crossed — the same
-/// thresholds, so the two surfaces never disagree. `None` when the file is
-/// unreadable.
-pub(super) fn focus_status(path: &Path, library_root: Option<&Path>) -> Option<String> {
+/// library's own snapshot subjects, which name the kind of write), and whether
+/// the reorganize advice is due — by the spawn-time thresholds, so the two
+/// surfaces never disagree. `None` when the file is unreadable.
+fn focus_status(path: &Path, library_root: Option<&Path>) -> Option<(String, bool)> {
     let body = std::fs::read_to_string(path).ok()?;
     let supersedes = body.lines().filter(|l| l.starts_with("SUPERSEDES:")).count();
     let appends = library_root.map(|lib| appends_since_last_replace(lib, path)).unwrap_or(0);
-    let mut out = format!(
+    let status = format!(
         "\nfocus.md is now {:.1} KB with {} line-start `SUPERSEDES:` entr{} and {} append{} since its last replace",
         body.len() as f64 / 1024.0,
         supersedes,
@@ -910,13 +915,9 @@ pub(super) fn focus_status(path: &Path, library_root: Option<&Path>) -> Option<S
         appends,
         if appends == 1 { "" } else { "s" },
     );
-    if body.len() > crate::core::session::FOCUS_ADVISORY_BYTES
-        || supersedes >= crate::core::session::FOCUS_SUPERSEDES_ADVISORY
-    {
-        out.push_str(&format!(" — ⚠ {}", crate::core::session::focus_reorganize_advice()));
-    }
-    out.push('.');
-    Some(out)
+    let due = body.len() > crate::core::session::FOCUS_ADVISORY_BYTES
+        || supersedes >= crate::core::session::FOCUS_SUPERSEDES_ADVISORY;
+    Some((status, due))
 }
 
 /// How many `append` snapshots of `target` the library holds since its last
@@ -3447,7 +3448,8 @@ mod tests {
     /// past the same thresholds; other files get no such line.
     #[tokio::test]
     async fn a_focus_write_reports_size_markers_and_appends_since_the_last_fold() {
-        let (bridge, _storage, _tmp) = bridge_with_data_dir().await;
+        let (bridge, storage, _tmp) = bridge_with_data_dir().await;
+        storage.create_session("s2", "another", None).await.unwrap();
         let reply = put(&bridge, "s1", "focus.md", "# FOCUS\n\n## Scope: a\n\nTruth one.\n", false).await.unwrap();
         assert!(reply.contains("focus.md is now 0.0 KB with 0 line-start `SUPERSEDES:` entries and 0 appends since its last replace."), "{reply}");
         assert!(!reply.contains("⚠ schedule"), "{reply}");
@@ -3461,12 +3463,21 @@ mod tests {
         let reply = put(&bridge, "s1", "focus.md", "SUPERSEDES: truth 3\nSUPERSEDES: truth 4\nfolded later\n", true).await.unwrap();
         assert!(reply.contains("5 line-start `SUPERSEDES:` entries and 4 appends"), "{reply}");
         assert!(reply.contains(&format!("⚠ {}", crate::core::session::focus_reorganize_advice())), "{reply}");
+        // Once per session: the next write there says the numbers alone.
+        let status = |reply: &str| reply[reply.find("\nfocus.md is now").unwrap()..].len();
+        let later = put(&bridge, "s1", "focus.md", "one more\n", true).await.unwrap();
+        assert!(later.ends_with("5 line-start `SUPERSEDES:` entries and 5 appends since its last replace."), "{later}");
+        assert!(status(&reply) > 260 && status(&later) < 110, "{} and {} bytes", status(&reply), status(&later));
         // A replace resets the append count; another file says nothing of this.
         let folded = "# FOCUS\n\n## Scope: a\n\nEvery truth folded, stated at enough length to clear the shrink guard: one, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve.\n";
         let reply = put(&bridge, "s1", "focus.md", folded, false).await.unwrap();
         assert!(reply.contains("0 line-start `SUPERSEDES:` entries and 0 appends since its last replace."), "{reply}");
         let other = put(&bridge, "s1", "notes.md", "a note\n", false).await.unwrap();
         assert!(!other.contains("since its last replace"), "{other}");
+        // Due again: this session had the advice, another has not.
+        let due = "SUPERSEDES: again\n".repeat(5);
+        assert!(!put(&bridge, "s1", "focus.md", &due, true).await.unwrap().contains("⚠ schedule"));
+        assert!(put(&bridge, "s2", "focus.md", "one more\n", true).await.unwrap().contains("⚠ schedule"));
     }
 
     /// Feedback #86: the reply says which lines the write changed, from its

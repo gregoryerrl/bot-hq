@@ -138,6 +138,12 @@ pub fn watch_covers_session(watch: &ControlWatch, session: &str, controller_sess
     }
 }
 
+/// Where a watch stands, in one line.
+fn standing(watch: &ControlWatch) -> Value {
+    let pending = watch.pending_since.map(|event| json!({"event": event, "kind": watch.pending_kind}));
+    json!({"request_id": watch.request_id, "cursor": watch.cursor, "pending": pending})
+}
+
 /// Whether an upsert left a watch's filters as they were — the same targets
 /// and kinds as sets (order and repeats aside), whatever `wake` became.
 fn same_filters(a: &ControlWatch, b: &ControlWatch) -> bool {
@@ -976,11 +982,23 @@ impl SignalingBridge {
         let mut stand = Vec::new();
         for (id, up_to) in &marks {
             let watch = self.control_watch_ack(storage, actor, id, *up_to).await?;
-            let removed = watch.ended_event.is_some_and(|ended| watch.cursor >= ended);
-            let pending = watch.pending_since.map(|event| json!({"event": event, "kind": watch.pending_kind}));
-            stand.push(json!({"request_id": watch.request_id, "cursor": watch.cursor, "removed": removed, "pending": pending}));
+            let mut line = standing(&watch);
+            line["removed"] = json!(watch.ended_event.is_some_and(|ended| watch.cursor >= ended));
+            stand.push(line);
         }
         Ok(json!({"status": "acknowledged", "watches": stand}))
+    }
+
+    /// What `app_control watch` answers: the watch with `note`, or one line
+    /// when the call named the watch as it already was (`before`).
+    pub(super) fn watch_reply(before: Option<&ControlWatch>, watch: &ControlWatch, note: &str) -> Value {
+        let asked = |w: &ControlWatch| (w.wake, w.condition.clone(), w.every_secs, w.deadline.clone());
+        if before.is_some_and(|b| same_filters(b, watch) && asked(b) == asked(watch)) {
+            let mut line = standing(watch);
+            line["status"] = json!("unchanged");
+            return line;
+        }
+        json!({"status": "watching", "watch": watch, "note": note})
     }
 
     /// One watch's explicit, monotonic acknowledgement.

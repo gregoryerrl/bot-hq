@@ -409,19 +409,21 @@ impl SignalingBridge {
                 Err(e) => Err(e),
                 Ok(()) if sessions.is_some() || kinds.is_some() => Err(anyhow::anyhow!("a condition watch takes no sessions or kinds: it wakes on its own condition's end")),
                 Ok(()) => {
+                    let before = storage.control_watch(actor.participant_id, &request_id).await.ok().flatten();
                     self.control_condition_watch_upsert(&storage, &actor, &request_id, condition, deadline, every_secs, wake.unwrap_or(true), claim.as_ref(), Some(audit))
                         .await
-                        .map(|watch| json!({"status": "watching", "watch": watch,
-                            "note": "The host checks the condition every every_secs until the deadline and ends the watch with ONE event under condition:<request_id>: condition_met, condition_expired (the deadline passed without it) or condition_failed (three probe errors in a row). With wake (the default here) that event wakes you as any watch does; ack it with ack {request_id, up_to: <its id>}, which also removes the watch. next_check_at says when the host looks next."}))
+                        .map(|watch| Self::watch_reply(before.as_ref(), &watch, "The host checks the condition every every_secs until the deadline and ends the watch with ONE event under condition:<request_id>: condition_met, condition_expired (the deadline passed without it) or condition_failed (three probe errors in a row). With wake (the default here) that event wakes you as any watch does; ack it with ack {request_id, up_to: <its id>}, which also removes the watch. next_check_at says when the host looks next."))
                 }
             },
             AppControlRequest::Watch { request_id, sessions, kinds, wake, deadline, every_secs, condition: None } => match claim.as_ref().unwrap().check(self) {
                 Err(e) => Err(e),
                 Ok(()) if deadline.is_some() || every_secs.is_some() => Err(anyhow::anyhow!("deadline and every_secs belong to a condition watch; name a condition, or omit them")),
-                Ok(()) => self.control_watch_upsert(&storage, &actor, &request_id, sessions, kinds, wake.unwrap_or(false)).await.map(|watch| {
-                    json!({"status":"watching", "watch": watch,
-                        "note":"cursor is the last acknowledged journal id; pending_since the first unacknowledged matching event, recorded with or without wake (the wake, if asked, fires once for it when you are idle, unpaused, ungated and still granted); a retry or a wake change keeps it and its receipts, a filter change re-derives it; ack {request_id, up_to} moves the cursor forward and re-arms. sessions omitted = every other session without a controller; kinds omitted = decision_pending, halt_declared, gate_urgent, session_closed, and health only when a runtime is dead (name health in kinds to receive every transition: running, stalled, retrying, dead)."})
-                }),
+                Ok(()) => {
+                    let before = storage.control_watch(actor.participant_id, &request_id).await.ok().flatten();
+                    self.control_watch_upsert(&storage, &actor, &request_id, sessions, kinds, wake.unwrap_or(false))
+                        .await
+                        .map(|watch| Self::watch_reply(before.as_ref(), &watch, "cursor is the last acknowledged journal id; pending_since the first unacknowledged matching event, recorded with or without wake (the wake, if asked, fires once for it when you are idle, unpaused, ungated and still granted); a retry or a wake change keeps it and its receipts, a filter change re-derives it; ack {request_id, up_to} moves the cursor forward and re-arms. sessions omitted = every other session without a controller; kinds omitted = decision_pending, halt_declared, gate_urgent, session_closed, paused_usage, provider_limit, decision_resolved for another's answer in a session you hold, and health only when a runtime is dead (name health in kinds to receive every transition: running, stalled, retrying, dead)."))
+                }
             },
             AppControlRequest::Ack { request_id, up_to, marks } => match claim.as_ref().unwrap().check(self) {
                 Err(e) => Err(e),

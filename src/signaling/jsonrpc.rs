@@ -6,7 +6,7 @@
 use crate::policy::{ViolationKind, ViolationOutcome};
 use crate::signaling::bridge::{ApprovalContext, SignalingBridge};
 use crate::signaling::protocol::*;
-use crate::signaling::response::{internal_err_no_prefix, result_json};
+use crate::signaling::response::{internal_err_no_prefix, render_atoms, result_json};
 use crate::signaling::tool_args::{
     arg_feedback_id, arg_opt_str, arg_required_str, arg_required_str_array,
 };
@@ -2160,10 +2160,11 @@ async fn call_tool(
             // like eod.md must be reachable from a project-scoped query —
             // agents were inventing their own eod.md in repos when the real
             // one couldn't rank in.
-            let atoms = bridge
+            let mut atoms = bridge
                 .cl_retrieve(&project, &query, paths.as_deref(), budget, true)
                 .await
                 .map_err(internal_err_no_prefix)?;
+            let rendered = render_atoms(&mut atoms, &project, budget);
             // Stage-4b measurement: log this retrieval (best-effort; never fails
             // the call). `caller` carries the session/agent context here.
             bridge
@@ -2188,36 +2189,7 @@ async fn call_tool(
                      cl_index_search.)"
                 )
             } else {
-                let mut out = String::new();
-                for atom in &atoms {
-                    // Two flag flavors (issues.md #23): code-drift (repo-backed,
-                    // hash mismatch) vs age (repo-less fallback) — worded
-                    // differently so the reader knows whether drift was DETECTED
-                    // or the claim is merely old and unverifiable.
-                    let flag = if atom.stale {
-                        match atom.stale_age_days {
-                            Some(d) => format!(
-                                "⚠ possibly stale (no repo to verify against; last updated {d}d ago) — date-check before trusting.\n"
-                            ),
-                            None => "⚠ possibly stale (cited code changed since indexed) — verify against the source.\n".to_string(),
-                        }
-                    } else {
-                        String::new()
-                    };
-                    // Cross-scope rows announce their origin so `[_globals]
-                    // eod.md` can't be mistaken for a project file (display
-                    // only — nothing parses rendered headings).
-                    let scope = if atom.project_id != project {
-                        format!("[{}] ", atom.project_id)
-                    } else {
-                        String::new()
-                    };
-                    out.push_str(&format!(
-                        "## {}{} > {}\n{}{}\n\n",
-                        scope, atom.file_path, atom.heading_path, flag, atom.body
-                    ));
-                }
-                out.trim_end().to_string()
+                rendered
             };
             Ok(ToolCallResult::text(text))
         }
@@ -3080,6 +3052,11 @@ mod tests {
         assert_eq!(again["result"]["watch"]["id"], watch["id"]);
         assert_eq!(again["result"]["watch"]["cursor"], start);
         assert_eq!(again["result"]["watch"]["kinds"], json!(["decision_pending", "health"]));
+        // The same call again changes nothing and says so in one line.
+        let same = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"watch","request_id":"w1","sessions":["target"],"kinds":["health","decision_pending"],"wake":false})).await.unwrap());
+        assert_eq!(same["result"], json!({"status": "unchanged", "request_id": "w1", "cursor": start, "pending": null}));
+        let sizes = [&again, &same].map(|reply| reply["result"].to_string().len());
+        assert!(sizes[0] > 1200 && sizes[1] < 100, "{sizes:?} bytes: what a retry answered, and answers");
         // Events arrive; a read pages them and acknowledges nothing.
         journal.record(&SignalingEvent::AgentHealth { session_id: "target".into(), agent: "hands".into(), health: "running".into() }).await;
         journal.record(&SignalingEvent::AgentHealth { session_id: "target".into(), agent: "eyes".into(), health: "stalled".into() }).await;
@@ -3092,6 +3069,8 @@ mod tests {
         // Ack: forward only, clamped; backwards is a no-op.
         let acked = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"ack","request_id":"w1","up_to":next})).await.unwrap());
         assert_eq!(acked["result"], json!({"status": "acknowledged", "watches": [{"request_id": "w1", "cursor": next, "removed": false, "pending": null}]}));
+        let sizes = [&listed["result"]["watches"][0], &acked["result"]["watches"][0]].map(|w| w.to_string().len());
+        assert!(sizes[0] > 500 && sizes[1] < 100, "{sizes:?} bytes: the watch an ack used to answer with, and the line it answers with now");
         let acked = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"ack","request_id":"w1","up_to":0})).await.unwrap());
         assert_eq!(acked["result"]["watches"][0]["cursor"], next);
         let acked = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"ack","request_id":"w1","up_to":1_000_000})).await.unwrap());

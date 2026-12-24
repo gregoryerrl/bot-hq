@@ -573,6 +573,8 @@ struct CloseGateState {
     /// `(project, file_path)` of every CL file this session wrote — the sweep
     /// does not report WORD terms in them (feedback #38).
     written: Vec<(String, String)>,
+    /// The projects whose focus.md reorganize advice a reply already gave.
+    focus_advised: std::collections::HashSet<String>,
     /// The library's HEAD when the session registered: at close, the files
     /// deleted or renamed since then seed the sweep with their names
     /// (feedback #38 — a renamed `eod.md` left 14 files citing it).
