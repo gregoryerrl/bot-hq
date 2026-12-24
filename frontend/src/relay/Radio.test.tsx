@@ -568,6 +568,27 @@ describe("the Driver radio", () => {
     expect(router.state.location.pathname).toBe("/relay");
   });
 
+  it("shows a Driver's halt in its chat as its closing words, and keeps them above the answer", async () => {
+    const said = () => [...radio().getByLabelText("Chat with this Driver").querySelectorAll(".rl-bubble")].map((e) => e.textContent);
+    messages = [{ ...msg(9, "driver", "text", "Reading the plan."), created_at: "2026-12-21T09:55:00Z" }];
+    halts = [{ session_id: "s-drv", declared_by: "driver", reason: "Two ways: **A** or B. Which?", declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: false, driver: null }];
+    renderRelay();
+    expect(await radio().findByText(/halted — your move ·/)).toBeInTheDocument();
+    expect(said()).toEqual(["Reading the plan.", "Two ways: A or B. Which?"]);
+    // The user answers: the halt ends, and what was answered stays readable.
+    halts = [];
+    words = [{ message_id: 12, created_at: "2026-12-21T10:03:00Z", text: "A." }];
+    act(() => fire("session:halt_cleared", { session_id: "s-drv" }));
+    act(() => fire("session:resync", {}));
+    await waitFor(() => expect(said()).toEqual(["Reading the plan.", "Two ways: A or B. Which?", "A."]));
+    expect(radio().queryByText(/your move ·/)).toBeNull();
+    // Its ring stops by itself: that asks nothing, and says nothing here.
+    halts = [{ session_id: "s-drv", declared_by: "system", reason: "Everyone passed.", declared_at: "2026-12-21T10:05:00Z", wake_at: null, at_rest: true, driver: null }];
+    act(() => fire("session:awaiting_user", { session_id: "s-drv" }));
+    await radio().findByText(/^This Driver is at rest/);
+    expect(said()).toHaveLength(3);
+  });
+
   it("re-reads the chat when the Driver's session posts", async () => {
     renderRelay();
     await radio().findByLabelText("Chat with this Driver");

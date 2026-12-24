@@ -323,3 +323,11 @@ export function chatRows(
     .sort((a, b) => a.id - b.id);
   return { rows, cut: wordsCut || messagesCut };
 }
+
+/** Where in the chat a halt was declared: how many of its rows came before.
+ *  A Driver's closing words are its halt's reason, which is no channel row. */
+export function haltPlace(rows: ChatRow[], halt: Pick<OpenSessionHalt, "declared_at">): number {
+  const at = parseUtcMs(halt.declared_at);
+  const later = rows.findIndex((r) => parseUtcMs(r.at) > at);
+  return later < 0 ? rows.length : later;
+}

@@ -1,13 +1,14 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
-import type { AgentMessage, UserWordsView } from "../lib/bindings";
+import type { AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindings";
 import { cn } from "../lib/cn";
+import { haltAuthor } from "../lib/heldBy";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { MessageBox } from "./MessageBox";
 import { RelayMarkdown } from "./RelayMarkdown";
 import { relaySessionPath } from "./shellSetting";
-import { chatRows, type Station } from "./stations";
+import { chatRows, haltPlace, type ChatRow, type Station } from "./stations";
 import { readState, useBatchRefresh } from "./useRelayData";
 import { When } from "./When";
 
@@ -21,7 +22,7 @@ const AT_END_PX = 80;
 
 /**
  * The tuned Driver's chat: the user's own recorded words and the Driver's
- * prose, over the box that sends or stages one message ({@link MessageBox}).
+ * prose, its halt's reason among them as its closing words, over the box that sends or stages one message ({@link MessageBox}).
  * What sending does to a Driver that is halted, paused or at rest is said
  * beside the field, before the click.
  */
@@ -46,12 +47,28 @@ export function RadioChat({ station }: { station: Station }) {
     ["the session's messages", messages],
   ]);
   const chat = reads.state === "ready" ? chatRows(words.data ?? [], CHAT_WORDS, messages.data ?? [], CHAT_MESSAGES, station.slugs) : null;
+  // The halt that stands, or the last one that stood while the chat was open:
+  // its words stay above the user's answer to them. The backend keeps one halt
+  // a session, so an earlier one is gone.
+  const lastHalt = useRef<OpenSessionHalt | null>(null);
+  if (station.halt && !station.halt.at_rest) lastHalt.current = station.halt;
+  const halt = lastHalt.current;
+  const haltAt = halt && chat ? haltPlace(chat.rows, halt) : 0;
+  const said = (rows: ChatRow[]) =>
+    rows.map((r) => (
+      <div key={r.id} className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
+        <small>
+          <b>{r.slug === null ? "You" : authorLabel(r.slug, labels)}</b> · <When at={r.at} age />
+        </small>
+        <RelayMarkdown text={r.text} className="rl-bubble" />
+      </div>
+    ));
   // The chat opens at its newest line and follows new ones, as the classic
   // chat does, until the user scrolls up to read; back at the end, it follows
   // again. The box under it shrinks the pane as it grows, so it re-places it too.
   const pane = useRef<HTMLDivElement>(null);
   const atEnd = useRef(true);
-  const newest = chat?.rows[chat.rows.length - 1]?.id;
+  const newest = `${chat?.rows[chat.rows.length - 1]?.id} ${halt?.declared_at}`;
   const follow = useCallback(() => {
     const el = pane.current;
     if (el && atEnd.current) el.scrollTop = el.scrollHeight;
@@ -85,15 +102,20 @@ export function RadioChat({ station }: { station: Station }) {
             No answer from {reads.what.join(", ")}: the chat is not shown. <Link to={sessionPath}>Open the session</Link>
           </p>
         )}
-        {chat && chat.rows.length === 0 && <p className="rl-empty">Nothing said between you and this Driver yet.</p>}
-        {chat?.rows.map((r) => (
-          <div key={r.id} className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
+        {chat && chat.rows.length === 0 && !halt && (
+          <p className="rl-empty">Nothing said between you and this Driver yet.</p>
+        )}
+        {chat && said(chat.rows.slice(0, haltAt))}
+        {chat && halt && (
+          <div className="rl-msg rl-theirs">
             <small>
-              <b>{r.slug === null ? "You" : authorLabel(r.slug, labels)}</b> · <When at={r.at} age />
+              <b>{haltAuthor(halt.declared_by, (by) => authorLabel(by, labels)) || "This Driver's session"}</b>{" "}
+              {halt === station.halt ? station.haltWords : "halted"} · <When at={halt.declared_at} age />
             </small>
-            <RelayMarkdown text={r.text} className="rl-bubble" />
+            <RelayMarkdown text={halt.reason} className="rl-bubble" />
           </div>
-        ))}
+        )}
+        {chat && said(chat.rows.slice(haltAt))}
       </div>
       <MessageBox
         sessionId={sessionId}
