@@ -21,6 +21,8 @@ and in `docs/rebuild-archive/`.
 
 **An agent can rewrite its own document after a restart of bot-hq.** What each agent had read whole was forgotten at every restart, so its next rewrite was refused and the document read again first. It is kept now until the session closes. A document that you or another agent changed since is still protected.
 
+**A controller's replies carry the time.** Each reply of `app_control` says when bot-hq answered, so a Driver dates what it read instead of guessing.
+
 **Relay: cards are answered at the Driver's station.** A row in the radio's Cards pane opens the whole card under it, with the exact command, the reviewer's read and the same buttons and keys as in the Queue; a card on the Desk opens there too. An open card and what you typed on it stay while a new session is read, a card takes the keyboard only when you pick it, and the second click of a double click decides nothing. A last station, "No Driver", holds the sessions and tasks no open Driver directs, while there are any.
 
 **Relay names what is critical first.** One line at the top of the Driver radio and on the Desk says how many things stop work until you act, and the first of them: an approval marked urgent, a participant that stopped after errors, a Driver at its provider's limit or with nothing to wake it while a session waits for it, and a restart that left bot-hq short of something. In the radio a click opens the whole list, each with the way to it. The line is always there, so nothing under it moves. A silent runtime, an idle session that asked for nothing and a failed restart that changed nothing are named, not counted. When a read behind the list gives no answer, that is said.

@@ -1241,7 +1241,8 @@ and last observed call sizes.
 Each observation carries `source`, `checked_at`, `observed_at`, `status`,
 `reason` and `value`. An unavailable source carries a reason and a null value.
 Lists carry exact omission counts. The result fits the existing 48,000-byte
-read budget and the complete reply fits 48 KiB. The read projects metadata
+read budget and the complete reply fits 48 KiB. Every `app_control` reply
+carries `now`, the host's time, beside its `audit_id`. The read projects metadata
 only. Native observations go through the admitted planner's public board.
 A run's sight and observation time describe the planner's last look. Its
 `model` holds what its start asked for and, once its session has answered,

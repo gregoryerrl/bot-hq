@@ -486,7 +486,9 @@ impl SignalingBridge {
             read => self.control_read(&storage, read, &actor, proof).await,
         }
         .and_then(|value| {
-            let reply = json!({"audit_id": audit, "actor": actor, "result": value});
+            // `now`: every reply carries the host's time, so an agent dates
+            // what it read instead of guessing.
+            let reply = json!({"audit_id": audit, "now": crate::storage::now_utc(), "actor": actor, "result": value});
             anyhow::ensure!(
                 serde_json::to_vec(&reply)?.len() <= 49_152,
                 "control reply exceeds 48 KiB; use narrower pages or document chunks"
