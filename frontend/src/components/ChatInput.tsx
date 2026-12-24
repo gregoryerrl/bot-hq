@@ -13,7 +13,7 @@ import {
   type AgentBusy,
   type SessionActivity,
 } from "../stores/activity";
-import { useChatStore } from "../stores/chat";
+import { CHAT_PAGE, useChatStore } from "../stores/chat";
 import { uriListToPaths } from "../lib/filePaste";
 import { runningTool } from "../lib/runningTool";
 import {
@@ -1049,15 +1049,11 @@ function WorkerLine({
   const workers = Object.entries(busy ?? {})
     .filter(([, isBusy]) => isBusy)
     .map(([slug]) => slug);
-  // Feedback #44/#45: a long turn read as a stopped session. When each
-  // participant went busy (first seen here), re-rendered every 15 s, and its
-  // tool calls since then — counted from the chat, no extra payload.
-  const since = useRef<Record<string, number>>({});
+  // Feedback #44/#45: a long turn read as a stopped session. Its age counts
+  // from the moment the turn was handed out, which the backend says, and is
+  // re-rendered every 15 s.
+  const started = useActivityStore((s) => (sessionId ? s.startedBySession[sessionId] : undefined));
   const now = Date.now();
-  for (const slug of Object.keys(since.current)) {
-    if (!workers.includes(slug)) delete since.current[slug];
-  }
-  for (const slug of workers) since.current[slug] ??= now;
   const [, setTick] = useState(0);
   useEffect(() => {
     if (workers.length === 0) return;
@@ -1065,27 +1061,16 @@ function WorkerLine({
     return () => clearInterval(t);
   }, [workers.length]);
   const messages = useChatStore((s) => (sessionId ? s.messages[sessionId] : undefined));
-  // The turn as the CHAT records it (EYES 172d8082): the participant's
-  // unbroken run of rows at the end of the chat — passive notices do not
-  // break it, while a restarting host prompt does — so a remount or reload shows the
-  // real age, not "0s". Before its first row the busy flip above stands in.
-  const currentRun = (slug: string): { start: number | null; tools: number } => {
-    let start: number | null = null;
+  // A turn's tool calls, counted among the rows the window holds; "+" when the
+  // turn began before the oldest of them and older rows are not loaded.
+  const toolsSince = (slug: string, start: number): string => {
     let tools = 0;
-    for (let i = (messages?.length ?? 0) - 1; i >= 0; i--) {
-      const m = messages![i];
-      if (m.kind === "system_prompt") {
-        // Before the first new output, use this boundary instead of a cached
-        // busy timestamp from the previous run. It is not a precise deal time.
-        start ??= Date.parse(m.created_at);
-        break;
-      }
-      if (m.kind === "system_notice" || m.kind === "phase_change") continue;
-      if (m.author !== slug) break;
-      start = Date.parse(m.created_at);
-      if (m.kind === "tool_use") tools += 1;
+    let i = (messages?.length ?? 0) - 1;
+    for (; i >= 0 && Date.parse(messages![i].created_at) >= start; i--) {
+      if (messages![i].author === slug && messages![i].kind === "tool_use") tools += 1;
     }
-    return { start, tools };
+    const more = i < 0 && (messages?.length ?? 0) >= CHAT_PAGE;
+    return `${tools}${more ? "+" : ""} ${tools === 1 && !more ? "tool" : "tools"}`;
   };
   return (
     <>
@@ -1098,7 +1083,7 @@ function WorkerLine({
         // The rows are authored by slug; the busy key may be a slot key.
         const slug = slugOf?.(key) ?? key;
         const running = sessionId ? runningTool(messages, slug) : null;
-        const run = currentRun(slug);
+        const start = started?.[key];
         return (
           <span key={key} className="flex min-w-0 items-center gap-1.5">
             {i > 0 && <span className="text-on-surface-variant/40">·</span>}
@@ -1106,10 +1091,11 @@ function WorkerLine({
               {shown}
             </span>
             <span>is working</span>
-            <span className="text-on-surface-variant/70" data-testid="turn-age">
-              · {formatElapsed(now - (run.start ?? since.current[key] ?? now))}
-              {sessionId ? ` · ${run.tools} tools` : ""}
-            </span>
+            {start !== undefined && (
+              <span className="text-on-surface-variant/70" data-testid="turn-age">
+                · {formatElapsed(now - start)} · {toolsSince(slug, start)}
+              </span>
+            )}
             {running && (
               // Feedback #79/#91: what it is running, in the call's own words —
               // the liveness the CLI's "user hasn't heard from you" nudge used

@@ -9,9 +9,18 @@ vi.mock("@tauri-apps/api/webview", () => ({
     onDragDropEvent: async () => () => {},
   }),
 }));
-import { useChatStore } from "../stores/chat";
+import { CHAT_PAGE, useChatStore } from "../stores/chat";
 import { ChatInput } from "./ChatInput";
 import * as activityModule from "../stores/activity";
+
+/** The backend's word that these participants' turns began minutes ago. */
+function turnBegan(sessionId: string, minutesAgo: Record<string, number>) {
+  const started = Object.fromEntries(
+    Object.entries(minutesAgo).map(([key, minutes]) => [key, Date.now() - minutes * 60_000]),
+  );
+  activityModule.useActivityStore.getState().setActivity(sessionId, "busy", {}, null, started);
+}
+beforeEach(() => activityModule.useActivityStore.setState({ startedBySession: {} }));
 
 const DRAFT_KEY = "bothq:draft:s-test1234";
 
@@ -256,7 +265,10 @@ describe("ChatInput turn-status + Stop", () => {
         stagedText="queued while they work"
       />,
     );
-    expect(screen.getByTestId("turn-age")).toHaveTextContent(/· \d+s · 0 tools/);
+    // No start known yet: no age, rather than one counted from this mount.
+    expect(screen.queryByTestId("turn-age")).toBeNull();
+    act(() => turnBegan("s1", { hands: 3 / 60 }));
+    expect(screen.getByTestId("turn-age")).toHaveTextContent(/· 3s · 0 tools/);
     expect(screen.getByTestId("staged-caption")).toHaveTextContent(
       "lands when the current turn or orientation ends",
     );
@@ -288,9 +300,10 @@ describe("ChatInput turn-status + Stop", () => {
     useChatStore.setState({
       messages: { s1: [use(1, "t1", "List the open items", 200), answered(2, "t1", 190)] },
     });
+    turnBegan("s1", { hands: 4 });
     render(ui);
     expect(screen.queryByTestId("running-tool")).toBeNull();
-    expect(screen.getByTestId("turn-age")).toHaveTextContent("1 tools");
+    expect(screen.getByTestId("turn-age")).toHaveTextContent("· 4m · 1 tool");
   });
 
   // The live busy map is SLOT-keyed (`#slot0`) while rows are authored by
@@ -307,16 +320,17 @@ describe("ChatInput turn-status + Stop", () => {
         }],
       },
     });
+    turnBegan("s1", { "#slot0": 2.5 });
     render(
       <ChatInput activity="busy" busy={{ "#slot0": true, "#slot1": false }} busyLabel={LABEL}
         busySlug={(k) => (k === "#slot0" ? "hands" : k)} sessionId="s1"
         onSend={() => {}} onStage={() => {}} onCancel={() => {}} />,
     );
     expect(screen.getByTestId("running-tool")).toHaveTextContent("· Run the suite (2m)");
-    expect(screen.getByTestId("turn-age")).toHaveTextContent("· 2m · 1 tools");
+    expect(screen.getByTestId("turn-age")).toHaveTextContent("· 2m · 1 tool");
   });
 
-  it("starts a close-out display at its host prompt and excludes the previous turn's tools", () => {
+  it("excludes the previous turn's tools from a close-out turn", () => {
     const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
     const row = (id: number, author: string, kind: string, minutesAgo: number, content = "x") => ({
       id, session_id: "s-close", author, kind, content, created_at: at(minutesAgo),
@@ -328,6 +342,7 @@ describe("ChatInput turn-status + Stop", () => {
       row(4, "system", "system_notice", 1, "Passive status notice"),
     ];
     useChatStore.setState({ messages: { "s-close": before } });
+    turnBegan("s-close", { hands: 2 });
     const props = { activity: "busy" as const, busy: { hands: true }, busyLabel: LABEL, sessionId: "s-close", onSend: () => {} };
     const { unmount } = render(<ChatInput {...props} />);
     expect(screen.getByTestId("turn-age")).toHaveTextContent("· 2m · 0 tools");
@@ -339,15 +354,16 @@ describe("ChatInput turn-status + Stop", () => {
       row(6, "hands", "tool_use", 0.5, JSON.stringify({ name: "Read", input: { path: "notes.md" }, tool_use_id: "new" })),
     ] } });
     render(<ChatInput {...props} />);
-    expect(screen.getByTestId("turn-age")).toHaveTextContent("· 1m · 1 tools");
+    expect(screen.getByTestId("turn-age")).toHaveTextContent("· 2m · 1 tool");
     expect(screen.getByTestId("running-tool")).toHaveTextContent("Read notes.md");
     expect(screen.getByTestId("running-tool")).not.toHaveTextContent("more");
     useChatStore.setState({ messages: {} });
   });
 
-  it("reads a turn's age from the chat, so mounting mid-turn is not '0s'", () => {
-    // EYES 172d8082: the clock started at mount — a user coming back to a
-    // 45-minute turn saw "· 0s · 0 tools".
+  it("counts a turn from the time it was handed out, not from the chat or the mount", () => {
+    // A user coming back to a 45-minute turn saw "· 0s · 0 tools" (EYES
+    // 172d8082); counted from the chat, several turns of one participant with
+    // nobody's row between them read as one long turn.
     const at = (minsAgo: number) => new Date(Date.now() - minsAgo * 60_000).toISOString();
     const row = (id: number, author: string, kind: string, minsAgo: number) => ({
       id, session_id: "s1", author, kind, content: "x", created_at: at(minsAgo),
@@ -368,7 +384,16 @@ describe("ChatInput turn-status + Stop", () => {
       <ChatInput activity="busy" busy={{ hands: true }} busyLabel={LABEL} sessionId="s1"
         onSend={() => {}} onStage={() => {}} onCancel={() => {}} />,
     );
-    expect(screen.getByTestId("turn-age")).toHaveTextContent("· 45m · 3 tools");
+    expect(screen.queryByTestId("turn-age")).toBeNull();
+    act(() => turnBegan("s1", { hands: 46 }));
+    expect(screen.getByTestId("turn-age")).toHaveTextContent("· 46m · 3 tools");
+    act(() => turnBegan("s1", { hands: 25 }));
+    expect(screen.getByTestId("turn-age")).toHaveTextContent("· 25m · 2 tools");
+
+    // The window holds one page of rows, all of them from this turn: a floor.
+    const page = Array.from({ length: CHAT_PAGE }, (_, i) => row(i + 10, "hands", "tool_use", 1));
+    act(() => useChatStore.setState({ messages: { s1: page } }));
+    expect(screen.getByTestId("turn-age")).toHaveTextContent(`${CHAT_PAGE}+ tools`);
     useChatStore.setState({ messages: {} }); // module-global store: leave it clean
   });
 

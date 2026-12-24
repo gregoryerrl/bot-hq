@@ -1126,6 +1126,9 @@ pub struct SessionRuntime {
     /// slot 2 or 3 read idle until its next transition. Same shape as the
     /// live `session:activity` payload.
     pub busy_slots: Vec<u32>,
+    /// The turns in flight with the time each was handed out, as the live
+    /// event carries them.
+    pub busy_turns: Vec<crate::core::activity::BusyTurn>,
     /// How a paused session stands (#216 A4): `at_rest`, `turn_in_flight`,
     /// `stopping` or `exit_unconfirmed`; `None` in any other state. The same
     /// value the live `session:activity` event carries, so a mount or a
@@ -1179,6 +1182,7 @@ pub(crate) async fn session_runtimes(core: &CoreAppState) -> anyhow::Result<Vec<
             slot0_busy: slot(0).is_some_and(|s| handle.activity.is_busy_slug(s)),
             slot1_busy: slot(1).is_some_and(|s| handle.activity.is_busy_slug(s)),
             busy_slots,
+            busy_turns: handle.activity.busy_turns(),
             slot0_health: slot(0).and_then(|s| core.bridge.current_agent_health(id, s)),
             slot1_health: slot(1).and_then(|s| core.bridge.current_agent_health(id, s)),
             attention: core.bridge.current_session_attention(id),
@@ -1192,6 +1196,7 @@ pub(crate) async fn session_runtimes(core: &CoreAppState) -> anyhow::Result<Vec<
             slot0_busy: false,
             slot1_busy: false,
             busy_slots: Vec::new(),
+            busy_turns: Vec::new(),
             slot0_health: None,
             slot1_health: None,
             attention: core.bridge.current_session_attention(&row.session_id),

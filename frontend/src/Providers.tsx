@@ -20,6 +20,7 @@ import { useActivityStore, type PauseDetail, type SessionActivity } from "./stor
 import { useTrayStaging } from "./stores/trayStaging";
 import {
   busyBySlot,
+  startsBySlot,
   seedRuntimeStores,
   type SessionRuntime,
 } from "./stores/runtime";
@@ -294,6 +295,7 @@ function GlobalEventSync() {
       slot0_busy: boolean;
       slot1_busy: boolean;
       busy_slots: number[];
+      busy_turns?: { slot: number; started_at: string }[];
       pause_detail?: string | null;
     }) => {
       // `slot0_busy` / `slot1_busy` name TURN SLOTS 0 and 1, not agents —
@@ -311,6 +313,7 @@ function GlobalEventSync() {
         p.state as SessionActivity,
         busyBySlot(p),
         (p.pause_detail ?? null) as PauseDetail | null,
+        startsBySlot(p),
       );
     },
     [setActivity],

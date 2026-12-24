@@ -30,7 +30,12 @@ export type PauseDetail =
   | "stopping"
   | "exit_unconfirmed";
 
+/** Participant key → when its turn in flight was handed out, in milliseconds.
+ *  The backend's word; a participant without one has no age to show. */
+export type TurnStarts = Record<string, number>;
+
 const NO_BUSY: AgentBusy = {};
+const NO_STARTS: TurnStarts = {};
 
 interface ActivityStore {
   /** session_id -> current activity. Populated live from `session:activity`
@@ -42,11 +47,14 @@ interface ActivityStore {
   busyBySession: Record<string, AgentBusy>;
   /** session_id -> how its Pause stands; absent when not paused. */
   pauseDetailBySession: Record<string, PauseDetail>;
+  /** session_id -> when each busy participant's turn was handed out. */
+  startedBySession: Record<string, TurnStarts>;
   setActivity: (
     sessionId: string,
     activity: SessionActivity,
     busy?: AgentBusy,
     pauseDetail?: PauseDetail | null,
+    started?: TurnStarts,
   ) => void;
   clearSession: (sessionId: string) => void;
 }
@@ -55,7 +63,8 @@ export const useActivityStore = create<ActivityStore>((set) => ({
   bySession: {},
   busyBySession: {},
   pauseDetailBySession: {},
-  setActivity: (sessionId, activity, busy = NO_BUSY, pauseDetail = null) =>
+  startedBySession: {},
+  setActivity: (sessionId, activity, busy = NO_BUSY, pauseDetail = null, started = NO_STARTS) =>
     set((s) => {
       const pauseDetailBySession = { ...s.pauseDetailBySession };
       if (activity === "paused" && pauseDetail) pauseDetailBySession[sessionId] = pauseDetail;
@@ -64,6 +73,7 @@ export const useActivityStore = create<ActivityStore>((set) => ({
         bySession: { ...s.bySession, [sessionId]: activity },
         busyBySession: { ...s.busyBySession, [sessionId]: busy },
         pauseDetailBySession,
+        startedBySession: { ...s.startedBySession, [sessionId]: started },
       };
     }),
   clearSession: (sessionId) =>
@@ -72,10 +82,12 @@ export const useActivityStore = create<ActivityStore>((set) => ({
       const bySession = { ...s.bySession };
       const busyBySession = { ...s.busyBySession };
       const pauseDetailBySession = { ...s.pauseDetailBySession };
+      const startedBySession = { ...s.startedBySession };
       delete bySession[sessionId];
       delete busyBySession[sessionId];
       delete pauseDetailBySession[sessionId];
-      return { bySession, busyBySession, pauseDetailBySession };
+      delete startedBySession[sessionId];
+      return { bySession, busyBySession, pauseDetailBySession, startedBySession };
     }),
 }));
 

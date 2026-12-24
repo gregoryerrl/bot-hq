@@ -10,7 +10,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { useTauriEvent } from "../hooks/useTauriEvent";
-import { useChatStore } from "../stores/chat";
+import { CHAT_PAGE, useChatStore } from "../stores/chat";
 import { ChatMessage, MessageHeader } from "./ChatMessage";
 import { ToolBurst } from "./ToolBurst";
 import { cn } from "../lib/cn";
@@ -23,8 +23,6 @@ import { Button } from "./ui/Button";
 // Stable reference so the zustand selector doesn't return a fresh array per
 // call (would trigger infinite re-renders via Object.is).
 const EMPTY_MESSAGES: AgentMessage[] = [];
-/** Rows per history page — the mount read and each "load older" step. */
-export const CHAT_PAGE = 300;
 
 /** How close to the bottom (px) still counts as "at the bottom" for
  * auto-follow — same threshold the old useStickyScroll hook used. */

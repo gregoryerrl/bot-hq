@@ -1,4 +1,4 @@
-import type { AgentBusy, PauseDetail, SessionActivity } from "./activity";
+import type { AgentBusy, PauseDetail, SessionActivity, TurnStarts } from "./activity";
 import type { AgentHealth } from "./health";
 import { slotKey } from "../lib/participants";
 
@@ -16,6 +16,8 @@ export interface SessionRuntime {
   slot1_busy: boolean;
   /** Every busy turn slot (round 12) — the pair above stops at slot 1. */
   busy_slots: number[];
+  /** The same turns with the time each was handed out. */
+  busy_turns?: { slot: number; started_at: string }[];
   /** How a paused session stands (#216 A4); null in any other state. */
   pause_detail: string | null;
   slot0_health: string | null;
@@ -57,6 +59,16 @@ export function busyBySlot(p: {
   return out;
 }
 
+/** When each turn in flight was handed out, under the busy map's own keys. */
+export function startsBySlot(p: { busy_turns?: { slot: number; started_at: string }[] }): TurnStarts {
+  const out: TurnStarts = {};
+  for (const turn of p.busy_turns ?? []) {
+    const at = Date.parse(turn.started_at);
+    if (!Number.isNaN(at)) out[slotKey(turn.slot)] = at;
+  }
+  return out;
+}
+
 /** Seed the event-driven activity + health stores from a one-shot runtime
  *  snapshot. Those stores are otherwise populated only by `session:activity` /
  *  `session:agent_health` events, which fire on transitions and can be missed
@@ -71,6 +83,7 @@ export function seedRuntimeStores(
     a: SessionActivity,
     busy?: AgentBusy,
     pauseDetail?: PauseDetail | null,
+    started?: TurnStarts,
   ) => void,
   setHealth: (id: string, agent: string, h: AgentHealth) => void,
   setAttention?: (id: string, state: string | null) => void,
@@ -87,6 +100,7 @@ export function seedRuntimeStores(
       r.activity as SessionActivity,
       busyBySlot(r),
       (r.pause_detail ?? null) as PauseDetail | null,
+      startsBySlot(r),
     );
     if (r.slot0_health)
       setHealth(r.session_id, slotKey(0), r.slot0_health as AgentHealth);

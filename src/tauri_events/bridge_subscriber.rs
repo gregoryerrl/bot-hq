@@ -223,6 +223,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
             slot0_busy,
             slot1_busy,
             busy_slots,
+            busy_turns,
             pause_detail,
         } => {
             let payload = SessionActivityEvent {
@@ -231,6 +232,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
                 slot0_busy,
                 slot1_busy,
                 busy_slots,
+                busy_turns,
                 pause_detail,
             };
             emit_event(

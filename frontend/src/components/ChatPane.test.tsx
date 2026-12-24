@@ -305,7 +305,7 @@ describe("ChatPane", () => {
     // and a short probe hides the button. Exactly 2 × CHAT_PAGE rows is the
     // case a "full page ⇒ more" heuristic got wrong (one dud click); the
     // probe gets it right: two pages, then no button.
-    const { CHAT_PAGE } = await import("./ChatPane");
+    const { CHAT_PAGE } = await import("../stores/chat");
     const row = (id: number) => ({ ...msg(id, `row ${id}`, "text"), id });
     const total = CHAT_PAGE * 2;
     const calls: Array<Record<string, unknown> | undefined> = [];

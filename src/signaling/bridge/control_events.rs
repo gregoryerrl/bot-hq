@@ -953,7 +953,7 @@ mod tests {
         let default = bridge.control_watch_upsert(&storage, &actor, "default", None, None, false).await.unwrap();
         let activity = |detail: Option<&str>| SignalingEvent::SessionActivity {
             session_id: "t".into(), state: "paused".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![],
-            pause_detail: detail.map(str::to_string),
+            busy_turns: vec![], pause_detail: detail.map(str::to_string),
         };
         journal.record(&activity(Some("at_rest"))).await;
         journal.record(&activity(Some("turn_in_flight"))).await;
@@ -1104,18 +1104,18 @@ mod tests {
     async fn activity_is_journaled_on_change_only() {
         let (bridge, storage, journal) = fixture().await;
         for state in ["idle", "idle", "working", "working", "idle"] {
-            journal.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: state.into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], pause_detail: None }).await;
+            journal.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: state.into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], busy_turns: vec![], pause_detail: None }).await;
         }
         let journaled = rows(&storage).await;
         let states: Vec<Option<&str>> = journaled.iter().map(|r| r.detail.as_deref()).collect();
         assert_eq!(states, [Some("idle"), Some("working"), Some("idle")]);
         // A fresh journal (a restart) reads the last state from the table.
         let fresh = bridge.control_event_journal_for_tests();
-        fresh.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], pause_detail: None }).await;
-        fresh.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "working".into(), slot0_busy: true, slot1_busy: false, busy_slots: vec![0], pause_detail: None }).await;
+        fresh.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], busy_turns: vec![], pause_detail: None }).await;
+        fresh.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "working".into(), slot0_busy: true, slot1_busy: false, busy_slots: vec![0], busy_turns: vec![], pause_detail: None }).await;
         assert_eq!(rows(&storage).await.len(), 4);
         // Another session's states are their own sequence.
-        fresh.record(&SignalingEvent::SessionActivity { session_id: "c".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], pause_detail: None }).await;
+        fresh.record(&SignalingEvent::SessionActivity { session_id: "c".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], busy_turns: vec![], pause_detail: None }).await;
         assert_eq!(rows(&storage).await.len(), 5);
     }
 
@@ -1132,7 +1132,7 @@ mod tests {
         let journal = bridge.control_event_journal_for_tests();
         let text = storage.post_to_channel("t", "participant", Some("hands"), "text", "pushed", None).await.unwrap().message_id();
         journal.record(&SignalingEvent::MessagePersisted { session_id: Arc::from("t"), message_id: text }).await;
-        journal.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], pause_detail: None }).await;
+        journal.record(&SignalingEvent::SessionActivity { session_id: "t".into(), state: "idle".into(), slot0_busy: false, slot1_busy: false, busy_slots: vec![], busy_turns: vec![], pause_detail: None }).await;
         journal.record(&SignalingEvent::AwaitingUser { session_id: "t".into(), agent: "hands".into(), reason: "CI".into(), halt_id: None }).await;
         assert_eq!(rows(&storage).await.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(), ["halt_declared"]);
         // A controller appears: the cached answer stands until the roster

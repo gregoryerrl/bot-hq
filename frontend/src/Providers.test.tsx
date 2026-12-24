@@ -306,10 +306,12 @@ describe("Providers — the slot-shaped runtime wire", () => {
       state: "busy",
       slot0_busy: true,
       slot1_busy: false,
+      busy_turns: [{ slot: 0, started_at: "2026-12-24T10:00:00.000Z" }],
     });
 
-    const { bySession, busyBySession } = useActivityStore.getState();
+    const { bySession, busyBySession, startedBySession } = useActivityStore.getState();
     expect(bySession.s1).toBe("busy");
+    expect(startedBySession.s1).toEqual({ [slotKey(0)]: Date.UTC(2026, 11, 24, 10) });
     // The keys the session view resolves a participant through
     // (`participantRuntime`). A literal `brian` / `rain` key here is what made
     // the turn-status line print an agent name no rc3 roster has.

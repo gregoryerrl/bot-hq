@@ -96,6 +96,9 @@ struct Inner {
     /// The dealt generation owning each busy mark. Boot and process teardown
     /// use unscoped marks; a turn completion may clear only its own generation.
     busy_epochs: HashMap<String, u64>,
+    /// When each busy participant's turn was handed out (UTC, RFC 3339); no
+    /// entry while it is not busy. What the turn's age is counted from.
+    busy_since: HashMap<String, String>,
     cancelling: bool,
     /// Self-started turns in flight (#216 A2): slug → the pump's number for
     /// that stray turn. Not "busy" (no ring turn is held, and D3 reads busy),
@@ -130,11 +133,44 @@ struct Inner {
     /// per-participant transition would be suppressed and the UI would
     /// mislabel who's working.
     last_busy: HashMap<String, bool>,
+    /// The turn starts last emitted: a participant handed a new turn while its
+    /// flag was still up changes nothing else, and its age would run on.
+    last_since: HashMap<String, String>,
 }
 
 impl Inner {
     fn busy_of(&self, slug: &str) -> bool {
         self.busy.get(slug).copied().unwrap_or(false)
+    }
+
+    /// Mark `slug` busy with the turn `epoch` names (`None`: orienting at
+    /// boot). The same turn marked again keeps its start.
+    fn begin(&mut self, slug: &str, epoch: Option<u64>) {
+        if !self.busy_of(slug) || self.busy_epochs.get(slug).copied() != epoch {
+            self.busy_since.insert(slug.to_string(), crate::storage::now_utc());
+        }
+        self.busy.insert(slug.to_string(), true);
+        match epoch {
+            Some(epoch) => self.busy_epochs.insert(slug.to_string(), epoch),
+            None => self.busy_epochs.remove(slug),
+        };
+    }
+
+    fn end(&mut self, slug: &str) {
+        self.busy.insert(slug.to_string(), false);
+        self.busy_epochs.remove(slug);
+        self.busy_since.remove(slug);
+    }
+
+    /// The turns in flight by turn slot, in slot order.
+    fn turns(&self, slugs: &[String]) -> Vec<BusyTurn> {
+        let turn = |(slot, slug): (usize, &String)| {
+            self.busy_of(slug).then(|| BusyTurn {
+                slot: slot as u32,
+                started_at: self.busy_since.get(slug).cloned().unwrap_or_default(),
+            })
+        };
+        slugs.iter().enumerate().filter_map(turn).collect()
     }
 
     fn any_busy(&self) -> bool {
@@ -163,6 +199,15 @@ impl Inner {
                 .iter()
                 .any(|(slug, was)| self.busy.get(slug).copied().unwrap_or(false) != *was)
     }
+}
+
+/// A participant's turn in flight: its turn slot, and when the turn was handed
+/// to it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct BusyTurn {
+    pub slot: u32,
+    /// UTC, RFC 3339.
+    pub started_at: String,
 }
 
 /// A model call seen while the session's Pause was in effect (#216 A4).
@@ -288,6 +333,7 @@ impl ActivityTracker {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.busy.retain(|slug, _| slugs.contains(slug));
         g.busy_epochs.retain(|slug, _| slugs.contains(slug));
+        g.busy_since.retain(|slug, _| slugs.contains(slug));
         g.strays.retain(|slug, _| slugs.contains(slug));
         self.prompt_gate.retain(&slugs);
         *self.slugs.lock().unwrap_or_else(|p| p.into_inner()) = slugs;
@@ -307,6 +353,7 @@ impl ActivityTracker {
             inner: Mutex::new(Inner {
                 busy: HashMap::new(),
                 busy_epochs: HashMap::new(),
+                busy_since: HashMap::new(),
                 cancelling: false,
                 strays: HashMap::new(),
                 pause_stop_pending: false,
@@ -316,6 +363,7 @@ impl ActivityTracker {
                 last_detail: None,
                 last: SessionActivity::Idle,
                 last_busy: HashMap::new(),
+                last_since: HashMap::new(),
             }),
             awaiting,
             paused: AtomicBool::new(false),
@@ -337,16 +385,18 @@ impl ActivityTracker {
     /// slug (the deleted `set_busy` early-returned on it; this does not need to).
     pub fn set_busy_slug(&self, slug: &str, busy: bool) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        g.busy.insert(slug.to_string(), busy);
-        g.busy_epochs.remove(slug);
+        if busy {
+            g.begin(slug, None);
+        } else {
+            g.end(slug);
+        }
         self.recompute_locked(&mut g, false);
     }
 
     /// A ring deal owns this mark until that generation ends or the process dies.
     pub fn mark_busy_for_epoch(&self, slug: &str, epoch: u64) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        g.busy.insert(slug.to_string(), true);
-        g.busy_epochs.insert(slug.to_string(), epoch);
+        g.begin(slug, Some(epoch));
         self.recompute_locked(&mut g, false);
     }
 
@@ -357,8 +407,7 @@ impl ActivityTracker {
         if g.busy_epochs.get(slug).copied() != epoch {
             return false;
         }
-        g.busy.insert(slug.to_string(), false);
-        g.busy_epochs.remove(slug);
+        g.end(slug);
         self.recompute_locked(&mut g, false);
         true
     }
@@ -769,6 +818,13 @@ impl ActivityTracker {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).busy_epochs.get(slug).copied()
     }
 
+    /// The turns in flight, by turn slot: what the live event carries, for a
+    /// reader that asks.
+    pub fn busy_turns(&self) -> Vec<BusyTurn> {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.turns(&self.slugs.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
     pub fn is_busy_slug(&self, slug: &str) -> bool {
         let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.busy_of(slug)
@@ -900,10 +956,11 @@ impl ActivityTracker {
         // `set_paused`'s ORDERING note); the readers' `pause_reading` says
         // more.
         let detail = self.wire_detail_locked(g, next);
-        if force || next != g.last || g.per_agent_changed() || detail != g.last_detail {
+        if force || next != g.last || g.per_agent_changed() || g.busy_since != g.last_since || detail != g.last_detail {
             g.last = next;
             g.last_detail = detail;
-            g.last_busy.clone_from(&g.busy);
+            g.last_busy = g.busy.clone();
+            g.last_since = g.busy_since.clone();
             // The wire payload carries exactly two booleans, derived from the
             // map, and they name the first two TURN SLOTS — not two agents
             // (rc3 D10). `busy_of` on a slug this session does not have reads
@@ -924,20 +981,14 @@ impl ActivityTracker {
                     .is_some_and(|s| g.busy_of(s))
             };
             let (slot0_busy, slot1_busy) = (slot(0), slot(1));
-            // Every busy slot (round 12): the frozen pair reaches slots 0 and
-            // 1; a roster of three or more carries the rest here.
-            let busy_slots: Vec<u32> = slugs
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| g.busy_of(s))
-                .map(|(i, _)| i as u32)
-                .collect();
+            // Every turn in flight (round 12): the frozen pair reaches slots 0
+            // and 1; a roster of three or more carries the rest here.
             self.bridge.notify_session_activity(
                 self.session_id.clone(),
                 next.as_str(),
                 slot0_busy,
                 slot1_busy,
-                busy_slots,
+                g.turns(&slugs),
                 detail,
             );
         }
@@ -1454,6 +1505,39 @@ mod tests {
             }
             other => panic!("expected SessionActivity, got {other:?}"),
         }
+    }
+
+    /// A turn's age is counted from here: the same turn marked again keeps its
+    /// start and says nothing, a new turn of a participant already marked busy
+    /// is told although nothing else changed, and a turn that ended has none.
+    #[tokio::test]
+    async fn a_turns_start_reaches_the_wire_and_follows_the_turn() {
+        let bridge = SignalingBridge::new();
+        let mut rx = bridge.subscribe();
+        let t = tracker("s1", Arc::new(AtomicBool::new(false)), bridge.clone());
+        let turns = |ev: &SignalingEvent| match ev {
+            SignalingEvent::SessionActivity { busy_turns, .. } => busy_turns.clone(),
+            other => panic!("expected SessionActivity, got {other:?}"),
+        };
+        t.mark_busy_for_epoch("eyes", 1);
+        let first = turns(&next_event(&mut rx).await);
+        assert_eq!(first.iter().map(|turn| turn.slot).collect::<Vec<_>>(), [1]);
+        assert!(chrono::DateTime::parse_from_rfc3339(&first[0].started_at).is_ok());
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        t.mark_busy_for_epoch("eyes", 1);
+        assert!(rx.try_recv().is_err(), "the same turn");
+        assert_eq!(t.busy_turns(), first);
+
+        t.mark_busy_for_epoch("eyes", 2);
+        let second = turns(&next_event(&mut rx).await);
+        assert!(second[0].started_at > first[0].started_at, "the next turn has its own start");
+        assert_eq!(t.busy_turns(), second);
+
+        assert!(!t.clear_busy_for_epoch("eyes", Some(1)), "a late end of the first turn");
+        assert_eq!(t.busy_turns(), second);
+        assert!(t.clear_busy_for_epoch("eyes", Some(2)));
+        assert!(turns(&next_event(&mut rx).await).is_empty() && t.busy_turns().is_empty());
     }
 
     #[tokio::test]

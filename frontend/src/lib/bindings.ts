@@ -2444,6 +2444,15 @@ exe_built_at: string | null; exe_state: ExeState; data_dir: string;
  */
 schema_version: number | null }
 /**
+ * A participant's turn in flight: its turn slot, and when the turn was handed
+ * to it.
+ */
+export type BusyTurn = { slot: number; 
+/**
+ * UTC, RFC 3339.
+ */
+started_at: string }
+/**
  * One consent-screen row: a requested capability + what granting it means,
  * in user terms (from the catalog).
  */
@@ -4272,6 +4281,11 @@ slot0_busy: boolean; slot1_busy: boolean;
  * live `session:activity` payload.
  */
 busy_slots: number[]; 
+/**
+ * The turns in flight with the time each was handed out, as the live
+ * event carries them.
+ */
+busy_turns: BusyTurn[]; 
 /**
  * How a paused session stands (#216 A4): `at_rest`, `turn_in_flight`,
  * `stopping` or `exit_unconfirmed`; `None` in any other state. The same

@@ -1,6 +1,9 @@
 import { create } from "zustand";
 import type { AgentMessage } from "../lib/bindings";
 
+/** Rows per history page: the chat's mount read and each "load older" step. */
+export const CHAT_PAGE = 300;
+
 interface ChatState {
   /** session_id → last seen message id. Used to dedupe batched events. */
   watermarks: Record<string, number>;

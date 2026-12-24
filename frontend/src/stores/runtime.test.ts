@@ -149,12 +149,14 @@ describe("seedRuntimeStores", () => {
       "busy",
       { [slotKey(0)]: true, [slotKey(1)]: false },
       null,
+      {},
     );
     expect(setActivity).toHaveBeenCalledWith(
       "s2",
       "awaiting_user",
       { [slotKey(0)]: false, [slotKey(1)]: false },
       null,
+      {},
     );
     expect(setHealth).toHaveBeenCalledWith("s1", slotKey(0), "running");
     expect(setHealth).toHaveBeenCalledWith("s1", slotKey(1), "retrying");
@@ -186,14 +188,17 @@ describe("seedRuntimeStores", () => {
           slot0_busy: true,
           slot1_busy: false,
           busy_slots: [0],
+          busy_turns: [{ slot: 0, started_at: "2026-12-24T10:00:00.000Z" }, { slot: 1, started_at: "" }],
           pause_detail: null,
           slot0_health: "stalled",
           slot1_health: "dead",
           attention: null,
         },
       ],
-      (id, _a, b) => {
+      (id, _a, b, _p, started) => {
         busy[id] = b as Record<string, boolean>;
+        // A start that cannot be read is no start.
+        expect(started).toEqual({ [slotKey(0)]: Date.UTC(2026, 11, 24, 10) });
       },
       (_id, agent, h) => {
         health[agent] = h;
@@ -227,7 +232,7 @@ describe("seedRuntimeStores", () => {
       setActivity,
       setHealth,
     );
-    expect(setActivity).toHaveBeenCalledWith("dormant", "paused", expect.any(Object), "at_rest");
+    expect(setActivity).toHaveBeenCalledWith("dormant", "paused", expect.any(Object), "at_rest", {});
     expect(setHealth).not.toHaveBeenCalled();
   });
 

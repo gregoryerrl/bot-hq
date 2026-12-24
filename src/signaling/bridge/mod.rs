@@ -426,6 +426,8 @@ pub enum SignalingEvent {
         /// later participants working. Additive: the pair stays for the
         /// telemetry table and the older readers; this is what the UI keys on.
         busy_slots: Vec<u32>,
+        /// The same turns with the time each was handed out.
+        busy_turns: Vec<crate::core::activity::BusyTurn>,
         /// How a paused session stands (#216 A4): `at_rest`,
         /// `turn_in_flight` or `exit_unconfirmed`; `None` unpaused.
         pause_detail: Option<String>,
@@ -3297,7 +3299,7 @@ impl SignalingBridge {
         state: &str,
         slot0_busy: bool,
         slot1_busy: bool,
-        busy_slots: Vec<u32>,
+        busy_turns: Vec<crate::core::activity::BusyTurn>,
         pause_detail: Option<&str>,
     ) {
         self.persist_activity_event(&session_id, state, slot0_busy, slot1_busy);
@@ -3306,7 +3308,8 @@ impl SignalingBridge {
             state: state.to_string(),
             slot0_busy,
             slot1_busy,
-            busy_slots,
+            busy_slots: busy_turns.iter().map(|turn| turn.slot).collect(),
+            busy_turns,
             pause_detail: pause_detail.map(str::to_string),
         });
     }

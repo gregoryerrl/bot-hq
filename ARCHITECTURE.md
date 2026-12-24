@@ -499,6 +499,11 @@ a participant begins and no model call is made, whatever started the turn.
   event and the `get_session_runtime` snapshot (the paused state only), in
   `app_control session`, `since` and `machine_state`; the journal writes
   `paused:<detail>` and a `paused_usage` row, which wakes a default watch.
+- *When a turn began.* The tracker notes the time with each busy mark and drops
+  it with the mark; the same deal marked again keeps it. `busy_turns` (turn slot,
+  `started_at`) carries it on the same event and snapshot, and a new turn of a
+  participant still marked busy sends the event too. The composer's age and tool
+  count start there; without a start it shows neither.
 - *Classic Codex.* Codex's app-server documents no turn that begins without a
   client request, and bot-hq starts one only at a dealt page. A turn of the
   thread bot-hq did not start is kept by its id: a stop interrupts it by that
@@ -1301,6 +1306,8 @@ halt declared between that read and the release is released too. The ticket's
 target is renewed only by the start's own receipt (`with_started_target`), its
 controller's half never. A provider limit's halt without a countdown,
 or whose instant has passed while nothing could wake the session, is released, and `released` says that it was one.
+Where one participant's runtime ended for good while another works, a start would
+replace both, so the message waits for the turn that is under way.
 `hold {session_id, reason}` keeps a session at rest under the controller's own
 halt and deals no turn (`bridge/control_hold.rs`). A live ring decides whether
 the session is at rest (`SequencerCommand::Hold`, read before its pause gate); a
