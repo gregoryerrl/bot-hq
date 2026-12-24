@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a long notice of bot-hq folds in the chat.** On a session's page a notice shows its first line, with "show the whole notice" under it.
+
 **Relay says what a participant's coloured dot means.** The session's page writes it out: "retrying after an API error", "stalled, not answering" or "stopped after errors", and since when if bot-hq saw it happen. A Driver station's Control shows the last context reading on record, with its time, until the first turn after a start of bot-hq gives a new one.
 
 **Relay: the halt banner's last line agrees with its first.** Under "its Driver's move" it still asked you to answer. It now says that the Driver goes on with the session and that a message from you resumes it too. Code in a recap is drawn as code, and an opened recap leaves the chat most of the page.

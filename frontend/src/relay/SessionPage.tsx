@@ -316,7 +316,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
       <div className="rl-sessbody rl-hosted rl-skin">
         <section className="rl-sesschat" aria-label="Chat">
           <div className="rl-sesslog">
-            <ChatPane sessionId={sessionId} onViewFile={onViewFile} />
+            <ChatPane sessionId={sessionId} onViewFile={onViewFile} foldNotices />
           </div>
           {closed ? (
             <ClosedSessionBar sessionId={sessionId} closedAt={session.data.closed_at!} />

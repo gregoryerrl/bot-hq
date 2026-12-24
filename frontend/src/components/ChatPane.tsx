@@ -15,7 +15,7 @@ import { ChatMessage, MessageHeader } from "./ChatMessage";
 import { ToolBurst } from "./ToolBurst";
 import { cn } from "../lib/cn";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
-import { chatRows } from "../lib/chatRows";
+import { chatRows, firstLine } from "../lib/chatRows";
 import type { AgentMessage } from "../lib/bindings";
 import { SkipIcon } from "./icons";
 import { Button } from "./ui/Button";
@@ -29,6 +29,14 @@ const EMPTY_MESSAGES: AgentMessage[] = [];
 const STICKY_THRESHOLD_PX = 80;
 /** Rows bot-hq writes itself; they never continue an author's run. */
 const HOST_ROWS = new Set(["phase_change", "system_notice", "system_prompt"]);
+/** What a folded notice shows of itself, about two lines of the chat. */
+const NOTICE_MAX = 200;
+/** A notice's first line, when there is more of it to fold away; else null. */
+function noticeLine(m: AgentMessage): string | null {
+  if (m.kind !== "system_notice" && m.kind !== "system_prompt") return null;
+  const line = firstLine(m.content, NOTICE_MAX);
+  return line === m.content.trim() ? null : line;
+}
 /** How long after a burst is opened or closed its resize counts as the
  *  user's own (it is measured within a frame or two). */
 const TOGGLE_SETTLE_MS = 1000;
@@ -51,10 +59,14 @@ const TOGGLE_SETTLE_MS = 1000;
 export function ChatPane({
   sessionId,
   onViewFile,
+  foldNotices = false,
 }: {
   sessionId: string;
   /** Opens a file named by a tool call in the session's file viewer (round 8). */
   onViewFile?: (path: string) => void;
+  /** Draw a long notice of bot-hq as its first line, with a way to open it
+   *  (Relay's session page). */
+  foldNotices?: boolean;
 }) {
   // The mount read is the TAIL, not the whole history (round 8, N2): the
   // largest session held 3,412 rows / 6.5 MB, all of it pulled into one Vec
@@ -304,6 +316,8 @@ export function ChatPane({
               );
             }
             const m = row.message;
+            const short = foldNotices ? noticeLine(m) : null;
+            const open = short !== null && expandedIds.has(row.key);
             return (
               <div
                 key={vi.key}
@@ -313,11 +327,23 @@ export function ChatPane({
                 style={{ transform: `translateY(${vi.start}px)` }}
               >
                 <ChatMessage
-                  message={m}
+                  message={short === null || open ? m : { ...m, content: short }}
                   authorLabel={authorLabel(m.author, labels)}
                   authorHues={hues}
                   groupedWithPrev={!HOST_ROWS.has(m.kind) && prevAuthor === m.author}
                 />
+                {short !== null && (
+                  <div className="-mt-3 mb-4 text-center">
+                    <Button
+                      variant="link"
+                      aria-expanded={open}
+                      onClick={() => onToggleExpand(row.key)}
+                      className="font-code-sm text-code-sm"
+                    >
+                      {open ? "show less" : "show the whole notice"}
+                    </Button>
+                  </div>
+                )}
               </div>
             );
           })}

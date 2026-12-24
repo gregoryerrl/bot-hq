@@ -107,13 +107,13 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-function renderPane(onViewFile?: (path: string) => void) {
+function renderPane(props: Partial<Parameters<typeof ChatPane>[0]> = {}) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={qc}>
-      <ChatPane sessionId="s1" onViewFile={onViewFile} />
+      <ChatPane sessionId="s1" {...props} />
     </QueryClientProvider>,
   );
 }
@@ -131,6 +131,29 @@ describe("ChatPane", () => {
     expect(screen.getByText("hello two")).toBeInTheDocument();
     // The tool_use row renders as a collapsed pill, not raw JSON.
     expect(screen.getByText(/Bash/)).toBeInTheDocument();
+  });
+
+  it("folds a long notice to its first line only where it is asked to, and opens it whole", async () => {
+    const long = `⚠ the window was compacted\n\n${"what was kept. ".repeat(40)}the end`;
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      Promise.resolve(
+        cmd === "get_session_messages"
+          ? [msg(1, long, "system_notice", "user"), msg(2, "a short notice", "system_notice", "user")]
+          : [],
+      ),
+    );
+    const { unmount } = renderPane();
+    expect(await screen.findByText(/the end/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /notice/ })).toBeNull();
+    unmount();
+
+    renderPane({ foldNotices: true });
+    expect(await screen.findByText("the window was compacted")).toBeInTheDocument();
+    expect(screen.queryByText(/the end/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "show the whole notice" }));
+    expect(screen.getByText(/the end/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "show less" }));
+    expect(screen.queryByText(/the end/)).toBeNull();
   });
 
   it.each(["system_notice", "system_prompt"])("gives the user's message its own byline after %s", async (kind) => {
@@ -351,7 +374,7 @@ describe("ChatPane", () => {
     // gate card only. A Read's `file_path`, a Bash file argument, get a View
     // button; a command with no file argument, and prose, do not.
     const onViewFile = vi.fn();
-    renderPane(onViewFile);
+    renderPane({ onViewFile });
     await screen.findByText("hello one");
     act(() => {
       eventHandlers["agent:messages:batch"]?.({
