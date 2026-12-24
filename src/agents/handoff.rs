@@ -455,8 +455,12 @@ pub fn peek_unposted(path: &Path) -> Option<u64> {
     read_unposted(path)
 }
 
-/// Take the count: the file is renamed away first, so of two claims at once
-/// only one gets it. `None` for none; a file that holds no count is dropped.
+/// Take the count, so that of two claims at once only one gets it: the file is
+/// renamed away first, and the count is the claim's that then REMOVES its own
+/// file. The rename alone does not settle it: Windows renames the open file,
+/// so a second claim that had opened it before the first one's rename renames
+/// it again, away from the first. `None` for none; a file that holds no count
+/// is dropped.
 pub fn claim_unposted(path: &Path) -> Option<u64> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -468,10 +472,15 @@ pub fn claim_unposted(path: &Path) -> Option<u64> {
         return None;
     }
     let count = read_unposted(&mine);
-    if let Err(e) = std::fs::remove_file(&mine) {
-        tracing::warn!(?e, path = %mine.display(), "removing a claimed unposted count");
+    match std::fs::remove_file(&mine) {
+        Ok(()) => count,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(?e, path = %mine.display(), "removing a claimed unposted count");
+            }
+            None
+        }
     }
-    count
 }
 
 /// Add `chars` to the count nobody has told yet. It claims what is there
