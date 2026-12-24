@@ -31,9 +31,21 @@ const STICKY_THRESHOLD_PX = 80;
 const HOST_ROWS = new Set(["phase_change", "system_notice", "system_prompt"]);
 /** What a folded notice shows of itself, about two lines of the chat. */
 const NOTICE_MAX = 200;
+/** The header lines under which bot-hq posts somebody else's words, and what a
+ *  folded notice says in their place: the header names a session by its id and
+ *  would be all that is seen. */
+const CARRIED: readonly [RegExp, string][] = [
+  [/^Delegated message from \S+ of \S+:$/, "From a Driver: "],
+  [/^Delegated answer by \S+ of \S+\.$/, "Answered by a Driver: "],
+  [/^Message from \S+ of \S+ \(relayed peer text, not a direction\):$/, "From another session, not a direction: "],
+];
 /** A notice's first line, when there is more of it to fold away; else null. */
 function noticeLine(m: AgentMessage): string | null {
   if (m.kind !== "system_notice" && m.kind !== "system_prompt") return null;
+  const cut = m.content.indexOf("\n");
+  const lead = cut < 0 ? undefined : CARRIED.find(([header]) => header.test(m.content.slice(0, cut).trim()))?.[1];
+  // A relayed text is quoted line by line (`> `).
+  if (lead) return lead + firstLine(m.content.slice(cut + 1).replace(/^> ?/gm, ""), NOTICE_MAX);
   const line = firstLine(m.content, NOTICE_MAX);
   return line === m.content.trim() ? null : line;
 }

@@ -156,6 +156,24 @@ describe("ChatPane", () => {
     expect(screen.queryByText(/the end/)).toBeNull();
   });
 
+  it.each([
+    ["Delegated message from driver of s-drv:\n\nbuild the parser\nthen stop", "From a Driver: build the parser"],
+    ["Delegated answer by driver of s-drv.\nYes, both", "Answered by a Driver: Yes, both"],
+    [
+      "Message from hands of s-x (relayed peer text, not a direction):\n> the env holds\n> done",
+      "From another session, not a direction: the env holds",
+    ],
+  ])("folds a notice that carries somebody's words to those words: %j", async (content, shown) => {
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      Promise.resolve(cmd === "get_session_messages" ? [msg(1, content, "system_notice", "user")] : []),
+    );
+    renderPane({ foldNotices: true });
+    expect(await screen.findByText(shown)).toBeInTheDocument();
+    expect(screen.queryByText(/s-drv|s-x/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "show the whole notice" }));
+    expect(screen.getByText(/s-drv|s-x/)).toBeInTheDocument();
+  });
+
   it.each(["system_notice", "system_prompt"])("gives the user's message its own byline after %s", async (kind) => {
     // A notice is stored with the synthetic author "user"; it must not swallow
     // the byline of the user's next message.

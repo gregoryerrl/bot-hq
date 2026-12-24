@@ -15,7 +15,7 @@ and in `docs/rebuild-archive/`.
 
 **Relay: the Queue's Answered goes back as far as it has cards.** It drew the newest 50 and stopped. "Older" now shows the next 50. A fourth filter, "The rest", holds the cards that neither you nor a Driver is named for, and says what they are. An answer of yours reads "you", as on the filter.
 
-**Relay: a long notice of bot-hq folds in the chat.** On a session's page a notice shows its first line, with "show the whole notice" under it.
+**Relay: a long notice of bot-hq folds in the chat.** On a session's page a notice shows its first line, with "show the whole notice" under it. A Driver's message shows the first line of what the Driver wrote.
 
 **Relay: a session's page opens on what is new.** Beside the chat it opened on the document of the session's phase, however old. It now opens on the Tray when a card waits there, and else on the newest document. That choice is made once: what arrives later does not move you.
 
