@@ -272,7 +272,9 @@ fi
         let mut implicit = Slot::new("claude_code", None);
         implicit.path = Some(folder.clone());
         let explicit = Slot::new("claude_code", folder.to_str());
-        let until = Instant::now() + Duration::from_secs(3);
+        // Real processes on a real clock: a loaded machine can take longer than
+        // the 3 seconds a read gives them, and that is not what is tested here.
+        let until = Instant::now() + Duration::from_secs(60);
         let uninitialized = AuthCache::default()
             .get(&explicit, until, cli.to_str().unwrap())
             .await;
