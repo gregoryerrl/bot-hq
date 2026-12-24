@@ -235,17 +235,14 @@ describe("New session dialog — participants", () => {
     expect(addButton()).toBeInTheDocument();
   });
 
-  it("says a picked model runs through the claude CLI, and only when there is one to pick", async () => {
-    // rc3 D9 deleted the second runtime, so the picker can no longer tell a
-    // model the CLI can talk to from one it cannot — `models.native`, which was
-    // that distinction, is unread. Two saved models were flagged `native = 1`
-    // exactly because of their gateway, and they are now offered here like any
+  it("says which CLI a picked model runs through, and only when there is one to pick", async () => {
+    // The picker offers a model whose gateway its CLI cannot talk to like any
     // other. The dialog must name the constraint where the choice is made
     // rather than let it arrive as a spawn error.
     mockBackend();
     await openDialog();
     await waitFor(() => expect(roleSelect(1)).toHaveValue(""));
-    expect(screen.getByText(/spawns through the claude CLI/i)).toBeInTheDocument();
+    expect(screen.getByText(/runs through the claude CLI.*Codex model runs through the codex CLI/i)).toBeInTheDocument();
     expect(
       screen.getByText(/Anthropic Messages API/i),
     ).toBeInTheDocument();

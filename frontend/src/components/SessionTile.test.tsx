@@ -38,9 +38,9 @@ describe("SessionTile", () => {
     expect(screen.getByText(/Refactor auth flow/i)).toBeInTheDocument();
   });
 
-  it("shows the session id in the app's one short form, as typed", () => {
+  it("shows the whole session id, as typed", () => {
     renderTile();
-    expect(screen.getByText("s-abcd12")).toHaveAttribute("title", "s-abcd1234");
+    expect(screen.getByText("s-abcd1234")).toBeInTheDocument();
   });
 
   it("renders the needs-you indicator when the session waits on the user", () => {

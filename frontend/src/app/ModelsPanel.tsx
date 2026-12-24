@@ -1,6 +1,7 @@
 import { Fragment, useState } from "react";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useTauriQuery, useTauriMutation, errorMessage } from "../hooks/useInvoke";
+import { useNow } from "../hooks/useNow";
 import { Button } from "../components/ui/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { cn } from "../lib/cn";
@@ -58,6 +59,8 @@ export function ModelsPanel() {
   // nothing else: no pointer at another account (spec §8).
   const { data: marks = [], refetch: refetchMarks } =
     useTauriQuery<AccountMark[]>("list_account_marks");
+  // Nothing announces a reset passing.
+  const now = useNow(30_000);
   const clearMark = useTauriMutation<
     boolean,
     { configDir: string; orgId: string; modelName: string }
@@ -220,7 +223,9 @@ export function ModelsPanel() {
                     </Button>
                   </div>
                 </div>
-                {marksFor(m, marks).map((mark) => {
+                {/* A mark whose reset has passed is no limit: it is not listed,
+                    though its record stays until a turn clears it. */}
+                {marksFor(m, marks).filter((mark) => markIsLive(mark, now)).map((mark) => {
                   const markKey = `${mark.config_dir}|${mark.org_id}|${mark.model_name}`;
                   const errorKey = `${m.id}|${markKey}`;
                   return (
@@ -230,9 +235,9 @@ export function ModelsPanel() {
                     className="flex flex-wrap items-center gap-2 px-4 pb-2 font-code-sm text-code-sm"
                   >
                     <span className="break-words">
-                      <span className={markIsLive(mark) ? "text-warning" : "text-muted"}>
+                      <span className="text-warning">
                         {mark.email ? `${mark.email}: ` : ""}
-                        {formatLimitMark(mark).headline}
+                        {formatLimitMark(mark, now).headline}
                       </span>
                       <span className="text-muted"> — "{mark.limited_text}"</span>
                     </span>

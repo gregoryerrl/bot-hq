@@ -281,7 +281,8 @@ describe("the classic Settings control", () => {
         <RouterProvider router={router} />
       </QueryClientProvider>,
     );
-    expect(await screen.findByRole("radio", { name: /Classic/ })).toBeChecked();
+    expect(await screen.findByRole("radio", { name: /^Classic.* in use$/ })).toBeChecked();
+    expect(screen.getAllByText("in use")).toHaveLength(1);
     fireEvent.click(screen.getByRole("radio", { name: /Relay/ }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/relay"));
     expect(mockInvoke).toHaveBeenCalledWith("set_app_setting", { key: "ui_shell", value: "relay" });

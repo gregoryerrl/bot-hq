@@ -323,6 +323,29 @@ describe("Settings → Models — usage-limit marks (0091)", () => {
     );
   });
 
+  it("leaves out a limit whose reset has passed, and keeps one with no reset time", async () => {
+    const mark = (model_name: string, limited_until: string | null): AccountMark => ({
+      config_dir: "",
+      org_id: "org-1",
+      model_name,
+      email: null,
+      limited_until,
+      limited_text: "limit reached",
+      marked_at: new Date(Date.now() - 86_400_000).toISOString(),
+    });
+    mockBackend(
+      [
+        { ...OPUS, id: "m-ended", display_name: "Ended", model_name: "ended" },
+        { ...OPUS, id: "m-open", display_name: "Open", model_name: "open" },
+      ],
+      [mark("ended", new Date(Date.now() - 3600 * 1000).toISOString()), mark("open", null)],
+    );
+    renderPanel();
+    const limits = await screen.findAllByTestId("model-limit");
+    expect(limits).toHaveLength(1);
+    expect(limits[0]).toHaveTextContent("no reset time given");
+  });
+
   it("a failed Clear shows its error under its own row only", async () => {
     const until = new Date(Date.now() + 3600 * 1000).toISOString();
     const markOn = (model_name: string): AccountMark => ({

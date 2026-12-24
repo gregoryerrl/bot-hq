@@ -15,6 +15,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a tile says what is needed, and an answered card says what it was.** On the Desk a tile shows the card's question or the first line of the halt's reason instead of "halted — your move", and long titles stop at two lines. The Queue's list shows two lines of each question. On its Answered side every row shows the command that was asked about, links to its session, names the Driver that answered by its session's title, and always has a time; the key hint shows only where a card can be answered.
 
+**Settings and the session lists say what holds now.** The Interface tab marks the interface in use, in either one. A usage limit whose reset has passed is no longer listed under Models. A session's id is shown whole, so two sessions no longer look the same in Archive. The New session dialog names both the claude and the codex CLI, and Notifications says where the window shows what waits on you, and that your system can still block a notification bot-hq sends.
+
 **Relay: Agents no longer lists every finished task.** A project's done and dropped tasks are one row with their count; click it to see them.
 
 **Relay: the Driver radio draws lists, tables and code.** The Driver's chat, its log and its handoff showed Markdown's stars and pipes; they are now drawn as they are on a session's page. A very long log shows its newest part, with a link to the whole document.

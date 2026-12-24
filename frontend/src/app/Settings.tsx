@@ -32,7 +32,6 @@ import type {
   SessionInfo,
   UpdateInfo,
 } from "../lib/bindings";
-import { shortSessionId } from "../lib/sessionId";
 import { Skeleton } from "../components/ui/Skeleton";
 import { fieldClass } from "../components/ui/field";
 import { Chip } from "../components/ui/Chip";
@@ -490,7 +489,7 @@ function ArchivePanel() {
                   </p>
                   <p className="font-code-sm text-code-sm text-muted">
                     <code className="text-on-surface-variant">
-                      {shortSessionId(s.id)}
+                      {s.id}
                     </code>
                     <span className="mx-2 text-on-surface-variant/60">·</span>
                     closed {formatTimestamp(s.closed_at ?? "") || "—"}
@@ -767,9 +766,10 @@ function NotificationsPanel() {
       </h2>
       <p className="mt-1 max-w-prose font-body-md text-body-md text-muted">
         While the window is unfocused, bot-hq escalates needs-you moments to
-        your machine&rsquo;s notifications. The in-app bell counts parked
-        questions; OS escalation deliberately covers more — questions and
-        approvals, gated commands, and session halts. Repeats are
+        your machine&rsquo;s notifications: questions and approvals, gated
+        commands, and session halts. The window itself always shows them, on
+        the classic interface&rsquo;s bell and in Relay&rsquo;s Queue and
+        Desk. Repeats are
         cooldown-suppressed and simultaneous waits coalesce into one summary.
       </p>
 
@@ -780,8 +780,8 @@ function NotificationsPanel() {
           </div>
           <div className="mt-0.5 max-w-prose font-code-sm text-code-sm text-on-surface-variant">
             {enabled
-              ? "On — escalations toast while the window is unfocused."
-              : "Off — everything stays in the in-app bell, tray and banners."}
+              ? "On in bot-hq — sent while the window is unfocused. Your system can still block them: a test shows whether one arrives."
+              : "Off — what waits on you shows in the window only."}
           </div>
         </div>
         <Button

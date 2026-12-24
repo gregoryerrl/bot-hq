@@ -4,8 +4,8 @@ import { useTauriQuery, errorMessage } from "../hooks/useInvoke";
 import { UI_SHELL_KEY, UI_SHELL_QUERY_KEY, parseUiShell, setUiShell, type UiShell } from "./shellSetting";
 
 /**
- * The classic Settings page's one Relay control: which interface the window
- * shows. Choosing Relay moves the window there (the shell gate follows the
+ * Settings' one Relay control, on the same tab in both interfaces: which one
+ * the window shows, the one in use marked. Choosing Relay moves the window there (the shell gate follows the
  * cached setting); the way back is the same control inside Relay.
  */
 export function ShellChoice() {
@@ -29,8 +29,8 @@ export function ShellChoice() {
         <legend className="sr-only">Interface shell</legend>
         {(
           [
-            ["classic", "Classic — this interface"],
-            ["relay", "Relay — the new desk, queue and Driver radio (being built; the classic interface stays one click away)"],
+            ["classic", "Classic — the dashboard, the planner and a page per session"],
+            ["relay", "Relay — the desk, the queue and the Driver radio; the classic interface stays one click away"],
           ] as const
         ).map(([value, label]) => (
           <label key={value} className="flex items-center gap-2">
@@ -43,6 +43,10 @@ export function ShellChoice() {
               className="size-4 accent-primary"
             />
             <span className="font-body-md text-body-md text-on-surface">{label}</span>
+            {/* Not before the setting is read: it falls back to classic. */}
+            {data !== undefined && current === value && (
+              <span className="shrink-0 rounded border border-primary px-1.5 font-code-sm text-code-sm text-primary">in use</span>
+            )}
           </label>
         ))}
       </fieldset>

@@ -55,7 +55,6 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ArrowLeftIcon, BranchIcon, EditIcon, GearIcon, MicIcon, WarnIcon } from "../components/icons";
 import { Skeleton } from "../components/ui/Skeleton";
 import { invoke } from "@tauri-apps/api/core";
-import { shortSessionId } from "../lib/sessionId";
 import { Chip } from "../components/ui/Chip";
 import { ParticipantChip, accountTagOf } from "../components/ParticipantChip";
 import { authorColorClass } from "../components/authorColor";
@@ -587,9 +586,7 @@ export function SessionView() {
           </p>
         )}
         <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 font-code-sm text-code-sm text-on-surface-variant">
-          <code className="shrink-0 font-code-sm text-code-sm text-muted" title={sessionId}>
-            {shortSessionId(sessionId)}
-          </code>
+          <code className="break-all font-code-sm text-code-sm text-muted">{sessionId}</code>
           {session.base_repo_path && (
             <span
               className="inline-flex shrink-0 items-center gap-1 text-muted"

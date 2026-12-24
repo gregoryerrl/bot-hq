@@ -20,7 +20,6 @@ import { authorColorClass } from "./authorColor";
 import { WarnIcon } from "./icons";
 import { authorLabel } from "../lib/participants";
 import { Chip } from "./ui/Chip";
-import { shortSessionId } from "../lib/sessionId";
 
 interface SessionTileProps {
   session: SessionInfo;
@@ -119,12 +118,9 @@ function SessionTileImpl({
           {/* Wraps at three columns: id + phase + NEEDS DIRECTION + SOLO run
               past ~330 px, and the tile is overflow-hidden. */}
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {/* The one session-id form the app shows everywhere (the visual
-                pass, S4): `s-69ef19`, as typed — label-caps never uppercases
-                an identifier (DESIGN.md amendments). It was `S-69EF` here. */}
-            <code className="font-code-sm text-code-sm text-muted" title={session.id}>
-              {shortSessionId(session.id)}
-            </code>
+            {/* Whole, as typed: a controller names its sessions, and two of
+                them can share the first eight characters. */}
+            <code className="break-all font-code-sm text-code-sm text-muted">{session.id}</code>
             <SessionPhaseChip phase={phase} closed={closed} />
             {!closed && (
               <HealthDot

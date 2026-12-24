@@ -7,7 +7,6 @@ import { needsYou, needsYouBySession, needsYouParts } from "../lib/attention";
 import { useNow } from "../hooks/useNow";
 import { useSessionHalts } from "../hooks/useSessionHalts";
 import type { SessionInfo } from "../lib/bindings";
-import { shortSessionId } from "../lib/sessionId";
 
 // `list_pending_tray` returns durable pending session_tray rows for open
 // sessions. Typed locally as the subset this notifier reads (it only groups by
@@ -133,7 +132,7 @@ export function PendingTray() {
               >
                 <div className="mb-1 flex items-center justify-between gap-2 font-label-caps text-label-caps text-on-surface-variant">
                   <span className="min-w-0 truncate" title={titles.get(sid) ?? sid}>
-                    {titles.get(sid) ?? `Session ${shortSessionId(sid)}`}
+                    {titles.get(sid) ?? `Session ${sid}`}
                   </span>
                   <span className="shrink-0 text-primary">Open →</span>
                 </div>

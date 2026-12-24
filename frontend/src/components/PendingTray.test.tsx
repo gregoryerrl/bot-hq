@@ -70,6 +70,6 @@ describe("PendingTray — the notification bell", () => {
     // A row is named by its session's title when the dashboard's list has
     // it, and by its id otherwise.
     expect(screen.getByText("oct 15 STRYKA")).toBeInTheDocument();
-    expect(screen.getByText("Session s-ask000")).toBeInTheDocument();
+    expect(screen.getByText("Session s-ask00001")).toBeInTheDocument();
   });
 });
