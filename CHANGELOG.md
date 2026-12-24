@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A Driver can wait for one job of a CI run.** `app_control watch` on a `ci_run` takes `job`, with `until: started` or `ended`, and `after_attempt`. A Driver that waits for the macOS job hears when it gets a runner or ends, without waiting for the others, and an attempt it already knows does not wake it. The ending says which step failed, or that GitHub cancelled the job in its queue and why; a watch that runs out of time says where the job stood.
+
 **A restart whose build failed says why.** `restart_status` and the notice to the Driver that asked now name the step that failed (`npm ci`, the import-cycle check, the frontend build, the stylesheet check, `cargo build`, or the check of the built program) and show the last lines of its output, at most 2 KB, with private values removed. Before, they said only that a build command had failed and named a log file no Driver may open.
 
 **Relay: a task's page starts with its result, and Models shows whole ids.** A planner task now shows what its session last said first, drawn as formatted text, then the status buttons in one row (hold the pointer over one for its help) and the brief; the terminal, the messages and the history come after. In Settings, a model's id is written whole with its account under it, Delete is no longer the loudest button of a row, and the Tool Gate page has its title.

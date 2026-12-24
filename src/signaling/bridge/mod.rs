@@ -40,6 +40,7 @@ pub(crate) mod application_admin;
 pub(crate) mod control_claim;
 pub(crate) mod control_events;
 pub(crate) mod control_watches;
+pub(crate) mod control_ci;
 pub(crate) mod control_conditions;
 pub(crate) mod control_since;
 pub(crate) mod control_inbox;

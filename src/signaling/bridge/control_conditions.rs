@@ -3,7 +3,8 @@
 //! process or a time is woken when it holds instead of guessing a countdown.
 //!
 //! **What a condition is.** `app_control watch {request_id, condition,
-//! deadline, every_secs?, wake?}` with one of `ci_run {repo_path, run_id}`,
+//! deadline, every_secs?, wake?}` with one of `ci_run {repo_path, run_id,
+//! job?, until?, after_attempt?}` (what of a run meets it is `control_ci`),
 //! `git_ref {repo_path, ref, from?}`, `path {path, until}`, `process {pid}`,
 //! `time {at}`. The host reads it with commands it builds itself from typed
 //! fields (`gh run view <u64> --repo <owner/name resolved from origin>`,
@@ -20,7 +21,8 @@
 //! deadline. Any other kind past its deadline ends `expired` without a probe:
 //! a late probe cannot tell when its condition became true. A probe that
 //! errs is retried at `every_secs`; three in a row end the watch `failed`,
-//! and a probe that answers resets the count. The end is ONE control event
+//! and a probe that answers resets the count. A `ci_run` watch on a job the
+//! run ended without is `failed` too. The end is ONE control event
 //! (`condition_met` / `condition_expired` / `condition_failed`) under
 //! `condition:<request_id>`, written in one transaction with the watch's
 //! `ended` mark, then handed to the wake engine, which wakes the controller
@@ -36,6 +38,7 @@
 //! moment, at most once a minute per watch and for 30 minutes after the
 //! ending (then the next boot's scan).
 
+use super::control_ci::{self, Ask, CiRun, CiUntil, JobNames, Look};
 use super::*;
 use crate::storage::{condition_event_ref, condition_event_session, ControlActor, ControlWatch, NewConditionWatch, NewControlEvent};
 use anyhow::Context;
@@ -64,6 +67,8 @@ const START_RETRY: Duration = Duration::from_secs(60);
 const START_GIVE_UP_MINUTES: i64 = 30;
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// GitHub's reasons for an ending are read side by side within this.
+const REASON_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,9 +83,19 @@ pub enum PathUntil {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Condition {
+    /// Without the optional fields, met when the whole run is completed; one
+    /// that was not given stays out of the JSON.
     CiRun {
         repo_path: String,
         run_id: u64,
+        /// A part of a job's name, any case: that job alone decides.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<CiUntil>,
+        /// Met only by an attempt after this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_attempt: Option<u64>,
     },
     GitRef {
         repo_path: String,
@@ -135,17 +150,21 @@ pub struct Baseline {
     pub stat: Option<Stat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
+    /// A job watch: the run's jobs that match, or the ones there are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<JobNames>,
+    /// A `ci_run`'s newest look that ended nothing: what an expiry says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<LastLook>,
     /// The exact reads, as the audit records them.
     #[serde(default)]
     pub commands: Vec<String>,
 }
 
-/// A CI run as `gh run view` answers it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CiRun {
-    pub status: String,
-    pub conclusion: Option<String>,
-    pub jobs: Vec<(String, Option<String>)>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LastLook {
+    pub at: String,
+    pub saw: String,
 }
 
 /// What reads a condition's world. The host's own is [`HostProbe`]; a test
@@ -154,6 +173,8 @@ pub trait ConditionProbe: Send + Sync {
     /// `owner/name` of the repository's GitHub `origin`, with `gh` present.
     fn github_repo<'a>(&'a self, repo_dir: &'a Path) -> BoxFuture<'a, Result<String>>;
     fn ci_run<'a>(&'a self, repo_dir: &'a Path, repo: &'a str, run_id: u64) -> BoxFuture<'a, Result<CiRun>>;
+    /// GitHub's own words on why a job ended, if it left any.
+    fn ci_reason<'a>(&'a self, repo_dir: &'a Path, repo: &'a str, job_id: u64) -> BoxFuture<'a, Result<Option<String>>>;
     fn rev_parse<'a>(&'a self, repo_dir: &'a Path, reference: &'a str) -> BoxFuture<'a, Result<String>>;
     fn stat<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Stat>>;
     /// The process's start time, `None` when the pid runs nothing.
@@ -162,6 +183,11 @@ pub trait ConditionProbe: Send + Sync {
 
 /// The host's reads.
 pub struct HostProbe;
+
+/// The GET that says why a job ended: a job's id is its check run's.
+fn annotations_path(repo: &str, job_id: &str) -> String {
+    format!("repos/{repo}/check-runs/{job_id}/annotations")
+}
 
 fn first_line(text: &str) -> String {
     text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
@@ -181,19 +207,21 @@ impl ConditionProbe for HostProbe {
         Box::pin(async move {
             let gh = crate::meeting::github::find_gh().context("gh is not installed")?;
             let mut cmd = crate::process::tokio_command(&gh);
-            cmd.current_dir(repo_dir).args(["run", "view", &run_id.to_string(), "--repo", repo, "--json", "status,conclusion,jobs"]);
+            cmd.current_dir(repo_dir).args(["run", "view", &run_id.to_string(), "--repo", repo, "--json", "status,conclusion,attempt,jobs"]);
             let out = crate::meeting::external::run_bounded(cmd, 1024 * 1024, GH_TIMEOUT).await.context("gh run view")?;
             anyhow::ensure!(out.code == Some(0), "gh run view failed: {}", first_line(&out.stderr));
-            let value: serde_json::Value = serde_json::from_slice(&out.stdout).context("gh run view answered no JSON")?;
-            let text = |v: &serde_json::Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
-            Ok(CiRun {
-                status: text(&value["status"]).context("gh run view answered no status")?,
-                conclusion: text(&value["conclusion"]),
-                jobs: value["jobs"]
-                    .as_array()
-                    .map(|jobs| jobs.iter().map(|j| (text(&j["name"]).unwrap_or_default(), text(&j["conclusion"]))).collect())
-                    .unwrap_or_default(),
-            })
+            CiRun::parse(&serde_json::from_slice(&out.stdout).context("gh run view answered no JSON")?)
+        })
+    }
+
+    fn ci_reason<'a>(&'a self, repo_dir: &'a Path, repo: &'a str, job_id: u64) -> BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let gh = crate::meeting::github::find_gh().context("gh is not installed")?;
+            let mut cmd = crate::process::tokio_command(&gh);
+            cmd.current_dir(repo_dir).args(["api", &annotations_path(repo, &job_id.to_string())]);
+            let out = crate::meeting::external::run_bounded(cmd, 64 * 1024, REASON_TIMEOUT).await.context("gh api")?;
+            anyhow::ensure!(out.code == Some(0), "gh api failed: {}", first_line(&out.stderr));
+            Ok(control_ci::reason(&serde_json::from_slice(&out.stdout).context("gh api answered no JSON")?))
         })
     }
 
@@ -275,9 +303,19 @@ fn cut(text: &str) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Met(String),
-    NotMet,
+    /// With what was seen, for a kind whose expiry says it.
+    NotMet(Option<String>),
+    /// It can no longer be met.
+    Failed(String),
     Expired,
     ProbeError(String),
+}
+
+/// What a probe that answered in time saw.
+enum Seen {
+    Met(String),
+    Nothing,
+    Run(CiRun),
 }
 
 /// A condition's absolute path, as the host reads it.
@@ -337,13 +375,33 @@ impl SignalingBridge {
         let probe = self.condition_probe();
         let mut base = Baseline::default();
         let (condition, next) = match condition {
-            Condition::CiRun { repo_path, run_id } => {
+            Condition::CiRun { repo_path, run_id, job, until, after_attempt } => {
                 anyhow::ensure!(run_id > 0, "run_id must be a positive whole number");
+                anyhow::ensure!(after_attempt != Some(0), "after_attempt must be a positive whole number");
+                anyhow::ensure!(until.is_none() || job.is_some(), "until needs a job; without one the watch is met when the whole run has completed");
+                if let Some(job) = &job {
+                    anyhow::ensure!(
+                        !job.trim().is_empty() && job.chars().count() <= control_ci::MAX_JOB_CHARS && !job.chars().any(char::is_control),
+                        "job must be a part of a job's name, 1–{} characters",
+                        control_ci::MAX_JOB_CHARS
+                    );
+                }
                 let repo_dir = canonical_repo("repo_path", &repo_path).await?;
                 let repo = probe.github_repo(&repo_dir).await?;
-                base.commands.push(format!("gh run view {run_id} --repo {repo} --json status,conclusion,jobs (in {})", repo_dir.display()));
+                if let Some(job) = &job {
+                    let run = probe.ci_run(&repo_dir, &repo, run_id).await?;
+                    let names = run.names(job);
+                    anyhow::ensure!(
+                        !names.matching.is_empty() || !run.over() || run.attempt <= after_attempt.unwrap_or(0),
+                        "CI run {run_id} is over and no job of it matches \"{job}\"; its jobs: {}",
+                        if names.listed.is_empty() { "none".into() } else { names.listed.join(", ") }
+                    );
+                    base.jobs = Some(names);
+                }
+                base.commands.push(format!("gh run view {run_id} --repo {repo} --json status,conclusion,attempt,jobs (in {})", repo_dir.display()));
+                base.commands.push(format!("gh api {} (once it is met, for at most {} jobs that ran no step)", annotations_path(&repo, "<job>"), control_ci::REASONS));
                 base.repo = Some(repo);
-                (Condition::CiRun { repo_path: repo_dir.display().to_string(), run_id }, now)
+                (Condition::CiRun { repo_path: repo_dir.display().to_string(), run_id, job, until, after_attempt }, now)
             }
             Condition::GitRef { repo_path, reference, from } => {
                 anyhow::ensure!(valid_reference(&reference), "ref must be 1–200 characters, not start with '-', and hold no space or control character");
@@ -499,12 +557,18 @@ impl SignalingBridge {
         };
         match verdict {
             Verdict::Met(detail) => self.end_condition(storage, &watch, &actor, &base, "met", &detail).await,
+            Verdict::Failed(detail) => self.end_condition(storage, &watch, &actor, &base, "failed", &detail).await,
             Verdict::Expired => {
-                let detail = format!("the deadline {} passed without the condition (last look {})", stamp(deadline), stamp(now));
+                let detail = match &base.last {
+                    Some(last) => format!("the deadline {} passed without the condition; at the check of {}: {}", stamp(deadline), last.at, last.saw),
+                    None => format!("the deadline {} passed without the condition (last look {})", stamp(deadline), stamp(now)),
+                };
                 self.end_condition(storage, &watch, &actor, &base, "expired", &detail).await
             }
-            Verdict::NotMet => {
-                if let Err(e) = storage.reschedule_condition_watch(watch.id, &stamp(next), 0).await {
+            Verdict::NotMet(saw) => {
+                let seen = saw.map(|saw| Baseline { last: Some(LastLook { at: stamp(now), saw: cut(&saw) }), ..base });
+                let seen = seen.and_then(|base| serde_json::to_string(&base).ok());
+                if let Err(e) = storage.reschedule_condition_watch(watch.id, &stamp(next), 0, seen.as_deref()).await {
                     tracing::warn!(?e, watch = watch.id, "could not reschedule a condition watch");
                 }
             }
@@ -515,7 +579,7 @@ impl SignalingBridge {
                     self.end_condition(storage, &watch, &actor, &base, "failed", &detail).await;
                 } else {
                     tracing::info!(watch = watch.id, errors, %line, "a condition probe failed; retried at the next check");
-                    if let Err(e) = storage.reschedule_condition_watch(watch.id, &stamp(next), errors).await {
+                    if let Err(e) = storage.reschedule_condition_watch(watch.id, &stamp(next), errors, None).await {
                         tracing::warn!(?e, watch = watch.id, "could not reschedule a condition watch");
                     }
                 }
@@ -530,7 +594,7 @@ impl SignalingBridge {
         if let Condition::Time { at } = condition {
             return match parse_instant("at", at) {
                 Ok(at) if now >= at => Verdict::Met(format!("the time {} came (seen {})", stamp(at), stamp(now))),
-                Ok(_) => Verdict::NotMet,
+                Ok(_) => Verdict::NotMet(None),
                 Err(e) => Verdict::ProbeError(first_line(&format!("{e:#}"))),
             };
         }
@@ -544,18 +608,9 @@ impl SignalingBridge {
         let remaining = (deadline - now).to_std().unwrap_or_default();
         let looking = async {
             Ok(match condition {
-                Condition::CiRun { repo_path, run_id } => {
+                Condition::CiRun { repo_path, run_id, .. } => {
                     let repo = base.repo.as_deref().context("the run's repository was not recorded")?;
-                    let run = probe.ci_run(Path::new(repo_path), repo, *run_id).await?;
-                    (run.status == "completed").then(|| {
-                        let jobs: Vec<String> =
-                            run.jobs.iter().map(|(name, conclusion)| format!("{name} {}", conclusion.as_deref().unwrap_or("none"))).collect();
-                        format!(
-                            "CI run {run_id} of {repo} completed: {}; jobs: {}",
-                            run.conclusion.as_deref().unwrap_or("none"),
-                            if jobs.is_empty() { "none".to_string() } else { jobs.join(", ") }
-                        )
-                    })
+                    return Ok(Seen::Run(probe.ci_run(Path::new(repo_path), repo, *run_id).await?));
                 }
                 Condition::GitRef { repo_path, reference, from } => {
                     let old = from.clone().or_else(|| base.rev.clone()).context("the ref's first commit was not recorded")?;
@@ -580,9 +635,10 @@ impl SignalingBridge {
                     Some(_) => None,
                 },
                 Condition::Time { .. } => None,
-            })
+            }
+            .map_or(Seen::Nothing, Seen::Met))
         };
-        let looked: Result<Option<String>> = match tokio::time::timeout(remaining, looking).await {
+        let looked: Result<Seen> = match tokio::time::timeout(remaining, looking).await {
             Ok(looked) => looked,
             Err(_) => return Verdict::Expired,
         };
@@ -590,10 +646,44 @@ impl SignalingBridge {
             return Verdict::Expired;
         }
         match looked {
-            Ok(Some(detail)) => Verdict::Met(detail),
-            Ok(None) => Verdict::NotMet,
+            Ok(Seen::Met(detail)) => Verdict::Met(detail),
+            Ok(Seen::Nothing) => Verdict::NotMet(None),
+            Ok(Seen::Run(run)) => self.judge_run(condition, base, &run).await,
             Err(e) => Verdict::ProbeError(first_line(&format!("{e:#}"))),
         }
+    }
+
+    /// What a CI run read in time means for its watch. Met, GitHub's reasons
+    /// for the jobs that never started are asked for: past the deadline's
+    /// checks and bounded on their own, so that one left unread costs its
+    /// words and never the ending.
+    async fn judge_run(&self, condition: &Condition, base: &Baseline, run: &CiRun) -> Verdict {
+        let (Condition::CiRun { repo_path, run_id, job, until, after_attempt }, Some(repo)) = (condition, base.repo.as_deref()) else {
+            return Verdict::NotMet(None);
+        };
+        let ask = Ask { job: job.as_deref(), until: until.unwrap_or_default(), after_attempt: after_attempt.unwrap_or(0) };
+        let title = format!("CI run {run_id} of {repo}");
+        let jobs = match run.look(ask, base.jobs.as_ref().map_or(&[], |names| &names.matching)) {
+            Look::NotMet => return Verdict::NotMet(Some(run.standing(ask))),
+            Look::NoJob(why) => return Verdict::Failed(format!("{title}, attempt {}, has ended and {why}", run.attempt)),
+            Look::Met(jobs) => jobs,
+        };
+        let probe = self.condition_probe();
+        let reads = jobs.iter().filter(|j| j.never_started() && j.id > 0).take(control_ci::REASONS).map(|j| {
+            let read = tokio::time::timeout(REASON_TIMEOUT, probe.ci_reason(Path::new(repo_path), repo, j.id));
+            async move {
+                match read.await {
+                    Ok(Ok(why)) => why.map(|why| (j.id, why)),
+                    Ok(Err(e)) => {
+                        tracing::info!(run_id, job = j.id, error = %format!("{e:#}"), "GitHub's reason for a job's end was not read");
+                        None
+                    }
+                    Err(_) => None,
+                }
+            }
+        });
+        let reasons: Vec<(u64, String)> = futures::future::join_all(reads).await.into_iter().flatten().collect();
+        Verdict::Met(run.told(&title, ask, jobs, &reasons))
     }
 
     /// Write the ending's one event (with the watch's `ended` mark), record
@@ -787,6 +877,8 @@ pub(crate) mod tests {
     pub(crate) struct FakeProbe {
         pub(crate) errors: StdMutex<VecDeque<String>>,
         pub(crate) ci: StdMutex<Option<CiRun>>,
+        /// GitHub's reason per job id; one that is not here cannot be read.
+        pub(crate) reasons: StdMutex<HashMap<u64, String>>,
         pub(crate) revs: StdMutex<HashMap<String, String>>,
         pub(crate) stats: StdMutex<HashMap<String, Stat>>,
         pub(crate) procs: StdMutex<HashMap<u32, Option<String>>>,
@@ -817,8 +909,11 @@ pub(crate) mod tests {
         fn ci_run<'a>(&'a self, _: &'a Path, _: &'a str, _: u64) -> BoxFuture<'a, Result<CiRun>> {
             Box::pin(async move {
                 self.next_error().await?;
-                Ok(self.ci.lock().unwrap().clone().unwrap_or(CiRun { status: "in_progress".into(), conclusion: None, jobs: vec![] }))
+                Ok(self.ci.lock().unwrap().clone().unwrap_or(CiRun { status: "in_progress".into(), attempt: 1, ..CiRun::default() }))
             })
+        }
+        fn ci_reason<'a>(&'a self, _: &'a Path, _: &'a str, job_id: u64) -> BoxFuture<'a, Result<Option<String>>> {
+            Box::pin(async move { self.reasons.lock().unwrap().get(&job_id).cloned().map(Some).context("no answer") })
         }
         fn rev_parse<'a>(&'a self, _: &'a Path, reference: &'a str) -> BoxFuture<'a, Result<String>> {
             Box::pin(async move {
@@ -935,6 +1030,192 @@ pub(crate) mod tests {
         out
     }
 
+    fn ci_job(id: u64, name: &str, conclusion: &str, steps: usize) -> control_ci::CiJob {
+        let status = if conclusion.is_empty() { "queued" } else { "completed" };
+        let conclusion = (!conclusion.is_empty()).then(|| conclusion.to_string());
+        control_ci::CiJob { id, name: name.into(), status: status.into(), conclusion, steps, ..Default::default() }
+    }
+
+    /// Run attempt 1, completed well, with `jobs`.
+    fn ci_over(jobs: Vec<control_ci::CiJob>) -> CiRun {
+        CiRun { status: "completed".into(), conclusion: Some("success".into()), attempt: 1, jobs }
+    }
+
+    fn ci_running(attempt: u64, jobs: Vec<control_ci::CiJob>) -> CiRun {
+        CiRun { status: "in_progress".into(), conclusion: None, attempt, jobs }
+    }
+
+    /// A job watch ends on its job while the run goes on; the detail says
+    /// why GitHub gave the job up, or that this is not known.
+    #[tokio::test]
+    async fn a_job_watch_ends_with_its_job_and_says_why_it_never_started() {
+        let mut r = rig().await;
+        let deadline = ahead(&r, 3600);
+        let job = |id: &str, until: &str| (id.to_string(), json!({"kind": "ci_run", "repo_path": r.repo, "run_id": 47, "job": "MACOS", "until": until}));
+        *r.probe.ci.lock().unwrap() = Some(ci_running(2, vec![ci_job(1, "ubuntu", "", 0), ci_job(2, "macos-latest", "", 0)]));
+        for (id, condition) in [job("start", "started"), job("end", "ended")] {
+            let w = register(&r, &id, condition, &deadline, None, true).await.unwrap();
+            assert_eq!(w.condition_base.unwrap()["jobs"]["matching"], json!(["macos-latest"]), "the answer names what matches");
+        }
+        r.bridge.run_condition_pass().await;
+        assert!(endings(&r).await.is_empty(), "still queued");
+        // It gets a runner: the one that waits for the start is met.
+        let mut running = ci_job(2, "macos-latest", "", 3);
+        running.status = "in_progress".into();
+        *r.probe.ci.lock().unwrap() = Some(ci_running(2, vec![ci_job(1, "ubuntu", "", 0), running]));
+        shift(&r, 61);
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        assert_eq!(ended.len(), 1, "{ended:#?}");
+        assert_eq!((ended[0].session_id.as_str(), ended[0].kind.as_str()), ("condition:start", "condition_met"));
+        assert_eq!(ended[0].detail.as_deref(), Some("CI run 47 of owner/repo, attempt 2: macos-latest running"));
+        assert_eq!(host_wakes(&mut r.rx).len(), 1);
+
+        // GitHub gives the job up in its queue, in attempt 3: with its reason,
+        // and without one when that cannot be read.
+        for (id, reason, told) in [
+            ("end", Some("The job was not acquired"), "The job was not acquired"),
+            ("unread", None, "who cancelled it is not known"),
+        ] {
+            r.probe.reasons.lock().unwrap().clear();
+            if let Some(reason) = reason {
+                r.probe.reasons.lock().unwrap().insert(2, reason.into());
+            }
+            if id == "unread" {
+                register(&r, id, job(id, "ended").1, &deadline, None, true).await.unwrap();
+            }
+            *r.probe.ci.lock().unwrap() = Some(ci_running(3, vec![ci_job(1, "ubuntu", "", 0), ci_job(2, "macos-latest", "cancelled", 0)]));
+            shift(&r, 61);
+            r.bridge.run_condition_pass().await;
+            let ending = endings(&r).await.pop().unwrap();
+            assert_eq!((ending.session_id, ending.kind.as_str()), (format!("condition:{id}"), "condition_met"));
+            assert_eq!(ending.detail, Some(format!("CI run 47 of owner/repo, attempt 3: macos-latest cancelled in the queue, no step run: {told}")));
+        }
+    }
+
+    /// GitHub's reason is read after the deadline's checks: a watch met in its
+    /// last second stays met when that read passes the deadline.
+    #[tokio::test]
+    async fn a_job_watch_met_in_time_stays_met_while_its_reason_is_read() {
+        struct Slow(Arc<FakeProbe>, Arc<std::sync::OnceLock<Weak<SignalingBridge>>>);
+        impl ConditionProbe for Slow {
+            fn github_repo<'a>(&'a self, p: &'a Path) -> BoxFuture<'a, Result<String>> {
+                self.0.github_repo(p)
+            }
+            fn ci_run<'a>(&'a self, p: &'a Path, repo: &'a str, id: u64) -> BoxFuture<'a, Result<CiRun>> {
+                self.0.ci_run(p, repo, id)
+            }
+            fn ci_reason<'a>(&'a self, _: &'a Path, _: &'a str, _: u64) -> BoxFuture<'a, Result<Option<String>>> {
+                let bridge = self.1.get().and_then(Weak::upgrade).unwrap();
+                Box::pin(async move {
+                    bridge.condition_clock_offset_secs.fetch_add(3600, Ordering::SeqCst);
+                    Ok(Some("read late".into()))
+                })
+            }
+            fn rev_parse<'a>(&'a self, p: &'a Path, reference: &'a str) -> BoxFuture<'a, Result<String>> {
+                self.0.rev_parse(p, reference)
+            }
+            fn stat<'a>(&'a self, p: &'a Path) -> BoxFuture<'a, Result<Stat>> {
+                self.0.stat(p)
+            }
+            fn process_start(&self, pid: u32) -> BoxFuture<'_, Result<Option<String>>> {
+                self.0.process_start(pid)
+            }
+        }
+        let r = rig().await;
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(r.storage.clone()).await;
+        let me = Arc::new(std::sync::OnceLock::new());
+        let _ = me.set(Arc::downgrade(&bridge));
+        let _ = bridge.condition_probe.set(Arc::new(Slow(r.probe.clone(), me)));
+        *r.probe.ci.lock().unwrap() = Some(ci_running(1, vec![ci_job(2, "macos", "cancelled", 0)]));
+        let condition = serde_json::from_value(json!({"kind": "ci_run", "repo_path": r.repo, "run_id": 47, "job": "macos"})).unwrap();
+        bridge
+            .control_condition_watch_upsert(&r.storage, &r.actor, "late", condition, Some(ahead(&r, 60)), None, true, None, None)
+            .await
+            .unwrap();
+        bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        assert_eq!((ended.len(), ended[0].kind.as_str()), (1, "condition_met"), "{ended:#?}");
+        assert!(ended[0].detail.as_deref().unwrap().ends_with("no step run: read late"));
+    }
+
+    /// An expiry says where the job stood, which attempt that was and when;
+    /// what a run ended without fails its watch.
+    #[tokio::test]
+    async fn an_expired_job_watch_says_where_its_job_stood_and_a_missing_job_fails_it() {
+        let r = rig().await;
+        let ci = |job: &str| json!({"kind": "ci_run", "repo_path": r.repo, "run_id": 47, "job": job, "until": "started"});
+        *r.probe.ci.lock().unwrap() = Some(ci_running(3, vec![ci_job(2, "macos-latest", "", 0)]));
+        let deadline = ahead(&r, 90);
+        register(&r, "queued", ci("macos"), &deadline, None, true).await.unwrap();
+        let none = register(&r, "typo", ci("macso"), &ahead(&r, 3600), None, true).await.unwrap();
+        assert_eq!(none.condition_base.unwrap()["jobs"], json!({"matching": [], "listed": ["macos-latest"]}), "what there is, when nothing matches");
+        r.bridge.run_condition_pass().await;
+        let last = watch(&r, "queued").await.unwrap().condition_base.unwrap()["last"].clone();
+        assert_eq!(last["saw"], "macos-latest still queued, attempt 3");
+        // An error keeps what the last answer saw.
+        r.probe.errors.lock().unwrap().extend(["blip".to_string(), "blip".to_string()]);
+        shift(&r, 61);
+        r.bridge.run_condition_pass().await;
+        shift(&r, 61);
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        assert_eq!((ended.len(), ended[0].kind.as_str()), (1, "condition_expired"), "{ended:#?}");
+        assert_eq!(
+            ended[0].detail,
+            Some(format!("the deadline {deadline} passed without the condition; at the check of {}: macos-latest still queued, attempt 3", last["at"].as_str().unwrap()))
+        );
+
+        *r.probe.ci.lock().unwrap() = Some(ci_over(vec![ci_job(2, "macos-latest", "success", 9)]));
+        shift(&r, 61);
+        r.bridge.run_condition_pass().await;
+        let failed = endings(&r).await.pop().unwrap();
+        assert_eq!((failed.session_id.as_str(), failed.kind.as_str()), ("condition:typo", "condition_failed"));
+        assert_eq!(failed.detail.as_deref(), Some("CI run 47 of owner/repo, attempt 1, has ended and no job matches \"macso\"; its jobs: macos-latest"));
+        // Over at registration: refused with the names, nothing saved.
+        let err = register(&r, "late", ci("macso"), &ahead(&r, 3600), None, true).await.unwrap_err().to_string();
+        assert!(err.contains("no job of it matches \"macso\"; its jobs: macos-latest"), "{err}");
+        assert!(watch(&r, "late").await.is_none());
+        // Unless a later attempt is what it waits for.
+        let mut later = ci("macso");
+        later["after_attempt"] = json!(1);
+        register(&r, "late", later, &ahead(&r, 3600), None, true).await.unwrap();
+    }
+
+    /// The optional fields: what is not given is not stored, so that a watch
+    /// an older build saved reads and retries as before; what cannot be meant
+    /// is refused.
+    #[tokio::test]
+    async fn a_ci_conditions_optional_fields_stay_out_of_what_is_stored() {
+        let r = rig().await;
+        let old = json!({"kind": "ci_run", "repo_path": r.repo, "run_id": 47});
+        let parsed: Condition = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), format!("{{\"kind\":\"ci_run\",\"repo_path\":{},\"run_id\":47}}", json!(r.repo)));
+        let deadline = ahead(&r, 3600);
+        let first = register(&r, "ci", old.clone(), &deadline, None, true).await.unwrap();
+        assert_eq!(register(&r, "ci", old.clone(), &deadline, None, true).await.unwrap().id, first.id);
+        for (field, value, why) in [
+            ("until", json!("ended"), "until needs a job"),
+            ("until", json!("exists"), "unknown variant"),
+            ("job", json!("  "), "part of a job's name"),
+            ("job", json!("x".repeat(101)), "1–100 characters"),
+            ("after_attempt", json!(0), "after_attempt must be"),
+        ] {
+            let mut bad = old.clone();
+            bad[field] = value;
+            let err = register(&r, "bad", bad, &deadline, None, true).await.unwrap_err().to_string();
+            assert!(err.contains(why), "{field}: {err}");
+        }
+        // A whole run waits for the attempt it names, too.
+        *r.probe.ci.lock().unwrap() = Some(ci_over(vec![]));
+        let mut second = old;
+        second["after_attempt"] = json!(1);
+        register(&r, "second", second, &deadline, None, true).await.unwrap();
+        r.bridge.run_condition_pass().await;
+        assert_eq!(endings(&r).await.iter().map(|e| e.session_id.as_str()).collect::<Vec<_>>(), ["condition:ci"]);
+    }
+
     /// Each kind is met by what it names, the ending is ONE event under
     /// `condition:<request_id>` that wakes the controller, and the detail says
     /// what happened.
@@ -948,17 +1229,13 @@ pub(crate) mod tests {
         r.bridge.run_condition_pass().await;
         assert!(endings(&r).await.is_empty(), "in progress: not met");
         assert!(watch(&r, "ci").await.unwrap().next_check_at > ci.next_check_at, "rescheduled");
-        *r.probe.ci.lock().unwrap() = Some(CiRun {
-            status: "completed".into(),
-            conclusion: Some("success".into()),
-            jobs: vec![("ubuntu".into(), Some("success".into())), ("macos".into(), Some("success".into()))],
-        });
+        *r.probe.ci.lock().unwrap() = Some(ci_over(vec![ci_job(1, "ubuntu", "success", 9), ci_job(2, "macos", "success", 9)]));
         shift(&r, 61);
         r.bridge.run_condition_pass().await;
         let ended = endings(&r).await;
         assert_eq!(ended.len(), 1, "{ended:#?}");
         assert_eq!((ended[0].session_id.as_str(), ended[0].kind.as_str()), ("condition:ci", "condition_met"));
-        assert_eq!(ended[0].detail.as_deref(), Some("CI run 47 of owner/repo completed: success; jobs: ubuntu success, macos success"));
+        assert_eq!(ended[0].detail.as_deref(), Some("CI run 47 of owner/repo, attempt 1, completed: success; jobs: ubuntu success, macos success"));
         assert_eq!(ended[0].ref_id, Some(format!("{}:{}", ci.id, r.actor.participant_id)));
         let w = watch(&r, "ci").await.unwrap();
         assert_eq!((w.ended.as_deref(), w.ended_event, w.pending_since), (Some("met"), Some(ended[0].id), Some(ended[0].id)));
@@ -1052,14 +1329,14 @@ pub(crate) mod tests {
         let r = rig().await;
         let deadline = ahead(&r, 600);
         register(&r, "t", json!({"kind": "time", "at": deadline}), &deadline, None, true).await.unwrap();
-        *r.probe.ci.lock().unwrap() = Some(CiRun { status: "completed".into(), conclusion: Some("success".into()), jobs: vec![] });
+        *r.probe.ci.lock().unwrap() = Some(ci_over(vec![]));
         let ci = register(&r, "ci", json!({"kind": "ci_run", "repo_path": r.repo, "run_id": 9}), &deadline, Some(3600), true).await.unwrap();
         assert_eq!(ci.every_secs, Some(3600));
         // The first look is due now, then never later than the deadline.
         *r.probe.ci.lock().unwrap() = None;
         r.bridge.run_condition_pass().await;
         assert_eq!(watch(&r, "ci").await.unwrap().next_check_at.as_deref(), Some(deadline.as_str()), "rescheduled to the deadline, not an hour on");
-        *r.probe.ci.lock().unwrap() = Some(CiRun { status: "completed".into(), conclusion: Some("success".into()), jobs: vec![] });
+        *r.probe.ci.lock().unwrap() = Some(ci_over(vec![]));
         shift(&r, 900);
         let calls = r.probe.calls.load(Ordering::SeqCst);
         r.bridge.run_condition_pass().await;

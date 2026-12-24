@@ -412,7 +412,7 @@ impl SignalingBridge {
                     let before = storage.control_watch(actor.participant_id, &request_id).await.ok().flatten();
                     self.control_condition_watch_upsert(&storage, &actor, &request_id, condition, deadline, every_secs, wake.unwrap_or(true), claim.as_ref(), Some(audit))
                         .await
-                        .map(|watch| Self::watch_reply(before.as_ref(), &watch, "The host checks the condition every every_secs until the deadline and ends the watch with ONE event under condition:<request_id>: condition_met, condition_expired (the deadline passed without it) or condition_failed (three probe errors in a row). With wake (the default here) that event wakes you as any watch does; ack it with ack {request_id, up_to: <its id>}, which also removes the watch. next_check_at says when the host looks next."))
+                        .map(|watch| Self::watch_reply(before.as_ref(), &watch, "The host checks the condition every every_secs until the deadline and ends the watch with ONE event under condition:<request_id>: condition_met, condition_expired (the deadline passed without it) or condition_failed (three probe errors in a row, or a CI run that ended without the job). With wake (the default here) that event wakes you as any watch does; ack it with ack {request_id, up_to: <its id>}, which also removes the watch. next_check_at says when the host looks next."))
                 }
             },
             AppControlRequest::Watch { request_id, sessions, kinds, wake, deadline, every_secs, condition: None } => match claim.as_ref().unwrap().check(self) {

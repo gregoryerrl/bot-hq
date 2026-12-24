@@ -367,12 +367,15 @@ impl Storage {
 
     /// A check that did not end the watch: when to look next, and the
     /// consecutive probe errors so far (0 after a probe that answered).
-    pub async fn reschedule_condition_watch(&self, id: i64, next_check_at: &str, probe_errors: i64) -> Result<bool> {
+    /// `base`: the baseline with what the check saw, when its kind keeps that.
+    pub async fn reschedule_condition_watch(&self, id: i64, next_check_at: &str, probe_errors: i64, base: Option<&str>) -> Result<bool> {
         Ok(sqlx::query(
-            "UPDATE control_watches SET next_check_at = ?, probe_errors = ?, updated_at = ? WHERE id = ? AND ended IS NULL AND condition IS NOT NULL",
+            "UPDATE control_watches SET next_check_at = ?, probe_errors = ?, condition_base = COALESCE(?, condition_base), updated_at = ? \
+             WHERE id = ? AND ended IS NULL AND condition IS NOT NULL",
         )
         .bind(next_check_at)
         .bind(probe_errors)
+        .bind(base)
         .bind(now_utc())
         .bind(id)
         .execute(&self.pool)

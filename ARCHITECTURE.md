@@ -1462,7 +1462,8 @@ the loop two controllers can build by naming each other's sessions with
 
 **Condition watches** (Stage B item 3; `signaling::bridge::control_conditions`,
 migration 0119). `watch` with a `condition` in place of `sessions`/`kinds` —
-`ci_run {repo_path, run_id}`, `git_ref {repo_path, ref, from?}`,
+`ci_run {repo_path, run_id, job?, until?, after_attempt?}`,
+`git_ref {repo_path, ref, from?}`,
 `path {path, until: exists|gone|changed}`, `process {pid}` (unix) or
 `time {at}` — plus a `deadline` (RFC 3339 UTC, at most 48 h ahead) and
 `every_secs` (default 60; 30–3600, at least 60 for `ci_run`; `wake` defaults to
@@ -1484,7 +1485,8 @@ when that mark cannot be written nothing is read or saved. The scheduler tick
 (10 s) starts one pass at a time (`spawn_condition_pass`): the due time watches
 first, then each other due row, with the time watches that came due during a
 probe checked again after it (a time watch waits behind at most one probe, its
-own timeout bounded at 30 s for `gh`, 10 s for `git`), each row read with a
+own timeout bounded at 30 s for `gh`, 10 s for `git`, and 10 s more for the
+reasons of a CI ending), each row read with a
 fresh clock: a lost grant drops the watch; a `time` watch is met whenever
 `now ≥ at` (however late it is seen); any other kind past its deadline is
 expired without a probe; else a probe, bounded by the time left to the
@@ -1513,6 +1515,26 @@ starts nothing. The boot respawn counts an undelivered ending as attention: a
 session owed only by conditions' endings starts through the same recheck
 (`sessions_owed_a_boot_start` tells the two apart in the same read), one with
 an event watch's attention as before.
+
+**A CI watch on one job** (`signaling::bridge::control_ci`). A `ci_run` without
+`job` is met when the whole run is completed. With `job` (a part of a job's
+name, any case) the other jobs do not matter: `until: ended`, the default, is
+met when it is completed, `until: started` when it has a runner or ended
+without one (only the job's `status` says so: GitHub fills `startedAt` while it
+is queued). `after_attempt: N` is met by an attempt above N only. Fields not
+given stay out of the stored JSON. A job watch reads the run once when it is
+registered and answers with the names that match, or the ones there are
+(`condition_base.jobs`); a run that is over without such a job is refused. When
+several match, all have to satisfy it, and every name that matched at the
+registration has to be there: right after a re-run GitHub can list a part of
+the jobs. A run that ends without a job the watch waits for ends it
+`condition_failed`, never met. The detail names the attempt and, failures
+first, each job: the step it failed at, or "cancelled in the queue after N min,
+no step run" with GitHub's reason, which is the job's annotation, one more GET
+for at most three jobs (10 s, 200 characters each). That read comes after the
+deadline's checks and can only cost its own words. Every look that ends nothing
+keeps what it saw (`condition_base.last`), and an expiry says it: "macos-latest
+still queued, attempt 3". bot-hq re-runs and cancels nothing.
 
 **A halt held for one watch** (`hold_for`, B3.2). `halt` / `mark_awaiting_user`
 with `hold_for: <request_id>` declare the halt and its hold in one statement
