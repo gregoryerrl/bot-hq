@@ -257,8 +257,8 @@ interface OpenCard {
 }
 
 /** Hands `el` the focus, unless the user is typing somewhere. */
-function focusOf(el: HTMLElement | null | undefined) {
-  if (!document.activeElement?.matches("input, textarea, select, [contenteditable]")) el?.focus();
+function focusOf(el: HTMLElement | null | undefined, how?: FocusOptions) {
+  if (!document.activeElement?.matches("input, textarea, select, [contenteditable]")) el?.focus(how);
 }
 
 function Tuned({
@@ -561,14 +561,16 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
   useEffect(() => {
     if (!open.id || picked.current !== open.id) return;
     picked.current = null;
-    focusOf(pane.current?.querySelector<HTMLElement>(".rl-qcard"));
+    focusOf(pane.current?.querySelector<HTMLElement>(".rl-qcard"), { preventScroll: true });
   }, [open.id, picked]);
   const outcome = !opened && open.id ? settled[open.id] : undefined;
   useEffect(() => {
     if (outcome) focusOf(after.current);
   }, [outcome]);
-  // A row that comes or goes above the open card must not move the card's
-  // buttons under the pointer (WebKit does not anchor a scroll by itself).
+  // A card that opens is shown from its row on, at the top of the pane, not
+  // where the last one was scrolled to. After that a row that comes or goes
+  // above it must not move the card's buttons under the pointer (WebKit does
+  // not anchor a scroll by itself).
   const stood = useRef<{ id: string; top: number } | null>(null);
   useLayoutEffect(() => {
     const row = pane.current?.querySelector<HTMLElement>('.rl-rcard[aria-expanded="true"]');
@@ -577,6 +579,7 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
       return;
     }
     if (stood.current?.id === open.id) pane.current.scrollTop += row.offsetTop - stood.current.top;
+    else pane.current.scrollTop += row.getBoundingClientRect().top - pane.current.getBoundingClientRect().top;
     stood.current = { id: open.id, top: row.offsetTop };
   });
   return (
@@ -618,7 +621,8 @@ function CardRow({ card, expanded, onClick }: { card: Card; expanded?: boolean; 
       onClick={once(onClick)}
     >
       <small>{what}</small>
-      {line}
+      {/* Its card stands whole under an open row. */}
+      <strong className={expanded ? "rl-clamp2" : undefined}>{line}</strong>
     </button>
   );
 }

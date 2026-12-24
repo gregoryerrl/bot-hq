@@ -441,6 +441,19 @@ describe("the selection", () => {
     expect(screen.getByRole("region", { name: /Approval from/ })).toHaveTextContent("Second gate?");
   });
 
+  it("shows another card from its top, wherever the last one was scrolled to", async () => {
+    pending = [gate(), gate({ choice_id: "c-2", prompt: "Second gate?\n`git push`", asked_at: "2026-12-21T11:00:00Z" })];
+    renderQueue("/relay/queue?card=c-1");
+    await screen.findByRole("region", { name: /Approval from/ });
+    const scroll = () => document.querySelector(".rl-qscroll")!;
+    scroll().scrollTop = 500;
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    expect(scroll().scrollTop).toBe(500);
+    fireEvent.click(screen.getByRole("button", { name: /Second gate\?/ }));
+    await waitFor(() => expect(screen.getByRole("region", { name: /Approval from/ })).toHaveTextContent("Second gate?"));
+    expect(scroll().scrollTop).toBe(0);
+  });
+
   it("stays on its card when a refetch brings a card ahead of it", async () => {
     pending = [card({ choice_id: "c-q", prompt: "Later question?" })];
     renderQueue("/relay/queue?card=c-q");

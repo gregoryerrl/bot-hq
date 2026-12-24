@@ -217,7 +217,8 @@ export function Queue() {
               </button>
             ))}
           </nav>
-          <div className="rl-scroll rl-qscroll">
+          {/* Keyed: another card is shown from its top, not where the last one was scrolled to. */}
+          <div key={selectedId} className="rl-scroll rl-qscroll">
             {selected ? (
               <QueueCard
                 key={selected.choice_id}

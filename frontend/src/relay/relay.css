@@ -338,6 +338,7 @@
   gap: 12px;
 }
 .relay .rl-qcard:focus-within { border-color: var(--grape); box-shadow: 0 0 0 1px var(--grape); }
+.relay .rl-qcard.rl-unaimed button, .relay .rl-qcard.rl-unaimed a { pointer-events: none; }
 .relay .rl-qcard.rl-stops { border-left: 3px solid var(--bad); }
 .relay .rl-qhd { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .relay .rl-kindb { font-size: 11px; font-weight: 700; letter-spacing: 0.02em; padding: 2px 7px; border-radius: 4px; color: var(--inverse); background: var(--grape); }
@@ -506,6 +507,7 @@
 .relay .rl-rscroll .rl-q { font-size: 14px; }
 .relay .rl-rscroll .rl-after { padding: 26px 19px; border-bottom: 1px solid var(--line); }
 .relay .rl-rcard small { display: block; font-size: 12px; color: var(--dim); }
+.relay .rl-rcard strong { font-weight: inherit; }
 .relay .rl-rcard span { display: block; margin-top: 6px; font-size: 12px; color: var(--driver); white-space: pre-line; overflow-wrap: anywhere; }
 @media (max-height: 800px) {
   .relay .rl-station { padding-block: 6px; }

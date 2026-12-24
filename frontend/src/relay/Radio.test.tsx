@@ -674,6 +674,80 @@ describe("the Driver radio", () => {
     }
   });
 
+  it("takes no answer by the mouse from a card that has just opened, until the mouse has moved", async () => {
+    pending = [tray("s-1", "choice", "Which slice next?")];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
+    fireEvent.click(await radio().findByRole("button", { name: /Which slice next\?/ }), { detail: 1 });
+    const yes = () => within(radio().getByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ });
+    // A later single click, with the mouse where it was: also after the move
+    // the browser reports because the page changed under it, and a small one.
+    fireEvent.click(yes(), { detail: 1 });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 400 });
+    fireEvent.mouseMove(window, { clientX: 303, clientY: 404 });
+    fireEvent.click(yes(), { detail: 1 });
+    expect(calls("send_user_response")).toHaveLength(0);
+    expect(yes()).toBeEnabled();
+    // Aimed at, it answers.
+    fireEvent.mouseMove(window, { clientX: 300, clientY: 440 });
+    fireEvent.click(yes(), { detail: 1 });
+    await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+  });
+
+  it("takes an answer after the wheel has turned, but not after the run-out of an earlier turn", async () => {
+    pending = [tray("s-1", "choice", "Which slice next?")];
+    const now = performance.now.bind(performance);
+    let later = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + later);
+    try {
+      renderRelay();
+      await radio().findByRole("region", { name: "Driver of alpha" });
+      fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
+      fireEvent.click(await radio().findByRole("button", { name: /Which slice next\?/ }), { detail: 1 });
+      const yes = within(radio().getByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ });
+      for (let i = 0; i < 20; i++) {
+        fireEvent.wheel(window);
+        later += 16;
+      }
+      fireEvent.click(yes, { detail: 1 });
+      expect(calls("send_user_response")).toHaveLength(0);
+      later += 1000;
+      fireEvent.wheel(window);
+      fireEvent.click(yes, { detail: 1 });
+      await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("shows a card that opens from its row on, wherever the last one was scrolled to", async () => {
+    // The first row stands at the list's top, the other 900 px below it.
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const pane = this.closest(".rl-rscroll");
+      const at = [...(pane?.querySelectorAll(".rl-rcard") ?? [])].indexOf(this);
+      return { top: at < 0 ? 100 : 100 + 900 * at - (pane?.scrollTop ?? 0) } as DOMRect;
+    });
+    try {
+      renderRelay();
+      await radio().findByRole("region", { name: "Driver of alpha" });
+      fireEvent.click(radio().getByRole("tab", { name: "Cards 2" }));
+      const rows = (await radio().findAllByRole("button", { expanded: false })).filter((b) => b.matches(".rl-rcard"));
+      const pane = rows[0]!.closest(".rl-rscroll")!;
+      fireEvent.click(rows[0]!);
+      expect(pane.scrollTop).toBe(0);
+      pane.scrollTop = 640;
+      fireEvent.click(rows[1]!);
+      expect(rows[1]).toHaveAttribute("aria-expanded", "true");
+      expect(pane.scrollTop).toBe(900);
+      // Back up to the first, its row above the pane's top by then.
+      fireEvent.click(rows[0]!);
+      expect(pane.scrollTop).toBe(0);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
   it("moves its scroll with a row that comes above the open card, so its buttons stay under the pointer", async () => {
     pending = [tray("s-1", "approval", "Push the branch?")];
     // The open card's row stands 50 px down for each row above it.
