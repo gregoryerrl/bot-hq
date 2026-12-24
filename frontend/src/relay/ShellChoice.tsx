@@ -23,9 +23,9 @@ export function ShellChoice() {
     }
   };
   return (
-    <section className="mt-gutter rounded-lg border border-outline-variant bg-surface-container p-4">
-      <h3 className="font-headline-md text-headline-md text-on-surface">Interface</h3>
-      <fieldset className="mt-3 flex flex-col gap-2">
+    <section>
+      <h2 className="font-headline-lg text-headline-lg text-on-surface">Interface</h2>
+      <fieldset className="mt-6 flex flex-col gap-2 rounded-lg border border-outline-variant bg-surface-container p-4">
         <legend className="sr-only">Interface shell</legend>
         {(
           [

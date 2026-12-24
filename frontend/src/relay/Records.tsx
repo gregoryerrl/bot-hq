@@ -144,9 +144,13 @@ export function Records() {
   );
 }
 
+/** What `list_projects` calls the files that belong to every project. */
+const LIBRARY_ROOT = "_globals";
+
 function Projects() {
   const projects = useTauriQuery<ProjectView[]>("list_projects", {});
-  const list = projects.data ?? [];
+  // The library's own root is listed beside the projects; it is none, and has no scopes.
+  const list = (projects.data ?? []).filter((p) => p.name !== LIBRARY_ROOT);
   const focus = useQueries({
     queries: list.map((p) => ({
       queryKey: ["cl_read_file", { project: p.name, filePath: FOCUS_FILE }],

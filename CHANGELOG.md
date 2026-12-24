@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: small corrections of the look.** Buttons under a list no longer touch it on Day and in the radio's Watches. The Planner and Plugins pages are as wide as Sessions, with the scrollbar at the edge. An empty Queue says so once. Records no longer lists the library's own folder as a project. Settings' Interface tab has a title. Explanations on the task page and in Settings are in the reading font.
+
 **Relay: every open project has a colour of its own.** Two projects could stand on the Desk in the same colour, or in two blues hard to tell apart. While the palette has one left, no two on the page share one.
 
 **Relay: Agents says states in the words of the other pages.** "Busy", "Idle", "Dormant" and "Runtime stopped" now read "Working", "At rest", "Not running" and "Stopped after errors". A working session's row shows its newest line.

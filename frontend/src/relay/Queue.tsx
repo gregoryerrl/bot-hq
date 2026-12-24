@@ -197,8 +197,8 @@ export function Queue() {
         </p>
       ) : (
         <div className="rl-inbox">
+          {/* An empty list keeps its place: the page beside it says there is no card. */}
           <nav className="rl-inlist" aria-label="Open cards">
-            {cards.length === 0 && <p className="rl-empty">No card to answer.</p>}
             {cards.map((c) => (
               <button
                 key={c.choice_id}

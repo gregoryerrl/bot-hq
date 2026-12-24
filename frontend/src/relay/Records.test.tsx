@@ -48,6 +48,8 @@ beforeEach(() => {
     switch (command) {
       case "list_projects":
         return [
+          // The library's root, which is no project.
+          { name: "_globals", display_name: "_globals" },
           { name: "alpha", display_name: "alpha" },
           { name: "beta", display_name: "beta" },
           { name: "gamma", display_name: "gamma" },

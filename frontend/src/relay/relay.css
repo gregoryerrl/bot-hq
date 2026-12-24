@@ -74,6 +74,9 @@
 /* A height, not a minimum: the hosted pages size themselves with `h-full`,
    which resolves only against one, and scroll inside it. */
 .relay .rl-hosted { height: 100%; min-height: 0; }
+/* A hosted page that scrolls in its own centred column: one width for all of
+   them (the Sessions page's), and the scrollbar at the pane's edge. */
+.relay .rl-hosted .mx-auto.h-full.overflow-y-auto { max-width: none; padding-inline: max(24px, calc((100% - 72rem) / 2 + 24px)); }
 .relay .rl-icon { width: 17px; height: 17px; flex: none; }
 .relay .rl-sprite { width: 32px; height: 34px; flex: none; vertical-align: middle; }
 .relay [class*="rl-"]:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; border-radius: 4px; }
@@ -243,7 +246,9 @@
 .relay .rl-clamp2,
 .relay .rl-inlist strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .relay .rl-topic {
-  display: block;
+  /* A button centres what it holds: a one-line title keeps to the top. */
+  display: flex;
+  align-items: flex-start;
   text-align: left;
   font-size: 16px;
   line-height: 1.28;
@@ -440,6 +445,7 @@
 .relay .rl-rscroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
 .relay .rl-rscroll .rl-empty { padding: 16px 19px; }
 .relay .rl-rscroll .rl-alert { padding: 12px 19px; }
+.relay .rl-rscroll > .rl-soft { margin: 14px 19px; }
 .relay .rl-airchat { padding: 4px 18px 8px; }
 .relay .rl-earlier { margin: 8px 0; font-size: 12px; color: var(--dim); }
 .relay .rl-earlier a,
@@ -588,6 +594,8 @@
 .relay .rl-newsession { margin-left: 10px; }
 
 /* Day and the journal. */
+.relay .rl-day section > .rl-soft { margin: 10px 8px 0 0; }
+.relay .rl-day section > h3 + .rl-soft { margin-top: 4px; }
 .relay .rl-foryou li { display: flex; align-items: stretch; gap: 6px; }
 .relay .rl-foryou .rl-arow { flex: 1; min-width: 0; flex-direction: column; align-items: stretch; gap: 3px; }
 .relay .rl-foryou .rl-atitle, .relay .rl-foryou .rl-preview { overflow-wrap: anywhere; }
@@ -615,6 +623,8 @@
 .relay .rl-evagent, .relay .rl-evref, .relay .rl-evsrc { font: 12px var(--mono); color: var(--mute); }
 .relay .rl-evdetail { flex-basis: 100%; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 var(--mono); color: var(--text); margin: 2px 0 0; }
 .relay .rl-drivers > li { padding: 9px 12px; border-radius: 9px; background: var(--surf); border: 1px solid var(--line); }
+.relay .rl-drivers .rl-empty { padding: 4px 0 0; text-align: left; }
+.relay .rl-drivers .rl-rcard { margin-top: 6px; padding: 8px 0 0; border-bottom: 0; border-top: 1px solid var(--line); }
 .relay .rl-drivers a { color: var(--grape); }
 
 /* Records: focus.md scopes and their ⛔ lines, as written. */
@@ -715,9 +725,15 @@
 .relay .rl-skin .font-headline-lg,
 .relay .rl-skin .font-label-caps { font-family: var(--sans); }
 .relay .rl-skin .font-code-sm { font-family: var(--mono); }
-/* Sentences and what is pressed read as Relay's do; ids, paths and commands
-   (a span, a <code>, a <pre>) stay mono. */
+/* Sentences, explanations and what is pressed read as Relay's do; ids, paths
+   and commands (a span, a <code>, a <pre>) stay mono. */
 .relay .rl-skin p.font-code-sm,
+.relay .rl-skin summary.font-code-sm,
+.relay .rl-skin span.break-words.font-code-sm,
+.relay .rl-skin li.break-words.font-code-sm,
+.relay .rl-skin .max-w-prose.font-code-sm,
+.relay .rl-skin .font-code-sm.text-muted,
+.relay .rl-skin .font-code-sm.text-warning,
 .relay .rl-skin button.font-code-sm,
 .relay .rl-skin button .font-code-sm,
 .relay .rl-skin label.font-code-sm { font-family: var(--sans); }
