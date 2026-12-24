@@ -1,9 +1,9 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
-import type { ActionItemsPageView, LastUserActivityView, SessionInfo } from "../lib/bindings";
+import type { ActionItemView, ActionItemsPageView, LastUserActivityView, SessionInfo } from "../lib/bindings";
 import { formatTimestamp } from "../lib/time";
 import { KIND_LABEL, cardKind, gateQuestion } from "./cards";
 import { JournalView, useJournal, type JournalStart } from "./Journal";
@@ -89,14 +89,42 @@ export function Day() {
   );
 }
 
-/** The FOR YOU documents of the open sessions, newest first, a page at a time. */
+/** The FOR YOU documents: the open ones, and the done ones behind their count. */
 function ForYou() {
+  const [showDone, setShowDone] = useState(false);
+  const [doneCount, setDoneCount] = useState(0);
+  return (
+    <>
+      <ForYouList done={false} onCount={setDoneCount} />
+      {doneCount > 0 && (
+        <button type="button" className="rl-soft" aria-expanded={showDone} onClick={() => setShowDone((s) => !s)}>
+          Done · {doneCount}
+        </button>
+      )}
+      {showDone && doneCount > 0 && <ForYouList done />}
+    </>
+  );
+}
+
+/** The open or the done FOR YOU documents of the open sessions, newest first,
+ *  a page at a time — two reads, so a page of done ones cannot hide an open
+ *  one. Done is the user's own mark, and nothing but this page sets it. */
+function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) => void }) {
+  const client = useQueryClient();
   const q = useInfiniteQuery({
-    queryKey: ["list_action_items"],
+    queryKey: ["list_action_items", { done }],
     initialPageParam: null as number | null,
-    queryFn: ({ pageParam }) => invoke<ActionItemsPageView>("list_action_items", { beforeId: pageParam }),
+    queryFn: ({ pageParam }) => invoke<ActionItemsPageView>("list_action_items", { beforeId: pageParam, done }),
     getNextPageParam: (last) => last.next_before_id ?? undefined,
   });
+  const mark = useMutation({
+    mutationFn: (d: ActionItemView) => invoke("set_action_item_done", { id: d.id, done: !done }),
+    onSettled: () => client.invalidateQueries({ queryKey: ["list_action_items"] }),
+  });
+  const count = q.data?.pages[0]?.done_count;
+  useEffect(() => {
+    if (count !== undefined) onCount?.(count);
+  }, [count, onCount]);
   if (q.isPending) return <p className="rl-empty">Reading the documents…</p>;
   if (q.isError && !q.data)
     return (
@@ -107,18 +135,31 @@ function ForYou() {
   const items = q.data.pages.flatMap((p) => p.items);
   return (
     <>
-      {items.length === 0 && <p className="rl-empty">No FOR YOU documents in the open sessions.</p>}
+      {!done && items.length === 0 && !q.hasNextPage && <p className="rl-empty">No open FOR YOU documents.</p>}
+      {mark.isError && (
+        <p className="rl-alert" role="alert">
+          Could not mark {mark.variables.slug}: {errorMessage(mark.error)}
+        </p>
+      )}
       <ul className="rl-foryou">
         {items.map((d) => (
           <li key={d.id}>
             <Link to={sessionPath(d.session_id)} className="rl-arow" data-rl-item>
               <span className="rl-atitle">{d.slug}</span>
-              {d.done && <span className="rl-achip">Done</span>}
               <span className="rl-anote">
                 {d.title} · {formatTimestamp(d.updated_at)}
               </span>
               {d.first_line && <span className="rl-anote">{d.first_line}</span>}
             </Link>
+            <button
+              type="button"
+              className="rl-soft"
+              aria-label={`${done ? "Not done" : "Done"}: ${d.slug}`}
+              disabled={mark.isPending}
+              onClick={() => mark.mutate(d)}
+            >
+              {done ? "Not done" : "Done"}
+            </button>
           </li>
         ))}
       </ul>

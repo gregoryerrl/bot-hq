@@ -545,6 +545,9 @@
 .relay .rl-newsession { margin-left: 10px; }
 
 /* Day and the journal. */
+.relay .rl-foryou li { display: flex; align-items: stretch; gap: 6px; }
+.relay .rl-foryou .rl-arow { flex: 1; min-width: 0; }
+.relay .rl-foryou .rl-soft { flex: none; padding: 4px 12px; font-size: 12.5px; }
 .relay .rl-span { display: flex; gap: 6px; flex-wrap: wrap; }
 .relay .rl-span button { font: 600 12.5px var(--mono); padding: 5px 10px; border-radius: 7px; background: var(--surf2); color: var(--mute); border: 1px solid var(--line2); }
 .relay .rl-span button[aria-pressed="true"] { background: var(--selected); color: var(--ink); border-color: var(--accent-line); }

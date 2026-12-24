@@ -13,6 +13,8 @@ and in `docs/rebuild-archive/`.
 
 **The general rules say where a line that must be seen goes (#244).** A line an agent writes just before a tool call can arrive as thinking, which bot-hq never posts, and nothing tells its writer. The rules every classic participant starts with now say to put what matters in the turn's closing text or the halt's reason.
 
+**Relay: mark a FOR YOU document done (#249).** Each document in Day's "For you" list has a Done button. The done ones leave the list and stay behind "Done · N", where Not done brings one back. The document itself is not touched, and only you can mark one: agents have no command for it.
+
 **An agent can take its own FOR YOU document off your list (#249).** `session_doc_edit` and `session_doc_write` accept `kind: "none"`: the document stays, its tab no longer says FOR YOU. Only for a document of its own; writing it with `kind: "user_action"` again puts it back, not done. The control-event journal records each change, a Done of yours included, as `user_action`.
 
 **Relay: the Driver radio's chat opens at its newest line.** Fixed: the Chat pane opened at the top of the lines it had read, hours back, with the newest below the fold. It now opens at the end and follows new lines; scroll up to read and it stays where you are until you return to the end.

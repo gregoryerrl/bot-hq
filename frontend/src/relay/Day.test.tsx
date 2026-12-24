@@ -62,8 +62,13 @@ const doc = (id: number, slug: string) => ({
 let last: unknown;
 let journalCalls: Record<string, unknown>[];
 let itemCalls: Record<string, unknown>[];
+const itemNames: Record<number, string> = { 3: "settled-doc", 9: "deploy-command" };
+let doneIds: number[];
+let doneFails: boolean;
 
 beforeEach(() => {
+  doneIds = [];
+  doneFails = false;
   last = { session_id: "s-1", at: "2026-12-21T10:30:00Z" };
   journalCalls = [];
   itemCalls = [];
@@ -95,9 +100,16 @@ beforeEach(() => {
         });
       case "list_action_items":
         itemCalls.push(a);
+        if (a["done"]) return { items: doneIds.map((id) => ({ ...doc(id, itemNames[id]), done: true })), next_before_id: null, done_count: doneIds.length };
         return a["beforeId"] === 7
-          ? { items: [doc(5, "older-doc")], next_before_id: null }
-          : { items: [doc(9, "deploy-command")], next_before_id: 7 };
+          ? { items: [doc(5, "older-doc")], next_before_id: null, done_count: doneIds.length }
+          : doneIds.includes(9)
+            ? { items: [], next_before_id: null, done_count: doneIds.length }
+            : { items: [doc(9, "deploy-command")], next_before_id: 7, done_count: doneIds.length };
+      case "set_action_item_done":
+        if (doneFails) throw { kind: "Unknown", message: "document 9 is no FOR YOU document any more" };
+        doneIds = a["done"] ? [...doneIds, a["id"] as number] : doneIds.filter((id) => id !== a["id"]);
+        return null;
       case "list_controller_sessions":
         return [{ session_id: "s-drv", slugs: ["driver"] }];
       case "get_session_project_info":
@@ -235,8 +247,37 @@ describe("Day", () => {
     expect(await main().findByText("deploy-command")).toBeInTheDocument();
     fireEvent.click(main().getByRole("button", { name: "Older documents" }));
     expect(await main().findByText("older-doc")).toBeInTheDocument();
-    expect(itemCalls).toEqual([{ beforeId: null }, { beforeId: 7 }]);
+    expect(itemCalls).toEqual([{ beforeId: null, done: false }, { beforeId: 7, done: false }]);
     expect(main().queryByRole("button", { name: "Older documents" })).not.toBeInTheDocument();
+  });
+
+  it("marks an item done, keeps the done ones behind their count, and takes one back", async () => {
+    doneIds = [3];
+    renderDay();
+    fireEvent.click(await main().findByRole("button", { name: "Done: deploy-command" }));
+    expect(await main().findByText("No open FOR YOU documents.")).toBeInTheDocument();
+    expect(mockInvoke).toHaveBeenCalledWith("set_action_item_done", { id: 9, done: true });
+    // The done ones are not read until they are asked for.
+    expect(itemCalls.every((c) => c["done"] === false)).toBe(true);
+    const toggle = await main().findByRole("button", { name: "Done · 2" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    fireEvent.click(await main().findByRole("button", { name: "Not done: deploy-command" }));
+    expect(await main().findByRole("button", { name: "Done: deploy-command" })).toBeInTheDocument();
+    expect(mockInvoke).toHaveBeenCalledWith("set_action_item_done", { id: 9, done: false });
+    expect(await main().findByRole("button", { name: "Done · 1" })).toHaveAttribute("aria-expanded", "true");
+    expect(main().getByRole("button", { name: "Not done: settled-doc" })).toBeInTheDocument();
+  });
+
+  it("says so when an item could not be marked, and leaves it where it is", async () => {
+    doneFails = true;
+    renderDay();
+    fireEvent.click(await main().findByRole("button", { name: "Done: deploy-command" }));
+    expect(await main().findByRole("alert")).toHaveTextContent(
+      "Could not mark deploy-command: document 9 is no FOR YOU document any more",
+    );
+    expect(main().getByRole("button", { name: "Done: deploy-command" })).toBeEnabled();
+    expect(main().queryByRole("button", { name: /^Done · / })).toBeNull();
   });
 
   it("re-reads the FOR YOU documents when a document changes or a session closes", async () => {
