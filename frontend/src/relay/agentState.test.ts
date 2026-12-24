@@ -58,6 +58,14 @@ describe("agentRow", () => {
   it("says how a Pause stands", () => {
     const row = agentRow(session("a"), inputs({ runtime: [live("a", "paused", { pause_detail: "turn_in_flight" })] }));
     expect(row).toMatchObject({ state: "paused", note: "a turn is still stopping" });
+    // "Paused" says a settled one whole.
+    const settled = agentRow(session("a"), inputs({ runtime: [live("a", "paused", { pause_detail: "at_rest" })] }));
+    expect(settled).toMatchObject({ state: "paused", note: null });
+  });
+
+  it("says a working session's newest line, without Markdown's marks", () => {
+    const s = { ...session("a"), last_message: "\n**Reading** the `store`\nmore" };
+    expect(agentRow(s, inputs({ runtime: [live("a", "busy")] }))).toMatchObject({ state: "busy", note: "Reading the store" });
   });
 
   it("takes the activity from the snapshot only, so a fresh idle read wins over any older busy", () => {
@@ -87,14 +95,16 @@ describe("agentRow", () => {
 
   it("keeps a dormant session's recorded halt: ordinary and overdue are the user's, one ahead keeps its wake time", () => {
     const s = session("a");
-    expect(agentRow(s, inputs({ halts: [halt("a")] }))).toMatchObject({ state: "yours", note: "halted — your move; no runtime" });
+    expect(agentRow(s, inputs({ halts: [halt("a")] }))).toMatchObject({ state: "yours", note: "halted — your move; not running" });
     expect(agentRow(s, inputs({ halts: [halt("a", EARLIER)] }))).toMatchObject({
       state: "yours",
-      note: "halted — your move (its wake time has passed); no runtime",
+      note: "halted — your move (its wake time has passed); not running",
     });
     const ahead = agentRow(s, inputs({ halts: [halt("a", LATER)] }));
     expect(ahead.state).toBe("dormant");
-    expect(ahead.note).toMatch(/^halted · wakes .+; no runtime$/);
+    expect(ahead.note).toMatch(/^halted · wakes [^;]+$/);
+    // With nothing recorded: what starts it.
+    expect(agentRow(s, inputs())).toMatchObject({ state: "dormant", note: "a message starts it" });
   });
 
   it("keeps the user's move first whatever the runtime does, and says that beside it", () => {
@@ -104,7 +114,7 @@ describe("agentRow", () => {
     expect(mine(live("a", "paused"), { asked: ["a"] })).toMatchObject({ state: "yours", note: "1 question; paused" });
     expect(mine(live("a", "idle", { slot0_health: "dead" }), { halts: [halt("a")] })).toMatchObject({
       state: "yours",
-      note: "halted — your move; a participant's runtime is dead",
+      note: "halted — your move; a participant stopped after errors",
     });
   });
 
@@ -117,7 +127,7 @@ describe("agentRow", () => {
     expect(row({ held: true })).toMatchObject({ state: "held", note: "held at rest by its Driver" });
     expect(row({}, { runtime: [] }, EARLIER)).toMatchObject({
       state: "held",
-      note: "halted · its Driver's move (its wake time has passed); no runtime",
+      note: "halted · its Driver's move (its wake time has passed); not running",
     });
     expect(row({}, { asked: ["a"] })).toMatchObject({ state: "yours", note: "1 question · halted" });
     expect(row({ held: true, cannot_be_woken: "paused" })).toMatchObject({
@@ -130,8 +140,8 @@ describe("agentRow", () => {
     const s = session("a");
     const rest = { drivers: new Set(["a"]), halts: [{ ...halt("a"), at_rest: true }] };
     const running = [live("a", "awaiting_user")];
-    expect(agentRow(s, inputs({ ...rest, runtime: running }))).toMatchObject({ state: "idle", note: "at rest" });
-    expect(agentRow(s, inputs(rest))).toMatchObject({ state: "dormant", note: "at rest; no runtime" });
+    expect(agentRow(s, inputs({ ...rest, runtime: running }))).toMatchObject({ state: "idle", note: null });
+    expect(agentRow(s, inputs(rest))).toMatchObject({ state: "dormant", note: "a message starts it" });
     expect(agentRow(s, inputs({ ...rest, runtime: running, asked: ["a"] }))).toMatchObject({
       state: "yours",
       note: "1 question · at rest",

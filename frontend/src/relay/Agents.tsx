@@ -153,7 +153,7 @@ export function Agents() {
                     <span className="rl-atitle">{r.session.title || "Untitled session"}</span>
                     <span className="rl-aproj">{projectWords(projectOf[r.session.id])}</span>
                     <span>{r.driver && <span className="rl-achip">Driver</span>}</span>
-                    <span className="rl-anote">{r.note}</span>
+                    <span className="rl-anote" title={r.note ?? undefined}>{r.note}</span>
                   </Link>
                 </li>
               ))}

@@ -563,6 +563,8 @@
 .relay .rl-arow .rl-anote { margin-left: auto; text-align: right; }
 .relay .rl-srow .rl-anote,
 .relay .rl-trow .rl-anote { margin-left: 0; text-align: left; }
+/* A working session's newest line may be a long one. */
+.relay .rl-srow .rl-anote { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .relay .rl-aproj { color: var(--mute); font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Fixed columns, so a list's rows line up: title, project, mark, note; and a
    task's number, title, mark, note. An empty cell keeps its place. */

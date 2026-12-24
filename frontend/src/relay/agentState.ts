@@ -1,5 +1,6 @@
 import type { NeedsYou } from "../lib/attention";
 import type { SessionInfo } from "../lib/bindings";
+import { plainLine } from "../lib/plainLine";
 import { haltStanding, standingWords, usersMove } from "../lib/standing";
 import type { AgentHealth } from "../stores/health";
 import type { SessionRuntime } from "../stores/runtime";
@@ -21,8 +22,8 @@ import type { SessionRuntime } from "../stores/runtime";
  * 5. `held` — a halt that is its Driver's move, or its Driver's hold;
  * 6. `dormant` — `get_session_runtime` does not list it: no runtime (the
  *    backend lists the live sessions and the ones stored paused);
- * 7. `idle` — the rest. A Driver at rest and a temporary halt still ahead of
- *    its wake time are said on the row of either.
+ * 7. `idle` — the rest: at rest. A temporary halt still ahead of its wake
+ *    time is said on the row of either.
  */
 export type AgentState = "yours" | "dead" | "paused" | "busy" | "held" | "dormant" | "idle";
 
@@ -39,11 +40,11 @@ export const AGENT_STATE_ORDER: AgentState[] = ["yours", "busy", "held", "paused
 export const AGENT_STATE_LABEL: Record<AgentState, string> = {
   yours: "Your move",
   held: "Its Driver's move",
-  busy: "Busy",
+  busy: "Working",
   paused: "Paused",
-  dead: "Runtime stopped",
-  idle: "Idle",
-  dormant: "Dormant",
+  dead: "Stopped after errors",
+  idle: "At rest",
+  dormant: "Not running",
 };
 
 /** What the Pause's detail says (the classic paused bar's words). */
@@ -74,8 +75,8 @@ export interface AgentInputs {
 
 /** What the runtime does, in the words a row under another state adds. */
 function runtimeWords(row: SessionRuntime | undefined): string | null {
-  if (!row) return "no runtime";
-  if (row.slot0_health === "dead" || row.slot1_health === "dead") return "a participant's runtime is dead";
+  if (!row) return "not running";
+  if (row.slot0_health === "dead" || row.slot1_health === "dead") return "a participant stopped after errors";
   if (row.activity === "paused") return "paused";
   if (row.activity === "busy") return "a turn is running";
   if (row.activity === "cancelling") return "its turn is being cancelled";
@@ -96,20 +97,23 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
     note: notes.filter(Boolean).join("; ") || null,
     driver,
   });
+  // What the group's name already says is not said again on the row.
+  const more = standing === "resting" ? null : words;
   if (usersMove(needs, driver)) return make("yours", words, runs);
-  if (row && (row.slot0_health === "dead" || row.slot1_health === "dead")) return make("dead", runs, words);
+  if (row && (row.slot0_health === "dead" || row.slot1_health === "dead")) return make("dead", more);
   if (row?.activity === "paused") {
     const detail = row.pause_detail;
-    return make("paused", detail ? (PAUSE_DETAIL_WORDS[detail] ?? detail) : null);
+    return make("paused", detail && detail !== "at_rest" ? (PAUSE_DETAIL_WORDS[detail] ?? detail) : null);
   }
-  if (row?.activity === "busy") return make("busy");
+  // Its newest line, as the Sessions tile's quickview has it.
+  if (row?.activity === "busy") return make("busy", plainLine(session.last_message ?? ""));
   if (row?.activity === "cancelling") return make("busy", runs);
   if (standing === "driver" || standing === "held") return make("held", words, runs);
   if (standing === "none" && row?.activity === "awaiting_user") {
     return make("idle", "it says it awaits you, with no card or halt on record");
   }
-  if (!row) return make("dormant", words, words ? runs : "no runtime; a message starts it");
-  return make("idle", words);
+  if (!row) return make("dormant", more ?? "a message starts it");
+  return make("idle", more);
 }
 
 /** Every open session's row, grouped in {@link AGENT_STATE_ORDER}; within a

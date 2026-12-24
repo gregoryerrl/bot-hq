@@ -158,12 +158,12 @@ describe("Agents", () => {
     const group = async (name: string) => within(await main().findByRole("region", { name }));
     expect((await group("Your move")).getByText("review the cache")).toBeInTheDocument();
     expect((await group("Your move")).getByText("halted — your move")).toBeInTheDocument();
-    expect((await group("Busy")).getByText("fix the parser")).toBeInTheDocument();
+    expect((await group("Working")).getByText("fix the parser")).toBeInTheDocument();
     // Each row names its session's project.
-    expect(await (await group("Busy")).findByText("alpha")).toBeInTheDocument();
-    expect((await group("Paused")).getByText("at rest")).toBeInTheDocument();
-    expect((await group("Dormant")).getByText("a dormant one")).toBeInTheDocument();
-    const idle = await group("Idle");
+    expect(await (await group("Working")).findByText("alpha")).toBeInTheDocument();
+    expect((await group("Paused")).getByText("a paused one")).toBeInTheDocument();
+    expect((await group("Not running")).getByText("a dormant one")).toBeInTheDocument();
+    const idle = await group("At rest");
     expect(idle.getByText("alpha driver")).toBeInTheDocument();
     expect(idle.getByText("Driver")).toBeInTheDocument();
   });
@@ -239,12 +239,12 @@ describe("Agents", () => {
   it("takes the state from the runtime snapshot, re-read on a live event, never from an older store entry", async () => {
     renderAgents();
     const group = async (name: string) => within(await main().findByRole("region", { name }));
-    expect((await group("Busy")).getByText("fix the parser")).toBeInTheDocument();
+    expect((await group("Working")).getByText("fix the parser")).toBeInTheDocument();
     // An event (here, one that says something stale) makes Agents re-read; the
     // fresh snapshot says the turn ended, and that is what is shown.
     busyDone = true;
     act(() => useActivityStore.getState().setActivity("s-busy", "busy"));
-    await waitFor(() => expect(main().queryByRole("region", { name: "Busy" })).not.toBeInTheDocument());
-    expect((await group("Idle")).getByText("fix the parser")).toBeInTheDocument();
+    await waitFor(() => expect(main().queryByRole("region", { name: "Working" })).not.toBeInTheDocument());
+    expect((await group("At rest")).getByText("fix the parser")).toBeInTheDocument();
   });
 });
