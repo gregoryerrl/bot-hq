@@ -1090,7 +1090,9 @@ export function Dashboard({
                           className={fieldClass}
                         >
                           <option value="">
-                            Default ({defaultEffortFor(row.roleId)})
+                            {row.roleId === null
+                              ? "Default (the role's)"
+                              : `Default (${defaultEffortFor(row.roleId)})`}
                           </option>
                           {EFFORT_LEVELS.map((v) => (
                             <option key={v} value={v}>

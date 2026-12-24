@@ -5,7 +5,7 @@ import { useNow } from "../hooks/useNow";
 import { Button } from "../components/ui/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { cn } from "../lib/cn";
-import { formatTimestamp } from "../lib/time";
+import { formatShort, formatTimestamp } from "../lib/time";
 import { accountLabelOf, formatLimitMark, markIsLive, marksFor } from "../lib/accounts";
 import { FieldLabel } from "./contextLibraryShared";
 import { CheckIcon, CrossIcon, SaveIcon, HeartIcon } from "../components/icons";
@@ -199,8 +199,11 @@ export function ModelsPanel({ wholeIds = false }: { wholeIds?: boolean } = {}) {
                       </span>
                     )}
                   </span>
-                  <span className="truncate font-code-sm text-code-sm text-on-surface-variant">
-                    {m.updated_at ? formatTimestamp(m.updated_at) : "—"}
+                  <span
+                    className="truncate font-code-sm text-code-sm text-on-surface-variant"
+                    title={m.updated_at ? formatTimestamp(m.updated_at) : undefined}
+                  >
+                    {m.updated_at ? formatShort(m.updated_at) : "—"}
                   </span>
                   <div className="flex flex-wrap justify-end gap-2">
                     <Button

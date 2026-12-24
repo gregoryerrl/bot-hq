@@ -478,7 +478,7 @@ function OverviewPane({ config }: { config: ClaudeConfigView }) {
     <div>
       <PaneHeader
         title="What your agents inherit"
-        blurb="bot-hq's agents are claude-code subprocesses, so your ~/.claude config flows into them. This tab shows what each agent picks up and lets you override it per-agent without touching your own Claude."
+        blurb="Participants on a Claude Code model run Claude Code itself, so your ~/.claude config flows into them. This tab shows what each one picks up and lets you override it per agent without touching your own Claude. Participants on a Codex model take nothing from it."
       />
       <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Stat label="Config dir" value={config.config_dir} mono />

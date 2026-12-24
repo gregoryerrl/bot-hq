@@ -17,6 +17,8 @@ and in `docs/rebuild-archive/`.
 
 **The planner no longer says "running" of a task without a session.** The Projects page counted the tasks marked in progress. It now counts the sessions seen running, beside how many may run at a time.
 
+**Settings: texts and fields put right, in both interfaces.** Texts named a gear panel and a dashboard that Relay does not have, and spoke of Claude Code where Codex takes part too. Dates are short, with the whole time on hover. A role's participation mode and its MCP choices can be read whole. The New session dialog claims no effort level before a role is picked.
+
 **Relay: the latest-event line says first what happened.** The line under the Desk began with the session's title, and a long title cut off the event. The event now stands first, and a planner event names its project.
 
 **Relay: a project's scopes in Records are readable.** Their ⛔ lines stood as raw Markdown, with asterisks and links as typed. They are drawn as formatted text now, word for word.

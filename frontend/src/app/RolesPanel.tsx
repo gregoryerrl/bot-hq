@@ -643,7 +643,8 @@ function RoleForm({
       </label>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <label className="block">
+        {/* A whole row: its choices are sentences, cut in half a row. */}
+        <label className="block sm:col-span-2">
           <FieldLabel>Participation mode</FieldLabel>
           <select
             value={draft.participation_mode}
@@ -1103,10 +1104,11 @@ function RoleMcpServers({
   return (
     <div className="block">
       <FieldLabel>MCP servers</FieldLabel>
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      {/* One a row, so what "Inherit" comes to can be read whole. */}
+      <div className="grid grid-cols-1 gap-2">
         {servers.map((server) => (
           <label key={server} className="flex min-w-0 items-center gap-2">
-            <span className="w-32 min-w-0 shrink truncate font-code-sm text-code-sm text-on-surface" title={server}>
+            <span className="w-52 min-w-0 shrink truncate font-code-sm text-code-sm text-on-surface" title={server}>
               {server}
             </span>
             <select

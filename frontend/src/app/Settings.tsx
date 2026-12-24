@@ -8,7 +8,7 @@ import { useServerDraft } from "../hooks/useServerDraft";
 import { Button } from "../components/ui/Button";
 import { SubTabButton } from "../components/SubTabButton";
 import { cn } from "../lib/cn";
-import { formatTimestamp } from "../lib/time";
+import { formatShort, formatTimestamp } from "../lib/time";
 import { SaveIcon, WarnIcon } from "../components/icons";
 import { ClaudeConfigPanel } from "./ClaudeConfig";
 import { ModelsPanel } from "./ModelsPanel";
@@ -260,7 +260,7 @@ function ToolGatePanel({ titled }: { titled: boolean }) {
 // ============================================================================
 // Policy — global tier (general-policy.yaml), the base every project + session
 // inherits from at spawn. Project overrides live in the Context Library; the
-// per-session snapshot lives in the session gear panel.
+// per-session snapshot lives in the session's own Settings.
 // ============================================================================
 
 function GlobalPolicyPanel() {
@@ -291,7 +291,8 @@ function GlobalPolicyPanel() {
           <p className="mt-1 max-w-prose font-body-md text-body-md text-muted">
             The base policy every project and session inherits at spawn
             (<code>general-policy.yaml</code>). Projects can tighten it in the
-            Context Library; a live session can override it in the gear panel.
+            Context Library; an open session can override it in its own
+            Settings, on the session&rsquo;s page.
           </p>
         </div>
         {dirty && (
@@ -463,10 +464,11 @@ function ArchivePanel() {
         </h2>
         <p className="mt-1 max-w-prose font-body-md text-body-md text-muted">
           Every closed session. Click one to review its history — read-only,
-          nothing respawns. <strong>Reopen</strong> (in the session view)
-          brings its participants back via <code>--resume</code> with their
-          prior context when claude-code still has it, and puts it back on
-          the dashboard.
+          nothing respawns. <strong>Reopen</strong> (on its page) puts it back
+          in the list of sessions and brings its participants back, with their
+          prior context where their CLI (Claude Code or Codex) still has it.
+          &ldquo;Archived&rdquo; marks a session that was also put away when it
+          closed; nothing in it differs, and Reopen brings back either.
         </p>
       </div>
       {isLoading ? (
@@ -495,7 +497,9 @@ function ArchivePanel() {
                       {s.id}
                     </code>
                     <span className="mx-2 text-on-surface-variant/60">·</span>
-                    closed {formatTimestamp(s.closed_at ?? "") || "—"}
+                    <span title={formatTimestamp(s.closed_at ?? "") || undefined}>
+                      closed {formatShort(s.closed_at ?? "") || "—"}
+                    </span>
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
@@ -644,8 +648,8 @@ function ToolGateSection({ className }: { className?: string }) {
           </h3>
           <p className="mt-1 max-w-prose font-body-md text-body-md text-muted">
             The global list. Each new session copies it at creation. Existing
-            sessions keep their own copy across app restarts; edit it in that
-            session's gear tab. When an agent's Bash
+            sessions keep their own copy across app restarts; edit it in
+            Settings on that session&rsquo;s page. When an agent's Bash
             command contains a keyword, <span className="text-primary">Gate</span> blocks
             it and asks you to Approve/Reject (bot-hq runs it on approve);{" "}
             <span className="text-success">Auto-allow</span> lets it run with

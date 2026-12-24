@@ -14,7 +14,7 @@ import { FileViewerDialog, fileArgsInCommand } from "./FileViewerDialog";
 import { CheckIcon, PlusIcon, TrashIcon, WarnIcon } from "./icons";
 import { Button } from "./ui/Button";
 import { cn } from "../lib/cn";
-import { formatRelative, formatTimestamp } from "../lib/time";
+import { formatRelative, formatShort, formatTimestamp } from "../lib/time";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { Skeleton } from "./ui/Skeleton";
 import type {
@@ -495,9 +495,9 @@ function DocArticle({
           )}
           <span
             className="font-code-sm text-code-sm text-on-surface-variant"
-            title={doc.updated_at}
+            title={formatTimestamp(doc.updated_at)}
           >
-            {formatTimestamp(doc.updated_at)}
+            {formatShort(doc.updated_at)}
           </span>
         </div>
       </header>
