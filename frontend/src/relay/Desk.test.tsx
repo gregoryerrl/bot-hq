@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -53,6 +53,7 @@ const halt = (session_id: string, declared_by = "hands") => ({
   reason: "done with this part",
   declared_at: "2026-12-21T10:00:00Z",
   wake_at: null,
+  at_rest: false,
 });
 
 beforeEach(() => {
@@ -171,6 +172,23 @@ describe("the Desk", () => {
     expect(await screen.findByRole("heading", { name: "No items blocked on you" })).toBeInTheDocument();
     expect(screen.getByTitle("fix the parser #7 — halted · its Driver's move")).toBeInTheDocument();
     expect(screen.queryByText(/your move$/)).toBeNull();
+  });
+
+  it("leaves a Driver at rest out of the count, and counts the halt it declared or a card", async () => {
+    cards = [];
+    halts = [{ ...halt("s-drv", "system"), at_rest: true }];
+    renderDesk();
+    expect(await screen.findByRole("heading", { name: "No items blocked on you" })).toBeInTheDocument();
+    expect(screen.queryByText(/Driver session needs you/)).toBeNull();
+    cleanup();
+    halts = [halt("s-drv", "driver")];
+    renderDesk();
+    expect(await screen.findByText("and 1 Driver session needs you")).toBeInTheDocument();
+    cleanup();
+    halts = [{ ...halt("s-drv", "system"), at_rest: true }];
+    cards = [tray("s-drv", "choice")];
+    renderDesk();
+    expect(await screen.findByText("and 1 Driver session needs you")).toBeInTheDocument();
   });
 
   it("counts the same halt as the user's when the project has no Driver", async () => {

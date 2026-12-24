@@ -18,7 +18,9 @@ import { wakesLater } from "./stations";
  *    open Driver session: the Driver's to answer, as the Desk says (#248);
  * 5. `awaiting` — an ordinary halt, or a temporary one whose wake time has
  *    passed, or the backend says the session awaits the user — with or
- *    without a runtime;
+ *    without a runtime. A Driver session whose ring stopped by itself
+ *    (`at_rest`) awaits the user only when it has an open card; without one
+ *    it is `dormant` or `idle`, "at rest";
  * 6. `dormant` — `get_session_runtime` does not list it: no runtime (the
  *    backend lists the live sessions and the ones stored paused); a
  *    temporary halt still ahead keeps its wake time on the row;
@@ -84,6 +86,10 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   }
   if (row?.activity === "busy" || row?.activity === "cancelling") {
     return make("busy", row.activity === "cancelling" ? "its turn is being cancelled" : null);
+  }
+  if (halt?.at_rest && driver) {
+    if (input.cards(session.id)) return make("awaiting", `at rest, with an open card${noRuntime}`);
+    return make(row ? "idle" : "dormant", `at rest${noRuntime}`);
   }
   if (halt && !ahead) {
     const overdue = halt.wake_at ? " (its wake time has passed)" : "";

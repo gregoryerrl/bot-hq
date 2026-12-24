@@ -103,7 +103,9 @@ export function RadioChat({ station }: { station: Station }) {
       ? "This Driver is paused: a message releases the Pause."
       : station.state === "halted" || station.state === "waking"
         ? "This Driver is halted: a message ends the halt."
-        : null;
+        : station.state === "resting"
+          ? "This Driver is at rest: a message starts it again."
+          : null;
 
   return (
     <>

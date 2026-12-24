@@ -85,6 +85,9 @@ pub struct OpenSessionHalt {
     pub declared_at: String,
     /// Set for a TEMPORARY halt: the instant the host wakes the declarer.
     pub wake_at: Option<String>,
+    /// The ring stopped by itself and nobody asked anything: consensus, a full
+    /// lap of passes, or the round cap (`core::sequencer::halt_is_at_rest`).
+    pub at_rest: bool,
 }
 
 #[tauri::command]
@@ -100,6 +103,7 @@ pub async fn list_session_halts(
         .await?
         .into_iter()
         .map(|(session_id, declared_by, reason, declared_at, wake_at)| OpenSessionHalt {
+            at_rest: crate::core::sequencer::halt_is_at_rest(&declared_by, &reason),
             session_id,
             declared_by,
             reason,

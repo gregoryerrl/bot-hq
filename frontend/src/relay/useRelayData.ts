@@ -155,7 +155,8 @@ export interface Desk {
   items: WorkItem[];
   /** Project names in `list_projects` order, for colours and filters. */
   projects: string[];
-  /** Driver sessions that need the user (they are stations, not Desk items). */
+  /** Driver sessions that need the user (they are stations, not Desk items);
+   *  one that is only at rest does not. */
   offDesk: number;
   sessions: SessionInfo[];
   controllers: ControllerSessionView[];
@@ -187,6 +188,11 @@ export function useDesk(): Desk {
   const { projectOf, reads: projectReads } = useSessionProjects([...deskSessions.map((s) => s.id), ...drivers]);
   const driven = drivenProjects(controllers, projectOf);
 
+  // A Driver whose ring stopped by itself asks nothing: only its cards count.
+  const resting = new Set(needs.halts.filter((h) => h.at_rest).map((h) => h.session_id));
+  const driverNeeds = (sid: string) =>
+    drivers.has(sid) && needsYou(resting.has(sid) ? { ...bySession[sid], halt: null } : bySession[sid]);
+
   const members: Member[] = [
     ...deskSessions.map((s) => {
       const project = projectOf[s.id];
@@ -198,7 +204,7 @@ export function useDesk(): Desk {
   return {
     items: workItems(members),
     projects: (projectRows ?? []).map((p) => p.name),
-    offDesk: waiting.filter((sid) => drivers.has(sid)).length,
+    offDesk: waiting.filter(driverNeeds).length,
     sessions,
     controllers,
     cards: queueOrder(needs.pending),

@@ -232,7 +232,11 @@ function Standing({ station, items, cards, now }: { station: Station; items: Wor
       {h && (
         <section className="rl-record">
           <h3>
-            {wakesLater(h, now) ? `Temporary halt · ${wakesLabel(h.wake_at!, now)}` : "Halted — your move"}
+            {wakesLater(h, now)
+              ? `Temporary halt · ${wakesLabel(h.wake_at!, now)}`
+              : h.at_rest
+                ? "At rest"
+                : "Halted — your move"}
           </h3>
           <small>
             Declared by {authorLabel(h.declared_by, labels) || "a participant"} at {formatTimestamp(h.declared_at)}

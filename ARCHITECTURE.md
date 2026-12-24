@@ -871,7 +871,9 @@ classic answer paths: `resolve_choice` for gates and close cards,
 `send_user_response` with one pick and no text for questions; keys act only on
 the focused card), a Driver radio (one station per open session that holds
 `control_bot_hq`, read by `list_controller_sessions`; its Pause and halt as
-recorded; a chat of the user's recorded words, `get_session_user_words`, and
+recorded — a Driver whose ring stopped by itself, on consensus, a full lap of
+passes or the round cap, reads "at rest" and counts only for its cards
+(`OpenSessionHalt.at_rest`); a chat of the user's recorded words, `get_session_user_words`, and
 the Driver's prose, sending with `broadcast_message` and never while a turn
 runs; since slice 2 also its `driver-log` document, and a Control pane that
 pauses with `cancel_session_turn`, resumes with `resume_session` and closes

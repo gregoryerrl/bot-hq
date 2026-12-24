@@ -3260,7 +3260,12 @@ export type OpenSessionHalt = { session_id: string; declared_by: string; reason:
 /**
  * Set for a TEMPORARY halt: the instant the host wakes the declarer.
  */
-wake_at: string | null }
+wake_at: string | null; 
+/**
+ * The ring stopped by itself and nobody asked anything: consensus, a full
+ * lap of passes, or the round cap (`core::sequencer::halt_is_at_rest`).
+ */
+at_rest: boolean }
 /**
  * The answer to `meeting_orient`.
  */

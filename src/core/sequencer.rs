@@ -1982,13 +1982,7 @@ impl RingState {
                     // banner even before any close-ask lands in the tray.
                     if let Some(bridge) = deps.bridge.as_ref() {
                         bridge
-                            .declare_host_halt(
-                                &deps.session_id,
-                                "Every participant voted done — the task \
-                                 looks complete. Answer any close-ask in \
-                                 the tray, or send your next direction."
-                                    .to_string(),
-                            )
+                            .declare_host_halt(&deps.session_id, CONSENSUS_HALT.to_string())
                             .await;
                     }
                     // The cycle just yielded on consensus with a staged
@@ -3545,6 +3539,34 @@ fn work_held(deps: &SequencerDeps, state: &RingState) -> bool {
     deps.activity.as_ref().map_or(state.work_hold, |a| a.is_work_held())
 }
 
+/// The recap of a stop every participant voted for.
+pub(crate) const CONSENSUS_HALT: &str = "Every participant voted done — the task looks complete. \
+     Answer any close-ask in the tray, or send your next direction.";
+
+/// The recap of a full lap of passes.
+pub(crate) const ALL_PASS_HALT: &str =
+    "Every participant passed a full lap — nothing to add without you. Send a message to resume.";
+
+const ROUND_CAP_HALT_HEAD: &str = "The round cap (";
+
+/// The recap of the round cap with no phase vote stuck behind it.
+fn round_cap_halt(laps: u32) -> String {
+    format!(
+        "{ROUND_CAP_HALT_HEAD}{laps} laps) was reached — something may be running away. Send a \
+         message to steer, or raise `round_cap` in Session Settings."
+    )
+}
+
+/// Did the ring stop by itself with nobody asking anything: consensus, a full
+/// lap of passes, or the round cap? The host's other halts (a turn that could
+/// not be read, a lost worker, a stuck phase vote, a change that failed) name
+/// something for the user to do, so `declared_by` alone does not answer it.
+/// Read off the recaps above, which is what an already stored halt carries.
+pub(crate) fn halt_is_at_rest(declared_by: &str, reason: &str) -> bool {
+    declared_by == "system"
+        && (reason == CONSENSUS_HALT || reason == ALL_PASS_HALT || reason.starts_with(ROUND_CAP_HALT_HEAD))
+}
+
 /// The notice when the user resumes work and nothing was waiting.
 pub(crate) const WORK_RESUMED_IDLE_NOTICE: &str =
     "Work resumed after the meeting; nothing is waiting — send a message to continue.";
@@ -4256,12 +4278,7 @@ async fn advance_turn(
                         // ROUND CAP instead, where a deadlock that keeps talking
                         // leaves its votes standing.
                         bridge
-                            .declare_host_halt(
-                                &deps.session_id,
-                                "Every participant passed a full lap — nothing \
-                                 to add without you. Send a message to resume."
-                                    .to_string(),
-                            )
+                            .declare_host_halt(&deps.session_id, ALL_PASS_HALT.to_string())
                             .await;
                     }
                     debug!(
@@ -4324,13 +4341,7 @@ async fn advance_turn(
                                  or move the phase yourself in the session header.",
                                 laps = *laps
                             ),
-                            _ => format!(
-                                "The round cap ({laps} laps) was reached — \
-                                 something may be running away. Send a \
-                                 message to steer, or raise `round_cap` in \
-                                 Session Settings.",
-                                laps = *laps
-                            ),
+                            _ => round_cap_halt(*laps),
                         };
                         bridge.declare_host_halt(&deps.session_id, reason).await;
                     }
@@ -6894,6 +6905,7 @@ mod tests {
         let (by, reason, _) = halt.expect("an all-pass yield fills the halt slot");
         assert_eq!(by, "system", "a ring-declared stop is the host talking");
         assert!(reason.contains("passed a full lap"), "{reason}");
+        assert!(halt_is_at_rest(&by, &reason), "as stored, an all-pass yield asks nothing of anybody");
 
         // And no `HaltDeclared` came back the other way for a stop the ring had
         // already made. The ring's own channel is the one that would carry it.
@@ -12788,6 +12800,10 @@ mod tests {
             "the generic cap recap describes a different problem: {}",
             halt.1
         );
+        assert!(!halt_is_at_rest(&halt.0, &halt.1), "a stuck vote asks the user to break the tie");
+        assert!(halt_is_at_rest("system", &round_cap_halt(50)) && halt_is_at_rest("system", CONSENSUS_HALT));
+        assert!(!halt_is_at_rest("driver", ALL_PASS_HALT), "a participant's own halt is its own, whatever it says");
+        assert!(!halt_is_at_rest("system", WORK_RESUMED_IDLE_NOTICE));
 
         drop(tx);
         let _ = exited(task).await;

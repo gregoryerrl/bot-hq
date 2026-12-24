@@ -10,6 +10,7 @@ const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessi
   reason,
   declared_at: "2026-12-21T11:00:00Z",
   wake_at,
+  at_rest: false,
 });
 const item = (project: string | null | undefined, move: WorkItem["move"], sessionId = "x"): WorkItem => ({
   key: `${project}|${sessionId}`,
@@ -44,6 +45,15 @@ describe("stationLine", () => {
     });
     expect(stationLine(null, false, "\n  done\nmore", NOW)).toEqual({ state: "open", line: "done" });
     expect(stationLine(null, false, null, NOW).line).toBe("nothing said yet");
+  });
+
+  it("says a Driver whose ring stopped by itself is at rest, not halted", () => {
+    const rest = { ...halt(null, "Every participant passed a full lap — nothing to add."), declared_by: "system", at_rest: true };
+    expect(stationLine(rest, false, "hi", NOW)).toEqual({
+      state: "resting",
+      line: "At rest — Every participant passed a full lap — nothing to add.",
+    });
+    expect(stationLine(rest, true, "hi", NOW).line).toBe("Paused · At rest — Every participant passed a full lap — nothing to add.");
   });
 });
 

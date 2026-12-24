@@ -14,8 +14,9 @@ import type { Move, WorkItem } from "./model";
 
 export type Counts = Record<Move, number>;
 
-/** Where a station stands, from its record. */
-export type StationState = "paused" | "halted" | "waking" | "open";
+/** Where a station stands, from its record. `resting` is a halt nobody asked
+ *  for: the ring stopped by itself (`at_rest`). */
+export type StationState = "paused" | "halted" | "resting" | "waking" | "open";
 
 export interface Station {
   sessionId: string;
@@ -39,7 +40,8 @@ export const wakesLater = (h: Pick<OpenSessionHalt, "wake_at">, now: number) =>
   !!h.wake_at && parseUtcMs(h.wake_at) > now;
 
 /** What a station says: a Pause first, then its halt (as declared, with its
- *  wake time while it is ahead), then its latest line. */
+ *  wake time while it is ahead, "at rest" when the ring stopped by itself),
+ *  then its latest line. */
 export function stationLine(
   halt: OpenSessionHalt | null,
   paused: boolean,
@@ -49,10 +51,10 @@ export function stationLine(
   const halted = halt
     ? wakesLater(halt, now)
       ? `Halted · ${wakesLabel(halt.wake_at!, now)} — ${firstLine(halt.reason)}`
-      : `Halted — ${firstLine(halt.reason)}`
+      : `${halt.at_rest ? "At rest" : "Halted"} — ${firstLine(halt.reason)}`
     : null;
   if (paused) return { state: "paused", line: halted ? `Paused · ${halted}` : "Paused" };
-  if (halt) return { state: wakesLater(halt, now) ? "waking" : "halted", line: halted! };
+  if (halt) return { state: wakesLater(halt, now) ? "waking" : halt.at_rest ? "resting" : "halted", line: halted! };
   return { state: "open", line: (lastMessage && firstLine(lastMessage)) || "nothing said yet" };
 }
 

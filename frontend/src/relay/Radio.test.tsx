@@ -224,6 +224,19 @@ describe("the Driver radio", () => {
     expect(radio().getByText(/its wake time .+ has passed/)).toBeInTheDocument();
   });
 
+  it("says a Driver whose ring stopped by itself is at rest, on the station and in Standing", async () => {
+    const reason = "Every participant passed a full lap — nothing to add without you.";
+    halts = [
+      { session_id: "s-drv", declared_by: "system", reason, declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: true },
+    ];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    expect(within(station).getByText(`At rest — ${reason}`)).toBeInTheDocument();
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    expect(await radio().findByRole("heading", { name: "At rest" })).toBeInTheDocument();
+    expect(radio().queryByRole("heading", { name: /your move/ })).toBeNull();
+  });
+
   it("shows a paused Driver as paused, by whom, and says a message releases the Pause", async () => {
     runtime = [
       { session_id: "s-drv", activity: "paused", pause_detail: "at_rest", slot0_busy: false, slot1_busy: false, busy_slots: [], slot0_health: null, slot1_health: null, attention: null },

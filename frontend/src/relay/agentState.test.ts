@@ -35,6 +35,7 @@ const halt = (session_id: string, wake_at: string | null = null) => ({
   reason: "r",
   declared_at: "2026-12-21T10:00:00Z",
   wake_at,
+  at_rest: false,
 });
 const LATER = "2026-12-21T12:30:00Z";
 const EARLIER = "2026-12-21T11:30:00Z";
@@ -94,6 +95,23 @@ describe("agentRow", () => {
       note: "halted (its wake time has passed); no runtime",
     });
     expect(agentRow(s, inputs({ ...held, cards: () => true }))).toMatchObject({ state: "awaiting", note: "halted, with an open card" });
+  });
+
+  it("rests a Driver whose ring stopped by itself, and still hands the user its card", () => {
+    const s = session("a");
+    const rest = { drivers: new Set(["a"]), halts: [{ ...halt("a"), at_rest: true }] };
+    const running = [live("a", "awaiting_user")];
+    expect(agentRow(s, inputs({ ...rest, runtime: running }))).toMatchObject({ state: "idle", note: "at rest" });
+    expect(agentRow(s, inputs(rest))).toMatchObject({ state: "dormant", note: "at rest; no runtime" });
+    expect(agentRow(s, inputs({ ...rest, runtime: running, cards: () => true }))).toMatchObject({
+      state: "awaiting",
+      note: "at rest, with an open card",
+    });
+    // Without a Driver's grant, and with no Driver in its project, the stop is the user's.
+    expect(agentRow(s, inputs({ ...rest, drivers: new Set(), runtime: running }))).toMatchObject({
+      state: "awaiting",
+      note: "halted — your move",
+    });
   });
 
   it("marks a Driver session", () => {
