@@ -4230,7 +4230,12 @@ export type SessionDriverView = { session_id: string;
 /**
  * The Driver's session.
  */
-driver: string }
+driver: string; 
+/**
+ * The first line of the last message that Driver wrote into the session,
+ * at most 200 bytes; `None` when it wrote none.
+ */
+said: string | null; said_at: string | null }
 /**
  * The session's declared halt (rc3 D35) — a SESSION state, never a tray row.
  * `None` = not halted. One slot by construction; the freshest declaration is

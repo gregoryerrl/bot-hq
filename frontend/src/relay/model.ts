@@ -66,6 +66,9 @@ export type Member =
       halted: boolean;
       /** When it was opened (`sessions.created_at`). */
       openedAt: string;
+      /** Since when it is that move: its oldest open card, its halt, or its
+       *  latest line. A Pause says its own time. */
+      since?: string | null;
     }
   | {
       kind: "task";
@@ -91,18 +94,22 @@ export interface WorkItem {
   members: Member[];
   /** Open cards across its sessions. */
   cards: number;
+  /** Since when, of the member its move and reason come from. */
+  since?: string | null;
 }
 
 /** A session's move: what waits on the user (`lib/standing.ts`: a card
  *  wherever it is, or a halt that is theirs), then a Pause, then a halt that
  *  is its Driver's or wakes by itself, then its latest line. `paused` is the
- *  Pause in words (`pauseWords`), `null` without one. */
+ *  Pause in words (`pauseWords`), `null` without one; `times` when its oldest
+ *  open card was asked and its halt declared. */
 export function sessionMember(
-  s: Pick<SessionInfo, "id" | "title" | "last_message" | "created_at">,
+  s: Pick<SessionInfo, "id" | "title" | "last_message" | "last_message_at" | "created_at">,
   project: string | null | undefined,
   needs: NeedsYou | undefined,
   paused: string | null,
   now: number,
+  times: { asked?: string; halted?: string } = {},
 ): Member {
   const base = { kind: "session" as const, id: s.id, title: s.title, project, openedAt: s.created_at };
   const cards = openCards(needs);
@@ -116,13 +123,15 @@ export function sessionMember(
   if (usersMove(needs, false)) {
     // "your move" is what the tile's mark says already.
     const reason = !asks ? words : words === yourMoveWords(null) ? asks : `${words} — ${asks}`;
-    return { ...base, cards, halted, move: "yours", reason };
+    return { ...base, cards, halted, move: "yours", reason, since: cards > 0 ? times.asked : times.halted };
   }
   if (paused) return { ...base, cards, halted, move: "parked", reason: paused };
-  if (halted) return { ...base, cards, halted, move: "parked", reason: asks ? `${words} — ${asks}` : words };
+  if (halted)
+    return { ...base, cards, halted, move: "parked", reason: asks ? `${words} — ${asks}` : words, since: times.halted };
   // The line alone: `last_author` is a participant slug, which rc3 D10 keeps
   // off the screen (the classic tile maps it through the roster).
-  return { ...base, cards, halted, move: "watching", reason: lastLine(s.last_message) || "nothing said yet" };
+  const said = lastLine(s.last_message);
+  return { ...base, cards, halted, move: "watching", reason: said || "nothing said yet", since: said ? s.last_message_at : null };
 }
 
 /** A last message as a tile's line; one with no word in it (a bare number)
@@ -173,6 +182,9 @@ export function taskGroups(tasks: TaskView[]): TaskGroup[] {
   });
 }
 
+/** The planner's read has no time for a task's move, so none is said. */
+const sinceOf = (m: Member) => (m.kind === "session" ? (m.since ?? null) : null);
+
 const memberKey = (m: Member) => (m.kind === "session" ? `s:${m.id}` : `t:${m.project}:${m.number}`);
 
 /**
@@ -197,6 +209,7 @@ export function workItems(members: Member[]): WorkItem[] {
         reason: m.reason,
         members: [m],
         cards: m.kind === "session" ? m.cards : 0,
+        since: sinceOf(m),
       });
       continue;
     }
@@ -206,6 +219,7 @@ export function workItems(members: Member[]): WorkItem[] {
       item.move = m.move;
       item.reason = m.reason;
       item.title = m.title;
+      item.since = sinceOf(m);
     }
   }
   return [...byKey.values()]

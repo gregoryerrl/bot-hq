@@ -48,6 +48,8 @@ let lastLine = "working on it";
 let cards: unknown[];
 let halts: unknown[];
 let runtime: unknown[];
+let drivers: unknown[];
+let docs: unknown[];
 const halt = (session_id: string, declared_by = "hands") => ({
   session_id,
   declared_by,
@@ -67,6 +69,8 @@ beforeEach(() => {
   cards = [tray("s-1", "approval"), tray("s-drv", "choice")];
   halts = [];
   runtime = [];
+  drivers = [];
+  docs = [];
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
@@ -86,6 +90,10 @@ beforeEach(() => {
         return cards;
       case "list_session_halts":
         return halts;
+      case "list_session_drivers":
+        return drivers;
+      case "list_action_items":
+        return { items: docs, next: null, open_count: docs.length, done_count: 0 };
       case "native_projects":
         return [{ project: "alpha" }];
       case "native_tasks":
@@ -164,6 +172,21 @@ describe("the Desk", () => {
     );
     // The idea without a run is not on the Desk.
     expect(screen.queryByText("an idea")).toBeNull();
+  });
+
+  it("says what its Driver last wrote and the newest document for the user, which opens at the station", async () => {
+    const doc = (id: number, slug: string, updated_at: string) => ({ id, session_id: "s-1", title: "t", slug, updated_at, done: false, first_line: "run this" });
+    docs = [doc(9, "deploy-command", "2026-12-21T12:00:00Z"), doc(8, "older", "2026-12-21T11:00:00Z")];
+    const told = (session_id: string, said: string | null, said_at: string | null) => ({ session_id, driver: "s-drv", said, said_at });
+    drivers = [told("s-1", "**Fix** it first", "2026-12-21T09:00:00Z"), told("s-2", null, null)];
+    renderDesk();
+    const tile = within(await screen.findByRole("article", { name: "fix the parser #7" }));
+    expect(await tile.findByTitle("Fix it first")).toHaveTextContent(/^Its Driver, .+ ago: Fix it first$/);
+    expect(tile.queryByText("older")).toBeNull();
+    fireEvent.click(tile.getByRole("button", { name: "Document for you: deploy-command" }));
+    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
+    expect(await radio.findByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");
+    expect(radio.getByRole("button", { name: /^deploy-command/ })).toHaveAttribute("aria-expanded", "true");
   });
 
   it("says on a paused session's tile who paused it and since when", async () => {

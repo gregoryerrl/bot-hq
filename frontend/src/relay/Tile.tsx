@@ -1,11 +1,14 @@
 import type { CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
+import type { ActionItemView, SessionDriverView } from "../lib/bindings";
 import { cn } from "../lib/cn";
+import { docPreview } from "../lib/plainLine";
 import { formatShort } from "../lib/time";
 import { cardLine, type Card } from "./cards";
 import { MOVE_LABEL, refLabel, sessionNumbers, type Member, type WorkItem } from "./model";
 import { Icon } from "./Pixels";
-import { relayCardPath, relaySessionPath, relayTaskPath } from "./shellSetting";
+import { relayCardPath, relaySessionPath, relayStationDocPath, relayTaskPath } from "./shellSetting";
+import { When } from "./When";
 
 /** Where a member opens: its Relay page (a session's, or a planner task's). */
 export function memberPath(m: Member): string {
@@ -22,11 +25,25 @@ const memberHint = (m: Member, n?: number) =>
   `${m.title} — ${m.reason}${m.kind === "session" && n ? ` (opened ${formatShort(m.openedAt)})` : ""}`;
 
 /** One work item on the Desk. `tone` is its project's colour; `firstCard` the
- *  first card it has in the queue. */
-export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; firstCard?: Card }) {
+ *  first card it has in the queue; `doc` the newest open document for the user
+ *  of its sessions; `said` the last message a Driver wrote into one. */
+export function Tile({
+  item,
+  tone,
+  firstCard,
+  doc,
+  said,
+}: {
+  item: WorkItem;
+  tone: string;
+  firstCard?: Card;
+  doc?: ActionItemView;
+  said?: SessionDriverView;
+}) {
   const navigate = useNavigate();
   // What is needed: the card's question before the count of cards.
   const line = firstCard ? cardLine(firstCard) : item.reason;
+  const told = docPreview(said?.said ?? "");
   const numbers = sessionNumbers(item.members);
   // The member the item's move comes from opens first.
   const lead = item.members.find((m) => m.move === item.move) ?? item.members[0];
@@ -42,6 +59,7 @@ export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; 
           {item.project === undefined ? "Reading the project…" : (item.project ?? "No project")}
         </span>
         {item.ref && <span>{refLabel(item.ref)}</span>}
+        {item.since && <When at={item.since} age className="rl-since" />}
         <b>{MOVE_LABEL[item.move]}</b>
       </div>
       <button
@@ -57,6 +75,21 @@ export function Tile({ item, tone, firstCard }: { item: WorkItem; tone: string; 
       <div className="rl-tileline rl-clamp2" title={firstCard ? `${item.reason}: ${line}` : line}>
         {line}
       </div>
+      {told && (
+        <div className="rl-tilenote" title={told}>
+          Its Driver, <When at={said!.said_at!} age />: {told}
+        </div>
+      )}
+      {doc && (
+        <button
+          type="button"
+          className="rl-tilenote"
+          title={`${docPreview(doc.first_line)} — opens in the Driver radio`}
+          onClick={() => navigate(relayStationDocPath(doc.id))}
+        >
+          Document for you: <b>{doc.slug}</b>
+        </button>
+      )}
       <div className="rl-tfoot">
         {item.members.map((m) => (
           <button

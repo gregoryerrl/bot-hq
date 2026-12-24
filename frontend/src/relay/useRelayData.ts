@@ -172,7 +172,8 @@ export function useStationDocs(): StationDocsRead {
 function useSessionDrivers() {
   const read = useTauriQuery<SessionDriverView[]>("list_session_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
   const driverOf: DriverOf = Object.fromEntries((read.data ?? []).map((d) => [d.session_id, d.driver]));
-  return { driverOf, read };
+  const said = (read.data ?? []).filter((d) => d.said && d.said_at);
+  return { driverOf, said, read };
 }
 
 /** Whose move one session is, by the derivation every Relay surface reads. */
@@ -294,6 +295,8 @@ export interface Desk {
   controllers: ControllerSessionView[];
   /** Which open Driver last instructed each session. */
   driverOf: DriverOf;
+  /** What that Driver last wrote into each, where it wrote anything. */
+  said: SessionDriverView[];
   /** Every open card, in queue order. */
   cards: Card[];
   /** Every open session's halt, as the backend records it. */
@@ -322,7 +325,7 @@ export function useDesk(): Desk {
   const { bySession, now } = needs;
   const activity = useActivityStore((s) => s.bySession);
   const native = useNativeBoards();
-  const { driverOf, read: directionRead } = useSessionDrivers();
+  const { driverOf, said, read: directionRead } = useSessionDrivers();
   const { refetch: readSessions } = sessionRead;
   const { refetch: readDrivers } = directionRead;
   useBatchRefresh(useCallback(() => Promise.all([readSessions(), readDrivers()]), [readSessions, readDrivers]));
@@ -335,14 +338,17 @@ export function useDesk(): Desk {
   const paused = usePauses(deskSessions.map((s) => s.id).filter((id) => activity[id] === "paused"));
   const titleOf = (id: string) => sessions.find((s) => s.id === id)?.title;
 
+  const cards = queueOrder(needs.pending);
   const tasks = taskMembers(native.boards);
   const members: Member[] = [
     ...deskSessions.map((s) =>
-      sessionMember(s, projectOf[s.id], bySession[s.id], paused.has(s.id) ? pauseWords(paused.get(s.id), titleOf, now) : null, now),
+      sessionMember(s, projectOf[s.id], bySession[s.id], paused.has(s.id) ? pauseWords(paused.get(s.id), titleOf, now) : null, now, {
+        asked: cards.filter((c) => c.session_id === s.id).map((c) => c.asked_at).sort()[0],
+        halted: needs.halts.find((h) => h.session_id === s.id)?.declared_at,
+      }),
     ),
     ...tasks,
   ];
-  const cards = queueOrder(needs.pending);
   const waitReads: [string, Q][] = [["the sessions", sessionRead], ["the Driver sessions", controllerRead], ...needs.reads];
   return {
     items: workItems(members),
@@ -352,6 +358,7 @@ export function useDesk(): Desk {
     sessions,
     controllers,
     driverOf,
+    said,
     cards,
     halts: needs.halts,
     reads: readState([...waitReads, ["which Driver directs each session", directionRead], ...native.reads, ...projectReads]),

@@ -913,7 +913,8 @@ reads as the classic bell through one rule every Relay surface shares,
 `frontend/src/lib/standing.ts`: an open card is the user's wherever it is, a
 plain halt in a session a Driver directs is that Driver's move while it can be
 woken, parked and out of the count; a planner task whose session is not running
-is parked), a Queue (one card at a time, answered with the
+is parked; a tile also says since when, the last line its Driver wrote and the
+newest document for the user), a Queue (one card at a time, answered with the
 classic answer paths: `resolve_choice` for gates and close cards,
 `send_user_response` with one pick, an option or the user's own words, and no
 text for questions, `discard_choice` behind its question; keys act only on

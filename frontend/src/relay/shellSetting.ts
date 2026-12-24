@@ -38,6 +38,8 @@ export const relayDocPath = (id: string, slug: string) => `${relaySessionPath(id
 /** The Desk with that open card in place in the Driver radio, at the station it
  *  stands under. */
 export const relayCardPath = (choiceId: string) => `${RELAY_BASE}?open=${encodeURIComponent(choiceId)}`;
+/** The same for a document for the user, by its id. */
+export const relayStationDocPath = (id: number) => `${RELAY_BASE}?doc=${id}`;
 /** Relay's own page for one planner task (`RelayTask.tsx`), by the task's id. */
 export const relayTaskPath = (project: string, task: number | string) =>
   `${RELAY_BASE}/tasks/${encodeURIComponent(project)}/${encodeURIComponent(String(task))}`;

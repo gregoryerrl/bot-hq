@@ -5,11 +5,12 @@ import { filterItems, onDesk, parseRef, sessionMember, taskGroups, taskMember, w
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const none: NeedsYou = { questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null };
-const sess = (id: string, title: string, extra: Partial<{ last_message: string; last_author: string }> = {}) => ({
+const sess = (id: string, title: string, extra: Partial<{ last_message: string; last_author: string; last_message_at: string }> = {}) => ({
   id,
   title,
   last_message: extra.last_message ?? null,
   last_author: extra.last_author ?? null,
+  last_message_at: extra.last_message_at ?? null,
   created_at: "2026-12-21T10:00:00Z",
 });
 type TaskOver = Partial<Omit<TaskView, "run">> & { run?: Partial<NonNullable<TaskView["run"]>> | null };
@@ -54,8 +55,24 @@ describe("a session's move", () => {
     expect(halted({ reason: "" }).reason).toBe("halted — your move");
   });
 
+  it("says since when: its oldest card, its halt or its latest line, and leaves a Pause to its own words", () => {
+    const s = sess("s-1", "t #7", { last_message: "ran it", last_message_at: "2026-12-21T11:00:00Z" });
+    const times = { asked: "2026-12-21T09:00:00Z", halted: "2026-12-21T10:00:00Z" };
+    const halt = { reason: "r", declaredBy: "hands", driver: null };
+    const since = (needs: NeedsYou | undefined, paused: string | null = null) =>
+      workItems([sessionMember(s, "p", needs, paused, NOW, times)])[0].since;
+    expect(since({ ...none, halt, approvals: 1 })).toBe(times.asked);
+    expect(since({ ...none, halt })).toBe(times.halted);
+    expect(since({ ...none, held: { reason: "r" } })).toBe(times.halted);
+    expect(since(undefined)).toBe("2026-12-21T11:00:00Z");
+    expect(since(undefined, "paused by you since 09:00")).toBeNull();
+    // An item's time is that of the member its move comes from.
+    const other = sessionMember(sess("s-2", "u #7", { last_message: "x", last_message_at: "2026-12-21T11:30:00Z" }), "p", undefined, null, NOW);
+    expect(workItems([other, sessionMember(s, "p", { ...none, halt }, null, NOW, times)])[0]).toMatchObject({ move: "yours", since: times.halted });
+  });
+
   const drv = { session_id: "d", held: false, cannot_be_woken: null };
-  const halted = (driver: HaltDriver | null): NeedsYou => ({ ...none, halt: { reason: "r", declaredBy: "hands", driver } });
+  const halted =(driver: HaltDriver | null): NeedsYou => ({ ...none, halt: { reason: "r", declaredBy: "hands", driver } });
   const held: NeedsYou = { ...none, held: { reason: "r" } };
 
   it("is its Driver's when it is halted with no card and a Driver directs or holds it", () => {

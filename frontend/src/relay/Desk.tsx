@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { cardsWords, docsWords } from "../lib/standing";
+import { parseUtcMs } from "../lib/time";
 import { CriticalLine } from "./CriticalStrip";
 import { filterItems, type DeskFilter } from "./model";
 import { projectTones } from "./pixelArt";
 import { RELAY_BASE } from "./shellSetting";
 import { Icon } from "./Pixels";
 import { Tile } from "./Tile";
-import { useCritical, useDesk, useOpenDocs } from "./useRelayData";
+import { useCritical, useDesk, useOpenDocs, useStationDocs } from "./useRelayData";
 import { Vista } from "./Vista";
 
 const same = (a: DeskFilter, b: DeskFilter) =>
@@ -18,6 +19,8 @@ export function Desk() {
   const desk = useDesk();
   const critical = useCritical(desk);
   const docs = useOpenDocs();
+  const forYou = useStationDocs();
+  const said = [...desk.said].sort((a, b) => parseUtcMs(b.said_at!) - parseUtcMs(a.said_at!));
   const navigate = useNavigate();
   /** An item's first open card in queue order, if any of its sessions has one. */
   const firstCard = (sessionIds: string[]) => desk.cards.find((c) => sessionIds.includes(c.session_id));
@@ -68,14 +71,20 @@ export function Desk() {
           </div>
           {items.length > 0 ? (
             <div className="rl-tiles">
-              {items.map((item) => (
-                <Tile
-                  key={item.key}
-                  item={item}
-                  tone={toneOf(item.project)}
-                  firstCard={firstCard(item.members.flatMap((m) => (m.kind === "session" ? [m.id] : [])))}
-                />
-              ))}
+              {items.map((item) => {
+                const ids = item.members.flatMap((m) => (m.kind === "session" ? [m.id] : []));
+                return (
+                  <Tile
+                    key={item.key}
+                    item={item}
+                    tone={toneOf(item.project)}
+                    firstCard={firstCard(ids)}
+                    // Both lists: the newest first.
+                    doc={forYou.items?.find((d) => ids.includes(d.session_id))}
+                    said={said.find((d) => ids.includes(d.session_id))}
+                  />
+                );
+              })}
             </div>
           ) : (
             <p className="rl-empty">

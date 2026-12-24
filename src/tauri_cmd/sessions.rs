@@ -144,6 +144,10 @@ pub struct SessionDriverView {
     pub session_id: String,
     /// The Driver's session.
     pub driver: String,
+    /// The first line of the last message that Driver wrote into the session,
+    /// at most 200 bytes; `None` when it wrote none.
+    pub said: Option<String>,
+    pub said_at: Option<String>,
 }
 
 /// Which Driver each open session stands under in Relay's radio, where one
@@ -153,7 +157,11 @@ pub struct SessionDriverView {
 #[specta::specta]
 pub async fn list_session_drivers(storage: tauri::State<'_, Arc<Storage>>) -> Result<Vec<SessionDriverView>, AppError> {
     let rows = storage.session_drivers_open().await.map_err(|e| AppError::DbError(e.to_string()))?;
-    Ok(rows.into_iter().map(|(session_id, driver)| SessionDriverView { session_id, driver }).collect())
+    let view = |r: crate::storage::DrivenSession| {
+        let said = r.said().map(str::to_owned);
+        SessionDriverView { session_id: r.session_id, driver: r.driver, said, said_at: r.said_at }
+    };
+    Ok(rows.into_iter().map(view).collect())
 }
 
 /// Plan Batch 6: whether this session, while it holds an application

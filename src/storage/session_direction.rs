@@ -25,6 +25,29 @@ pub enum DirectedBy {
     Nobody,
 }
 
+/// An open session and the controller it stands under
+/// ([`Storage::session_drivers_open`]).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct DrivenSession {
+    pub session_id: String,
+    /// The controller's session.
+    pub driver: String,
+    /// The start of the last message that controller sent it, as stored: under
+    /// the host's line that names the sender, and with its secrets masked. No
+    /// watch's notice and no relay.
+    message: Option<String>,
+    pub said_at: Option<String>,
+}
+
+impl DrivenSession {
+    /// The message's first line, cut at 200 bytes on a character boundary.
+    pub fn said(&self) -> Option<&str> {
+        let (_, text) = self.message.as_deref()?.split_once('\n')?;
+        let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+        Some(&line[..crate::text::floor_char_boundary(line, 200)])
+    }
+}
+
 /// `sessions.halt_declared_by` of a halt a controller holds a session with:
 /// `controller:<session>/<slug>`. No participant's slug has a colon.
 const HOLD_OWNER_PREFIX: &str = "controller:";
@@ -120,19 +143,23 @@ impl Storage {
         })
     }
 
-    /// Every open session with the last controller that instructed it, as
-    /// `(session, controller's session)`: whose station it stands under in
-    /// Relay's radio. The user's own words and answers change nothing here
+    /// Every open session with the last controller that instructed it, whose
+    /// station it stands under in Relay's radio, and the last message that
+    /// controller wrote into it. The user's own words and answers change nothing here
     /// (the words do in [`Self::session_led_by`], which says whose move it
     /// is). A session is left out when that controller's session is closed or
     /// holds control no more, when none ever instructed it, and when it holds
     /// control itself.
-    pub async fn session_drivers_open(&self) -> Result<Vec<(String, String)>> {
+    pub async fn session_drivers_open(&self) -> Result<Vec<DrivenSession>> {
         sqlx::query_as(&format!(
             "WITH controllers AS (SELECT DISTINCT p.session_id AS id FROM {}), \
                   led AS (SELECT id FROM sessions WHERE closed_at IS NULL AND archived = 0 AND id NOT IN (SELECT id FROM controllers)), \
                   latest AS (SELECT target, session, MAX(at) FROM ({}) WHERE session IS NOT NULL GROUP BY target) \
-             SELECT target, session FROM latest WHERE session IN (SELECT id FROM controllers) ORDER BY target",
+             SELECT l.target AS session_id, l.session AS driver, substr(m.content, 1, 4096) AS message, m.created_at AS said_at \
+                 FROM latest l LEFT JOIN messages m ON m.id = ( \
+                     SELECT MAX(d.message_id) FROM delegated_messages d \
+                     WHERE d.target_session = l.target AND d.source_session = l.session AND instr(d.request_id, ':') = 0) \
+                 WHERE l.session IN (SELECT id FROM controllers) ORDER BY l.target",
             super::application_control::CONTROLLER_PARTICIPANTS,
             controller_instructions("IN (SELECT id FROM led)"),
         ))
@@ -255,7 +282,9 @@ mod tests {
             sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = ?")
                 .bind(id).execute(s.pool()).await.unwrap();
         }
-        let under = || async { s.session_drivers_open().await.unwrap() };
+        let under = || async {
+            s.session_drivers_open().await.unwrap().into_iter().map(|r| (r.session_id, r.driver)).collect::<Vec<_>>()
+        };
         let row = |session: &str, driver: &str| (session.to_string(), driver.to_string());
         assert!(under().await.is_empty(), "nobody instructed any");
         delegated(&s, "driver", "brief-1", "w", &at(1)).await;
@@ -277,6 +306,40 @@ mod tests {
         // Its last controller closed: no older one takes it.
         s.close_session("second", false).await.unwrap();
         assert!(under().await.is_empty());
+    }
+
+    /// The line beside a session on the Desk is what its Driver last wrote to
+    /// it: no notice, no relay, no other controller's, and none when it only
+    /// answered a card.
+    #[tokio::test]
+    async fn the_last_line_is_the_last_message_of_the_controller_it_stands_under() {
+        let s = Storage::memory().await.unwrap();
+        for id in ["driver", "w"] {
+            s.create_session(id, "t", None).await.unwrap();
+        }
+        s.ensure_session_roster("driver", 1).await.unwrap();
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = 'driver'")
+            .execute(s.pool()).await.unwrap();
+        let said = || async {
+            let rows = s.session_drivers_open().await.unwrap();
+            (rows[0].said().map(str::to_owned), rows[0].said_at.clone())
+        };
+        let write = |request: &'static str, minute: u32, text: String| {
+            let s = &s;
+            async move {
+                delegated(s, "driver", request, "w", &at(minute)).await;
+                sqlx::query("UPDATE messages SET content = ? WHERE id = (SELECT MAX(id) FROM messages)").bind(text).execute(s.pool()).await.unwrap();
+            }
+        };
+        answered(&s, "q1", "w", &at(1), Some(r#"{"session_id":"driver","participant_id":1,"slug":"hands"}"#)).await;
+        assert_eq!(said().await, (None, None));
+        write("brief", 2, "Delegated message from hands of driver:\n\n  **Start** with it.\nThen more.".into()).await;
+        write("watch:4:9", 3, "Delegated message from hands of driver:\na notice".into()).await;
+        write("relay:r1", 4, "Message from hands of driver:\na relay".into()).await;
+        delegated(&s, "stranger", "word", "w", &at(1)).await;
+        assert_eq!(said().await, (Some("**Start** with it.".into()), Some(at(2))));
+        write("long", 5, format!("Delegated message from hands of driver:\n{}", "é".repeat(300))).await;
+        assert_eq!(said().await.0.unwrap().len(), 200);
     }
 
     #[test]

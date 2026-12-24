@@ -25,6 +25,7 @@ import { CardAfter, QueueCard } from "./QueueCard";
 import { RadioChat } from "./RadioChat";
 import { RadioControl, RadioLog } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
+import { RELAY_BASE } from "./shellSetting";
 import {
   NO_DRIVER,
   docsOf,
@@ -80,9 +81,10 @@ export function Radio() {
   const [cardId, setCardId] = useState<string | null>(null);
   // The document picked in Standing, open in the Docs pane.
   const [docId, setDocId] = useState<number | null>(null);
-  // A card asked for by a link, until the station it stands under is known.
-  const [wanted, setWanted] = useState<string | null>(null);
-  const [gone, setGone] = useState(false);
+  // A card, or a document by its id, asked for by a link, until the station it
+  // stands under is known.
+  const [wanted, setWanted] = useState<string | number | null>(null);
+  const [gone, setGone] = useState<"card" | "document" | null>(null);
   // The card the user picked a moment ago: opened, it takes the focus, once.
   const picked = useRef<string | null>(null);
 
@@ -113,22 +115,30 @@ export function Radio() {
   const place = places.find((p) => p.sessionId === tuned) ?? (requested ? undefined : places[0]);
   const tune = (id: string, to: Pane, card: string | null = null, doc: number | null = null) => {
     setRequested(null);
-    setGone(false);
+    setGone(null);
     setTuned(id);
     setPane(to);
     setCardId(card);
     setDocId(doc);
   };
   useEffect(() => {
-    if (!wanted || state.state !== "ready") return;
+    if (wanted === null || state.state !== "ready") return;
+    if (typeof wanted === "number") {
+      if (!docs.items && !docs.failed) return;
+      setWanted(null);
+      const at = places.find((p) => p.yours.docs.some((d) => d.id === wanted));
+      if (at) tune(at.sessionId, "docs", null, wanted);
+      else setGone("document");
+      return;
+    }
     setWanted(null);
     const at = places.find((p) => p.yours.cards.some((c) => c.choice_id === wanted));
     if (at) tune(at.sessionId, "cards", wanted);
-    else setGone(true);
+    else setGone("card");
   });
   // A link elsewhere in Relay (Day's "Open its Log") tunes the radio with
-  // `?radio=<session>&pane=<pane>`, a tile's card with `?open=<card>`; each
-  // visit to such a link tunes afresh.
+  // `?radio=<session>&pane=<pane>`, a tile's card with `?open=<card>` and its
+  // document with `?doc=<id>`; each visit to such a link tunes afresh.
   const location = useLocation();
   useEffect(() => {
     const params = new URLSearchParams(location.search);
@@ -138,6 +148,8 @@ export function Radio() {
       // Opened by a read that answers later, it is not what the user is at.
       picked.current = state.state === "ready" ? card : null;
     }
+    // Only on the Desk: a session's page has a `?doc=` of its own, a slug.
+    if (location.pathname === RELAY_BASE && params.get("doc")) setWanted(Number(params.get("doc")));
     const id = params.get("radio");
     if (!id) return;
     const to = params.get("pane") as Pane | null;
@@ -227,7 +239,9 @@ export function Radio() {
       </div>
       {gone && (
         <p className="rl-alert" role="alert">
-          The card asked for is not open any more; the Queue&apos;s Answered tab says what became of it.
+          {gone === "card"
+            ? "The card asked for is not open any more; the Queue's Answered tab says what became of it."
+            : "The document asked for does not stand here any more; Day lists every one, the done ones too."}
         </p>
       )}
       {!place && requested && state.state === "ready" && (
@@ -373,7 +387,8 @@ function Tuned({
       {pane === "cards" && <Cards cards={open} open={card} />}
       {pane === "docs" && (
         <div className="rl-rscroll">
-          <StationDocs docs={mine} read={docs} opened={doc.id} />
+          {/* Afresh for another document picked while the pane is drawn. */}
+          <StationDocs key={doc.id} docs={mine} read={docs} opened={doc.id} />
         </div>
       )}
       {station && pane === "chat" && <RadioChat station={station} />}

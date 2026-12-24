@@ -13,6 +13,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay names what is critical first.** One line at the top of the Driver radio and on the Desk says how many things stop work until you act, and the first of them: an approval marked urgent, a participant that stopped after errors, a Driver at its provider's limit or with nothing to wake it while a session waits for it, and a restart that left bot-hq short of something. In the radio a click opens the whole list, each with the way to it. The line is always there, so nothing under it moves. A silent runtime, an idle session that asked for nothing and a failed restart that changed nothing are named, not counted. When a read behind the list gives no answer, that is said.
 
+**Relay: a tile on the Desk says more of the work.** Beside whose move it is stands since when. Under it, where there is one, stand the last line its Driver wrote to it and the newest document for you, which opens at the Driver's station.
+
 **The journal no longer shows a restart as a row of failures.** An install's restart ends every runtime, and each of them read "stopped after errors". They now read "stopped for the restart", folded into one line, and the start after it "bot-hq restarted, as planned".
 
 **Relay: the documents for you are read at the Driver's station.** While a session under it has one open, a station counts it in "Yours", shows "Docs" with their number beside that, and lists them in a pane of their own, where a row in Standing opens them too. A row there or on Day opens the document in place, and Done stands beside it. When a document is written again while you read it, that is said and your text stays until you ask for the new one.
