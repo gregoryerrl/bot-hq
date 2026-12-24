@@ -82,10 +82,11 @@ export function QueueCard({
   // lands mid-turn, it is staged for the turn's end. An answer to a question is
   // a send; a gate's answer is not (the gate holds the turn).
   const working = useWorking(card.session_id) && !gate;
-  const { staged, free, stage, takeBack } = useStaged(card.session_id);
-  // The session's one slot holds something already, this answer perhaps.
-  const held = !gate && (!!staged || (working && !free));
-  const stagedHere = !!staged?.picks.some((p) => p.choice_id === card.choice_id);
+  const { staged, known, stage, takeBack } = useStaged(card.session_id);
+  const mine = staged?.picks.find((p) => p.choice_id === card.choice_id);
+  // This answer joins what is staged; what waits for its delivery after the
+  // turn is not overtaken by a send.
+  const held = !gate && (working ? !known || !!mine : !!staged);
 
   const settle = async (
     send: () => Promise<boolean>,
@@ -143,8 +144,8 @@ export function QueueCard({
   const undoStage = () =>
     settle(
       async () => {
-        const mine = (await takeBack()).picks.find((p) => p.choice_id === card.choice_id);
-        if (mine && !card.options.includes(mine.picked)) setOwn(mine.picked);
+        const was = await takeBack(card.choice_id);
+        if (!card.options.includes(was)) setOwn(was);
         return false;
       },
       "take back",
@@ -298,18 +299,22 @@ export function QueueCard({
       ) : (
         <>
           {!gate &&
-            (staged ? (
-              // With a message in the slot, that message's own box takes it
-              // back: here its words would be lost.
+            (mine ? (
               <StagedNote
-                staged={staged}
+                staged={{ text: "", picks: [mine] }}
                 working={working}
                 busy={!!busy}
-                onTakeBack={staged.text.trim() ? undefined : () => void undoStage()}
+                own
+                onTakeBack={() => void undoStage()}
               />
             ) : working ? (
               <p className="rl-claim" role="status">
-                The session is working: your answer is staged and delivered when its turn ends, so it cuts nothing.
+                The session is working: your answer is staged and delivered when its turn ends
+                {staged ? ", with what is staged for it already" : ""}, so it cuts nothing.
+              </p>
+            ) : staged ? (
+              <p className="rl-claim" role="status">
+                What you staged for this session is not delivered yet; this card takes its answer after that.
               </p>
             ) : (
               <p className="rl-claim">
@@ -368,8 +373,8 @@ export function QueueCard({
         {!discarding && (
           <button
             type="button"
-            disabled={!!busy || stagedHere}
-            title={stagedHere ? "Take the staged answer back first" : undefined}
+            disabled={!!busy || !!mine}
+            title={mine ?"Take the staged answer back first" : undefined}
             onClick={() => setDiscarding(true)}
           >
             Discard

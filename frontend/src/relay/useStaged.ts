@@ -1,5 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
+import { draftKeyFor } from "../components/ChatInput";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { StagedPick, StagedResponseView } from "../lib/bindings";
@@ -16,56 +17,72 @@ export function useWorking(sessionId: string): boolean {
 
 /**
  * What the user staged for a session, held by the backend until its turn ends
- * (`stage_user_response`): one slot, a message or an answer. Relay never
- * writes over a filled slot; it shows what is in it, with the way to take it
- * back. The picks are kept in the classic tray's store too, which the session's
- * composer holds the slot against (`useSessionComposer`).
+ * (`stage_user_response`): one slot, with at most one message and one answer a
+ * card, delivered together. Relay adds to it and never replaces what is in it;
+ * each part is taken back by itself. The picks are kept in the classic tray's
+ * store too, which the session's composer holds the slot against
+ * (`useSessionComposer`).
  */
 export function useStaged(sessionId: string) {
   const queryClient = useQueryClient();
   const read = useTauriQuery<StagedResponseView | null>("get_staged_response", { sessionId });
   const key = ["get_staged_response", { sessionId }];
-  // The slot is shown empty first, and the picks go once every reader has seen
-  // that: the session page's composer puts back what it still sees staged when
-  // the picks change, and would stage a delivered message anew.
-  const emptied = (dropPicks: () => void) => {
-    queryClient.setQueryData(key, null);
+  // Read again before each change: the session's own page can have filled the
+  // slot since, or the turn's end delivered it.
+  const inSlot = () => invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+  // The slot is shown as it stands first, and the picks that left it go once
+  // every reader has seen that: the session page's composer puts back what it
+  // still sees staged when the picks change, and would stage a delivered
+  // message anew.
+  const show = (slot: StagedResponseView | null, dropPicks: () => void) => {
+    queryClient.setQueryData(key, slot);
     setTimeout(dropPicks, 0);
   };
   useTauriEvent<{ session_id: string }>(
     "session:stage_delivered",
     (payload) => {
-      if (payload.session_id === sessionId) emptied(() => useTrayStaging.getState().clear(sessionId));
+      if (payload.session_id === sessionId) show(null, () => useTrayStaging.getState().clear(sessionId));
     },
     [sessionId, queryClient],
   );
-  const staged = read.data ?? null;
   return {
-    staged,
-    /** Is the slot known to be empty? */
-    free: read.isSuccess && !staged,
+    staged: read.data ?? null,
+    /** Has the slot been read? Until then nothing is staged from here. */
+    known: read.isSuccess,
     stage: async (text: string, picks: StagedPick[]) => {
-      // Read again first: the session's own page, or another window of the
-      // radio, can have filled it since.
-      const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
-      if (now) {
-        queryClient.setQueryData(key, now);
-        throw new Error("something is staged for this session already");
+      // The session's own composer shows what is staged in its box, and its
+      // draft goes with the delivery: words typed there would be lost.
+      if (localStorage.getItem(draftKeyFor(sessionId))?.trim()) {
+        throw new Error("an unsent message stands in the session's own box; stage, send or clear it there first");
       }
-      await invoke("stage_user_response", { sessionId, text, picks });
+      const now = await inSlot();
+      if (now && ((text && now.text.trim()) || picks.some((p) => now.picks.some((q) => q.choice_id === p.choice_id)))) {
+        queryClient.setQueryData(key, now);
+        throw new Error(`${text ? "a message" : "an answer to this card"} is staged already`);
+      }
+      const slot = { text: text || (now?.text ?? ""), picks: [...(now?.picks ?? []), ...picks] };
+      await invoke("stage_user_response", { sessionId, ...slot });
       for (const p of picks) useTrayStaging.getState().stage(sessionId, p.choice_id, p.picked);
-      queryClient.setQueryData(key, { text, picks });
+      queryClient.setQueryData(key, slot);
     },
-    /** Empties the slot and hands back what was in it. */
-    takeBack: async () => {
+    /** Takes one part out of the slot, a card's answer or (`null`) the message,
+     *  and hands back its words; the rest stays staged. */
+    takeBack: async (choiceId: string | null): Promise<string> => {
+      const now = await inSlot();
+      const words = choiceId === null ? now?.text.trim() : now?.picks.find((p) => p.choice_id === choiceId)?.picked;
       // Delivered a moment ago, it must not come back as if it was not sent.
-      const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
-      if (now) await invoke("unstage_user_response", { sessionId });
-      emptied(() => {
-        for (const p of now?.picks ?? []) useTrayStaging.getState().unstage(sessionId, p.choice_id);
+      if (!now || !words) {
+        queryClient.setQueryData(key, now);
+        throw new Error("it was delivered already");
+      }
+      const left = choiceId === null ? { ...now, text: "" } : { ...now, picks: now.picks.filter((p) => p.choice_id !== choiceId) };
+      const empty = !left.text.trim() && left.picks.length === 0;
+      if (empty) await invoke("unstage_user_response", { sessionId });
+      else await invoke("stage_user_response", { sessionId, text: left.text, picks: left.picks });
+      show(empty ? null : left, () => {
+        if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);
       });
-      if (!now) throw new Error("it was delivered already");
-      return now;
+      return words;
     },
   };
 }

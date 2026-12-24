@@ -446,6 +446,36 @@ describe("the Driver radio", () => {
     expect(calls("broadcast_message")).toHaveLength(0);
   });
 
+  it("stages a message beside an answer, and nothing over words unsent in the session's own box", async () => {
+    runtime = [
+      { session_id: "s-drv", activity: "busy", pause_detail: null, slot0_busy: true, slot1_busy: false, busy_slots: [0], slot0_health: null, slot1_health: null, attention: null },
+    ];
+    const answer = { choice_id: "c-s-drv", picked: "Yes" };
+    slot = { text: "", picks: [answer] };
+    const draft = "bothq:draft:s-drv";
+    localStorage.setItem(draft, "half a thought");
+    try {
+      renderRelay();
+      const box = await radio().findByRole("textbox", { name: "Message this Driver" });
+      expect(await radio().findByText("Answer: “Yes” (taken back on its card)")).toBeInTheDocument();
+      expect(radio().queryByRole("button", { name: "Take it back" })).toBeNull();
+      fireEvent.change(box, { target: { value: "And the docs." } });
+      fireEvent.click(radio().getByRole("button", { name: "Stage" }));
+      expect(await radio().findByText(/^Not staged: an unsent message stands in the session's own box/)).toBeInTheDocument();
+      expect([box, localStorage.getItem(draft)]).toEqual([expect.objectContaining({ value: "And the docs." }), "half a thought"]);
+      expect(calls("stage_user_response")).toHaveLength(0);
+      localStorage.removeItem(draft);
+      fireEvent.click(radio().getByRole("button", { name: "Stage" }));
+      fireEvent.click(await radio().findByRole("button", { name: "Take it back" }));
+      expect(calls("stage_user_response")[0]![1]).toEqual({ sessionId: "s-drv", text: "And the docs.", picks: [answer] });
+      // The message comes back; the answer stays staged.
+      await waitFor(() => expect(box).toHaveValue("And the docs."));
+      expect(slot).toEqual({ text: "", picks: [answer] });
+    } finally {
+      localStorage.removeItem(draft);
+    }
+  });
+
   it("shows every question of a planner task whole, and leads to its page", async () => {
     const asking = JSON.stringify({ asked: [{ question: "Which branch?", options: ["main", "next"] }, { question: "Keep the copy?", options: [] }] });
     tasks = [{ id: 30, number: 3, title: "sort the shelf", status: "running", hold: false, archived_at: null, run: { sight: "waiting", asking, last_line: null } }];
@@ -612,36 +642,6 @@ describe("the Driver radio", () => {
     expect(radio().getByRole("button", { name: /Stop the job\?/, expanded: false })).toBeInTheDocument();
   });
 
-  it("moves its scroll with a row that comes above the open card, so its buttons stay under the pointer", async () => {
-    pending = [tray("s-1", "approval", "Push the branch?")];
-    // The open card's row stands 50 px down for each row above it.
-    const seen = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
-      return 50 * [...(this.parentElement?.querySelectorAll(".rl-rcard") ?? [])].indexOf(this);
-    });
-    try {
-      renderRelay();
-      await radio().findByRole("region", { name: "Driver of alpha" });
-      fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
-      const row = await radio().findByRole("button", { name: /Push the branch\?/ });
-      fireEvent.click(row);
-      const pane = row.parentElement!;
-      pane.scrollTop = 7;
-      pending = [{ ...tray("s-drv", "approval", "Stop the job?"), urgent_reason: "it overruns" }, ...pending];
-      act(() => fire("session:pending_choice",{ session_id: "s-drv" }));
-      await radio().findByRole("tab", { name: "Cards 2" });
-      expect(pane.scrollTop).toBe(57);
-    } finally {
-      seen.mockRestore();
-    }
-  });
-
-  it("has a last entry for what no open Driver directs, while there is any, and answers its cards there", async () => {
-    pending = [tray("s-b", "choice", "Which colour?")];
-    renderRelay();
-    const none = within(await radio().findByRole("region", { name: "No Driver" }));
-    expect(none.getByText("1 open card · No Driver session open for beta")).toBeInTheDocument();
-    fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
-    expect(radio().getAllByRole("tab").map((t) => t.textContent)).toEqual(["Standing", "Cards 1"]);
   it("keeps the open card and what is typed while a new session's read is pending, and takes no focus from another field", async () => {
     const router = renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });
@@ -674,6 +674,36 @@ describe("the Driver radio", () => {
     }
   });
 
+  it("moves its scroll with a row that comes above the open card, so its buttons stay under the pointer", async () => {
+    pending = [tray("s-1", "approval", "Push the branch?")];
+    // The open card's row stands 50 px down for each row above it.
+    const seen = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
+      return 50 * [...(this.parentElement?.querySelectorAll(".rl-rcard") ?? [])].indexOf(this);
+    });
+    try {
+      renderRelay();
+      await radio().findByRole("region", { name: "Driver of alpha" });
+      fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
+      const row = await radio().findByRole("button", { name: /Push the branch\?/ });
+      fireEvent.click(row);
+      const pane = row.parentElement!;
+      pane.scrollTop = 7;
+      pending = [{ ...tray("s-drv", "approval", "Stop the job?"), urgent_reason: "it overruns" }, ...pending];
+      act(() => fire("session:pending_choice",{ session_id: "s-drv" }));
+      await radio().findByRole("tab", { name: "Cards 2" });
+      expect(pane.scrollTop).toBe(57);
+    } finally {
+      seen.mockRestore();
+    }
+  });
+
+  it("has a last entry for what no open Driver directs, while there is any, and answers its cards there", async () => {
+    pending = [tray("s-b", "choice", "Which colour?")];
+    renderRelay();
+    const none = within(await radio().findByRole("region", { name: "No Driver" }));
+    expect(none.getByText("1 open card · No Driver session open for beta")).toBeInTheDocument();
+    fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
+    expect(radio().getAllByRole("tab").map((t) => t.textContent)).toEqual(["Standing", "Cards 1"]);
     fireEvent.click(await radio().findByRole("button", { name: /Which colour\?/ }));
     fireEvent.click(within(await radio().findByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ }));
     await waitFor(() => expect(calls("send_user_response").map(([, a]) => a)).toEqual([{ sessionId: "s-b", text: "", picks: [{ choice_id: "c-s-b", picked: "Yes" }] }]));

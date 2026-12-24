@@ -91,7 +91,10 @@ export function MessageBox({
   const inFlight = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const working = useWorking(sessionId);
-  const { staged, free, stage, takeBack } = useStaged(sessionId);
+  const { staged, known, stage, takeBack } = useStaged(sessionId);
+  // A message joins the answers that are staged, never another message; and
+  // what waits for its delivery after the turn is not overtaken by a send.
+  const held = working ? !known || !!staged?.text.trim() : !!staged;
   const promptcodes = usePromptcodes();
   const helpId = useId();
   // The field grows with its text, upwards, up to a height it then scrolls in.
@@ -122,7 +125,7 @@ export function MessageBox({
 
   const send = (e: SyntheticEvent) => {
     e.preventDefault();
-    if (!text.trim() || staged || (working && !free)) return;
+    if (!text.trim() || held) return;
     // `/` promptcodes as in the session's composer; `#` documents stay there
     // (that read brings every document of the session whole).
     const body = expandComposerTokens(text.trim(), [], promptcodes);
@@ -158,11 +161,14 @@ export function MessageBox({
           staged={staged}
           working={working}
           busy={busy}
-          onTakeBack={() =>
-            void act("Not taken back", async () => {
-              const was = await takeBack();
-              setText((now) => [was.text, now].filter((t) => t.trim()).join("\n\n"));
-            })
+          onTakeBack={
+            staged.text.trim()
+              ? () =>
+                  void act("Not taken back", async () => {
+                    const was = await takeBack(null);
+                    setText((now) => [was, now].filter((t) => t.trim()).join("\n\n"));
+                  })
+              : undefined
           }
         />
       )}
@@ -187,7 +193,7 @@ export function MessageBox({
         <button
           type="submit"
           className="rl-solid"
-          disabled={busy || !text.trim() || !!staged || (working && !free)}
+          disabled={busy || !text.trim() || held}
         >
           {working ? (busy ? "Staging…" : "Stage") : busy ? "Sending…" : sendLabel}
         </button>
@@ -210,17 +216,19 @@ export function MessageBox({
   );
 }
 
-/** What the one slot holds, and the way to take it back, where this is the
- *  place for it. */
+/** What is staged, and the way back for the part that belongs here: the box's
+ *  message, or (`own`) a card's answer. */
 export function StagedNote({
   staged,
   working,
   busy,
+  own = false,
   onTakeBack,
 }: {
   staged: StagedResponseView;
   working: boolean;
   busy: boolean;
+  own?: boolean;
   onTakeBack?: () => void;
 }) {
   const answers = staged.picks.map((p) => `“${p.picked}”`).join(", ");
@@ -228,13 +236,16 @@ export function StagedNote({
     <div className="rl-staged" role="status">
       <small>{working ? "Staged: delivered when its turn ends." : "Staged, and not delivered yet."}</small>
       {staged.text.trim() && <p>{staged.text.trim()}</p>}
-      {answers && <p>Answer: {answers}</p>}
-      {onTakeBack ? (
+      {answers && (
+        <p>
+          Answer: {answers}
+          {!own && " (taken back on its card)"}
+        </p>
+      )}
+      {onTakeBack && (
         <button type="button" className="rl-soft" disabled={busy} onClick={onTakeBack}>
           Take it back
         </button>
-      ) : (
-        <small>A session holds one at a time. It can be taken back on the session&apos;s own page.</small>
       )}
     </div>
   );

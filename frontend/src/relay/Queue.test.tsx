@@ -318,40 +318,40 @@ describe("a question", () => {
     expect(calls("resolve_choice")).toHaveLength(0);
   });
 
-  it("shows a message that is staged already, writes nothing over it, and leaves it to its own page", async () => {
+  it("adds each card's answer to what is staged, shows a card its own only, and takes back only that", async () => {
     useActivityStore.setState({ bySession: { "s-1": "busy" }, busyBySession: {}, pauseDetailBySession: {} });
-    slot = { text: "after this, the docs", picks: [] };
-    pending = [card()];
-    renderQueue();
+    const first = { choice_id: "c-1", picked: "neither" };
+    slot = { text: "after this, the docs", picks: [first] };
+    pending = [card(), card({ id: 2, choice_id: "c-2", prompt: "Which colour?" })];
+    renderQueue("/relay/queue?card=c-2");
     const cardEl = await screen.findByRole("region", { name: /Question from/ });
-    expect(await within(cardEl).findByText("after this, the docs")).toBeInTheDocument();
+    expect(await within(cardEl).findByText(/with what is staged for it already/)).toBeInTheDocument();
+    expect(within(cardEl).queryByText(/neither/)).toBeNull();
+    fireEvent.click(within(cardEl).getByRole("button", { name: /Yes/ }));
+    expect(await within(cardEl).findByText("Answer: “Yes”")).toBeInTheDocument();
+    expect(slot).toEqual({ text: "after this, the docs", picks: [first, { choice_id: "c-2", picked: "Yes" }] });
+    fireEvent.click(within(cardEl).getByRole("button", { name: "Take it back" }));
+    await waitFor(() => expect(within(cardEl).getByRole("button", { name: /Yes/ })).toBeEnabled());
+    expect(slot).toEqual({ text: "after this, the docs", picks: [first] });
+    // After the turn, before the delivery, a send would overtake it.
+    act(() => useActivityStore.setState({ bySession: { "s-1": "idle" } }));
     expect(within(cardEl).getByRole("button", { name: /Yes/ })).toBeDisabled();
-    expect(within(cardEl).queryByRole("button", { name: "Take it back" })).toBeNull();
-    expect(calls("stage_user_response")).toHaveLength(0);
+    expect(within(cardEl).getByRole("status")).toHaveTextContent(/not delivered yet/);
+    expect(calls("unstage_user_response")).toHaveLength(0);
   });
 
-  it("sees a slot that was filled elsewhere since it was read", async () => {
+  it("sees that this card was answered elsewhere since the slot was read", async () => {
     useActivityStore.setState({ bySession: { "s-1": "busy" }, busyBySession: {}, pauseDetailBySession: {} });
     pending = [card()];
     renderQueue();
     const yes = await screen.findByRole("button", { name: /Yes/ });
     await waitFor(() => expect(yes).toBeEnabled());
-    slot = { text: "from the session's page", picks: [] };
+    slot = { text: "", picks: [{ choice_id: "c-1", picked: "on the session's page" }] };
     fireEvent.click(yes);
-    expect(await screen.findByText("Not staged: something is staged for this session already")).toBeInTheDocument();
-    expect(screen.getByText("from the session's page")).toBeInTheDocument();
+    expect(await screen.findByText("Not staged: an answer to this card is staged already")).toBeInTheDocument();
+    expect(screen.getByText("Answer: “on the session's page”")).toBeInTheDocument();
     expect(calls("stage_user_response")).toHaveLength(0);
   });
-
-  it("picks by number on the focused card", async () => {
-    pending = [card({ options: ["main", "next"] })];
-    renderQueue();
-    const cardEl = await screen.findByRole("region", { name: /Question from/ });
-    cardEl.focus();
-    fireEvent.keyDown(cardEl, { key: "2" });
-    await waitFor(() => expect(calls("send_user_response")[0][1]).toMatchObject({ picks: [{ choice_id: "c-1", picked: "next" }] }));
-  });
-});
 
   it("decides nothing by the second click of a double click", async () => {
     pending = [gate({ choice_id: "g-1" }), card()];
@@ -365,6 +365,16 @@ describe("a question", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Yes/ }), { detail: 2 });
     for (const command of ["resolve_choice", "discard_choice", "send_user_response"]) expect(calls(command)).toHaveLength(0);
   });
+
+  it("picks by number on the focused card", async () => {
+    pending = [card({ options: ["main", "next"] })];
+    renderQueue();
+    const cardEl = await screen.findByRole("region", { name: /Question from/ });
+    cardEl.focus();
+    fireEvent.keyDown(cardEl, { key: "2" });
+    await waitFor(() => expect(calls("send_user_response")[0][1]).toMatchObject({ picks: [{ choice_id: "c-1", picked: "next" }] }));
+  });
+});
 
 describe("Discard", () => {
   it("asks first, sends no answer, and says so", async () => {

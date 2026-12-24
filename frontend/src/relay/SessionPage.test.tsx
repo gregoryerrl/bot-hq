@@ -324,6 +324,26 @@ describe("Relay's session page", () => {
     expect(within(document.querySelector<HTMLElement>(".rl-sess")!).getAllByRole("button", { name: "Pause" })).toHaveLength(1);
   });
 
+  it("keeps an unsent message in its box when a card is answered while a turn runs", async () => {
+    rows = [tray("c-1", "choice", "Which way?")];
+    localStorage.setItem("bothq:draft:s-1", "half a thought");
+    try {
+      renderPage();
+      const box = await screen.findByDisplayValue("half a thought");
+      act(() => useActivityStore.getState().setActivity("s-1", "busy", { hands: true }, null, { hands: Date.now() }));
+      const card = within(await screen.findByRole("region", { name: /^Question from/ }));
+      const yes = card.getByRole("button", { name: /Yes/ });
+      await waitFor(() => expect(yes).toBeEnabled());
+      fireEvent.click(yes);
+      expect(await card.findByText(/^Not staged: an unsent message stands in the session's own box/)).toBeInTheDocument();
+      expect(box).toHaveValue("half a thought");
+      expect(localStorage.getItem("bothq:draft:s-1")).toBe("half a thought");
+      expect(calls("stage_user_response")).toHaveLength(0);
+    } finally {
+      localStorage.removeItem("bothq:draft:s-1");
+    }
+  });
+
   it("names on its Send button where the message goes, beside the Driver radio's own", async () => {
     renderPage();
     expect(await screen.findByRole("button", { name: "Send to session" })).toBeInTheDocument();
