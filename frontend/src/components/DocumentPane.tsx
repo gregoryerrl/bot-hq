@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery, errorMessage } from "../hooks/useInvoke";
@@ -56,6 +56,12 @@ interface DocumentPaneProps {
    *  one menu beside phases named in full (Relay's session page, where a dozen
    *  documents took seven rows of tabs). */
   documents?: "tabs" | "menu";
+  /** Open once, after the first read, on the Tray when a card waits there and
+   *  else on the newest document, whatever its phase (Relay's session page).
+   *  A document or the Tray asked for by the parent, or a tab the user picked
+   *  meanwhile, keeps first place, and nothing that arrives later moves the
+   *  user. */
+  openNewest?: boolean;
 }
 
 export const DocumentPane = memo(function DocumentPane({
@@ -64,8 +70,12 @@ export const DocumentPane = memo(function DocumentPane({
   openTraySignal,
   openDoc = null,
   documents = "tabs",
+  openNewest = false,
 }: DocumentPaneProps) {
   const menu = documents === "menu";
+  // `openNewest`: something on this pane was asked for by name, by the parent
+  // or by the user, or chosen below. From then on the phase no longer moves it.
+  const chosen = useRef(false);
   const [activePhase, setActivePhase] = useState<Phase>(
     sessionPhase ?? "investigate",
   );
@@ -83,6 +93,7 @@ export const DocumentPane = memo(function DocumentPane({
   const [customSlug, setCustomSlug] = useState<string | null>(openDoc);
   useEffect(() => {
     if (openDoc) {
+      chosen.current = true;
       setCustomSlug(openDoc);
       setShowTray(false);
     }
@@ -90,6 +101,7 @@ export const DocumentPane = memo(function DocumentPane({
   // The parent's "open the tray" signal (the HaltBanner pointer).
   useEffect(() => {
     if (openTraySignal) {
+      chosen.current = true;
       setShowTray(true);
       setCustomSlug(null);
     }
@@ -99,8 +111,8 @@ export const DocumentPane = memo(function DocumentPane({
   // only on sessionPhase change means a manual tab click still sticks until
   // the next phase transition, so the user can freely peek at other phases.
   useEffect(() => {
-    if (sessionPhase) setActivePhase(sessionPhase);
-  }, [sessionPhase]);
+    if (sessionPhase && !(openNewest && chosen.current)) setActivePhase(sessionPhase);
+  }, [sessionPhase, openNewest]);
 
   // ONE query for every document (round 12 — the phase-scoped one was a
   // second IPC for a subset of this): the `session:doc_changed` invalidation
@@ -113,6 +125,7 @@ export const DocumentPane = memo(function DocumentPane({
     data: allDocs = [],
     error: docsError,
     isLoading: docsLoading,
+    isFetching: docsFetching,
   } = useTauriQuery<SessionDocumentView[]>("session_doc_search", { sessionId });
   const customDocs = useMemo(
     () =>
@@ -188,7 +201,7 @@ export const DocumentPane = memo(function DocumentPane({
   // accumulated input is visible without opening the Tray. Shares the
   // list_session_tray cache with TrayList (same query key); GlobalEventSync
   // invalidates it event-driven, so the badge updates live.
-  const { data: trayEntries = [] } = useTauriQuery<SessionTrayView[]>(
+  const { data: trayEntries = [], isFetching: trayFetching } = useTauriQuery<SessionTrayView[]>(
     "list_session_tray",
     { sessionId },
   );
@@ -200,6 +213,26 @@ export const DocumentPane = memo(function DocumentPane({
       trayEntries.filter((e) => e.status === "pending" && isTrayItem(e)).length,
     [trayEntries],
   );
+
+  // `openNewest`: the one choice, when both reads have answered.
+  const placed = useRef(false);
+  useEffect(() => {
+    if (!openNewest || placed.current || docsFetching || trayFetching) return;
+    placed.current = true;
+    if (chosen.current) return;
+    if (pendingTrayCount > 0) {
+      chosen.current = true;
+      setShowTray(true);
+      return;
+    }
+    const newest = allDocs
+      .filter((d) => !isArchivedVersion(d.slug))
+      .reduce<SessionDocumentView | null>((a, d) => (a && a.updated_at >= d.updated_at ? a : d), null);
+    if (!newest) return;
+    chosen.current = true;
+    if (newest.phase) setActivePhase(newest.phase as Phase);
+    else setCustomSlug(newest.slug);
+  }, [openNewest, docsFetching, trayFetching, pendingTrayCount, allDocs]);
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-surface-container-lowest/50">
@@ -214,6 +247,12 @@ export const DocumentPane = memo(function DocumentPane({
       <div
         role="tablist"
         aria-label="Session documents"
+        onClickCapture={() => {
+          chosen.current = true;
+        }}
+        onChangeCapture={() => {
+          chosen.current = true;
+        }}
         className="flex flex-wrap items-center gap-1 border-b border-outline-variant px-3 py-2"
       >
         <TrayPill

@@ -154,7 +154,7 @@ describe("Relay's session page", () => {
     ];
     renderPage();
     const pane = await screen.findByRole("region", { name: "Documents" });
-    expect(await within(pane).findByText("what was applied")).toBeInTheDocument();
+    expect(await within(pane).findByText("the letter to send")).toBeInTheDocument();
     for (const name of ["investigate", "plan", "apply", "verify"]) {
       expect(within(pane).getByRole("tab", { name })).toBeInTheDocument();
     }
@@ -164,8 +164,8 @@ describe("Relay's session page", () => {
       "letter",
       "notes",
     ]);
-    fireEvent.change(menu, { target: { value: "letter" } });
-    expect(await within(pane).findByText("the letter to send")).toBeInTheDocument();
+    fireEvent.change(menu, { target: { value: "notes" } });
+    expect(await within(pane).findByText("some notes")).toBeInTheDocument();
     expect(within(pane).getByRole("tab", { name: "apply" })).toHaveAttribute("aria-selected", "false");
     fireEvent.click(within(pane).getByRole("tab", { name: "apply" }));
     expect(await within(pane).findByText("what was applied")).toBeInTheDocument();
@@ -219,7 +219,7 @@ describe("Relay's session page", () => {
     rows = [tray("c-a", "approval", "Push the branch?")];
     renderPage();
     const slot = await screen.findByLabelText("Approval");
-    expect(screen.queryByRole("textbox", { name: /broadcast/i })).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/^Message/)).not.toBeInTheDocument();
     fireEvent.click(within(slot).getByRole("button", { name: /Approve/ }));
     await waitFor(() =>
       expect(calls("resolve_choice")[0]?.[1]).toEqual({ choiceId: "c-a", picked: "Approve", confirmStale: false }),
@@ -233,7 +233,9 @@ describe("Relay's session page", () => {
     expect(within(cards).getByText("Which slice next?")).toBeInTheDocument();
     // On its own page a card does not link back to the page.
     expect(within(cards).queryByRole("link", { name: "Open the session" })).not.toBeInTheDocument();
-    expect(await screen.findByRole("textbox")).toBeInTheDocument();
+    expect(await screen.findByPlaceholderText(/^Message/)).toBeInTheDocument();
+    // An open card is what the documents pane opens on.
+    expect(within(await screen.findByRole("region", { name: "Documents" })).getByRole("tab", { name: /Tray/ })).toHaveAttribute("aria-selected", "true");
   });
 
   it("a closed session keeps its record, offers the classic Reopen and no composer or controls", async () => {

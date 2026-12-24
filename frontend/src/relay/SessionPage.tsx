@@ -421,6 +421,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
             openTraySignal={openTraySignal}
             openDoc={search.get("doc")}
             documents="menu"
+            openNewest
           />
         </section>
       </div>

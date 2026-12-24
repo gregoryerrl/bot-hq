@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
@@ -130,6 +130,61 @@ describe("a document asked for by its slug (Relay's FOR YOU links)", () => {
   it("follows the phase as before when none is asked for, or it is gone", async () => {
     renderPane("deleted-since");
     expect(await screen.findByText("the changelog")).toBeInTheDocument();
+  });
+});
+
+describe("opening on the newest document (openNewest)", () => {
+  const doc = (slug: string, phase: string | null, day: number) => ({
+    id: day,
+    session_id: "s1",
+    slug,
+    body: `body of ${slug}`,
+    phase,
+    created_at: "2026-07-01T00:00:00Z",
+    updated_at: `2026-07-${String(day).padStart(2, "0")}T00:00:00Z`,
+  });
+  type Props = Partial<Parameters<typeof DocumentPane>[0]>;
+  const open = (docs: unknown[], tray: SessionTrayView[] = [], first: Props = {}) => {
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation((cmd: string) =>
+      Promise.resolve(cmd === "session_doc_search" ? docs : cmd === "list_session_tray" ? tray : []),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const ui = (props: Props) => (
+      <QueryClientProvider client={qc}>
+        <DocumentPane sessionId="s1" openNewest {...props} />
+      </QueryClientProvider>
+    );
+    const view = render(ui(first));
+    return { qc, set: (props: Props) => view.rerender(ui(props)) };
+  };
+  const DOCS = [doc("investigate", "investigate", 3), doc("plan@2", null, 28), doc("plan", "plan", 9), doc("notes", null, 5)];
+
+  it("shows the newest one whatever its phase, and stays there", async () => {
+    const pane = open(DOCS);
+    expect(await screen.findByText("body of plan")).toBeInTheDocument();
+    // The session's phase read lands after the documents, and moves later.
+    pane.set({ sessionPhase: "investigate" });
+    pane.set({ sessionPhase: "verify" });
+    pane.qc.setQueryData(["session_doc_search", { sessionId: "s1" }], [...DOCS, doc("newer", null, 20)]);
+    pane.qc.setQueryData(["list_session_tray", { sessionId: "s1" }], [trayRow()]);
+    await waitFor(() => expect(screen.getByRole("tab", { name: "newer" })).toBeInTheDocument());
+    expect(screen.getByText("body of plan")).toBeInTheDocument();
+  });
+
+  it("shows the Tray when a card waits there", async () => {
+    open(DOCS, [trayRow()]);
+    expect(await screen.findByText("Ship it?")).toBeInTheDocument();
+  });
+
+  it("leaves first place to a document asked for, and follows the phase when there is none", async () => {
+    open(DOCS, [trayRow()], { openDoc: "notes" });
+    expect(await screen.findByText("body of notes")).toBeInTheDocument();
+    cleanup();
+    const pane = open([]);
+    expect(await screen.findByText("No investigate documents yet.")).toBeInTheDocument();
+    pane.set({ sessionPhase: "apply" });
+    expect(await screen.findByText("No apply documents yet.")).toBeInTheDocument();
   });
 });
 
