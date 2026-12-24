@@ -121,7 +121,7 @@ async fn an_unread_message_names_everything_it_waits_behind() {
     let options = ["Approve".to_string(), "Reject".to_string()];
     s.insert_tray_entry("w", "gate-w", "hands", QuestionKind::Approval, "Run it?", Some(&options), None, Some("gh pr view")).await.unwrap();
     runtime.set_work_hold(true);
-    assert_eq!(behind().await, is(&["an approval that waits for the user", "a meeting"], false, false));
+    assert_eq!(behind().await, is(&["an approval not answered yet", "a meeting"], false, false));
     h.f.end().await;
 }
 

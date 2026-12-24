@@ -237,8 +237,8 @@ impl SignalingBridge {
         }
         match storage.pending_gate_ids(session).await?.len() {
             0 => {}
-            1 => on.push("an approval that waits for the user".into()),
-            n => on.push(format!("{n} approvals that wait for the user")),
+            1 => on.push("an approval not answered yet".into()),
+            n => on.push(format!("{n} approvals not answered yet")),
         }
         if runtime.is_some_and(|a| a.is_work_held()) {
             on.push("a meeting".into());
