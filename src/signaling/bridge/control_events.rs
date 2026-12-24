@@ -104,7 +104,7 @@ impl ControlEventJournal {
                 kind: "journal_restart".into(),
                 detail: Some(format!(
                     "journal restarted{}; events before this row may be missing; pending decisions and standing halts not yet journaled are re-listed below",
-                    if crate::restart::started_by_restart() { crate::storage::PLANNED_RESTART } else { "" }
+                    if crate::restart::launched_by().is_some() { crate::storage::PLANNED_RESTART } else { "" }
                 )),
                 ..Default::default()
             })

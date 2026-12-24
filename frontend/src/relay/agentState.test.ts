@@ -53,6 +53,7 @@ describe("agentRow", () => {
 
   it("reads a dead runtime from the snapshot's slot health", () => {
     expect(agentRow(session("a"), inputs({ runtime: [live("a", "paused", { slot1_health: "dead" })] })).state).toBe("dead");
+    expect(agentRow(session("a"), inputs({ runtime: [live("a", "idle", { rest_health: ["running", "dead"] })] })).state).toBe("dead");
   });
 
   it("says how a Pause stands", () => {

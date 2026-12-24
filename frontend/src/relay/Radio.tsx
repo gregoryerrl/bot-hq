@@ -9,6 +9,7 @@ import { cn } from "../lib/cn";
 import { haltAuthor } from "../lib/heldBy";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
+import { docPreview } from "../lib/plainLine";
 import { formatShort } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
 import { docsWords } from "../lib/standing";
@@ -77,6 +78,8 @@ export function Radio() {
   // The card open in the Cards pane, by its id: a refetch never puts another
   // in its place, and nothing opens but what the user picked.
   const [cardId, setCardId] = useState<string | null>(null);
+  // The document picked in Standing, open in the Docs pane.
+  const [docId, setDocId] = useState<number | null>(null);
   // A card asked for by a link, until the station it stands under is known.
   const [wanted, setWanted] = useState<string | null>(null);
   const [gone, setGone] = useState(false);
@@ -97,22 +100,24 @@ export function Radio() {
       halts: desk.halts,
       needs: desk.needs,
       cards: desk.cards,
+      docs: docs.items ?? [],
       paused: (id) => activity[id] === "paused",
       items: desk.items,
       driverOf: desk.driverOf,
       now,
     });
-    stood.current = { list, rest: noDriver(desk.items, list, desk.driverOf, desk.cards) };
+    stood.current = { list, rest: noDriver(desk.items, list, desk.driverOf, desk.cards, docs.items ?? []) };
   }
   const { list, rest } = stood.current ?? { list: [], rest: null };
   const places: (Station | Undriven)[] = rest ? [...list, rest] : list;
   const place = places.find((p) => p.sessionId === tuned) ?? (requested ? undefined : places[0]);
-  const tune = (id: string, to: Pane, card: string | null = null) => {
+  const tune = (id: string, to: Pane, card: string | null = null, doc: number | null = null) => {
     setRequested(null);
     setGone(false);
     setTuned(id);
     setPane(to);
     setCardId(card);
+    setDocId(doc);
   };
   useEffect(() => {
     if (!wanted || state.state !== "ready") return;
@@ -140,6 +145,7 @@ export function Radio() {
     setTuned(id);
     setPane(to && PANES.includes(to) ? to : "chat");
     setCardId(null);
+    setDocId(null);
   }, [location.key, location.search]);
 
   const go = (step: CriticalStep) => {
@@ -149,8 +155,7 @@ export function Radio() {
   };
   return (
     <>
-      {/* Before the Desk's reads answered there is no session to name. */}
-      {desk.reads.state === "ready" && <CriticalStrip {...critical} onGo={go} />}
+      <CriticalStrip critical={critical} onGo={go} />
       <div className="rl-standing" aria-label="Standing lines">
         <h2 className="rl-radiotitle">
           <Icon name="signal" /> Driver radio
@@ -199,7 +204,7 @@ export function Radio() {
                 </small>
               </span>
             </button>
-            <CountButtons counts={s.counts} docs={docsOf(s, docs.items ?? []).length} onPick={(p) => tune(s.sessionId, p)} />
+            <CountButtons counts={s.counts} docs={s.yours.docs.length} onPick={(p) => tune(s.sessionId, p)} />
           </section>
         ))}
         {rest && (
@@ -216,7 +221,7 @@ export function Radio() {
                 <small>{rest.line}</small>
               </span>
             </button>
-            <CountButtons counts={rest.counts} docs={docsOf(rest, docs.items ?? []).length} onPick={(p) => tune(NO_DRIVER, p)} />
+            <CountButtons counts={rest.counts} docs={rest.yours.docs.length} onPick={(p) => tune(NO_DRIVER, p)} />
           </section>
         )}
       </div>
@@ -249,6 +254,7 @@ export function Radio() {
             picked,
           }}
           docs={docs}
+          doc={{ id: docId, onOpen: (id) => tune(place.sessionId, "docs", null, id) }}
           halts={desk.halts}
           driverOf={desk.driverOf}
           now={now}
@@ -258,8 +264,8 @@ export function Radio() {
   );
 }
 
-/** A place's counts, and beside them its documents for the user, while there is
- *  one: said apart, as they are no card and hold nothing up. */
+/** A place's counts, and beside them how many of "Yours" are documents, while
+ *  there is one: they are no card and hold nothing up. */
 function CountButtons({ counts, docs, onPick }: { counts: Counts; docs: number; onPick: (pane: Pane) => void }) {
   return (
     <div className="rl-counts">
@@ -269,7 +275,7 @@ function CountButtons({ counts, docs, onPick }: { counts: Counts; docs: number; 
         </button>
       ))}
       {docs > 0 && (
-        <button type="button" title={docsWords(docs)} onClick={() => onPick("docs")}>
+        <button type="button" title={`${docsWords(docs)}, counted in Yours`} onClick={() => onPick("docs")}>
           Docs <b>{docs}</b>
         </button>
       )}
@@ -301,6 +307,7 @@ function Tuned({
   onPane,
   card,
   docs,
+  doc,
   halts,
   driverOf,
   now,
@@ -312,6 +319,8 @@ function Tuned({
   onPane: (p: Pane) => void;
   card: OpenCard;
   docs: StationDocsRead;
+  /** The document picked in Standing, and how one is. */
+  doc: { id: number | null; onOpen: (id: number) => void };
   halts: OpenSessionHalt[];
   driverOf: DriverOf;
   now: number;
@@ -355,6 +364,8 @@ function Tuned({
             halts={halts}
             driverOf={driverOf}
             onCard={card.onOpen}
+            onDoc={doc.onOpen}
+            docsUnread={docs.failed && !docs.items}
             onChat={() => onPane("chat")}
           />
         </div>
@@ -362,7 +373,7 @@ function Tuned({
       {pane === "cards" && <Cards cards={open} open={card} />}
       {pane === "docs" && (
         <div className="rl-rscroll">
-          <StationDocs docs={mine} read={docs} />
+          <StationDocs docs={mine} read={docs} opened={doc.id} />
         </div>
       )}
       {station && pane === "chat" && <RadioChat station={station} />}
@@ -415,14 +426,16 @@ function DriverRecord({ station, now }: { station: Station; now: number }) {
   );
 }
 
-/** What the counts stand for: the open cards, then the items by move. One of
- *  another project than its Driver's says which. */
+/** What the counts stand for: the open cards, the documents for the user, then
+ *  the items by move. One of another project than its Driver's says which. */
 function Moves({
   place,
   station,
   halts,
   driverOf,
   onCard,
+  onDoc,
+  docsUnread,
   onChat,
 }: {
   place: Station | Undriven;
@@ -430,6 +443,9 @@ function Moves({
   halts: OpenSessionHalt[];
   driverOf: DriverOf;
   onCard: (choiceId: string) => void;
+  onDoc: (id: number) => void;
+  /** The documents gave no answer: "Yours" may be short of some. */
+  docsUnread: boolean;
   onChat: () => void;
 }) {
   const navigate = useNavigate();
@@ -465,6 +481,19 @@ function Moves({
           )}
           {m === "yours" &&
             place.yours.cards.map((c) => <CardRow key={c.choice_id} card={c} onClick={() => onCard(c.choice_id)} />)}
+          {m === "yours" &&
+            place.yours.docs.map((d) => (
+              <button key={d.id} type="button" className="rl-rcard rl-opens" onClick={once(() => onDoc(d.id))}>
+                <small>Document for you</small>
+                {d.slug}
+                <span>{docPreview(d.first_line)}</span>
+              </button>
+            ))}
+          {m === "yours" && docsUnread && (
+            <p className="rl-alert" role="alert">
+              The documents for you could not be read.
+            </p>
+          )}
           {m === "yours" && replied && (
             <p className="rl-note" role="status">
               Sent to “{replied}”.

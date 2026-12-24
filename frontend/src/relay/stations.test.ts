@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NeedsYou } from "../lib/attention";
-import type { AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindings";
+import type { ActionItemView, AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindings";
 import { PASS_NOTICE } from "../lib/chatRows";
 import type { Card } from "./cards";
 import type { WorkItem } from "./model";
@@ -83,7 +83,7 @@ describe("counts and coverage", () => {
     over: { needs?: NeedsYou; cards?: Card[]; items?: WorkItem[]; driverOf?: DriverOf } = {},
   ) => {
     const under = stationItems({ sessionId: "d", project }, over.items ?? items, over.driverOf ?? {});
-    const yours = stationYours({ sessionId: "d", needs: over.needs, cards: over.cards ?? [], items: under });
+    const yours = stationYours({ sessionId: "d", needs: over.needs, cards: over.cards ?? [], docs: [], items: under });
     return countsOf(yours, under);
   };
 
@@ -136,11 +136,12 @@ describe("counts and coverage", () => {
     expect(counted("a", { cards: [card("s3")] }).yours).toBe(1);
   });
 
-  it("stands a document where its session's cards stand, and never counts it in Yours", () => {
+  it("stands a document where its session's cards stand, and counts it in Yours there", () => {
     const items = stationItems({ sessionId: "d", project: "alpha" }, [item("alpha", "watching", "x"), item("beta", "yours", "y")], {});
-    const docs = ["d", "x", "y"].map((session_id) => ({ session_id }));
+    const docs = ["d", "x", "y"].map((session_id) => ({ session_id }) as ActionItemView);
     expect(docsOf({ sessionId: "d", items }, docs)).toEqual(docs.slice(0, 2));
-    expect(countsOf(stationYours({ sessionId: "d", needs: undefined, cards: [], items }), items).yours).toBe(0);
+    const yours = stationYours({ sessionId: "d", needs: undefined, cards: [], docs, items });
+    expect(countsOf(yours, items)).toEqual({ yours: 2, watching: 1, parked: 0 });
   });
 
   it("counts the Driver's own halt when it is the user's move, not one at rest or beside its card", () => {
@@ -167,6 +168,7 @@ describe("counts and coverage", () => {
       halts: [],
       needs: {},
       cards: [],
+      docs: [],
       paused: () => false,
       items,
       driverOf: {},
@@ -179,13 +181,13 @@ describe("counts and coverage", () => {
     expect(uncovered(items, list, {})).toEqual([]);
     // While a station's project is unread it may cover anything: say nothing.
     expect(uncovered(items, [{ ...list[1], project: undefined }], {})).toEqual([]);
-    expect(noDriver(items, [{ ...list[1], project: undefined }], {}, [])).toBeNull();
+    expect(noDriver(items, [{ ...list[1], project: undefined }], {}, [], [])).toBeNull();
     // What stands under none: never a session an open Driver instructed.
-    const left = (under: Station[], driverOf: DriverOf) => noDriver(items, under, driverOf, [])?.items.map((i) => i.key);
+    const left = (under: Station[], driverOf: DriverOf) => noDriver(items, under, driverOf, [], [])?.items.map((i) => i.key);
     expect(left(list.slice(1), {})).toEqual(["s:s1", "s:s4", "s:s2"]);
     expect(left(list.slice(1), { s1: "db", s2: "ghost", s4: "dn" })).toBeUndefined();
     // One with no project is no station's, though a Driver has none either.
-    expect(noDriver(items, list, {}, [card("s4")])).toMatchObject({
+    expect(noDriver(items, list, {}, [card("s4")], [])).toMatchObject({
       line: "1 open card · No open Driver directs these",
       counts: { yours: 2, watching: 0, parked: 0 },
     });
@@ -198,11 +200,11 @@ describe("counts and coverage", () => {
     expect(uncovered([tasks], list.slice(1), {})).toEqual(["a"]);
     expect(uncovered([tasks, items[0]], list.slice(1), { s1: "db" })).toEqual([]);
     // Those tasks still stand under no station, and the entry says whose they are.
-    expect(noDriver([tasks, items[0]], list.slice(1), { s1: "db" }, [])).toMatchObject({
+    expect(noDriver([tasks, items[0]], list.slice(1), { s1: "db" }, [], [])).toMatchObject({
       line: "No Driver directs the tasks of a",
       counts: { yours: 0, watching: 0, parked: 1 },
     });
-    expect(noDriver([tasks], list.slice(1), {}, [])?.line).toBe("No Driver session open for a");
+    expect(noDriver([tasks], list.slice(1), {}, [], [])?.line).toBe("No Driver session open for a");
   });
 });
 

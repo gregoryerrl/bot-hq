@@ -4,10 +4,18 @@
  * named by its project (`get_session_project_info`). What a station says is
  * the session's record: its Pause, its halt as declared (a provider limit's
  * included, with its wake time), or its latest line. Its counts are its open
- * cards and the Desk's moves over what stands under it ({@link stationItems}).
+ * cards and documents, and the Desk's moves over what stands under it
+ * ({@link stationItems}).
  */
 import { wakesLabel, type NeedsYou } from "../lib/attention";
-import type { AgentMessage, ControllerSessionView, OpenSessionHalt, SessionInfo, UserWordsView } from "../lib/bindings";
+import type {
+  ActionItemView,
+  AgentMessage,
+  ControllerSessionView,
+  OpenSessionHalt,
+  SessionInfo,
+  UserWordsView,
+} from "../lib/bindings";
 import { isPassNotice } from "../lib/chatRows";
 import { haltStanding, haltWords, openCards } from "../lib/standing";
 import { formatShort, parseUtcMs } from "../lib/time";
@@ -105,7 +113,7 @@ const sessionsOf = (sessionId: string, items: WorkItem[]): Set<string> =>
   new Set([sessionId, ...items.flatMap((i) => i.members).flatMap((m) => (m.kind === "session" ? [m.id] : []))]);
 
 /** The documents for the user that stand at a place, by the same rule as its
- *  cards. Counted apart from them ("Docs"), and never part of "Yours". */
+ *  cards. */
 export function docsOf<D extends { session_id: string }>(place: Pick<Station, "sessionId" | "items">, docs: D[]): D[] {
   const sessions = sessionsOf(place.sessionId, place.items);
   return docs.filter((d) => sessions.has(d.session_id));
@@ -114,9 +122,12 @@ export function docsOf<D extends { session_id: string }>(place: Pick<Station, "s
 /** What a station's "Yours" stands for, counted as the headline counts it: its
  *  open cards, the sessions and tasks under it on the user's move that carry
  *  no card (each one, also beside another with a card in the same item), and
- *  the Driver's own halt when that is the user's move and has no card. */
+ *  the Driver's own halt when that is the user's move and has no card. And
+ *  beyond the headline, which names them apart, the open documents for the
+ *  user. */
 export interface StationYours {
   cards: Card[];
+  docs: ActionItemView[];
   members: Member[];
   ownHalt: boolean;
 }
@@ -126,6 +137,8 @@ export function stationYours(input: {
   needs: NeedsYou | undefined;
   /** Every open card, in the queue's order. */
   cards: Card[];
+  /** Every open document for the user. */
+  docs: ActionItemView[];
   /** What stands under it ({@link stationItems}). */
   items: WorkItem[];
 }): StationYours {
@@ -134,6 +147,7 @@ export function stationYours(input: {
   const sessions = sessionsOf(sessionId, input.items);
   return {
     cards: input.cards.filter((c) => sessions.has(c.session_id)),
+    docs: docsOf(input, input.docs),
     members: mine.filter((m) => m.move === "yours" && (m.kind === "task" || m.cards === 0)),
     ownHalt: openCards(needs) === 0 && haltStanding(needs, true) === "yours",
   };
@@ -142,7 +156,7 @@ export function stationYours(input: {
 /** A station's counts: its {@link stationYours}, and the other items under it. */
 export function countsOf(yours: StationYours, items: WorkItem[]): Counts {
   const counts: Counts = {
-    yours: yours.cards.length + yours.members.length + (yours.ownHalt ? 1 : 0),
+    yours: yours.cards.length + yours.docs.length + yours.members.length + (yours.ownHalt ? 1 : 0),
     watching: 0,
     parked: 0,
   };
@@ -161,13 +175,15 @@ export function stations(input: {
   needs: Record<string, NeedsYou>;
   /** Every open card, in the queue's order. */
   cards: Card[];
+  /** Every open document for the user. */
+  docs: ActionItemView[];
   paused: (sessionId: string) => boolean;
   /** Every item on the Desk. */
   items: WorkItem[];
   driverOf: DriverOf;
   now: number;
 }): Station[] {
-  const { controllers, sessions, projectOf, halts, needs, cards, paused, driverOf, now } = input;
+  const { controllers, sessions, projectOf, halts, needs, cards, docs, paused, driverOf, now } = input;
   const rank = (p: string | null | undefined) => (typeof p === "string" ? 0 : p === null ? 1 : 2);
   return controllers
     .flatMap((c): Station[] => {
@@ -178,7 +194,7 @@ export function stations(input: {
       const halt = halts.find((h) => h.session_id === c.session_id) ?? null;
       const project = projectOf[c.session_id];
       const items = stationItems({ sessionId: c.session_id, project }, input.items, driverOf);
-      const yours = stationYours({ sessionId: c.session_id, needs: needs[c.session_id], cards, items });
+      const yours = stationYours({ sessionId: c.session_id, needs: needs[c.session_id], cards, docs, items });
       return [
         {
           sessionId: c.session_id,
@@ -212,7 +228,13 @@ export type Undriven = Pick<Station, "sessionId" | "title" | "project" | "line" 
 /** The sessions no open Driver instructed whose project has no station, and the
  *  tasks of such projects; `null` when there is none, or while a station's
  *  project is still being read (it may be theirs). */
-export function noDriver(items: WorkItem[], list: Station[], driverOf: DriverOf, cards: Card[]): Undriven | null {
+export function noDriver(
+  items: WorkItem[],
+  list: Station[],
+  driverOf: DriverOf,
+  cards: Card[],
+  docs: ActionItemView[],
+): Undriven | null {
   if (list.some((s) => s.project === undefined)) return null;
   const covered = new Set(list.map((s) => s.project));
   const left = items
@@ -220,7 +242,7 @@ export function noDriver(items: WorkItem[], list: Station[], driverOf: DriverOf,
     .filter((m) => !(m.kind === "session" && driverOf[m.id]) && !(typeof m.project === "string" && covered.has(m.project)));
   if (left.length === 0) return null;
   const own = workItems(left);
-  const yours = stationYours({ sessionId: NO_DRIVER, needs: undefined, cards, items: own });
+  const yours = stationYours({ sessionId: NO_DRIVER, needs: undefined, cards, docs, items: own });
   const projects = uncovered(items, list, driverOf);
   // Tasks stand by their project: one whose sessions a Driver directs from no
   // project of its own is not without a Driver, and its tasks still are.

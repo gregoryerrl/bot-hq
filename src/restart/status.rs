@@ -341,27 +341,32 @@ pub(crate) struct Trouble {
 }
 
 /// The newest restart's [`Trouble`]; `None` when it went well, was cancelled,
-/// gave up waiting, still runs, or when there was none.
-pub(crate) fn last_trouble(local: &Path) -> Result<Option<Trouble>> {
+/// gave up waiting, still runs, or when there was none. `launched_by`: the
+/// restart whose supervisor launched this process. What a restart left bot-hq
+/// short of is true of the process it launched, and of no later start.
+pub(crate) fn last_trouble(local: &Path, launched_by: Option<&str>) -> Result<Option<Trouble>> {
     let Some(record) = records(local)?.into_iter().next() else { return Ok(None) };
     let steps = record.milestones()?;
     let Some(end) = outcome(&steps) else { return Ok(None) };
-    let (needs_you, what) = match end.step.as_str() {
+    let (short, what) = match end.step.as_str() {
         "window-passed" | "candidate-serving-unsupervised" | "cancelled" | "gave-up" => return Ok(None),
-        "build-failed" => (false, "its build failed, and bot-hq went on with the build it ran".to_owned()),
-        "candidate-refused" => {
-            (false, "the new build did not pass its checks, and bot-hq went on with the build it ran".to_owned())
-        }
-        "old-window-passed" | "old-ready-late" => {
-            (false, "the new build did not start well, and the build before it runs again".to_owned())
-        }
-        "old-degraded" => (true, "the build before it runs again, but without its planner: no planner task works".to_owned()),
-        "schemas-unexpected" => (true, "the new build runs, but its databases are not at the versions it declared".to_owned()),
-        "db-kept-for-decision" => (true, "the databases were kept as the new build left them, for you to decide".to_owned()),
-        "restore-failed" => (true, "putting the databases back failed".to_owned()),
-        step => (false, format!("it ended at the step “{step}”")),
+        // Nothing is started after it: a window that reads this stands on
+        // what a person decided since.
+        "db-kept-for-decision" => return Ok(None),
+        "build-failed" => (false, "its build failed, and bot-hq went on with the build it ran"),
+        "candidate-refused" => (false, "the new build did not pass its checks, and bot-hq went on with the build it ran"),
+        "handover-failed" | "stop-failed" => (false, "bot-hq could not be stopped for it, and the new build was not started"),
+        "old-window-passed" | "old-ready-late" => (false, "the new build did not start well, and the build before it runs again"),
+        "old-degraded" => (true, "the build before it runs again, but without its planner: no planner task works"),
+        "schemas-unexpected" => (true, "the new build runs, but its databases are not at the versions it declared"),
+        "crashed-after-window" => (false, "the new build started, and then ended unexpectedly"),
+        _ => (false, "it did not end with the new build running"),
     };
-    Ok(Some(Trouble { at: end.at.clone(), what, needs_you }))
+    let needs_you = short && launched_by == Some(record.id.as_str());
+    if short && !needs_you {
+        return Ok(None);
+    }
+    Ok(Some(Trouble { at: end.at.clone(), what: what.to_owned(), needs_you }))
 }
 
 pub(crate) fn report(local: &Path, id: Option<&str>, before: Option<usize>) -> Result<Value> {
@@ -658,25 +663,29 @@ mod tests {
     #[test]
     fn the_last_restart_is_trouble_only_when_it_did_not_end_as_asked() {
         let local = tempfile::tempdir().unwrap();
-        assert_eq!(last_trouble(local.path()).unwrap(), None);
-        let said = |steps: &[&str]| {
+        assert_eq!(last_trouble(local.path(), None).unwrap(), None);
+        let read = |steps: &[&str], launched_this: bool| {
             let local = tempfile::tempdir().unwrap();
             let owner = Owner::take(local.path()).unwrap();
             let record = owner.schedule(&crate::restart::record::tests::request()).unwrap();
             for step in steps {
                 record.mark(step, "/a/path, and more").unwrap();
             }
-            last_trouble(local.path()).unwrap().map(|t| {
-                assert!(!t.what.contains("/a/path"), "{t:?}");
+            last_trouble(local.path(), launched_this.then_some(record.id.as_str())).unwrap().map(|t| {
+                assert!(!t.what.contains("/a/path") && !steps.iter().any(|s| t.what.contains(s)), "{t:?}");
                 t.needs_you
             })
         };
+        let said = |steps: &[&str]| read(steps, true);
         assert_eq!(said(&["waiting"]), None);
         assert_eq!(said(&["window-passed"]), None);
         assert_eq!(said(&["gave-up"]), None);
         assert_eq!(said(&["build-failed"]), Some(false));
         assert_eq!(said(&["window-passed", "crashed-after-window"]), Some(false));
+        assert_eq!(said(&["supervisor-failed"]), Some(false));
         assert_eq!(said(&["schemas-unexpected"]), Some(true));
+        assert_eq!(read(&["old-degraded"], false), None, "a start since then is another process");
+        assert_eq!(read(&["db-kept-for-decision"], false), None);
     }
 
     #[test]
@@ -737,7 +746,7 @@ mod tests {
         assert_eq!(latest["alarm"]["state"], "sent");
         assert_eq!(latest["wake"][0]["state"], "owed");
         assert_eq!(latest["recent"][0]["restart_id"], record.id);
-        let trouble = last_trouble(local.path()).unwrap().unwrap();
+        let trouble = last_trouble(local.path(), None).unwrap().unwrap();
         assert!(!trouble.needs_you && trouble.what.contains("the build before it runs again"), "{trouble:?}");
         assert!(serde_json::to_vec(&latest).unwrap().len() < 49152);
         let previous = report(

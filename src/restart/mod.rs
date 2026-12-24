@@ -36,10 +36,10 @@ pub(crate) mod wake;
 
 use serde::{Deserialize, Serialize};
 
-/// Whether a restart's supervisor launched this process, as the requested
-/// build or as the kept one.
-pub(crate) fn started_by_restart() -> bool {
-    std::env::var_os("BOT_HQ_RESTART_ID").is_some()
+/// The restart whose supervisor launched this process, as the requested build
+/// or as the kept one; `None` for any other start.
+pub(crate) fn launched_by() -> Option<String> {
+    std::env::var("BOT_HQ_RESTART_ID").ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

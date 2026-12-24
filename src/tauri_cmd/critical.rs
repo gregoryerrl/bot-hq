@@ -45,7 +45,9 @@ pub async fn get_restart_trouble(
 ) -> Result<Option<RestartTroubleView>, AppError> {
     #[cfg(unix)]
     if let Some(local) = bridge.data_dir().map(|d| d.join(".local")) {
-        let read = tokio::task::spawn_blocking(move || crate::restart::status::last_trouble(&local));
+        let read = tokio::task::spawn_blocking(move || {
+            crate::restart::status::last_trouble(&local, crate::restart::launched_by().as_deref())
+        });
         let trouble = read.await.map_err(anyhow::Error::from).and_then(|r| r);
         return Ok(trouble?.map(|t| RestartTroubleView { at: t.at, what: t.what, needs_you: t.needs_you }));
     }

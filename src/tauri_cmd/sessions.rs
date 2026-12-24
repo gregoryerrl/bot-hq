@@ -1136,6 +1136,8 @@ pub struct SessionRuntime {
     pub pause_detail: Option<String>,
     pub slot0_health: Option<String>,
     pub slot1_health: Option<String>,
+    /// The health heard of every participant after those two, in turn order.
+    pub rest_health: Vec<String>,
     /// Idle-unflagged attention state ("idle_unflagged" or None = clear).
     /// Seeds the "needs direction" chip on mount; live updates arrive via
     /// `session:attention`.
@@ -1185,6 +1187,7 @@ pub(crate) async fn session_runtimes(core: &CoreAppState) -> anyhow::Result<Vec<
             busy_turns: handle.activity.busy_turns(),
             slot0_health: slot(0).and_then(|s| core.bridge.current_agent_health(id, s)),
             slot1_health: slot(1).and_then(|s| core.bridge.current_agent_health(id, s)),
+            rest_health: handle.participants.iter().skip(2).filter_map(|a| core.bridge.current_agent_health(id, &a.slug)).collect(),
             attention: core.bridge.current_session_attention(id),
         });
     }
@@ -1199,6 +1202,7 @@ pub(crate) async fn session_runtimes(core: &CoreAppState) -> anyhow::Result<Vec<
             busy_turns: Vec::new(),
             slot0_health: None,
             slot1_health: None,
+            rest_health: Vec::new(),
             attention: core.bridge.current_session_attention(&row.session_id),
         });
     }

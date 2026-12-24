@@ -932,8 +932,10 @@ added to what the slot holds (one message, one answer a card) and never while
 the session's own composer keeps an unsent draft; over the stations, what is
 critical (`relay/critical.ts`, from the tray, `get_session_runtime`,
 `list_stuck_drivers` — the reasons of `cannot_be_woken` with their kind — and
-`get_restart_trouble`, the newest restart record's outcome in words), whose
-number the Desk repeats in one line; since slice 2 also its `driver-log` document, and a Control pane that
+`get_restart_trouble`, the newest restart record's outcome in words, needing
+the user only in the process that restart launched), in one line that is always
+there, with its list over the stations on a click, and which the Desk repeats;
+since slice 2 also its `driver-log` document, and a Control pane that
 pauses with `cancel_session_turn`, resumes with `resume_session` and closes
 with the classic Close's probe, confirmation and `close_session`, beside each
 Driver participant's context meter and handoff document), an Agents page

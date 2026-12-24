@@ -4351,6 +4351,10 @@ busy_turns: BusyTurn[];
  */
 pause_detail: string | null; slot0_health: string | null; slot1_health: string | null; 
 /**
+ * The health heard of every participant after those two, in turn order.
+ */
+rest_health: string[]; 
+/**
  * Idle-unflagged attention state ("idle_unflagged" or None = clear).
  * Seeds the "needs direction" chip on mount; live updates arrive via
  * `session:attention`.

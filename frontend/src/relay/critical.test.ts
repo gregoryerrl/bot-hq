@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { NeedsYou } from "../lib/attention";
-import { criticalRows, criticalWords, type CriticalInput } from "./critical";
+import { wakesLabel, type NeedsYou } from "../lib/attention";
+import { criticalHead, criticalRows, criticalWords, unreadDrivers, type CriticalInput } from "./critical";
 
 const NOW = Date.parse("2026-12-24T12:00:00Z");
 const halt = { halt: { reason: "done", declaredBy: "hands", driver: null } } as unknown as NeedsYou;
@@ -24,7 +24,6 @@ const read = (over: Partial<CriticalInput> = {}) =>
     drivers: new Set(["d"]),
     stuck: [],
     needs: {},
-    driverOf: { w: "d" },
     restart: null,
     now: NOW,
     ...over,
@@ -53,15 +52,45 @@ describe("what is critical", () => {
     expect(said({ runtime: [], stuck: [{ session_id: "d", kind: "other", why: "no runtime" }], needs: { w: halt } })).toEqual([]);
   });
 
-  it("lists a Driver at its limit, and one nothing wakes while a session under it is halted", () => {
-    expect(read({ stuck: [{ session_id: "d", kind: "provider_limit", why: "provider limit until x" }] })).toMatchObject([
-      { what: "provider limit until x", counted: true, step: { kind: "driver", id: "d" } },
+  it("lists a Driver at its limit, with when it goes on in the user's own time", () => {
+    const stuck = [{ session_id: "d", kind: "provider_limit" as const, why: "provider limit until 2026-12-24T14:00:00Z" }];
+    const wakesAt = "2026-12-24T14:00:00Z";
+    expect(read({ stuck, needs: { d: { ...halt, halt: null, wakesAt } } })).toMatchObject([
+      { what: `at its provider's limit, ${wakesLabel(wakesAt, NOW)}`, counted: true, step: { kind: "driver", id: "d" } },
     ]);
+    expect(read({ stuck })).toMatchObject([{ what: "at its provider's limit, and bot-hq no longer resumes it by itself" }]);
+  });
+
+  it("lists a Driver nothing wakes only while a session's halt is its move", () => {
     const stuck = [{ session_id: "d", kind: "no_watch" as const, why: "halted" }];
+    const directed = (session_id: string) =>
+      ({ halt: { ...halt.halt, driver: { session_id, held: false, cannot_be_woken: "x" } } }) as unknown as NeedsYou;
     expect(said({ stuck })).toEqual([]);
     expect(said({ stuck, needs: { d: halt } })).toEqual([]);
-    expect(said({ stuck, needs: { w: halt } })).toEqual([["d", true, "driver"]]);
-    expect(said({ stuck, needs: { w: halt }, driverOf: {} })).toEqual([]);
+    expect(said({ stuck, needs: { w: directed("d") } })).toEqual([["d", true, "driver"]]);
+    // The user wrote to it last: its halt is the user's, and says so itself.
+    expect(said({ stuck, needs: { w: halt } })).toEqual([]);
+    expect(said({ stuck, needs: { w: directed("other") } })).toEqual([]);
+  });
+
+  it("hears of every participant, not only the first two", () => {
+    expect(said({ runtime: [run("w", { rest_health: ["running", "dead"] })] })).toEqual([["w", true, "session"]]);
+    expect(said({ runtime: [run("w", { rest_health: ["stalled"] })] })).toEqual([["w", false, "session"]]);
+  });
+
+  it("says in one line how many, what is missing and the first, and always says something", () => {
+    const rows = read({ runtime: [run("w", { slot0_health: "dead" })] });
+    expect(criticalHead({ rows, unread: [], pending: false })).toEqual({
+      words: "1 critical",
+      first: "a worker: a participant stopped after errors",
+    });
+    expect(criticalHead({ rows, unread: ["the tray"], pending: true }).words).toBe("1 critical · not everything could be read");
+    expect(criticalHead({ rows: [], unread: ["the tray"], pending: true }).words).toBe("Not everything could be read");
+    expect(criticalHead({ rows: [], unread: [], pending: true }).words).toBe("Reading what is critical…");
+    expect(criticalHead({ rows: [], unread: [], pending: false })).toEqual({ words: "Nothing critical", first: null });
+    const sessions = [{ id: "d", title: "a driver" }];
+    expect(unreadDrivers({ sessions, stuck: [{ session_id: "d", kind: "unread", why: "unknown" }] })).toEqual(["whether “a driver” can go on"]);
+    expect(unreadDrivers({ sessions, stuck: [{ session_id: "d", kind: "other", why: "paused" }] })).toEqual([]);
   });
 
   it("names a silent runtime and an idle session after the others, without counting them", () => {

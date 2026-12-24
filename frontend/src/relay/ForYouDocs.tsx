@@ -15,11 +15,22 @@ import { When } from "./When";
  * FOR YOU documents, a row each, on Day and at a Driver's station: a row opens
  * its document in place, one at a time. Done beside it is the user's own mark
  * and nothing but these rows sets it. `undo` offers it back once the row is
- * gone, where no list of the done ones stands below.
+ * gone, where no list of the done ones stands below. `opened`: the document
+ * the user picked to come here.
  */
-export function DocRows({ items, done, undo = false }: { items: ActionItemView[]; done: boolean; undo?: boolean }) {
+export function DocRows({
+  items,
+  done,
+  undo = false,
+  opened = null,
+}: {
+  items: ActionItemView[];
+  done: boolean;
+  undo?: boolean;
+  opened?: number | null;
+}) {
   const client = useQueryClient();
-  const [openId, setOpenId] = useState<number | null>(null);
+  const [openId, setOpenId] = useState(opened);
   const mark = useMutation({
     mutationFn: (m: { doc: ActionItemView; done: boolean }) =>
       invoke("set_action_item_done", { id: m.doc.id, done: m.done }),
@@ -120,7 +131,7 @@ function DocText({ item }: { item: ActionItemView }) {
 }
 
 /** The open documents of what stands at one station. */
-export function StationDocs({ docs, read }: { docs: ActionItemView[]; read: StationDocsRead }) {
+export function StationDocs({ docs, read, opened }: { docs: ActionItemView[]; read: StationDocsRead; opened: number | null }) {
   if (read.items === undefined)
     return read.failed ? (
       <p className="rl-alert" role="alert">
@@ -133,7 +144,7 @@ export function StationDocs({ docs, read }: { docs: ActionItemView[]; read: Stat
     <div className="rl-stationdocs">
       <p className="rl-note">What the sessions here wrote for you to act on.</p>
       {docs.length === 0 && <p className="rl-empty">No open FOR YOU documents.</p>}
-      <DocRows items={docs} done={false} undo />
+      <DocRows items={docs} done={false} undo opened={opened} />
       {read.cut && (
         <p className="rl-note">
           Only the {STATION_DOCS_MAX} written last are looked through here; Day lists every one.

@@ -49,9 +49,9 @@ export function Desk() {
           </Link>
         )}
       </Vista>
+      <CriticalLine critical={critical} />
       {desk.reads.state === "ready" ? (
         <>
-          <CriticalLine rows={critical.rows} />
           <div className="rl-deskbar">
             <h2>Work items</h2>
             {filters.map(([f, label]) => (

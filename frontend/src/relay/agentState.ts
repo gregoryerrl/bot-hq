@@ -3,7 +3,7 @@ import type { SessionInfo } from "../lib/bindings";
 import { plainLine } from "../lib/plainLine";
 import { haltStanding, standingWords, usersMove } from "../lib/standing";
 import type { AgentHealth } from "../stores/health";
-import type { SessionRuntime } from "../stores/runtime";
+import { anyHealth, type SessionRuntime } from "../stores/runtime";
 
 /**
  * Relay's Agents page: every open session in one state, the first that
@@ -76,7 +76,7 @@ export interface AgentInputs {
 /** What the runtime does, in the words a row under another state adds. */
 function runtimeWords(row: SessionRuntime | undefined): string | null {
   if (!row) return "not running";
-  if (row.slot0_health === "dead" || row.slot1_health === "dead") return "a participant stopped after errors";
+  if (anyHealth(row, "dead")) return "a participant stopped after errors";
   if (row.activity === "paused") return "paused";
   if (row.activity === "busy") return "a turn is running";
   if (row.activity === "cancelling") return "its turn is being cancelled";
@@ -100,7 +100,7 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   // What the group's name already says is not said again on the row.
   const more = standing === "resting" ? null : words;
   if (usersMove(needs, driver)) return make("yours", words, runs);
-  if (row && (row.slot0_health === "dead" || row.slot1_health === "dead")) return make("dead", more);
+  if (row && anyHealth(row, "dead")) return make("dead", more);
   if (row?.activity === "paused") {
     const detail = row.pause_detail;
     return make("paused", detail && detail !== "at_rest" ? (PAUSE_DETAIL_WORDS[detail] ?? detail) : null);

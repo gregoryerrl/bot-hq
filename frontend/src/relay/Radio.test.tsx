@@ -821,15 +821,18 @@ describe("the Driver radio", () => {
     expect(within(radio().getByRole("region", { name: "Driver of alpha" })).getByRole("button", { pressed: true })).toBeInTheDocument();
   });
 
-  it("counts the documents for the user apart from what is theirs to answer, and reads them in place", async () => {
+  it("counts the documents for the user in Yours, says how many they are, and reads them in place", async () => {
     forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-drv", "a-draft"), forYouDoc(7, "s-b", "a-note")];
     renderRelay();
     const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
     fireEvent.click(await alpha.findByRole("button", { name: "Docs 2" }));
-    expect(alpha.getByRole("button", { name: "Yours 2" })).toBeInTheDocument();
+    expect(alpha.getByRole("button", { name: "Yours 4" })).toBeInTheDocument();
     expect(radio().getByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");
     expect(radio().queryByText("a-note")).toBeNull();
-    fireEvent.click(radio().getByRole("button", { name: /^deploy-command/ }));
+    // Its row in Standing opens it there.
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    fireEvent.click(radio().getByRole("button", { name: /^Document for you\s*deploy-command/ }));
+    expect(radio().getByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");
     const open = () => within(radio().getByRole("region", { name: "deploy-command" }));
     expect(await open().findByText("the whole of deploy-command")).toBeInTheDocument();
     // Written again while it is read: said, and put in its place on a click.
@@ -859,30 +862,40 @@ describe("the Driver radio", () => {
     runtime = [{ session_id: "s-b", activity: "idle", slot0_busy: false, slot1_busy: false, busy_slots: [], pause_detail: null, slot0_health: "dead", slot1_health: null, attention: null }];
     renderRelay();
     const strip = within(await radio().findByRole("region", { name: "Critical" }));
-    expect(await strip.findByRole("heading", { name: "3 critical" })).toBeInTheDocument();
+    const limit = "alpha driver: at its provider's limit, and bot-hq no longer resumes it by itself";
+    const head = await strip.findByRole("button", { name: `3 critical ${limit}` });
+    // The list opens on the user's click only, and a step out of it closes it.
+    expect(strip.queryByRole("listitem")).toBeNull();
+    fireEvent.click(head);
     expect(strip.getAllByRole("listitem").map((li) => li.textContent)).toEqual([
-      "alpha driver: provider limit until laterWrite to it",
+      `${limit}Open its chat`,
       "fix the parser #7: urgent approval: it overrunsOpen the card",
       "beta chore: a participant stopped after errorsOpen the session",
     ]);
     expect(strip.getByRole("link", { name: "Open the session" })).toHaveAttribute("href", "/relay/sessions/s-b");
-    expect(within(screen.getByRole("main")).getByRole("status")).toHaveTextContent("3 critical — alpha driver: provider limit until later");
+    expect(within(screen.getByRole("main")).getByRole("status")).toHaveTextContent(`3 critical — ${limit}`);
     fireEvent.click(strip.getByRole("button", { name: "Open the card" }));
+    expect(strip.queryByRole("listitem")).toBeNull();
     expect(await radio().findByRole("region", { name: /approval from/i })).toBeInTheDocument();
-    fireEvent.click(strip.getByRole("button", { name: "Write to it" }));
+    fireEvent.click(head);
+    fireEvent.click(strip.getByRole("button", { name: "Open its chat" }));
     expect(radio().getByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(head);
+    fireEvent.keyDown(head, { key: "Escape" });
+    expect(strip.queryByRole("listitem")).toBeNull();
   });
 
-  it("draws nothing critical while nothing is, and says when a read behind it gave no answer", async () => {
+  it("keeps its critical line while nothing is, and says when a read behind it gave no answer", async () => {
     renderRelay();
-    await radio().findByRole("region", { name: "Driver of alpha" });
-    await waitFor(() => expect(calls("list_stuck_drivers").length).toBeGreaterThan(0));
-    expect(radio().queryByRole("region", { name: "Critical" })).toBeNull();
+    const strip = () => within(radio().getByRole("region", { name: "Critical" }));
+    expect(await strip().findByRole("button", { name: "Nothing critical" })).toBeDisabled();
     cleanup();
     stuckFail = true;
     renderRelay();
-    const strip = await radio().findByRole("region", { name: "Critical" }, { timeout: 4000 });
-    expect(strip).toHaveTextContent("No answer from which Driver can go on: something critical may be missing here.");
+    fireEvent.click(await strip().findByRole("button", { name: "Not everything could be read" }, { timeout: 4000 }));
+    expect(strip().getByRole("alert")).toHaveTextContent(
+      "Could not be read: which Driver can go on. Something critical may be missing here.",
+    );
   });
 
   it("draws no Docs where there are none, and says when they could not be read", async () => {
@@ -914,7 +927,11 @@ describe("the Driver radio", () => {
     expect(
       await radio().findByText(/the stations are not shown/, {}, { timeout: 4000 }),
     ).toBeInTheDocument();
-    expect(radio().queryByRole("region")).toBeNull();
+    expect(radio().queryByRole("region", { name: /Driver/ })).toBeNull();
+    // What could be read of the critical list stays, and what could not is said.
+    const strip = within(radio().getByRole("region", { name: "Critical" }));
+    fireEvent.click(strip.getByRole("button", { name: "Not everything could be read" }));
+    expect(strip.getByRole("alert")).toHaveTextContent("Could not be read: the Driver sessions.");
   });
 });
 

@@ -29,7 +29,7 @@ import { useActivityStore } from "../stores/activity";
 import { useHealthStore } from "../stores/health";
 import type { SessionRuntime } from "../stores/runtime";
 import { queueOrder, type Card } from "./cards";
-import { criticalRows, type CriticalRow } from "./critical";
+import { criticalRows, unreadDrivers, type Critical } from "./critical";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
 import { pauseWords } from "./pauseWords";
 import type { DriverOf } from "./stations";
@@ -97,29 +97,31 @@ export function useRuntimes() {
 
 /** What is critical (`critical.ts`), and which of its reads gave no answer:
  *  while one did not, an empty list does not mean that nothing is. */
-export function useCritical(desk: Desk): { rows: CriticalRow[]; unread: string[] } {
+export function useCritical(desk: Desk): Critical {
   const runtimes = useRuntimes();
   const stuck = useTauriQuery<StuckDriverView[]>("list_stuck_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
-  const restart = useTauriQuery<RestartTroubleView | null>("get_restart_trouble", {});
+  const restart = useTauriQuery<RestartTroubleView | null>("get_restart_trouble", {}, { refetchInterval: HALT_REFRESH_MS });
   const now = useNow(30_000);
   const reads: [string, Q][] = [
+    ...desk.waitReads,
     ["the runtimes", runtimes],
     ["which Driver can go on", stuck],
     ["the last restart", restart],
   ];
+  const input = {
+    sessions: desk.sessions,
+    cards: desk.cards,
+    runtime: runtimes.data ?? [],
+    drivers: new Set(desk.controllers.map((c) => c.session_id)),
+    stuck: stuck.data ?? [],
+    needs: desk.needs,
+    restart: restart.data ?? null,
+    now,
+  };
   return {
-    rows: criticalRows({
-      sessions: desk.sessions,
-      cards: desk.cards,
-      runtime: runtimes.data ?? [],
-      drivers: new Set(desk.controllers.map((c) => c.session_id)),
-      stuck: stuck.data ?? [],
-      needs: desk.needs,
-      driverOf: desk.driverOf,
-      restart: restart.data ?? null,
-      now,
-    }),
-    unread: reads.filter(([, r]) => r.isError).map(([name]) => name),
+    rows: criticalRows(input),
+    unread: [...reads.filter(([, r]) => r.isError).map(([name]) => name), ...unreadDrivers(input)],
+    pending: reads.some(([, r]) => r.isPending),
   };
 }
 
@@ -298,6 +300,9 @@ export interface Desk {
   halts: OpenSessionHalt[];
   /** Whether the reads the count rests on have all answered. */
   reads: ReadState;
+  /** Those of them that say which sessions are open and what waits in each:
+   *  all that the critical list needs of the Desk. */
+  waitReads: [string, Q][];
 }
 
 /** The planner's tasks that stand on the Desk, with whose move each is. */
@@ -338,6 +343,7 @@ export function useDesk(): Desk {
     ...tasks,
   ];
   const cards = queueOrder(needs.pending);
+  const waitReads: [string, Q][] = [["the sessions", sessionRead], ["the Driver sessions", controllerRead], ...needs.reads];
   return {
     items: workItems(members),
     projects: (projectRows ?? []).map((p) => p.name),
@@ -348,13 +354,7 @@ export function useDesk(): Desk {
     driverOf,
     cards,
     halts: needs.halts,
-    reads: readState([
-      ["the sessions", sessionRead],
-      ["the Driver sessions", controllerRead],
-      ["which Driver directs each session", directionRead],
-      ...needs.reads,
-      ...native.reads,
-      ...projectReads,
-    ]),
+    reads: readState([...waitReads, ["which Driver directs each session", directionRead], ...native.reads, ...projectReads]),
+    waitReads,
   };
 }

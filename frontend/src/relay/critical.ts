@@ -7,8 +7,8 @@
  * 1. an approval its session marked urgent;
  * 2. a participant's runtime that stopped after errors (the halt that says the
  *    same death adds no second line);
- * 3. a Driver at its provider's limit, or one bot-hq cannot give a turn while
- *    a session under it is halted;
+ * 3. a Driver at its provider's limit, or one nothing wakes while a session's
+ *    halt is its move (a halt that is the user's own is not);
  *
  * and, of bot-hq itself, a last restart that left it short of something. More
  * is named and not counted, because it is often nothing or is somebody else's:
@@ -19,12 +19,11 @@
  * Not critical: a Pause, any other halt, a card that is not urgent, a session
  * or a Driver that is simply not running.
  */
-import { ATTENTION_IDLE_UNFLAGGED, type NeedsYou } from "../lib/attention";
+import { ATTENTION_IDLE_UNFLAGGED, wakesLabel, type NeedsYou } from "../lib/attention";
 import type { RestartTroubleView, SessionInfo, StuckDriverView } from "../lib/bindings";
 import { parseUtcMs } from "../lib/time";
-import type { SessionRuntime } from "../stores/runtime";
+import { anyHealth, type SessionRuntime } from "../stores/runtime";
 import type { Card } from "./cards";
-import type { DriverOf } from "./stations";
 
 /** Where a row leads: its card, its Driver's chat (a message starts it
  *  again), or its session's page. */
@@ -45,11 +44,10 @@ export interface CriticalInput {
   sessions: Pick<SessionInfo, "id" | "title">[];
   /** Every open card, in the queue's order. */
   cards: Pick<Card, "choice_id" | "session_id" | "urgent_reason">[];
-  runtime: Pick<SessionRuntime, "session_id" | "activity" | "slot0_health" | "slot1_health" | "attention">[];
+  runtime: Pick<SessionRuntime, "session_id" | "activity" | "slot0_health" | "slot1_health" | "rest_health" | "attention">[];
   drivers: ReadonlySet<string>;
   stuck: StuckDriverView[];
   needs: Record<string, NeedsYou>;
-  driverOf: DriverOf;
   restart: RestartTroubleView | null;
   now: number;
 }
@@ -71,14 +69,16 @@ function ofSession(id: string, title: string, input: CriticalInput): CriticalRow
   const run = input.runtime.find((r) => r.session_id === id);
   // A Pause ends the runtimes itself: a dead one says nothing under it.
   const paused = run?.activity === "paused";
-  const health = run && !paused ? [run.slot0_health, run.slot1_health] : [];
+  const heard = (health: "dead" | "stalled") => !!run && !paused && anyHealth(run, health);
   const stuck = paused ? undefined : input.stuck.find((d) => d.session_id === id);
-  if (health.includes("dead") || stuck?.kind === "dead") return row("a participant stopped after errors");
-  if (stuck?.kind === "provider_limit") return row(stuck.why);
-  const under = Object.keys(input.driverOf).filter((s) => input.driverOf[s] === id);
-  if (stuck?.kind === "no_watch" && under.some((s) => input.needs[s]?.halt || input.needs[s]?.held))
+  if (heard("dead") || stuck?.kind === "dead") return row("a participant stopped after errors");
+  if (stuck?.kind === "provider_limit") {
+    const at = input.needs[id]?.wakesAt;
+    return row(`at its provider's limit, ${at ? wakesLabel(at, input.now) : "and bot-hq no longer resumes it by itself"}`);
+  }
+  if (stuck?.kind === "no_watch" && Object.values(input.needs).some((n) => n.halt?.driver?.session_id === id))
     return row("halted with nothing to wake it, and a session under it waits for it");
-  if (health.includes("stalled")) return row("silent for a while: thinking, or stuck", false);
+  if (heard("stalled")) return row("silent for a while: thinking, or stuck", false);
   if (run?.attention === ATTENTION_IDLE_UNFLAGGED) return row("went idle and asked for nothing", false);
   return null;
 }
@@ -90,6 +90,32 @@ export function criticalRows(input: CriticalInput): CriticalRow[] {
   if (r && (r.needs_you || now - parseUtcMs(r.at) < TOLD_MS))
     rows.unshift({ key: "restart", title: null, what: `The last restart: ${r.what}`, counted: r.needs_you, step: null });
   return [...rows.filter((x) => x.counted), ...rows.filter((x) => !x.counted)];
+}
+
+/** The Drivers whose state gave no answer, by title: no row says that nothing
+ *  is wrong with them. */
+export const unreadDrivers = (input: Pick<CriticalInput, "sessions" | "stuck">): string[] =>
+  input.sessions
+    .filter((s) => input.stuck.some((d) => d.session_id === s.id && d.kind === "unread"))
+    .map((s) => `whether “${s.title}” can go on`);
+
+/** The list as it could be read. */
+export interface Critical {
+  rows: CriticalRow[];
+  /** What gave no answer: without it an empty list does not mean that nothing
+   *  is critical. */
+  unread: string[];
+  /** A read behind it has not answered yet. */
+  pending: boolean;
+}
+
+/** Its one line: how many, or why there is no number, and the first row. */
+export function criticalHead({ rows, unread, pending }: Critical): { words: string; first: string | null } {
+  const missing = unread.length > 0 ? "not everything could be read" : null;
+  const said = [criticalWords(rows), missing].filter(Boolean).join(" · ");
+  const words = said || (pending ? "Reading what is critical…" : "Nothing critical");
+  const r = rows[0];
+  return { words: words.charAt(0).toUpperCase() + words.slice(1), first: r ? [r.title, r.what].filter(Boolean).join(": ") : null };
 }
 
 /** `2 critical`, `1 to look at`; `null` when there is no row. */

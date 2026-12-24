@@ -22,8 +22,16 @@ export interface SessionRuntime {
   pause_detail: string | null;
   slot0_health: string | null;
   slot1_health: string | null;
+  /** Of every participant after those two, in turn order. */
+  rest_health?: string[];
   attention: string | null;
 }
+
+/** Whether any participant of the session has this health. */
+export const anyHealth = (
+  r: Pick<SessionRuntime, "slot0_health" | "slot1_health" | "rest_health">,
+  health: AgentHealth,
+): boolean => [r.slot0_health, r.slot1_health, ...(r.rest_health ?? [])].includes(health);
 
 /**
  * The two busy booleans of a SLOT-SHAPED payload, as a keyed busy map.
