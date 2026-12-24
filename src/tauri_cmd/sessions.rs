@@ -134,6 +134,24 @@ pub async fn list_controller_sessions(
         .map_err(|e| AppError::DbError(e.to_string()))
 }
 
+/// One open session and the open Driver session that last instructed it.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+pub struct SessionDriverView {
+    pub session_id: String,
+    /// The Driver's session.
+    pub driver: String,
+}
+
+/// Which Driver each open session stands under in Relay's radio, where one
+/// that is still open instructed it (`Storage::session_drivers_open`). A
+/// session that is not listed stands under its project's Driver. Read only.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_session_drivers(storage: tauri::State<'_, Arc<Storage>>) -> Result<Vec<SessionDriverView>, AppError> {
+    let rows = storage.session_drivers_open().await.map_err(|e| AppError::DbError(e.to_string()))?;
+    Ok(rows.into_iter().map(|(session_id, driver)| SessionDriverView { session_id, driver }).collect())
+}
+
 /// Plan Batch 6: whether this session, while it holds an application
 /// controller, accepts attributed peer relay (`send_session_message`). A
 /// session without a controller accepts by default and the flag is inert.

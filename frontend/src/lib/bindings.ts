@@ -91,6 +91,19 @@ async listControllerSessions() : Promise<Result<ControllerSessionView[], AppErro
 }
 },
 /**
+ * Which Driver each open session stands under in Relay's radio, where one
+ * that is still open instructed it (`Storage::session_drivers_open`). A
+ * session that is not listed stands under its project's Driver. Read only.
+ */
+async listSessionDrivers() : Promise<Result<SessionDriverView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_session_drivers") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * A session's roster in turn order — the read side of rc3 D10.
  * 
  * This is what replaces every `brian_*` / `rain_*` pair the session view read:
@@ -4136,6 +4149,14 @@ export type SessionDocumentView = { id: number; session_id: string; slug: string
  * doc's tab says FOR YOU. Null for an ordinary doc.
  */
 kind: string | null }
+/**
+ * One open session and the open Driver session that last instructed it.
+ */
+export type SessionDriverView = { session_id: string; 
+/**
+ * The Driver's session.
+ */
+driver: string }
 /**
  * The session's declared halt (rc3 D35) — a SESSION state, never a tray row.
  * `None` = not halted. One slot by construction; the freshest declaration is

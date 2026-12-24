@@ -4,7 +4,7 @@
  * named by its project (`get_session_project_info`). What a station says is
  * the session's record: its Pause, its halt as declared (a provider limit's
  * included, with its wake time), or its latest line. Its counts are its open
- * cards and the Desk's moves over that project's work items.
+ * cards and the Desk's moves over what stands under it ({@link stationItems}).
  */
 import { wakesLabel, type NeedsYou } from "../lib/attention";
 import type { AgentMessage, ControllerSessionView, OpenSessionHalt, UserWordsView } from "../lib/bindings";
@@ -12,7 +12,7 @@ import { isPassNotice } from "../lib/chatRows";
 import { haltStanding, haltWords, openCards } from "../lib/standing";
 import { formatShort, parseUtcMs } from "../lib/time";
 import type { Card } from "./cards";
-import type { Member, Move, WorkItem } from "./model";
+import { workItems, type Member, type Move, type WorkItem } from "./model";
 import { plainLine } from "./plainLine";
 
 export type Counts = Record<Move, number>;
@@ -35,6 +35,8 @@ export interface Station {
   halt: OpenSessionHalt | null;
   /** That halt as every Relay surface says it (`lib/standing.ts`). */
   haltWords: string | null;
+  /** What stands under it. */
+  items: WorkItem[];
   yours: StationYours;
   counts: Counts;
 }
@@ -70,8 +72,31 @@ export function stationLine(
   return { state: "open", line: line(said || (cards ? null : "nothing said yet")) };
 }
 
+/** The open Driver session that last instructed each open session, by session id
+ *  (`list_session_drivers`); a session no open Driver instructed is not in it. */
+export type DriverOf = Record<string, string | undefined>;
+
+/**
+ * What stands under a station: the sessions its Driver was the last to
+ * instruct, whatever their project; its project's sessions that no open Driver
+ * instructed; and its project's planner tasks. Folded into items again from
+ * those members alone, so an item two Drivers have a part in stands under both,
+ * with each one's own part.
+ */
+export function stationItems(
+  station: Pick<Station, "sessionId" | "project">,
+  items: WorkItem[],
+  driverOf: DriverOf,
+): WorkItem[] {
+  const stands = (m: Member) => {
+    const driver = m.kind === "session" ? driverOf[m.id] : undefined;
+    return driver ? driver === station.sessionId : typeof m.project === "string" && m.project === station.project;
+  };
+  return workItems(items.flatMap((i) => i.members).filter(stands));
+}
+
 /** What a station's "Yours" stands for, counted as the headline counts it: its
- *  open cards, its project's sessions and tasks on the user's move that carry
+ *  open cards, the sessions and tasks under it on the user's move that carry
  *  no card (each one, also beside another with a card in the same item), and
  *  the Driver's own halt when that is the user's move and has no card. */
 export interface StationYours {
@@ -82,30 +107,31 @@ export interface StationYours {
 
 export function stationYours(input: {
   sessionId: string;
-  project: string | null | undefined;
   needs: NeedsYou | undefined;
+  /** Every open card, in the queue's order. */
   cards: Card[];
+  /** What stands under it ({@link stationItems}). */
   items: WorkItem[];
 }): StationYours {
-  const { sessionId, project, needs, items } = input;
-  const mine = typeof project === "string" ? items.filter((i) => i.project === project).flatMap((i) => i.members) : [];
+  const { sessionId, needs } = input;
+  const mine = input.items.flatMap((i) => i.members);
+  // The sessions it answers for: itself, and those under it.
+  const sessions = new Set([sessionId, ...mine.flatMap((m) => (m.kind === "session" ? [m.id] : []))]);
   return {
-    cards: stationCards(input.cards, stationSessions({ sessionId, project }, items)),
+    cards: input.cards.filter((c) => sessions.has(c.session_id)),
     members: mine.filter((m) => m.move === "yours" && (m.kind === "task" || m.cards === 0)),
     ownHalt: openCards(needs) === 0 && haltStanding(needs, true) === "yours",
   };
 }
 
-/** A station's counts: its {@link stationYours}, and its project's other
- *  items. Without a named project there are no items, only its own cards. */
-export function countsOf(yours: StationYours, items: WorkItem[], project: string | null | undefined): Counts {
+/** A station's counts: its {@link stationYours}, and the other items under it. */
+export function countsOf(yours: StationYours, items: WorkItem[]): Counts {
   const counts: Counts = {
     yours: yours.cards.length + yours.members.length + (yours.ownHalt ? 1 : 0),
     watching: 0,
     parked: 0,
   };
-  if (typeof project !== "string") return counts;
-  for (const i of items) if (i.project === project && i.move !== "yours") counts[i.move] += 1;
+  for (const i of items) if (i.move !== "yours") counts[i.move] += 1;
   return counts;
 }
 
@@ -121,10 +147,12 @@ export function stations(input: {
   /** Every open card, in the queue's order. */
   cards: Card[];
   paused: (sessionId: string) => boolean;
+  /** Every item on the Desk. */
   items: WorkItem[];
+  driverOf: DriverOf;
   now: number;
 }): Station[] {
-  const { controllers, sessions, projectOf, halts, needs, cards, paused, items, now } = input;
+  const { controllers, sessions, projectOf, halts, needs, cards, paused, driverOf, now } = input;
   const rank = (p: string | null | undefined) => (typeof p === "string" ? 0 : p === null ? 1 : 2);
   return controllers
     .flatMap((c): Station[] => {
@@ -134,7 +162,8 @@ export function stations(input: {
       if (!s) return [];
       const halt = halts.find((h) => h.session_id === c.session_id) ?? null;
       const project = projectOf[c.session_id];
-      const yours = stationYours({ sessionId: c.session_id, project, needs: needs[c.session_id], cards, items });
+      const items = stationItems({ sessionId: c.session_id, project }, input.items, driverOf);
+      const yours = stationYours({ sessionId: c.session_id, needs: needs[c.session_id], cards, items });
       return [
         {
           sessionId: c.session_id,
@@ -144,8 +173,9 @@ export function stations(input: {
           ...stationLine(halt, paused(c.session_id), s.last_message, now, yours.cards.length),
           halt,
           haltWords: haltWords(needs[c.session_id], true, now),
+          items,
           yours,
-          counts: countsOf(yours, items, project),
+          counts: countsOf(yours, items),
         },
       ];
     })
@@ -157,32 +187,20 @@ export function stations(input: {
     );
 }
 
-/** Projects with work on the Desk and no Driver session open. Empty while a
+/** Projects with no Driver session open that have a session on the Desk no open
+ *  Driver directs either, or tasks and no session at all. Empty while a
  *  station's project is still being read (it may be one of them). */
-export function uncovered(items: WorkItem[], list: Station[]): string[] {
+export function uncovered(items: WorkItem[], list: Station[], driverOf: DriverOf): string[] {
   if (list.some((s) => s.project === undefined)) return [];
   const covered = new Set(list.map((s) => s.project));
-  const out: string[] = [];
-  for (const i of items) {
-    if (typeof i.project === "string" && !covered.has(i.project) && !out.includes(i.project)) out.push(i.project);
-  }
-  return out;
+  const members = items.flatMap((i) => i.members);
+  const alone = (project: string) => {
+    const sessions = members.filter((m) => m.kind === "session" && m.project === project);
+    return sessions.length === 0 || sessions.some((m) => !driverOf[m.id]);
+  };
+  const projects = new Set(members.flatMap((m) => (typeof m.project === "string" ? [m.project] : [])));
+  return [...projects].filter((p) => !covered.has(p) && alone(p));
 }
-
-/** The sessions a station answers for: itself, and the Desk sessions of its
- *  project once that project is named. */
-export function stationSessions(station: Pick<Station, "sessionId" | "project">, items: WorkItem[]): Set<string> {
-  const ids = new Set([station.sessionId]);
-  if (typeof station.project !== "string") return ids;
-  for (const i of items) {
-    if (i.project !== station.project) continue;
-    for (const m of i.members) if (m.kind === "session") ids.add(m.id);
-  }
-  return ids;
-}
-
-/** A station's open cards, in the queue's order. */
-export const stationCards = (cards: Card[], sessions: Set<string>) => cards.filter((c) => sessions.has(c.session_id));
 
 /** One line of a Driver's chat: the user's own recorded words, or a Driver's. */
 export interface ChatRow {

@@ -4,7 +4,7 @@ import type { AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindin
 import { PASS_NOTICE } from "../lib/chatRows";
 import type { Card } from "./cards";
 import type { WorkItem } from "./model";
-import { chatRows, countsOf, stationLine, stations, stationSessions, stationYours, uncovered } from "./stations";
+import { chatRows, countsOf, stationItems, stationLine, stations, stationYours, uncovered, type DriverOf } from "./stations";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessionHalt => ({
@@ -78,16 +78,46 @@ describe("counts and coverage", () => {
   const need = (over: Partial<NeedsYou>): NeedsYou => ({
     questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null, ...over,
   });
-  const counted = (project: string | null | undefined, over: { needs?: NeedsYou; cards?: Card[]; items?: WorkItem[] } = {}) => {
-    const all = over.items ?? items;
-    const yours = stationYours({ sessionId: "d", project, needs: over.needs, cards: over.cards ?? [], items: all });
-    return countsOf(yours, all, project);
+  const counted = (
+    project: string | null | undefined,
+    over: { needs?: NeedsYou; cards?: Card[]; items?: WorkItem[]; driverOf?: DriverOf } = {},
+  ) => {
+    const under = stationItems({ sessionId: "d", project }, over.items ?? items, over.driverOf ?? {});
+    const yours = stationYours({ sessionId: "d", needs: over.needs, cards: over.cards ?? [], items: under });
+    return countsOf(yours, under);
   };
 
   it("counts a named project's moves, and no items for a project not yet named", () => {
     expect(counted("a")).toEqual({ yours: 1, watching: 0, parked: 1 });
     expect(counted(null)).toEqual({ yours: 0, watching: 0, parked: 0 });
     expect(counted(undefined)).toEqual({ yours: 0, watching: 0, parked: 0 });
+  });
+
+  it("counts a session under the Driver that instructed it, whatever its project, and not under its project's", () => {
+    // s3 of project b is d's; s1 of d's own project is another Driver's.
+    const driverOf = { s3: "d", s1: "other" };
+    expect(counted("a", { driverOf })).toEqual({ yours: 0, watching: 1, parked: 1 });
+    // Its card goes with it, and a Driver without a project has it too.
+    expect(counted("a", { driverOf, cards: [card("s1"), card("s3")] }).yours).toBe(1);
+    expect(counted(null, { driverOf })).toEqual({ yours: 0, watching: 1, parked: 0 });
+  });
+
+  it("stands an item two Drivers work on under both, each by its own part", () => {
+    const mine = { ...item("a", "yours", "s1").members[0], title: "fix #7" };
+    const theirs = { ...item("a", "watching", "s2").members[0], title: "review #7" };
+    const shared = [{ ...item("a", "yours", "s1"), members: [mine, theirs] }];
+    const driverOf = { s2: "other" };
+    const parts = (sessionId: string) =>
+      stationItems({ sessionId, project: sessionId === "d" ? "a" : "b" }, shared, driverOf).map((i) => [i.title, i.move]);
+    expect(parts("d")).toEqual([["fix #7", "yours"]]);
+    expect(parts("other")).toEqual([["review #7", "watching"]]);
+  });
+
+  it("keeps a planner task under its project's Driver", () => {
+    const task = { kind: "task", project: "a", id: 3, number: 3, title: "t", move: "parked", reason: "", held: true } as const;
+    const withTask = [{ ...item("a", "parked"), members: [task] }];
+    expect(counted("a", { items: withTask }).parked).toBe(1);
+    expect(counted("b", { items: withTask }).parked).toBe(0);
   });
 
   it("counts a station's open cards in Yours, with no project too, and never one thing twice", () => {
@@ -99,7 +129,8 @@ describe("counts and coverage", () => {
     const carded = [{ ...items[0], cards: 1, members: [asks] }, items[1]];
     expect(counted("a", { items: carded, cards: [card("s1")] })).toEqual({ yours: 1, watching: 0, parked: 1 });
     // Beside it in the same item, a session halted for the user is one more.
-    const both = [{ ...carded[0], members: [asks, item("a", "yours", "s5").members[0], item("a", "parked", "s6").members[0]] }];
+    const on7 = [asks, item("a", "yours", "s5").members[0], item("a", "parked", "s6").members[0]].map((m) => ({ ...m, title: `${m.title} #7` }));
+    const both = [{ ...carded[0], members: on7 }];
     expect(counted("a", { items: both, cards: [card("s1")] })).toEqual({ yours: 2, watching: 0, parked: 0 });
     // Another project's card is not this station's.
     expect(counted("a", { cards: [card("s3")] }).yours).toBe(1);
@@ -131,15 +162,23 @@ describe("counts and coverage", () => {
       cards: [],
       paused: () => false,
       items,
+      driverOf: {},
       now: NOW,
     });
     expect(list.map((s) => s.sessionId)).toEqual(["da", "db", "dn"]);
-    expect(uncovered(items, list.slice(1))).toEqual(["a"]);
-    expect(uncovered(items, list)).toEqual([]);
+    expect(list.map((s) => s.items.length)).toEqual([2, 1, 0]);
+    expect(uncovered(items, list.slice(1), {})).toEqual(["a"]);
+    expect(uncovered(items, list, {})).toEqual([]);
     // While a station's project is unread it may cover anything: say nothing.
-    expect(uncovered(items, [{ ...list[1], project: undefined }])).toEqual([]);
-    expect([...stationSessions(list[0], items)].sort()).toEqual(["da", "s1", "s2"]);
-    expect([...stationSessions(list[2], items)]).toEqual(["dn"]);
+    expect(uncovered(items, [{ ...list[1], project: undefined }], {})).toEqual([]);
+    // A project whose every session an open Driver directs is not without one.
+    expect(uncovered(items, list.slice(1), { s1: "db" })).toEqual(["a"]);
+    expect(uncovered(items, list.slice(1), { s1: "db", s2: "dn" })).toEqual([]);
+    // Tasks go by project: they need one only where no session stands.
+    const task = { kind: "task", project: "a", id: 3, number: 3, title: "t", move: "parked", reason: "", held: true } as const;
+    const tasks = { ...item("a", "parked"), members: [task] };
+    expect(uncovered([tasks], list.slice(1), {})).toEqual(["a"]);
+    expect(uncovered([tasks, items[0]], list.slice(1), { s1: "db" })).toEqual([]);
   });
 });
 

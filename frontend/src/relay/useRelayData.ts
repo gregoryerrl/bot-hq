@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useNow } from "../hooks/useNow";
-import { useSessionHalts } from "../hooks/useSessionHalts";
+import { HALT_REFRESH_MS, useSessionHalts } from "../hooks/useSessionHalts";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { needsYouBySession, type NeedsYou } from "../lib/attention";
 import { haltStanding, haltWords, openCards, waitingOf, type Waiting } from "../lib/standing";
@@ -14,6 +14,7 @@ import type {
   NativeProjectView,
   OpenSessionHalt,
   ProjectView,
+  SessionDriverView,
   SessionInfo,
   SessionPause,
   SessionProjectInfo,
@@ -23,6 +24,7 @@ import { useActivityStore } from "../stores/activity";
 import { queueOrder, type Card } from "./cards";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
 import { pauseWords } from "./pauseWords";
+import type { DriverOf } from "./stations";
 
 /** Whether the reads a count rests on have answered. */
 export type ReadState = { state: "loading" } | { state: "failed"; what: string[] } | { state: "ready" };
@@ -68,6 +70,15 @@ export function useNeeds() {
 export function useControllers() {
   const read = useTauriQuery<ControllerSessionView[]>("list_controller_sessions", {});
   return { controllers: read.data ?? [], read };
+}
+
+/** Which open Driver session last instructed each open session. A Driver's
+ *  message, its answer and its closing change it, so it is read again with the
+ *  Desk's latest lines, and on the halts' clock for a grant taken away. */
+function useSessionDrivers() {
+  const read = useTauriQuery<SessionDriverView[]>("list_session_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
+  const driverOf: DriverOf = Object.fromEntries((read.data ?? []).map((d) => [d.session_id, d.driver]));
+  return { driverOf, read };
 }
 
 /** Whose move one session is, by the derivation every Relay surface reads. */
@@ -187,6 +198,8 @@ export interface Desk {
   needs: Record<string, NeedsYou>;
   sessions: SessionInfo[];
   controllers: ControllerSessionView[];
+  /** Which open Driver last instructed each session. */
+  driverOf: DriverOf;
   /** Every open card, in queue order. */
   cards: Card[];
   /** Every open session's halt, as the backend records it. */
@@ -212,7 +225,10 @@ export function useDesk(): Desk {
   const { bySession, now } = needs;
   const activity = useActivityStore((s) => s.bySession);
   const native = useNativeBoards();
-  useBatchRefresh(sessionRead.refetch);
+  const { driverOf, read: directionRead } = useSessionDrivers();
+  const { refetch: readSessions } = sessionRead;
+  const { refetch: readDrivers } = directionRead;
+  useBatchRefresh(useCallback(() => Promise.all([readSessions(), readDrivers()]), [readSessions, readDrivers]));
 
   // Cheap to derive on each render: a few dozen rows at most.
   const sessions = (sessionRead.data ?? []).filter((s) => !s.archived && !s.closed_at);
@@ -237,11 +253,13 @@ export function useDesk(): Desk {
     needs: bySession,
     sessions,
     controllers,
+    driverOf,
     cards,
     halts: needs.halts,
     reads: readState([
       ["the sessions", sessionRead],
       ["the Driver sessions", controllerRead],
+      ["which Driver directs each session", directionRead],
       ...needs.reads,
       ...native.reads,
       ...projectReads,

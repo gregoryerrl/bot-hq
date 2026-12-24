@@ -65,10 +65,11 @@ export function Radio() {
           cards: desk.cards,
           paused: (id) => activity[id] === "paused",
           items: desk.items,
+          driverOf: desk.driverOf,
           now,
         })
       : [];
-  const alone = state.state === "ready" ? uncovered(desk.items, list) : [];
+  const alone = state.state === "ready" ? uncovered(desk.items, list, desk.driverOf) : [];
   const station = list.find((s) => s.sessionId === tuned) ?? (requested ? undefined : list[0]);
   const tune = (id: string, to: Pane) => {
     setRequested(null);
@@ -147,7 +148,6 @@ export function Radio() {
           station={station}
           pane={pane}
           onPane={setPane}
-          items={desk.items}
           now={now}
         />
       )}
@@ -159,13 +159,11 @@ function Tuned({
   station,
   pane,
   onPane,
-  items,
   now,
 }: {
   station: Station;
   pane: Pane;
   onPane: (p: Pane) => void;
-  items: WorkItem[];
   now: number;
 }) {
   const open = station.yours.cards;
@@ -191,7 +189,7 @@ function Tuned({
         ))}
       </div>
       {pane === "chat" && <RadioChat station={station} />}
-      {pane === "standing" && <Standing station={station} items={items} now={now} />}
+      {pane === "standing" && <Standing station={station} now={now} />}
       {pane === "cards" && <Cards cards={open} />}
       {pane === "log" && <RadioLog station={station} />}
       {pane === "watches" && <RadioWatches station={station} />}
@@ -201,9 +199,9 @@ function Tuned({
 }
 
 /** The tuned Driver's record — its Pause and its halt, as stored — and what
- *  its counts stand for: the open cards, then its project's work items by
- *  move. */
-function Standing({ station, items, now }: { station: Station; items: WorkItem[]; now: number }) {
+ *  its counts stand for: the open cards, then the items under it by move. One
+ *  of another project says which. */
+function Standing({ station, now }: { station: Station; now: number }) {
   const navigate = useNavigate();
   const { labels } = useParticipantLabels(station.sessionId);
   const paused = station.state === "paused";
@@ -214,11 +212,12 @@ function Standing({ station, items, now }: { station: Station; items: WorkItem[]
   );
   const h = station.halt;
   const open = (item: WorkItem) => navigate(memberPath(item.members.find((m) => m.move === item.move) ?? item.members[0]));
-  const rowsOf = (m: Move) =>
-    m === "yours" ? [] : items.filter((i) => i.project === station.project && i.move === m);
-  // Without a named project no work items stand under the station; its own
-  // cards and halt still do.
-  const moves = typeof station.project === "string" ? MOVES : MOVES.slice(0, 1);
+  const rowsOf = (m: Move) => (m === "yours" ? [] : station.items.filter((i) => i.move === m));
+  const elsewhere = (project: string | null | undefined) =>
+    project !== station.project && <small>{projectName(project)}</small>;
+  // Without a named project only what its Driver instructed stands under the
+  // station; its own cards and halt always do.
+  const moves = typeof station.project === "string" || station.items.length > 0 ? MOVES : MOVES.slice(0, 1);
   return (
     <div className="rl-rscroll">
       {paused && (
@@ -263,12 +262,14 @@ function Standing({ station, items, now }: { station: Station; items: WorkItem[]
           {m === "yours" &&
             station.yours.members.map((who) => (
               <button key={memberPath(who)} type="button" className="rl-rcard" onClick={() => navigate(memberPath(who))}>
+                {elsewhere(who.project)}
                 {who.title}
                 <span>{who.reason}</span>
               </button>
             ))}
           {rowsOf(m).map((i) => (
             <button key={i.key} type="button" className="rl-rcard" onClick={() => open(i)}>
+              {elsewhere(i.project)}
               {i.ref && <b>{refLabel(i.ref)} </b>}
               {i.title}
               <span>{i.reason}</span>
@@ -279,7 +280,7 @@ function Standing({ station, items, now }: { station: Station; items: WorkItem[]
       {typeof station.project !== "string" && (
         <p className="rl-empty">
           {station.project === null
-            ? "This Driver's session has no project, so no work items stand under it."
+            ? "This Driver's session has no project: only the sessions it instructed stand under it."
             : "Reading its project…"}
         </p>
       )}
@@ -287,7 +288,7 @@ function Standing({ station, items, now }: { station: Station; items: WorkItem[]
   );
 }
 
-/** The tuned Driver's open cards, its project's included; each opens in the Queue. */
+/** The open cards of the tuned Driver and of the sessions under it; each opens in the Queue. */
 function Cards({ cards }: { cards: Card[] }) {
   return (
     <div className="rl-rscroll">

@@ -55,6 +55,7 @@ const LIMIT =
   'Provider limit: "You\'ve hit your 5-hour limit" — the limit names a reset; bot-hq resumes the Driver by itself.\nA message from you releases it sooner.';
 
 let controllers: unknown[];
+let drivers: unknown[];
 let halts: unknown[];
 let runtime: unknown[];
 let words: unknown[];
@@ -91,6 +92,7 @@ const watch = (over: Record<string, unknown>) => ({
 beforeEach(() => {
   handlers.clear();
   controllers = [{ session_id: "s-drv", slugs: ["driver"] }];
+  drivers = [];
   halts = [];
   runtime = [];
   words = [];
@@ -115,6 +117,8 @@ beforeEach(() => {
       case "list_controller_sessions":
         if (controllersFail) throw { kind: "DbError", message: "unreadable" };
         return controllers;
+      case "list_session_drivers":
+        return drivers;
       case "get_session_project_info":
         if (noProject && a["sessionId"] === "s-drv") return { project: null, provenance: "none" };
         return { project: a["sessionId"] === "s-b" ? "beta" : "alpha", provenance: "explicit" };
@@ -205,6 +209,16 @@ describe("the Driver radio", () => {
     expect(mine.getAllByRole("button")).toHaveLength(2);
     expect(mine.getByRole("button", { name: /Which slice next\?/ })).toBeInTheDocument();
     expect(radio().getByRole("tab", { name: "Cards 2" })).toBeInTheDocument();
+  });
+
+  it("stands another project's session under the Driver that instructed it, and says which project", async () => {
+    drivers = [{ session_id: "s-b", driver: "s-drv" }];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    expect(radio().queryByText(/^No Driver session open for/)).toBeNull();
+    fireEvent.click(within(station).getByRole("button", { name: "Watching 1" }));
+    const watching = within(await radio().findByRole("region", { name: "Watching" }));
+    expect(watching.getByRole("button", { name: /^beta ?beta chore/ })).toBeInTheDocument();
   });
 
   it("counts a Driver's own card with no project too, and says so before that it rests", async () => {

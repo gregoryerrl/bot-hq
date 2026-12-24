@@ -76,6 +76,7 @@ const CLOSE_KEYS = [
   "list_session_halts",
   // Relay: a closed Driver session leaves the radio (and so `RESYNC_KEYS`).
   "list_controller_sessions",
+  "list_session_drivers",
   "list_action_items",
 ] as const;
 // Filesystem-watcher CL freshness. `cl:changed` fires AFTER the watcher re-syncs
@@ -98,8 +99,9 @@ const CL_KEYS = [
 // plugin-created sessions alike, `session:created`) are DB-only changes nothing
 // else refetches, so explicit `app.emit` events drive them.
 const PROJECT_KEYS = ["list_projects"] as const;
-// Relay's Driver read rides session creation: a new session may hold control.
-const SESSION_LIST_KEYS = ["list_sessions", "list_controller_sessions", "list_action_items"] as const;
+// Relay's Driver reads ride session creation: a new session may hold control,
+// and one a Driver made is directed by it from the start.
+const SESSION_LIST_KEYS = ["list_sessions", "list_controller_sessions", "list_session_drivers", "list_action_items"] as const;
 // Saved-model registry (upsert/delete) — DB-only, watcher-invisible; the Dashboard
 // picker is a cross-view consumer so it needs an explicit event.
 // `list_account_marks` rides the same event: a mark is set by the pump (no
@@ -246,6 +248,7 @@ function GlobalEventSync() {
       // Relay: a roster change can add or remove the participant that makes a
       // session a Driver (its invite-time grant of application control).
       void queryClient.invalidateQueries({ queryKey: ["list_controller_sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["list_session_drivers"] });
     }, [queryClient],
   );
   const onAgentContext = useCallback(

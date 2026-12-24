@@ -79,19 +79,17 @@ impl Storage {
     /// Of two instructions with one time stamp the user's counts.
     pub async fn session_directed_by_on(conn: &mut sqlx::SqliteConnection, session_id: &str) -> Result<DirectedBy> {
         let newest: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT who, session FROM ( \
-                 SELECT created_at AS at, 'user' AS who, NULL AS session FROM session_user_words WHERE session_id = ?1 \
-                 UNION ALL \
-                 SELECT m.created_at, 'controller', d.source_session FROM delegated_messages d JOIN messages m ON m.id = d.message_id \
-                     WHERE d.target_session = ?1 AND instr(d.request_id, ':') = 0 \
-                 UNION ALL \
-                 SELECT answered_at, CASE WHEN decision_actor_json IS NULL THEN 'user' ELSE 'controller' END, \
-                     CASE WHEN json_valid(decision_actor_json) THEN json_extract(decision_actor_json, '$.session_id') END \
-                     FROM session_tray WHERE session_id = ?1 AND status = 'answered' AND answered_at IS NOT NULL \
-                 UNION ALL \
-                 SELECT started_at, 'controller', source_session FROM application_control_audit \
-                     WHERE target_session = ?1 AND operation = 'create' AND outcome = 'ok' \
-             ) ORDER BY at DESC, who DESC LIMIT 1",
+            &format!(
+                "SELECT who, session FROM ( \
+                     SELECT created_at AS at, 'user' AS who, NULL AS session FROM session_user_words WHERE session_id = ?1 \
+                     UNION ALL \
+                     SELECT answered_at, 'user', NULL FROM session_tray \
+                         WHERE session_id = ?1 AND status = 'answered' AND answered_at IS NOT NULL AND decision_actor_json IS NULL \
+                     UNION ALL \
+                     SELECT at, 'controller', session FROM ({}) \
+                 ) ORDER BY at DESC, who DESC LIMIT 1",
+                controller_instructions("= ?1"),
+            ),
         )
         .bind(session_id)
         .fetch_optional(&mut *conn)
@@ -104,6 +102,46 @@ impl Storage {
             Some((_, None)) => DirectedBy::Unknown,
         })
     }
+
+    /// Every open session with the last controller that instructed it, as
+    /// `(session, controller's session)`: whose station it stands under in
+    /// Relay's radio. The user's own words and answers change nothing here
+    /// (they do in [`Self::session_directed_by`], which says whose move it
+    /// is). A session is left out when that controller's session is closed or
+    /// holds control no more, when none ever instructed it, and when it holds
+    /// control itself.
+    pub async fn session_drivers_open(&self) -> Result<Vec<(String, String)>> {
+        sqlx::query_as(&format!(
+            "WITH controllers AS (SELECT DISTINCT p.session_id AS id FROM {}), \
+                  led AS (SELECT id FROM sessions WHERE closed_at IS NULL AND archived = 0 AND id NOT IN (SELECT id FROM controllers)), \
+                  latest AS (SELECT target, session, MAX(at) FROM ({}) WHERE session IS NOT NULL GROUP BY target) \
+             SELECT target, session FROM latest WHERE session IN (SELECT id FROM controllers) ORDER BY target",
+            super::application_control::CONTROLLER_PARTICIPANTS,
+            controller_instructions("IN (SELECT id FROM led)"),
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .context("reading which controller last instructed each open session")
+    }
+}
+
+/// Every instruction a controller gave the sessions in `scope` (`"= ?1"`), as
+/// `(target, at, session)`: its `app_control send`, its answer to a card, and
+/// the creation. `session` is NULL where an answer's actor record cannot be
+/// read.
+fn controller_instructions(scope: &str) -> String {
+    format!(
+        "SELECT d.target_session AS target, m.created_at AS at, d.source_session AS session \
+             FROM delegated_messages d JOIN messages m ON m.id = d.message_id \
+             WHERE d.target_session {scope} AND instr(d.request_id, ':') = 0 \
+         UNION ALL \
+         SELECT session_id, answered_at, CASE WHEN json_valid(decision_actor_json) THEN json_extract(decision_actor_json, '$.session_id') END \
+             FROM session_tray \
+             WHERE session_id {scope} AND status = 'answered' AND answered_at IS NOT NULL AND decision_actor_json IS NOT NULL \
+         UNION ALL \
+         SELECT target_session, started_at, source_session FROM application_control_audit \
+             WHERE target_session {scope} AND operation = 'create' AND outcome = 'ok'"
+    )
 }
 
 #[cfg(test)]
@@ -179,6 +217,44 @@ mod tests {
         asked(&s, "q4", "w").await;
         delegated(&s, "driver", "brief-2", "w", &at(5)).await;
         assert_eq!(by().await, DirectedBy::Controller("driver".into()), "a card nobody answered says nothing");
+    }
+
+    /// The station a session stands under: its last controller, whatever the
+    /// user said since, while that controller's session is open and holds
+    /// control.
+    #[tokio::test]
+    async fn an_open_session_stands_under_the_last_open_controller_that_instructed_it() {
+        let s = Storage::memory().await.unwrap();
+        for id in ["driver", "second", "w", "own", "gone"] {
+            s.create_session(id, "t", None).await.unwrap();
+        }
+        for id in ["driver", "second"] {
+            s.ensure_session_roster(id, 1).await.unwrap();
+            sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = ?")
+                .bind(id).execute(s.pool()).await.unwrap();
+        }
+        let under = || async { s.session_drivers_open().await.unwrap() };
+        let row = |session: &str, driver: &str| (session.to_string(), driver.to_string());
+        assert!(under().await.is_empty(), "nobody instructed any");
+        delegated(&s, "driver", "brief-1", "w", &at(1)).await;
+        delegated(&s, "driver", "brief-2", "gone", &at(1)).await;
+        // One Driver writing to another leaves both their own stations.
+        delegated(&s, "driver", "word", "second", &at(1)).await;
+        assert_eq!(under().await, [row("gone", "driver"), row("w", "driver")]);
+        s.close_session("gone", false).await.unwrap();
+        // The user's word makes it their move, and moves it to no other station.
+        s.record_user_words("w", 1, "stop").await.unwrap();
+        answered(&s, "q1", "w", &at(3), None).await;
+        // A watch's notice, a relay, and an answer nobody can be named for.
+        delegated(&s, "second", "watch:4:9", "w", &at(4)).await;
+        delegated(&s, "second", "relay:r1", "w", &at(5)).await;
+        answered(&s, "q2", "w", &at(6), Some("{}")).await;
+        assert_eq!(under().await, [row("w", "driver")]);
+        answered(&s, "q3", "w", &at(7), Some(r#"{"session_id":"second","participant_id":3,"slug":"hands"}"#)).await;
+        assert_eq!(under().await, [row("w", "second")]);
+        // Its last controller closed: no older one takes it.
+        s.close_session("second", false).await.unwrap();
+        assert!(under().await.is_empty());
     }
 
     #[test]

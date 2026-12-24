@@ -9,6 +9,8 @@ and in `docs/rebuild-archive/`.
 
 **"Passed — nothing to add this round" no longer stands as a session's last word.** An agent's pass was shown as the latest line of a session on the Desk, on the Sessions list and at the Driver radio's stations, and as whole bubbles in the radio's chat. They show the last thing somebody said.
 
+**Relay: a session stands under the Driver that directs it.** The radio put every session under its project's Driver, so a Driver that works across projects showed "Yours 0 · Watching 0", and "No Driver session open for …" named projects a Driver was working on. A session now stands under the last Driver that instructed it, while that Driver's session is open; what you type or answer in it does not move it. Standing says which project a session of another project belongs to.
+
 **Relay: a paused tile says who paused it and since when.** It said only "paused". A planner task that is finished and still on hold says "done · on hold" instead of "held".
 
 **A Driver's message can start or resume its session in the same call.** `app_control send` takes `deliver: "now"`: the message is stored, a session that is not running is started, and one that rests under a halt or under that Driver's own Pause is resumed. The reply says what was released: who declared the halt, when, and the start of its reason. It never releases an approval gate, the user's Pause, another Driver's Pause or hold, a meeting's hold, a halt that waits for a restart, or a provider limit's countdown; the message then waits, and the reply says for what. Without the field, `send` works as before.
