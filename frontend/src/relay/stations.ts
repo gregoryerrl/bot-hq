@@ -13,7 +13,7 @@ import { haltStanding, haltWords, openCards } from "../lib/standing";
 import { formatShort, parseUtcMs } from "../lib/time";
 import type { Card } from "./cards";
 import { workItems, type Member, type Move, type WorkItem } from "./model";
-import { plainLine } from "./plainLine";
+import { plainLine } from "../lib/plainLine";
 
 export type Counts = Record<Move, number>;
 

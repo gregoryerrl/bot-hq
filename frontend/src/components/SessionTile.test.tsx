@@ -129,7 +129,7 @@ describe("SessionTile", () => {
     renderTile({
       session: {
         ...session,
-        last_message: "Looking at the storage layer now\nsecond line",
+        last_message: "**Looking at** the `storage` layer now\nsecond line",
         last_author: "hands",
       },
       authorLabels: { hands: "HANDS · Claude Opus 5" },

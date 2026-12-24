@@ -15,8 +15,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isApproval, isTrayItem } from "../components/HaltBanner";
 import type { ResolveResult, SessionTrayView } from "../lib/bindings";
+import { plainLine } from "../lib/plainLine";
 import { formatShort } from "../lib/time";
-import { plainLine } from "./plainLine";
 
 export type Card = SessionTrayView;
 

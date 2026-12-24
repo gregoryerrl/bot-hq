@@ -7,7 +7,7 @@ import type { ActionItemView, LastUserActivityView, SessionInfo } from "../lib/b
 import { formatShort } from "../lib/time";
 import { KIND_LABEL, cardKind, cardLine } from "./cards";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
-import { docPreview } from "./plainLine";
+import { docPreview } from "../lib/plainLine";
 import { RELAY_BASE, relayDocPath } from "./shellSetting";
 import { useControllers, useDocPages, useNeeds, useOpenDocs } from "./useRelayData";
 import { When } from "./When";

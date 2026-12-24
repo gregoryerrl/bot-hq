@@ -19,6 +19,7 @@ import { HealthDot } from "./HealthDot";
 import { authorColorClass } from "./authorColor";
 import { WarnIcon } from "./icons";
 import { authorLabel } from "../lib/participants";
+import { plainLine } from "../lib/plainLine";
 import { Chip } from "./ui/Chip";
 
 interface SessionTileProps {
@@ -27,8 +28,9 @@ interface SessionTileProps {
    *  approval gates, a halt (the user, 2026-09-25). The tile only INDICATES;
    *  the user answers inside the session. */
   needs?: NeedsYou;
-  /** Inside Relay: a halt that is not the user's move, in words ("at rest",
-   *  "halted · its Driver's move") — shown muted. Never set in the classic UI. */
+  /** Inside Relay: what the session does while nothing waits on the user, in
+   *  words ("working", "paused", "at rest", "halted · its Driver's move") —
+   *  shown muted. Never set in the classic UI. */
   quiet?: string | null;
   /** Current IPAV phase (lowercase) from `get_session_phase`. Null when unknown. */
   phase?: string | null;
@@ -64,8 +66,9 @@ function SessionTileImpl({
   // Idle-unflagged watchdog: the session sat idle past grace with no question
   // or halt parked — it probably needs direction.
   const attention = useHealthStore((s) => s.attentionBySession[session.id]);
-  // Slot 8 Quickview: first line of the latest text message (null until one exists).
-  const quickview = firstLine(session.last_message);
+  // Slot 8 Quickview: first line of the latest text message, without Markdown's
+  // marks ("" until one exists).
+  const quickview = plainLine(session.last_message ?? "");
   // …and who wrote it, as `ROLE · Model` (rc3 D10), tinted with the roster
   // hues the Dashboard threads in (round 8) — so a user-picked participant
   // colour (D20) reads the same on this byline as inside the session view.
@@ -216,7 +219,8 @@ function SessionTileImpl({
           Quickview
         </div>
         {quickview ? (
-          <div className="truncate font-code-sm text-code-sm text-on-surface">
+          // Two lines: beside a long byline one line held a word or two.
+          <div className="line-clamp-2 break-words font-code-sm text-code-sm text-on-surface">
             <span
               className={cn(
                 "mr-1.5 font-semibold",
@@ -260,12 +264,5 @@ function quickviewFor(phase: string | null, closed: boolean): string {
     return `${phase.charAt(0).toUpperCase()}${phase.slice(1)} phase — open to view activity`;
   }
   return "Open session to view activity log";
-}
-
-/** First non-blank line of a message body, trimmed; null when empty/absent. */
-function firstLine(text: string | null): string | null {
-  if (!text) return null;
-  const line = text.split("\n").find((l) => l.trim().length > 0);
-  return line ? line.trim() : null;
 }
 

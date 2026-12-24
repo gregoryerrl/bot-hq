@@ -14,9 +14,9 @@
 import { yourMoveWords, type NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
 import { askingWords, hasSession, sightWords, tasksByStatus, type TaskGroup } from "../lib/nativeTasks";
+import { plainLine } from "../lib/plainLine";
 import { haltStanding, openCards, standingWords, usersMove } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
-import { plainLine } from "./plainLine";
 
 /** Whose move an item is. */
 export type Move = "yours" | "watching" | "parked";

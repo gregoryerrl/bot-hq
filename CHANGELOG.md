@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The sessions' tiles show the newest line as plain text.** It carried Markdown's asterisks and stopped after one line; it has two now, in both interfaces.
+
 **Relay: the latest-event line says first what happened.** The line under the Desk began with the session's title, and a long title cut off the event. The event now stands first, and a planner event names its project.
 
 **Relay: a project's scopes in Records are readable.** Their ⛔ lines stood as raw Markdown, with asterisks and links as typed. They are drawn as formatted text now, word for word.
