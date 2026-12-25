@@ -91,15 +91,21 @@ const lastSaid = (message: string | null, halted: string | null): string | null 
   message && halted ? (parseUtcMs(halted) > parseUtcMs(message) ? halted : message) : (message ?? halted);
 
 /** The open Driver session that last instructed each open session, by session id
- *  (`list_session_drivers`); a session no open Driver instructed is not in it. */
+ *  (`list_session_drivers`), and each planner task, by {@link taskKey}
+ *  (`list_task_drivers`); what no open Driver instructed is not in it. */
 export type DriverOf = Record<string, string | undefined>;
 
+/** A task's key in {@link DriverOf}; no session id has a slash. */
+export const taskKey = (project: string, id: number) => `${project}/${id}`;
+
+/** The open Driver that last instructed it, if there is one. */
+const directs = (m: Member, driverOf: DriverOf) => driverOf[m.kind === "task" ? taskKey(m.project, m.id) : m.id];
+
 /**
- * What stands under a station: the sessions its Driver was the last to
- * instruct, whatever their project; its project's sessions that no open Driver
- * instructed; and its project's planner tasks. Folded into items again from
- * those members alone, so an item two Drivers have a part in stands under both,
- * with each one's own part.
+ * What stands under a station: the sessions and planner tasks its Driver was
+ * the last to instruct, whatever their project; and its project's that no open
+ * Driver instructed. Folded into items again from those members alone, so an
+ * item two Drivers have a part in stands under both, with each one's own part.
  */
 export function stationItems(
   station: Pick<Station, "sessionId" | "project">,
@@ -107,7 +113,7 @@ export function stationItems(
   driverOf: DriverOf,
 ): WorkItem[] {
   const stands = (m: Member) => {
-    const driver = m.kind === "session" ? driverOf[m.id] : undefined;
+    const driver = directs(m, driverOf);
     return driver ? driver === station.sessionId : typeof m.project === "string" && m.project === station.project;
   };
   return workItems(items.flatMap((i) => i.members).filter(stands));
@@ -234,9 +240,9 @@ export const NO_DRIVER = "no-driver";
 /** The radio's last entry: what stands under no station. */
 export type Undriven = Pick<Station, "sessionId" | "title" | "project" | "line" | "items" | "yours" | "counts">;
 
-/** The sessions no open Driver instructed whose project has no station, and the
- *  tasks of such projects; `null` when there is none, or while a station's
- *  project is still being read (it may be theirs). */
+/** The sessions and tasks no open Driver instructed whose project has no
+ *  station; `null` when there is none, or while a station's project is still
+ *  being read (it may be theirs). */
 export function noDriver(
   items: WorkItem[],
   list: Station[],
@@ -248,13 +254,13 @@ export function noDriver(
   const covered = new Set(list.map((s) => s.project));
   const left = items
     .flatMap((i) => i.members)
-    .filter((m) => !(m.kind === "session" && driverOf[m.id]) && !(typeof m.project === "string" && covered.has(m.project)));
+    .filter((m) => !directs(m, driverOf) && !(typeof m.project === "string" && covered.has(m.project)));
   if (left.length === 0) return null;
   const own = workItems(left);
   const yours = stationYours({ sessionId: NO_DRIVER, needs: undefined, cards, docs, items: own });
   const projects = uncovered(items, list, driverOf);
-  // Tasks stand by their project: one whose sessions a Driver directs from no
-  // project of its own is not without a Driver, and its tasks still are.
+  // A project whose sessions a Driver of another directs is not without a
+  // Driver, and its tasks that none directed still are.
   const tasksOf = new Set(left.flatMap((m) => (m.kind === "task" && !projects.includes(m.project) ? [m.project] : [])));
   return {
     sessionId: NO_DRIVER,
@@ -273,15 +279,16 @@ export function noDriver(
 }
 
 /** Projects with no Driver session open that have a session on the Desk no open
- *  Driver directs either, or tasks and no session at all. Empty while a
+ *  Driver directs either, or no session at all and such a task. Empty while a
  *  station's project is still being read (it may be one of them). */
 export function uncovered(items: WorkItem[], list: Station[], driverOf: DriverOf): string[] {
   if (list.some((s) => s.project === undefined)) return [];
   const covered = new Set(list.map((s) => s.project));
   const members = items.flatMap((i) => i.members);
   const alone = (project: string) => {
-    const sessions = members.filter((m) => m.kind === "session" && m.project === project);
-    return sessions.length === 0 || sessions.some((m) => !driverOf[m.id]);
+    const own = members.filter((m) => m.project === project);
+    const sessions = own.filter((m) => m.kind === "session");
+    return (sessions.length > 0 ? sessions : own).some((m) => !directs(m, driverOf));
   };
   const projects = new Set(members.flatMap((m) => (typeof m.project === "string" ? [m.project] : [])));
   return [...projects].filter((p) => !covered.has(p) && alone(p));

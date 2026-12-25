@@ -167,6 +167,38 @@ impl Storage {
         .await
         .context("reading which controller last instructed each open session")
     }
+
+    /// The finished calls of `operations` among the control audit's newest
+    /// [`AUDIT_LOOKED_THROUGH`] rows, the newest first.
+    pub async fn audited_directions(&self, operations: &[&str]) -> Result<Vec<AuditedDirection>> {
+        let sql = format!(
+            "SELECT source_session, source_session IN (SELECT p.session_id FROM {}) AS controls, detail FROM application_control_audit \
+             WHERE id > (SELECT MAX(id) FROM application_control_audit) - {AUDIT_LOOKED_THROUGH} \
+             AND operation IN ({}) AND outcome = 'ok' AND detail IS NOT NULL ORDER BY id DESC",
+            super::application_control::CONTROLLER_PARTICIPANTS,
+            vec!["?"; operations.len()].join(", "),
+        );
+        let mut read = sqlx::query_as(&sql);
+        for operation in operations {
+            read = read.bind(*operation);
+        }
+        read.fetch_all(&self.pool).await.context("reading who directed the planner's tasks")
+    }
+}
+
+/// How far back the audit is read, which grows for as long as bot-hq is used
+/// and has no index by operation: 50,000 rows are read in about ten
+/// milliseconds. A task directed only before them stands by its project.
+const AUDIT_LOOKED_THROUGH: i64 = 50_000;
+
+/// A finished call of a controller's, from the control audit.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct AuditedDirection {
+    pub source_session: String,
+    /// Its session is open and holds control still.
+    pub controls: bool,
+    /// The call's own record, as JSON.
+    pub detail: String,
 }
 
 /// Every instruction a controller gave the sessions in `scope` (`"= ?1"`), as
@@ -306,6 +338,40 @@ mod tests {
         // Its last controller closed: no older one takes it.
         s.close_session("second", false).await.unwrap();
         assert!(under().await.is_empty());
+    }
+
+    /// The audit's read for the planner's tasks: the operations asked for that
+    /// finished, newest first, with who holds control still, within its bound.
+    #[tokio::test]
+    async fn the_audits_directions_are_read_newest_first_and_no_further_than_the_bound() {
+        let s = Storage::memory().await.unwrap();
+        for id in ["driver", "gone"] {
+            s.create_session(id, "t", None).await.unwrap();
+            s.ensure_session_roster(id, 1).await.unwrap();
+            sqlx::query("UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = ?")
+                .bind(id).execute(s.pool()).await.unwrap();
+        }
+        s.close_session("gone", false).await.unwrap();
+        let write = |id: i64, from: &'static str, operation: &'static str, outcome: &'static str, detail: Option<&'static str>| {
+            let s = &s;
+            async move {
+                sqlx::query("INSERT INTO application_control_audit (id, source_session, source_participant, source_slug, operation, started_at, outcome, detail) VALUES (?, ?, 1, 'hands', ?, 't', ?, ?)")
+                    .bind(id).bind(from).bind(operation).bind(outcome).bind(detail).execute(s.pool()).await.unwrap();
+            }
+        };
+        let read = || async {
+            s.audited_directions(&["a", "b"]).await.unwrap().into_iter().map(|r| (r.source_session, r.controls, r.detail)).collect::<Vec<_>>()
+        };
+        let row = |from: &str, controls: bool, detail: &str| (from.to_string(), controls, detail.to_string());
+        assert!(read().await.is_empty());
+        write(1, "driver", "a", "ok", Some("1")).await;
+        write(2, "gone", "b", "ok", Some("2")).await;
+        write(3, "driver", "c", "ok", Some("3")).await;
+        write(4, "driver", "a", "failed", Some("4")).await;
+        write(5, "driver", "a", "ok", None).await;
+        assert_eq!(read().await, [row("gone", false, "2"), row("driver", true, "1")]);
+        write(AUDIT_LOOKED_THROUGH + 1, "driver", "c", "ok", None).await;
+        assert_eq!(read().await, [row("gone", false, "2")]);
     }
 
     /// The line beside a session on the Desk is what its Driver last wrote to

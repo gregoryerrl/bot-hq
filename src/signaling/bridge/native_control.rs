@@ -26,7 +26,7 @@ use crate::native::asked::StillMay;
 use crate::native::library::Library;
 use crate::native::runner::Actor;
 use crate::native::tools::{ForController, TaskTools};
-use crate::storage::ControlActor;
+use crate::storage::{AuditedDirection, ControlActor};
 use crate::tauri_cmd::native::{health_now, ReportView, SentAgainView};
 use anyhow::Context;
 use serde_json::{json, Map, Value};
@@ -358,6 +358,33 @@ fn was_made(recorded: &Value) -> bool {
     }
     // A message dropped, a terminal opened or closed: each says so itself.
     ["dropped", "opened", "closed"].iter().find_map(|word| recorded[*word].as_bool()).unwrap_or(true)
+}
+
+/// The audit names of the changes that direct a planner task: its brief, its
+/// start, and what is said to it. A hold directs nobody, as with a session.
+const DIRECTS_A_TASK: [&str; 4] = ["native_task_write", "native_task_start", "native_task_follow_up", "native_review_deliver"];
+
+/// The Driver each planner task stands under in Relay's radio, where that is
+/// the one that directed it last: (project, task, the Driver's session), for
+/// a Driver whose session is open and holds control still. Another task is
+/// not in it and stands by its project.
+pub async fn task_drivers(storage: &Storage) -> Result<Vec<(String, i64, String)>> {
+    Ok(last_directed(storage.audited_directions(&DIRECTS_A_TASK).await?))
+}
+
+/// [`task_drivers`] of the audit's rows, the newest first. Of a row nothing is
+/// taken but the project and the task's id. A refusal and a repeat under a
+/// request_id already used are written down as `ok` too, and direct nothing.
+fn last_directed(rows: Vec<AuditedDirection>) -> Vec<(String, i64, String)> {
+    let mut seen = std::collections::BTreeMap::new();
+    for row in rows {
+        let Ok(recorded) = serde_json::from_str::<Value>(&row.detail) else { continue };
+        let (Some(project), Some(task)) = (recorded["project"].as_str(), recorded["task"].as_i64()) else { continue };
+        if was_made(&recorded) && recorded.get("repeat_of").is_none() {
+            seen.entry((project.to_owned(), task)).or_insert(row.controls.then_some(row.source_session));
+        }
+    }
+    seen.into_iter().filter_map(|((project, task), driver)| Some((project, task, driver?))).collect()
 }
 
 impl SignalingBridge {
@@ -1025,6 +1052,29 @@ mod tests {
             assert_eq!(was_made(&recorded), made, "{recorded}");
         }
     }
+
+    /// A task's Driver is the last to direct it, and none when that one's
+    /// session is closed: an earlier Driver does not get it back.
+    #[test]
+    fn the_last_call_that_directed_a_task_names_its_driver() {
+        for name in DIRECTS_A_TASK {
+            assert!(OPERATIONS.iter().any(|(_, audit, kind, _)| *audit == name && matches!(kind, Kind::Change)), "{name}");
+        }
+        let row = |session: &str, controls: bool, detail: Value| AuditedDirection { source_session: session.into(), controls, detail: detail.to_string() };
+        let of = |project: &str, task: i64| json!({"operation": "task_follow_up", "project": project, "task": task, "did": true});
+        let rows = vec![
+            row("second", true, json!({"operation": "task_start", "project": "p", "task": 1, "did": false, "state": "waiting"})),
+            row("second", true, json!({"operation": "task_follow_up", "project": "p", "task": 1, "request_id": "r", "repeat_of": 3})),
+            row("first", true, of("p", 1)),
+            row("gone", false, of("p", 2)),
+            row("first", true, of("p", 2)),
+            row("second", true, of("q", 1)),
+            row("second", true, json!({"operation": "task_write", "project": "p", "did": true})),
+            AuditedDirection { source_session: "second".into(), controls: true, detail: "cut {".into() },
+            row("second", true, of("p", 1)),
+        ];
+        assert_eq!(last_directed(rows), [("p".to_string(), 1, "first".to_string()), ("q".to_string(), 1, "second".to_string())]);
+    }
 }
 
 /// The whole chain, with the parts the app runs it with: a real bridge,
@@ -1336,12 +1386,16 @@ mod chain {
         w.ask(json!({"operation":"task_mark","project":"pilot","task":task,"status":"agreed"})).await.unwrap();
         let started=w.ask(json!({"operation":"task_start","project":"pilot","task":task,"model":"opus","effort":"low"})).await.unwrap();
         assert_eq!(started["answer"]["code"],"started");
+        // The planner's own id is what a call's row names, of a new task too.
+        let under=|task:i64| ("pilot".to_string(),task,"s1".to_string());
+        assert_eq!(task_drivers(&w.storage).await.unwrap(),[under(task)]);
         assert_eq!(w.ask(json!({"operation":"task_hold","project":"pilot","task":task,"on":true})).await.unwrap()["hold"],true);
         // What its session's record says it runs on, as the watcher writes it down: not what was asked.
         sqlx::query("UPDATE runs SET model_seen='claude-haiku-5-5', effort_seen='max', model_seen_at='2026-12-02T10:01:00.000Z' WHERE task_id=?")
             .bind(task).execute(&w.planner().await).await.unwrap();
         let another=w.ask(json!({"operation":"task_write","project":"pilot","title":"second","brief":"fixture"})).await.unwrap();
         let waiting=another["answer"]["task"].as_i64().unwrap();
+        assert_eq!(task_drivers(&w.storage).await.unwrap(),[under(task),under(waiting)]);
         w.ask(json!({"operation":"task_mark","project":"pilot","task":waiting,"status":"agreed"})).await.unwrap();
         w.ask(json!({"operation":"task_start","project":"pilot","task":waiting})).await.unwrap();
         let reply=w.bridge.app_control("s1","hands",AppControlRequest::MachineState{brief:false},w.proof.as_ref()).await.unwrap();

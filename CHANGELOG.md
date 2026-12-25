@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a planner task stands under the Driver that directs it.** Tasks stood only by their project, so those of a project without a Driver of its own were under "No Driver" while a Driver of another project wrote, started and answered them. A task now stands under the last Driver that did, as a session does, while that Driver is open. "No Driver" says why something stands there.
+
 **Relay: a station's Control is short enough to scan.** Each session's row carried its whole halt, so the Driver's context and its handoff lay far down. A row has two lines of it now; the whole stands in Standing. The pane says what "Close…" does before you click it, and in how many work items its sessions stand, which is what Standing counts.
 
 **Relay: the colour of running work is kept for running work.** In a station's Standing and Control, halted, held and parked rows were written in the same green as what is being worked.

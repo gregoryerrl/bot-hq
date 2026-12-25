@@ -376,7 +376,14 @@ function Tuned({
       </div>
       {pane === "standing" && (
         <div className="rl-rscroll">
-          {station && <DriverRecord station={station} now={now} />}
+          {station ? (
+            <DriverRecord station={station} now={now} />
+          ) : (
+            <p className="rl-note">
+              Here stands what no Driver directed yet, or one whose session is closed or lost control, while its project has no Driver
+              open.
+            </p>
+          )}
           <Moves
             place={place}
             station={station}

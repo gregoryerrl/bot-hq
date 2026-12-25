@@ -42,6 +42,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         critical::get_restart_trouble,
         // Relay R3: which Driver last instructed each open session.
         sessions::list_session_drivers,
+        sessions::list_task_drivers,
         // rc3 D10: the roster read that replaced every brian_*/rain_* pair.
         sessions::list_session_participants,
         participant_changes::get_session_participant_controls,

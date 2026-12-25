@@ -80,6 +80,7 @@ const CLOSE_KEYS = [
   // Relay: a closed Driver session leaves the radio (and so `RESYNC_KEYS`).
   "list_controller_sessions",
   "list_session_drivers",
+  "list_task_drivers",
   "list_action_items",
   // Relay: a close cancels the session's scheduled runs.
   "list_scheduled_gates",
@@ -134,7 +135,7 @@ const CONFIGURATION_KEYS = [
 // its screens ask for nothing again by themselves. The event names a project
 // when one is known; every planner read is refetched either way (only the
 // mounted ones are asked for, and a task's page is keyed by task, not project).
-const NATIVE_KEYS = ["native_health", "native_projects", "native_tasks", "native_task_detail"] as const;
+const NATIVE_KEYS = ["native_health", "native_projects", "native_tasks", "native_task_detail", "list_task_drivers"] as const;
 // Plugin registry: install / enable / disable / uninstall / crash all change
 // `list_installed_plugins`, which the tab row (Shell) and the manager panel
 // share as one cache entry. Round 8: the two components each carried their own
@@ -254,6 +255,7 @@ function GlobalEventSync() {
       // session a Driver (its invite-time grant of application control).
       void queryClient.invalidateQueries({ queryKey: ["list_controller_sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["list_session_drivers"] });
+      void queryClient.invalidateQueries({ queryKey: ["list_task_drivers"] });
     }, [queryClient],
   );
   const onAgentContext = useCallback(

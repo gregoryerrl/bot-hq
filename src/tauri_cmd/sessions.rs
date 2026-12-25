@@ -164,6 +164,27 @@ pub async fn list_session_drivers(storage: tauri::State<'_, Arc<Storage>>) -> Re
     Ok(rows.into_iter().map(view).collect())
 }
 
+/// One planner task and the open Driver session that last directed it.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+pub struct TaskDriverView {
+    pub project: String,
+    /// The planner's id (`TaskView.id`).
+    pub task: i64,
+    /// The Driver's session.
+    pub driver: String,
+}
+
+/// Which Driver each planner task stands under in Relay's radio, by the
+/// sessions' rule: the last to direct it, while that one is still open and
+/// holds control. A task that is not listed stands under its project's
+/// Driver. Read only, from the control audit's newest rows.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_task_drivers(storage: tauri::State<'_, Arc<Storage>>) -> Result<Vec<TaskDriverView>, AppError> {
+    let rows = crate::signaling::task_drivers(&storage).await.map_err(|e| AppError::DbError(e.to_string()))?;
+    Ok(rows.into_iter().map(|(project, task, driver)| TaskDriverView { project, task, driver }).collect())
+}
+
 /// Plan Batch 6: whether this session, while it holds an application
 /// controller, accepts attributed peer relay (`send_session_message`). A
 /// session without a controller accepts by default and the flag is inert.

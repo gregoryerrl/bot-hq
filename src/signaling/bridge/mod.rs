@@ -48,6 +48,7 @@ pub(crate) mod control_inbox;
 mod control_deliver;
 pub mod control_hold;
 mod native_control;
+pub(crate) use native_control::task_drivers;
 mod machine_state;
 mod restart_control;
 #[cfg(unix)]

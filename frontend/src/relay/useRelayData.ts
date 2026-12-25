@@ -24,6 +24,7 @@ import type {
   SessionProjectInfo,
   SessionTrayView,
   StuckDriverView,
+  TaskDriverView,
 } from "../lib/bindings";
 import { useActivityStore } from "../stores/activity";
 import { useHealthStore } from "../stores/health";
@@ -32,7 +33,7 @@ import { queueOrder, type Card } from "./cards";
 import { criticalRows, unreadDrivers, type Critical } from "./critical";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
 import { pauseWords } from "./pauseWords";
-import type { DriverOf } from "./stations";
+import { taskKey, type DriverOf } from "./stations";
 
 /** Whether the reads a count rests on have answered. */
 export type ReadState = { state: "loading" } | { state: "failed"; what: string[] } | { state: "ready" };
@@ -167,14 +168,20 @@ export function useStationDocs(): StationDocsRead {
   return { items: read.data?.items, cut: !!read.data?.next, failed: read.isError };
 }
 
-/** Which open Driver session last instructed each open session. A Driver's
- *  message, its answer and its closing change it, so it is read again with the
- *  Desk's latest lines, and on the halts' clock for a grant taken away. */
-function useSessionDrivers() {
+/** Which open Driver session last instructed each open session, and each planner
+ *  task. A Driver's message, its answer and its closing change it, so the
+ *  sessions' is read again with the Desk's latest lines, the tasks' with the
+ *  planner's changes, and both on the halts' clock: for a grant taken away, and
+ *  for a call written down after the change it made. */
+function useDirection() {
   const read = useTauriQuery<SessionDriverView[]>("list_session_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
-  const driverOf: DriverOf = Object.fromEntries((read.data ?? []).map((d) => [d.session_id, d.driver]));
+  const taskRead = useTauriQuery<TaskDriverView[]>("list_task_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
+  const driverOf: DriverOf = Object.fromEntries([
+    ...(read.data ?? []).map((d) => [d.session_id, d.driver]),
+    ...(taskRead.data ?? []).map((d) => [taskKey(d.project, d.task), d.driver]),
+  ]);
   const said = (read.data ?? []).filter((d) => d.said && d.said_at);
-  return { driverOf, said, read };
+  return { driverOf, said, read, taskRead };
 }
 
 /** Whose move one session is, by the derivation every Relay surface reads. */
@@ -327,7 +334,7 @@ export function useDesk(): Desk {
   const activity = useActivityStore((s) => s.bySession);
   const native = useNativeBoards();
   const docs = useOpenDocs();
-  const { driverOf, said, read: directionRead } = useSessionDrivers();
+  const { driverOf, said, read: directionRead, taskRead } = useDirection();
   const { refetch: readSessions } = sessionRead;
   const { refetch: readDrivers } = directionRead;
   useBatchRefresh(useCallback(() => Promise.all([readSessions(), readDrivers()]), [readSessions, readDrivers]));
@@ -363,7 +370,13 @@ export function useDesk(): Desk {
     said,
     cards,
     halts: needs.halts,
-    reads: readState([...waitReads, ["which Driver directs each session", directionRead], ...native.reads, ...projectReads]),
+    reads: readState([
+      ...waitReads,
+      ["which Driver directs each session", directionRead],
+      ["which Driver directs each task", taskRead],
+      ...native.reads,
+      ...projectReads,
+    ]),
     waitReads,
   };
 }

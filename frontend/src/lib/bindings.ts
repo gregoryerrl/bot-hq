@@ -120,6 +120,20 @@ async listSessionDrivers() : Promise<Result<SessionDriverView[], AppError>> {
 }
 },
 /**
+ * Which Driver each planner task stands under in Relay's radio, by the
+ * sessions' rule: the last to direct it, while that one is still open and
+ * holds control. A task that is not listed stands under its project's
+ * Driver. Read only, from the control audit's newest rows.
+ */
+async listTaskDrivers() : Promise<Result<TaskDriverView[], AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_task_drivers") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * A session's roster in turn order — the read side of rc3 D10.
  * 
  * This is what replaces every `brian_*` / `rain_*` pair the session view read:
@@ -4706,6 +4720,18 @@ archive: ArchiveEventView[];
  * Its start requests, the newest first: at most [`deferred::SHOWN`].
  */
 start_requests: StartRequestView[] }
+/**
+ * One planner task and the open Driver session that last directed it.
+ */
+export type TaskDriverView = { project: string; 
+/**
+ * The planner's id (`TaskView.id`).
+ */
+task: number; 
+/**
+ * The Driver's session.
+ */
+driver: string }
 /**
  * A task's file as it is now.
  */

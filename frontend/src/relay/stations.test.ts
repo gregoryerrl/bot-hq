@@ -113,11 +113,15 @@ describe("counts and coverage", () => {
     expect(parts("other")).toEqual([["review #7", "watching"]]);
   });
 
-  it("keeps a planner task under its project's Driver", () => {
-    const task = { kind: "task", project: "a", id: 3, number: 3, title: "t", move: "parked", reason: "", held: true } as const;
+  it("stands a planner task under the Driver that directed it last, else under its project's", () => {
+    const task = { kind: "task", project: "a", id: 3, number: 1, title: "t", move: "parked", reason: "", held: true } as const;
     const withTask = [{ ...item("a", "parked"), members: [task] }];
     expect(counted("a", { items: withTask }).parked).toBe(1);
     expect(counted("b", { items: withTask }).parked).toBe(0);
+    // By its id, not by the number it shows or another project's task.
+    const under = (project: string, driverOf: DriverOf) => counted(project, { items: withTask, driverOf }).parked;
+    expect([under("a", { "a/3": "other" }), under("b", { "a/3": "d" })]).toEqual([0, 1]);
+    expect(under("a", { "a/1": "other", "b/3": "other" })).toBe(1);
   });
 
   it("counts a station's open cards in Yours, with no project too, and never one thing twice", () => {
@@ -214,6 +218,9 @@ describe("counts and coverage", () => {
       counts: { yours: 0, watching: 0, parked: 1 },
     });
     expect(noDriver([tasks], list.slice(1), {}, [], [])?.line).toBe("No Driver session open for a");
+    // Not once a Driver of another project directed them.
+    expect(noDriver([tasks], list.slice(1), { "a/3": "db" }, [], [])).toBeNull();
+    expect(uncovered([tasks], list.slice(1), { "a/3": "db" })).toEqual([]);
   });
 });
 
