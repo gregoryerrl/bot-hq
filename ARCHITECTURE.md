@@ -504,6 +504,12 @@ a participant begins and no model call is made, whatever started the turn.
   `started_at`) carries it on the same event and snapshot, and a new turn of a
   participant still marked busy sends the event too. The composer's age and tool
   count start there; without a start it shows neither.
+- *When the wait is over.* An answer clears the awaiting flag. A gate that goes
+  without one — withdrawn, or replaced — clears it when no gate is pending and
+  no halt stands (`settle_awaiting`, over the reads `prepare_gate_release`
+  decides by). The flag is never set back there: each raise is counted under
+  the flags' lock (`AwaitingMark`), and a clear that finds the count moved, or a
+  halt whose slot could not be written, leaves the flag.
 - *Classic Codex.* Codex's app-server documents no turn that begins without a
   client request, and bot-hq starts one only at a dealt page. A turn of the
   thread bot-hq did not start is kept by its id: a stop interrupts it by that

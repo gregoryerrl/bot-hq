@@ -228,6 +228,29 @@ impl GateRunOutcome {
     }
 }
 
+/// What stands beside a session's awaiting flag, under the flags' lock.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct AwaitingMark {
+    /// How often the session was flagged as awaiting.
+    raised: u64,
+    /// A halt whose slot could not be written stands: storage shows none.
+    pub(super) unrecorded_halt: bool,
+}
+
+/// What the rows say keeps a session waiting on the user.
+struct WaitsOn {
+    /// Who declared the standing halt (`system`: the host).
+    halt_by: Option<String>,
+    /// Whether a gate is pending.
+    gate: bool,
+}
+
+async fn waits_on(storage: &Storage, session_id: &str) -> Result<WaitsOn> {
+    let halt_by = storage.session_halt(session_id).await?.map(|(by, _, _)| by);
+    let gate = !storage.pending_gate_ids(session_id).await?.is_empty();
+    Ok(WaitsOn { halt_by, gate })
+}
+
 impl SignalingBridge {
     /// Flag the session as awaiting the user, and — for a park that YIELDS the
     /// session — tell the ring who is now blocked.
@@ -238,8 +261,14 @@ impl SignalingBridge {
     /// have to reason about. An unresolvable slug sends `None`, which the ring
     /// treats as "halt outright" — the old behaviour, and the safe direction.
     pub(super) async fn set_session_awaiting(&self, session_id: &str, asker: &str, halt_ring: bool) {
-        if let Some(flag) = self.session_awaiting.lock().await.get(session_id) {
-            flag.store(true, Ordering::Release);
+        {
+            let flags = self.session_awaiting.lock().await;
+            // Counted for a session with no flag too: a runtime registering
+            // one meanwhile must not have this raise cleared as if unseen.
+            self.awaiting_marks.lock().unwrap_or_else(|p| p.into_inner()).entry(session_id.to_string()).or_default().raised += 1;
+            if let Some(flag) = flags.get(session_id) {
+                flag.store(true, Ordering::Release);
+            }
         }
         // HALT THE RING, not just the cursors (rc3 D35: a halt is a halt — the
         // ring stops where it stands, no lap).
@@ -571,6 +600,7 @@ impl SignalingBridge {
     async fn retire_superseded(&self, session_id: &str, stale: &Superseded) {
         self.pending.lock().await.remove(&stale.choice_id);
         if stale.was_gate {
+            self.settle_awaiting(session_id).await;
             self.notify_ring_gate(session_id, &stale.choice_id, false).await;
         }
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
@@ -1078,6 +1108,7 @@ impl SignalingBridge {
         // standard "canceled" error.
         drop(parked);
         if let Some(session_id) = gate_session {
+            self.settle_awaiting(&session_id).await;
             self.notify_ring_gate(&session_id, choice_id, false).await;
         }
         // A withdrawn reviewer-override request is consumed unanswered — the
@@ -1567,24 +1598,64 @@ impl SignalingBridge {
                     return false;
                 }
             }
-            match storage.session_halt(session_id).await {
-                Ok(Some((by, _, _))) if by != "system" => return false,
+            match waits_on(&storage, session_id).await {
+                Ok(WaitsOn { halt_by: Some(by), .. }) if by != "system" => return false,
+                Ok(WaitsOn { gate: true, .. }) => return true,
+                Ok(_) => {}
                 Err(error) => {
-                    tracing::warn!(session_id, %error, "gate resolved but halt state is unreadable; holding");
+                    tracing::warn!(session_id, %error, "gate resolved but what the session waits on is unreadable; holding");
                     return false;
                 }
-                _ => {}
-            }
-            match storage.pending_gate_ids(session_id).await {
-                Ok(pending) if !pending.is_empty() => return true,
-                Err(error) => {
-                    tracing::warn!(session_id, %error, "gate resolved but remaining gates are unreadable; holding");
-                    return false;
-                }
-                _ => {}
             }
         }
         self.clear_session_awaiting(session_id).await;
+        true
+    }
+
+    /// A gate went without an answer (withdrawn, or replaced by a newer
+    /// park): the session stops reading `awaiting_user` when nothing else
+    /// keeps it waiting — no pending gate and no standing halt, a host's
+    /// included (#263). Every answer clears the flag itself; these two had
+    /// nobody to do it, so a turn still at work read as waiting on the user.
+    async fn settle_awaiting(&self, session_id: &str) {
+        let Some(storage) = self.storage.lock().await.clone() else { return };
+        let seen = self.awaiting_raised(session_id).await;
+        match waits_on(&storage, session_id).await {
+            Ok(WaitsOn { halt_by: None, gate: false }) => {
+                self.clear_awaiting_unless_raised(session_id, seen).await;
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(session_id, %error, "a gate went unanswered but what the session waits on is unreadable; holding"),
+        }
+    }
+
+    /// How often the session was flagged as awaiting: read BEFORE the rows a
+    /// [`Self::clear_awaiting_unless_raised`] decides by.
+    async fn awaiting_raised(&self, session_id: &str) -> u64 {
+        let _flags = self.session_awaiting.lock().await;
+        self.awaiting_marks.lock().unwrap_or_else(|p| p.into_inner()).get(session_id).map_or(0, |mark| mark.raised)
+    }
+
+    /// Clear the flag, unless the session was flagged again since `seen` was
+    /// read or a halt with no row stands. Every setter writes its row before
+    /// it flags the session, so a park the rows did not show yet has raised
+    /// the count, or will set the flag after this. Nothing is ever set back
+    /// here, so an answer that lands meanwhile cannot be undone.
+    async fn clear_awaiting_unless_raised(&self, session_id: &str, seen: u64) -> bool {
+        {
+            let flags = self.session_awaiting.lock().await;
+            let mark = self.awaiting_marks.lock().unwrap_or_else(|p| p.into_inner()).get(session_id).copied().unwrap_or_default();
+            if mark.raised != seen || mark.unrecorded_halt {
+                return false;
+            }
+            if let Some(flag) = flags.get(session_id) {
+                flag.store(false, Ordering::Release);
+            }
+        }
+        let tracker = self.session_activity.lock().await.get(session_id).and_then(std::sync::Weak::upgrade);
+        if let Some(tracker) = tracker {
+            tracker.refresh();
+        }
         true
     }
 
@@ -2916,6 +2987,12 @@ impl SignalingBridge {
             }
         };
         self.forget_released_halt(&session_id, None);
+        if !recorded {
+            // No row says this halt stands, so its flag says it alone
+            // ([`Self::clear_awaiting_unless_raised`]).
+            let _flags = self.session_awaiting.lock().await;
+            self.awaiting_marks.lock().unwrap_or_else(|p| p.into_inner()).entry(session_id.clone()).or_default().unrecorded_halt = true;
+        }
         self.set_session_awaiting(&session_id, &agent, halt_ring).await;
         if !recorded {
             // Best-effort, and on the same storage that just failed — but the
@@ -5874,6 +5951,130 @@ mod tests {
             saw_working |= matches!(event, SignalingEvent::SessionActivity { state, .. } if state == "busy");
         }
         assert!(saw_working, "clearing the wait must restore the working indicator immediately");
+    }
+
+    /// A session whose asker is at work: its flag, its tracker, its ring.
+    async fn at_work() -> (Arc<SignalingBridge>, Storage, Arc<ActivityTracker>, tokio::sync::mpsc::Receiver<crate::core::sequencer::SequencerCommand>) {
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", None).await.unwrap();
+        let awaiting = Arc::new(AtomicBool::new(false));
+        bridge.register_session_awaiting("s1".into(), Arc::clone(&awaiting)).await;
+        let tracker = ActivityTracker::new("s1", awaiting, bridge.clone(), vec!["hands".into(), "eyes".into()]);
+        bridge.register_session_activity("s1".into(), Arc::downgrade(&tracker)).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        tracker.mark_busy_for_epoch("hands", 1);
+        assert_eq!(tracker.current().as_str(), "busy");
+        (bridge, storage, tracker, rx)
+    }
+
+    /// Park an approval gate; its choice id.
+    async fn park_gate(bridge: &Arc<SignalingBridge>, command: &str) -> String {
+        let ctx = super::super::ApprovalContext { kind: crate::policy::ViolationKind::PushGate, action: command.into(), detail: None, command: None };
+        let ack = bridge
+            .request_approval_inner("s1".into(), "hands".into(), format!("Allow `{command}`?"), vec!["Approve".into(), "Reject".into()], ctx, false, true)
+            .await
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&ack).unwrap()["choice_id"].as_str().unwrap().to_string()
+    }
+
+    /// #263: a card its asker withdrew mid-turn waits on nobody, so the
+    /// session reads as the work it is at. What else keeps it waiting — a
+    /// second card, a halt, the host's own included — keeps it so.
+    #[tokio::test]
+    async fn a_withdrawn_gate_leaves_the_session_reading_what_it_is_at() {
+        let (bridge, storage, tracker, _rx) = at_work().await;
+        let reads = || tracker.current().as_str();
+        let (first, second) = (park_gate(&bridge, "git push one").await, park_gate(&bridge, "git push two").await);
+        assert_eq!(reads(), "awaiting_user");
+        assert!(bridge.withdraw_question(&first, Some("hands")).await);
+        assert_eq!(reads(), "awaiting_user", "the second card is still pending");
+        assert!(bridge.withdraw_question(&second, Some("hands")).await);
+        assert_eq!(reads(), "busy");
+
+        for by in ["hands", "system"] {
+            let card = park_gate(&bridge, "git push three").await;
+            storage.declare_session_halt("s1", by, "stopped here").await.unwrap();
+            assert!(bridge.withdraw_question(&card, Some("hands")).await);
+            assert_eq!(reads(), "awaiting_user", "the halt of {by} stands");
+            storage.clear_session_halt("s1").await.unwrap();
+            bridge.clear_session_awaiting("s1").await;
+        }
+        // A card replaced by the same one parked again: the new one is pending.
+        let old = park_gate(&bridge, "git push four").await;
+        let new = park_gate(&bridge, "git push four").await;
+        assert_ne!(old, new);
+        assert_eq!(reads(), "awaiting_user");
+        assert!(bridge.withdraw_question(&new, Some("hands")).await);
+        assert_eq!(reads(), "busy");
+    }
+
+    /// Between the rows' read and the clear, a card can arrive and an answer
+    /// can land: the card keeps the session waiting, the answer stays.
+    #[tokio::test]
+    async fn a_card_or_an_answer_between_the_read_and_the_clear_is_kept() {
+        let (bridge, _storage, tracker, _rx) = at_work().await;
+        let seen = bridge.awaiting_raised("s1").await;
+        let card = park_gate(&bridge, "git push now").await;
+        assert!(!bridge.clear_awaiting_unless_raised("s1", seen).await);
+        assert_eq!(tracker.current().as_str(), "awaiting_user");
+        let seen = bridge.awaiting_raised("s1").await;
+        bridge.resolve_choice(&card, "Reject".into()).await.unwrap();
+        assert_eq!(tracker.current().as_str(), "busy");
+        bridge.clear_awaiting_unless_raised("s1", seen).await;
+        assert_eq!(tracker.current().as_str(), "busy");
+        // Raised for a session with no flag yet, and still counted.
+        let seen = bridge.awaiting_raised("dormant").await;
+        bridge.set_session_awaiting("dormant", "hands", false).await;
+        assert!(!bridge.clear_awaiting_unless_raised("dormant", seen).await);
+    }
+
+    /// A halt whose slot could not be written has no row: a card withdrawn
+    /// under it must not read as nothing left to wait for.
+    #[tokio::test]
+    async fn an_unrecorded_halt_outlives_a_withdrawn_gate() {
+        let (bridge, storage, tracker, _rx) = at_work().await;
+        let card = park_gate(&bridge, "git push now").await;
+        sqlx::query("CREATE TRIGGER no_halt BEFORE UPDATE OF halt_reason ON sessions BEGIN SELECT RAISE(ABORT, 'no slot'); END").execute(storage.pool()).await.unwrap();
+        bridge.mark_awaiting_user("s1".into(), "hands".into(), "READY".into()).await;
+        assert!(storage.session_halt("s1").await.unwrap().is_none());
+        assert!(bridge.withdraw_question(&card, Some("hands")).await);
+        assert_eq!(tracker.current().as_str(), "awaiting_user");
+        // The user's release takes the mark along with the flag.
+        bridge.clear_session_awaiting("s1").await;
+        let card = park_gate(&bridge, "git push again").await;
+        assert!(bridge.withdraw_question(&card, Some("hands")).await);
+        assert_eq!(tracker.current().as_str(), "busy");
+    }
+
+    /// [`SignalingBridge::clear_awaiting_unless_raised`] rests on every raise
+    /// of the flag being counted: nothing but `set_session_awaiting` raises it.
+    #[test]
+    fn only_set_session_awaiting_raises_the_flag() {
+        let mut folders = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut raises = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+                if entry.is_dir() {
+                    folders.push(entry);
+                } else if entry.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&entry).unwrap();
+                    // A file's own tests stand at its end.
+                    let shipped = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+                    let packed: String = shipped.split_whitespace().collect();
+                    let direct = packed.matches("awaiting.store(true").count() + packed.matches("awaiting.swap(true").count();
+                    let by_map = packed.matches("session_awaiting.lock()").count();
+                    if direct > 0 || by_map > 0 {
+                        raises.push((entry.file_name().unwrap().to_string_lossy().into_owned(), direct, by_map));
+                    }
+                }
+            }
+        }
+        raises.sort();
+        // `by_map`: register, clear, unregister — and here the raise, the mark of a halt with no row, the count's read, the guarded clear.
+        assert_eq!(raises, [("mod.rs".to_string(), 0, 3), ("tray.rs".to_string(), 0, 4)], "a new way to the awaiting flag: does it raise it uncounted?");
     }
 
     #[tokio::test]

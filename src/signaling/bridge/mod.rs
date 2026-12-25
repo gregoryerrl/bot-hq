@@ -653,6 +653,9 @@ pub struct SignalingBridge {
     /// synchronously BEFORE returning so the state is true before the caller's
     /// next chunk lands.
     session_awaiting: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// What stands beside each session's `session_awaiting` flag, read and
+    /// written only while that map's lock is held (`tray::AwaitingMark`).
+    awaiting_marks: std::sync::Mutex<HashMap<String, tray::AwaitingMark>>,
     /// Per-session turn-ring control channel, so parking a question can HALT the
     /// ring and not merely set a flag. See [`Self::register_session_sequencer`].
     session_sequencer: Mutex<
@@ -1015,6 +1018,7 @@ impl SignalingBridge {
             cl_write_log: std::sync::Mutex::new(HashMap::new()),
             digest_cursor: std::sync::Mutex::new(HashMap::new()),
             session_awaiting: Mutex::new(HashMap::new()),
+            awaiting_marks: std::sync::Mutex::new(HashMap::new()),
             session_sequencer: Mutex::new(HashMap::new()),
             gate_preparations: Mutex::new(HashMap::new()),
             halt_handoffs: std::sync::Mutex::new(HashMap::new()),
@@ -1918,8 +1922,14 @@ impl SignalingBridge {
     /// Clear the awaiting flag for a session — called by core.broadcast when
     /// the user sends a message (which resumes the session).
     pub async fn clear_session_awaiting(&self, session_id: &str) {
-        if let Some(flag) = self.session_awaiting.lock().await.get(session_id) {
-            flag.store(false, Ordering::Release);
+        {
+            let flags = self.session_awaiting.lock().await;
+            if let Some(flag) = flags.get(session_id) {
+                flag.store(false, Ordering::Release);
+            }
+            if let Some(mark) = self.awaiting_marks.lock().unwrap_or_else(|p| p.into_inner()).get_mut(session_id) {
+                mark.unrecorded_halt = false;
+            }
         }
         let tracker = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade);
         if let Some(tracker) = tracker {
@@ -1947,7 +1957,11 @@ impl SignalingBridge {
         self.condition_starts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
         self.watch_handoffs.lock().unwrap_or_else(|p| p.into_inner()).retain(|(s, _, _), _| s != session_id);
         self.released_halts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
-        self.session_awaiting.lock().await.remove(session_id);
+        {
+            let mut flags = self.session_awaiting.lock().await;
+            flags.remove(session_id);
+            self.awaiting_marks.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
+        }
         self.session_activity.lock().await.remove(session_id);
         // The work-hold ordering lock goes with the session unless a hold
         // change or a startup step is holding it right now.
@@ -3644,6 +3658,7 @@ mod tests {
                 .lock()
                 .await
                 .insert(s.into(), Arc::new(AtomicBool::new(true)));
+            b.awaiting_marks.lock().unwrap().insert(s.into(), Default::default());
             b.session_activity.lock().await.insert(s.into(), Weak::new());
             b.work_hold_locks.lock().unwrap().insert(s.into(), Arc::new(Mutex::new(())));
             b.session_phase.lock().await.insert(s.into(), Weak::new());
@@ -3747,6 +3762,9 @@ mod tests {
         check!("session_awaiting", b.session_awaiting.lock().await, |m, s| {
             m.contains_key(s)
         });
+        check!("awaiting_marks", b.awaiting_marks.lock().unwrap(), |m, s| {
+            m.contains_key(s)
+        });
         check!("session_activity", b.session_activity.lock().await, |m, s| {
             m.contains_key(s)
         });
@@ -3820,8 +3838,9 @@ mod tests {
         // 16 again since `running_gates` became a map that carries each run's
         // start (2026-10-03), 17 with `doc_seen` (feedback #102, 2026-10-12),
         // 19 with `cl_write_log` + `digest_cursor` (feedback #76, 2026-10-13),
-        // 20 with `work_hold_locks` (the session meeting's hold, 2026-11-01).
-        assert_eq!(report.len(), 20, "a map was dropped from this test's sweep");
+        // 20 with `work_hold_locks` (the session meeting's hold, 2026-11-01),
+        // 21 with `awaiting_marks` (feedback #263, 2026-12-25).
+        assert_eq!(report.len(), 21, "a map was dropped from this test's sweep");
         let undrained: Vec<&str> = report
             .iter()
             .filter(|(_, doomed, _)| *doomed)
