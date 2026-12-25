@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::action_gate::{revises_queued_gate, vetoes_queued_gate};
 use super::SignalingBridge;
+use crate::storage::row_begins::SHOWN_AGAIN;
 use crate::storage::{ExactText, MessageKind, Participant, SessionTrayEntry, Storage};
 
 /// How many turns of one participant are kept.
@@ -258,15 +259,12 @@ impl ReviewReads {
     }
 }
 
-/// How a notice begins that shows a gate again.
-const SHOWN_AGAIN: &str = "Shown again: gate ";
-
 /// Why a gate that was shown is shown again, for its reviewer.
 fn shown_again_because(gate: &str, end: Option<TurnEnd>) -> String {
     let because = match end {
         Some(TurnEnd::Passed) => {
             return format!(
-                "{SHOWN_AGAIN}{gate} is still queued, because a pass is not a read. One line that says you \
+                "{SHOWN_AGAIN} {gate} is still queued, because a pass is not a read. One line that says you \
                  read it is enough; after another pass it is not shown a third time."
             )
         }
@@ -275,7 +273,7 @@ fn shown_again_because(gate: &str, end: Option<TurnEnd>) -> String {
         Some(TurnEnd::AtLimit) => "the turn that received it met the provider's limit",
         Some(TurnEnd::Completed) | None => "bot-hq has no record that it was read",
     };
-    format!("{SHOWN_AGAIN}{gate} is still queued, because {because}.")
+    format!("{SHOWN_AGAIN} {gate} is still queued, because {because}.")
 }
 
 /// Why bot-hq shows a gate no more.
@@ -460,7 +458,7 @@ impl SignalingBridge {
         // Nobody asked: the stop stands, and with it what names the gate.
         let why = lead?;
         self.review_reads_of(session, |reads| reads.start_over(gate));
-        Some(format!("{SHOWN_AGAIN}{gate} is still queued, and {why}. One line that says you read it is enough; a pass is not a read."))
+        Some(format!("{SHOWN_AGAIN} {gate} is still queued, and {why}. One line that says you read it is enough; a pass is not a read."))
     }
 
     /// Withdraw the cards about gates that were shown again since, or that
@@ -492,7 +490,7 @@ impl SignalingBridge {
             return;
         }
         let lead = format!(
-            "{SHOWN_AGAIN}{gate} is still queued, and {agent} issued it again. One line that says you read \
+            "{SHOWN_AGAIN} {gate} is still queued, and {agent} issued it again. One line that says you read \
              it is enough; a pass is not a read."
         );
         self.show_again(storage, session_id, gate, body_row, &lead, reviewer_id, true).await;

@@ -25,6 +25,7 @@
 
 use crate::core::activity::ActivityTracker;
 use crate::policy::{Policy, ViolationKind, ViolationsLog};
+use crate::storage::row_begins::{CLOSE_RECAP_QUEUED, REVIEWER};
 use crate::storage::{PersistedMessage, Storage};
 use anyhow::Result;
 use std::collections::HashMap;
@@ -2542,8 +2543,8 @@ impl SignalingBridge {
             format!("\n\nDetail behind the recap:\n{recap_detail}")
         };
         let notice = format!(
-            "📋 Close recap queued for review (gate {choice_id}) — {agent}: {action} this \
-             session.\n{recap_card}{detail}\n\nReviewer: read the recap on this turn — what would \
+            "{CLOSE_RECAP_QUEUED} (gate {choice_id}) — {agent}: {action} this \
+             session.\n{recap_card}{detail}\n\n{REVIEWER} read the recap on this turn — what would \
              archive, what is still open. To keep the session open, file a `blocking` finding with \
              gate_id \"{choice_id}\" saying what must happen first. To let the close card park for \
              the user, end this turn with one line that says you read it. {}",

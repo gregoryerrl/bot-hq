@@ -7,6 +7,7 @@
 //! is compared anywhere (rc3 D10/D16; `agents/capability.rs::required_for`).
 
 use super::*;
+use crate::storage::row_begins::PUBLISH_HELD;
 use crate::storage::{Finding, FindingSeverity, FindingStatus};
 use uuid::Uuid;
 
@@ -118,7 +119,7 @@ impl SignalingBridge {
         };
         if let (FindingSeverity::Advisory, Some(gate), false) = (severity, gate.as_deref().filter(|g| *g != "none"), is_close) {
             let text = format!(
-                "⏸ Queued publish {} is HELD for a revision by advisory finding {} ({summary}). It will \
+                "{PUBLISH_HELD} {} is HELD for a revision by advisory finding {} ({summary}). It will \
                  not park for the user on its own. Two ways out: change the body file and re-issue the \
                  identical command — the new body is re-posted for the reviewer and this finding is \
                  settled as fixed — or rebut the finding with disposition_finding to let the publish \

@@ -17,6 +17,10 @@ use super::util::gate_verdict;
 use super::*;
 use crate::policy::tool_gate::{self, GateMode};
 use crate::policy::ViolationOutcome;
+use crate::storage::row_begins::{
+    AGENT_CHANGE, APPROVAL_QUEUED, CLOSE_CARD, GATE_CHANGED, GATE_URGENT, LISTED_QUEUED, NOW_PARKED, POLICY_WRITE_QUEUED,
+    PUBLISH, PUBLISH_REVISED, READ_EARLIER, RELEASED_UNREAD, REVIEWER, REVIEW_COMPLETED, REVISION_NOT_SHOWN, WITHDRAWN,
+};
 
 /// The most a `command_path` file may hold (feedback #82): a long body for
 /// `$SHELL -c`, not a payload — the same ceiling as a session document's
@@ -796,9 +800,9 @@ impl SignalingBridge {
         });
         let id8: String = gate_id.chars().take(8).collect();
         let notice = if under_review {
-            format!("🚨 Gate {id8} is URGENT ({agent}): {reason} — the user is being notified while the reviewer reads it; it parks for their approval after that read.")
+            format!("{GATE_URGENT} {id8} is URGENT ({agent}): {reason} — the user is being notified while the reviewer reads it; it parks for their approval after that read.")
         } else {
-            format!("🚨 Gate {id8} is URGENT ({agent}): {reason} — the user is being notified until they answer.")
+            format!("{GATE_URGENT} {id8} is URGENT ({agent}): {reason} — the user is being notified until they answer.")
         };
         let _ = crate::core::post_system_notice(
             storage,
@@ -1273,7 +1277,7 @@ impl SignalingBridge {
                 // #256: the card says it too; until then only the agent and
                 // the channel were told, and the card named no read at all.
                 card_extra.push_str(&format!(
-                    "\n\n✅ Read earlier by {reviewer}, in the turn that ended at {}; not read again for this card.",
+                    "\n\n{READ_EARLIER} by {reviewer}, in the turn that ended at {}; not read again for this card.",
                     window_time(&read_at)
                 ));
                 (
@@ -1299,7 +1303,7 @@ impl SignalingBridge {
             if let Some(storage) = storage {
                 let (notice, envelope) = with_command(command, |shown| {
                     format!(
-                        "📨 Outward publish {gate_id} parked for the user on PRIOR review — the \
+                        "{PUBLISH} {gate_id} parked for the user on PRIOR review — the \
                          reviewer ({reviewer}) already received this exact body ({cited}): {shown}"
                     )
                 });
@@ -2071,7 +2075,7 @@ impl SignalingBridge {
                 Some(self),
                 &row.session_id,
                 crate::storage::MessageKind::SystemNotice,
-                format!("⚠ Gate {}: {said} To park the script as it is, withdraw the gate and issue the command again.", row.choice_id),
+                format!("{GATE_CHANGED} {}: {said} To park the script as it is, withdraw the gate and issue the command again.", row.choice_id),
                 None,
             )
             .await;
@@ -2872,9 +2876,9 @@ impl SignalingBridge {
             // Group K (EYES: the list both gates and limits, so the card says
             // what matched, not "a read").
             QueueSubject::Listed(read) => format!(
-                "📊 Listed command queued for review (gate {gate_id}) — {agent} wants to run a \
+                "{LISTED_QUEUED} (gate {gate_id}) — {agent} wants to run a \
                  command matching the project's {} list entry `{}`:\n{shown}{card_extra}\n\n\
-                 Reviewer: this runs against {} data under the user's credentials. Read what \
+                 {REVIEWER} this runs against {} data under the user's credentials. Read what \
                  it reads, and whether its prerequisites have happened. To stop it, file a \
                  `blocking` finding with gate_id \"{gate_id}\" (say why: a step that must come \
                  first, a broader read than needed). To let it park for the user, end this turn with \
@@ -2888,9 +2892,9 @@ impl SignalingBridge {
             // gets — and the command text (a script, often) is the whole
             // content, which bot-hq does not parse.
             QueueSubject::Explicit(intent) => format!(
-                "🔐 Approval request queued for review (gate {gate_id}) — {agent} asked for the \
+                "{APPROVAL_QUEUED} (gate {gate_id}) — {agent} asked for the \
                  user's approval{} before running:\n{shown}{card_extra}\n\n\
-                 Reviewer: {} This one matched no listed data read and is not an outward \
+                 {REVIEWER} {} This one matched no listed data read and is not an outward \
                  publish, so your read is the only one it gets. Read what the command does — \
                  including any script text, which bot-hq cannot parse — what it reads or changes, \
                  under whose credentials, and whether its prerequisites have happened. To stop it, \
@@ -2904,18 +2908,18 @@ impl SignalingBridge {
                 },
             ),
             QueueSubject::PolicyWrite => format!(
-                "🛠 Local policy write queued for review (gate {gate_id}) — {agent} proposes the project's \
+                "{POLICY_WRITE_QUEUED} (gate {gate_id}) — {agent} proposes the project's \
                  `prod_read:` block (prod_read_configure):\n{shown}{card_extra}\n\n\
-                 Reviewer: on the user's Approve bot-hq writes this block into the named policy.yaml; \
+                 {REVIEWER} on the user's Approve bot-hq writes this block into the named policy.yaml; \
                  nothing connects to the database now, but every later prod_read uses this target, \
                  login and password source. Read them. To stop it, file a `blocking` finding with \
                  gate_id \"{gate_id}\" (say why). To let it park for the user, end this turn with one line that \
                  says you read it. {NOT_A_READ}"
             ),
             QueueSubject::Publish => format!(
-            "📨 Outward publish queued for review (gate {gate_id}) — {agent} wants to run:\n\
+            "{PUBLISH} queued for review (gate {gate_id}) — {agent} wants to run:\n\
              {shown}\n\n{body}\n\n\
-             Reviewer: this content publishes under the user's identity. Read it on this \
+             {REVIEWER} this content publishes under the user's identity. Read it on this \
              turn. To stop THIS publish, file a `blocking` finding with \
              gate_id \"{gate_id}\". A `blocking` finding with NO gate_id withdraws EVERY \
              queued publish, so a blocking finding about something else should pass \
@@ -3027,8 +3031,8 @@ impl SignalingBridge {
         }
         let after_review = if row.approval_required { "park for the user" } else { "run automatically under auto_allow" };
         let notice = format!(
-            "📨 Revised outward publish re-queued for review (gate {gate_id}) — {agent} changed the \
-             body and re-issued:\n{shown}\n\n{body}\n\nReviewer: the earlier body of this \
+            "{PUBLISH_REVISED} for review (gate {gate_id}) — {agent} changed the \
+             body and re-issued:\n{shown}\n\n{body}\n\n{REVIEWER} the earlier body of this \
              gate was revised; read this one on this turn. To stop THIS publish, file a `blocking` \
              finding with gate_id \"{gate_id}\"; to ask for another revision, an `advisory` one with \
              that gate_id. To let it {after_review}, end this turn with one line that says you read it. \
@@ -3045,7 +3049,7 @@ impl SignalingBridge {
                 session_id,
                 crate::storage::MessageKind::SystemNotice,
                 format!(
-                    "⚠ Revised body of gate {gate_id} NOT re-posted for review: the notice would be \
+                    "{REVISION_NOT_SHOWN} {gate_id} NOT re-posted for review: the notice would be \
                      cut at {} bytes on delivery, so the reviewer could not read all of it. The gate \
                      keeps its earlier reviewed body (a changed file is refused at run time). Withdraw \
                      it and re-issue a shorter body, or split it.",
@@ -3251,7 +3255,7 @@ impl SignalingBridge {
             }
             let notice = if row.kind == crate::storage::QuestionKind::Close.as_str() {
                 let said = format!(
-                    "✅ The close card {} is now PARKED for the user (the reviewer read the recap and \
+                    "{CLOSE_CARD} {} is now PARKED for the user (the reviewer read the recap and \
                      filed nothing blocking).",
                     row.choice_id
                 );
@@ -3259,7 +3263,7 @@ impl SignalingBridge {
             } else {
                 with_command(&command, |shown| {
                     format!(
-                        "✅ Queued {} {} is now PARKED for the user's approval (the \
+                        "{NOW_PARKED} {} {} is now PARKED for the user's approval (the \
                          reviewer read it and filed nothing blocking): {shown}",
                         queued_subject_label(&row, &command),
                         row.choice_id
@@ -3354,7 +3358,7 @@ impl SignalingBridge {
                         let (body, envelope) = crate::storage::ExactText::again(&body, envelope.as_ref());
                         let message = crate::core::post_system_notice(&storage, Some(self), session,
                             crate::storage::MessageKind::SystemNotice,
-                            format!("Agent change: review this outstanding decision again ({}).\n\n{body}", row.choice_id), envelope)
+                            format!("{AGENT_CHANGE} this outstanding decision again ({}).\n\n{body}", row.choice_id), envelope)
                             .await.ok_or_else(|| anyhow::anyhow!("could not deliver the outstanding decision to the new roster"))?;
                         storage.set_tray_body_row(&row.choice_id, message.message_id()).await?;
                     }
@@ -3407,7 +3411,7 @@ impl SignalingBridge {
             )
         };
         let (notice, envelope) = with_command(&command, |shown| {
-            format!("⛔ Queued {} {} withdrawn — {why}: {shown}", queued_subject_label(row, &command), row.choice_id)
+            format!("{WITHDRAWN} {} {} withdrawn — {why}: {shown}", queued_subject_label(row, &command), row.choice_id)
         });
         let _ = crate::core::post_system_notice(
             storage,
@@ -3527,7 +3531,7 @@ impl SignalingBridge {
             let command = row.command_text.clone().unwrap_or_default();
             let notice = with_command(&command, |shown| {
                 format!(
-                    "⚠ Queued outward publish {} released to the user UNREVIEWED — the user approved \
+                    "{RELEASED_UNREAD} {} released to the user UNREVIEWED — the user approved \
                      a reviewer-down override, so the reviewer will not read it. It parks as its own \
                      Approve card: {shown}",
                     row.choice_id
@@ -3606,17 +3610,17 @@ fn review_completed_note(read: crate::storage::ReviewRead<'_>) -> String {
     use crate::storage::ReviewRead;
     match read {
         ReviewRead::Now(slug) => format!(
-            "\n\n✅ Review completed by {slug} at {} — they received the whole text in a turn they completed, and filed nothing blocking.",
+            "\n\n{REVIEW_COMPLETED} by {slug} at {} — they received the whole text in a turn they completed, and filed nothing blocking.",
             window_time(&crate::storage::now_utc())
         ),
         ReviewRead::Earlier { by: Some(slug), at } => format!(
-            "\n\n✅ Review completed by {slug} at {} — they received the whole text in a turn they completed, and filed nothing blocking.",
+            "\n\n{REVIEW_COMPLETED} by {slug} at {} — they received the whole text in a turn they completed, and filed nothing blocking.",
             window_time(at)
         ),
         // A read from before readers were recorded (0117): the time is
         // known, the reader is not — and is not guessed (EYES `be5a457e`).
         ReviewRead::Earlier { by: None, at } => format!(
-            "\n\n✅ Review completed at {} — the queued row was read and nothing blocking was filed; who read it was not recorded.",
+            "\n\n{REVIEW_COMPLETED} at {} — the queued row was read and nothing blocking was filed; who read it was not recorded.",
             window_time(at)
         ),
         ReviewRead::Skipped => review_skipped_note("no read was recorded for it"),

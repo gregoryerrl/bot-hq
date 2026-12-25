@@ -10,6 +10,9 @@
 
 use super::util::{gate_verdict, outcome_from_picked, parse_tray_ts, user_words_of_answer};
 use super::*;
+use crate::storage::row_begins::{
+    GATE_CANCELLED, GATE_NOT_RUN, GATE_SCHEDULED, GATE_STOPPED, PUBLISH_NOT_RUN, SCHEDULED_RESULT,
+};
 use crate::storage::MessageKind;
 use uuid::Uuid;
 
@@ -2035,7 +2038,7 @@ impl SignalingBridge {
                     if let Some(storage) = self.storage.lock().await.clone() {
                         let (notice, envelope) = super::action_gate::with_command(command, |shown| {
                             format!(
-                                "⏱ Gate {} approved — scheduled to run at {} UTC (window closes {}): {shown}{behind}",
+                                "{GATE_SCHEDULED} {} approved — scheduled to run at {} UTC (window closes {}): {shown}{behind}",
                                 &choice_id[..choice_id.len().min(8)],
                                 super::action_gate::window_time(not_before),
                                 r.run_not_after.as_deref().map(super::action_gate::window_time).unwrap_or_default()
@@ -2513,7 +2516,7 @@ impl SignalingBridge {
             GateRunOutcome::Refused => false,
         };
         let (body, envelope) = super::action_gate::with_command(command, |shown| format!(
-            "⏱ Scheduled gate {id8} result at {} UTC — approved at {} for the window {} – {}: {shown}\n{}{}",
+            "{SCHEDULED_RESULT} {id8} result at {} UTC — approved at {} for the window {} – {}: {shown}\n{}{}",
             super::action_gate::window_time(&crate::storage::now_utc()),
             row.answered_at.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
             row.run_not_before.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
@@ -2629,7 +2632,7 @@ impl SignalingBridge {
                     &row.session_id,
                     MessageKind::SystemNotice,
                     format!(
-                        "⛔ Gate {id8}'s approved command started at {started} UTC and bot-hq stopped before it \
+                        "{GATE_STOPPED} {id8}'s approved command started at {started} UTC and bot-hq stopped before it \
                          finished. It was NOT run again — check the target yourself before re-issuing: `{}`",
                         crate::policy::secret_scan::redact(row.command_text.as_deref().unwrap_or(""))
                     ),
@@ -2739,7 +2742,7 @@ impl SignalingBridge {
                 session_id,
                 MessageKind::SystemNotice,
                 format!(
-                    "⛔ Scheduled gate {id8} cancelled at close — it was due at {due} UTC and will not run: `{}`",
+                    "{GATE_CANCELLED} {id8} cancelled at close — it was due at {due} UTC and will not run: `{}`",
                     crate::policy::secret_scan::redact(row.command_text.as_deref().unwrap_or(""))
                 ),
                 None,
@@ -2791,7 +2794,7 @@ impl SignalingBridge {
             &row.session_id,
             MessageKind::SystemNotice,
             format!(
-                "⛔ Scheduled gate {id8} was cancelled by the user before it ran (it was due at {} UTC); it \
+                "{GATE_CANCELLED} {id8} was cancelled by the user before it ran (it was due at {} UTC); it \
                  will not run: `{}`",
                 row.run_not_before.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
                 crate::policy::secret_scan::redact(&command)
@@ -2824,7 +2827,7 @@ impl SignalingBridge {
     ) {
         body.push_str(refusal);
         let automatic = row.is_some_and(|r| !r.approval_required);
-        let authority = if automatic { "Automatic publication" } else { "Approved gate" };
+        let not_run = if automatic { PUBLISH_NOT_RUN } else { GATE_NOT_RUN };
         if let Some(log) = self.violations.as_ref() {
             let _ = log
                 .record(
@@ -2842,7 +2845,7 @@ impl SignalingBridge {
                 tracing::warn!(?e, choice_id, "could not record the run refusal");
             }
             let (notice, envelope) = super::action_gate::with_command(command, |shown| {
-                format!("⛔ {authority} {choice_id} did not run — {refusal}: {shown}")
+                format!("{not_run} {choice_id} did not run — {refusal}: {shown}")
             });
             let _ = crate::core::post_system_notice(
                 &storage,
