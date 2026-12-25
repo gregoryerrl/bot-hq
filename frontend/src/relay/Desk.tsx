@@ -27,6 +27,25 @@ export const useDeskFilter = create<{ kept: DeskFilter; keep: (f: DeskFilter) =>
   keep: (kept) => set({ kept }),
 }));
 
+/** What waits on the user from the Drivers themselves, a row each. */
+function OfDrivers({ label, rows }: { label: string; rows: { key: string; title: string; what: string; line: string; to: string }[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <ul className="rl-deskowed" aria-label={label}>
+      {rows.map((r) => (
+        <li key={r.key}>
+          <Link to={r.to}>
+            <small>
+              {r.title} · {r.what}
+            </small>
+            <span className="rl-clamp2">{r.line}</span>
+          </Link>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** The Desk: the vista, and the work items under it. */
 export function Desk() {
   const desk = useDesk();
@@ -62,25 +81,27 @@ export function Desk() {
   const docsIn = (ids: string[]) => (forYou.items ?? []).filter((d) => ids.includes(d.session_id));
   const items = filterItems(desk.items, filter, (i) => docsIn(idsOf(i)).length > 0);
   // A Driver is a station, not a tile: what itself waits on the user is counted
-  // in the headline and named here, by its cards or else its halt, and then by
-  // its documents.
+  // in the headline and named here, by its cards or else its halt, and by its
+  // documents.
   const asked = (id: string, title: string) => {
     const own = desk.cards.filter((c) => c.session_id === id);
     if (own.length > 0) return own.map((c) => ({ key: c.choice_id, title, ...cardRow(c), to: relayCardPath(c.choice_id) }));
     if (haltStanding(desk.needs[id], true) !== "yours") return [];
     return [{ key: id, title, what: "Halted", line: "Your move, in its chat", to: relayChatPath(id) }];
   };
-  const ofDrivers = desk.controllers.flatMap(({ session_id: id }) => {
-    const title = desk.sessions.find((s) => s.id === id)?.title ?? id;
+  const drivers =
+    filter.kind === "yours"
+      ? desk.controllers.map(({ session_id: id }) => ({ id, title: desk.sessions.find((s) => s.id === id)?.title ?? id }))
+      : [];
+  // A document holds nothing up: none stands above anything that is asked, its
+  // own Driver's, another's or a work item's.
+  const owed = drivers.flatMap(({ id, title }) => asked(id, title));
+  const documents = drivers.flatMap(({ id, title }) => {
     const own = docsIn([id]);
-    return [
-      ...asked(id, title),
-      ...(own.length > 0
-        ? [{ key: `${id} docs`, title, what: docsWords(own.length), line: own[0].slug, to: relayStationDocPath(own[0].id) }]
-        : []),
-    ];
+    return own.length > 0
+      ? [{ key: id, title, what: docsWords(own.length), line: own[0].slug, to: relayStationDocPath(own[0].id) }]
+      : [];
   });
-  const owed = filter.kind === "yours" ? ofDrivers : [];
   const count = (of: WorkItem[], kind: "session" | "task") => of.flatMap((i) => i.members).filter((m) => m.kind === kind).length;
   const tasks = count(desk.items, "task");
   const sessions = count(desk.items, "session");
@@ -115,20 +136,7 @@ export function Desk() {
               </button>
             ))}
           </div>
-          {owed.length > 0 && (
-            <ul className="rl-deskowed" aria-label="Asked by your Drivers">
-              {owed.map((o) => (
-                <li key={o.key}>
-                  <Link to={o.to}>
-                    <small>
-                      {o.title} · {o.what}
-                    </small>
-                    <span className="rl-clamp2">{o.line}</span>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
+          <OfDrivers label="Asked by your Drivers" rows={owed} />
           {items.length > 0 ? (
             <div className="rl-tiles">
               {items.map((item) => {
@@ -149,11 +157,12 @@ export function Desk() {
                 );
               })}
             </div>
-          ) : owed.length > 0 ? null : (
+          ) : owed.length + documents.length > 0 ? null : (
             <p className="rl-empty">
               {desk.items.length === 0 ? "No open sessions or running tasks." : "Nothing here under this filter."}
             </p>
           )}
+          <OfDrivers label="Documents of your Drivers" rows={documents} />
           {filter.kind === "yours" && (!forYou.items || forYou.cut) && (
             // The headline counts every document; this filter looks for whose.
             <p className="rl-note">

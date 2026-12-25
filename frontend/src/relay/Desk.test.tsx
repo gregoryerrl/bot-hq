@@ -319,13 +319,31 @@ describe("the Desk", () => {
     renderDesk();
     await screen.findByRole("heading", { name: "3 documents for you" });
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
-    // It keeps its own move; its Driver's own stand in a row above.
+    // It keeps its own move; its Driver's own stand in a row below.
     const tiles = await screen.findAllByRole("article");
     expect(tiles).toHaveLength(1);
     expect(within(tiles[0]).queryByText("Your move")).toBeNull();
     expect(within(tiles[0]).getByRole("button", { name: "Document for you: deploy-command" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "alpha driver · 2 documents for you a-draft" })).toHaveAttribute("href", "/relay?doc=8");
     expect(screen.queryByText(/documents written last/)).toBeNull();
+  });
+
+  it("puts no Driver's documents above a card or a halt, another Driver's or a work item's", async () => {
+    controllers = [
+      { session_id: "s-drv", slugs: ["driver"], last: [] },
+      { session_id: "s-2", slugs: ["driver"], last: [] },
+    ];
+    cards = [tray("s-1", "approval"), tray("s-2", "choice")];
+    docs = [{ id: 8, session_id: "s-drv", title: "t", slug: "a-draft", updated_at: "2026-12-21T12:00:00Z", done: false, first_line: "run this" }];
+    renderDesk();
+    await screen.findByRole("heading", { name: /^2 cards to answer/ });
+    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
+    const asked = await screen.findByRole("list", { name: "Asked by your Drivers" });
+    const tile = screen.getByRole("article");
+    const documents = screen.getByRole("list", { name: "Documents of your Drivers" });
+    expect(within(documents).getByRole("link", { name: "alpha driver · 1 document for you a-draft" })).toBeInTheDocument();
+    expect(asked.compareDocumentPosition(tile) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(tile.compareDocumentPosition(documents) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("names what a Driver itself asks under the user's move, where the headline counts it", async () => {
