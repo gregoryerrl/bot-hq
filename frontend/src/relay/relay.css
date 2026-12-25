@@ -175,6 +175,8 @@
   color: var(--ink);
   line-height: 1.16;
   margin: 7px 0 17px;
+  /* A long headline runs over the moon. */
+  text-shadow: 0 0 3px var(--vista), 0 0 9px var(--vista), 0 0 18px var(--vista);
 }
 .relay .rl-vsub { color: var(--mute); font-size: 13px; margin: -10px 0 14px; }
 .relay .rl-vactions { display: flex; align-items: center; gap: 16px; min-height: 38px; }
