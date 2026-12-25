@@ -16,6 +16,7 @@ const card = (over: Partial<Card> = {}): Card => ({
   asked_at: "2026-12-21T10:00:00Z",
   answered_at: null,
   urgent_reason: null,
+  user_only_reason: null,
   run_not_before: null,
   run_not_after: null,
   scheduled: false,

@@ -26,6 +26,7 @@ import { InlineCode } from "./InlineCode";
 import { inView } from "./inView";
 import { StagedNote } from "./MessageBox";
 import { once } from "./once";
+import { ONLY_YOU_REFUSED, ONLY_YOU_WHERE, useOnlyYou } from "./onlyYou";
 import { relaySessionPath } from "./shellSetting";
 import { useAim } from "./useAim";
 import { useStaged, useWorking } from "./useStaged";
@@ -47,7 +48,8 @@ const SEEN_MS = 500;
  * card came or something on it or beside it changed (`useAim`); an aged
  * gate shows its exact command and asks again before the second call; Approve stays locked while the
  * reviewer has not read the request. Words typed in the card's own field
- * answer it only through the button beside them.
+ * answer it only through the button beside them. A card marked for the user
+ * alone takes nothing a script pressed (`useOnlyYou`).
  */
 export function QueueCard({
   card,
@@ -89,6 +91,7 @@ export function QueueCard({
   const answers = useRef<HTMLDivElement>(null);
   // The answer a key asked for while its button was out of view.
   const [again, setAgain] = useState<number | null>(null);
+  const { own: byOwner, refuse, refused } = useOnlyYou(card);
   const broughtAt = useRef(-Infinity);
   // The classic composer's lock: while a turn runs nothing the user sends
   // lands mid-turn, it is staged for the turn's end. An answer to a question is
@@ -110,6 +113,8 @@ export function QueueCard({
       discarding,
       !!error,
       again,
+      refused,
+      card.user_only_reason,
       review,
       ...(card.notes ?? []).map((n) => `${n.at}${n.outdated}`),
     ].join(" "),
@@ -216,17 +221,17 @@ export function QueueCard({
     if (gate && canonical) {
       if (k === "a" && !locked) {
         e.preventDefault();
-        byKey(0, () => void resolve("Approve"));
+        if (!refuse(e)) byKey(0, () => void resolve("Approve"));
       } else if (k === "x") {
         e.preventDefault();
-        byKey(1, () => void resolve(rejectPick(reason)));
+        if (!refuse(e)) byKey(1, () => void resolve(rejectPick(reason)));
       }
     } else if (!gate && !held && /^[1-9]$/.test(k)) {
       const place = Number(k) - 1;
       const option = card.options[place];
       if (option !== undefined) {
         e.preventDefault();
-        byKey(place, () => void pick(option));
+        if (!refuse(e)) byKey(place, () => void pick(option));
       }
     }
   };
@@ -249,6 +254,11 @@ export function QueueCard({
         <When at={card.asked_at} age className="rl-age" />
       </div>
       {card.urgent_reason && <p className="rl-urgent">{card.urgent_reason}</p>}
+      {card.user_only_reason && (
+        <p className="rl-only">
+          <b>Only you:</b> {card.user_only_reason} <span>{ONLY_YOU_WHERE}</span>
+        </p>
+      )}
       <p className="rl-q">
         <InlineCode text={gate ? gateQuestion(card) : card.prompt} />
       </p>
@@ -295,7 +305,7 @@ export function QueueCard({
               : gate && " It counts as not approved, so what it asks for does not run."}
           </p>
           <div className="rl-acts">
-            <button type="button" className="rl-solid" disabled={!!busy} onClick={once(() => void discard())}>
+            <button type="button" className="rl-solid" disabled={!!busy} onClick={byOwner(once(() => void discard()))}>
               {busy ? "Discarding…" : "Discard it"}
             </button>
             <button type="button" className="rl-soft" disabled={!!busy} onClick={() => setDiscarding(false)}>
@@ -314,7 +324,7 @@ export function QueueCard({
           </pre>
           <ViewFiles command={stale.command} onViewFile={onViewFile} />
           <div className="rl-acts">
-            <button type="button" className="rl-solid" disabled={!!busy} onClick={once(() => void resolve(stale.picked, true))}>
+            <button type="button" className="rl-solid" disabled={!!busy} onClick={byOwner(once(() => void resolve(stale.picked, true)))}>
               {stale.picked === "Approve" ? "Approve it as it stands" : "Send it as it stands"}
             </button>
             <button type="button" className="rl-soft" disabled={!!busy} onClick={() => setStale(null)}>
@@ -330,12 +340,12 @@ export function QueueCard({
               className="rl-solid"
               disabled={!!busy || locked}
               title={locked ? "Waiting for the reviewer's read" : undefined}
-              onClick={once(() => void resolve("Approve"))}
+              onClick={byOwner(once(() => void resolve("Approve")))}
             >
               {busy === "Approve" ? (close ? "Closing…" : "Approving…") : close ? "Close the session" : "Approve"}
               {cap(0, "A")}
             </button>
-            <button type="button" className="rl-soft" disabled={!!busy} onClick={once(() => void resolve(rejectPick(reason)))}>
+            <button type="button" className="rl-soft" disabled={!!busy} onClick={byOwner(once(() => void resolve(rejectPick(reason))))}>
               {busy?.startsWith("Reject") ? (close ? "Keeping open…" : "Rejecting…") : close ? "Keep open" : "Reject"}
               {cap(1, "X")}
             </button>
@@ -383,7 +393,7 @@ export function QueueCard({
                   type="button"
                   className="rl-opt"
                   disabled={!!busy || held}
-                  onClick={once(() => void (gate ? resolve(option) : pick(option)))}
+                  onClick={byOwner(once(() => void (gate ? resolve(option) : pick(option))))}
                 >
                   {i < 9 && cap(i, i + 1)}
                   <span>{busy === option ? (working ? "Staging…" : "Sending…") : <InlineCode text={option} />}</span>
@@ -408,7 +418,7 @@ export function QueueCard({
                 type="button"
                 className="rl-soft"
                 disabled={!!busy || held || !own.trim()}
-                onClick={once(() => void pick(own.trim()))}
+                onClick={byOwner(once(() => void pick(own.trim())))}
               >
                 {working ? "Stage answer" : "Send answer"}
               </button>
@@ -420,6 +430,11 @@ export function QueueCard({
         <span className="rl-sr" role="status">
           It was out of view: press {gate ? "AX"[again] : again + 1} again to answer.
         </span>
+      )}
+      {refused && (
+        <p className="rl-alert" role="alert">
+          {ONLY_YOU_REFUSED}
+        </p>
       )}
       {error && (
         <p className="rl-alert" role="alert">

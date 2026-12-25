@@ -265,6 +265,10 @@ pub struct SessionTrayView {
     /// fires even while bot-hq is focused, again every ten minutes until the
     /// gate is answered (at most six times). Null for an ordinary gate.
     pub urgent_reason: Option<String>,
+    /// Why only the user in person may answer this card (0121): the card shows
+    /// it, a controller's answer is refused, and the window takes no scripted
+    /// press for one. Null for a card a controller may answer.
+    pub user_only_reason: Option<String>,
     /// The run window (feedback #66a): the command runs no earlier than
     /// `run_not_before` and is refused after `run_not_after` (RFC3339 UTC).
     /// Null for a gate that runs at approval.
@@ -379,6 +383,7 @@ impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
             scheduled,
             waits_behind: None,
             urgent_reason: e.urgent_reason,
+            user_only_reason: e.user_only_reason,
             run_not_before: e.run_not_before,
             run_not_after: e.run_not_after,
             stale: false,
@@ -510,6 +515,7 @@ mod tests {
             asked_at: asked_at.into(),
             answered_at: None,
             urgent_reason: None,
+            user_only_reason: None,
             run_not_before: None,
             run_not_after: None,
             scheduled: false,
@@ -649,6 +655,7 @@ mod tests {
             run_timeout_secs: None,
             pinned_scripts: None,
             urgent_reason: Some("prod budget overrun".into()),
+            user_only_reason: Some("it moves money".into()),
             run_not_before: Some("2026-10-13T01:18:00.000Z".into()),
             run_not_after: Some("2026-10-13T01:24:00.000Z".into()),
             run_started_at: None,
@@ -659,6 +666,7 @@ mod tests {
         };
         let view: SessionTrayView = entry.into();
         assert_eq!(view.urgent_reason.as_deref(), Some("prod budget overrun"));
+        assert_eq!(view.user_only_reason.as_deref(), Some("it moves money"));
         assert_eq!(view.run_not_before.as_deref(), Some("2026-10-13T01:18:00.000Z"));
         assert!(!view.scheduled, "pending, not approved: nothing scheduled");
         assert_eq!(view.options, vec!["Approve", "Reject"]);

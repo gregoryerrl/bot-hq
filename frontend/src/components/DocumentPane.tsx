@@ -6,6 +6,8 @@ import { PhasePillRow, type Phase } from "./PhasePill";
 import { docSlugsIn, docTabTarget } from "../lib/docLinks";
 import { downOf, headingOf, type DocPlace } from "../lib/docPlace";
 import { CardNotes } from "./CardNotes";
+import { OnlyYou } from "./OnlyYou";
+import { useOnlyYou } from "../relay/onlyYou";
 import { isTrayItem } from "./HaltBanner";
 import { useTrayStaging, stagedFor } from "../stores/trayStaging";
 import { ChoicePrompt, type ChoicePromptChoice } from "./ChoicePrompt";
@@ -1008,6 +1010,7 @@ function TrayChoice({
     question: entry.prompt,
     options: entry.options,
   };
+  const { own, refused } = useOnlyYou(entry);
   return (
     <div>
       <div className="mb-1 flex items-center gap-2">
@@ -1020,7 +1023,7 @@ function TrayChoice({
         <Button
           variant="ghost"
           size="icon"
-          onClick={onDiscard}
+          onClick={own(onDiscard)}
           aria-label="Discard this card without answering"
           title="Discard — removes it from your tray; nothing is sent to the agent"
           className="ml-auto hover:text-error"
@@ -1110,7 +1113,9 @@ function TrayChoice({
           if (text.trim()) onStage(choiceId, text.trim());
           else onUnstage?.();
         }}
+        own={own}
       />
+      <OnlyYou reason={entry.user_only_reason} refused={refused} />
       <CardNotes notes={entry.notes} />
       {stagedOption !== undefined && (
         <div className="mt-1 flex items-center gap-2 font-code-sm text-code-sm text-on-surface-variant">

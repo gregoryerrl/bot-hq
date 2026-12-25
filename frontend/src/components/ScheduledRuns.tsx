@@ -8,6 +8,7 @@ import { errorMessage } from "../hooks/useInvoke";
 import { CodeText } from "./CodeText";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ClockIcon } from "./icons";
+import { ONLY_YOU_REFUSED, useOnlyYou } from "../relay/onlyYou";
 
 /**
  * The approved gates still waiting for their run window to open (feedback
@@ -87,15 +88,7 @@ export function ScheduledRuns({
             >
               {command}
             </code>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="ml-auto"
-              disabled={busy === row.choice_id}
-              onClick={() => setConfirming(row)}
-            >
-              {busy === row.choice_id ? "Cancelling…" : "Cancel run"}
-            </Button>
+            <CancelRun row={row} busy={busy === row.choice_id} onAsk={() => setConfirming(row)} />
           </div>
         );
       })}
@@ -125,6 +118,24 @@ export function ScheduledRuns({
         onCancel={() => setConfirming(null)}
       />
     </div>
+  );
+}
+
+/** Asks before the approval is taken back; on a card for the user alone, for
+ *  the user's own press only (`useOnlyYou`). */
+function CancelRun({ row, busy, onAsk }: { row: TrayRow; busy: boolean; onAsk: () => void }) {
+  const { own, refused } = useOnlyYou(row);
+  return (
+    <>
+      <Button size="sm" variant="ghost" className="ml-auto" disabled={busy} onClick={own(onAsk)}>
+        {busy ? "Cancelling…" : "Cancel run"}
+      </Button>
+      {refused && (
+        <p role="alert" className="basis-full text-error">
+          {ONLY_YOU_REFUSED}
+        </p>
+      )}
+    </>
   );
 }
 

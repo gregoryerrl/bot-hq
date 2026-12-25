@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ChangeEvent, type SyntheticEvent } from "react";
 import { Button } from "./ui/Button";
 import { cn } from "../lib/cn";
 import { fieldClass } from "./ui/field";
@@ -25,6 +25,9 @@ interface ChoicePromptProps {
   /** The Other box changed. Fires per keystroke with the current text; empty
    *  text means the custom answer is withdrawn. */
   onOther: (choiceId: string, text: string) => void;
+  /** Around each handler that stages: on a card for the user alone it lets
+   *  only the user's own press through (`useOnlyYou`). */
+  own: <E extends SyntheticEvent>(does: (e: E) => void) => (e: E) => void;
 }
 
 /**
@@ -51,6 +54,7 @@ export function ChoicePrompt({
   stagedOption,
   onPick,
   onOther,
+  own,
 }: ChoicePromptProps) {
   const [other, setOther] = useState("");
 
@@ -70,7 +74,7 @@ export function ChoicePrompt({
               className={cn(
                 stagedOption === opt && "ring-1 ring-primary text-primary",
               )}
-              onClick={() => onPick(choice.choice_id, opt)}
+              onClick={own(() => onPick(choice.choice_id, opt))}
             >
               {opt}
             </Button>
@@ -82,10 +86,10 @@ export function ChoicePrompt({
         <input
           type="text"
           value={other}
-          onChange={(e) => {
+          onChange={own((e: ChangeEvent<HTMLInputElement>) => {
             setOther(e.target.value);
             onOther(choice.choice_id, e.target.value);
-          }}
+          })}
           placeholder="Other — type a custom answer; it sends with your message…"
           className={fieldClass}
         />
@@ -104,10 +108,10 @@ export function ChoicePrompt({
             other === ANSWERED_IN_CHAT && "ring-1 ring-primary text-primary",
           )}
           title="Stage: the answer is in my chat message — clears this question when you Send"
-          onClick={() => {
+          onClick={own(() => {
             setOther(ANSWERED_IN_CHAT);
             onOther(choice.choice_id, ANSWERED_IN_CHAT);
-          }}
+          })}
         >
           Answered in chat
         </Button>

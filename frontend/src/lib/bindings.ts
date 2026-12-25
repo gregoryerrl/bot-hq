@@ -4709,6 +4709,12 @@ command_text: string | null; asked_at: string; answered_at: string | null;
  */
 urgent_reason: string | null; 
 /**
+ * Why only the user in person may answer this card (0121): the card shows
+ * it, a controller's answer is refused, and the window takes no scripted
+ * press for one. Null for a card a controller may answer.
+ */
+user_only_reason: string | null; 
+/**
  * The run window (feedback #66a): the command runs no earlier than
  * `run_not_before` and is refused after `run_not_after` (RFC3339 UTC).
  * Null for a gate that runs at approval.

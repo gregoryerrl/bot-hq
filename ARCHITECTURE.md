@@ -3063,12 +3063,12 @@ kind) and is written by the row's INSERT, so no controller meets the card
 without it. A marked `action_gate` parks like `require_approval`, whatever the
 list says, after the reviewer's read; its notice tells the reviewer of the mark.
 An identical gate that is open takes the mark (`mark_open_card`, which tells the
-window through `session:card_noted`), a card that replaces a marked one keeps
-it, and the first reason stands: nothing takes it off. The way out is the
-asker's: withdraw the card and ask again without it. A controller's answer is
-refused; in both interfaces a marked card is answered by a real press alone
-(`Event.isTrusted`), so a `webview_click` or `webview_press_key` answers
-nothing on it. `prod_read`, `prod_read_configure`, a push gate, a close card and
+window through `session:card_noted`), where the first reason stands; a card that
+replaces a marked one keeps the mark, with its own reason if it brings one.
+Nothing takes the mark off. The way out is the asker's: withdraw the card and ask again without it. A controller's answer is
+refused; in both interfaces a marked card is answered, discarded, or
+its scheduled run cancelled, by a real press alone (`useOnlyYou`, on
+`byHand.ts`), so a `webview_click` or `webview_press_key` does none of it. `prod_read`, `prod_read_configure`, a push gate, a close card and
 the reviewer-down override take no mark, and the card that asks about a gate
 nobody read has none: it approves nothing. What this is not: a guard against a
 process that moves the machine's own pointer.

@@ -3,6 +3,8 @@ import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 import { CardNotes } from "./CardNotes";
 import { CodeText } from "./CodeText";
+import { OnlyYou } from "./OnlyYou";
+import { useOnlyYou } from "../relay/onlyYou";
 import { errorMessage } from "../hooks/useInvoke";
 import { earlierReadWords } from "../lib/cardNotes";
 import { cn } from "../lib/cn";
@@ -101,6 +103,7 @@ export function ApprovalGate({
   } | null>(null);
 
   const row = rows[0];
+  const { own, refused } = useOnlyYou(row);
   if (!row) return null;
   const who = label?.(row.agent) ?? row.agent;
   const more = rows.length - 1;
@@ -201,6 +204,7 @@ export function ApprovalGate({
           {urgent}
         </p>
       )}
+      <OnlyYou reason={row.user_only_reason} refused={refused} />
       <ClampedPrompt key={row.choice_id} text={gatePrompt(row)} />
       {/* Feedback #143: the reviewer's read as data, beside the prose note in
           the prompt. A row with no recorded provenance names the read of an
@@ -258,7 +262,7 @@ export function ApprovalGate({
               type="button"
               variant="danger"
               disabled={!!busy}
-              onClick={() => void resolve(stale.picked, true)}
+              onClick={own(() => void resolve(stale.picked, true))}
             >
               Run it anyway
             </Button>
@@ -280,7 +284,7 @@ export function ApprovalGate({
                 type="button"
                 variant="primary"
                 disabled={!!busy}
-                onClick={() => void resolve("Approve")}
+                onClick={own(() => void resolve("Approve"))}
               >
                 {isClose
                   ? busy === "Approve" ? "Closing…" : "Close session"
@@ -290,7 +294,7 @@ export function ApprovalGate({
                 type="button"
                 variant="secondary"
                 disabled={!!busy}
-                onClick={() =>
+                onClick={own(() =>
                   void resolve(
                     // A typed reason rides the pick (1.0.0 Batch 8 T2): the
                     // backend fail-closes ANY non-menu pick as a rejection
@@ -301,7 +305,7 @@ export function ApprovalGate({
                     rejectReason.trim()
                       ? `Reject — ${rejectReason.trim()}`
                       : "Reject",
-                  )
+                  ))
                 }
               >
                 {isClose
@@ -334,7 +338,7 @@ export function ApprovalGate({
                 type="button"
                 variant={i === 0 ? "primary" : "secondary"}
                 disabled={!!busy}
-                onClick={() => void resolve(option)}
+                onClick={own(() => void resolve(option))}
               >
                 {busy === option ? "Sending…" : option}
               </Button>

@@ -33,6 +33,9 @@ export type TrayRow = {
   /** Why the parking agent marked a gate URGENT (feedback #52); absent or
    *  null on an ordinary row. The card shows it in red. */
   urgent_reason?: string | null;
+  /** Why only the user in person may answer this card; absent or null on one a
+   *  Driver may answer too. */
+  user_only_reason?: string | null;
   /** The run window (feedback #66a) and whether the approved command still
    *  waits for it to open — the scheduled strip shows those with a Cancel. */
   run_not_before?: string | null;

@@ -395,6 +395,10 @@
   text-indent: 2ch hanging each-line;
 }
 .relay .rl-rr { font-size: 13px; margin: 0; color: var(--dim); }
+/* A card only the user may answer: why, and where. */
+.relay .rl-only { margin: 0; font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
+.relay .rl-only b { font-weight: 500; color: var(--warn); }
+.relay .rl-only span { color: var(--dim); }
 /* A Driver's read on the card: its words, in its colour, and no control. */
 .relay .rl-dnote { margin: 0; padding: 2px 0 2px 11px; border-left: 2px solid var(--driver); font-size: 13px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
 .relay .rl-dnote b { font-weight: 500; color: var(--driver); }
