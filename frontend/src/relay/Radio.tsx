@@ -95,8 +95,13 @@ export function Radio() {
     // What a link asked for before does not take the radio back.
     setWanted(null);
   };
-  const folded =
-    pane === "cards" && !!cardId && !!place && tuned === place.sessionId && place.yours.cards.length > 0 && !spread;
+  const opened = pane === "cards" && !!cardId && !!place && tuned === place.sessionId;
+  const answered = opened && place.yours.cards.length === 0;
+  const folded = opened && !answered && !spread;
+  // Back, they stay until the user opens a card: one that comes opens nothing.
+  useEffect(() => {
+    if (answered) setSpread(true);
+  }, [answered]);
   const failed =
     state.state === "failed"
       ? `No answer from ${state.what.join(", ")}: the stations are ${stood ? "shown as they last stood" : "not shown"}.`
@@ -140,6 +145,8 @@ export function Radio() {
     setPane(to && PANES.includes(to) ? to : "chat");
     setCardId(null);
     setLink(null);
+    // An earlier link's card or document, still waited for, does not follow.
+    setWanted(null);
   }, [location.key, location.search]);
 
   const go = (step: CriticalStep) => {
@@ -384,8 +391,8 @@ function Tuned({
             <DriverRecord station={station} now={now} />
           ) : (
             <p className="rl-note">
-              {place.line}. Here stands what no Driver directed yet, or one whose session is closed or lost control, while its project
-              has no Driver open.
+              {place.line}. Here stands what no Driver directed yet, or only one that is closed or no longer in control, while its
+              project has no Driver open.
             </p>
           )}
           <Moves

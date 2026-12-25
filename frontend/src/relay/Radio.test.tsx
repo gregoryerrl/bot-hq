@@ -803,6 +803,13 @@ describe("the Driver radio", () => {
     pending = [];
     act(() => fire("session:choice_resolved", { session_id: "s-1" }));
     await waitFor(() => expect(stationsShown()).toBe(1));
+    // The next card that comes takes them away only once it is opened.
+    pending = [tray("s-1", "approval", "And push the tag?")];
+    act(() => fire("session:pending_choice", { session_id: "s-1" }));
+    const next = await radio().findByRole("button", { name: /And push the tag\?/ });
+    expect(stationsShown()).toBe(1);
+    fireEvent.click(next, { detail: 1 });
+    expect(stationsShown()).toBe(0);
   });
 
   it("takes no answer by the mouse from a card that has just opened, until the mouse has moved", async () => {
