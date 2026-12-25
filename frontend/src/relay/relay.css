@@ -441,7 +441,7 @@
 /* One line: the session's title is what it cuts. */
 .relay .rl-receipt small { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .relay .rl-receipt small a { color: var(--info); }
-.relay .rl-receipt > code {font: 12px var(--mono); color: var(--mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.relay .rl-receipt > code { font: 12px var(--mono); color: var(--mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .relay .rl-receipt span { color: var(--mute); font-size: 12.5px; }
 
 /* ---- the Driver radio ---- */
