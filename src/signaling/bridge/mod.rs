@@ -2016,8 +2016,13 @@ impl SignalingBridge {
             .unwrap_or_else(|p| p.into_inner())
             .retain(|k, _| !k.starts_with(&format!("{session_id}:")));
         // What each participant had seen of the session's docs (feedback #102)
-        // dies with the session.
-        self.forget_doc_seen(session_id).await;
+        // dies with the session, from memory and, under the same lock, from
+        // the store.
+        {
+            let mut seen = self.doc_seen.lock().await;
+            seen.retain(|(sid, _, _), _| sid != session_id);
+            self.forget_stored_doc_views(session_id).await;
+        }
         // …and so do the reviewer's digest sources (feedback #76).
         self.cl_write_log
             .lock()

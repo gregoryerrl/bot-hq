@@ -851,10 +851,9 @@ impl SignalingBridge {
         }
     }
 
-    /// A closed session's views go with it, from memory and from the store.
-    pub(super) async fn forget_doc_seen(&self, session_id: &str) {
-        let mut seen = self.doc_seen.lock().await;
-        seen.retain(|(sid, _, _), _| sid != session_id);
+    /// Remove a closed session's stored views. The caller holds `doc_seen`, so
+    /// no writer stores them again in between.
+    pub(super) async fn forget_stored_doc_views(&self, session_id: &str) {
         let Some(storage) = self.storage.lock().await.clone() else { return };
         if let Err(e) = storage.delete_setting(&doc_seen_key(session_id)).await {
             tracing::warn!(?e, session_id, "removing a closed session's document views");
