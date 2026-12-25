@@ -302,7 +302,7 @@ describe("New session dialog over another page (`dialogOnly`)", () => {
     const onCreated = vi.fn();
     const Frame = () => {
       const [open, setOpen] = useState(true);
-      return open ? <Dashboard dialogOnly={{ onClose: () => setOpen(false), onCreated }} /> : null;
+      return open ? <Dashboard dialogOnly={{ project: "not registered", onClose: () => setOpen(false), onCreated }} /> : null;
     };
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
@@ -324,6 +324,8 @@ describe("New session dialog over another page (`dialogOnly`)", () => {
     const { onCreated, answer } = await creating();
     await answer();
     await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    // A project the list does not have is none, as the list showed it.
+    expect(mockInvoke.mock.calls.find(([c]) => c === "create_session")?.[1]).toMatchObject({ project: null });
   });
 
   it("leaves the user where they are when it was closed before the answer", async () => {

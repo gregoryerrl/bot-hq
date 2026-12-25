@@ -243,12 +243,12 @@ function SessionTileLoader({
 /**
  * The sessions, and the New session dialog. `dialogOnly` (Relay's "+ Session",
  * over whatever page it was pressed on) draws that dialog alone, open from the
- * start; the classic UI passes nothing.
+ * start and with `project` picked; the classic UI passes nothing.
  */
 export function Dashboard({
   dialogOnly,
 }: {
-  dialogOnly?: { onClose: () => void; onCreated: (sessionId: string) => void };
+  dialogOnly?: { project: string | null; onClose: () => void; onCreated: (sessionId: string) => void };
 }) {
   const {
     data: sessions = [],
@@ -343,6 +343,9 @@ export function Dashboard({
     "get_app_setting",
     { key: "worktree_default" },
   );
+
+  // In Relay the role's default has one name, in both lists and in the help.
+  const defaultName = dialogOnly ? "Role default" : "Default";
 
   // Role defaults, so a row's "Default (…)" option shows what it resolves to.
   // Called exactly as the Roles tab does (no args) so the React Query cache is
@@ -479,7 +482,10 @@ export function Dashboard({
   // Selected project name (matches ProjectView.name). Empty string = no
   // project (no working repo). When set, we look up the project's
   // working_repo_path and pass it as repoPath to create_session.
-  const [selectedProject, setSelectedProject] = useState("");
+  // Only one the list has counts as selected: Relay asks for its project before
+  // the list has been read, and for one that may not be registered.
+  const [pickedProject, setSelectedProject] = useState("");
+  const selectedProject = projects.some((p) => p.name === pickedProject) ? pickedProject : "";
   // Ad-hoc working repo picked directly (folder not registered as a project).
   // When set it overrides the dropdown: repoPath = this path, project = null
   // (the backend derives the project from the path basename and the session
@@ -509,7 +515,7 @@ export function Dashboard({
     setCreateError(null);
     setParticipants([emptyParticipant()]);
     setUseWorktree(worktreeDefault !== "0");
-    setSelectedProject("");
+    setSelectedProject(dialogOnly?.project ?? "");
     setAdHocRepo("");
     // Each row's effort/ultracode reset with it — `emptyParticipant()` opens
     // them on Default, so there is nothing else to clear here.
@@ -1039,7 +1045,7 @@ export function Dashboard({
                           }}
                           className={fieldClass}
                         >
-                          <option value="">(role default)</option>
+                          <option value="">{dialogOnly ? "Role default" : "(role default)"}</option>
                           {models.map((m) => (
                             <option key={m.id} value={m.id}>
                               {m.display_name}
@@ -1091,8 +1097,10 @@ export function Dashboard({
                         >
                           <option value="">
                             {row.roleId === null
-                              ? "The role's"
-                              : `Default (${defaultEffortFor(row.roleId)})`}
+                              ? dialogOnly
+                                ? "Role default"
+                                : "The role's"
+                              : `${defaultName} (${defaultEffortFor(row.roleId)})`}
                           </option>
                           {EFFORT_LEVELS.map((v) => (
                             <option key={v} value={v}>
@@ -1155,7 +1163,7 @@ export function Dashboard({
               )}
               <p className="mt-1 font-body-md text-body-md text-muted">
                 Row order sets each participant's turn slot. Effort applies to
-                this session only — Default uses the role's configured effort
+                this session only — {defaultName} uses the role's configured effort
                 (Settings → Roles).
               </p>
               {/* rc3 D11. Advisory, never blocking: it names a gap in what

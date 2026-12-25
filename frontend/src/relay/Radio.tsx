@@ -57,8 +57,9 @@ const stationName = (s: Station) => (s.project === null ? s.title : projectName(
  * A station says what its session's record says — a Pause, its halt as
  * declared (a provider limit's included, with its wake time), or its latest
  * line — so the user sees why a Driver is silent without opening it.
+ * `onTuned` is told the tuned station's project.
  */
-export function Radio() {
+export function Radio({ onTuned }: { onTuned?: (project: string | null) => void }) {
   const desk = useDesk();
   const critical = useCritical(desk);
   const { state, stood, list, rest, docs, activity, now } = useStations(desk);
@@ -85,6 +86,8 @@ export function Radio() {
 
   const places: (Station | Undriven)[] = rest ? [...list, rest] : list;
   const place = places.find((p) => p.sessionId === tuned) ?? (requested ? undefined : places[0]);
+  const project = place?.project ?? null;
+  useEffect(() => onTuned?.(project), [onTuned, project]);
   const tune = (id: string, to: Pane, card: string | null = null, doc: number | null = null) => {
     setRequested(null);
     setGone(null);

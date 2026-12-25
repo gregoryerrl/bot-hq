@@ -236,6 +236,24 @@ describe("Agents", () => {
     expect(router.state.location.pathname).toBe("/relay/agents");
   });
 
+  it("starts a new session with the tuned station's project, and calls the role's default by one name", async () => {
+    renderAgents();
+    await screen.findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(screen.getByRole("button", { name: "+ Session" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "New session" }));
+    const project = dialog.getByRole("combobox", { name: /^Project/ });
+    await waitFor(() => expect(project).toHaveValue("alpha"));
+    const unset = (name: string) => dialog.getByRole<HTMLSelectElement>("combobox", { name }).options[0].text;
+    expect([unset("Participant 1 model"), unset("Participant 1 effort")]).toEqual(["Role default", "Role default"]);
+    expect(dialog.getByText(/this session only — Role default uses the role's configured effort/)).toBeInTheDocument();
+    await dialog.findByRole("option", { name: "HANDS" });
+    fireEvent.change(dialog.getByRole("combobox", { name: "Participant 1 role" }), { target: { value: "1" } });
+    expect(unset("Participant 1 effort")).toBe("Role default (medium)");
+    // The user's to change, to none as well.
+    fireEvent.change(project, { target: { value: "" } });
+    expect(project).toHaveValue("");
+  });
+
   it("opens the page of a session it created", async () => {
     const router = renderAgents();
     fireEvent.click(screen.getByRole("button", { name: "+ Session" }));

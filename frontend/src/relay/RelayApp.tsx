@@ -46,9 +46,12 @@ function Hosted() {
 export default function RelayApp({ classicPages }: { classicPages: RouteObject[] }) {
   const [calm, setCalm] = useState(false);
   const [help, setHelp] = useState(false);
-  // "+ Session": the New session dialog, over the page he is on.
-  const [creating, setCreating] = useState(false);
-  const closeCreating = useCallback(() => setCreating(false), []);
+  // "+ Session": the New session dialog, over the page he is on, for the
+  // project of the station that is tuned in when it is opened.
+  const tuned = useRef<string | null>(null);
+  const onTuned = useCallback((project: string | null) => void (tuned.current = project), []);
+  const [creating, setCreating] = useState<{ project: string | null } | null>(null);
+  const closeCreating = useCallback(() => setCreating(null), []);
   // Find in record, over the page he is on.
   const [finding, setFinding] = useState(false);
   // It keeps his question for him: a script that opens it gets a new one, empty.
@@ -93,7 +96,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       // An open dialog keeps its keys, as a hosted page does.
-      const action = keyAction(e, hosted || creating || finding);
+      const action = keyAction(e, hosted || !!creating || finding);
       if (!action) return;
       if (action === "escape") {
         if (help) {
@@ -140,7 +143,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
         calm={calm}
         onCalm={() => setCalm((c) => !c)}
         onHelp={() => setHelp((h) => !h)}
-        onNewSession={() => setCreating(true)}
+        onNewSession={() => setCreating({ project: tuned.current })}
         settingsPath={settingsPath}
         settingsOpen={pathname === SETTINGS_PATH} />
       <div className="rl-main">
@@ -151,13 +154,14 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
           <Ticker />
         </main>
         <aside className="rl-radio" aria-label="Project Drivers">
-          <Radio />
+          <Radio onTuned={onTuned} />
         </aside>
       </div>
       {creating && (
         <div className="rl-skin rl-over">
           <Dashboard
             dialogOnly={{
+              project: creating.project,
               onClose: closeCreating,
               onCreated: (id) => {
                 closeCreating();
