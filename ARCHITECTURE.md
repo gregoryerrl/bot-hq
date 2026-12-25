@@ -923,7 +923,7 @@ the focused card; the same card opens in place in the radio's Cards pane), a Dri
 `control_bot_hq`, read by `list_controller_sessions`; under it stand the
 sessions and planner tasks its Driver was the last to instruct,
 `list_session_drivers` and `list_task_drivers` (from the control audit's newest
-50,000 rows), whatever their project, then its project's that no open Driver
+200,000 rows), whatever their project, then its project's that no open Driver
 instructed, and what stands under none has a last entry, "No Driver"; its Pause and halt as
 recorded — a Driver whose ring stopped by itself, on consensus, a full lap of
 passes or the round cap, reads "at rest" and counts only for its cards

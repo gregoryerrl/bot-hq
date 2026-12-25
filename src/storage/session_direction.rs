@@ -187,9 +187,10 @@ impl Storage {
 }
 
 /// How far back the audit is read, which grows for as long as bot-hq is used
-/// and has no index by operation: 50,000 rows are read in about ten
-/// milliseconds. A task directed only before them stands by its project.
-const AUDIT_LOOKED_THROUGH: i64 = 50_000;
+/// and has no index by operation: 200,000 rows, about six weeks of heavy use,
+/// are read in some tens of milliseconds. A task directed only before them
+/// stands by its project.
+const AUDIT_LOOKED_THROUGH: i64 = 200_000;
 
 /// A finished call of a controller's, from the control audit.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
