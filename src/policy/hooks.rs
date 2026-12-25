@@ -4394,6 +4394,20 @@ mod tests {
         assert_eq!(rows[0].1, "real bug");
         assert_eq!(rows[0].2.as_deref(), Some("a.rs:1"));
 
+        // One aimed at a card stops commits until that card is withdrawn.
+        storage
+            .insert_tray_entry("s1", "card", "hands", crate::storage::QuestionKind::Choice, "q?", None, None, None)
+            .await
+            .unwrap();
+        storage
+            .insert_finding_for_gate("s1", "f4", "eyes", crate::storage::FindingSeverity::Blocking, "bad text", None, Some("card"))
+            .await
+            .unwrap();
+        assert_eq!(query_open_blocking(&db_path, "s1").await.unwrap().len(), 2);
+        storage.withdraw_tray_entry("card").await.unwrap();
+        let rows = query_open_blocking(&db_path, "s1").await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["f1"], "the hook asks the same rule");
+
         // Unknown session → nothing to gate.
         assert!(query_open_blocking(&db_path, "other")
             .await

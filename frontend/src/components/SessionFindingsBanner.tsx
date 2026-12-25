@@ -12,6 +12,8 @@ import { CheckIcon, WarnIcon } from "./icons";
  *  - "⚠ N unresolved finding(s)" while blocking findings are OPEN (they must be
  *    fixed or rebutted before committing); bold + "(E re-raised)" when any are
  *    escalated (raise_count ≥ 2).
+ *  - "Stopped gate 1a2b3c4d" while an open blocking finding has stopped the one
+ *    card it names: that card is withdrawn, and commits go on.
  *  - "✓ M fixed — awaiting confirmation" once an escalated finding has been
  *    resolved but nobody has `approve_finding`'d it yet (the soft-confirm close
  *    loop).
@@ -50,7 +52,7 @@ export function SessionFindingsBanner({
     );
 
   const openBlocking = findings.filter(
-    (f) => f.status === "open" && f.severity === "blocking",
+    (f) => f.status === "open" && f.severity === "blocking" && !f.stopped_gate,
   );
   if (openBlocking.length > 0) {
     const escalated = openBlocking.filter((f) => f.raise_count >= 2).length;
@@ -64,6 +66,17 @@ export function SessionFindingsBanner({
         {openBlocking.length} unresolved finding
         {openBlocking.length === 1 ? "" : "s"}
         {escalated > 0 ? ` (${escalated} re-raised)` : ""}
+      </>,
+    );
+  }
+
+  const stopped = findings.filter((f) => f.status === "open" && f.stopped_gate);
+  if (stopped.length > 0) {
+    return line(
+      "text-on-surface-variant",
+      "This does not stop commits. The same command stays refused until the finding is answered.",
+      <>
+        Stopped gate{stopped.length === 1 ? "" : "s"} {stopped.map((f) => f.stopped_gate?.slice(0, 8)).join(", ")}
       </>,
     );
   }

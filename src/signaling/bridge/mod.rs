@@ -2367,9 +2367,11 @@ impl SignalingBridge {
         }
         // Open BLOCKING findings too (feedback #73): the commit gate holds
         // them against a commit, not against a close, so an undispositioned
-        // one archives with the session unless the recap names it.
+        // one archives with the session unless the recap names it — one whose
+        // card is withdrawn as well, though it stops no commit.
         if let Some(storage) = self.storage.lock().await.clone() {
-            let blocking = storage.open_blocking_findings_for_session(session_id).await.unwrap_or_default();
+            let mut blocking = storage.findings_for_session(session_id).await.unwrap_or_default();
+            blocking.retain(|f| f.status == "open" && f.severity == "blocking");
             if !blocking.is_empty() {
                 card.push(format!(
                     "{} open BLOCKING finding(s) will archive undispositioned with the session.",

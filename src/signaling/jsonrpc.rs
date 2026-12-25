@@ -1531,7 +1531,9 @@ async fn call_tool(
                 )
                 .await
                 .map_err(internal_err_no_prefix)?;
-            Ok(ToolCallResult::text(format!("finding filed: {uid}")))
+            // The finding is filed whatever the longer answer meets.
+            let answer = bridge.filed_text(&uid).await.unwrap_or_else(|_| format!("finding filed: {uid}"));
+            Ok(ToolCallResult::text(answer))
         }
         "disposition_finding" => {
             let finding_id = arg_required_str(&args, "finding_id")?;

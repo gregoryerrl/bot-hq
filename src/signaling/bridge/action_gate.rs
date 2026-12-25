@@ -1438,8 +1438,24 @@ impl SignalingBridge {
         ))
     }
 
+    /// For a queued card that a blocking finding will withdraw at the end of
+    /// the reviewer's turn (feedback #283): that it does, and which finding.
+    async fn queued_veto_text(storage: &crate::storage::Storage, row: &crate::storage::SessionTrayEntry) -> Option<String> {
+        if row.status != "queued" {
+            return None;
+        }
+        let findings = storage.findings_for_session(&row.session_id).await.unwrap_or_default();
+        let veto = findings.iter().find(|f| vetoes_queued_gate(f, row))?;
+        let how = if veto.gate_id.is_some() { "names it" } else { "names no gate and so stops every queued one" };
+        let id = &veto.finding_uid[..veto.finding_uid.len().min(8)];
+        Some(format!("queued; blocking finding {id} {how}: it is withdrawn when the reviewer's turn ends"))
+    }
+
     /// One ledger row's state, from the tray row and the running mark.
     pub(super) async fn gate_ledger_state(&self, storage: &crate::storage::Storage, row: &crate::storage::SessionTrayEntry) -> String {
+        if let Some(veto) = Self::queued_veto_text(storage, row).await {
+            return veto;
+        }
         match row.status.as_str() {
             "queued" if !row.approval_required && row.reviewed_at.is_some() => "reviewed; auto_allow run queued".into(),
             "queued" if !row.approval_required => "queued for review, then auto_allow run".into(),
@@ -1587,6 +1603,9 @@ impl SignalingBridge {
             }
         );
         let command = &*super::util::command_excerpt(full_command);
+        if let Some(veto) = Self::queued_veto_text(&storage, &row).await {
+            return Ok(format!("{veto} — `{command}`. Nothing ran.{footer}"));
+        }
         // A queued publish an open advisory holds for a revision (feedback
         // #69; EYES cd098697) is not "waiting for the reviewer": it waits for
         // the executor, and `gate_status` must say so and name the ways out.
@@ -6996,6 +7015,78 @@ mod tests {
             rows.iter().any(|r| r.contains(&gate_a) && r.contains("names this publish")),
             "the withdrawal says it was targeted: {rows:?}"
         );
+    }
+
+    /// A blocking finding that names one queued card: until the reviewer's
+    /// turn ends the card's state says what will happen to it (#283), and the
+    /// reviewer is told what the finding stops. Afterwards commits go on, the
+    /// same command stays refused, the close recap still names the finding,
+    /// and one without a gate is filed as its own and does stop commits.
+    #[tokio::test]
+    async fn a_finding_aimed_at_one_card_stops_that_card_and_no_commit() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let (gate_a, gate_b, cmd_a) = two_queued_and_read(&bridge, &storage, eyes, &repo, &path).await;
+        let flag = |gate: Option<String>| {
+            bridge.eyes_flag_for_gate("s1".into(), "eyes".into(), crate::storage::FindingSeverity::Blocking, "a wrong date".into(), None, gate)
+        };
+        let uid = flag(Some(gate_a.clone())).await.unwrap();
+        let (gate, finding) = (&gate_a[..8], &uid[..8]);
+        assert_eq!(
+            bridge.filed_text(&uid).await.unwrap(),
+            format!(
+                "finding filed: {uid}. Gate {gate} is withdrawn when this turn ends; from then on this finding does not \
+                 stop commits. If the code must stop too, file a finding without a gate."
+            )
+        );
+        let coming = format!("queued; blocking finding {finding} names it: it is withdrawn when the reviewer's turn ends");
+        assert!(bridge.gate_status(&gate_a).await.unwrap().starts_with(&coming));
+        let history = bridge.gate_history("s1", 10, None).await.unwrap();
+        assert_eq!(history.matches(&coming).count(), 1, "{history}");
+        assert!(!bridge.gate_status(&gate_b).await.unwrap().contains(finding), "the other card is not named");
+        assert!(bridge.check_open_findings("s1").await.unwrap().starts_with("blocked: 1"), "until then it stops commits");
+
+        bridge.settle_after_a_read("s1", eyes).await;
+        assert_eq!(status_of(&storage, &gate_a).await, "withdrawn");
+        assert_eq!(
+            bridge.check_open_findings("s1").await.unwrap(),
+            format!(
+                "ok (finding {finding} stopped gate {gate} and does not stop commits; the same command stays refused \
+                 until it is dispositioned)"
+            )
+        );
+        assert_eq!(bridge.cards_stopped_by_findings("s1").await.unwrap(), [(uid.clone(), gate_a.clone())].into());
+        let refused = bridge.park_gated_command("s1", "hands", &cmd_a).await.unwrap_err().to_string();
+        assert!(refused.contains(finding), "{refused}");
+        let recap = bridge.close_recap("s1").await;
+        assert!(format!("{recap:?}").contains(&uid), "{recap:?}");
+
+        // The same words without a gate are another finding, about the code.
+        let code = flag(None).await.unwrap();
+        assert_ne!(code, uid);
+        assert_eq!(bridge.filed_text(&code).await.unwrap(), format!("finding filed: {code}"));
+        assert!(bridge.check_open_findings("s1").await.unwrap().starts_with("blocked: 1"));
+        assert_eq!(flag(None).await.unwrap(), code, "and that one is raised again, not filed twice");
+    }
+
+    /// A finding that names no gate stops every queued card, and each says so.
+    #[tokio::test]
+    async fn a_queued_card_says_that_a_finding_without_a_gate_stops_it() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let (gate_a, gate_b, _) = two_queued_and_read(&bridge, &storage, eyes, &repo, &path).await;
+        let uid = bridge.eyes_flag("s1".into(), "eyes".into(), crate::storage::FindingSeverity::Blocking, "x".into(), None).await.unwrap();
+        for gate in [&gate_a, &gate_b] {
+            let state = bridge.gate_status(gate).await.unwrap();
+            assert!(
+                state.starts_with(&format!("queued; blocking finding {} names no gate and so stops every queued one: it is withdrawn", &uid[..8])),
+                "{state}"
+            );
+        }
     }
 
     /// #43: a blocking finding about something else entirely, filed with

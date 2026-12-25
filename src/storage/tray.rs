@@ -1425,7 +1425,9 @@ impl Storage {
     ///
     /// A row that a kept row replaces (`supersedes_id`, the one foreign key to
     /// this table) stays until that one goes, and so does the row it replaced
-    /// in turn: deleting any of them would fail the whole purge.
+    /// in turn: deleting any of them would fail the whole purge. A row that an
+    /// open blocking finding names stays too: that it is withdrawn is what
+    /// keeps the finding from stopping commits.
     pub async fn purge_resolved_tray(&self, retention_days: i64) -> Result<TrayPurge> {
         const OLD: &str = "status NOT IN ('pending', 'queued', 'auto_running') \
                            AND COALESCE(answered_at, run_started_at, asked_at) < ?1";
@@ -1434,6 +1436,9 @@ impl Storage {
         let res = sqlx::query(&format!(
             "WITH RECURSIVE held(id) AS ( \
                  SELECT supersedes_id FROM session_tray WHERE supersedes_id IS NOT NULL AND NOT ({OLD}) \
+                 UNION \
+                 SELECT id FROM session_tray WHERE choice_id IN ( \
+                     SELECT gate_id FROM findings WHERE status = 'open' AND severity = 'blocking') \
                  UNION \
                  SELECT t.supersedes_id FROM session_tray t JOIN held ON t.id = held.id WHERE t.supersedes_id IS NOT NULL) \
              DELETE FROM session_tray WHERE {OLD} AND id NOT IN (SELECT id FROM held)"
@@ -1457,7 +1462,7 @@ impl Storage {
 pub struct TrayPurge {
     pub purged: u64,
     /// The `choice_id`s old enough to go that stayed, because a kept row
-    /// replaces them.
+    /// replaces them or an open blocking finding names them.
     pub left: Vec<String>,
 }
 

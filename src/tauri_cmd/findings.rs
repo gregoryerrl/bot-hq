@@ -29,6 +29,9 @@ pub struct FindingView {
     pub raise_count: i64,
     /// True once EYES confirmed the resolution via `approve_finding`.
     pub reviewer_approved: bool,
+    /// The card this finding stopped: it is withdrawn, and the finding stops
+    /// no commit. `None` for every other finding.
+    pub stopped_gate: Option<String>,
 }
 
 impl From<crate::storage::Finding> for FindingView {
@@ -48,6 +51,7 @@ impl From<crate::storage::Finding> for FindingView {
             updated_at: f.updated_at,
             raise_count: f.raise_count,
             reviewer_approved: f.reviewer_approved != 0,
+            stopped_gate: None,
         }
     }
 }
@@ -61,5 +65,10 @@ pub async fn list_session_findings(
     session_id: String,
 ) -> Result<Vec<FindingView>, AppError> {
     let rows = bridge.list_findings_for_session(&session_id).await?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    let stopped = bridge.cards_stopped_by_findings(&session_id).await?;
+    let view = |f: crate::storage::Finding| {
+        let stopped_gate = stopped.get(&f.finding_uid).cloned();
+        FindingView { stopped_gate, ..f.into() }
+    };
+    Ok(rows.into_iter().map(view).collect())
 }

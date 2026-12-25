@@ -3116,7 +3116,12 @@ raise_count: number;
 /**
  * True once EYES confirmed the resolution via `approve_finding`.
  */
-reviewer_approved: boolean }
+reviewer_approved: boolean; 
+/**
+ * The card this finding stopped: it is withdrawn, and the finding stops
+ * no commit. `None` for every other finding.
+ */
+stopped_gate: string | null }
 /**
  * A message that was saved for a task's session, and what became of
  * sending it on. The message is saved whatever `report` says.

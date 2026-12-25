@@ -186,6 +186,22 @@ describe("Relay's session page", () => {
     expect(await within(pane).findByText("the letter to send")).toBeInTheDocument();
   });
 
+  it("says of a finding that stopped one card that it did, and counts it as no stop for commits", async () => {
+    findings = [
+      {
+        id: 1, session_id: "s-1", finding_uid: "f-1", agent: "eyes", severity: "blocking", summary: "a wrong date",
+        code_ref: null, status: "open", disposition_reason: null, disposed_by: null, raise_count: 1,
+        reviewer_approved: false, created_at: "2026-12-21T10:00:00Z", updated_at: "2026-12-21T10:00:00Z",
+        stopped_gate: "1a2b3c4d-0000-4000-8000-000000000000",
+      },
+    ];
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Stopped gate 1a2b3c4d" }));
+    const item = await within(await screen.findByRole("dialog", { name: "Findings of this session" })).findByRole("listitem");
+    expect(item).toHaveTextContent("Stopped gate 1a2b3c4d · open");
+    expect(item).not.toHaveTextContent("Blocks the commit");
+  });
+
   it("opens the findings behind their count, and answers none of them", async () => {
     const finding = (id: number, over: Record<string, unknown>) => ({
       id, session_id: "s-1", finding_uid: `f-${id}`, agent: "eyes", severity: "advisory", summary: `finding ${id}`,

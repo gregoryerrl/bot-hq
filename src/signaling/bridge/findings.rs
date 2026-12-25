@@ -73,9 +73,8 @@ impl SignalingBridge {
         // same defect found in a new publish (the executor re-issued without
         // fixing it), and only a row of its own can veto that one.
         if let Some(existing) = storage
-            .latest_open_finding_by_summary(&session_id, &summary)
+            .latest_open_finding_by_summary(&session_id, &summary, gate.as_deref())
             .await?
-            .filter(|existing| gate.is_none() || existing.gate_id == gate)
         {
             let peer_acted = storage
                 .has_message_from_other_participant_since(&session_id, &agent, &existing.updated_at)
@@ -343,7 +342,29 @@ impl SignalingBridge {
         // is how open nits vanish at close. Visibility only — the verdict is
         // still ok and nothing blocks.
         let advisories = open_advisories(&storage, session_id).await;
-        Ok(render_open_advisories(&advisories, details))
+        let verdict = render_open_advisories(&advisories, details);
+        let stopped = storage.findings_that_stopped_a_card(session_id).await.unwrap_or_default();
+        let stopped: Vec<String> = stopped.iter().filter(|f| f.status == "open").map(stopped_card_text).collect();
+        Ok(match (stopped.is_empty(), verdict.as_str()) {
+            (true, _) => verdict,
+            (false, "ok") => format!("ok ({})", stopped.join("; ")),
+            (false, _) => format!("{verdict}\n({})", stopped.join("; ")),
+        })
+    }
+
+    /// `flag_finding`'s answer: the id, and for a blocking finding that names a
+    /// queued card what it stops and what it does not (feedback #283).
+    pub(crate) async fn filed_text(&self, finding_uid: &str) -> Result<String> {
+        let filed = format!("finding filed: {finding_uid}");
+        let finding = self.findings_storage().await?.get_finding(finding_uid).await?;
+        let Some(gate) = finding.filter(|f| f.severity == "blocking").and_then(|f| f.gate_id).filter(|g| g != "none") else {
+            return Ok(filed);
+        };
+        Ok(format!(
+            "{filed}. Gate {} is withdrawn when this turn ends; from then on this finding does not stop commits. If \
+             the code must stop too, file a finding without a gate.",
+            short_id(&gate)
+        ))
     }
 
     /// One finding of the caller's session by its id or an 8+ character prefix
@@ -380,6 +401,13 @@ impl SignalingBridge {
         let storage = self.findings_storage().await?;
         storage.findings_for_session(session_id).await
     }
+
+    /// For the same view: the card each finding stopped, by finding id
+    /// ([`Storage::findings_that_stopped_a_card`]).
+    pub async fn cards_stopped_by_findings(&self, session_id: &str) -> Result<std::collections::HashMap<String, String>> {
+        let stopped = self.findings_storage().await?.findings_that_stopped_a_card(session_id).await?;
+        Ok(stopped.into_iter().filter_map(|f| Some((f.finding_uid, f.gate_id?))).collect())
+    }
 }
 
 /// The shortest prefix `get_finding` resolves — the eight characters a
@@ -400,10 +428,23 @@ fn advisory_lines(advisories: &[Finding]) -> String {
     advisories.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
+fn short_id(id: &str) -> &str {
+    id.get(..FINDING_ID_PREFIX_MIN).unwrap_or(id)
+}
+
+/// An open blocking finding whose card is withdrawn, for the `ok` verdict.
+fn stopped_card_text(f: &Finding) -> String {
+    format!(
+        "finding {} stopped gate {} and does not stop commits; the same command stays refused until it is dispositioned",
+        short_id(&f.finding_uid),
+        short_id(f.gate_id.as_deref().unwrap_or_default())
+    )
+}
+
 /// The ids a short verdict names, as `get_finding` and `disposition_finding`
 /// take them.
 fn short_ids(findings: &[Finding]) -> String {
-    findings.iter().map(|f| f.finding_uid.get(..FINDING_ID_PREFIX_MIN).unwrap_or(&f.finding_uid)).collect::<Vec<_>>().join(", ")
+    findings.iter().map(|f| short_id(&f.finding_uid)).collect::<Vec<_>>().join(", ")
 }
 
 /// The `ok` verdict with the open advisories named, so they are handled during

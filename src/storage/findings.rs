@@ -24,8 +24,15 @@ pub enum FindingUidResolution {
 /// pre-commit/pre-push hook (`policy/hooks.rs`), which reads the DB over its
 /// own read-only connection and used to spell this text a second time (round
 /// 10): two spellings of a gate predicate can drift in one direction silently.
+///
+/// A finding that names one card stops that card, and no commit once the card
+/// is withdrawn; in every other state of the card, and when its row is not
+/// there, it stops commits like one that names no card.
 pub const OPEN_BLOCKING_FOR_SESSION: &str =
-    "WHERE session_id = ? AND status = 'open' AND severity = 'blocking' ORDER BY id ASC";
+    "WHERE session_id = ? AND status = 'open' AND severity = 'blocking' AND NOT EXISTS ( \
+         SELECT 1 FROM session_tray t WHERE t.choice_id = findings.gate_id \
+         AND t.session_id = findings.session_id AND t.status = 'withdrawn') \
+     ORDER BY id ASC";
 
 const FINDING_COLUMNS: &str = "id, session_id, finding_uid, agent, severity, summary, \
      code_ref, status, disposition_reason, disposed_by, created_at, updated_at, \
@@ -124,15 +131,27 @@ impl Storage {
     /// Count OPEN BLOCKING findings for a session — the gate's hot path
     /// (`check_open_findings` + the git hooks). `advisory` is excluded by design.
     pub async fn count_open_blocking_findings(&self, session_id: &str) -> Result<i64> {
-        let n: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM findings \
-             WHERE session_id = ? AND status = 'open' AND severity = 'blocking'",
-        )
+        let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM findings {OPEN_BLOCKING_FOR_SESSION}"))
         .bind(session_id)
         .fetch_one(&self.pool)
         .await
         .with_context(|| format!("counting open blocking findings for {session_id}"))?;
         Ok(n)
+    }
+
+    /// The blocking findings, whatever became of them, whose one card is
+    /// withdrawn: the open ones among them stop no commit
+    /// ([`OPEN_BLOCKING_FOR_SESSION`]), while the same command stays refused.
+    pub async fn findings_that_stopped_a_card(&self, session_id: &str) -> Result<Vec<Finding>> {
+        let rows = sqlx::query_as::<_, Finding>(&format!(
+            "SELECT {FINDING_COLUMNS} FROM findings WHERE session_id = ? AND severity = 'blocking' AND gate_id IN ( \
+                 SELECT choice_id FROM session_tray t WHERE t.session_id = findings.session_id AND t.status = 'withdrawn') \
+             ORDER BY id ASC"
+        ))
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     /// All OPEN BLOCKING findings for a session, oldest-first — for the gate's
@@ -177,22 +196,28 @@ impl Storage {
         Ok(row)
     }
 
-    /// Most recent OPEN finding with this exact summary — the re-raise dedup
-    /// target for `eyes_flag`. None when no open finding matches.
+    /// Most recent OPEN finding with this exact summary about the same gate —
+    /// the re-raise dedup target for `eyes_flag`. None when no open finding
+    /// matches. One that names no gate matches one filed with "none" too, and
+    /// never one that names a card: that one stops commits only until its card
+    /// is withdrawn.
     pub async fn latest_open_finding_by_summary(
         &self,
         session_id: &str,
         summary: &str,
+        gate: Option<&str>,
     ) -> Result<Option<Finding>> {
         // F10: compared as it was stored — redacted (see `insert_finding_for_gate`).
         let summary = crate::policy::secret_scan::redact(summary);
         let row = sqlx::query_as::<_, Finding>(&format!(
             "SELECT {FINDING_COLUMNS} FROM findings \
-             WHERE session_id = ? AND summary = ? AND status = 'open' \
+             WHERE session_id = ?1 AND summary = ?2 AND status = 'open' \
+             AND (gate_id IS ?3 OR (?3 IS NULL AND gate_id = 'none')) \
              ORDER BY id DESC LIMIT 1"
         ))
         .bind(session_id)
         .bind(summary.as_ref())
+        .bind(gate)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
@@ -385,6 +410,55 @@ mod tests {
         assert_eq!(s.findings_for_session("s1").await.unwrap().len(), 2);
     }
 
+    /// A finding aimed at one card stops that card alone: once it is withdrawn
+    /// commits go on, and the finding stays open. In every other state of the
+    /// card, for another session's card, for none and for a row that is not
+    /// there it stops commits. The purge keeps what decides this.
+    #[tokio::test]
+    async fn a_finding_whose_one_card_is_withdrawn_stops_no_commit() {
+        let s = Storage::memory().await.unwrap();
+        seed(&s).await;
+        s.create_session("s2", "t", None).await.unwrap();
+        const GOES_ON: &str = "withdrawn";
+        let states = ["queued", "pending", "answered", "superseded", "auto_running", "auto_resolved", GOES_ON];
+        for state in states {
+            s.insert_tray_entry("s1", state, "hands", crate::storage::QuestionKind::Choice, "q?", None, None, None).await.unwrap();
+            sqlx::query("UPDATE session_tray SET status = ?1, asked_at = '2000-01-01T00:00:00Z' WHERE choice_id = ?1")
+                .bind(state).execute(s.pool()).await.unwrap();
+        }
+        s.insert_tray_entry("s2", "elsewhere", "hands", crate::storage::QuestionKind::Choice, "q?", None, None, None).await.unwrap();
+        s.withdraw_tray_entry("elsewhere").await.unwrap();
+        let gates = states.into_iter().chain(["elsewhere", "missing", "none"]);
+        for gate in gates {
+            s.insert_finding_for_gate("s1", &format!("f-{gate}"), "eyes", FindingSeverity::Blocking, gate, None, Some(gate)).await.unwrap();
+        }
+        s.insert_finding("s1", "f-no-gate", "eyes", FindingSeverity::Blocking, "no gate", None).await.unwrap();
+        s.insert_finding_for_gate("s1", "f-advice", "eyes", FindingSeverity::Advisory, "advice", None, Some(GOES_ON)).await.unwrap();
+
+        for round in ["at first", "after the purge"] {
+            let open = s.open_blocking_findings_for_session("s1").await.unwrap();
+            let open: Vec<&str> = open.iter().map(|f| f.finding_uid.as_str()).collect();
+            assert_eq!(
+                open,
+                ["f-queued", "f-pending", "f-answered", "f-superseded", "f-auto_running", "f-auto_resolved", "f-elsewhere",
+                 "f-missing", "f-none", "f-no-gate"],
+                "{round}"
+            );
+            assert_eq!(s.count_open_blocking_findings("s1").await.unwrap(), 10, "{round}: the count is the same rule");
+            let stopped = s.findings_that_stopped_a_card("s1").await.unwrap();
+            assert_eq!(stopped.iter().map(|f| f.finding_uid.as_str()).collect::<Vec<_>>(), ["f-withdrawn"], "{round}");
+            assert_eq!(s.get_finding("f-withdrawn").await.unwrap().unwrap().status, "open");
+            let gc = s.purge_resolved_tray(90).await.unwrap();
+            assert_eq!(gc.purged, 0, "{round}: a row an open finding names stays");
+            assert!(gc.left.contains(&GOES_ON.to_string()), "{round}: and is reported: {:?}", gc.left);
+        }
+
+        // Answered, the finding no longer keeps its card.
+        s.disposition_finding("s1", "f-withdrawn", FindingStatus::Fixed, Some("done"), "hands").await.unwrap();
+        s.purge_resolved_tray(90).await.unwrap();
+        assert!(s.get_tray_entry(GOES_ON).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn rebutted_clears_the_gate_too() {
         // §6 decision #2: a rebuttal (HANDS disagrees, with a reason) resolves the
@@ -415,19 +489,26 @@ mod tests {
             .unwrap();
         // An OPEN same-summary finding is the dedup target.
         let found = s
-            .latest_open_finding_by_summary("s1", "dup bug")
+            .latest_open_finding_by_summary("s1", "dup bug", None)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(found.finding_uid, "f1");
         assert_eq!(found.raise_count, 1);
         assert_eq!(found.reviewer_approved, 0);
+        // A later one about a card hides it from nobody, and is found by its
+        // own gate alone.
+        s.insert_finding_for_gate("s1", "f-card", "eyes", FindingSeverity::Blocking, "dup bug", None, Some("card")).await.unwrap();
+        for (gate, uid) in [(None, Some("f1")), (Some("card"), Some("f-card")), (Some("other"), None), (Some("none"), None)] {
+            let found = s.latest_open_finding_by_summary("s1", "dup bug", gate).await.unwrap();
+            assert_eq!(found.as_ref().map(|f| f.finding_uid.as_str()), uid, "{gate:?}");
+        }
         // A disposed finding is NOT a dedup target (a re-flag becomes a fresh one).
         s.disposition_finding("s1", "f1", FindingStatus::Fixed, Some("done"), "hands")
             .await
             .unwrap();
         assert!(s
-            .latest_open_finding_by_summary("s1", "dup bug")
+            .latest_open_finding_by_summary("s1", "dup bug", None)
             .await
             .unwrap()
             .is_none());
