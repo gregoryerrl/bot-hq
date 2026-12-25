@@ -2148,7 +2148,7 @@ fn card_extra(
     // whenever; the run waits for the window and refuses after it.
     if let Some(w) = window {
         out.push_str(&format!(
-            "\n\n⏱ Runs only between {} and {} UTC. Approve any time: before the window opens your \
+            "\n\n⏱ Starts only between {} and {} UTC; once started it may finish after the end. Approve any time: before the window opens your \
              Approve schedules the run for {}, unattended — a Cancel sits on the Tray tab until then; \
              after it closes the command is refused. Scheduled commands of one working folder run one \
              after another, so it can start later than that; commands of sessions with a worktree of \
@@ -6247,7 +6247,7 @@ mod tests {
         let gate = storage.pending_gate_ids("s1").await.unwrap().pop().unwrap();
         let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
         assert!(row.run_not_before.is_some() && row.run_not_after.is_some());
-        assert!(row.prompt.contains("⏱ Runs only between") && row.prompt.contains("a Cancel sits on the Tray tab"), "{}", row.prompt);
+        assert!(row.prompt.contains("⏱ Starts only between") && row.prompt.contains(" UTC; once started it may finish after the end. Approve any time") && row.prompt.contains("a Cancel sits on the Tray tab"), "{}", row.prompt);
         // Approved early: scheduled, not run.
         let outcome = bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
         let body = match outcome { crate::signaling::ResolveOutcome::DeliveredOutOfBand { body, .. } => body, other => panic!("{other:?}") };

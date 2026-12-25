@@ -1242,13 +1242,15 @@ pub(crate) fn extract(command: &str) -> Result<OutwardBodies, String> {
     // and every argument of a tool not known to be read-only. Shell wrappers
     // (`bash -c "…"`, `eval`) are skipped — their inner commands are analysed
     // on their own.
-    let mut written: Vec<String> = Vec::new();
+    // With the program an argument was given to: only of a redirection does
+    // bot-hq know that it writes (#175).
+    let mut written: Vec<(String, Option<&str>)> = Vec::new();
     for Cmd { tool, args, .. } in &commands {
         let mut i = 0;
         while i < args.len() {
             if args[i].op && args[i].text.starts_with('>') {
                 if let Some(target) = args.get(i + 1) {
-                    written.push(target.text.clone());
+                    written.push((target.text.clone(), None));
                 }
             }
             i += 1;
@@ -1263,19 +1265,27 @@ pub(crate) fn extract(command: &str) -> Result<OutwardBodies, String> {
         {
             continue;
         }
-        written.extend(args.iter().filter(|w| !w.op).map(|w| w.text.clone()));
+        written.extend(args.iter().filter(|w| !w.op).map(|w| (w.text.clone(), Some(tool.as_str()))));
     }
     // A body file this same command line writes (`cat > b.md <<EOF … && gh
     // … --body-file b.md`): the file on disk NOW is not what publishes.
     for file in &out.files {
         let name = basename(file);
-        let same = |w: &String| {
+        let same = |w: &str| {
             w == file || w == name || (!name.is_empty() && w.ends_with(&format!("/{name}")))
         };
-        if written.iter().any(same) {
+        let given: Vec<Option<&str>> = written.iter().filter(|(w, _)| same(w)).map(|(_, program)| *program).collect();
+        if given.contains(&None) {
             return Err(format!(
                 "the body file `{file}` is written by this same command, so what publishes is \
                  not what is on disk now — write the file in one call, then publish in another"
+            ));
+        }
+        if let Some(Some(program)) = given.first() {
+            return Err(format!(
+                "the same command gives the body file `{file}` to `{program}`, and bot-hq cannot tell \
+                 whether that writes it, so what publishes may not be what is on disk now — run \
+                 `{program}` in a call of its own, also when it only checks the file, then publish in another"
             ));
         }
     }
@@ -2965,8 +2975,19 @@ mod tests {
     fn a_body_file_written_by_the_same_command_refuses() {
         let cmd = "cat > /tmp/b.md <<'EOF'\nhello\nEOF\ngh issue comment 5 --body-file /tmp/b.md";
         assert!(refused(cmd).contains("written by this same command"));
-        assert!(refused("cp draft.md /tmp/b.md && gh issue comment 5 --body-file /tmp/b.md")
-            .contains("written by this same command"));
+        // #175: bot-hq knows of no program outside its list whether it writes a
+        // file it is given. The refusal stands and says that, and the way out.
+        for (first, program) in [("cp draft.md /tmp/b.md", "cp"), ("python3 check.py /tmp/b.md", "python3")] {
+            let why = refused(&format!("{first} && gh issue comment 5 --body-file /tmp/b.md"));
+            assert!(
+                why.contains(&format!(
+                    "gives the body file `/tmp/b.md` to `{program}`, and bot-hq cannot tell whether that writes it"
+                )),
+                "{why}"
+            );
+            assert!(why.contains(&format!("run `{program}` in a call of its own, also when it only checks the file")), "{why}");
+            assert!(!why.contains("is written by"), "{why}");
+        }
         // Reading an unrelated file in the same line is fine.
         assert_eq!(ok("cat other.md && gh issue comment 5 --body-file /tmp/b.md").files, vec!["/tmp/b.md"]);
     }
