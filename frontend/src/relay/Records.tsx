@@ -7,9 +7,10 @@ import type { ClFileContentView, ProjectView, SessionInfo, TaskView } from "../l
 import { sightWords } from "../lib/nativeTasks";
 import { LIBRARY_ROOT } from "./findModel";
 import { Fold } from "./Fold";
+import { InlineCode } from "./InlineCode";
 import { JournalView, useJournal } from "./Journal";
 import { taskGroups } from "./model";
-import { RelayMarkdown } from "./RelayMarkdown";
+import { NEWEST_CHARS, RelayMarkdown } from "./RelayMarkdown";
 import { HOSTED_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
 import { projectWords, readState, useNativeBoards, useSessionProjects } from "./useRelayData";
 import { When } from "./When";
@@ -24,63 +25,66 @@ const WHOLE_JOURNAL = { sinceAt: null };
 const sessionPath = relaySessionPath;
 const taskPath = (project: string, task: TaskView) => relayTaskPath(project, task.id);
 
-/** A focus.md scope and what bounds it, each piece as the file has it: a ⛔ line
- *  by itself, or the whole text under a "not this scope" heading. */
+/** A focus.md scope: what stands under its heading, as the file has it, and how
+ *  many ⛔ lines are among it. */
 export interface FocusScope {
   heading: string | null;
-  bounds: string[];
+  text: string;
+  bounds: number;
 }
 
+const DAY =
+  "(?:\\b20\\d\\d-\\d\\d(?:-\\d\\d)?\\b|\\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sept?(?:ember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\\.? \\d)";
 /** A heading with a day in it: an entry added on that day, which can replace
- *  what a scope says. */
-const DATED =
-  /\b20\d\d-\d\d(-\d\d)?\b|\b(Jan(uary)?|Feb(ruary)?|Mar(ch)?|Apr(il)?|May|June?|July?|Aug(ust)?|Sept?(ember)?|Oct(ober)?|Nov(ember)?|Dec(ember)?)\.? \d/;
-/** A heading that bounds the scope above it: what is under it is its bounds. */
+ *  what a scope says. The day a scope was opened on makes it no entry. */
+const DATED = new RegExp(DAY);
+const OPENED = new RegExp(`\\bopened (?:on )?${DAY}`, "gi");
+const isDated = (heading: string) => DATED.test(heading.replace(OPENED, ""));
+/** A heading that bounds the scope above it: it belongs to that scope. */
 const BOUNDARY = /^\W*⛔|\bnot (in )?this scope\b/i;
 
 /**
- * The scope headings (`## `) of a focus.md and what bounds each — its ⛔ lines,
- * and all of a "not this scope" section — verbatim and in the file's order: no
- * summary, nothing reworded. Bounds before the first scope stand under
+ * The scopes (`## `) of a focus.md, each with its whole text, verbatim and in
+ * the file's order: no summary, nothing reworded. A "not this scope" section
+ * is part of the scope above it. What stands before the first scope has
  * `heading: null`. Headings with a day in them, entries added to the file, are
  * kept apart (`dated`) in the same shape. Fenced text holds no heading.
  */
 export function focusOutline(content: string): { scopes: FocusScope[]; dated: FocusScope[] } {
   const scopes: FocusScope[] = [];
   const dated: FocusScope[] = [];
-  let inBounds = false;
   let fenced = false;
-  // The lines under a "not this scope" heading, read so far.
-  let under: string[] = [];
-  let last: FocusScope | null = null;
-  const open = (into: FocusScope[], heading: string | null) => {
-    last = { heading, bounds: [] };
-    into.push(last);
-    return last;
-  };
-  const bound = (text: string) => (last ?? open(scopes, null)).bounds.push(text);
-  // Kept with their blank lines, on which their Markdown depends.
-  const endSection = () => {
-    const text = under.join("\n").replace(/^(\s*\n)+|\s+$/g, "");
-    if (text) bound(text);
-    under = [];
+  let heading: string | null = null;
+  let lines: string[] = [];
+  let bounds = 0;
+  const close = () => {
+    // Its blank lines stay: its Markdown depends on them.
+    const text = lines.join("\n").replace(/^(\s*\n)+|\s+$/g, "");
+    if (heading !== null || text) (heading !== null && isDated(heading) ? dated : scopes).push({ heading, text, bounds });
+    lines = [];
+    bounds = 0;
   };
   for (const line of content.split("\n")) {
     if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
-    if (!fenced && line.startsWith("## ")) {
-      endSection();
-      const heading = line.slice(3).trim();
-      inBounds = BOUNDARY.test(heading);
-      if (inBounds) bound(heading);
-      else open(DATED.test(heading) ? dated : scopes, heading);
-    } else if (inBounds) {
-      under.push(line);
-    } else if (line.includes("⛔")) {
-      bound(line);
+    const head = !fenced && line.startsWith("## ") ? line.slice(3).trim() : null;
+    if (head !== null && !BOUNDARY.test(head)) {
+      close();
+      heading = head;
+      continue;
     }
+    if (head !== null || line.includes("⛔")) bounds++;
+    lines.push(line);
   }
-  endSection();
+  close();
   return { scopes, dated };
+}
+
+/** The beginning of a scope's text, cut once it is longer than what is drawn of
+ *  any document: at a paragraph, else a line, if one ends in its second half. */
+export function firstPart(text: string, max = NEWEST_CHARS): { text: string; cut: boolean } {
+  if (text.length <= max) return { text, cut: false };
+  const at = [text.lastIndexOf("\n\n", max), text.lastIndexOf("\n", max)].find((i) => i > max / 2) ?? max;
+  return { text: text.slice(0, at), cut: true };
 }
 
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -174,7 +178,7 @@ function Projects() {
   return (
     <>
       <p className="rl-note">
-        Each project's open scopes and their ⛔ lines, as its focus.md has them. The whole file is in the{" "}
+        Each project's open scopes, as its focus.md has them; ⛔ marks what is not part of one. The whole file is in the{" "}
         <Link to={`${HOSTED_BASE}/cl`}>Context Library</Link>.
       </p>
       {list.map((p, i) => {
@@ -207,18 +211,18 @@ function Projects() {
 function Focus({ file, outline: { scopes, dated } }: { file: ClFileContentView; outline: ReturnType<typeof focusOutline> }) {
   const [all, setAll] = useState(false);
   // An entry is added at the file's end: the last one first.
-  const newest = [...dated].reverse();
+  const newest = keyed(dated).reverse();
   const hidden = all ? 0 : Math.max(0, newest.length - DATED_SHOWN);
   return (
     <>
       {file.truncated && (
         <p className="rl-note">The file is larger than the read's 1 MB: only its first 1 MB is outlined here.</p>
       )}
-      {scopes.length === 0 && <p className="rl-empty">Its focus.md holds no scope heading.</p>}
+      {!scopes.some((s) => s.heading !== null) && <p className="rl-empty">Its focus.md holds no scope heading.</p>}
       {scopes.length > 0 && newest.length > 0 && (
         <p className="rl-note">{datedCount(newest.length)} below can replace what is said here.</p>
       )}
-      <Scopes of={scopes} />
+      <Scopes of={keyed(scopes)} />
       {newest.length > 0 && (
         <>
           <p className="rl-note">
@@ -236,20 +240,49 @@ function Focus({ file, outline: { scopes, dated } }: { file: ClFileContentView; 
   );
 }
 
-function Scopes({ of }: { of: FocusScope[] }) {
+/** Scopes in the file's order, each with a key that stays its own when the file
+ *  is written again and others come or go: its heading, counted among equals. */
+function keyed(scopes: FocusScope[]): (FocusScope & { key: string })[] {
+  const seen = new Map<string | null, number>();
+  return scopes.map((s) => {
+    const nth = (seen.get(s.heading) ?? 0) + 1;
+    seen.set(s.heading, nth);
+    return { ...s, key: `${nth} ${s.heading}` };
+  });
+}
+
+/** One row for each scope, which opens to all the file says under it. */
+function Scopes({ of }: { of: ReturnType<typeof keyed> }) {
   return (
-    <ul className="rl-scopes">
-      {of.map((s, i) => (
-        <li key={i}>
-          {s.heading !== null && <b>{s.heading}</b>}
-          {s.bounds.map((text, j) => (
-            // A line taken from inside a list or a paragraph keeps its indent,
-            // which alone would read as code.
-            <RelayMarkdown key={j} text={text.trimStart()} />
-          ))}
-        </li>
-      ))}
+    <ul>
+      {of.map((s) => {
+        const name = s.heading ?? "Before the first scope";
+        return (
+          <li key={s.key}>
+            <Fold name={<InlineCode text={name} />} holds={s.bounds > 0 ? count(s.bounds, "⛔ line") : ""} label={name}>
+              <ScopeText text={s.text} />
+            </Fold>
+          </li>
+        );
+      })}
     </ul>
+  );
+}
+
+/** A scope's text; of a very long one its beginning, and the rest when asked. */
+function ScopeText({ text }: { text: string }) {
+  const [whole, setWhole] = useState(false);
+  if (!text) return <p className="rl-note">Nothing stands under this heading.</p>;
+  const part = whole ? { text, cut: false } : firstPart(text);
+  return (
+    <>
+      <RelayMarkdown text={part.text} />
+      {part.cut && (
+        <button type="button" className="rl-soft" onClick={() => setWhole(true)}>
+          Show the rest of it
+        </button>
+      )}
+    </>
   );
 }
 

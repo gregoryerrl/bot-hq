@@ -4,8 +4,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
-import { CLOSED_STEP, DATED_SHOWN, focusOutline } from "./Records";
+import { CLOSED_STEP, DATED_SHOWN, firstPart, focusOutline } from "./Records";
 import RelayApp from "./RelayApp";
+import { NEWEST_CHARS } from "./RelayMarkdown";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -21,7 +22,7 @@ const FOCUS = [
   "",
   "Intro text.",
   "## Build the parser",
-  "Some truths, not shown.",
+  "Some measured truths.",
   "**⛔ Not this scope.** No schema change; nothing in client projects.",
   "## Watch the month end",
   "Nothing bounded here.",
@@ -119,21 +120,36 @@ function renderRecords() {
 const main = () => within(screen.getByRole("main"));
 
 describe("focusOutline", () => {
-  it("keeps the scope headings and the ⛔ lines verbatim, nothing else", () => {
+  it("gives each scope its whole text, verbatim, and counts its ⛔ lines", () => {
     expect(focusOutline(FOCUS)).toEqual({
       scopes: [
-        { heading: "Build the parser", bounds: ["**⛔ Not this scope.** No schema change; nothing in client projects."] },
-        { heading: "Watch the month end", bounds: [] },
+        { heading: null, text: "# FOCUS — alpha\n\nIntro text.", bounds: 0 },
+        {
+          heading: "Build the parser",
+          text: "Some measured truths.\n**⛔ Not this scope.** No schema change; nothing in client projects.",
+          bounds: 1,
+        },
+        { heading: "Watch the month end", text: "Nothing bounded here.", bounds: 0 },
       ],
       dated: [],
     });
-    expect(focusOutline("⛔ before any scope\n## A").scopes).toEqual([
-      { heading: null, bounds: ["⛔ before any scope"] },
-      { heading: "A", bounds: [] },
-    ]);
+    expect(focusOutline("\n## A\n\n    indented\n\n").scopes).toEqual([{ heading: "A", text: "    indented", bounds: 0 }]);
+    expect(focusOutline("").scopes).toEqual([]);
   });
 
-  it("keeps dated entries apart, each with its own bounds, and reads no heading inside a fence", () => {
+  it("takes the day a scope was opened on for no entry's date", () => {
+    const headings = [
+      "The parser (opened 2026-12-03, by the user)",
+      "The printer (opened on December 4)",
+      "The parser (opened 2026-12-03): done December 9",
+      "The lexer, reopened 2026-12-05",
+    ];
+    const { scopes, dated } = focusOutline(headings.map((h) => `## ${h}`).join("\n"));
+    expect(scopes.map((s) => s.heading)).toEqual(headings.slice(0, 2));
+    expect(dated.map((s) => s.heading)).toEqual(headings.slice(2));
+  });
+
+  it("keeps dated entries apart, each with its own text, and reads no heading inside a fence", () => {
     const file = [
       "## Build the parser",
       "```",
@@ -146,12 +162,12 @@ describe("focusOutline", () => {
     ].join("\n");
     expect(focusOutline(file)).toEqual({
       scopes: [
-        { heading: "Build the parser", bounds: [] },
-        { heading: "Marching orders 7", bounds: [] },
+        { heading: "Build the parser", text: "```\n## not a heading\n```", bounds: 0 },
+        { heading: "Marching orders 7", text: "", bounds: 0 },
       ],
       dated: [
-        { heading: "Slice 1 done (2026-12-03)", bounds: ["⛔ said on that day"] },
-        { heading: "Update, December 4: tests", bounds: [] },
+        { heading: "Slice 1 done (2026-12-03)", text: "⛔ said on that day", bounds: 1 },
+        { heading: "Update, December 4: tests", text: "", bounds: 0 },
       ],
     });
   });
@@ -159,14 +175,24 @@ describe("focusOutline", () => {
   it("puts a 'not this scope' section under the scope it bounds, with all it says", () => {
     const file = "## Build the parser\n## ⛔ Not this scope\n\n- the lexer\n- the printer\n## Next\nplain";
     expect(focusOutline(file).scopes).toEqual([
-      { heading: "Build the parser", bounds: ["⛔ Not this scope", "- the lexer\n- the printer"] },
-      { heading: "Next", bounds: [] },
+      { heading: "Build the parser", text: "## ⛔ Not this scope\n\n- the lexer\n- the printer", bounds: 1 },
+      { heading: "Next", text: "plain", bounds: 0 },
     ]);
   });
 });
 
+describe("firstPart", () => {
+  it("cuts a long text at a paragraph or a line in its second half, else where it must", () => {
+    expect(firstPart("short", 10)).toEqual({ text: "short", cut: false });
+    expect(firstPart("aaaaaa\n\nbbbb", 10)).toEqual({ text: "aaaaaa", cut: true });
+    expect(firstPart("aaaaaaa\nbbbb", 10)).toEqual({ text: "aaaaaaa", cut: true });
+    expect(firstPart("a\n\nbbbbbbbbbbbb", 10)).toEqual({ text: "a\n\nbbbbbbb", cut: true });
+  });
+});
+
 describe("Records", () => {
-  it("shows a project collapsed to its count, its scopes and ⛔ lines, their Markdown drawn, once opened", async () => {
+  it("opens a project to a row for each scope, and a scope to its whole text", async () => {
+    focusOfAlpha = FOCUS.replace("## Watch the month end", "## Watch `month-end`");
     renderRecords();
     const alpha = within(await main().findByRole("region", { name: "Project alpha" }));
     expect(alpha.queryByText("Build the parser")).toBeNull();
@@ -174,10 +200,19 @@ describe("Records", () => {
     expect(head).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(head);
     expect(head).toHaveAttribute("aria-expanded", "true");
-    expect(alpha.getByText("Build the parser")).toBeInTheDocument();
+    const scope = alpha.getByRole("button", { name: "Build the parser 1 ⛔ line" });
+    expect(alpha.queryByText("⛔ Not this scope.")).toBeNull();
+    fireEvent.click(scope);
     expect(alpha.getByText("⛔ Not this scope.").tagName).toBe("STRONG");
-    expect(alpha.getByText(/No schema change; nothing in client projects\.$/)).toBeInTheDocument();
-    expect(alpha.queryByText("Some truths, not shown.")).not.toBeInTheDocument();
+    expect(alpha.getByText(/No schema change; nothing in client projects\.$/)).toHaveTextContent("Some measured truths.");
+    // Only the one he opened; a name between backticks is drawn as code.
+    expect(alpha.queryByText("Nothing bounded here.")).toBeNull();
+    // (By its text: jsdom puts spaces around a span when it makes a name.)
+    const named = alpha.getByRole("button", { name: /^Watch/ });
+    expect(named).toHaveTextContent(/^Watch month-end$/);
+    expect(named.querySelector("code")).toHaveTextContent(/^month-end$/);
+    fireEvent.click(alpha.getByRole("button", { name: "Before the first scope" }));
+    expect(alpha.getByText("Intro text.")).toBeInTheDocument();
     // No file is one line for all such projects; a failed read is its own alert.
     expect(await main().findByText("No focus.md, so no open scope on record: beta.")).toBeInTheDocument();
     expect(await main().findByRole("alert", {}, { timeout: 4000 })).toHaveTextContent("Could not read the focus.md of gamma");
@@ -191,11 +226,52 @@ describe("Records", () => {
     fireEvent.click(alpha.getByRole("button", { name: `alpha 2 scopes · ${DATED_SHOWN + 2} dated entries` }));
     expect(alpha.getByText(`${DATED_SHOWN + 2} dated entries below can replace what is said here.`)).toBeInTheDocument();
     const rows = () => alpha.getAllByRole("listitem").map((r) => r.textContent);
-    expect(rows().slice(1, 4)).toEqual(["Watch the month end", "Entry 11 (2026-12-21)⛔ bound 11", "Entry 10 (2026-12-20)⛔ bound 10"]);
-    expect(rows()).toHaveLength(2 + DATED_SHOWN);
+    // Its introduction, its two scopes, then the entries.
+    expect(rows().slice(2, 5)).toEqual([
+      "Watch the month end ",
+      "Entry 11 (2026-12-21) 1 ⛔ line",
+      "Entry 10 (2026-12-20) 1 ⛔ line",
+    ]);
+    expect(rows()).toHaveLength(3 + DATED_SHOWN);
     fireEvent.click(alpha.getByRole("button", { name: "2 earlier" }));
-    expect(rows().at(-1)).toBe("Entry 0 (2026-12-10)⛔ bound 0");
+    expect(rows().at(-1)).toBe("Entry 0 (2026-12-10) 1 ⛔ line");
     expect(alpha.queryByRole("button", { name: /earlier/ })).toBeNull();
+  });
+
+  // Drivers append to the file all day, and two entries may share a heading.
+  it("keeps the entry he has open when the file gains another", async () => {
+    let changed = (_: unknown) => {};
+    vi.mocked(listen).mockImplementation(async (name, cb) => {
+      if (name === "cl:changed") changed = (payload) => cb({ event: name, id: 0, payload } as never);
+      return () => {};
+    });
+    const entry = (text: string) => `\n## Entry (2026-12-10)\n${text}`;
+    focusOfAlpha = FOCUS + entry("the first") + entry("the second");
+    renderRecords();
+    const alpha = within(await main().findByRole("region", { name: "Project alpha" }));
+    fireEvent.click(alpha.getByRole("button", { name: "alpha 2 scopes · 2 dated entries" }));
+    fireEvent.click(alpha.getAllByRole("button", { name: "Entry (2026-12-10)" })[0]!);
+    expect(alpha.getByText("the second")).toBeInTheDocument();
+    focusOfAlpha += entry("the third");
+    changed({ project: "alpha" });
+    expect(await alpha.findByRole("button", { name: "alpha 2 scopes · 3 dated entries" })).toBeInTheDocument();
+    expect(alpha.getByText("the second")).toBeInTheDocument();
+    expect(alpha.queryByText("the third")).toBeNull();
+    expect(alpha.getAllByRole("button", { name: "Entry (2026-12-10)" }).map((b) => b.getAttribute("aria-expanded"))).toEqual(
+      ["false", "true", "false"],
+    );
+  });
+
+  it("draws the beginning of a very long scope, and the rest of it when asked", async () => {
+    focusOfAlpha = `# FOCUS\n## Long\n${"word ".repeat(NEWEST_CHARS / 5)}\n\nIts last line.`;
+    renderRecords();
+    const alpha = within(await main().findByRole("region", { name: "Project alpha" }));
+    fireEvent.click(alpha.getByRole("button", { name: "alpha 1 scope" }));
+    fireEvent.click(alpha.getByRole("button", { name: "Long" }));
+    expect(alpha.queryByText("Its last line.")).toBeNull();
+    fireEvent.click(alpha.getByRole("button", { name: "Show the rest of it" }));
+    expect(alpha.getByText("Its last line.")).toBeInTheDocument();
+    expect(alpha.queryByRole("button", { name: "Show the rest of it" })).toBeNull();
   });
 
   it("lists closed sessions with the archived marked, a step at a time", async () => {

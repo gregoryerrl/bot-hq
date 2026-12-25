@@ -29,6 +29,8 @@ and in `docs/rebuild-archive/`.
 
 **A long command breaks between its words.** In a card's command, a chat or a document, `--repo` or `!=` could stand half on one line and half on the next. A line of code now goes on at a space or after a mark such as `/` or `,`, and only a piece longer than the whole line is broken inside. The command stands there whole, and what you copy is the command as it was. In both interfaces.
 
+**Relay: Records lists a project's scopes, and each opens to its whole text.** An opened project showed its ⛔ lines, and one of them could fill the page. It is a list now: the scope's heading and how many ⛔ lines it has. A click on one shows what the project's focus file says of it, word for word; a very long one shows its beginning, and a button shows the rest. A scope that says when it was opened no longer stands among the dated entries.
+
 **Relay: a Driver's Chat keeps what was said while it works.** The Chat read the session's newest 200 rows, and every tool call is a row: after half an hour of a Driver's work your words and its answers were gone, and the pane said "Nothing said between you and this Driver yet." It reads the Driver's own last 200 lines now, its halts among them, however many tool calls stand between. Your own words are never left out because the Driver's lines start later; where they do, one line says so. The sentence stands only where really nothing was said.
 
 **Relay: a station's line is the Driver's own.** It showed the session's last message, so your answer to a card stood there as if the Driver had said it. It shows the Driver's last words now, a halt's reason included, and when it said them.
