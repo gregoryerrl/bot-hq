@@ -435,7 +435,7 @@ mod tests {
         assert!(!copy.exists());
         // Taken while the live database is still open, its WAL included.
         let saved = backup_classic(&local, &copy, installed).await.unwrap();
-        drop(storage);
+        storage.pool().close().await;
         assert_eq!(saved.sha256, file_hash(&copy).unwrap());
         assert_eq!(saved.bytes, copy.metadata().unwrap().len());
         assert!(saved.source_bytes >= local.join("bot-hq.db").metadata().unwrap().len());
