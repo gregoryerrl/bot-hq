@@ -1106,7 +1106,7 @@ hosted, unchanged, under `/relay/classic`.
 | `frontend/src/relay/Pixels.tsx` | draws that data: `Valley`, `Sprite`, and the design's line `Icon` set | S |
 | `frontend/src/relay/TopBar.tsx` | the top bar: name, Relay's pages (Desk, Queue, Agents, Day, Records), the classic pages it hosts in Relay's skin (Sessions, Planner, Library, Plugins), "+ Session" (`RelayApp` draws the Dashboard's own dialog over the page, `dialogOnly`), the motion switch, the keyboard map, Relay's Settings (`RelaySettings.tsx`) | S |
 | `frontend/src/relay/BackLink.tsx` | the way back from a session or a task to the top bar's page it was opened from (`originOf`; `RelayApp` keeps the last one in `OriginContext`) | S |
-| `frontend/src/relay/keys.ts` | the keyboard map as a pure function: H, Q, G (Agents), D (Day), R (Records), J/K, `?`, Esc; nothing in a field, with a modifier, or on a hosted classic page (which keeps its own keys); A/X/1–9 are never here — they are the focused Queue card's | S |
+| `frontend/src/relay/keys.ts` | the keyboard map as a pure function: H, Q, G (Agents), D (Day), R (Records), `/` (Find in record), J/K, `?`, Esc; nothing in a field, with a modifier, or on a hosted classic page (which keeps its own keys); A/X/1–9 are never here — they are the focused Queue card's | S |
 | `frontend/src/relay/KeyHelp.tsx` | the keyboard map's dialog (`?`) | S |
 | `frontend/src/relay/Vista.tsx` | the landscape over the Desk: what waits on the user, each kind counted and named (`waitingWords`: cards, halted sessions, tasks that ask, documents) | S |
 | `frontend/src/relay/model.ts` | the Desk as a pure function of the reads: `parseRef` (`#n`, `PR n`, `pull request n`), a session's and a task's move (yours / watching / parked; a session's from `lib/standing.ts`; a task whose session is asleep, retired or gone is parked, never watched) with its reason (a halt alone: the first line of what it says), `workItems` (one per project + number, or per member without one; folded user's-move-first), `taskGroups` (tasks by status, those started with nothing running apart) | M |
@@ -1145,6 +1145,12 @@ hosted, unchanged, under `/relay/classic`.
 | `frontend/src/relay/Records.tsx` | the Records page, with a button to each part: `focusOutline` (a focus.md's scope headings, its ⛔ lines and "not this scope" sections word for word, drawn as Markdown; headings with a date apart under them, the last of the file first, ten before "N earlier") over `cl_read_file`, one collapsed row per project (those without the file on one line, a failed read named), `list_closed_sessions` 50 at a time, every planner task archived included under its collapsed project, the whole journal | S |
 | `frontend/src/relay/Fold.tsx` | one row that opens (a project on Records, finished tasks on Agents); what it holds is drawn only once open, so J and K skip it | S |
 | `frontend/src/relay/RelayMarkdown.tsx` | the radio's Markdown (chat lines, the log, handoffs): the classic renderer under `rl-skin`; `newestPart`: the end of a long document, cut at a paragraph | S |
+| `frontend/src/relay/Find.tsx` | Find in record's dialog, over the page (`/`, or the button on Records): the field, the filters, the hits, the way to a hit's source; takes changes from a hand only | M |
+| `frontend/src/relay/useFind.ts` | a question's life: asked 200 ms after the last key, answers that are not the newest dropped, hits read by pages, asked again while the index is not open; kept in memory while the shell runs, and nowhere else | S |
+| `frontend/src/relay/findModel.ts` | the same without the window: filters to a `FindQuestion`, a text cut at its matches, the words for counts, states, cards and who said it, the paths of a source | S |
+| `frontend/src/relay/FindReader.tsx` | one hit whole, its matches marked and stepped through; a document's part or all of it; `Marked`, `SourceLine` (the list draws with them too) | S |
+| `frontend/src/relay/byHand.ts` | whether a hand made an event: the one check that keeps the window tools from asking Find in record; nothing turns it off, tests mock the module | S |
+| `frontend/src/relay/find.css` | the dialog's look, in `relay.css`'s palette and under its rules (`relayCss.test.ts`) | S |
 | `frontend/src/lib/plainLine.ts` | a text's first line that says something, without Markdown's marks (`plainLine`: the Desk's reasons, the stations' lines, a session tile's Quickview), and a FOR YOU document's preview (`docPreview`: ended at a whole word where the backend cut it) | S |
 | `frontend/src/relay/pauseWords.ts` | a paused session's reason on the Desk: who paused it (the user, or the Driver by its title) and since when, or "paused" where no Pause is recorded | S |
 | `frontend/src/relay/tickerFeed.ts` | the ticker's in-memory store: the followed backend events (`TICKER_EVENTS`) since Relay opened, the last 200 kept; `messageFeed` (the chats' new text rows, one line at most every three seconds) | S |
@@ -1162,7 +1168,7 @@ the Desk without a reload.
 **Gotchas → pointers.** Relay keeps its palette in its own stylesheet; the
 frontend sweeps (`colorTokens`, `typeScale`, `buttonLook`, `overflow`) run over
 its `.ts/.tsx` like every other file, and Relay draws with `rl-` classes, not
-Tailwind utilities. `vite.config.ts` lets `relay.css` through to vitest (like
+Tailwind utilities. `vite.config.ts` lets Relay's `.css` files through to vitest (like
 `index.css`) so its test reads the real file. No two files here may differ only
 in case (`Ticker.tsx` beside a `ticker.ts` resolved to the wrong one on macOS;
 `relayRoutes.test.tsx` checks the folder).

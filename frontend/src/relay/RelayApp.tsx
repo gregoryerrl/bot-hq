@@ -5,6 +5,7 @@ import { HostedInRelay } from "../hooks/useHostedInRelay";
 import { cn } from "../lib/cn";
 import { DESK, OriginContext, originOf } from "./BackLink";
 import { Desk } from "./Desk";
+import { Find } from "./Find";
 import { KeyHelp } from "./KeyHelp";
 import { keyAction, step } from "./keys";
 import { Queue } from "./Queue";
@@ -47,6 +48,10 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   // "+ Session": the New session dialog, over the page he is on.
   const [creating, setCreating] = useState(false);
   const closeCreating = useCallback(() => setCreating(false), []);
+  // Find in record, over the page he is on.
+  const [finding, setFinding] = useState(false);
+  const openFind = useCallback(() => setFinding(true), []);
+  const closeFind = useCallback(() => setFinding(false), []);
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
   const hosted = pathname.startsWith(HOSTED_BASE);
@@ -77,7 +82,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       // An open dialog keeps its keys, as a hosted page does.
-      const action = keyAction(e, hosted || creating);
+      const action = keyAction(e, hosted || creating || finding);
       if (!action) return;
       if (action === "escape") {
         if (help) {
@@ -92,7 +97,10 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
       else if (action === "agents") navigate(`${RELAY_BASE}/agents`);
       else if (action === "day") navigate(`${RELAY_BASE}/day`);
       else if (action === "records") navigate(`${RELAY_BASE}/records`);
-      else if (action === "help") setHelp((h) => !h);
+      else if (action === "find") {
+        setHelp(false);
+        openFind();
+      } else if (action === "help") setHelp((h) => !h);
       else {
         const items = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")];
         const now = document.activeElement;
@@ -102,13 +110,13 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [hosted, help, creating, navigate]);
+  }, [hosted, help, creating, finding, openFind, navigate]);
   const page = useRoutes([
     { index: true, element: <Desk /> },
     { path: "queue", element: <Queue /> },
     { path: "agents", element: <Agents /> },
     { path: "day", element: <Day /> },
-    { path: "records", element: <Records /> },
+    { path: "records", element: <Records onFind={openFind} /> },
     { path: "sessions/:sessionId", element: <SessionPage /> },
     { path: "tasks/:project/:task", element: <RelayTask /> },
     { path: "settings", element: <RelaySettings /> },
@@ -148,6 +156,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
           />
         </div>
       )}
+      <Find open={finding} onClose={closeFind} />
       {help && <KeyHelp onClose={() => setHelp(false)} />}
     </div>
   );

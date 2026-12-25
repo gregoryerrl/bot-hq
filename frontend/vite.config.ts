@@ -33,7 +33,7 @@ export default defineConfig({
     // Vitest replaces CSS imports with empty strings unless told otherwise;
     // `lib/fonts.test.ts` reads the real `index.css` (raw) to check every
     // `@font-face` source against `public/`, so that one file is let through;
-    // `relay/relayCss.test.ts` reads Relay's stylesheet the same way.
-    css: { include: [/src\/index\.css/, /src\/relay\/relay\.css/] },
+    // `relay/relayCss.test.ts` reads Relay's stylesheets the same way.
+    css: { include: [/src\/index\.css/, /src\/relay\/\w+\.css/] },
   },
 });

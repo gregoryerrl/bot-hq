@@ -1,0 +1,64 @@
+/*
+ * Find in record: a list and a reader over the page. Its colours are the
+ * palette of `relay.css`; `relayCss.test.ts` holds this sheet to the same rules.
+ */
+.relay .rl-findveil { position: fixed; inset: 0; z-index: 40; background: var(--scrim); }
+.relay .rl-find {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+  z-index: 50;
+  width: min(1120px, 94vw);
+  height: min(760px, 88vh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line2);
+  border-radius: 12px;
+  background: var(--bg2);
+  color: var(--text);
+  box-shadow: 0 25px 95px var(--deep-shadow);
+}
+.relay .rl-find > header,
+.relay .rl-find > footer,
+.relay .rl-findfilters { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.relay .rl-find > header { flex-wrap: nowrap; }
+.relay .rl-find > header input { flex: 1; min-width: 0; padding: 6px; border: 0; background: none; color: var(--text); font-size: 16px; }
+.relay .rl-find > header input::placeholder { color: var(--dim); }
+.relay .rl-find > footer { justify-content: space-between; border: 0; border-top: 1px solid var(--line); background: var(--surf); color: var(--mute); font-size: 12px; }
+.relay .rl-find .rl-soft { padding: 5px 10px; font-size: 12px; }
+.relay .rl-find kbd { font: 11.5px var(--mono); padding: 1px 5px; border-radius: 5px; border: 1px solid var(--line2); }
+.relay .rl-findfilters { background: var(--surf); color: var(--mute); font-size: 12px; }
+.relay .rl-findfilters select,
+.relay .rl-findfilters input { max-width: 180px; padding: 3px 6px; border: 1px solid var(--line2); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 12px; }
+.relay .rl-findfilters button { max-width: 260px; white-space: normal; overflow-wrap: anywhere; }
+.relay .rl-findcount { margin-left: auto; font-variant-numeric: tabular-nums; }
+.relay .rl-findline { margin: 0; padding: 7px 16px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--warn); }
+.relay .rl-findline.rl-alert { color: var(--bad); }
+.relay .rl-findbox { flex: 1; min-height: 0; }
+.relay .rl-findempty { max-width: 620px; margin: 0; padding: 26px 24px; color: var(--mute); font-size: 13px; line-height: 1.6; }
+.relay .rl-findgrid { height: 100%; display: grid; grid-template-columns: 36% minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.relay .rl-findlist { overflow-y: auto; overflow-x: hidden; padding: 6px; border-right: 1px solid var(--line); background: var(--bg); }
+.relay .rl-findlist > ul { list-style: none; margin: 0; padding: 0; }
+.relay .rl-findlist > ul button { display: block; width: 100%; padding: 9px 10px; border: 1px solid var(--clear); border-radius: 6px; background: none; color: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.relay .rl-findlist > ul button:hover { background: var(--surf); }
+.relay .rl-findlist > ul button[aria-current="true"] { background: var(--surf2); border-color: var(--line2); box-shadow: inset 3px 0 var(--owner); }
+.relay .rl-find small { display: block; margin-bottom: 4px; color: var(--mute); font: 11.5px var(--mono); }
+.relay .rl-find small b { color: var(--driver); font-weight: 500; }
+.relay .rl-findtitle { display: block; font-size: 12px; font-weight: 600; color: var(--ink); }
+.relay .rl-findsnippet { display: block; margin-top: 3px; font-size: 12.5px; line-height: 1.5; color: var(--mute); }
+.relay .rl-findreader { overflow-y: auto; overflow-x: hidden; padding: 0 24px 24px; overflow-wrap: anywhere; }
+.relay .rl-findsource { position: sticky; top: 0; z-index: 1; margin: 0 -24px 14px; padding: 16px 24px 10px; border-bottom: 1px solid var(--line); background: var(--bg2); }
+.relay .rl-findsource h3 { margin: 0; font-size: 17px; font-weight: 700; color: var(--ink); }
+.relay .rl-findsource .rl-achip { margin-left: 8px; vertical-align: middle; }
+.relay .rl-findsource .rl-note { margin: 5px 0 0; }
+.relay .rl-findtools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 9px; }
+.relay .rl-findsteps { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; color: var(--mute); font-size: 12px; font-variant-numeric: tabular-nums; }
+.relay .rl-findbody [data-section] > h4 { margin: 12px 0 4px; color: var(--mute); font: 700 11.5px var(--mono); }
+/* A match that is scrolled to stands clear of the header over the text. */
+.relay .rl-findbody mark { scroll-margin-block: 150px 24px; }
+.relay .rl-findtext { display: block; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; line-height: 1.6; }
+.relay code.rl-findtext { font: 12px/1.6 var(--mono); font-variant-ligatures: none; color: var(--code); }
+.relay .rl-find mark { border-radius: 2px; background: var(--owner-dim); color: var(--warn); }
+.relay .rl-find mark[data-current] { background: var(--focus); color: var(--inverse); }

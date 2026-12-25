@@ -98,10 +98,11 @@ const isNotFound = (e: unknown) => typeof e === "object" && e !== null && (e as 
 /**
  * Records: the projects with their open scopes as focus.md states them, the
  * closed and archived sessions, every planner task, and the whole journal from
- * its newest row, with a button to each part. Projects are drawn collapsed.
+ * its newest row, with a button to each part and one to Find in record.
+ * Projects are drawn collapsed.
  * Each record opens on its own page; nothing is excerpted into a summary.
  */
-export function Records() {
+export function Records({ onFind }: { onFind?: () => void }) {
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title || undefined;
   const journal = useJournal(WHOLE_JOURNAL);
@@ -131,6 +132,11 @@ export function Records() {
             </button>
           ))}
         </nav>
+        {onFind && (
+          <button type="button" className="rl-soft" onClick={onFind}>
+            Find in record <kbd>/</kbd>
+          </button>
+        )}
       </header>
       {parts.map(([id, title, body]) => (
         <section key={id} aria-labelledby={id}>

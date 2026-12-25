@@ -10,9 +10,13 @@ import { describe, expect, it } from "vitest";
 import { cssRules, selectorsOf, stripCssComments } from "./relayCss";
 import { spriteShapes, valleyShapes, projectTone, SPRITE_SHELLS, PROJECT_TONES, type Shape } from "./pixelArt";
 
-const CSS = Object.values(
-  import.meta.glob("./relay.css", { query: "?raw", import: "default", eager: true }) as Record<string, string>,
-)[0];
+const SHEETS = import.meta.glob("./*.css", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
+// `relay.css` first: its first rule is the palette. The other sheets of the
+// folder are held to the same rules.
+const CSS = Object.keys(SHEETS)
+  .sort((a, b) => Number(b === "./relay.css") - Number(a === "./relay.css"))
+  .map((name) => SHEETS[name])
+  .join("\n");
 
 describe("relay.css", () => {
   const css = stripCssComments(CSS ?? "");
@@ -21,6 +25,9 @@ describe("relay.css", () => {
   it("is found and parsed", () => {
     expect(css.length).toBeGreaterThan(1000);
     expect(rules.length).toBeGreaterThan(30);
+    expect(Object.keys(SHEETS).sort()).toEqual(["./find.css", "./relay.css"]);
+    // Vitest reads a sheet it is not told about (`vite.config.ts`) as empty.
+    for (const sheet of Object.values(SHEETS)) expect(sheet.length).toBeGreaterThan(1000);
   });
 
   it("scopes every rule under .relay", () => {

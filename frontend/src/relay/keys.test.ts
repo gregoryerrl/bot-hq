@@ -21,6 +21,7 @@ describe("the keyboard map", () => {
     expect(keyAction(ev("D", { shiftKey: true }), false)).toBe("day");
     expect(keyAction(ev("j"), false)).toBe("next");
     expect(keyAction(ev("k"), false)).toBe("prev");
+    expect(keyAction(ev("/"), false)).toBe("find");
     expect(keyAction(ev("?", { shiftKey: true }), false)).toBe("help");
     expect(keyAction(ev("Escape"), false)).toBe("escape");
     expect(keyAction(ev("z"), false)).toBeNull();
