@@ -144,6 +144,11 @@ export function QueueCard({
       ...(card.notes ?? []).map((n) => `${n.at}${n.outdated}`),
     ].join(" "),
   );
+  // Where a click was not taken for it, so the card does not look dead.
+  const [missed, setMissed] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (!unaimed) setMissed(null);
+  }, [unaimed]);
 
   const settle = async (
     send: () => Promise<boolean>,
@@ -250,11 +255,19 @@ export function QueueCard({
         if (!unaimed || e.detail === 0) return;
         e.preventDefault();
         e.stopPropagation();
+        // The second click of the double click that opened the card is no try.
+        if (e.detail === 1) setMissed({ x: e.clientX, y: e.clientY });
       }}
       tabIndex={0}
       aria-label={`${KIND_LABEL[kind]} from ${who}`}
       onKeyDown={onKey}
     >
+      {/* At the pointer, which has not moved: in view, and it moves nothing. */}
+      {unaimed && missed && (
+        <span role="status" className="rl-missed" style={{ left: missed.x, top: missed.y }}>
+          Move the mouse first
+        </span>
+      )}
       <div className="rl-qhd">
         <span className={cn("rl-kindb", `rl-kind-${kind}`)}>{KIND_LABEL[kind]}</span>
         <span className="rl-qwho">

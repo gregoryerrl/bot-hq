@@ -784,6 +784,18 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
   });
 
+  it("does not ask for the mouse at the second click of the double click that opened the card", async () => {
+    pending = [tray("s-1", "choice", "Which slice next?")];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
+    fireEvent.click(await radio().findByRole("button", { name: /Which slice next\?/ }), { detail: 1 });
+    const card = within(radio().getByRole("region", { name: /^Question from/ }));
+    fireEvent.click(card.getByRole("button", { name: /Yes/ }), { detail: 2 });
+    expect(card.queryByText("Move the mouse first")).toBeNull();
+    expect(calls("send_user_response")).toHaveLength(0);
+  });
+
   it("takes an answer after the wheel has turned, but not after the run-out of an earlier turn", async () => {
     pending = [tray("s-1", "choice", "Which slice next?")];
     const now = performance.now.bind(performance);
