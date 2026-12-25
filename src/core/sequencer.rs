@@ -12314,6 +12314,67 @@ mod tests {
         }
     }
 
+    /// #210's order of events: a gate waits in the reviewer's queue (here its
+    /// summons and a line stand for it), the holder parks a second one in the
+    /// same turn and withdraws it. When its turn ends the reviewer is dealt,
+    /// and the session reads as working before and after. The deal never
+    /// looked at the awaiting flag; what #210 read as "nobody is dealt" is
+    /// taken to be that flag, left set.
+    #[tokio::test]
+    async fn a_queued_gates_reviewer_is_dealt_after_the_holder_withdrew_another_gate() {
+        let (mut deps, storage, mut seats, awaiting) = ring_awaiting(&[("a", "active"), ("b", "active")]).await;
+        let (a, b) = (seats[0].id, seats[1].id);
+        let bridge = deps.bridge.clone().unwrap();
+        bridge.set_storage(storage.clone()).await;
+        let activity = crate::core::ActivityTracker::new("s1", awaiting, Arc::clone(&bridge), vec!["a".into(), "b".into()]);
+        deps.activity = Some(Arc::clone(&activity));
+        let (tx, rx) = mpsc::channel(8);
+        bridge.register_session_sequencer("s1".into(), tx.clone()).await;
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        post(&storage, "user", None, "go").await;
+        send(&tx, user_message()).await;
+        seats[0].expect(1).await;
+        post(&storage, "system", None, "a gate waits for your read").await;
+        bridge.summon_participant("s1", b).await;
+
+        let parked = tokio::spawn({
+            let bridge = Arc::clone(&bridge);
+            let ctx = crate::signaling::ApprovalContext {
+                kind: crate::policy::ViolationKind::PushGate,
+                action: "git push".into(),
+                detail: None,
+                command: None,
+            };
+            async move {
+                let options = vec!["Approve".into(), "Reject".into()];
+                bridge.request_approval("s1".into(), "a".into(), "Allow the push?".into(), options, ctx).await
+            }
+        });
+        let gate = tokio::time::timeout(DEADLINE, async {
+            loop {
+                if let Some(id) = storage.pending_gate_ids("s1").await.unwrap().into_iter().next() {
+                    if activity.current() == crate::core::SessionActivity::AwaitingUser {
+                        return id;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the gate parks");
+        assert!(bridge.withdraw_question(&gate, Some("a")).await);
+        assert!(parked.await.unwrap().is_err(), "the withdrawn gate has no answer");
+        assert_eq!(activity.current(), crate::core::SessionActivity::Busy, "the holder still works");
+
+        activity.clear_busy_for_epoch("a", Some(1));
+        send(&tx, SequencerCommand::TurnComplete { participant_id: a, epoch: 1, ending: SPOKE }).await;
+        assert_eq!(seats[1].expect(2).await, vec!["go", "a gate waits for your read"]);
+        assert_eq!(activity.current(), crate::core::SessionActivity::Busy, "the reviewer works");
+        drop(tx);
+        bridge.unregister_session("s1").await;
+        assert!(exited(task).await);
+    }
+
     /// Asker A, holder B: A's answer is held while B works, then B halts on
     /// its own account. An answer to A is not B's release: B's halt stands,
     /// nothing is dealt, and the user's next message deals both.
