@@ -11,7 +11,7 @@ const TRAY_COLUMNS: &str = "id, session_id, choice_id, agent, kind, prompt, \
      options_json, status, picked_option, asked_at, answered_at, supersedes_id, command_text, \
      body_row_id, body_sha256, run_refusal, result_row_id, exit_code, ran_ms, live_body_sha256, exec_kind, \
      run_timeout_secs, pinned_scripts, urgent_reason, run_not_before, run_not_after, run_started_at, \
-     approval_required, reviewed_at, reviewed_by, close_archive, decision_actor_json";
+     approval_required, reviewed_at, reviewed_by, close_archive, decision_actor_json, user_only_reason";
 
 /// The statuses a tray row passes through. `queued` (0080) is the one that is
 /// NOT a user-facing item: an outward publish waiting for the reviewer to read
@@ -247,7 +247,7 @@ impl Storage {
         command_text: Option<&str>,
         exec_kind: Option<&str>,
     ) -> Result<i64> {
-        self.insert_tray_entry_replacing(session_id, choice_id, agent, kind, prompt, options, supersedes_id, command_text, exec_kind, false)
+        self.insert_tray_entry_replacing(session_id, choice_id, agent, kind, prompt, options, supersedes_id, command_text, exec_kind, false, None)
             .await
     }
 
@@ -255,6 +255,10 @@ impl Storage {
     /// row `supersedes_id` names `superseded` (if still pending) in the SAME
     /// fenced transaction (#216 A3, EYES 7473a8b4): a replacement refused by
     /// a Pause leaves the card it would have replaced standing.
+    ///
+    /// `user_only` is why only the user may answer the card (0121), written by
+    /// this INSERT so that no controller meets the card unmarked. A card that
+    /// replaces a marked one stays marked: asking again takes nothing off.
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_tray_entry_replacing(
         &self,
@@ -268,6 +272,7 @@ impl Storage {
         command_text: Option<&str>,
         exec_kind: Option<&str>,
         retire: bool,
+        user_only: Option<&str>,
     ) -> Result<i64> {
         // F10: the prompt and every option are redacted before they are stored
         // — each option BEFORE the JSON is built, never the JSON text (EYES
@@ -285,8 +290,10 @@ impl Storage {
             });
         let res = sqlx::query(
             "INSERT INTO session_tray \
-                (session_id, choice_id, agent, kind, prompt, options_json, supersedes_id, command_text, asked_at, exec_kind) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, choice_id, agent, kind, prompt, options_json, supersedes_id, command_text, asked_at, exec_kind, \
+                 user_only_reason) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                     COALESCE(?, (SELECT user_only_reason FROM session_tray WHERE id = ?)))",
         )
         .bind(session_id)
         .bind(choice_id)
@@ -297,7 +304,9 @@ impl Storage {
         .bind(supersedes_id)
         .bind(command_text)
         .bind(now_utc())
-        .bind(exec_kind);
+        .bind(exec_kind)
+        .bind(user_only.map(|reason| crate::policy::secret_scan::redact(reason)))
+        .bind(supersedes_id);
         // #216 A3: a card parked for a paused session never appears.
         let mut tx = self.fenced_writer().await?;
         if let (true, Some(stale)) = (retire, supersedes_id) {
@@ -482,11 +491,12 @@ impl Storage {
         command: &str,
         approval_required: bool,
     ) -> Result<i64> {
-        self.insert_queued_gate_typed(session_id, choice_id, agent, prompt, command, approval_required, None).await
+        self.insert_queued_gate_typed(session_id, choice_id, agent, prompt, command, approval_required, None, None).await
     }
 
     /// [`Self::insert_queued_gate_with_approval`] with the row's `exec_kind`
-    /// written by the same INSERT (a typed gate is never visible untyped).
+    /// and why only the user may answer it (0121) written by the same INSERT
+    /// (a typed gate is never visible untyped).
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_queued_gate_typed(
         &self,
@@ -497,14 +507,16 @@ impl Storage {
         command: &str,
         approval_required: bool,
         exec_kind: Option<&str>,
+        user_only: Option<&str>,
     ) -> Result<i64> {
         // F10: the card's prompt is redacted like every tray prompt; the
         // command is stored as written (see `insert_tray_entry`).
         let prompt = crate::policy::secret_scan::redact(prompt);
         let res = sqlx::query(
             "INSERT INTO session_tray \
-                (session_id, choice_id, agent, kind, prompt, options_json, command_text, asked_at, status, approval_required, exec_kind) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (session_id, choice_id, agent, kind, prompt, options_json, command_text, asked_at, status, approval_required, exec_kind, \
+                 user_only_reason) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(session_id)
         .bind(choice_id)
@@ -516,7 +528,8 @@ impl Storage {
         .bind(now_utc())
         .bind(TRAY_STATUS_QUEUED)
         .bind(approval_required)
-        .bind(exec_kind);
+        .bind(exec_kind)
+        .bind(user_only.map(|reason| crate::policy::secret_scan::redact(reason)));
         let mut tx = self.fenced_writer().await?;
         let res = res
             .execute(&mut *tx)
@@ -1030,6 +1043,25 @@ impl Storage {
         .await
         .with_context(|| format!("marking gate {choice_id} urgent"))?;
         Ok(res.rows_affected() == 1)
+    }
+
+    /// Say of an open card (pending or queued) that only the user in person
+    /// may answer it (0121). The first reason stands and nothing takes it off;
+    /// a settled row keeps its history. Returns whether this call marked it.
+    pub async fn mark_tray_user_only(&self, choice_id: &str, reason: &str) -> Result<bool> {
+        let mut tx = self.fenced_writer().await?;
+        let marked = sqlx::query(
+            "UPDATE session_tray SET user_only_reason = ? \
+             WHERE choice_id = ? AND status IN ('pending', 'queued') AND user_only_reason IS NULL",
+        )
+        .bind(crate::policy::secret_scan::redact(reason))
+        .bind(choice_id)
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("marking card {choice_id} as the user's alone"))?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(marked == 1)
     }
 
     /// Record the SHA-256 of an edit's LIVE body as its reviewer's diff saw
@@ -2134,6 +2166,101 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(keys, [("session_tray".to_string(), "supersedes_id".to_string())], "a new key needs a word in the purge");
+    }
+
+    /// 0121 on a database at 0120 with cards in it: each stays the row it was
+    /// and none is marked.
+    #[tokio::test]
+    async fn a_database_at_0120_moves_to_0121_with_its_cards_unchanged_and_unmarked() {
+        use sqlx::migrate::Migrator;
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::str::FromStr;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::from_str("sqlite::memory:").unwrap().foreign_keys(true))
+            .await
+            .unwrap();
+        let all = &super::super::MIGRATOR;
+        let through_0120 = Migrator {
+            migrations: std::borrow::Cow::Owned(all.iter().filter(|m| m.version <= 120).cloned().collect()),
+            ignore_missing: all.ignore_missing,
+            locking: all.locking,
+            no_tx: all.no_tx,
+        };
+        through_0120.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions (id, title, created_at) VALUES ('s1', 't', '2026-12-01T00:00:00Z')").execute(&pool).await.unwrap();
+        for (id, kind, status, command) in
+            [("open", "choice", "pending", None), ("gate", "approval", "queued", Some("echo a")), ("done", "approval", "answered", Some("echo b"))]
+        {
+            sqlx::query(
+                "INSERT INTO session_tray (session_id, choice_id, agent, kind, prompt, options_json, command_text, asked_at, status, urgent_reason) \
+                 VALUES ('s1', ?, 'hands', ?, 'Which?', '[\"a\",\"b\"]', ?, '2026-12-01T00:00:00Z', ?, 'now')",
+            )
+            .bind(id)
+            .bind(kind)
+            .bind(command)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let cards = |pool: sqlx::SqlitePool| async move {
+            // Not kept: the statement of before 0121 has a column less.
+            let all = sqlx::query_as("SELECT * FROM session_tray ORDER BY id").persistent(false);
+            let rows: Vec<SessionTrayEntry> = all.fetch_all(&pool).await.unwrap();
+            rows.iter().map(|r| serde_json::to_value(r).unwrap()).collect::<Vec<_>>()
+        };
+        let before = cards(pool.clone()).await;
+        assert_eq!(before.len(), 3);
+        all.run(&pool).await.unwrap();
+        let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations").fetch_one(&pool).await.unwrap();
+        assert!(version >= 121, "the database did not reach 0121 (it is at {version})");
+        assert_eq!(cards(pool.clone()).await, before);
+        let marked: i64 = sqlx::query_scalar("SELECT COUNT(user_only_reason) FROM session_tray").fetch_one(&pool).await.unwrap();
+        assert_eq!(marked, 0);
+    }
+
+    /// The mark comes with the row, is cleaned like the rest of the card, goes
+    /// over to the card that replaces it, and is put on an open card once.
+    #[tokio::test]
+    async fn a_card_for_the_user_alone_is_marked_with_its_row_and_stays_marked() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s1", "t", None).await.unwrap();
+        let reason = |id: &'static str| {
+            let s = &s;
+            async move { s.get_tray_entry(id).await.unwrap().unwrap().user_only_reason }
+        };
+        let token = format!("{}{}", "ghp_", "1234567890abcdefghijABCDEF");
+        let first = s
+            .insert_tray_entry_replacing("s1", "q1", "hands", QuestionKind::Choice, "Go live?", None, None, None, None, false, Some(&format!("money {token}")))
+            .await
+            .unwrap();
+        assert_eq!(reason("q1").await.as_deref(), Some("money [redacted: a GitHub access token]"));
+        // Asked again without the mark, and once more with other words.
+        let second = s
+            .insert_tray_entry_replacing("s1", "q2", "hands", QuestionKind::Choice, "Go live?", None, Some(first), None, None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(reason("q2").await, reason("q1").await);
+        s.insert_tray_entry_replacing("s1", "q3", "hands", QuestionKind::Choice, "Go live?", None, Some(second), None, None, true, Some("about money"))
+            .await
+            .unwrap();
+        assert_eq!(reason("q3").await.as_deref(), Some("about money"));
+
+        s.insert_queued_gate_typed("s1", "g1", "hands", "Run?", "echo a", true, None, Some("an account")).await.unwrap();
+        assert_eq!(reason("g1").await.as_deref(), Some("an account"));
+        assert!(!s.mark_tray_user_only("g1", "another").await.unwrap(), "the first reason stands");
+        assert_eq!(reason("g1").await.as_deref(), Some("an account"));
+
+        s.insert_queued_gate("s1", "g2", "hands", "Run?", "echo b").await.unwrap();
+        assert_eq!(reason("g2").await, None);
+        assert!(s.mark_tray_user_only("g2", &format!("an {token}")).await.unwrap());
+        assert_eq!(reason("g2").await.as_deref(), Some("an [redacted: a GitHub access token]"));
+
+        s.insert_tray_entry("s1", "q4", "hands", QuestionKind::Choice, "Settled?", None, None, None).await.unwrap();
+        s.answer_tray_entry("q4", "yes").await.unwrap();
+        assert!(!s.mark_tray_user_only("q4", "late").await.unwrap(), "a settled card is not marked");
+        assert_eq!(reason("q4").await, None);
     }
 
     /// F10: the store redacts a tray row's prompt and each option (before the

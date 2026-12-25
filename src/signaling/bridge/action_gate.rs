@@ -2990,7 +2990,7 @@ impl SignalingBridge {
             );
         }
         storage
-            .insert_queued_gate_typed(session_id, &gate_id, agent, &prompt, command, approval_required, park_kind())
+            .insert_queued_gate_typed(session_id, &gate_id, agent, &prompt, command, approval_required, park_kind(), None)
             .await?;
         if let Some(secs) = run_timeout_secs { storage.set_tray_run_timeout_secs(&gate_id, secs).await?; }
         self.record_body_digest(session_id, &gate_id, command).await;
@@ -10192,7 +10192,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let storage = crate::storage::Storage::memory().await.unwrap();
         storage.create_session("s1", "t", None).await.unwrap();
         storage
-            .insert_queued_gate_typed("s1", "q1", "hands", "card", "echo q", true, Some("prod_read_configure"))
+            .insert_queued_gate_typed("s1", "q1", "hands", "card", "echo q", true, Some("prod_read_configure"), None)
             .await
             .unwrap();
         let row = storage.get_tray_entry("q1").await.unwrap().unwrap();

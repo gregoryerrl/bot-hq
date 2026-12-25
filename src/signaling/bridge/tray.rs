@@ -970,6 +970,7 @@ impl SignalingBridge {
                 command_text,
                 exec_kind,
                 true,
+                None,
             )
             .await
         {

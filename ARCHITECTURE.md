@@ -3553,7 +3553,10 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   its output, with `exit_code` and `ran_ms`. `gate_status` reads the output
   from that row — redacted when it was written — instead of from a second
   copy, and resolves the 8-character id quoted in chat inside the caller's
-  own session.
+  own session. `user_only_reason` (0121) is one line that says why only the
+  user in person may answer the card; NULL for every other card. The INSERT
+  writes it, a card that replaces a marked one keeps it, and nothing takes it
+  off (`mark_tray_user_only` adds it to an open card).
 - `session_documents` (id PK, session_id, slug, body, phase, …) —
   per-session docs: one rewritable doc per IPAV phase (`phase` set), the
   reviewer's co-located `<phase>-eyes` doc, archived versions (`<slug>@<n>`,

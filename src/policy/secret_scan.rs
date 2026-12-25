@@ -703,7 +703,7 @@ mod tests {
             ("storage/findings.rs", 2),
             ("storage/participants.rs", 1),
             ("storage/retrieval_events.rs", 1),
-            ("storage/tray.rs", 5),
+            ("storage/tray.rs", 8),
         ]
         .into_iter()
         .map(|(f, n)| (f.to_string(), n))

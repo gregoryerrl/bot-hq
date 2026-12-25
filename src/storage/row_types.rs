@@ -393,6 +393,12 @@ pub struct SessionTrayEntry {
     #[serde(default)]
     #[sqlx(default)]
     pub urgent_reason: Option<String>,
+    /// Why only the user in person may answer this card (0121, #151), in the
+    /// asker's one line: a controller's answer is refused. NULL for a card a
+    /// controller may answer.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub user_only_reason: Option<String>,
     /// The run window (0098, feedback #66a): an Approve before `run_not_before`
     /// schedules the run for then; after `run_not_after` the command is
     /// refused. RFC3339-Z; NULL = runs at approval.
