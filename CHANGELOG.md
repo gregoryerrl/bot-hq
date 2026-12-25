@@ -45,7 +45,7 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a halt that wakes by itself is not shown as one that waits.** A session halted until a time stood in Agents among the idle ones, and elsewhere as "halted". The Desk, the stations and Agents say "halted, wakes by itself at 14:05" now, and Agents has a group for them. bot-hq wakes no session that is paused or does not run: there they say "halted, its wake set for 14:05".
 
-**Relay: Pause and "Close…" on a session's page wait for the mouse.** They do so at a Driver's station; on a session's own page Pause acted at once. Both take a click there only once the mouse has moved.
+**Relay: Pause and "Close…" on a session's page wait for the mouse.** They do so at a Driver's station; on a session's own page Pause acted at once. Both take a click there only once the mouse has moved. When the files that a close would delete have changed, the question with the new list is a new one: it waits again, and a second press of Return does not answer it.
 
 **Relay: the Desk's "Your move" is in order.** What your Drivers ask stands first, then the work items, and the documents, which hold nothing up, last. A work item that is there only for a document says "1 document for you" in place of its move. The critical line, there and over the stations, says what is wrong before the title, so that a long title no longer hides it.
 

@@ -1638,9 +1638,13 @@ describe("the radio's Log and Control", () => {
     await radio().findByRole("region", { name: "Driver of alpha" });
     fireEvent.click(radio().getByRole("tab", { name: "Control" }));
     fireEvent.click(await radio().findByRole("button", { name: "Close…" }));
-    fireEvent.click(await radio().findByRole("button", { name: "Close and delete these too" }));
+    const first = await radio().findByRole("button", { name: "Close and delete these too" });
+    first.focus();
+    fireEvent.click(first);
     expect(await radio().findByText("late.log (12 bytes)")).toBeInTheDocument();
     const ask = within(radio().getByRole("alertdialog"));
+    // The focus does not stay on the button: a second Return would confirm a list nobody has read.
+    expect(ask.getByRole("button", { name: "Close and delete these too" })).not.toHaveFocus();
     expect(ask.getByText(/have changed since they were listed here\. Nothing was deleted, and the session is still open\./)).toBeInTheDocument();
     expect(ask.queryByText("REPORT.md (12 bytes)")).toBeNull();
     changed = null;

@@ -138,8 +138,10 @@ export function ControlAsk({
   const word = deleteWord(confirm?.seen ?? null);
   return (
     <>
+      {/* Another list is another question, drawn anew: an answer within one frame
+          left the focus on the button, and a second Return deleted what nobody had read. */}
       {confirm && (
-        <div role="alertdialog" aria-label={what} className="rl-confirm">
+        <div key={JSON.stringify(confirm)} role="alertdialog" aria-label={what} className="rl-confirm">
           <p>
             {what}? Its runtime is stopped and the session archived.
             {dirty > 0
