@@ -1855,35 +1855,28 @@ impl SignalingBridge {
         command: &str,
         pinned_json: Option<&str>,
     ) -> Result<Vec<String>, (String, String)> {
-        use sha2::{Digest, Sha256};
-        let pinned: std::collections::BTreeMap<String, String> = pinned_json
-            .and_then(|j| serde_json::from_str(j).ok())
-            .unwrap_or_default();
-        for (script, then) in &pinned {
-            let resolved = self.resolve_body_path(session_id, command, script).await;
-            match std::fs::read(&resolved) {
-                Err(_) => {
-                    return Err((
-                        format!(
-                            "NOT RUN: the script `{script}` this command runs is missing at approval (it was \
-                             pinned when the gate parked). Re-issue the command once it exists."
-                        ),
-                        format!("the script `{script}` was missing at approval"),
-                    ))
-                }
-                Ok(bytes) => {
-                    if format!("{:x}", Sha256::digest(&bytes)) != *then {
-                        return Err((
-                            format!(
-                                "NOT RUN: the script `{script}` changed after it was parked, so the recorded command \
-                                 no longer matches what would run. Re-issue the command to park the script as \
-                                 it is now."
-                            ),
-                            "the script changed after it was parked".to_string(),
-                        ));
-                    }
-                }
+        let pinned = pins_of(pinned_json);
+        match self.broken_script_pin(session_id, command, &pinned).await {
+            Some((script, BrokenPin::Missing)) => {
+                return Err((
+                    format!(
+                        "NOT RUN: the script `{script}` this command runs is missing at approval (it was \
+                         pinned when the gate parked). Re-issue the command once it exists."
+                    ),
+                    format!("the script `{script}` was missing at approval"),
+                ))
             }
+            Some((script, BrokenPin::Changed)) => {
+                return Err((
+                    format!(
+                        "NOT RUN: the script `{script}` changed after it was parked, so the recorded command \
+                         no longer matches what would run. Re-issue the command to park the script as \
+                         it is now."
+                    ),
+                    "the script changed after it was parked".to_string(),
+                ))
+            }
+            None => {}
         }
         let (resolvable, after_cd) = super::outward_body::executed_scripts_split(command);
         let notes = resolvable
@@ -1899,6 +1892,74 @@ impl SignalingBridge {
             })
             .collect();
         Ok(notes)
+    }
+
+    /// The first pinned script that is not as it was pinned.
+    async fn broken_script_pin(
+        &self,
+        session_id: &str,
+        command: &str,
+        pinned: &std::collections::BTreeMap<String, String>,
+    ) -> Option<(String, BrokenPin)> {
+        use sha2::{Digest, Sha256};
+        for (script, then) in pinned {
+            let resolved = self.resolve_body_path(session_id, command, script).await;
+            match std::fs::read(&resolved) {
+                Err(_) => return Some((script.clone(), BrokenPin::Missing)),
+                Ok(bytes) if format!("{:x}", Sha256::digest(&bytes)) != *then => {
+                    return Some((script.clone(), BrokenPin::Changed))
+                }
+                Ok(_) => {}
+            }
+        }
+        None
+    }
+
+    /// Say on a card that waits, and in its session, that a script it pinned is
+    /// missing or changed (#180): an Approve would be refused, and until now
+    /// only the Approve said so. Once for each card.
+    pub(super) async fn tell_cards_of_broken_pins(&self) {
+        let Some(storage) = self.storage.lock().await.clone() else { return };
+        let rows = match storage.pending_gates_with_pins().await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "the waiting gates with a pinned script could not be read");
+                return;
+            }
+        };
+        for row in rows.iter().filter(|row| !row.prompt.ends_with(BROKEN_PIN_TAIL)) {
+            let command = row.command_text.as_deref().unwrap_or_default();
+            let pinned = pins_of(row.pinned_scripts.as_deref());
+            let Some((script, broken)) = self.broken_script_pin(&row.session_id, command, &pinned).await else { continue };
+            let how = match broken {
+                BrokenPin::Missing => "is missing",
+                BrokenPin::Changed => "has changed",
+            };
+            let script = crate::policy::secret_scan::redact(&script);
+            let said = format!(
+                "the script `{script}`, pinned when this parked, {how} (seen {} UTC). {BROKEN_PIN_TAIL}",
+                window_time(&crate::storage::now_utc())
+            );
+            match storage.add_to_pending_prompt(&row.choice_id, &row.prompt, &format!("\n\n⚠ {said}")).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, gate = %row.choice_id, "a card could not be told of its script");
+                    continue;
+                }
+            }
+            let _ = crate::core::post_system_notice(
+                &storage,
+                Some(self),
+                &row.session_id,
+                crate::storage::MessageKind::SystemNotice,
+                format!("⚠ Gate {}: {said} To park the script as it is, withdraw the gate and issue the command again.", row.choice_id),
+                None,
+            )
+            .await;
+            // The windows read the card again.
+            let _ = self.event_tx.send(SignalingEvent::CardNoted { session_id: row.session_id.clone() });
+        }
     }
 
     /// The card question for a gated command — built ONCE for the direct
@@ -2072,6 +2133,20 @@ pub(crate) const QUEUED_WHAT_NOW: &str = "Do NOT post the body yourself, and do 
      one, keeps the reviewer from reading until it ends. You do not need one: while bot-hq shows the gate to its \
      reviewer the idle watchdog stays quiet, and the session stops by itself when the gate parks for the user. If you want a halt, \
      declare it on your next turn.";
+
+/// How a pinned script differs from what was pinned.
+enum BrokenPin {
+    Missing,
+    Changed,
+}
+
+/// The end of the line a card gets about a pinned script that is missing or
+/// changed. A card that ends with it was told.
+const BROKEN_PIN_TAIL: &str = "While that is so an Approve is refused and nothing runs.";
+
+fn pins_of(json: Option<&str>) -> std::collections::BTreeMap<String, String> {
+    json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default()
+}
 
 /// What every notice of a queued gate tells its reviewer.
 pub(super) const NOT_A_READ: &str =
@@ -4150,6 +4225,81 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #180: a card that waits says that its script is gone, once, with the
+    /// time, and so does its session. A run that was refused has no start.
+    #[tokio::test]
+    async fn a_waiting_card_says_that_its_script_is_gone() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        let script = repo.path().join("check.sh");
+        std::fs::write(&script, "true\n").unwrap();
+        let reply = bridge.action_gate("s1".into(), "hands".into(), "sh check.sh".into(), true).await.unwrap();
+        let gate = reply.split("gate_id: ").nth(1).and_then(|r| r.split(')').next()).unwrap().to_string();
+        let parked = storage.get_tray_entry(&gate).await.unwrap().unwrap().prompt;
+        bridge.tell_cards_of_broken_pins().await;
+        assert_eq!(storage.get_tray_entry(&gate).await.unwrap().unwrap().prompt, parked, "nothing to say");
+
+        let mut events = bridge.subscribe();
+        std::fs::remove_file(&script).unwrap();
+        for _ in 0..3 {
+            bridge.tell_cards_of_broken_pins().await;
+        }
+        let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        let line = row.prompt.strip_prefix(&parked).expect("the card keeps its text");
+        assert!(line.starts_with("\n\n⚠ the script `check.sh`, pinned when this parked, is missing (seen "), "{line}");
+        assert!(line.ends_with(" UTC). While that is so an Approve is refused and nothing runs."), "{line}");
+        assert_eq!(line.matches("While that is so").count(), 1, "once");
+        assert_eq!((row.status.as_str(), row.command_text.as_deref()), ("pending", Some("sh check.sh")));
+        let rows = storage.messages_for_session("s1", None).await.unwrap();
+        let told = rows.iter().filter(|m| m.content.starts_with(&format!("⚠ Gate {gate}: the script `check.sh`"))).count();
+        assert_eq!(told, 1);
+        let mut drawn = 0;
+        while let Ok(event) = events.try_recv() {
+            drawn += usize::from(matches!(event, SignalingEvent::CardNoted { .. }));
+        }
+        assert_eq!(drawn, 1, "the windows read the card again");
+
+        // The Approve is refused, as the card says, and leaves no start behind.
+        bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
+        let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        assert!(row.run_refusal.as_deref().unwrap().contains("was missing at approval"));
+        assert!(row.run_started_at.is_none(), "it never started: {:?}", row.run_started_at);
+    }
+
+    /// The same line, for a script whose own name carries an assigned secret:
+    /// the card and the session's row name it masked.
+    #[tokio::test]
+    async fn a_broken_scripts_name_is_masked_on_its_card() {
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        let name = format!("{CANARY_ASSIGNMENT}.sh");
+        let script = repo.path().join(&name);
+        std::fs::write(&script, "true\n").unwrap();
+        let reply = bridge.action_gate("s1".into(), "hands".into(), format!("sh {name}"), true).await.unwrap();
+        let gate = reply.split("gate_id: ").nth(1).and_then(|r| r.split(')').next()).unwrap().to_string();
+        let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        assert!(pins_of(row.pinned_scripts.as_deref()).contains_key(&name), "pinned under its own name: {:?}", row.pinned_scripts);
+        std::fs::remove_file(&script).unwrap();
+        bridge.tell_cards_of_broken_pins().await;
+
+        let named = format!("the script `{CANARY_REDACTED}`, pinned when this parked, is missing");
+        let prompt = storage.get_tray_entry(&gate).await.unwrap().unwrap().prompt;
+        let line = prompt.strip_prefix(&row.prompt).expect("the card keeps its text");
+        assert!(line.contains(&named) && !line.contains(CANARY_VALUE), "{line}");
+        let rows = storage.messages_for_session("s1", None).await.unwrap();
+        let told = rows.iter().find(|m| m.content.starts_with(&format!("⚠ Gate {gate}: "))).expect("the session is told");
+        assert!(told.content.contains(&named) && !told.content.contains(CANARY_VALUE), "{}", told.content);
     }
 
     /// EYES d8c8c3a4: a script the command itself creates (a heredoc, then

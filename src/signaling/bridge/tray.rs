@@ -2098,6 +2098,17 @@ impl SignalingBridge {
                     }
                 }
                 Ok(false) => {
+                    if let Some(refusal) = row.as_ref().and_then(|r| r.run_refusal.as_deref()) {
+                        // Only a run that was cut off keeps its start (#180).
+                        let started = row.as_ref().and_then(|r| r.run_started_at.as_deref()).map(super::action_gate::window_time);
+                        body.push_str(&match started {
+                            Some(started) => {
+                                format!("NOT RUN AGAIN: this command's run started at {started} UTC and was cut off ({refusal}).")
+                            }
+                            None => format!("NOT RUN: bot-hq had refused this gate's run already ({refusal})."),
+                        });
+                        return GateRunOutcome::Unchanged;
+                    }
                     let started = row
                         .as_ref()
                         .and_then(|r| r.run_started_at.as_deref())
@@ -2587,7 +2598,7 @@ impl SignalingBridge {
                 "its run started at {started} UTC and bot-hq stopped before it finished; whether the command \
                  did its work is unknown and it was NOT run again"
             );
-            if let Err(e) = storage.set_tray_run_refusal(&row.choice_id, &short).await {
+            if let Err(e) = storage.set_tray_run_interrupted(&row.choice_id, &short).await {
                 tracing::warn!(?e, choice_id = %row.choice_id, "could not record the interrupted run");
                 continue;
             }
@@ -2640,7 +2651,10 @@ impl SignalingBridge {
     pub(super) async fn scheduler_tick(self: &Arc<Self>) {
         self.start_due_gate_lines().await;
         self.spawn_one_pass(|b| &b.publications_running, |b| Box::pin(async move { b.run_reviewed_auto_publications().await; }));
-        self.spawn_one_pass(|b| &b.reviews_running, |b| Box::pin(async move { b.show_idle_reviews_again().await; }));
+        self.spawn_one_pass(|b| &b.reviews_running, |b| Box::pin(async move {
+            b.show_idle_reviews_again().await;
+            b.tell_cards_of_broken_pins().await;
+        }));
         // Plan 5c-2: a watch wake deferred for busyness, a gate or the
         // rate limit fires here once nothing else prompts it.
         self.retry_all_watches().await;
@@ -4605,6 +4619,36 @@ mod tests {
             bridge.redeem_push_nonce("s1", nonce, &refspecs).is_err(),
             "a nonce the run did not redeem is discarded, not left redeemable"
         );
+    }
+
+    /// A second run of a gate that was refused never started; one of a gate
+    /// whose run was cut off did (#180). Each is told as what it was.
+    #[tokio::test]
+    async fn a_second_run_says_whether_the_first_was_refused_or_cut_off() {
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", None).await.unwrap();
+        let gate = ["Approve".to_string(), "Reject".to_string()];
+        for (id, cut_off) in [("refused", false), ("cut", true)] {
+            storage
+                .insert_tray_entry("s1", id, "hands", crate::storage::QuestionKind::Approval, "p", Some(&gate), None, Some("true"))
+                .await
+                .unwrap();
+            assert!(storage.claim_gate_run(id).await.unwrap());
+            if cut_off {
+                storage.set_tray_run_interrupted(id, "why").await.unwrap();
+            } else {
+                storage.set_tray_run_refusal(id, "why").await.unwrap();
+            }
+            let mut body = String::new();
+            bridge.maybe_run_gated("s1", id, Some("true"), "Approve", &mut body, false).await;
+            if cut_off {
+                assert!(body.starts_with("NOT RUN AGAIN: this command's run started at ") && body.ends_with(" UTC and was cut off (why)."), "{body}");
+            } else {
+                assert_eq!(body, "NOT RUN: bot-hq had refused this gate's run already (why).");
+            }
+        }
     }
 
     /// A stand-in ring for the bridge's temporary-halt tests: forwards every

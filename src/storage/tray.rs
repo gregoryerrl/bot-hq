@@ -930,6 +930,43 @@ impl Storage {
         Ok(res.rows_affected() == 1)
     }
 
+    /// Record that a gate's run started and was cut off, its outcome unknown.
+    /// The start stays on the row.
+    pub async fn set_tray_run_interrupted(&self, choice_id: &str, why: &str) -> Result<()> {
+        sqlx::query("UPDATE session_tray SET run_refusal = ?, \
+            status = CASE WHEN status = 'auto_running' THEN 'auto_resolved' ELSE status END \
+            WHERE choice_id = ?")
+            .bind(why)
+            .bind(choice_id)
+            .execute(&self.pool)
+            .await
+            .with_context(|| format!("recording the interrupted run of gate {choice_id}"))?;
+        Ok(())
+    }
+
+    /// Every open session's gate on the user's table that pinned a script.
+    pub async fn pending_gates_with_pins(&self) -> Result<Vec<SessionTrayEntry>> {
+        sqlx::query_as::<_, SessionTrayEntry>(&format!(
+            "SELECT {TRAY_COLUMNS} FROM session_tray \
+             WHERE status = 'pending' AND command_text IS NOT NULL AND pinned_scripts IS NOT NULL \
+               AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = session_tray.session_id AND s.closed_at IS NULL) \
+             ORDER BY id"
+        )).fetch_all(&self.pool).await.context("reading the waiting gates with a pinned script")
+    }
+
+    /// Add `line` to the text of a card that still waits and still reads as
+    /// `prompt`. Whether it was added.
+    pub async fn add_to_pending_prompt(&self, choice_id: &str, prompt: &str, line: &str) -> Result<bool> {
+        let res = sqlx::query("UPDATE session_tray SET prompt = prompt || ? WHERE choice_id = ? AND status = 'pending' AND prompt = ?")
+            .bind(line)
+            .bind(choice_id)
+            .bind(prompt)
+            .execute(&self.pool)
+            .await
+            .with_context(|| format!("adding a line to card {choice_id}"))?;
+        Ok(res.rows_affected() == 1)
+    }
+
     /// The runs a previous bot-hq process was cut off in (0100): claimed, with
     /// no result and no refusal. Reported at boot, never re-run.
     pub async fn interrupted_gate_runs(&self) -> Result<Vec<SessionTrayEntry>> {
@@ -1007,9 +1044,11 @@ impl Storage {
     }
 
     /// Record that an APPROVED gate was refused at run time (0085) — so
-    /// `gate_status` says "approved but NOT RUN" instead of "executed".
+    /// `gate_status` says "approved but NOT RUN" instead of "executed". Its
+    /// command never started, so the claim's start goes in the same write
+    /// (#180); a run that did start is [`Self::set_tray_run_interrupted`]'s.
     pub async fn set_tray_run_refusal(&self, choice_id: &str, refusal: &str) -> Result<()> {
-        sqlx::query("UPDATE session_tray SET run_refusal = ?, \
+        sqlx::query("UPDATE session_tray SET run_refusal = ?, run_started_at = NULL, \
             status = CASE WHEN status = 'auto_running' THEN 'auto_resolved' ELSE status END \
             WHERE choice_id = ?")
             .bind(refusal)
@@ -1729,9 +1768,10 @@ mod tests {
         let s = Storage::open(&path).await.unwrap();
         assert!(s.reviewed_auto_gates().await.unwrap().is_empty());
         assert_eq!(s.interrupted_gate_runs().await.unwrap().len(), 1);
-        s.set_tray_run_refusal("auto", "interrupted; outcome unknown").await.unwrap();
+        s.set_tray_run_interrupted("auto", "interrupted; outcome unknown").await.unwrap();
         let row = s.get_tray_entry("auto").await.unwrap().unwrap();
         assert_eq!(row.status, "auto_resolved");
+        assert!(row.run_started_at.is_some(), "this one did start");
         assert!(row.picked_option.is_none());
         assert!(s.interrupted_gate_runs().await.unwrap().is_empty());
         assert!(!s.has_pending_tray("s-auto").await.unwrap());
