@@ -723,7 +723,7 @@ impl SignalingBridge {
             ),
         )
         .await?;
-        Ok(super::action_gate::park_outcome_text(&outcome, &command))
+        Ok(self.park_reply(&session_id, &agent, &outcome, super::action_gate::park_outcome_text(&outcome, &command)))
     }
 }
 

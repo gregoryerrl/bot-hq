@@ -2447,9 +2447,12 @@ fn gate_refusal_text(
                  summoned the reviewer; once they have read it the gate parks for the user's \
                  approval on its own, unless they file a blocking finding (then it is \
                  withdrawn and a system row says so). Do NOT call `action_gate`. {} \
-                 `gate_status(\"{}\")` reports its state.\n\
+                 `gate_status(\"{}\")` reports its state.{}\n\
                  {no_dodging}",
-                gate.gate_id, crate::signaling::QUEUED_WHAT_NOW, gate.gate_id
+                gate.gate_id,
+                crate::signaling::QUEUED_WHAT_NOW,
+                gate.gate_id,
+                gate.note.as_deref().map(|note| format!(" {note}")).unwrap_or_default()
             )
         }
         Some(gate) => {
@@ -2512,6 +2515,8 @@ pub(crate) struct ParkedGate {
     /// 0080: the row is QUEUED for the reviewer, not parked for the user — an
     /// outward publish whose body the reviewer has not read yet.
     queued: bool,
+    /// What the app adds about a queued gate: its reviewer is stalled (#173).
+    note: Option<String>,
     /// #216 A3: nothing was parked because the session is paused; the
     /// app's text says so, and the refusal is that text alone.
     paused: Option<String>,
@@ -2632,7 +2637,7 @@ fn with_hook_token(req: reqwest::RequestBuilder, data_dir: &Path) -> reqwest::Re
 /// would strand the command with nobody asked.
 fn classify_park_response(status: reqwest::StatusCode, body: &str) -> Option<ParkedGate> {
     if status == reqwest::StatusCode::LOCKED {
-        return Some(ParkedGate { gate_id: String::new(), existing: false, queued: false, paused: Some(body.trim().to_string()) });
+        return Some(ParkedGate { gate_id: String::new(), existing: false, queued: false, note: None, paused: Some(body.trim().to_string()) });
     }
     if !status.is_success() {
         return None;
@@ -2646,6 +2651,7 @@ fn classify_park_response(status: reqwest::StatusCode, body: &str) -> Option<Par
         gate_id,
         existing: v.get("existing").and_then(|e| e.as_bool()).unwrap_or(false),
         queued: v.get("queued").and_then(|q| q.as_bool()).unwrap_or(false),
+        note: v.get("note").and_then(|n| n.as_str()).map(str::to_string),
         paused: None,
     })
 }
@@ -5009,6 +5015,7 @@ mod tests {
             gate_id: "cid-7".into(),
             existing: false,
             queued: false,
+            note: None,
             paused: None,
         };
         let msg = gate_refusal_text("gh pr create --title x", Some(&gate), None);
@@ -5034,6 +5041,7 @@ mod tests {
             gate_id: "cid-7".into(),
             existing: true,
             queued: false,
+            note: None,
             paused: None,
         };
         assert!(
@@ -5056,12 +5064,13 @@ mod tests {
         let w = gate_refusal_text("grep -cF \"bq rm -r\" tasks.md", None, Some(&why));
         assert!(w.contains("matched Tool-Gate keyword `bq rm` at col 212"), "got: {w}");
         // 0080: a QUEUED outward publish says so — no action_gate call, no body
-        // re-post, halting allowed — and still carries the gate id and the
+        // re-post, no halt — and still carries the gate id and the
         // anti-rewording clause.
         let queued = ParkedGate {
             gate_id: "cid-9".into(),
             existing: false,
             queued: true,
+            note: None,
             paused: None,
         };
         let q = gate_refusal_text("gh issue close 599 --comment x", Some(&queued), None);
@@ -5075,6 +5084,11 @@ mod tests {
         ] {
             assert!(q.contains(needle), "queued refusal lacks {needle:?}: {q}");
         }
+        // #173: what the app adds while the reviewer is stalled is passed on.
+        let slow = r#"{"gate_id":"q2","queued":true,"note":"The reviewer (eyes) has given no sign for a while."}"#;
+        let slow = classify_park_response(reqwest::StatusCode::OK, slow).unwrap();
+        let said = gate_refusal_text("x", Some(&slow), None);
+        assert!(said.contains("reports its state. The reviewer (eyes) has given no sign for a while."), "{said}");
         assert!(!q.contains("PARKED for the user's approval"), "got: {q}");
     }
 
@@ -5087,6 +5101,7 @@ mod tests {
                 gate_id: "abc".into(),
                 existing: true,
                 queued: false,
+                note: None,
                 paused: None,
             })
         );
@@ -5097,6 +5112,7 @@ mod tests {
                 gate_id: "abc".into(),
                 existing: false,
                 queued: false,
+                note: None,
                 paused: None,
             })
         );
@@ -5108,6 +5124,7 @@ mod tests {
                 gate_id: "q1".into(),
                 existing: false,
                 queued: true,
+                note: None,
                 paused: None,
             })
         );

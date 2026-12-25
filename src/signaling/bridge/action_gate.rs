@@ -373,10 +373,8 @@ impl SignalingBridge {
             .collect();
         anyhow::ensure!(configured.len() == registered.len() && configured.iter().all(|s| registered.contains(s)),
             "outward publish held: reviewer registration does not match the enabled roster; restore the reviewer before automatic publication");
-        if self.reviewer_override_reason(session_id).is_none() {
-            if let Some((reviewer, health)) = self.session_reviewer_down(session_id, agent) {
-                anyhow::bail!("outward publish held: reviewer {reviewer} is {health}; restore it or request the existing reviewer override");
-            }
+        if let Some(reviewer) = self.reviewer_dead(session_id, agent) {
+            anyhow::bail!("outward publish held: reviewer {reviewer} is dead; restore it or request the existing reviewer override");
         }
         // Validate revised content before dedupe can update its digest/body
         // pointer. Otherwise an empty or unreadable revision could be blessed
@@ -545,7 +543,8 @@ impl SignalingBridge {
             let bound = self.record_run_timeout(&outcome, req.run_timeout_secs).await;
             let urgency = self.record_urgency(&session_id, &agent, &command, &outcome, req.urgent_reason.as_deref(), intent).await;
             let window = self.record_run_window(&outcome, req.run_window.as_ref()).await;
-            return Ok(park_outcome_text(&outcome, &command) + &request_extras(&req, bound) + &urgency + &window);
+            let reply = self.park_reply(&session_id, &agent, &outcome, park_outcome_text(&outcome, &command));
+            return Ok(reply + &request_extras(&req, bound) + &urgency + &window);
         }
         // Two-tier resolve (session snapshot → global fallback) — previously
         // this read only the global list, so a gear-tab session override was
@@ -561,7 +560,8 @@ impl SignalingBridge {
                         .map(|run| run.text + &note.map(|n| format!("\n{n}")).unwrap_or_default() + &request_extras(&req, requested)),
                     AutoPublishPreparation::Deferred { outcome, approval_required } => {
                         let bound = self.record_run_timeout(&outcome, req.run_timeout_secs).await;
-                        Ok(auto_preparation_text(&outcome, &command, approval_required) + &request_extras(&req, bound))
+                        let reply = auto_preparation_text(&outcome, &command, approval_required);
+                        Ok(self.park_reply(&session_id, &agent, &outcome, reply) + &request_extras(&req, bound))
                     }
                     AutoPublishPreparation::AlreadyClaimed { gate_id } => Ok(format!(
                         "action_gate: the identical automatic run was already claimed (gate_id: {gate_id}). Nothing was re-issued. Read gate_status(\"{gate_id}\"); do not re-run it."
@@ -579,7 +579,8 @@ impl SignalingBridge {
                     .await?;
                 let bound = self.record_run_timeout(&outcome, req.run_timeout_secs).await;
                 let urgency = self.record_urgency(&session_id, &agent, &command, &outcome, req.urgent_reason.as_deref(), ReviewIntent::Routine).await;
-                Ok(park_outcome_text(&outcome, &command) + &request_extras(&req, bound) + &urgency)
+                let reply = self.park_reply(&session_id, &agent, &outcome, park_outcome_text(&outcome, &command));
+                Ok(reply + &request_extras(&req, bound) + &urgency)
             }
         }
     }
@@ -829,18 +830,18 @@ impl SignalingBridge {
                 "note: no other reviewer in this roster — the {what} parks without a reviewer's read"
             )));
         };
-        if let Some((_, health)) = self.session_reviewer_down(session_id, agent) {
-            return Ok(match self.reviewer_override_reason(session_id) {
-                Some(_) => FreshRead::Skipped(format!(
-                    "note: reviewer down — user-approved override in effect; the {what} parks \
-                     without a reviewer's read"
-                )),
-                None => FreshRead::Held(format!(
-                    "{what} held: the reviewer ({reviewer_slug}) is {health} and not \
-                     recently active. Respawn it, or ask the user to approve \
-                     override_reviewer_block."
-                )),
-            });
+        if self.reviewer_overridden(session_id, agent) {
+            return Ok(FreshRead::Skipped(format!(
+                "note: reviewer down — user-approved override in effect; the {what} parks \
+                 without a reviewer's read"
+            )));
+        }
+        if self.reviewer_dead(session_id, agent).is_some() {
+            return Ok(FreshRead::Held(format!(
+                "{what} held: the reviewer ({reviewer_slug}) is dead and not \
+                 recently active. Respawn it, or ask the user to approve \
+                 override_reviewer_block."
+            )));
         }
         let storage = self
             .storage
@@ -908,7 +909,7 @@ impl SignalingBridge {
         let outcome = self
             .park_gated_command_as(&session_id, &agent, &command, approve_after.as_deref(), reviewer, None, None, ReviewIntent::Routine)
             .await?;
-        Ok(park_outcome_text(&outcome, &command))
+        Ok(self.park_reply(&session_id, &agent, &outcome, park_outcome_text(&outcome, &command)))
     }
 
     /// Park a gated command for the user's approval and return
@@ -1080,11 +1081,11 @@ impl SignalingBridge {
         // must not re-run the check, which would find the body unread and
         // queue again.
         //
-        // A DOWN reviewer is reported before the dedupe (feedback #32): "already
+        // A DEAD reviewer is reported before the dedupe (feedback #32): "already
         // queued, nothing to do" would leave the executor waiting on a read
         // that can never happen.
-        if (outward_command(command) || reviewed_read || explicit) && self.reviewer_override_reason(session_id).is_none() {
-            if let Some((reviewer, health)) = self.session_reviewer_down(session_id, agent) {
+        if outward_command(command) || reviewed_read || explicit {
+            if let Some(reviewer) = self.reviewer_dead(session_id, agent) {
                 let what = if outward_command(command) {
                     "outward publish"
                 } else if reviewed_read {
@@ -1093,7 +1094,7 @@ impl SignalingBridge {
                     "forced approval request"
                 };
                 anyhow::bail!(
-                    "{what} held: the reviewer ({reviewer}) is {health} and not \
+                    "{what} held: the reviewer ({reviewer}) is dead and not \
                      recently active. Respawn it, or ask the user to approve \
                      override_reviewer_block — approving it also releases any publish already \
                      queued for review to the user, marked unreviewed."
@@ -1741,6 +1742,40 @@ impl SignalingBridge {
         match health.as_deref() {
             Some(h @ ("stalled" | "dead")) if !recent => Some((reviewer, h.to_string())),
             _ => None,
+        }
+    }
+
+    /// A reviewer that is down while the user's override stands: no read is
+    /// waited for.
+    fn reviewer_overridden(&self, session_id: &str, agent: &str) -> bool {
+        self.session_reviewer_down(session_id, agent).is_some() && self.reviewer_override_reason(session_id).is_some()
+    }
+
+    /// The reviewer no read can come from: dead, with no override. A stalled one
+    /// may be thinking (#173), so its gate is queued and waits for it.
+    fn reviewer_dead(&self, session_id: &str, agent: &str) -> Option<String> {
+        self.session_reviewer_down(session_id, agent)
+            .filter(|(_, health)| health == "dead" && self.reviewer_override_reason(session_id).is_none())
+            .map(|(reviewer, _)| reviewer)
+    }
+
+    /// What the reply about a queued gate adds while its reviewer is stalled.
+    pub(crate) fn stalled_reviewer_note(&self, session_id: &str, agent: &str, outcome: &ParkOutcome) -> Option<String> {
+        if !matches!(outcome, ParkOutcome::Queued { .. }) {
+            return None;
+        }
+        let (reviewer, _) = self.session_reviewer_down(session_id, agent)?;
+        Some(format!(
+            "The reviewer ({reviewer}) has given no sign for a while; it may still be thinking, or wait for its provider's limit. The gate waits for \
+             its read and nothing runs without it. If {reviewer} turns out to be dead, respawn it, or ask the user \
+             to approve override_reviewer_block."
+        ))
+    }
+
+    pub(super) fn park_reply(&self, session_id: &str, agent: &str, outcome: &ParkOutcome, text: String) -> String {
+        match self.stalled_reviewer_note(session_id, agent, outcome) {
+            Some(note) => format!("{text}\n{note}"),
+            None => text,
         }
     }
 
@@ -2435,19 +2470,19 @@ impl SignalingBridge {
         };
         // Reviewer down → the same escape hatch the commit gate has: a
         // user-approved override, never a timer.
-        if let Some((_, health)) = self.session_reviewer_down(session_id, agent) {
-            return Ok(match self.reviewer_override_reason(session_id) {
-                Some(_) => OutwardReview::Proceed(Some(
-                    "note: reviewer down — user-approved override in effect; outward review \
-                     precondition skipped"
-                        .into(),
-                )),
-                None => OutwardReview::Refuse(format!(
-                    "outward publish held: the reviewer ({reviewer_slug}) is \
-                     {health} and not recently active. Respawn it, or ask the user to \
-                     approve override_reviewer_block."
-                )),
-            });
+        if self.reviewer_overridden(session_id, agent) {
+            return Ok(OutwardReview::Proceed(Some(
+                "note: reviewer down — user-approved override in effect; outward review \
+                 precondition skipped"
+                    .into(),
+            )));
+        }
+        if self.reviewer_dead(session_id, agent).is_some() {
+            return Ok(OutwardReview::Refuse(format!(
+                "outward publish held: the reviewer ({reviewer_slug}) is \
+                 dead and not recently active. Respawn it, or ask the user to \
+                 approve override_reviewer_block."
+            )));
         }
         let storage = self
             .storage
@@ -8256,6 +8291,70 @@ mod tests {
                 .unwrap(),
         );
         assert!(note.as_deref().unwrap_or("").contains("override"), "note: {note:?}");
+    }
+
+    /// #173: a reviewer that is thinking is not down. Its gates queue, the
+    /// replies say why the wait can be long, and nothing goes on without its
+    /// read. A dead one refuses, and an override the user approved keeps its
+    /// effect also over a stalled one.
+    #[tokio::test]
+    async fn a_stalled_reviewers_gates_wait_for_its_read() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let ask = |cmd: String| bridge.action_gate("s1".into(), "hands".into(), cmd, true);
+        let edit = |n: u8| format!("gh issue edit {n} --body-file {path}");
+        let calm = ask(edit(1)).await.unwrap();
+        assert!(!calm.contains("given no sign"), "{calm}");
+
+        bridge.notify_agent_health("s1".to_string(), "eyes", "stalled");
+        for cmd in [edit(2), "printf forced".to_string()] {
+            let reply = ask(cmd.clone()).await.unwrap();
+            assert!(reply.contains("The reviewer (eyes) has given no sign for a while; it may still be thinking, or wait for its provider's limit."), "{reply}");
+            let gate = storage.queued_gate_for_command("s1", &cmd).await.unwrap().expect("queued");
+            let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+            assert_eq!((row.status.as_str(), row.reviewed_at.is_some()), ("queued", false), "{cmd}");
+            // The hook's route gives the same words.
+            let again = bridge.park_gated_command("s1", "hands", &cmd).await.unwrap();
+            assert!(bridge.stalled_reviewer_note("s1", "hands", &again).is_some());
+        }
+        assert!(storage.pending_gate_ids("s1").await.unwrap().is_empty(), "none reached the user");
+        for epoch in [1, 2, 3] {
+            for gate in storage.queued_gates_for_session("s1").await.unwrap() {
+                deal(&bridge, &storage, eyes, gate.body_row_id.unwrap(), epoch).await;
+            }
+            bridge.reviewer_turn_ended("s1", eyes, epoch, super::super::TurnEnd::Completed, false).await;
+        }
+        assert_eq!(storage.pending_gate_ids("s1").await.unwrap().len(), 3, "its read lets them go on");
+
+        bridge.notify_agent_health("s1".to_string(), "eyes", "dead");
+        for cmd in [edit(3), "printf other".to_string()] {
+            let err = ask(cmd.clone()).await.unwrap_err().to_string();
+            assert!(err.contains("the reviewer (eyes) is dead") && err.contains("override_reviewer_block"), "{err}");
+            assert!(storage.queued_gate_for_command("s1", &cmd).await.unwrap().is_none());
+        }
+        bridge.notify_agent_health("s1".to_string(), "eyes", "stalled");
+        bridge.reviewer_override.lock().unwrap().insert("s1".to_string(), "approved".to_string());
+        let (_, _, note) = parked(bridge.park_gated_command("s1", "hands", &edit(4)).await.unwrap());
+        assert!(note.unwrap().contains("user-approved override in effect"));
+    }
+
+    /// #173 under `auto_allow`: the publication is queued as well, and it runs
+    /// only after the read.
+    #[tokio::test]
+    async fn an_automatic_publication_waits_for_a_stalled_reviewer() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
+        tool_gate::save(data.path(), &[gk("gh", GateMode::AutoAllow)]).unwrap();
+        bridge.notify_agent_health("s1".to_string(), "eyes", "stalled");
+        let command = format!("gh issue create --title fixture --body-file {path}");
+        let reply = bridge.action_gate("s1".into(), "hands".into(), command.clone(), false).await.unwrap();
+        assert!(reply.contains("QUEUED for review under auto_allow") && reply.contains("may still be thinking"), "{reply}");
+        assert_eq!(bridge.run_reviewed_auto_publications().await, 0);
+        let gate = storage.queued_gate_for_command("s1", &command).await.unwrap().unwrap();
+        assert_eq!(status_of(&storage, &gate).await, "queued");
     }
 
     /// Feedback #32: a reviewer that went down AFTER a publish queued is

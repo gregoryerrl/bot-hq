@@ -660,10 +660,11 @@ async fn handle_tool_gate(body: Incoming, bridge: Arc<SignalingBridge>) -> Respo
         }
         // 0080: the hook's refusal text must say QUEUED, not parked — the
         // agent must neither call `action_gate` again nor post the body.
-        Ok(crate::signaling::bridge::ParkOutcome::Queued { gate_id, existing }) => {
+        Ok(outcome @ crate::signaling::bridge::ParkOutcome::Queued { existing, .. }) => {
+            let note = bridge.stalled_reviewer_note(session_id, agent, &outcome);
             text_response(
                 StatusCode::OK,
-                &json!({ "gate_id": gate_id, "existing": existing, "queued": true }).to_string(),
+                &json!({ "gate_id": outcome.gate_id(), "existing": existing, "queued": true, "note": note }).to_string(),
             )
         }
         Err(e) if fenced_out(&e) => {
