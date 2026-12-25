@@ -6724,6 +6724,7 @@ enum Defer {
 #[cfg(unix)]
 mod tests {
     use super::*;
+    use crate::native::fixture::{self, git};
     use crate::native::followups::is_tag;
     use crate::native::rest::Word;
     use futures::future::BoxFuture;
@@ -7383,20 +7384,6 @@ mod tests {
         }
     }
 
-    /// git for the tests' own setup, apart from the user's configuration.
-    fn git(cwd: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .current_dir(cwd)
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("git runs");
-        assert!(out.status.success(), "git {args:?} in {}: {}", cwd.display(), String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
     /// A project with a remote, the user's own checkout, one agreed task, and
     /// a runner whose `claude` is the stand-in.
     struct World {
@@ -7431,15 +7418,7 @@ mod tests {
         async fn waiting(settle: Duration, placed: Duration) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().to_path_buf();
-            std::fs::create_dir_all(root.join("seed")).unwrap();
-            git(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
-            git(&root.join("seed"), &["init", "-q", "-b", "main"]);
-            std::fs::write(root.join("seed/README.md"), "one\n").unwrap();
-            git(&root.join("seed"), &["add", "."]);
-            git(&root.join("seed"), &["commit", "-q", "-m", "one"]);
-            git(&root.join("seed"), &["remote", "add", "origin", root.join("remote.git").to_str().unwrap()]);
-            git(&root.join("seed"), &["push", "-q", "origin", "main"]);
-            git(&root, &["clone", "-q", root.join("remote.git").to_str().unwrap(), "user"]);
+            fixture::lay_out(&root);
             std::fs::create_dir_all(root.join("home")).unwrap();
             let env: Vec<(OsString, OsString)> = [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string())]
                 .into_iter()

@@ -1522,6 +1522,7 @@ fn left_as_they_were(quiet: &view::Quiet) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::native::claude_cli::{CliReply, Ran};
+    use crate::native::fixture;
     use crate::native::library::{PushKind, Seen, Writer};
     use crate::native::runner::State;
     use serde_json::{json, Value};
@@ -1671,18 +1672,6 @@ mod tests {
         }
     }
 
-    fn git(cwd: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .current_dir(cwd)
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("git runs");
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
     struct World {
         dir: tempfile::TempDir,
         list: Arc<Listing>,
@@ -1702,15 +1691,7 @@ mod tests {
         /// The user's own checkout of a project that has a remote: where it is.
         fn a_repository(&self) -> PathBuf {
             let root = self.dir.path();
-            std::fs::create_dir_all(root.join("seed")).unwrap();
-            git(root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
-            git(&root.join("seed"), &["init", "-q", "-b", "main"]);
-            std::fs::write(root.join("seed/README.md"), "one\n").unwrap();
-            git(&root.join("seed"), &["add", "."]);
-            git(&root.join("seed"), &["commit", "-q", "-m", "one"]);
-            git(&root.join("seed"), &["remote", "add", "origin", root.join("remote.git").to_str().unwrap()]);
-            git(&root.join("seed"), &["push", "-q", "origin", "main"]);
-            git(root, &["clone", "-q", root.join("remote.git").to_str().unwrap(), "user"]);
+            fixture::lay_out(root);
             root.join("user")
         }
 

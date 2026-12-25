@@ -21,6 +21,8 @@ pub mod claude_cli;
 pub mod codex;
 pub mod db;
 pub mod deferred;
+#[cfg(all(test, unix))]
+pub(crate) mod fixture;
 pub mod followups;
 pub mod handle;
 pub mod hook;

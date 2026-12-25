@@ -1159,22 +1159,9 @@ impl Checkouts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    /// git for the tests' own setup, apart from the user's configuration.
     #[cfg(unix)]
-    fn git(cwd: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .current_dir(cwd)
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("git runs");
-        assert!(out.status.success(), "git {args:?} in {}: {}", cwd.display(), String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
+    use crate::native::fixture::{self, git};
+    use std::fs;
 
     #[cfg(unix)]
     struct World {
@@ -1188,15 +1175,7 @@ mod tests {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
-            fs::create_dir_all(root.join("seed")).unwrap();
-            git(root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
-            git(&root.join("seed"), &["init", "-q", "-b", "main"]);
-            fs::write(root.join("seed/README.md"), "one\n").unwrap();
-            git(&root.join("seed"), &["add", "."]);
-            git(&root.join("seed"), &["commit", "-q", "-m", "one"]);
-            git(&root.join("seed"), &["remote", "add", "origin", root.join("remote.git").to_str().unwrap()]);
-            git(&root.join("seed"), &["push", "-q", "origin", "main"]);
-            git(root, &["clone", "-q", root.join("remote.git").to_str().unwrap(), "user"]);
+            fixture::lay_out(root);
             // Apart from the developer's own git configuration, as the tests' setup is.
             let env = [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string())]
                 .into_iter()
