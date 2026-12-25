@@ -537,6 +537,24 @@ async fn a_refused_file_is_closed_at_once() {
     }
 }
 
+/// A file held for a moment is deleted when it is let go. What holds it here
+/// is a folder of its log's name, which no system deletes as a file.
+#[tokio::test]
+async fn a_file_held_for_a_moment_is_deleted_all_the_same() {
+    let f = fixture().await;
+    let index = f.index();
+    std::fs::write(index.file(), "no database").unwrap();
+    let held = f.path.with_file_name(format!("{FILE_NAME}-wal"));
+    std::fs::create_dir(&held).unwrap();
+    let let_go = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::remove_dir(held).unwrap();
+    });
+    index.discard().await.unwrap();
+    let_go.await.unwrap();
+    assert!(!index.file().exists());
+}
+
 /// The window can hold a row's number longer than its document stands: the
 /// number is not given to another part.
 #[tokio::test]

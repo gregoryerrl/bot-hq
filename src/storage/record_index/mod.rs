@@ -246,14 +246,28 @@ impl RecordIndex {
         for suffix in ["-wal", "-shm", ""] {
             let mut name = self.file.clone().into_os_string();
             name.push(suffix);
-            match std::fs::remove_file(PathBuf::from(name)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-                _ => {}
+            // Windows deletes no file that is still open, and one can be for a
+            // moment: sqlx only drops its connection to a file it finds to be
+            // no database, and a virus scanner reads what is new.
+            let mut tries = DELETE_TRIES;
+            while let Err(e) = std::fs::remove_file(&name) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    break;
+                }
+                tries -= 1;
+                if tries == 0 {
+                    return Err(e);
+                }
+                tokio::time::sleep(DELETE_REST).await;
             }
         }
         Ok(())
     }
 }
+
+/// How often the file's delete is tried, and the rest between two tries.
+const DELETE_TRIES: u32 = 10;
+const DELETE_REST: Duration = Duration::from_millis(100);
 
 /// How text becomes words: letters and digits, without case or accents. No
 /// stemming: with it `migrati` finds nothing while `migration` is typed. Other
