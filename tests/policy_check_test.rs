@@ -251,6 +251,54 @@ fn the_tool_gate_hook_stops_a_gh_change_without_a_keyword() {
     }
 }
 
+/// U4: the executor's hook holds a push from a repository inside the session's
+/// folder that has no hook of bot-hq's, refuses what no approval could mend,
+/// and leaves the session's own push to its own hook.
+#[cfg(unix)]
+#[test]
+fn the_tool_gate_hook_holds_a_push_that_no_hook_would_ask_for() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(data.path().join("config")).unwrap();
+    std::fs::write(data.path().join("config/general-policy.yaml"), "push_gate: ask\nforce_push: blocked\n").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().canonicalize().unwrap().join("own");
+    std::fs::create_dir_all(own.join("inner")).unwrap();
+    for repo in [own.clone(), own.join("inner")] {
+        assert!(git_in(&repo, "/dev/null".as_ref(), &["init", "-q"]).status.success());
+    }
+    install_own_hooks(&own, data.path(), None);
+    let run = |folder: &std::path::Path, command: &str| hook_with(data.path(), "tool-gate", &[], "/bin/bash", command, Some(folder));
+    for left in ["git push", "git push --force", "git -C inner status"] {
+        assert_eq!(run(&own, left), (0, String::new(), String::new()), "{left}");
+    }
+    // Written so that it means the same wherever it runs, it can be asked for.
+    let written = format!("cd {} && git push", own.join("inner").display());
+    let (code, _, err) = run(&own, &written);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("whose push hook is not bot-hq's, so it is held for approval") && err.contains("Call the `action_gate` MCP tool"), "{err}");
+    for (folder, command, says) in [
+        (own.clone(), "git -C inner push --force", "force_push policy is 'blocked' there too"),
+        (own.clone(), "git push --no-verify", "bot-hq's push hook must run"),
+        (own.clone(), "git -C \"$d\" push", "Write the folder out"),
+        (own.join("inner"), "git push", "Issue it with the folder written out"),
+    ] {
+        let (code, _, err) = run(&folder, command);
+        assert_eq!(code, 2, "{command}: {err}");
+        assert!(err.contains(says) && !err.contains("action_gate"), "{command}: {err}");
+    }
+}
+
+/// bot-hq's hooks in `repo`, written by the built program.
+fn install_own_hooks(repo: &std::path::Path, data: &std::path::Path, project: Option<&str>) {
+    let mut install = Command::new(env!("CARGO_BIN_EXE_bot-hq"));
+    install.args(["install-hooks", "--repo", repo.to_str().unwrap(), "--data-dir", data.to_str().unwrap()]);
+    if let Some(project) = project {
+        install.args(["--project", project]);
+    }
+    assert!(install.output().unwrap().status.success());
+    assert!(repo.join(".git/hooks/pre-push").is_file());
+}
+
 /// L (feedback #50): the built hook still stops a command that RUNS a
 /// keyword, and passes one that only quotes it as a grep pattern.
 #[test]
@@ -514,6 +562,10 @@ async fn the_push_hook_says_whether_its_push_is_the_whole_line() {
     std::fs::create_dir_all(paths.project_dir("pilot")).unwrap();
     std::fs::write(paths.project_dir("pilot").join("policy.yaml"), "push_gate: ask\n").unwrap();
     bot_hq::policy::hook_trust::ensure_probe(data.path()).unwrap();
+    // The session's repository, as a session has it: without bot-hq's push
+    // hook the shell hook would hold its pushes.
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(repo.path()).status().unwrap().success());
+    install_own_hooks(repo.path(), data.path(), Some("pilot"));
     let bridge = SignalingBridge::with_policy(ViolationsLog::new(data.path()), data.path().to_path_buf());
     bridge.set_hook_token(&paths.write_hook_token().unwrap());
     let storage = Storage::memory().await.unwrap();
@@ -592,6 +644,81 @@ async fn the_push_hook_says_whether_its_push_is_the_whole_line() {
         assert_eq!(said.contains("the approval still runs the push"), whole, "{case}: {said}");
         assert_eq!(said.contains("a later approval pushes nothing"), !whole, "{case}: {said}");
     }
+    server.shutdown();
+}
+
+/// Another project's repository with bot-hq's hooks is no second repository
+/// to hold: its hook asks with the policy of the session that pushes, though
+/// it names a project that lets pushes through.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_managed_hook_of_another_project_asks_for_the_session_that_pushes() {
+    use bot_hq::policy::{session_policy, Policy, PushGateMode, ViolationsLog};
+    use bot_hq::{paths::Paths, signaling::{SignalingBridge, start_signaling_server}, storage::Storage};
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let paths = Paths::for_data_dir(data.path().to_path_buf());
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::create_dir_all(paths.project_dir("other")).unwrap();
+    std::fs::write(paths.project_dir("other").join("policy.yaml"), "push_gate: auto\n").unwrap();
+    let snapshot = session_policy::SessionPolicy {
+        policy: Policy { push_gate: PushGateMode::Ask, ..Policy::default() },
+        tool_gate: vec![],
+    };
+    session_policy::write_session_policy(data.path(), "s-push", &snapshot).unwrap();
+    let (own, other, remote) = (root.join("own"), root.join("other"), root.join("remote"));
+    for repo in [&own, &other, &remote] {
+        std::fs::create_dir_all(repo).unwrap();
+    }
+    let git = |repo: &std::path::Path, args: &[&str]| {
+        let out = git_in(repo, "/dev/null".as_ref(), args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&remote, &["init", "-q", "--bare"]);
+    git(&other, &["init", "-q"]);
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    install_own_hooks(&other, data.path(), Some("other"));
+
+    let bridge = SignalingBridge::with_policy(ViolationsLog::new(data.path()), data.path().to_path_buf());
+    bridge.set_hook_token(&paths.write_hook_token().unwrap());
+    let storage = Storage::memory().await.unwrap();
+    storage.create_session("s-push", "fixture", Some(own.to_str().unwrap())).await.unwrap();
+    storage.ensure_session_roster("s-push", bot_hq::storage::MAX_SESSION_PARTICIPANTS).await.unwrap();
+    bridge.set_storage(storage.clone()).await;
+    let server = start_signaling_server(bridge.clone()).await.unwrap();
+    paths.write_signaling_addr(server.local_addr).unwrap();
+
+    let push = {
+        let (data, other, remote) = (data.path().to_path_buf(), other.clone(), remote.clone());
+        tokio::task::spawn_blocking(move || {
+            Command::new("git")
+                .current_dir(&other)
+                .args(["push", remote.to_str().unwrap(), "HEAD:refs/heads/x"])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("BOT_HQ_SESSION_ID", "s-push").env("BOT_HQ_AGENT", "hands").env("BOT_HQ_DATA_DIR", &data)
+                .env_remove("BOT_HQ_PROJECT").env_remove("BOT_HQ_PUSH_NONCE").env_remove("BOT_HQ_LINE_IS_ONE_PUSH")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        })
+    };
+    let card = loop {
+        let ended = push.is_finished();
+        let rows = storage.tray_entries_for_session("s-push").await.unwrap();
+        let card = rows.into_iter().find(|row| row.status == "pending");
+        if card.is_some() || ended {
+            break card;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let Some(card) = card else {
+        panic!("no card: {}", String::from_utf8_lossy(&push.await.unwrap().stderr));
+    };
+    bridge.resolve_choice(&card.choice_id, "Reject".into()).await.unwrap();
+    assert!(!push.await.unwrap().status.success());
+    assert_eq!(git(&remote, &["for-each-ref"]), "", "nothing arrived");
     server.shutdown();
 }
 

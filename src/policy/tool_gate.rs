@@ -499,6 +499,8 @@ pub enum GateReason {
     Keyword(GateMatch),
     /// A `gh` command that is no plain read, as the texts name it.
     GhChange(String),
+    /// A push whose own hook would not ask ([`super::push_check`]), and why.
+    Push(String),
 }
 
 impl GateReason {
@@ -509,6 +511,7 @@ impl GateReason {
                 "`{said}` is not one of the plain reads ({}), so it is held by default",
                 gh_commands::READ_WORDS.join(", ")
             ),
+            GateReason::Push(why) => why.clone(),
         }
     }
 }

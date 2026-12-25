@@ -656,8 +656,9 @@ function ToolGateSection({ className }: { className?: string }) {
             no approval prompt; publications still receive the session's review
             before running automatically. Case-insensitive keyword matching against the command or
             tool name; commands with no matching keyword run normally, but
-            for a <code>gh</code> command that is no plain read: it always asks,
-            unless an Auto-allow keyword names it.
+            for two kinds that always ask: a <code>gh</code> command that is no
+            plain read, unless an Auto-allow keyword names it, and, where pushes
+            ask, a push past bot-hq's own push hook.
           </p>
         </div>
         {dirty && (

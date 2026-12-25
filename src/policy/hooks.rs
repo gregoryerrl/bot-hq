@@ -36,6 +36,7 @@ use crate::native::checkout::added_lines;
 use crate::policy::violations::{ViolationKind, ViolationOutcome, ViolationsLog};
 use crate::policy::hook_strict::{self, StrictContext};
 use crate::policy::hook_trust::{hook_place, HookPlace};
+use crate::policy::push_check::{self, PushPlace, PushVerdict};
 use crate::policy::tool_gate::GateReason;
 use crate::policy::Policy;
 use anyhow::{anyhow, Context, Result};
@@ -1946,8 +1947,9 @@ fn classify_push_response(status: reqwest::StatusCode, body: &str) -> PushDecisi
 /// permission layer; stderr is fed back to the agent. So this hook blocks via
 /// exit 2, NOT JSON.
 /// FAIL-OPEN (exit 0) on any parse/IO error: a hook bug must never brick every
-/// Bash call; the prompt rules remain as the other layer. Without a keyword a
-/// `gh` command that is no plain read is still held.
+/// Bash call; the prompt rules remain as the other layer. Without a keyword
+/// two things are still held: a `gh` command that is no plain read, and a push
+/// whose own hook would not ask (`policy::push_check`).
 fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str>) -> Result<i32> {
     use std::io::Read;
     let mut buf = String::new();
@@ -1985,10 +1987,18 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
     // resolved policy decides (its snapshot is canonical); a policy that cannot
     // be read leaves the keyword gate in charge alone (fail open, like the rest
     // of this hook).
-    let listed = Policy::resolve(data_dir, project, session_id)
-        .ok()
-        .and_then(|policy| crate::policy::data_reads::match_command(&policy, &command));
-    if listed.is_none() && needs_auto_publication_review(&command, &keywords) {
+    let policy = Policy::resolve(data_dir, project, session_id).ok();
+    let listed = policy.as_ref().and_then(|policy| crate::policy::data_reads::match_command(policy, &command));
+    let push = match push_verdict(data_dir, policy.as_ref(), &buf, session_id, &command) {
+        // Never parked: there is nothing to approve in it as it stands.
+        Some(PushVerdict::Refuse(refusal)) => {
+            eprintln!("{refusal}");
+            return Ok(2);
+        }
+        Some(PushVerdict::Hold(why)) => Some(GateReason::Push(why)),
+        None => None,
+    };
+    if listed.is_none() && push.is_none() && needs_auto_publication_review(&command, &keywords) {
         let prepared = match (sid.as_deref(), hook_runtime().ok()) {
             (Some(session), Some(rt)) => rt.block_on(review_auto_gate(data_dir, session, &hook_agent(), &command)),
             _ => None,
@@ -2006,6 +2016,7 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
     // leaves `parked` None and the refusal falls back to the call-action_gate
     // wording. The command stays blocked either way.
     let gated = listed.is_some()
+        || push.is_some()
         || crate::policy::tool_gate::match_keyword("Bash", &command, &keywords)
             == Some(crate::policy::tool_gate::GateMode::Gate);
     let parked = match (gated, sid.as_deref()) {
@@ -2018,9 +2029,10 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
         },
         _ => None,
     };
-    let (code, message) = match &listed {
-        Some(read) => (2, Some(listed_read_refusal(&command, read, parked.as_ref()))),
-        None => tool_gate_exit(&command, &keywords, parked.as_ref()),
+    let (code, message) = match (&listed, &push) {
+        (Some(read), _) => (2, Some(listed_read_refusal(&command, read, parked.as_ref()))),
+        (None, Some(why)) => (2, Some(gate_refusal_text(&command, parked.as_ref(), Some(why)))),
+        (None, None) => tool_gate_exit(&command, &keywords, parked.as_ref()),
     };
     if let Some(m) = message {
         // Exit 2 = claude-code "blocking error": stops the tool call and feeds
@@ -2028,6 +2040,43 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
         eprintln!("{m}");
     }
     Ok(code)
+}
+
+/// What becomes of a line with a push whose own hook would not ask
+/// (`policy::push_check`), run in the folder the hook's `payload` names.
+fn push_verdict(
+    data_dir: &Path,
+    policy: Option<&Policy>,
+    payload: &str,
+    session_id: Option<&str>,
+    command: &str,
+) -> Option<PushVerdict> {
+    let shell = payload_folder(payload).or_else(|| std::env::current_dir().ok())?;
+    let session = || session_folder(data_dir, session_id?);
+    push_check::check(command, &PushPlace { data_dir, policy, shell: &shell, session: &session })
+}
+
+/// The folder a hook's payload says its command runs in. Claude Code's moves
+/// with the shell's `cd`; Codex's is the call's own working folder since
+/// 0.166.0; before that it was the session's.
+fn payload_folder(payload: &str) -> Option<PathBuf> {
+    let payload: serde_json::Value = serde_json::from_str(payload).ok()?;
+    payload.get("cwd")?.as_str().map(PathBuf::from)
+}
+
+/// The session's working folder, read as [`query_open_blocking`] reads.
+fn session_folder(data_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::ConnectOptions;
+    let db_path = crate::paths::Paths::for_data_dir(data_dir.to_path_buf()).db_path;
+    let read = async {
+        let mut conn = SqliteConnectOptions::new().filename(db_path).read_only(true).connect().await?;
+        sqlx::query_scalar::<_, Option<String>>("SELECT working_repo_path FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&mut conn)
+            .await
+    };
+    hook_runtime().ok()?.block_on(read).ok()??.map(PathBuf::from)
 }
 
 /// What a Codex participant may do, as the app's roster answers it: the
@@ -2163,17 +2212,27 @@ fn run_codex_gate_phased(
     let sid = Some(session_id);
     let mut automatic_review = None;
     let mut needs_automatic_review = false;
+    let mut push = None;
     let (keywords, listed, parked) = match (posture, payload.command.as_deref()) {
         (CodexPosture::EditFiles, Some(command)) => {
             note_push_line(data_dir, session_id, agent, command);
             let keywords = crate::policy::tool_gate::resolve_keywords(data_dir, sid);
-            let listed = Policy::resolve(data_dir, project, sid)
-                .ok()
-                .and_then(|policy| crate::policy::data_reads::match_command(&policy, command));
+            let policy = Policy::resolve(data_dir, project, sid).ok();
+            let listed = policy.as_ref().and_then(|policy| crate::policy::data_reads::match_command(policy, command));
+            phases.enter("push-check");
+            push = match push_verdict(data_dir, policy.as_ref(), &buf, sid, command) {
+                Some(PushVerdict::Refuse(refusal)) => {
+                    eprintln!("{refusal}");
+                    return 2;
+                }
+                Some(PushVerdict::Hold(why)) => Some(GateReason::Push(why)),
+                None => None,
+            };
             let gated = listed.is_some()
+                || push.is_some()
                 || crate::policy::tool_gate::match_keyword("Bash", command, &keywords)
                     == Some(crate::policy::tool_gate::GateMode::Gate);
-            let parked = if listed.is_none() && needs_auto_publication_review(command, &keywords) {
+            let parked = if listed.is_none() && push.is_none() && needs_auto_publication_review(command, &keywords) {
                 needs_automatic_review = true;
                 phases.enter("review-auto-gate");
                 automatic_review = rt.block_on(review_auto_gate(data_dir, session_id, agent, command));
@@ -2195,8 +2254,11 @@ fn run_codex_gate_phased(
         _ => (Vec::new(), None, None),
     };
     phases.enter("decide");
+    let command = payload.command.as_deref().unwrap_or("");
     let (code, message) = if needs_automatic_review {
-        auto_review_exit(payload.command.as_deref().unwrap_or(""), automatic_review.as_ref())
+        auto_review_exit(command, automatic_review.as_ref())
+    } else if let (Some(why), None) = (&push, &listed) {
+        (2, Some(gate_refusal_text(command, parked.as_ref(), Some(why))))
     } else {
         codex_gate_decision(posture, &payload, &keywords, listed, parked.as_ref())
     };
@@ -3090,6 +3152,52 @@ fn render_hook_body(
         marker = MANAGED_MARKER,
         project = project.unwrap_or("<none>"),
     )
+}
+
+/// Whether `hook` is a `pre-push` of [`install_hooks`]' that asks with the
+/// policies of `data_dir`: the file itself, or the one written beside a
+/// project's own hook when that one runs it.
+pub(crate) fn is_own_push_hook(hook: &Path, data_dir: &Path) -> bool {
+    // git passes over a hook that is not executable.
+    let read = |path: &Path| std::fs::read_to_string(path).ok().filter(|_| is_executable(path));
+    let Some(body) = read(hook) else { return false };
+    if asks_with(&body, data_dir) {
+        return true;
+    }
+    let beside = format!("{}.bot-hq", HookKind::PrePush.filename());
+    body.lines().any(|line| !line.trim_start().starts_with('#') && line.contains(&beside))
+        && read(&hook.with_file_name(&beside)).is_some_and(|body| asks_with(&body, data_dir))
+}
+
+/// Whether `body` is a [`render_hook_body`] for `data_dir` whose program is
+/// still there. The first line that is no comment decides.
+fn asks_with(body: &str, data_dir: &Path) -> bool {
+    if !body.contains(MANAGED_MARKER) {
+        return false;
+    }
+    let line = body.lines().find(|line| !line.starts_with('#') && !line.trim().is_empty()).unwrap_or_default();
+    let between = format!(" policy-check {} --data-dir ", HookKind::PrePush.filename());
+    let Some((program, rest)) = line.strip_prefix("exec ").and_then(|line| line.split_once(&between)) else {
+        return false;
+    };
+    let program = program.trim_matches(['\'', '"']).replace("'\\''", "'");
+    let names = |folder: &Path| {
+        let folder = shell_quote(&folder.display().to_string());
+        rest.strip_prefix(folder.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    Path::new(&program).is_file() && (names(data_dir) || data_dir.canonicalize().is_ok_and(|real| names(&real)))
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 fn shell_quote(s: &str) -> String {
@@ -5118,6 +5226,38 @@ mod tests {
     /// The Codex payload parser: `tool_name` always, the command only for the
     /// shell tool, and a payload that is not JSON is `None` — the caller fails
     /// CLOSED on it, unlike the claude hook (whose permission layer backs it).
+    /// The payload as Codex 0.177.4 writes it for a call with a working folder
+    /// of its own: the folder is in `cwd` alone, not beside the command.
+    #[cfg(unix)]
+    #[test]
+    fn a_push_is_judged_in_the_folder_the_codex_payload_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (data, own) = (root.join("data"), root.join("own"));
+        for folder in [&data, &own.join("inner")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for repo in [&own, &own.join("inner")] {
+            assert!(crate::process::command("git").args(["init", "-q"]).current_dir(repo).status().unwrap().success());
+        }
+        install_hooks(&own, &data, None).unwrap();
+        let policy = Policy { push_gate: crate::policy::PushGateMode::Ask, ..Policy::default() };
+        let judge = |folder: &Path| {
+            let payload = serde_json::json!({
+                "session_id": "01a2aee1-0000-7000-8000-000000000001", "turn_id": "01a2aee1-0000-7000-8000-000000000002",
+                "transcript_path": null, "cwd": folder, "hook_event_name": "PreToolUse", "model": "gpt-6.2-sol",
+                "permission_mode": "bypassPermissions", "tool_name": "Bash", "tool_input": {"command": "git push"},
+                "tool_use_id": "call_1"
+            });
+            push_verdict(&data, Some(&policy), &payload.to_string(), None, "git push")
+        };
+        assert_eq!(judge(&own), None, "its own hook asks");
+        match judge(&own.join("inner")) {
+            Some(PushVerdict::Refuse(text)) => assert!(text.starts_with(&format!("This push runs in {}, ", own.join("inner").display())), "{text}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn codex_hook_payload_parses_tool_name_and_bash_command() {
         let p = CodexHookPayload::parse(r#"{"tool_name":"Bash","tool_input":{"command":" git push "},"turn_id":"t1","tool_use_id":"call_9"}"#).unwrap();

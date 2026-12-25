@@ -15,6 +15,7 @@
 
 use super::util::gate_verdict;
 use super::*;
+use crate::policy::push_check::{self, PushPlace, PushVerdict};
 use crate::policy::tool_gate::{self, GateMode};
 use crate::policy::ViolationOutcome;
 use crate::storage::row_begins::{
@@ -365,7 +366,12 @@ impl SignalingBridge {
             .as_ref()
             .map(|d| tool_gate::resolve_keywords(d, Some(session_id)))
             .unwrap_or_default();
-        if !outward_command(command)
+        let push = self.push_verdict(session_id, command).await;
+        if let Some(PushVerdict::Refuse(refusal)) = &push {
+            anyhow::bail!("{refusal}");
+        }
+        if push.is_some()
+            || !outward_command(command)
             || tool_gate::match_keyword("Bash", command, &keywords) != Some(GateMode::AutoAllow)
             || crate::policy::data_reads::match_command(&policy, command).is_some()
         {
@@ -544,6 +550,12 @@ impl SignalingBridge {
         if let Some(refusal) = crate::policy::shell_lint::zsh_trap(&tool_gate::gate_shell(), &command) {
             anyhow::bail!("{refusal}");
         }
+        // Refused whatever else would hold it: approved, it would still run
+        // past bot-hq's push hook.
+        let push = self.push_verdict(&session_id, &command).await;
+        if let Some(PushVerdict::Refuse(refusal)) = &push {
+            anyhow::bail!("{refusal}");
+        }
         let bound = req
             .run_timeout_secs
             .map(std::time::Duration::from_secs)
@@ -596,7 +608,11 @@ impl SignalingBridge {
             Some(d) => tool_gate::resolve_keywords(d, Some(&session_id)),
             None => Vec::new(),
         };
-        match tool_gate::match_keyword("Bash", &command, &keywords) {
+        let mode = match push {
+            Some(_) => Some(GateMode::Gate),
+            None => tool_gate::match_keyword("Bash", &command, &keywords),
+        };
+        match mode {
             Some(GateMode::AutoAllow) if outward_command(&command) => {
                 match self.prepare_auto_publication(&session_id, &agent, &command, approve_after.as_deref(), req.run_timeout_secs).await? {
                     AutoPublishPreparation::Direct { note } => self.execute_direct_command(&session_id, &command, bound, direct?).await
@@ -2093,13 +2109,15 @@ impl SignalingBridge {
     /// not read as a first ask). The card face shows the lines after the
     /// command; the command itself has its own block.
     async fn gate_card_prompt(&self, session_id: &str, command: &str, extra: &str) -> String {
-        let why = self
-            .data_dir
-            .as_ref()
-            .map(|d| tool_gate::resolve_keywords(d, Some(session_id)))
-            .and_then(|kws| tool_gate::gate_reason("Bash", command, &kws))
-            .map(|reason| format!("\n\n{}.", reason.describe()))
-            .unwrap_or_default();
+        let why = match self.push_verdict(session_id, command).await {
+            Some(PushVerdict::Hold(why)) => Some(tool_gate::GateReason::Push(why)),
+            _ => self
+                .data_dir
+                .as_ref()
+                .map(|d| tool_gate::resolve_keywords(d, Some(session_id)))
+                .and_then(|kws| tool_gate::gate_reason("Bash", command, &kws)),
+        };
+        let why = why.map(|reason| format!("\n\n{}.", reason.describe())).unwrap_or_default();
         let storage = self.storage.lock().await.clone();
         let prior_rejection = match storage {
             Some(storage) => storage
@@ -2115,6 +2133,26 @@ impl SignalingBridge {
             })
             .unwrap_or_default();
         format!("Run gated command in this session's repo?\n\n`{command}`{why}{extra}{rejected}")
+    }
+
+    /// What becomes of `command` for a push in it whose own hook would not
+    /// ask (`policy::push_check`), run where a gated command runs.
+    async fn push_verdict(&self, session_id: &str, command: &str) -> Option<PushVerdict> {
+        if !push_check::may_push(command) {
+            return None;
+        }
+        let data_dir = self.data_dir.clone()?;
+        let repo = self.session_working_repo(session_id).await?;
+        let policy = self.resolve_policy_for(session_id).await.ok();
+        let command = command.to_string();
+        let judged = tokio::task::spawn_blocking(move || {
+            let session = || Some(repo.clone());
+            push_check::check(&command, &PushPlace { data_dir: &data_dir, policy: policy.as_ref(), shell: &repo, session: &session })
+        });
+        judged.await.unwrap_or_else(|error| {
+            tracing::error!(%error, session_id, "the push check broke off");
+            Some(PushVerdict::Refuse("NOT RUN: bot-hq could not judge the push in this command. Nothing was parked.".to_string()))
+        })
     }
 
     /// A path as `command` will read it: a relative one resolves against the
@@ -3304,6 +3342,13 @@ impl SignalingBridge {
             }
             let keywords = self.data_dir.as_ref().map(|d| tool_gate::resolve_keywords(d, Some(&row.session_id))).unwrap_or_default();
             let policy = self.resolve_policy_for(&row.session_id).await;
+            let push = self.push_verdict(&row.session_id, command).await;
+            // What no approval could mend never becomes a card.
+            if let Some(PushVerdict::Refuse(refusal)) = &push {
+                let why = format!("a push in it is refused now. {refusal} The command");
+                self.withdraw_queued_row(&storage, &row.session_id, &row, "withdrawn: a push in it is refused", &why).await;
+                continue;
+            }
             let caller_can_execute = storage.participant_by_slug(&row.session_id, &row.agent).await.ok().flatten()
                 .filter(|p| p.enabled).and_then(|p| crate::agents::CapabilitySet::from_json(&p.capabilities))
                 .is_some_and(|c| c.contains(crate::agents::Capability::EditFiles));
@@ -3312,6 +3357,7 @@ impl SignalingBridge {
                 Ok(ref p) if crate::policy::data_reads::match_command(p, command).is_some() => Some("the command is now a listed data read"),
                 _ if !caller_can_execute => Some("the requester is no longer enabled for shell writes"),
                 _ if !outward_command(command) || tool_gate::match_keyword("Bash", command, &keywords) != Some(GateMode::AutoAllow) => Some("the command no longer has an outward auto_allow rule"),
+                _ if push.is_some() => Some("a push in it runs where bot-hq's push hook would not ask"),
                 _ => None,
             };
             if let Some(reason) = reason {
@@ -3384,15 +3430,6 @@ impl SignalingBridge {
         row: &crate::storage::SessionTrayEntry,
         veto: &crate::storage::Finding,
     ) {
-        if storage
-            .withdraw_queued_gate(&row.choice_id, crate::storage::FINDING_WITHDRAWAL_REASON)
-            .await
-            .unwrap_or(0)
-            != 1
-        {
-            return;
-        }
-        let command = row.command_text.clone().unwrap_or_default();
         let finding = &veto.finding_uid[..veto.finding_uid.len().min(8)];
         let why = if veto.gate_id.is_some() {
             format!(
@@ -3410,6 +3447,23 @@ impl SignalingBridge {
                  disposition it first"
             )
         };
+        self.withdraw_queued_row(storage, session_id, row, crate::storage::FINDING_WITHDRAWAL_REASON, &why).await;
+    }
+
+    /// Withdraw a queued row for `reason`, as its record keeps it, and say
+    /// `why` in the channel. A lost race does nothing.
+    async fn withdraw_queued_row(
+        &self,
+        storage: &crate::storage::Storage,
+        session_id: &str,
+        row: &crate::storage::SessionTrayEntry,
+        reason: &str,
+        why: &str,
+    ) {
+        if storage.withdraw_queued_gate(&row.choice_id, reason).await.unwrap_or(0) != 1 {
+            return;
+        }
+        let command = row.command_text.clone().unwrap_or_default();
         let (notice, envelope) = with_command(&command, |shown| {
             format!("{WITHDRAWN} {} {} withdrawn — {why}: {shown}", queued_subject_label(row, &command), row.choice_id)
         });
@@ -3959,6 +4013,101 @@ mod tests {
             .await
             .unwrap();
         bridge
+    }
+
+    /// `inner`, a second repository in the session's folder: one commit, and a
+    /// bare `remote` beside it to push to. The session's pushes ask.
+    #[cfg(unix)]
+    fn second_repository(data: &Path, repo: &Path) -> impl Fn(&str, &[&str]) -> String {
+        std::fs::create_dir_all(data.join("config")).unwrap();
+        std::fs::write(data.join("config").join("general-policy.yaml"), "push_gate: ask\nforce_push: blocked\n").unwrap();
+        let repo = repo.to_path_buf();
+        let git = move |folder: &str, args: &[&str]| {
+            let out = crate::process::command("git")
+                .current_dir(repo.join(folder))
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(".", &["init", "-q", "inner"]);
+        git(".", &["init", "-q", "--bare", "remote"]);
+        git("inner", &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git("inner", &["remote", "add", "origin", "../remote"]);
+        git
+    }
+
+    /// A push that no hook of bot-hq's would ask for waits for the user, an
+    /// `auto_allow` on pushes or not, and approved it runs where it was written
+    /// for. What no approval could mend is not parked at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_push_from_a_second_repository_waits_and_then_runs_there() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let git = second_repository(data.path(), repo.path());
+        let bridge = bridge_with(data.path(), &[gk("git push", GateMode::AutoAllow)], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        for (command, forced) in [("git -C \"$d\" push", false), ("cd inner && git push -f", false), ("cd inner && git push -f", true)] {
+            let refusal = bridge.action_gate("s1".into(), "hands".into(), command.into(), forced).await.unwrap_err().to_string();
+            assert!(refusal.starts_with("NOT RUN: "), "{command}: {refusal}");
+        }
+        assert!(storage.pending_gate_ids("s1").await.unwrap().is_empty());
+
+        let command = "cd inner && git push origin HEAD:refs/heads/x";
+        let reply = bridge.action_gate("s1".into(), "hands".into(), command.into(), false).await.unwrap();
+        assert!(reply.starts_with("action_gate: parked for the user"), "{reply}");
+        assert_eq!(git("remote", &["for-each-ref"]), "", "nothing runs before the answer");
+        let gate = storage.pending_gate_ids("s1").await.unwrap().pop().unwrap();
+        let card = storage.get_tray_entry(&gate).await.unwrap().unwrap().prompt;
+        assert!(card.contains("this push runs in ") && card.contains("/inner, whose push hook is not bot-hq's, so it is held for approval."), "{card}");
+        bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
+        assert_eq!(git("remote", &["rev-parse", "x"]), git("inner", &["rev-parse", "HEAD"]));
+    }
+
+    /// Publishing under `auto_allow` does not carry such a push past the card.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_automatic_publication_with_such_a_push_needs_the_card() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let _git = second_repository(data.path(), repo.path());
+        let (bridge, _storage, _, path, _) = outward_fixture(&data, &repo).await;
+        tool_gate::save(data.path(), &[gk("gh", GateMode::AutoAllow)]).unwrap();
+        let publish = format!("gh issue create --title x --body-file {path}");
+        for (command, card) in [(publish.clone(), false), (format!("{publish} && git -C inner push"), true)] {
+            match bridge.prepare_auto_publication("s1", "hands", &command, None, None).await.unwrap() {
+                AutoPublishPreparation::Deferred { approval_required, .. } => assert_eq!(approval_required, card, "{command}"),
+                _ => panic!("{command}: nobody has read it yet"),
+            }
+        }
+        let forced = format!("{publish} && git -C inner push -f");
+        assert!(bridge.prepare_auto_publication("s1", "hands", &forced, None, None).await.is_err());
+    }
+
+    /// The same between the review and the run: a push that would wait becomes a
+    /// card, one that no approval could mend is withdrawn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reviewed_publication_is_judged_again_before_it_runs() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let _git = second_repository(data.path(), repo.path());
+        let (bridge, storage, _, path, _) = outward_fixture(&data, &repo).await;
+        tool_gate::save(data.path(), &[gk("gh", GateMode::AutoAllow)]).unwrap();
+        let ran = repo.path().join("ran");
+        for (id, push, status) in [("held", "git -C inner push", "pending"), ("refused", "git -C inner push -f", "withdrawn")] {
+            let publish = format!("gh() {{ touch {}; }}; gh issue create --title x --body-file {path} && {push}", posix_path(&ran));
+            storage.insert_queued_gate_with_approval("s1", id, "hands", "fixture", &publish, false).await.unwrap();
+            bridge.record_body_digest("s1", id, &publish).await;
+            let body = storage.post_to_channel("s1", "system", None, "system_notice", "body", None).await.unwrap().message_id();
+            storage.set_tray_body_row(id, body).await.unwrap();
+            storage.mark_auto_gate_reviewed(id, body).await.unwrap();
+            assert_eq!(bridge.run_reviewed_auto_publications().await, 0, "{id}");
+            let row = storage.get_tray_entry(id).await.unwrap().unwrap();
+            assert_eq!(row.status, status, "{id}: {:?}", row.picked_option);
+        }
+        assert!(!ran.exists());
+        assert_eq!(storage.pending_gate_ids("s1").await.unwrap(), ["held"]);
     }
 
     /// A `gh` command that is no plain read parks with no keyword, and its card

@@ -391,7 +391,8 @@ function SessionToolGateSection({
             emptyState={
               <p className="py-1 font-code-sm text-code-sm text-muted">
                 No keywords — only what always asks is gated in this session: a{" "}
-                <code>gh</code> command that is no plain read.
+                <code>gh</code> command that is no plain read, and, where pushes
+                ask, a push past bot-hq's own push hook.
               </p>
             }
             footer={(addRow) => (

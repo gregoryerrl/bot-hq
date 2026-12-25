@@ -1,0 +1,791 @@
+//! A `git push` whose own hook would not ask.
+//!
+//! The approval of a push is a git hook that bot-hq installs in a session's
+//! repository. A clone or a submodule inside the session's folder has none, so
+//! a push from there went out with no card. This check reads the command line
+//! before it runs, asks git which hooks each push in it uses, and holds the
+//! push for the same approval when they are not bot-hq's. It asks nothing about
+//! a push whose hook asks: that hook goes on deciding.
+//!
+//! "bot-hq's hook" is one that asks in THIS session: the managed `pre-push` of
+//! any repository that names this data folder. It resolves the policy of the
+//! session in its environment, whatever project it was written for.
+//!
+//! Not seen: a push inside a script file, a function, an alias of git's or an
+//! interpreter's text; one whose word `push`, or whose program behind a wrapper,
+//! the shell computes; one that `--recurse-submodules` makes in a submodule;
+//! what a repository's own configuration, or one in `GIT_CONFIG_*`, turns into a
+//! forced push; a hooks folder that an earlier command of the same line moves.
+//! `git send-pack` runs no hook in any repository and is not held.
+
+use std::path::{Component, Path, PathBuf};
+
+use super::read_only_rules::DATA_TOOLS;
+use super::{ForcePushMode, Policy, PushGateMode};
+use crate::signaling::{commands_run, RunCommand, Word};
+
+/// What becomes of a line with such a push.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushVerdict {
+    /// Not run and not parked; the text says what to do.
+    Refuse(String),
+    /// It waits for the user's approval; the text is the card's reason.
+    Hold(String),
+}
+
+/// Where a line is judged.
+pub struct PushPlace<'a> {
+    pub data_dir: &'a Path,
+    /// `None` when it cannot be read; then nothing is taken as allowed.
+    pub policy: Option<&'a Policy>,
+    /// The folder the line would run in.
+    pub shell: &'a Path,
+    /// The session's folder, where bot-hq runs an approved command. Asked only
+    /// for a line that is held.
+    pub session: &'a dyn Fn() -> Option<PathBuf>,
+}
+
+const WRITE_IT_OUT: &str = "NOT RUN: bot-hq cannot tell which repository this push runs in, because the shell computes \
+    the folder. Write the folder out: `cd <folder> && git push …`.";
+
+const HOOK_MUST_RUN: &str = "NOT RUN: bot-hq's push hook must run, and this command turns it off (`--no-verify`, another \
+    hooks folder, or another git configuration). Push without that. Nothing was parked.";
+
+/// Whether `command` can hold a push at all, before anything is asked about it.
+/// The shell joins `pu"sh"` and `pu\sh` to the same word.
+pub fn may_push(command: &str) -> bool {
+    command.replace(['"', '\'', '\\', '\n'], "").contains("push")
+}
+
+/// Judge every push of `command`; `None` when none of them needs anything.
+pub fn check(command: &str, place: &PushPlace) -> Option<PushVerdict> {
+    if !may_push(command) {
+        return None;
+    }
+    let asks = place.policy.is_none_or(|p| p.push_gate == PushGateMode::Ask);
+    let no_force = place.policy.is_none_or(|p| p.force_push == ForcePushMode::Blocked);
+    let runs = commands_run(command);
+    let mut held = None;
+    for (at, run) in runs.iter().enumerate() {
+        let Some(push) = Push::of(run, &runs[..at]) else { continue };
+        // Under `auto` a push goes through whatever its hook is, but for what
+        // is refused under both settings.
+        let refusable = push.skips_hook || !push.overrides.is_empty() || (no_force && push.forced.is_some());
+        if !asks && !refusable {
+            continue;
+        }
+        let Some(folders) = push.folders(run, &runs[..at], place.shell) else {
+            return Some(PushVerdict::Refuse(WRITE_IT_OUT.to_string()));
+        };
+        for folder in &folders {
+            let asks_here = push.runs_own_hook(folder, true, place.data_dir);
+            if push.skips_hook || !asks_here {
+                let would_ask = asks_here || (!push.overrides.is_empty() && push.runs_own_hook(folder, false, place.data_dir));
+                if would_ask {
+                    return Some(PushVerdict::Refuse(HOOK_MUST_RUN.to_string()));
+                }
+            }
+            if asks_here {
+                continue;
+            }
+            if let Some(forced) = push.forced.as_deref().filter(|_| no_force) {
+                return Some(PushVerdict::Refuse(format!(
+                    "NOT RUN: this push runs in {}, whose push hook is not bot-hq's, and {}. The session's force_push \
+                     policy is 'blocked' there too. Nothing was parked.",
+                    push.place_in(folder).display(),
+                    forcing(forced)
+                )));
+            }
+            if !asks {
+                continue;
+            }
+            // An approved command runs in the session's folder.
+            let elsewhere = Path::new("/nowhere");
+            let fixed = push.folders(run, &runs[..at], elsewhere).as_ref() == Some(&folders);
+            if !fixed && !(place.session)().is_some_and(|session| same_folder(&session, place.shell)) {
+                let folder = folder.display();
+                return Some(PushVerdict::Refuse(format!(
+                    "This push runs in {folder}, whose push hook is not bot-hq's, so it needs the user's approval. Issue \
+                     it with the folder written out: `cd {folder} && git push …`."
+                )));
+            }
+            held.get_or_insert_with(|| {
+                let forced = push.forced.as_deref().map(|word| format!("; {}", forcing(word))).unwrap_or_default();
+                format!("this push runs in {}, whose push hook is not bot-hq's, so it is held for approval{forced}", push.place_in(folder).display())
+            });
+        }
+    }
+    held.map(PushVerdict::Hold)
+}
+
+fn forcing(word: &str) -> String {
+    format!("`{word}` forces it, deletes a branch, or hides which branch it pushes")
+}
+
+/// One `git push` as the line writes it.
+#[derive(Default)]
+struct Push {
+    /// `-C <folder>` and `env -C <folder>`, in their order; `None` in place of
+    /// one the shell computes.
+    moves: Vec<Option<PathBuf>>,
+    /// Options and variables that say which repository: `--git-dir`, `GIT_DIR`.
+    location: Settings,
+    /// Those that can say where its hooks lie: `-c`, `GIT_CONFIG_…`, `HOME`.
+    overrides: Settings,
+    /// `--no-verify`.
+    skips_hook: bool,
+    /// The word that forces it or deletes a branch.
+    forced: Option<String>,
+}
+
+#[derive(Default)]
+struct Settings {
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+impl Settings {
+    fn is_empty(&self) -> bool {
+        self.args.is_empty() && self.env.is_empty()
+    }
+}
+
+impl Push {
+    /// The push `run` makes, if it makes one; `before` are the line's commands
+    /// in front of it.
+    fn of(run: &RunCommand, before: &[RunCommand]) -> Option<Self> {
+        let words = run.words.as_slice();
+        // Behind a wrapper bot-hq need not know: `timeout 5 git push`. A
+        // program the shell computes is taken for git: `$g -C inner push`.
+        let named = words.iter().position(|w| w.text.rsplit('/').next() == Some("git"));
+        let computed = named.is_none() && run.program.contains(['$', '`']);
+        let git = match named {
+            _ if run.tool == "git" || computed => 0,
+            _ if DATA_TOOLS.contains(&run.tool.as_str()) => return None,
+            named => named? + 1,
+        };
+        let mut push = Push::default();
+        let mut rest = words[git..].iter();
+        let verb = loop {
+            let word = rest.next()?;
+            let text = word.text.as_str();
+            match text {
+                "-C" => push.moves.push(rest.next().and_then(folder_of)),
+                "-c" => push.overrides.args.extend(["-c".to_string(), push_value(&mut push.moves, rest.next())?]),
+                "--config-env" | "--git-dir" | "--work-tree" | "--namespace" | "--attr-source" | "--shallow-file" => {
+                    let value = push_value(&mut push.moves, rest.next())?;
+                    push.option(format!("{text}={value}"));
+                }
+                _ if text.starts_with('-') => {
+                    if !word.is_literal() {
+                        push.moves.push(None);
+                    }
+                    push.option(text.to_string());
+                }
+                _ => break word,
+            }
+        };
+        if computed && !(verb.is_literal() && verb.text == "push") {
+            return None;
+        }
+        push.forced = push.overrides.args.iter().find(|setting| forces(setting)).cloned();
+        let rest = rest.as_slice();
+        let pushes = |words: &[Word]| words.iter().any(|w| w.text == "push");
+        match verb.text.as_str() {
+            "push" => push.read_options(rest),
+            "subtree" if pushes(rest) => {}
+            // It runs in every submodule.
+            "submodule" if rest.iter().any(|w| w.text == "foreach") && rest.iter().any(|w| w.text.contains("push")) => {
+                push.moves.push(None);
+            }
+            text if !verb.is_literal() && (text.contains("push") || pushes(rest)) => push.moves.push(None),
+            _ => return None,
+        }
+        // `find … -execdir` runs in the folder of what it finds.
+        if run.tool == "find" {
+            push.moves.push(None);
+        }
+        let exports = before
+            .iter()
+            .filter(|run| matches!(run.tool.as_str(), "export" | "declare" | "typeset"))
+            .flat_map(|run| run.words.iter().map(|w| w.text.as_str()));
+        // The program too: `env --chdir x git push` reads as a run of `x`.
+        let own = run.prefix.iter().chain([&run.program]).map(String::as_str);
+        let own = own.chain(words[..git].iter().map(|w| w.text.as_str()));
+        push.read_environment(exports.chain(own).collect());
+        Some(push)
+    }
+
+    /// One of git's own options in front of the verb.
+    fn option(&mut self, text: String) {
+        if text.starts_with("--config-env") {
+            self.overrides.args.push(text);
+        } else if text == "--bare" || text.starts_with("--git-dir") || text.starts_with("--work-tree") {
+            self.location.args.push(text);
+        }
+    }
+
+    /// `NAME=value` in front of the command, and `env -C <folder>`.
+    fn read_environment(&mut self, words: Vec<&str>) {
+        let mut in_env = false;
+        let mut words = words.into_iter();
+        while let Some(word) = words.next() {
+            in_env |= word.rsplit('/').next() == Some("env");
+            let folder = match word {
+                "-C" | "--chdir" if in_env => words.next(),
+                _ => word.strip_prefix("--chdir=").filter(|_| in_env),
+            };
+            if let Some(folder) = folder {
+                self.moves.insert(0, (!folder.contains(['$', '`'])).then(|| PathBuf::from(folder)));
+                continue;
+            }
+            let Some((name, value)) = word.split_once('=') else { continue };
+            let settings = match name {
+                "GIT_DIR" | "GIT_WORK_TREE" | "GIT_COMMON_DIR" | "GIT_NAMESPACE" => &mut self.location,
+                "HOME" | "XDG_CONFIG_HOME" => &mut self.overrides,
+                _ if name.starts_with("GIT_CONFIG") => &mut self.overrides,
+                _ => continue,
+            };
+            if value.contains(['$', '`']) {
+                self.moves.push(None);
+            }
+            let value = value.strip_prefix("~/").and_then(under_home).unwrap_or_else(|| value.into());
+            settings.env.push((name.to_string(), value.display().to_string()));
+        }
+    }
+
+    /// What stands behind the verb. git takes a long option by any beginning
+    /// that is its own, so a beginning of a forcing one counts.
+    fn read_options(&mut self, words: &[Word]) {
+        const FORCING: &[&str] =
+            &["--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete", "--prune"];
+        const WITH_VALUE: &[&str] = &["--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules"];
+        let mut positional = 0;
+        let mut only_positional = false;
+        let mut words = words.iter();
+        while let Some(word) = words.next() {
+            let text = word.text.as_str();
+            let mut forced = false;
+            if only_positional || !text.starts_with('-') || text == "-" {
+                // The first is the remote, the rest are refspecs.
+                forced = word.may_split() || (positional > 0 && (!word.is_literal() || text.starts_with(['+', ':'])));
+                positional += 1;
+            } else if text == "--" {
+                only_positional = true;
+            } else if text.starts_with("--") {
+                let name = text.split('=').next().unwrap_or(text);
+                self.skips_hook |= name.len() > "--no-v".len() && "--no-verify".starts_with(name);
+                forced = !word.is_literal() || FORCING.iter().any(|option| option.starts_with(name));
+                if name == text && WITH_VALUE.contains(&name) {
+                    words.next();
+                }
+            } else {
+                // `-uf`; an `o` takes the rest, or the next word.
+                let (letters, value) = match text[1..].split_once('o') {
+                    Some((letters, value)) => (letters, Some(value)),
+                    None => (&text[1..], None),
+                };
+                forced = !word.is_literal() || letters.contains(['f', 'd']);
+                if value == Some("") {
+                    words.next();
+                }
+            }
+            if forced && self.forced.is_none() {
+                self.forced = Some(text.to_string());
+            }
+        }
+    }
+
+    /// Every folder the push may run in when the line starts in `shell`, or
+    /// `None` when the shell computes one. A `cd` that the push stands behind
+    /// with `&&` alone has surely happened; after any other the push may run
+    /// where the line was before.
+    fn folders(&self, run: &RunCommand, before: &[RunCommand], shell: &Path) -> Option<Vec<PathBuf>> {
+        let mut folders = vec![shell.to_path_buf()];
+        for step in before {
+            match step.tool.as_str() {
+                // `chdir` is zsh's other name for `cd`.
+                "cd" | "chdir" | "pushd" => {
+                    let target = cd_target(step)?;
+                    let there: Vec<PathBuf> = folders.iter().map(|f| plain(&f.join(&target))).collect();
+                    if step.chain == run.chain && step.prefix.is_empty() {
+                        folders = there;
+                    } else {
+                        folders.extend(there);
+                    }
+                }
+                "popd" => return None,
+                _ => {}
+            }
+        }
+        for step in &self.moves {
+            let step = step.as_ref()?;
+            // Without the `.` of `-C .`, for the texts.
+            folders.iter_mut().for_each(|f| *f = f.join(step).components().collect());
+        }
+        folders.sort();
+        folders.dedup();
+        Some(folders)
+    }
+
+    /// The place a text names for a push that runs in `folder`: the repository
+    /// the line gives by itself, else the folder.
+    fn place_in(&self, folder: &Path) -> PathBuf {
+        let given = |name: &str| self.location.args.iter().find_map(|arg| arg.strip_prefix(name)?.strip_prefix('='));
+        let variable = self.location.env.iter().rev().find(|(name, _)| name == "GIT_DIR").map(|(_, value)| value.as_str());
+        given("--git-dir").or(variable).map_or_else(|| folder.to_path_buf(), |given| folder.join(given))
+    }
+
+    /// Whether the `pre-push` that git runs for this push in `folder` is
+    /// bot-hq's. git itself says where the hooks lie, asked with the push's
+    /// own options.
+    fn runs_own_hook(&self, folder: &Path, with_overrides: bool, data_dir: &Path) -> bool {
+        let mut args = self.location.args.clone();
+        let mut env = self.location.env.clone();
+        if with_overrides {
+            args.extend(self.overrides.args.iter().cloned());
+            env.extend(self.overrides.env.iter().cloned());
+        }
+        let out = crate::process::command("git")
+            .current_dir(folder)
+            .args(&args)
+            .args(["rev-parse", "--git-path", "hooks"])
+            .envs(env)
+            .stdin(std::process::Stdio::null())
+            .output();
+        let Some(out) = out.ok().filter(|out| out.status.success()) else { return false };
+        // Relative, it counts from `folder`: `../.hooks` in a subfolder.
+        let hooks = String::from_utf8(out.stdout).unwrap_or_default();
+        let hooks = hooks.trim_end_matches(['\n', '\r']);
+        !hooks.is_empty() && super::hooks::is_own_push_hook(&folder.join(hooks).join("pre-push"), data_dir)
+    }
+}
+
+/// An option's value as text. A computed one leaves the push's folder unknown.
+fn push_value(moves: &mut Vec<Option<PathBuf>>, word: Option<&Word>) -> Option<String> {
+    let word = word?;
+    if !word.is_literal() {
+        moves.push(None);
+    }
+    Some(word.text.clone())
+}
+
+/// Whether a setting of the line itself, as `-c` or `--config-env` gives it,
+/// makes git force: a refspec that does, or a mirror. The value `--config-env`
+/// names is not on the line, so its name is enough.
+fn forces(setting: &str) -> bool {
+    let named = setting.strip_prefix("--config-env=");
+    let (name, value) = named.unwrap_or(setting).split_once('=').unwrap_or((setting, "true"));
+    let name = name.to_ascii_lowercase();
+    let refspec = name.ends_with(".push") && (named.is_some() || value.starts_with(['+', ':']));
+    let mirror = name.ends_with(".mirror") && (named.is_some() || !matches!(value, "false" | "no" | "off" | "0"));
+    name.starts_with("remote.") && (refspec || mirror)
+}
+
+/// Where a `cd` or `pushd` goes, or `None` when the line does not say.
+fn cd_target(run: &RunCommand) -> Option<PathBuf> {
+    let mut words = run.words.iter().skip_while(|w| matches!(w.text.as_str(), "-P" | "-L" | "-q" | "-s" | "--"));
+    let target = match words.next() {
+        None if run.tool != "pushd" => under_home("")?,
+        None => return None,
+        Some(word) if word.text.starts_with(['-', '+']) => return None,
+        Some(word) => folder_of(word)?,
+    };
+    words.next().is_none().then_some(target)
+}
+
+/// The folder a word names, `~/` read as the shell reads it.
+fn folder_of(word: &Word) -> Option<PathBuf> {
+    if word.is_literal() {
+        return Some(PathBuf::from(&word.text));
+    }
+    if word.dynamic {
+        return None;
+    }
+    let rest = if word.text == "~" { "" } else { word.text.strip_prefix("~/")? };
+    (!rest.contains(['*', '?', '[', ']', '{', '}', '^', '~', '#'])).then(|| under_home(rest)).flatten()
+}
+
+fn under_home(rest: &str) -> Option<PathBuf> {
+    crate::paths::home_dir().ok().map(|home| home.join(rest))
+}
+
+/// `path` without `.` and `..`, by name, as a shell's `cd` reads it.
+fn plain(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(a) == real(b)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::policy::hooks::{install_hooks, is_own_push_hook};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The session's repository with bot-hq's hooks (`own`), a second one in
+    /// it without (`own/inner`), and another project's with bot-hq's (`other`).
+    struct Place {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        data: PathBuf,
+        own: PathBuf,
+    }
+
+    /// No hook runs: the program that these hooks name is the test itself.
+    fn git(folder: &Path, args: &[&str]) {
+        let out = crate::process::command("git")
+            .current_dir(folder)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn place() -> Place {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (data, own, other) = (root.join("data"), root.join("own"), root.join("other"));
+        for repo in [&own, &own.join("inner"), &other] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q"]);
+        }
+        std::fs::create_dir_all(own.join("sub")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        install_hooks(&own, &data, None).unwrap();
+        install_hooks(&other, &data, Some("other")).unwrap();
+        Place { _dir: dir, root, data, own }
+    }
+
+    fn policy(push_gate: PushGateMode, force_push: ForcePushMode) -> Policy {
+        Policy { push_gate, force_push, ..Policy::default() }
+    }
+
+    fn asks() -> Policy {
+        policy(PushGateMode::Ask, ForcePushMode::Blocked)
+    }
+
+    impl Place {
+        fn judge(&self, policy: &Policy, command: &str) -> Option<PushVerdict> {
+            self.judge_from(&self.own, policy, command)
+        }
+
+        fn judge_from(&self, shell: &Path, policy: &Policy, command: &str) -> Option<PushVerdict> {
+            let session = || Some(self.own.clone());
+            check(command, &PushPlace { data_dir: &self.data, policy: Some(policy), shell, session: &session })
+        }
+    }
+
+    fn held(verdict: Option<PushVerdict>, command: &str) -> String {
+        match verdict {
+            Some(PushVerdict::Hold(why)) => why,
+            other => panic!("{command}: {other:?}"),
+        }
+    }
+
+    fn refused(verdict: Option<PushVerdict>, command: &str) -> String {
+        match verdict {
+            Some(PushVerdict::Refuse(text)) => text,
+            other => panic!("{command}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_push_whose_hook_is_not_bot_hqs_is_held() {
+        let at = place();
+        let inner = at.own.join("inner");
+        for command in [
+            "git -C inner push",
+            "git -C . -C inner push origin main",
+            "git --git-dir inner/.git push",
+            "git --git-dir=inner/.git --work-tree=inner push",
+            "GIT_DIR=inner/.git git push",
+            "env GIT_DIR=inner/.git git push",
+            "export GIT_DIR=inner/.git && git push",
+            "env -C inner git push",
+            "env --chdir=inner git push",
+            "env --chdir inner git push",
+            "cd inner && git push",
+            "cd sub/../inner && git fetch && git push -u origin main",
+            "cd inner; git push",
+            "pushd inner && git push",
+            "(cd inner && git push)",
+            "cd inner && sh -c 'git push'",
+            "sh -c 'cd inner && git push'",
+            "cd inner && git add . && git commit -m x && git push | tail -3",
+            "timeout 5 git -C inner push",
+            "git -C inner subtree push --prefix x origin y",
+            "git push && git -C inner push",
+            "git -C not-there-yet push",
+            "git -C inner pu\"sh\"",
+            "git -C inner pu\\sh",
+            "git -C inner --attr-source HEAD push",
+            "git --shallow-file f -C inner push",
+            "$g -C inner push",
+            "\"$GIT\" -C inner push origin main",
+            "`which git` -C inner push",
+            "chdir inner && git push",
+        ] {
+            let why = held(at.judge(&asks(), command), command);
+            assert!(why.ends_with(", whose push hook is not bot-hq's, so it is held for approval"), "{command}: {why}");
+            if !command.contains("not-there") {
+                assert!(why.contains(&inner.display().to_string()), "{command}: {why}");
+            }
+        }
+        // A policy that cannot be read allows nothing.
+        let nobody = || None;
+        let unread = PushPlace { data_dir: &at.data, policy: None, shell: &at.own, session: &nobody };
+        assert!(matches!(check("cd inner && git push", &unread), Some(PushVerdict::Refuse(_))));
+    }
+
+    #[test]
+    fn a_submodule_and_a_worktree_of_another_repository_are_held() {
+        let at = place();
+        let inner = at.own.join("inner");
+        git(&inner, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&inner, &["worktree", "add", "-q", "../tree"]);
+        git(&at.own, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", "./inner", "module"]);
+        for command in ["git -C tree push", "cd module && git push"] {
+            held(at.judge(&asks(), command), command);
+        }
+    }
+
+    #[test]
+    fn a_push_whose_hook_asks_is_left_to_it() {
+        let at = place();
+        git(&at.own, &["commit", "-q", "--allow-empty", "--no-verify", "-m", "one"]);
+        git(&at.own, &["worktree", "add", "-q", "../second"]);
+        for command in [
+            "git push",
+            "git push --force origin main",
+            "git push origin :gone",
+            "cd sub && git push",
+            "chdir sub && git push",
+            "$g push",
+            "git -C sub push",
+            "git -C ../second push",
+            "git -c user.name=x push",
+            // Another project's managed hook asks with this session's policy.
+            "git -C ../other push",
+        ] {
+            assert_eq!(at.judge(&asks(), command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_push_is_not_looked_at() {
+        let at = place();
+        for command in [
+            "echo git -C inner push",
+            "grep -rn 'git push' inner",
+            "git -C inner status",
+            "git -C inner stash push",
+            "git -C inner commit -m 'push it'",
+            "git -C inner config push.default simple",
+            "git -C inner log --grep push",
+            "cd $x && make push",
+            "$tool -C inner status push",
+            "cd inner && $tool \"$x\" push",
+        ] {
+            assert_eq!(at.judge(&asks(), command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn hooks_that_a_relative_configuration_names_are_found_from_a_subfolder() {
+        let at = place();
+        std::fs::rename(at.own.join(".git/hooks"), at.own.join(".hooks")).unwrap();
+        held(at.judge(&asks(), "git push"), "without the hooks");
+        git(&at.own, &["config", "core.hooksPath", ".hooks"]);
+        for command in ["git push", "cd sub && git push"] {
+            assert_eq!(at.judge(&asks(), command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn without_a_push_gate_only_the_refusals_stand() {
+        let at = place();
+        let free = policy(PushGateMode::Auto, ForcePushMode::Allowed);
+        for command in ["git -C inner push", "git -C inner push --force", "git -C \"$d\" push", "cd inner && git push --no-verify"] {
+            assert_eq!(at.judge(&free, command), None, "{command}");
+        }
+        let auto = policy(PushGateMode::Auto, ForcePushMode::Blocked);
+        assert_eq!(at.judge(&auto, "git -C inner push origin main"), None);
+        refused(at.judge(&auto, "git -C inner push -f"), "forced");
+        refused(at.judge(&free, "git push --no-verify"), "the hook must run");
+    }
+
+    #[test]
+    fn a_forced_push_past_the_hook_is_refused_where_the_policy_blocks_it() {
+        let at = place();
+        for args in [
+            "-f",
+            "-uf origin main",
+            "--force",
+            "--force-with-lease=main origin main",
+            "--force-if-includes",
+            "--forc",
+            "--mirror",
+            "--prune origin",
+            "-d origin x",
+            "--delete origin x",
+            "origin +main",
+            "origin main :x",
+            "origin -- +main",
+            "origin \"$branch\"",
+            "origin $branch",
+            "--repo origin x +y",
+            "-o ci.skip origin +main",
+        ] {
+            let command = format!("git -C inner push {args}");
+            let text = refused(at.judge(&asks(), &command), &command);
+            assert!(text.contains("own/inner, whose push hook is not bot-hq's") && text.contains("'blocked'"), "{command}: {text}");
+            let allowed = policy(PushGateMode::Ask, ForcePushMode::Allowed);
+            assert!(held(at.judge(&allowed, &command), &command).contains("forces it, deletes a branch"), "{command}");
+        }
+        for args in [
+            "",
+            "origin main",
+            "-u origin main:main",
+            "--tags --follow-tags -v",
+            "-o -f origin main",
+            "--push-option --force origin main",
+            "-ofd origin main",
+            "--no-force-with-lease origin main",
+        ] {
+            let command = format!("git -C inner push {args}");
+            assert!(!held(at.judge(&asks(), &command), &command).contains("forces it"), "{command}");
+        }
+    }
+
+    /// git reads a forced refspec from the line's own settings too.
+    #[test]
+    fn a_setting_on_the_line_that_forces_counts() {
+        let at = place();
+        let auto = policy(PushGateMode::Auto, ForcePushMode::Blocked);
+        for setting in [
+            "-c remote.origin.push=+main",
+            "-c Remote.origin.Push=:gone",
+            "-c remote.origin.mirror",
+            "-c remote.origin.mirror=true",
+            "--config-env=remote.origin.push=X",
+            "--config-env remote.origin.mirror=X",
+        ] {
+            let command = format!("git -C inner {setting} push");
+            for policy in [&asks(), &auto] {
+                assert!(refused(at.judge(policy, &command), &command).contains("forces it, deletes a branch"), "{command}");
+            }
+        }
+        for setting in ["-c remote.origin.push=main", "-c remote.origin.mirror=false", "-c push.default=simple", "-c user.name=+x"] {
+            let command = format!("git -C inner {setting} push");
+            assert!(!held(at.judge(&asks(), &command), &command).contains("forces it"), "{command}");
+            assert_eq!(at.judge(&auto, &command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_push_that_turns_bot_hqs_hook_off_is_refused() {
+        let at = place();
+        for command in [
+            "git push --no-verify",
+            "git push --no-veri origin main",
+            "git -C ../other push --no-verify",
+            "git -c core.hooksPath=/dev/null push",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git push",
+            "X=/dev/null git --config-env=core.hooksPath=X push",
+        ] {
+            for policy in [asks(), policy(PushGateMode::Auto, ForcePushMode::Allowed)] {
+                let text = refused(at.judge(&policy, command), command);
+                assert_eq!(text, HOOK_MUST_RUN, "{command}");
+            }
+        }
+        // Where no hook of bot-hq's would run there is none to turn off.
+        held(at.judge(&asks(), "git -C inner push --no-verify"), "inner");
+    }
+
+    #[test]
+    fn a_folder_the_shell_computes_has_to_be_written_out() {
+        let at = place();
+        for command in [
+            "git -C \"$d\" push",
+            "git -C inn* push",
+            "cd $d && git push",
+            "cd \"$(cat where)\" && git push",
+            "cd - && git push",
+            "chdir \"$d\" && git push",
+            "$g -C \"$d\" push",
+            "cd inner && cd .. && popd && git push",
+            "GIT_DIR=$d git push",
+            "git --git-dir=\"$d\" push",
+            "git submodule foreach 'git push'",
+            "find . -name x -execdir git push \\;",
+        ] {
+            assert_eq!(refused(at.judge(&asks(), command), command), WRITE_IT_OUT, "{command}");
+        }
+    }
+
+    /// Approved, a command runs in the session's folder, so a card may only
+    /// carry one that means the same there.
+    #[test]
+    fn a_push_from_another_folder_is_asked_for_with_the_folder_written_out() {
+        let at = place();
+        let inner = at.own.join("inner");
+        let text = refused(at.judge_from(&inner, &asks(), "git push"), "bare");
+        assert!(text.ends_with(&format!("`cd {} && git push …`.", inner.display())), "{text}");
+        let whole = format!("cd {} && git push", inner.display());
+        held(at.judge_from(&inner, &asks(), &whole), &whole);
+        held(at.judge_from(&at.root, &asks(), &format!("git -C {} push", inner.display())), "-C");
+    }
+
+    #[test]
+    fn a_hook_is_bot_hqs_only_when_it_would_ask_here() {
+        let at = place();
+        let hook = at.own.join(".git/hooks/pre-push");
+        let body = std::fs::read_to_string(&hook).unwrap();
+        let write = |path: &Path, body: &str, mode: u32| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let own = || is_own_push_hook(&hook, &at.data);
+        assert!(own());
+        assert!(!is_own_push_hook(&hook, &at.root), "another data folder");
+        let program = std::env::current_exe().unwrap().display().to_string();
+        for (changed, why) in [
+            (body.replace(&program, "/nonexistent/bot-hq"), "the program is gone"),
+            (body.replace("\nexec ", "\nexit 0\nexec "), "it ends before it asks"),
+            (body.replace("pre-push", "post-commit"), "another hook's text"),
+            ("#!/bin/sh\nexit 0\n".to_string(), "not bot-hq's"),
+        ] {
+            write(&hook, &changed, 0o755);
+            assert!(!own(), "{why}");
+        }
+        write(&hook, &body, 0o644);
+        assert!(!own(), "git passes over a hook that is not executable");
+        // A project's own hook, with bot-hq's beside it.
+        let beside = hook.with_file_name("pre-push.bot-hq");
+        write(&beside, &body, 0o755);
+        for (wired, counts) in [
+            ("#!/bin/sh\n\"$(dirname \"$0\")/pre-push.bot-hq\" \"$@\" || exit 1\nmake lint\n", true),
+            ("#!/bin/sh\n# pre-push.bot-hq is not run\nmake lint\n", false),
+            ("#!/bin/sh\nmake lint\n", false),
+        ] {
+            write(&hook, wired, 0o755);
+            assert_eq!(own(), counts, "{wired}");
+        }
+    }
+}
