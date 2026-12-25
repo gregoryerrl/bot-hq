@@ -2737,7 +2737,9 @@ calls `start_due_gate_lines` (`bridge/gate_lines.rs`) every
 rows whose start has come, and each working folder with one gets a line, a task
 of its own that runs them one after another (feedback #252). Folders do not
 wait for each other, and the tick, which also retries the watch wakes, waits
-for no gate. Two sessions with one folder share its line. A gate that can still
+for no gate: the reviewed automatic publications and the condition watches run
+in passes of their own as well (`spawn_one_pass`). Two sessions with one folder
+share its line; sessions with a worktree each have a line each. A gate that can still
 be behind another as its window opens says so on the strip, in `gate_status`
 and in the approval's answer (`gate_waits_behind`), and its result row names
 the one it waited for; its own window stays the limit. The line reads the due

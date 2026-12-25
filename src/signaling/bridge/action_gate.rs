@@ -2105,7 +2105,9 @@ fn card_extra(
             "\n\n⏱ Runs only between {} and {} UTC. Approve any time: before the window opens your \
              Approve schedules the run for {}, unattended — a Cancel sits on the Tray tab until then; \
              after it closes the command is refused. Scheduled commands of one working folder run one \
-             after another, so it can start later than that.",
+             after another, so it can start later than that; commands of sessions with a worktree of \
+             their own do not wait for each other. Approved inside the window it starts at once, also \
+             beside a running one.",
             window_time(&w.not_before),
             window_time(&w.not_after),
             window_time(&w.not_before)
@@ -5631,6 +5633,47 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         }).await.expect("the actual background tick must execute reviewed work");
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), body);
+    }
+
+    /// Feedback #252: a publication that hangs holds up no tick, so a gate
+    /// that comes due meanwhile is started, and it is not started twice.
+    #[tokio::test]
+    async fn a_hanging_publication_does_not_hold_up_a_scheduled_gate() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, _, body_row, marker, body) = automatic_publish_fixture(&data, &repo).await;
+        let row = storage.get_tray_entry("auto-publish").await.unwrap().unwrap();
+        let command = format!("while [ ! -e go ]; do sleep 0.05; done; {}", row.command_text.unwrap());
+        sqlx::query("UPDATE session_tray SET command_text = ? WHERE choice_id = 'auto-publish'")
+            .bind(&command).execute(storage.pool()).await.unwrap();
+        bridge.record_body_digest("s1", "auto-publish", &command).await;
+        storage.mark_auto_gate_reviewed("auto-publish", body_row).await.unwrap();
+        let tick = async || tokio::time::timeout(std::time::Duration::from_secs(5), bridge.scheduler_tick()).await.expect("the tick waits for no command");
+        let until = async |id: &str, what: fn(&crate::storage::SessionTrayEntry) -> bool| {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !what(&storage.get_tray_entry(id).await.unwrap().unwrap()) {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the row got there")
+        };
+        tick().await;
+        until("auto-publish", |r| r.run_started_at.is_some()).await;
+        let at = |mins: i64| (chrono::Utc::now() + chrono::Duration::minutes(mins)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let window = RunWindow { not_before: at(30), not_after: at(36) };
+        let request = GateRequest { command: "printf due".into(), run_window: Some(window), ..GateRequest::default() };
+        bridge.action_gate_request("s1".into(), "hands".into(), request).await.unwrap();
+        let gate = storage.pending_gate_ids("s1").await.unwrap().pop().unwrap();
+        bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
+        sqlx::query("UPDATE session_tray SET run_not_before = ? WHERE choice_id = ?")
+            .bind(at(-1)).bind(&gate).execute(storage.pool()).await.unwrap();
+        tick().await;
+        until(&gate, |r| r.result_row_id.is_some()).await;
+        assert!(!marker.exists(), "the publication still hangs");
+        std::fs::write(repo.path().join("go"), "").unwrap();
+        until("auto-publish", |r| r.status == "auto_resolved").await;
         assert_eq!(std::fs::read_to_string(marker).unwrap(), body);
     }
 

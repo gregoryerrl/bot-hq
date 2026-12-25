@@ -2387,21 +2387,23 @@ impl SignalingBridge {
     /// folder's line (`gate_lines.rs`): through the same `maybe_run_gated` an
     /// approval does (body hashes, pins, the window's end). Its output lands
     /// as a `[system]` row linked to the gate, and the UI is told. `waited`:
-    /// the line that says what it waited for. False when nothing ran and
-    /// nothing was refused.
-    pub(super) async fn run_scheduled_gate(&self, storage: &Storage, row: &crate::storage::SessionTrayEntry, waited: Option<&str>) -> bool {
-        let Some(command) = row.command_text.as_deref() else { return false };
+    /// the line that says what it waited for. Whether it ran or was refused;
+    /// `None` when neither.
+    pub(super) async fn run_scheduled_gate(&self, storage: &Storage, row: &crate::storage::SessionTrayEntry, waited: Option<&str>) -> Option<bool> {
+        let command = row.command_text.as_deref()?;
         // Held until the result is stored, so a restart never falls between
         // the run and its record.
-        let Ok(lease) = self.restart_barrier.admit() else { return false };
+        let lease = self.restart_barrier.admit().ok()?;
         let id8: String = row.choice_id.chars().take(8).collect();
         let mut run = String::new();
         let outcome = self
             .maybe_run_gated(&row.session_id, &row.choice_id, Some(command), "Approve", &mut run, true)
             .await;
-        if matches!(outcome, GateRunOutcome::Unchanged) {
-            return false;
-        }
+        let started = match &outcome {
+            GateRunOutcome::Unchanged => return None,
+            GateRunOutcome::Ran(_) => true,
+            GateRunOutcome::Refused => false,
+        };
         let body = format!(
             "⏱ Scheduled gate {id8} result at {} UTC — approved at {} for the window {} – {}: `{}`\n{}{}",
             super::action_gate::window_time(&crate::storage::now_utc()),
@@ -2445,7 +2447,7 @@ impl SignalingBridge {
             choice_id: row.choice_id.clone(),
             picked: "Approve".to_string(),
         });
-        true
+        Some(started)
     }
 
     async fn wake_gate_result_reader(&self, storage: &Storage, row: &crate::storage::SessionTrayEntry) {
@@ -2543,18 +2545,42 @@ impl SignalingBridge {
             loop {
                 tokio::time::sleep(SCHEDULED_GATE_TICK).await;
                 let Some(bridge) = weak.upgrade() else { break };
-                // Feedback #252: in tasks of their own, one per working folder.
-                bridge.start_due_gate_lines().await;
-                bridge.run_reviewed_auto_publications().await;
-                // Plan 5c-2: a watch wake deferred for busyness, a gate or the
-                // rate limit fires here once nothing else prompts it.
-                bridge.retry_all_watches().await;
-                // Stage B item 3: condition watches are checked in a pass of
-                // their own, started here unless one runs (a slow `gh` never
-                // delays this loop).
-                bridge.spawn_condition_pass();
+                bridge.scheduler_tick().await;
             }
         });
+    }
+
+    /// One pass of the scheduler. It waits for no command: what runs one is
+    /// started in a task of its own (feedback #252), the scheduled gates by
+    /// working folder, the reviewed automatic publications and the condition
+    /// watches each unless their last pass still runs.
+    pub(super) async fn scheduler_tick(self: &Arc<Self>) {
+        self.start_due_gate_lines().await;
+        self.spawn_one_pass(|b| &b.publications_running, |b| Box::pin(async move { b.run_reviewed_auto_publications().await; }));
+        // Plan 5c-2: a watch wake deferred for busyness, a gate or the
+        // rate limit fires here once nothing else prompts it.
+        self.retry_all_watches().await;
+        self.spawn_condition_pass();
+    }
+
+    /// Run `pass` in a task of its own, unless the last one still runs.
+    pub(super) fn spawn_one_pass(
+        self: &Arc<Self>,
+        running: fn(&Self) -> &std::sync::atomic::AtomicBool,
+        pass: fn(Arc<Self>) -> futures::future::BoxFuture<'static, ()>,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if running(self).swap(true, Ordering::AcqRel) {
+            return;
+        }
+        struct Done(Arc<SignalingBridge>, fn(&SignalingBridge) -> &AtomicBool);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                (self.1)(&self.0).store(false, Ordering::Release);
+            }
+        }
+        let done = Done(Arc::clone(self), running);
+        tokio::spawn(async move { pass(Arc::clone(&done.0)).await });
     }
 
     /// The session's scheduled gates (feedback #66a): approved, windowed,

@@ -88,9 +88,12 @@ impl SignalingBridge {
                     .as_ref()
                     .filter(|(_, ended)| row.run_not_before.as_ref().is_some_and(|opens| ended > opens))
                     .map(|(gate, ended)| format!("It waited behind gate {gate}, which ended at {} UTC.\n", action_gate::window_time(ended)));
-                if self.run_scheduled_gate(&storage, &row, waited.as_deref()).await {
+                if let Some(started) = self.run_scheduled_gate(&storage, &row, waited.as_deref()).await {
                     ran += 1;
-                    before = Some((short(&row.choice_id), crate::storage::now_utc()));
+                    // Nobody waited for one that was refused.
+                    if started {
+                        before = Some((short(&row.choice_id), crate::storage::now_utc()));
+                    }
                 }
                 continue 'line;
             }
@@ -271,6 +274,20 @@ mod tests {
         assert!(!r.output(&first).await.contains("waited behind"));
         let waited = format!("It waited behind gate {}, which ended at ", short(&first));
         assert!(r.output(&second).await.contains(&waited), "{}", r.output(&second).await);
+    }
+
+    /// A gate refused at its turn held nobody up: the next names none.
+    #[tokio::test]
+    async fn a_refused_gate_is_not_one_that_was_waited_for() {
+        let r = rig(&[0]).await;
+        let late = r.approved("s0", "true", -20).await;
+        let next = r.approved("s0", "printf ran", -10).await;
+        sqlx::query("UPDATE session_tray SET run_not_after = ? WHERE choice_id = ?")
+            .bind(stamp(-5)).bind(&late).execute(r.storage.pool()).await.unwrap();
+        assert_eq!(r.bridge.run_due_scheduled_gates().await, 2);
+        assert!(r.row(&late).await.run_refusal.is_some());
+        let output = r.output(&next).await;
+        assert!(output.contains("ran") && !output.contains("waited behind"), "{output}");
     }
 
     /// A gate cancelled while another of its folder runs does not run after it.

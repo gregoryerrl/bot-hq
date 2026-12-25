@@ -489,20 +489,7 @@ impl SignalingBridge {
 
     /// The scheduler tick's half: start a condition pass unless one runs.
     pub fn spawn_condition_pass(self: &Arc<Self>) {
-        if self.conditions_running.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let bridge = Arc::clone(self);
-        tokio::spawn(async move {
-            struct Done(Arc<SignalingBridge>);
-            impl Drop for Done {
-                fn drop(&mut self) {
-                    self.0.conditions_running.store(false, Ordering::Release);
-                }
-            }
-            let done = Done(bridge);
-            done.0.run_condition_pass().await;
-        });
+        self.spawn_one_pass(|b| &b.conditions_running, |b| Box::pin(async move { b.run_condition_pass().await }));
     }
 
     /// One pass: every due condition watch checked in turn, then the

@@ -840,6 +840,8 @@ pub struct SignalingBridge {
     /// One condition pass at a time: a pass still running is not doubled, so
     /// a slow `gh` never stacks passes or delays the gate runner.
     pub(crate) conditions_running: AtomicBool,
+    /// One pass of the reviewed automatic publications at a time.
+    publications_running: AtomicBool,
     /// The working folders whose line of scheduled gates runs now
     /// (`gate_lines.rs`).
     gate_lines: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -1000,6 +1002,7 @@ impl SignalingBridge {
             watch_min_gap_secs: std::sync::atomic::AtomicU64::new(control_watches::WAKE_MIN_GAP.as_secs()),
             condition_probe: std::sync::OnceLock::new(),
             conditions_running: AtomicBool::new(false),
+            publications_running: AtomicBool::new(false),
             gate_lines: Default::default(),
             condition_clock_offset_secs: std::sync::atomic::AtomicI64::new(0),
             condition_starts: std::sync::Mutex::new(HashMap::new()),
