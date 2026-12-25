@@ -1003,6 +1003,8 @@ describe("the Driver radio", () => {
     // Opening one closes the other, and the rows go up under the mouse.
     click(radio().getByRole("button", { name: /^deploy-command/ }));
     await settled();
+    // It looks as if it waits, before it is clicked.
+    expect(doneOf("a-draft")).toHaveClass("rl-unaimed");
     click(doneOf("a-draft"));
     expect(radio().getByText("Move the mouse first")).toBeInTheDocument();
     expect(marked()).toEqual([]);
@@ -1011,6 +1013,7 @@ describe("the Driver radio", () => {
     expect(await radio().findByText("the whole of a-draft")).toBeInTheDocument();
     moveMouse();
     expect(radio().queryByText("Move the mouse first")).toBeNull();
+    expect(doneOf("a-draft")).not.toHaveClass("rl-unaimed");
     click(doneOf("a-draft"));
     await waitFor(() => expect(marked()).toEqual([8]));
     // Its row is gone, and the next one's Done stands in its place.

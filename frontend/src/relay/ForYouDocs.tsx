@@ -4,6 +4,7 @@ import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ActionItemBodyView, ActionItemView } from "../lib/bindings";
+import { cn } from "../lib/cn";
 import { docPreview } from "../lib/plainLine";
 import { once } from "./once";
 import { NEWEST_CHARS, RelayMarkdown } from "./RelayMarkdown";
@@ -41,6 +42,7 @@ export function DocRows({
   // Done acts at one click, and what opens, closes, comes or goes here moves
   // the rows: it waits for the mouse as an open card does.
   const aim = useAim([mark.isError, ...items.map((d) => d.id)].join(" "), { afterClick: true });
+  const waits = cn("rl-soft", aim.unaimed && "rl-unaimed");
   return (
     <>
       {aim.hint}
@@ -54,7 +56,7 @@ export function DocRows({
           “{marked.slug}” is marked done.{" "}
           <button
             type="button"
-            className="rl-soft"
+            className={waits}
             onClickCapture={aim.onClickCapture}
             onClick={once(() => mark.mutate({ doc: marked, done: false }))}
           >
@@ -81,7 +83,7 @@ export function DocRows({
               </button>
               <button
                 type="button"
-                className="rl-soft"
+                className={waits}
                 aria-label={`${done ? "Not done" : "Done"}: ${d.slug}`}
                 disabled={mark.isPending}
                 onClickCapture={aim.onClickCapture}

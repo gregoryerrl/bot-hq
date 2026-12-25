@@ -349,6 +349,12 @@
 }
 .relay .rl-qcard:focus-within { border-color: var(--grape); box-shadow: 0 0 0 1px var(--grape); }
 .relay .rl-unaimed button, .relay .rl-unaimed a { pointer-events: none; }
+/* A button that waits for the mouse is an outline of itself. */
+.relay .rl-unaimed .rl-solid:enabled,
+.relay .rl-unaimed .rl-soft:enabled,
+.relay .rl-unaimed .rl-opt:enabled,
+.relay .rl-soft.rl-unaimed:enabled { background: none; box-shadow: none; border: 1px dashed var(--mute); color: var(--mute); }
+.relay .rl-unaimed .rl-solid:enabled { padding: 8px 12px; }
 .relay .rl-missed { position: fixed; z-index: 6; transform: translate(-50%, calc(-100% - 12px)); padding: 4px 9px; border-radius: 5px; white-space: nowrap; pointer-events: none; font-size: 12px; font-weight: 600; color: var(--inverse); background: var(--halt); }
 .relay .rl-qcard.rl-stops { border-left: 3px solid var(--bad); }
 .relay .rl-qhd { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -383,6 +389,8 @@
 .relay .rl-soft:disabled,
 .relay .rl-opt:disabled { opacity: 0.55; cursor: not-allowed; }
 .relay .rl-qcard kbd { font: 11px var(--mono); padding: 0 5px; border-radius: 4px; border: 1px solid currentColor; opacity: 0.7; }
+/* The keys act on the one card that holds the focus: only it shows them. */
+.relay .rl-qcard:not(:focus) kbd { visibility: hidden; }
 .relay .rl-input {
   width: 100%;
   min-width: 0;

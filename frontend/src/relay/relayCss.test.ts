@@ -39,6 +39,11 @@ describe("relay.css", () => {
     expect(bare).toEqual([]);
   });
 
+  it("shows a card's keys only where they act, and no moment's change of a button's size with them", () => {
+    const caps = rules.filter((r) => r.prelude.includes(":not(:focus) kbd"));
+    expect(caps.map((r) => r.body.trim())).toEqual(["visibility: hidden;"]);
+  });
+
   it("lays out no list or heading of a document drawn in place", () => {
     // Where a document is drawn, a rule for a bare element is for the rows
     // around it: a child's rule, or one that leaves the document out.
