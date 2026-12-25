@@ -4651,6 +4651,26 @@ mod tests {
         assert_eq!(sqlx::query_as::<_, (i64, i64)>("SELECT turn_ends, told_turn_ends FROM runs WHERE id = 2").fetch_one(w.db.pool()).await.unwrap(), (1, 1));
     }
 
+    /// Feedback #268: every look asks about a held Codex turn end again, and
+    /// none of them moves its deadline. The second look's watcher would hold
+    /// for no time at all: a hold begun at that look would have run out, and
+    /// the run would be told.
+    #[tokio::test]
+    async fn a_look_at_a_held_codex_turn_end_does_not_begin_its_hold_anew() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let (runner, thread) = codex_run(&w, &daemons).await;
+        daemons.daemon.with(|s| s.threads.get_mut(&thread).unwrap().terminals = vec!["pid-1".into()]);
+        daemons.daemon.end_turn(&thread, "completed");
+        let (first, told_first) = telling_codex(&w, runner.clone(), w.follow_ups.clone());
+        first.tick().await.unwrap();
+        assert_eq!(w.follow_ups.held_runs(), [2]);
+        let (second, told_second) = telling_codex(&w, runner, w.follow_ups.clone().holding_for(Duration::ZERO));
+        second.tick().await.unwrap();
+        assert_eq!(w.follow_ups.held_runs(), [2], "the look began the hold anew");
+        assert!(told_first.lock().unwrap().is_empty() && told_second.lock().unwrap().is_empty());
+    }
+
     /// The app starts again with a Codex count committed and never told, and
     /// the worker's daemon does not answer (down, or its home signed out):
     /// the count is still told — at once when the run's rest was proven

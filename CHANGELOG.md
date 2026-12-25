@@ -11,6 +11,8 @@ and in `docs/rebuild-archive/`.
 
 **bot-hq makes a search index over the record.** It is what Find in record asks. The index is made in the background after the start, in a file of its own beside the database, takes a third to a half of the size of the text it covers, and is kept up to date. While the disk has less than 5 GB free it writes nothing, says so, and goes on when there is room. An older build ignores the file, and it may be deleted while bot-hq is closed. What looks like a secret is masked before it is indexed, except in what you typed yourself, and agents are kept from the file as from the database.
 
+**A Codex task that left something running is told when its hold is over.** While work of its own still runs, a task's turn end is held back for ten minutes at most, then its Driver is told. For a Codex task every look at the task began the ten minutes anew, so the Driver heard only when that work ended. The first ten minutes stand now.
+
 **The test suite spends less time on its databases.** Nearly every backend test opens an in-memory database, and each ran all migrations again. A test process now migrates one and copies it for each test. The app opens its own database as before.
 
 **A Driver reads a worker's halt whole.** What a worker says when it stops, often its report, reached the Driver cut at 200 bytes, so the Driver read the session's history for the rest. The Driver's read after a wake now has the words whole when they fit in it, and says how to read the rest when they do not. A halt's words can be read for 7 days after it was released. A Driver can also ask for a session's state without its roster. Day and Records show the start of a halt, as before.

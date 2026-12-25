@@ -315,16 +315,27 @@ impl FollowUps {
     /// out does not push it out (EYES-2, 2026-11-24). Once what was held is
     /// said, the run's next turn end that leaves work in flight begins a hold
     /// of its own. So does one of a run whose earlier turn ends are untold
-    /// with no hold on record (a restart lost it, or a say failed): nothing
-    /// else would say them.
+    /// with no hold on record (a restart lost it): nothing else would say
+    /// them.
+    ///
+    /// The same turn end can be asked about again: a Codex run that is not at
+    /// rest is, at every look (`Watcher::tell_codex`). That moves no deadline
+    /// either (feedback #268). Asked about once its running out was given to
+    /// the watcher, and still untold, it was not said: it is held anew, so
+    /// that saying it is tried again.
     pub async fn hold_turn_end(&self, run: i64, count: i64) -> Result<()> {
         let told: Option<i64> = sqlx::query_scalar("SELECT MAX(told_turn_ends, COALESCE(told_unsure, 0)) FROM runs WHERE id = ?").bind(run).fetch_optional(self.db.pool()).await?;
         let Some(told) = told.filter(|told| *told < count) else { return Ok(()) };
         let mut holds = self.holds.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if count - 1 <= told || !holds.contains_key(&run) {
-            let until = std::time::Instant::now() + self.held_for;
-            holds.insert(run, Hold { until, said: false });
+        if let Some(hold) = holds.get_mut(&run) {
+            let not_said = hold.said && hold.covers == count;
+            if hold.covers > told && !not_said {
+                hold.covers = hold.covers.max(count);
+                return Ok(());
+            }
         }
+        let until = std::time::Instant::now() + self.held_for;
+        holds.insert(run, Hold { until, said: false, covers: count });
         Ok(())
     }
 
@@ -1068,11 +1079,13 @@ const CONTINUE_STILL_MEANT: &str = "(f.by_bot_hq IS NULL OR (?1 = 'resume' AND (
 /// nothing new to whoever is told of counted turn ends.
 pub const TURN_ENDS_HELD: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// A run's hold: until when, and whether its running out was said.
+/// A run's hold: until when, whether its running out was given to the
+/// watcher to say, and the newest turn end it holds back.
 #[derive(Debug, Clone, Copy)]
 struct Hold {
     until: std::time::Instant,
     said: bool,
+    covers: i64,
 }
 
 /// Claude Code's words for an API error that waiting can cure: bot-hq
@@ -2171,6 +2184,37 @@ mod tests {
         // say them, so this one begins a hold.
         f.hold_turn_end(run, 11).await.unwrap();
         assert_eq!(f.held_runs(), [run]);
+    }
+
+    /// Feedback #268: the same turn end asked about at every look, as a Codex
+    /// run's is, moves no deadline. The second asking would hold for no time
+    /// at all: had it begun a hold, that one would have run out. Asked about
+    /// after its running out was given, it was not said, and is held anew;
+    /// so is a later turn end that had joined the hold by then.
+    #[tokio::test]
+    async fn the_same_turn_end_asked_about_again_moves_no_deadline_and_is_held_anew_once_it_was_not_said() {
+        let db = NativeDb::memory().await.unwrap();
+        let (f, run) = world(&db).await;
+        let at_once = f.clone().holding_for(Duration::ZERO);
+        f.hold_turn_end(run, 1).await.unwrap();
+        at_once.hold_turn_end(run, 1).await.unwrap();
+        assert_eq!((f.held_runs(), f.holds_run_out()), (vec![run], vec![]), "the same turn end began a hold of its own");
+        // Turn end 2 joins it, and is asked about again: the deadline still stands.
+        at_once.hold_turn_end(run, 2).await.unwrap();
+        at_once.hold_turn_end(run, 2).await.unwrap();
+        assert_eq!((f.held_runs(), f.holds_run_out()), (vec![run], vec![]));
+        // Run out and given, but never put on record as said: turn end 2 is held anew, and given again.
+        f.release_hold(run);
+        at_once.hold_turn_end(run, 1).await.unwrap();
+        assert_eq!(f.holds_run_out(), [run]);
+        at_once.hold_turn_end(run, 2).await.unwrap();
+        assert_eq!(f.holds_run_out(), [] as [i64; 0], "a later turn end began a hold over an untold one");
+        at_once.hold_turn_end(run, 2).await.unwrap();
+        assert_eq!(f.holds_run_out(), [run], "what was not said is not tried again");
+        // Said: the next turn end begins a hold of its own.
+        sqlx::query("UPDATE runs SET told_turn_ends = 2").execute(db.pool()).await.unwrap();
+        f.hold_turn_end(run, 3).await.unwrap();
+        assert_eq!((f.held_runs(), f.holds_run_out()), (vec![run], vec![]));
     }
 
     /// What the judging tests read: rows as Claude Code writes them.
