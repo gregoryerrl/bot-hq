@@ -267,7 +267,21 @@ pub(crate) async fn wait_for_build(
     }
 }
 
-pub(super) async fn output(child: Child, timeout: Duration, admission: Option<std::sync::Arc<crate::restart::barrier::Input>>) -> io::Result<Output> {
+/// A command that was stopped before it ended, with what it had printed until
+/// then (#161). Bytes it printed while it was being stopped are not in it.
+pub(super) struct Stopped {
+    pub(super) error: io::Error,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+}
+
+impl From<io::Error> for Stopped {
+    fn from(error: io::Error) -> Self {
+        Self { error, stdout: Vec::new(), stderr: Vec::new() }
+    }
+}
+
+pub(super) async fn output(child: Child, timeout: Duration, admission: Option<std::sync::Arc<crate::restart::barrier::Input>>) -> Result<Output, Stopped> {
     let mut owner = OwnedChild::new(child);
     let (cancel, mut cancelled) = oneshot::channel::<()>();
     let worker = tokio::spawn(async move {
@@ -296,7 +310,7 @@ pub(super) async fn output(child: Child, timeout: Duration, admission: Option<st
             }),
             Err(error) => {
                 let confirmed = owner.stop().await;
-                Err(io::Error::new(
+                let error = io::Error::new(
                     error.kind(),
                     format!(
                         "{error}; {}",
@@ -306,7 +320,8 @@ pub(super) async fn output(child: Child, timeout: Duration, admission: Option<st
                             "command group signalled; leader cleanup unconfirmed"
                         }
                     ),
-                ))
+                );
+                Err(Stopped { error, stdout: out, stderr: err })
             }
         }
     });

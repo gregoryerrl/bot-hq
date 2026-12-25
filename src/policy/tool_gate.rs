@@ -637,10 +637,21 @@ async fn run_in_shell_with_spawn(
     };
     #[cfg(unix)]
     let result = super::command_run::output(child, timeout, _admission).await;
+    // Windows: what it had printed goes with the child.
     #[cfg(not(unix))]
     let result = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(result) => result,
-        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "command execution bound elapsed")),
+        Err(_) => {
+            return CommandOutput {
+                stdout: String::new(),
+                stderr: format!(
+                    "The command started and was stopped: it timed out after {}s. What it had printed is not known; \
+                     what it did until then stands.",
+                    timeout.as_secs()
+                ),
+                code: 124,
+            }
+        }
     };
     match result {
         Ok(out) => CommandOutput {
@@ -648,17 +659,50 @@ async fn run_in_shell_with_spawn(
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             code: out.status.code().unwrap_or(-1),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => CommandOutput {
+        #[cfg(unix)]
+        Err(stopped) if stopped.error.kind() == std::io::ErrorKind::TimedOut => timed_out(stopped, timeout),
+        #[cfg(unix)]
+        Err(stopped) => CommandOutput {
             stdout: String::new(),
-            stderr: format!("`{command}` timed out after {}s; {e}", timeout.as_secs()),
-            code: 124,
+            stderr: format!("error running `{command}`: {}", stopped.error),
+            code: -1,
         },
+        #[cfg(not(unix))]
         Err(e) => CommandOutput {
             stdout: String::new(),
             stderr: format!("error running `{command}`: {e}"),
             code: -1,
         },
     }
+}
+
+/// The result of a command that ran into its time bound: what it had printed on
+/// both streams, and before its stderr one paragraph that says so (#161). A last
+/// line that was not finished is left out and its length named, because a value
+/// cut in half would not be known as one that must be masked.
+#[cfg(unix)]
+fn timed_out(stopped: super::command_run::Stopped, timeout: Duration) -> CommandOutput {
+    let finished_lines = |bytes: &[u8]| {
+        let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+        (String::from_utf8_lossy(&bytes[..end]).into_owned(), bytes.len() - end)
+    };
+    let (stdout, stdout_rest) = finished_lines(&stopped.stdout);
+    let (stderr, stderr_rest) = finished_lines(&stopped.stderr);
+    let mut said = format!(
+        "The command started and was stopped: it timed out after {}s ({}). What it did until then stands. Until then \
+         it had printed {} bytes on stdout and {} on stderr",
+        timeout.as_secs(),
+        stopped.error,
+        stopped.stdout.len(),
+        stopped.stderr.len()
+    );
+    for (rest, stream) in [(stdout_rest, "stdout"), (stderr_rest, "stderr")] {
+        if rest > 0 {
+            said.push_str(&format!("; the last line of {stream} was not finished and is left out ({rest} bytes)"));
+        }
+    }
+    said.push_str(".\n");
+    CommandOutput { stdout, stderr: said + &stderr, code: 124 }
 }
 
 #[cfg(test)]
@@ -978,6 +1022,28 @@ mod tests {
         let out = run_in_repo("sleep 5", dir.path(), Duration::from_millis(150), &[]).await;
         assert_eq!(out.code, 124, "stderr: {:?}", out.stderr);
         assert!(out.stderr.contains("timed out"));
+        assert!(!out.stderr.contains("sleep 5"), "the command is not repeated: {}", out.stderr);
+    }
+
+    /// #161: a command that ran into its bound gives back what it had printed
+    /// on both streams, says that it started, and leaves out a last line that
+    /// was cut.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_command_returns_what_it_had_printed() {
+        let dir = tempdir().unwrap();
+        let cmd = "echo one; echo two; echo wrong 1>&2; printf half; sleep 20";
+        let out = run_in_shell("sh", cmd, dir.path(), Duration::from_secs(2), &[]).await;
+        assert_eq!((out.code, out.stdout.as_str()), (124, "one\ntwo\n"));
+        assert!(out.stderr.starts_with("The command started and was stopped: it timed out after 2s ("), "{}", out.stderr);
+        assert!(
+            out.stderr.contains(
+                "it had printed 12 bytes on stdout and 6 on stderr; the last line of stdout was not finished and is \
+                 left out (4 bytes).\nwrong\n"
+            ),
+            "{}",
+            out.stderr
+        );
     }
 
     /// The gate runs the command in the AGENT's shell (round 10, B2). Every
