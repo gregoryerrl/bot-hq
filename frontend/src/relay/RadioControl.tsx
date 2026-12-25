@@ -148,7 +148,7 @@ function SessionsUnder({ place, own }: { place: Pick<Station, "items">; own?: st
       {own && gatesOf(own).length > 0 && <Scheduled sessionId={own} rows={gatesOf(own)} />}
       <h3 className="rl-sect">Sessions here · {sessions.length}</h3>
       {sessions.length === 0 && <p className="rl-empty">No session stands here.</p>}
-      {sessions.map((s) => (
+      {sessions.map((s, i) => (
         <Fragment key={s.id}>
           <button
             type="button"
@@ -162,7 +162,15 @@ function SessionsUnder({ place, own }: { place: Pick<Station, "items">; own?: st
           {gatesOf(s.id).length > 0 && <Scheduled sessionId={s.id} rows={gatesOf(s.id)} />}
           {s.id === openId && (
             <>
-              <SessionControls sessionId={s.id} noun="session" />
+              <SessionControls
+                sessionId={s.id}
+                noun="session"
+                beside={[
+                  ...sessions.slice(0, i).map((above) => `${above.id} ${above.reason}`),
+                  ...[own, ...sessions.slice(0, i + 1).map((above) => above.id)].map((id) => (id ? gatesOf(id).length : 0)),
+                  gates.isError,
+                ].join(" ")}
+              />
               <p className="rl-rfoot">
                 <Link to={sessionPath(s.id)}>Open the whole session</Link>
               </p>

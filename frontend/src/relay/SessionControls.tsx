@@ -3,9 +3,11 @@ import { useState } from "react";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { SessionPause } from "../lib/bindings";
 import { pausedByLine } from "../lib/pause";
+import { cn } from "../lib/cn";
 import { formatShort } from "../lib/time";
 import { useActivityStore } from "../stores/activity";
 import { PAUSE_DETAIL_WORDS } from "./agentState";
+import { useAim } from "./useAim";
 import { useStanding } from "./useRelayData";
 
 const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}.`;
@@ -141,10 +143,19 @@ export function ControlAsk({ controls: { confirm, busy, error, close, keepOpen }
   );
 }
 
-export function SessionControls({ sessionId, noun }: { sessionId: string; noun: string }) {
+/** `beside`: what stands above it and can move it when it changes. Pause acts at
+ *  one click, among rows that open and close: it waits for the mouse as an open
+ *  card does. */
+export function SessionControls({ sessionId, noun, beside = "" }: { sessionId: string; noun: string; beside?: string }) {
   const controls = useSessionControls(sessionId);
+  const aim = useAim(`${beside} ${controls.line}`, { afterClick: true });
   return (
-    <section className="rl-record" aria-label="Control">
+    <section
+      className={cn("rl-record", aim.unaimed && "rl-unaimed")}
+      aria-label="Control"
+      onClickCapture={aim.onClickCapture}
+    >
+      {aim.hint}
       <h3>{controls.line}</h3>
       <div className="rl-controls">
         <ControlButtons controls={controls} />

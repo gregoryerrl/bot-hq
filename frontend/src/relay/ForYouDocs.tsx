@@ -8,6 +8,7 @@ import { docPreview } from "../lib/plainLine";
 import { once } from "./once";
 import { NEWEST_CHARS, RelayMarkdown } from "./RelayMarkdown";
 import { relayDocPath } from "./shellSetting";
+import { useAim } from "./useAim";
 import { STATION_DOCS_MAX, type StationDocsRead } from "./useRelayData";
 import { When } from "./When";
 
@@ -37,8 +38,12 @@ export function DocRows({
     onSettled: () => client.invalidateQueries({ queryKey: ["list_action_items"] }),
   });
   const marked = mark.isSuccess && mark.variables.done ? mark.variables.doc : null;
+  // Done acts at one click, and what opens, closes, comes or goes here moves
+  // the rows: it waits for the mouse as an open card does.
+  const aim = useAim([mark.isError, ...items.map((d) => d.id)].join(" "), { afterClick: true });
   return (
     <>
+      {aim.hint}
       {mark.isError && (
         <p className="rl-alert" role="alert">
           Could not mark {mark.variables.doc.slug}: {errorMessage(mark.error)}
@@ -47,7 +52,12 @@ export function DocRows({
       {undo && marked && !items.some((d) => d.id === marked.id) && (
         <p className="rl-note" role="status">
           “{marked.slug}” is marked done.{" "}
-          <button type="button" className="rl-soft" onClick={once(() => mark.mutate({ doc: marked, done: false }))}>
+          <button
+            type="button"
+            className="rl-soft"
+            onClickCapture={aim.onClickCapture}
+            onClick={once(() => mark.mutate({ doc: marked, done: false }))}
+          >
             Not done
           </button>
         </p>
@@ -74,6 +84,7 @@ export function DocRows({
                 className="rl-soft"
                 aria-label={`${done ? "Not done" : "Done"}: ${d.slug}`}
                 disabled={mark.isPending}
+                onClickCapture={aim.onClickCapture}
                 onClick={once(() => mark.mutate({ doc: d, done: !done }))}
               >
                 {done ? "Not done" : "Done"}

@@ -348,8 +348,8 @@
   gap: 12px;
 }
 .relay .rl-qcard:focus-within { border-color: var(--grape); box-shadow: 0 0 0 1px var(--grape); }
-.relay .rl-qcard.rl-unaimed button, .relay .rl-qcard.rl-unaimed a { pointer-events: none; }
-.relay .rl-missed { position: fixed; z-index: 6; transform: translate(-50%, 16px); padding: 4px 9px; border-radius: 5px; white-space: nowrap; pointer-events: none; font-size: 12px; font-weight: 600; color: var(--inverse); background: var(--halt); }
+.relay .rl-unaimed button, .relay .rl-unaimed a { pointer-events: none; }
+.relay .rl-missed { position: fixed; z-index: 6; transform: translate(-50%, calc(-100% - 12px)); padding: 4px 9px; border-radius: 5px; white-space: nowrap; pointer-events: none; font-size: 12px; font-weight: 600; color: var(--inverse); background: var(--halt); }
 .relay .rl-qcard.rl-stops { border-left: 3px solid var(--bad); }
 .relay .rl-qhd { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .relay .rl-kindb { font-size: 11px; font-weight: 700; letter-spacing: 0.02em; padding: 2px 7px; border-radius: 4px; color: var(--inverse); background: var(--grape); }

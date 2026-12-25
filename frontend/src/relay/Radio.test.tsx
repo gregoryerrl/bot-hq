@@ -982,6 +982,69 @@ describe("the Driver radio", () => {
     expect(radio().queryByRole("button", { name: /^deploy-command/ })).toBeNull();
   });
 
+  /** Moves the mouse further than a hand that only clicks. */
+  let mouseAt = 100;
+  const moveMouse = () => {
+    fireEvent.mouseMove(window, { clientX: 300, clientY: (mouseAt += 50) });
+    fireEvent.mouseMove(window, { clientX: 300, clientY: (mouseAt += 50) });
+  };
+  const click = (el: HTMLElement, detail = 1) => fireEvent.click(el, { detail, clientX: 300, clientY: mouseAt });
+  /** What a click of the mouse sets off after itself has run. */
+  const settled = () => act(() => new Promise((r) => setTimeout(r)));
+
+  it("marks no document done by a mouse that stood still while a row opened, closed or went", async () => {
+    forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-1", "a-draft"), forYouDoc(7, "s-1", "a-note")];
+    renderRelay();
+    const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+    click(await alpha.findByRole("button", { name: "Docs 3" }));
+    const doneOf = (slug: string) => radio().getByRole("button", { name: `Done: ${slug}` });
+    const marked = () => calls("set_action_item_done").map(([, a]) => (a as { id: number }).id);
+    moveMouse();
+    // Opening one closes the other, and the rows go up under the mouse.
+    click(radio().getByRole("button", { name: /^deploy-command/ }));
+    await settled();
+    click(doneOf("a-draft"));
+    expect(radio().getByText("Move the mouse first")).toBeInTheDocument();
+    expect(marked()).toEqual([]);
+    // A row itself opens at any click.
+    click(radio().getByRole("button", { name: /^a-draft/ }));
+    expect(await radio().findByText("the whole of a-draft")).toBeInTheDocument();
+    moveMouse();
+    expect(radio().queryByText("Move the mouse first")).toBeNull();
+    click(doneOf("a-draft"));
+    await waitFor(() => expect(marked()).toEqual([8]));
+    // Its row is gone, and the next one's Done stands in its place.
+    await radio().findByRole("tab", { name: "Docs 2" });
+    await waitFor(() => expect(doneOf("a-note")).toBeEnabled());
+    click(doneOf("a-note"));
+    expect(marked()).toEqual([8]);
+    // The keyboard's click is on what holds the focus.
+    click(doneOf("a-note"), 0);
+    await waitFor(() => expect(marked()).toEqual([8, 7]));
+  });
+
+  it("pauses no session by the click that opened its row", async () => {
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    click(radio().getByRole("tab", { name: "Control" }));
+    const under = within(await radio().findByRole("region", { name: "Sessions here" }));
+    moveMouse();
+    const row = under.getByRole("button", { name: /fix the parser #7/ });
+    click(row);
+    const pause = () => under.getByRole("button", { name: "Pause" });
+    click(pause());
+    expect(under.getByText("Move the mouse first")).toBeInTheDocument();
+    // Closing it moves what stands above, the Driver's own Pause with it.
+    click(row);
+    await settled();
+    click(radio().getByRole("button", { name: "Pause" }));
+    expect(calls("cancel_session_turn")).toHaveLength(0);
+    click(row);
+    moveMouse();
+    click(pause());
+    await waitFor(() => expect(calls("cancel_session_turn")).toEqual([["cancel_session_turn", { sessionId: "s-1" }]]));
+  });
+
   it("names what is critical first, there and on the Desk, each with the way to it", async () => {
     pending = [{ ...tray("s-1", "approval", "Stop the job?"), urgent_reason: "it overruns" }];
     stuck = [{ session_id: "s-drv", kind: "provider_limit", why: "provider limit until later" }];

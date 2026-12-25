@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { forwardRef, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { forwardRef, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
 import { fileArgsInCommand } from "../components/FileViewerDialog";
@@ -24,52 +24,9 @@ import {
 import { StagedNote } from "./MessageBox";
 import { once } from "./once";
 import { relaySessionPath } from "./shellSetting";
+import { useAim } from "./useAim";
 import { useStaged, useWorking } from "./useStaged";
 import { When } from "./When";
-
-/** How far the mouse goes before a card that has just come takes its clicks. */
-const AIMED_PX = 10;
-
-/**
- * True from the moment a card comes until the mouse has moved or its wheel has
- * turned. A click that opens a card leaves the mouse over it, often on an
- * answer nobody aimed at. (A browser also reports a move when only the page
- * under the mouse changed, so the distance counts, not the event.)
- *
- * `standing` names what stands on the card and around it: when it changes, the
- * card's answers can have moved under a mouse that has not, and the wait
- * starts again.
- */
-function useUnaimed(standing: string): boolean {
-  const [unaimed, setUnaimed] = useState(true);
-  const [stood, setStood] = useState(standing);
-  if (stood !== standing) {
-    setStood(standing);
-    setUnaimed(true);
-  }
-  useEffect(() => {
-    if (!unaimed) return;
-    let from: { x: number; y: number } | null = null;
-    const moved = (e: globalThis.MouseEvent) => {
-      from ??= { x: e.clientX, y: e.clientY };
-      if (Math.hypot(e.clientX - from.x, e.clientY - from.y) > AIMED_PX) setUnaimed(false);
-    };
-    // The run-out of a scroll from before the card came is not a new turn.
-    let last = performance.now();
-    const turned = () => {
-      const now = performance.now();
-      if (now - last > 200) setUnaimed(false);
-      last = now;
-    };
-    window.addEventListener("mousemove", moved);
-    window.addEventListener("wheel", turned, { passive: true });
-    return () => {
-      window.removeEventListener("mousemove", moved);
-      window.removeEventListener("wheel", turned);
-    };
-  }, [unaimed, standing]);
-  return unaimed;
-}
 
 /**
  * One open card, answered on the spot. Keyed by its `choice_id` by the
@@ -79,7 +36,7 @@ function useUnaimed(standing: string): boolean {
  * the focus and never while typing; one click sends exactly one answer (the
  * buttons lock while it is in flight), and the second click of a double click
  * none (`once`); no click of the mouse is taken until it has moved since the
- * card came or something on it or beside it changed (`useUnaimed`); an aged
+ * card came or something on it or beside it changed (`useAim`); an aged
  * gate shows its exact command and asks again before the second call; Approve stays locked while the
  * reviewer has not read the request. Words typed in the card's own field
  * answer it only through the button beside them.
@@ -132,7 +89,7 @@ export function QueueCard({
   const held = !gate && (working ? !known || !!mine : !!staged);
   // Each of these adds or takes a line, or puts other buttons in the place of
   // these, so what lies under a still mouse can be another answer by then.
-  const unaimed = useUnaimed(
+  const aim = useAim(
     [
       beside,
       working,
@@ -144,11 +101,6 @@ export function QueueCard({
       ...(card.notes ?? []).map((n) => `${n.at}${n.outdated}`),
     ].join(" "),
   );
-  // Where a click was not taken for it, so the card does not look dead.
-  const [missed, setMissed] = useState<{ x: number; y: number } | null>(null);
-  useEffect(() => {
-    if (!unaimed) setMissed(null);
-  }, [unaimed]);
 
   const settle = async (
     send: () => Promise<boolean>,
@@ -249,25 +201,13 @@ export function QueueCard({
 
   return (
     <section
-      className={cn("rl-qcard", kind === "urgent" && "rl-stops", unaimed && "rl-unaimed")}
-      // A click the keyboard makes has no `detail`: it is on what holds the focus.
-      onClickCapture={(e) => {
-        if (!unaimed || e.detail === 0) return;
-        e.preventDefault();
-        e.stopPropagation();
-        // The second click of the double click that opened the card is no try.
-        if (e.detail === 1) setMissed({ x: e.clientX, y: e.clientY });
-      }}
+      className={cn("rl-qcard", kind === "urgent" && "rl-stops", aim.unaimed && "rl-unaimed")}
+      onClickCapture={aim.onClickCapture}
       tabIndex={0}
       aria-label={`${KIND_LABEL[kind]} from ${who}`}
       onKeyDown={onKey}
     >
-      {/* At the pointer, which has not moved: in view, and it moves nothing. */}
-      {unaimed && missed && (
-        <span role="status" className="rl-missed" style={{ left: missed.x, top: missed.y }}>
-          Move the mouse first
-        </span>
-      )}
+      {aim.hint}
       <div className="rl-qhd">
         <span className={cn("rl-kindb", `rl-kind-${kind}`)}>{KIND_LABEL[kind]}</span>
         <span className="rl-qwho">
