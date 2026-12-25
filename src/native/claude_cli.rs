@@ -180,14 +180,15 @@ pub enum Service {
     NotKnown,
 }
 
-/// Read a run of `claude daemon status`, as recorded on 2.1.331.
+/// Read a run of `claude daemon status`, as recorded on 2.1.331 and 2.1.340.
 ///
 /// Running: it exits with 0 and prints, on stdout, lines that open `pid:`
 /// and, under `bg sessions:`, `bg workers:   3 running (control.sock), 3 in
-/// roster.json`. Not running: it exits with 1 and prints, on stderr, `not
-/// running` as its first line, and `bg workers:   0 in roster.json (control
-/// unreachable)`. Only those two shapes are read; a "not running" whose
-/// roster holds workers, or names no count, is not known.
+/// roster.json`. Not running: it exits with 1 and prints `not running` as its
+/// first line, and `bg workers:   0 in roster.json (control unreachable)`:
+/// on stderr in 2.1.331, on stdout in 2.1.340 (feedback #211), with the other
+/// stream empty. Only those shapes are read; a "not running" whose roster
+/// holds workers, or names no count, is not known.
 pub fn read_service(reply: &CliReply) -> Service {
     let Ran::Finished { code: Some(code) } = reply.ran else {
         return Service::NotKnown;
@@ -196,9 +197,14 @@ pub fn read_service(reply: &CliReply) -> Service {
     match code {
         0 if said(&reply.stdout, "pid:").is_some_and(|pid| pid.parse::<u32>().is_ok_and(|pid| pid > 0)) => Service::Running,
         1 => {
-            let first = reply.stderr.lines().map(str::trim).find(|line| !line.is_empty());
-            let no_workers = said(&reply.stderr, "bg workers:").is_some_and(|workers| workers == "0 in roster.json" || workers.starts_with("0 in roster.json "));
-            if first == Some("not running") && no_workers && reply.stdout.trim().is_empty() {
+            let words = match (reply.stdout.trim().is_empty(), reply.stderr.trim().is_empty()) {
+                (true, false) => &reply.stderr,
+                (false, true) => &reply.stdout,
+                _ => return Service::NotKnown,
+            };
+            let first = words.lines().map(str::trim).find(|line| !line.is_empty());
+            let no_workers = said(words, "bg workers:").is_some_and(|workers| workers == "0 in roster.json" || workers.starts_with("0 in roster.json "));
+            if first == Some("not running") && no_workers {
                 Service::DownWithNoWorkers
             } else {
                 Service::NotKnown
@@ -1022,22 +1028,28 @@ config:  /Users/x/.claude/daemon.json\nlog:     /Users/x/.claude/daemon.log\n\nb
     const SERVICE_DOWN: &str = "not running\n\nbg sessions:\n  sock dir:     /tmp/cc-daemon-501/04dc0471\n  control.sock: unreachable (connect ENOENT /tmp/cc-daemon-501/04dc0471/control.sock)\n\
   bg workers:   0 in roster.json (control unreachable)\n  roster.json:  absent\n  daemon.log:   absent\n";
 
+    /// The same, as 2.1.340 printed it on 2026-12-09: on stdout, status 1.
+    const SERVICE_DOWN_ON_STDOUT: &str = "not running\n\nbg sessions:\n  sock dir:     /tmp/cc-daemon-501/58a358e4\n  control.sock: unreachable (connect ENOENT /tmp/cc-daemon-501/58a358e4/control.sock)\n\
+  bg workers:   0 in roster.json (control unreachable)\n  roster.json:  updated 9426s ago\n  daemon.log:   29.4KB at /Users/x/.claude/daemon.log\n";
+
     /// The service is said to be down with no worker only by the recorded
-    /// words, on the recorded stream, with the recorded status: a wake is
+    /// words, on one stream alone, with the recorded status: a wake is
     /// made on that word. Everything else is not known.
     #[test]
     fn the_service_is_down_with_no_workers_only_as_it_was_recorded() {
         assert_eq!(read_service(&finished(0, SERVICE_RUNS, "")), Service::Running);
         assert_eq!(read_service(&finished(1, "", SERVICE_DOWN)), Service::DownWithNoWorkers);
         assert_eq!(read_service(&finished(1, "", "not running\n\nbg sessions:\n  bg workers:   0 in roster.json\n")), Service::DownWithNoWorkers);
+        assert_eq!(read_service(&finished(1, SERVICE_DOWN_ON_STDOUT, "")), Service::DownWithNoWorkers);
         for (reply, what) in [
+            (finished(1, &SERVICE_DOWN_ON_STDOUT.replace("0 in roster.json", "2 in roster.json"), ""), "workers left in the roster, on stdout"),
             (finished(1, "", &SERVICE_DOWN.replace("0 in roster.json", "2 in roster.json")), "workers left in the roster"),
             (finished(1, "", &SERVICE_DOWN.replace("0 in roster.json", "10 in roster.json")), "ten workers, which opens with a nought nowhere"),
             (finished(1, "", &SERVICE_DOWN.replace("bg workers:   0 in roster.json (control unreachable)\n", "")), "no count of workers"),
             (finished(1, "", &SERVICE_DOWN.replace("not running", "not responding")), "other first words"),
             (finished(1, "", &format!("warning: something\n{SERVICE_DOWN}")), "another first line"),
             (finished(0, "", SERVICE_DOWN), "the words with another status"),
-            (finished(1, SERVICE_DOWN, ""), "the words on the other stream"),
+            (finished(1, SERVICE_DOWN_ON_STDOUT, "warning: something"), "words on both streams"),
             (finished(1, "pid: 4", SERVICE_DOWN), "both at once"),
             (finished(2, "", SERVICE_DOWN), "another status"),
             (finished(0, &SERVICE_RUNS.replace("pid:     11979", "pid:     none"), ""), "no process id"),
