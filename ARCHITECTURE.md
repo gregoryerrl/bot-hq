@@ -2042,7 +2042,14 @@ so it does not warn) but parses into nothing and is not enforced.
   read (lazily, once) from git's stdin lines, HEAD only as the fallback
   (round 10; before that it named the checked-out branch, which is not
   always what is being pushed) — and blocks on the user's pick: approve →
-  exit 0, reject → exit 1. Fail-closed (exit 1 + a `PushGate`/Denied
+  exit 0, reject → exit 1. An Approve after the hook has gone runs the push
+  again, pinned by sha, only when the push was the whole command line
+  (feedback #166; `push_is_whole_line`: a leading `cd <folder> &&` and a
+  trailing `2>&1` are allowed). For a command bot-hq runs, the child carries
+  `BOT_HQ_LINE_IS_ONE_PUSH`; for a participant's own line the PreToolUse hook
+  leaves a note in `<data_dir>/.local/push-lines/`, which the next line removes,
+  one push takes and ten minutes end. Unknown means that nothing is run again,
+  and the card, the hook's text and the late answer say so. Fail-closed (exit 1 + a `PushGate`/Denied
   violation) if the app is unreachable; a push with no session context is
   blocked with guidance.
 
@@ -2650,9 +2657,22 @@ A match parks for the user's approval whatever the keyword list says: the
 executor's Tool Gate hook auto-parks it and `action_gate` parks it. It is
 reviewed first: `data_read_review` queues it
 for the reviewer every time, with no coverage shortcut, under the outward
-publish's roster rules (no other reviewer → park directly; reviewer down → held
-unless overridden). The card names the matched entry and the executor's
-`approve_after`.
+publish's roster rules (no other reviewer → park directly; reviewer dead → held
+unless overridden; reviewer stalled → queued, and the reply says so). The card
+names the matched entry and the executor's `approve_after`.
+
+**A stalled reviewer's gate is queued, a dead reviewer's is refused**
+(feedback #173; `reviewer_dead`, `stalled_reviewer_note` in
+`bridge/action_gate.rs`). "Stalled" means no sign for a while, which a long
+turn of thinking also gives. The gate waits for the read like any other; only
+the user's override parks it without one. The commit check and the close card
+still treat both alike.
+
+**`approve_after` that names a reviewer of the session sends the gate through
+that reviewer first** (feedback #162; `after_whom`, `ReviewIntent::Named`).
+Naming another participant cannot: while a card waits for the user nobody in
+the session gets a turn, so the reply to the asker says how to have that
+participant act first.
 
 The reviewer has its own path, `read_gate` (tray `ef8fe5de`). It takes ONE
 command that runs a listed entry, piped at most into head, tail, jq, grep,
@@ -2791,6 +2811,16 @@ Results are system-origin rows; the gate ledger and chat chips distinguish
 automatic authorization from a user answer. The hook and MCP entry points still
 use their existing behavior until the remaining activation slice lands.
 
+**A waiting card says that its script is gone or has changed** (feedback #180).
+The 10-second tick compares the pinned scripts of waiting cards
+(`tell_cards_of_broken_pins`), adds one sentence to the card and one row to the
+session, once per card. An Approve is refused either way.
+
+**A command that reached its time limit gives what it had printed** (feedback
+#161; `command_run::Stopped`, `tool_gate::timed_out`): both streams, without an
+unfinished last line, whose length is named. On Windows what it had printed is
+not known.
+
 **A run window lets the user approve any time while the command waits for its
 slot** (feedback #66a, the user's pick). `action_gate`'s `run_not_after`
 (required; RFC3339, at most `RUN_WINDOW_MAX_AHEAD_SECS` = 24 h ahead) and
@@ -2803,6 +2833,8 @@ open → the approval row carries only the promise ("Scheduled: … runs it then
 a `⏱` notice is posted, and the row stays answered with no result and no
 refusal — `is_scheduled` (`bridge/tray.rs`), the one predicate the tray view's
 `scheduled` flag, the Cancel and `gate_status` ("approved, SCHEDULED") share.
+The window bounds the START of the run: a run that started inside it may finish
+after its end, and the card says so (#170).
 `spawn_scheduled_gate_runner` (started by `main.rs` after storage is wired)
 calls `start_due_gate_lines` (`bridge/gate_lines.rs`) every
 `SCHEDULED_GATE_TICK` (10 s): `due_scheduled_gates` reads the approved windowed

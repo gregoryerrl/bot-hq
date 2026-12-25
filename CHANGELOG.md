@@ -17,6 +17,20 @@ and in `docs/rebuild-archive/`.
 
 **A command that waits for a review needs no halt.** The replies said that a halt was fine, but a halt keeps the reviewer from reading. They now say to end the turn without one.
 
+**A command that ran out of time shows what it had printed.** Its output was lost, so nobody could tell how far it had come. An unfinished last line is left out and its length named. On Windows the output is still not known.
+
+**A late Approve of a push runs it again only when the push was the whole command.** When the push stood in the middle of a longer command, bot-hq ran the push and left the rest undone. Now it runs nothing then, and the card says so beforehand; the command is run again from the push on. The same goes for a push from a script and for any other whose command line bot-hq does not know.
+
+**A card names a script that is gone.** When a script that a waiting command runs is deleted or changed, the card and the chat say so within seconds. Before, only your Approve found out.
+
+**A reviewer that thinks for long no longer stops a request.** A command that needs its read was refused while the reviewer gave no sign for a while. It waits for the read now, and the reply says so. A reviewer that has ended still refuses it.
+
+**"Approve only after" a reviewer does what it says.** The reviewer reads the command before the card reaches you. When it names another agent, the reply to the one that asked says that this agent gets no turn while the card waits.
+
+**A time slot's card says what the slot limits.** The command starts only inside it; once started it may finish after its end.
+
+**The refusal of a command that hands its text file to a program says the way out.** bot-hq cannot tell whether that program writes the file, so the check goes in a call of its own.
+
 **The commit check sees every added line.** An added line that itself began with two pluses was not looked at.
 
 **Relay: Find in record.** Press `/`, or the button on Records, and search every session at once, open and closed: what you, the Drivers and the other agents said, the sessions' documents, cards with what was decided, and the files of the Context Library. Numbers, file names, paths, commit ids and phrases in quotation marks are found as they are written; other forms of an English word are found too. Filters narrow it to a project, a kind, who said it, open or closed sessions, one session or a span of days. ↑ and ↓ go through the hits, the reader beside the list shows each one whole with its matches marked, and Enter opens its source: a message in its session's chat, on a page that only shows the record; a document at the part that matched; an open card at its station, a decided one in the chat at the time of the decision. A file of the Library opens on the Library's page. The search takes only what your own hand types and picks: an agent that can drive the window gets no answer from it. Three files that the classic interface uses too were changed for it, and there the way back is the build before this one, not the interface switch: `ContextLibrary.tsx` (an address can name a file to open), `DocumentPane.tsx` (a document can open at a place) and `Markdown.tsx` (matches can be marked).
