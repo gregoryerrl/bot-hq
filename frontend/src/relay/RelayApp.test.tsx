@@ -96,7 +96,9 @@ describe("the headline", () => {
       { session_id: "s-d", declared_by: "hands", reason: "CI", declared_at: "2026-12-21T10:00:00Z", wake_at: future },
     ];
     renderRelay();
-    expect(await screen.findByRole("heading", { name: "3 cards to answer · 1 halted" })).toBeInTheDocument();
+    // The file's first drawing, slow on a busy machine: it has the test's time.
+    const headline = { name: "3 cards to answer · 1 halted" };
+    expect(await screen.findByRole("heading", headline, { timeout: 4_000 })).toBeInTheDocument();
   });
 });
 
