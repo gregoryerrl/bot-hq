@@ -775,7 +775,15 @@ describe("the Driver radio", () => {
       expect(await radio().findByText("One more.")).toBeInTheDocument();
       expect(chat.scrollTop).toBe(5200);
 
-      // Reading earlier lines, the user is not pulled back down.
+      // Reading earlier lines, the user is not pulled back down, and has a way
+      // back that stands there only as long.
+      const back = () => radio().queryByRole("button", { name: "↓ Jump to latest" });
+      expect(back()).toBeNull();
+      chat.scrollTop = 120;
+      fireEvent.scroll(chat);
+      fireEvent.click(back()!);
+      expect(chat.scrollTop).toBe(5200);
+      expect(back()).toBeNull();
       chat.scrollTop = 120;
       fireEvent.scroll(chat);
       height = 5400;
@@ -783,10 +791,12 @@ describe("the Driver radio", () => {
       act(() => fire("session:resync", {}));
       expect(await radio().findByText("And another.")).toBeInTheDocument();
       expect(chat.scrollTop).toBe(120);
+      expect(back()).toBeInTheDocument();
 
       // Back at the end, it follows again.
       chat.scrollTop = 5000;
       fireEvent.scroll(chat);
+      expect(back()).toBeNull();
       height = 5600;
       messages = [...messages, msg(12, "driver", "text", "The last one.")];
       act(() => fire("session:resync", {}));

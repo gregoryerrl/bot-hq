@@ -66,6 +66,12 @@ export function RadioChat({ station }: { station: Station }) {
   // station above it) re-places it too.
   const pane = useRef<HTMLDivElement>(null);
   const atEnd = useRef(true);
+  // The same, drawn: a way back to the newest line while it is out of view.
+  const [away, setAway] = useState(false);
+  const follows = (yes: boolean) => {
+    atEnd.current = yes;
+    setAway(!yes);
+  };
   const newest = `${rows[rows.length - 1]?.id} ${halt?.declared_at}`;
   const follow = () => {
     const el = pane.current;
@@ -75,7 +81,11 @@ export function RadioChat({ station }: { station: Station }) {
   useResized(pane, follow);
   const onScroll = () => {
     const el = pane.current;
-    if (el) atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX;
+    if (el) follows(el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX);
+  };
+  const toLatest = () => {
+    follows(true);
+    follow();
   };
   // Both longer reads are there before either is drawn, and the line the user
   // reads stays where it stands while the earlier ones come in above it.
@@ -97,7 +107,7 @@ export function RadioChat({ station }: { station: Station }) {
     const top = pane.current?.getBoundingClientRect().top ?? 0;
     const row = [...(pane.current?.querySelectorAll(".rl-msg") ?? [])].find((r) => r.getBoundingClientRect().bottom > top);
     kept.current = row ? { row, top: row.getBoundingClientRect().top } : null;
-    atEnd.current = false;
+    follows(false);
     setAsking(null);
     setMost(true);
   };
@@ -153,6 +163,13 @@ export function RadioChat({ station }: { station: Station }) {
             </div>
           </Fragment>
         ))}
+        {away && rows.length > 0 && (
+          <div className="rl-latest">
+            <button type="button" className="rl-soft" onClick={toLatest}>
+              ↓ Jump to latest
+            </button>
+          </div>
+        )}
       </div>
       <MessageBox
         sessionId={sessionId}
