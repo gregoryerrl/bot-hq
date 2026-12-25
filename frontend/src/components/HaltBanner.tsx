@@ -37,6 +37,8 @@ export type TrayRow = {
   run_not_before?: string | null;
   run_not_after?: string | null;
   scheduled?: boolean;
+  /** The gate it waits behind in its working folder, by the start of its id. */
+  waits_behind?: string | null;
   /** How an approved gate's run ended (feedback #104): the exit code once it
    *  ran, or why the run was refused; both absent until then. */
   exit_code?: number | null;

@@ -27,6 +27,8 @@ and in `docs/rebuild-archive/`.
 
 **A session that waited for a restart goes on when the restart ends.** When a restart gave up or its build failed, a session named in it that had stopped plainly got the message and no turn, and stayed at rest. Its stop is now released for that message if the session made it after the restart was asked for, the Driver that asked still directs it, and nothing else holds it: no card, Pause, hold or countdown. The Driver is told which sessions got no turn, and why.
 
+**A scheduled command no longer waits for another project's.** Approved commands with a run window ran one at a time in all of bot-hq, so a slow one could use up another session's window and delay a Driver's wake. Now only commands of the same working folder wait for each other, in the order of their windows. The card says so, and a scheduled run names the one in front of it. A window stays what you approved: a command whose turn comes after the end is refused.
+
 **A list of session documents without their text.** An agent can ask for the document list alone instead of every body, and a rewrite says under which name the earlier version was kept.
 
 **A missing Pause guard is said to last.** When bot-hq's Pause guard did not run for an agent, the line in the chat now says that this lasts until that agent is restarted, not for one turn.

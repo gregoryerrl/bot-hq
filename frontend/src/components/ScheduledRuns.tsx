@@ -74,7 +74,10 @@ export function ScheduledRuns({
               SCHEDULED
             </span>
             <span className={cn("font-semibold", authorColorClass(who, hues))}>{who}</span>
-            <span className="text-on-surface-variant">{runsLabel(row.run_not_before ?? null, now)}</span>
+            <span className="text-on-surface-variant">
+              {runsLabel(row.run_not_before ?? null, now)}
+              {row.waits_behind && `, waits behind gate ${row.waits_behind}`}
+            </span>
             {/* The first line, clipped at the pane's width; the whole command
                 is in the title and in the gate ledger. */}
             <code

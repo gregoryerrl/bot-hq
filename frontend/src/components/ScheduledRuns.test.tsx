@@ -48,6 +48,12 @@ describe("ScheduledRuns", () => {
     await waitFor(() => expect(onCancel).toHaveBeenCalledWith("c-1"));
   });
 
+  it("names the gate a run waits behind", () => {
+    render(<ScheduledRuns rows={[row({ waits_behind: "1a2b3c4d" }), row({ id: 2, choice_id: "c-2", waits_behind: null })]} onCancel={vi.fn()} />);
+    expect(screen.getAllByText(/waits behind/)).toHaveLength(1);
+    expect(screen.getByTestId("scheduled-runs")).toHaveTextContent(/runs \d\d:\d\d \(in [34] min\), waits behind gate 1a2b3c4d/);
+  });
+
   it("renders nothing when no gate is scheduled", () => {
     const { container } = render(<ScheduledRuns rows={[row({ scheduled: false })]} onCancel={vi.fn()} />);
     expect(container).toBeEmptyDOMElement();

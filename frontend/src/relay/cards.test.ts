@@ -18,6 +18,7 @@ const card = (over: Partial<Card> = {}): Card => ({
   run_not_before: null,
   run_not_after: null,
   scheduled: false,
+  waits_behind: null,
   stale: false,
   exit_code: null,
   run_refusal: null,

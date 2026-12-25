@@ -1931,10 +1931,11 @@ impl SignalingBridge {
             let now = crate::storage::now_utc();
             if let (false, Some(not_before)) = (deferred, r.run_not_before.as_deref()) {
                 if now.as_str() < not_before {
+                    let behind = self.gate_waits_behind(r).await.map(|g| super::gate_lines::waits_behind_text(&g)).unwrap_or_default();
                     body.push_str(&format!(
                         "Scheduled: the run window opens at {} UTC, so bot-hq runs `{command}` then, \
                          unattended, unless the user cancels it from the Tray tab first. The output \
-                         arrives as its own row when it runs; gate_status says \"scheduled\" until then.",
+                         arrives as its own row when it runs; gate_status says \"scheduled\" until then.{behind}",
                         super::action_gate::window_time(not_before)
                     ));
                     if let Some(storage) = self.storage.lock().await.clone() {
@@ -1944,7 +1945,7 @@ impl SignalingBridge {
                             session_id,
                             MessageKind::SystemNotice,
                             format!(
-                                "⏱ Gate {} approved — scheduled to run at {} UTC (window closes {}): `{command}`",
+                                "⏱ Gate {} approved — scheduled to run at {} UTC (window closes {}): `{command}`{behind}",
                                 &choice_id[..choice_id.len().min(8)],
                                 super::action_gate::window_time(not_before),
                                 r.run_not_after.as_deref().map(super::action_gate::window_time).unwrap_or_default()
@@ -2382,79 +2383,69 @@ impl SignalingBridge {
         true
     }
 
-    /// Run every scheduled gate whose window has opened (feedback #66a): the
-    /// approved, windowed rows with no result and no refusal whose
-    /// `run_not_before` is at or before now. Each runs through the same
-    /// `maybe_run_gated` an approval does (body hashes, pins, the window's end),
-    /// its output lands as a `[system]` row linked to the gate, and the UI is
-    /// told. Returns how many ran (or were refused). Called by the scheduler
-    /// loop every [`SCHEDULED_GATE_TICK`] and directly by tests.
-    pub async fn run_due_scheduled_gates(&self) -> usize {
-        let Some(storage) = self.storage.lock().await.clone() else { return 0 };
-        let now = crate::storage::now_utc();
-        let due = match storage.due_scheduled_gates(&now).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!(error = %e, "the due scheduled gates could not be read");
-                return 0;
-            }
-        };
-        let mut ran = 0usize;
-        for row in due {
-            let Some(command) = row.command_text.clone() else { continue };
-            let id8: String = row.choice_id.chars().take(8).collect();
-            let mut body = format!(
-                "⏱ Scheduled gate {id8} result at {} UTC — approved at {} for the window {} – {}: \
-                 `{}`\n",
-                super::action_gate::window_time(&now),
-                row.answered_at.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
-                row.run_not_before.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
-                row.run_not_after.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
-                crate::policy::secret_scan::redact(&command)
-            );
-            let mut run = String::new();
-            let outcome = self
-                .maybe_run_gated(&row.session_id, &row.choice_id, Some(&command), "Approve", &mut run, true)
-                .await;
-            if matches!(outcome, GateRunOutcome::Unchanged) {
-                continue;
-            }
-            body.push_str(&crate::policy::secret_scan::redact(&run));
-            let receipt = crate::core::post_system_notice(
-                &storage,
-                Some(self),
-                &row.session_id,
-                MessageKind::SystemNotice,
-                body,
-                None,
-            )
+    /// Run one scheduled gate whose window has opened (feedback #66a), in its
+    /// folder's line (`gate_lines.rs`): through the same `maybe_run_gated` an
+    /// approval does (body hashes, pins, the window's end). Its output lands
+    /// as a `[system]` row linked to the gate, and the UI is told. `waited`:
+    /// the line that says what it waited for. False when nothing ran and
+    /// nothing was refused.
+    pub(super) async fn run_scheduled_gate(&self, storage: &Storage, row: &crate::storage::SessionTrayEntry, waited: Option<&str>) -> bool {
+        let Some(command) = row.command_text.as_deref() else { return false };
+        // Held until the result is stored, so a restart never falls between
+        // the run and its record.
+        let Ok(lease) = self.restart_barrier.admit() else { return false };
+        let id8: String = row.choice_id.chars().take(8).collect();
+        let mut run = String::new();
+        let outcome = self
+            .maybe_run_gated(&row.session_id, &row.choice_id, Some(command), "Approve", &mut run, true)
             .await;
-            let (exit_code, ran_ms) = match &outcome {
-                GateRunOutcome::Ran(run) => (run.exit_code, run.ran_ms),
-                GateRunOutcome::Refused => (None, 0),
-                GateRunOutcome::Unchanged => unreachable!(),
-            };
-            let linked = storage.set_tray_run_result(
-                &row.choice_id, receipt.as_ref().map(|r| r.message_id()), exit_code, ran_ms,
-            ).await;
-            if let Err(error) = &linked {
-                tracing::warn!(%error, choice_id = %row.choice_id, "could not record the scheduled gate's run result");
-            }
-            // Publish the result before waking its reader; keep the running
-            // mark until that durable link exists. An unrecorded result is
-            // never advertised as available to the participant.
-            drop(outcome);
-            if receipt.is_some() && linked.is_ok() {
-                self.wake_gate_result_reader(&storage, &row).await;
-            }
-            // The tray tab and the scheduled strip refetch on this.
-            let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
-                choice_id: row.choice_id.clone(),
-                picked: "Approve".to_string(),
-            });
-            ran += 1;
+        if matches!(outcome, GateRunOutcome::Unchanged) {
+            return false;
         }
-        ran
+        let body = format!(
+            "⏱ Scheduled gate {id8} result at {} UTC — approved at {} for the window {} – {}: `{}`\n{}{}",
+            super::action_gate::window_time(&crate::storage::now_utc()),
+            row.answered_at.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
+            row.run_not_before.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
+            row.run_not_after.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
+            crate::policy::secret_scan::redact(command),
+            waited.unwrap_or_default(),
+            crate::policy::secret_scan::redact(&run)
+        );
+        let receipt = crate::core::post_system_notice(
+            storage,
+            Some(self),
+            &row.session_id,
+            MessageKind::SystemNotice,
+            body,
+            None,
+        )
+        .await;
+        let (exit_code, ran_ms) = match &outcome {
+            GateRunOutcome::Ran(run) => (run.exit_code, run.ran_ms),
+            GateRunOutcome::Refused => (None, 0),
+            GateRunOutcome::Unchanged => unreachable!(),
+        };
+        let linked = storage.set_tray_run_result(
+            &row.choice_id, receipt.as_ref().map(|r| r.message_id()), exit_code, ran_ms,
+        ).await;
+        if let Err(error) = &linked {
+            tracing::warn!(%error, choice_id = %row.choice_id, "could not record the scheduled gate's run result");
+        }
+        // Publish the result before waking its reader; keep the running
+        // mark until that durable link exists. An unrecorded result is
+        // never advertised as available to the participant.
+        drop(outcome);
+        drop(lease);
+        if receipt.is_some() && linked.is_ok() {
+            self.wake_gate_result_reader(storage, row).await;
+        }
+        // The tray tab and the scheduled strip refetch on this.
+        let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
+            choice_id: row.choice_id.clone(),
+            picked: "Approve".to_string(),
+        });
+        true
     }
 
     async fn wake_gate_result_reader(&self, storage: &Storage, row: &crate::storage::SessionTrayEntry) {
@@ -2552,7 +2543,8 @@ impl SignalingBridge {
             loop {
                 tokio::time::sleep(SCHEDULED_GATE_TICK).await;
                 let Some(bridge) = weak.upgrade() else { break };
-                bridge.run_due_scheduled_gates().await;
+                // Feedback #252: in tasks of their own, one per working folder.
+                bridge.start_due_gate_lines().await;
                 bridge.run_reviewed_auto_publications().await;
                 // Plan 5c-2: a watch wake deferred for busyness, a gate or the
                 // rate limit fires here once nothing else prompts it.

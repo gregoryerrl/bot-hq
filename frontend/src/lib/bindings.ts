@@ -4427,6 +4427,12 @@ run_not_before: string | null; run_not_after: string | null;
  */
 scheduled: boolean; 
 /**
+ * The gate in front of a scheduled one, by the start of its id: gates of
+ * one working folder run one after another (feedback #252). Null when it
+ * can start as its window opens.
+ */
+waits_behind: string | null; 
+/**
  * True when this is a PENDING gated command whose requesting agent has moved
  * on (client timeout / restart) — approving runs the command blind, so the
  * UI warns + requires confirm. Computed at list time from the live in-memory

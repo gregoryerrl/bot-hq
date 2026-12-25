@@ -1569,10 +1569,11 @@ impl SignalingBridge {
                     )
                 } else if approved && super::tray::is_scheduled(&row) {
                     // Feedback #66a: approved before its window opened.
+                    let behind = self.gate_waits_behind(&row).await.map(|g| super::gate_lines::waits_behind_text(&g)).unwrap_or_default();
                     format!(
                         "approved, SCHEDULED — bot-hq runs `{command}` at {} UTC (now {}), unattended, \
                          unless the user cancels it from the Tray tab first; the window closes {}. The \
-                         output arrives as a [system] row when it runs. Do not re-run it.",
+                         output arrives as a [system] row when it runs. Do not re-run it.{behind}",
                         row.run_not_before.as_deref().map(window_time).unwrap_or_default(),
                         window_time(&crate::storage::now_utc()),
                         row.run_not_after.as_deref().map(window_time).unwrap_or_default()
@@ -2103,7 +2104,8 @@ fn card_extra(
         out.push_str(&format!(
             "\n\n⏱ Runs only between {} and {} UTC. Approve any time: before the window opens your \
              Approve schedules the run for {}, unattended — a Cancel sits on the Tray tab until then; \
-             after it closes the command is refused.",
+             after it closes the command is refused. Scheduled commands of one working folder run one \
+             after another, so it can start later than that.",
             window_time(&w.not_before),
             window_time(&w.not_after),
             window_time(&w.not_before)

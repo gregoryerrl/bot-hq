@@ -901,6 +901,20 @@ impl Storage {
         Ok(rows)
     }
 
+    /// The approved, windowed gates with neither result nor refusal, the
+    /// running ones first and then in the order they run (feedback #252).
+    pub async fn unfinished_scheduled_gates(&self) -> Result<Vec<SessionTrayEntry>> {
+        sqlx::query_as::<_, SessionTrayEntry>(&format!(
+            "SELECT {TRAY_COLUMNS} FROM session_tray \
+             WHERE status = 'answered' AND picked_option = 'Approve' AND command_text IS NOT NULL \
+               AND run_not_before IS NOT NULL AND result_row_id IS NULL AND run_refusal IS NULL \
+             ORDER BY run_started_at IS NULL, run_not_before ASC, id ASC"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .context("reading the unfinished scheduled gates")
+    }
+
     /// Record why a gate is URGENT (0097, feedback #52) — on a row still
     /// waiting (pending or queued); an answered row keeps its history as it
     /// was. Returns whether a row was marked.

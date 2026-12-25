@@ -2732,9 +2732,18 @@ a `⏱` notice is posted, and the row stays answered with no result and no
 refusal — `is_scheduled` (`bridge/tray.rs`), the one predicate the tray view's
 `scheduled` flag, the Cancel and `gate_status` ("approved, SCHEDULED") share.
 `spawn_scheduled_gate_runner` (started by `main.rs` after storage is wired)
-calls `run_due_scheduled_gates` every `SCHEDULED_GATE_TICK` (10 s):
-`due_scheduled_gates` reads the approved windowed rows whose start has come,
-each runs through the same `maybe_run_gated` (`deferred`, so the start is not
+calls `start_due_gate_lines` (`bridge/gate_lines.rs`) every
+`SCHEDULED_GATE_TICK` (10 s): `due_scheduled_gates` reads the approved windowed
+rows whose start has come, and each working folder with one gets a line, a task
+of its own that runs them one after another (feedback #252). Folders do not
+wait for each other, and the tick, which also retries the watch wakes, waits
+for no gate. Two sessions with one folder share its line. A gate that can still
+be behind another as its window opens says so on the strip, in `gate_status`
+and in the approval's answer (`gate_waits_behind`), and its result row names
+the one it waited for; its own window stays the limit. The line reads the due
+rows again before each run, so a cancelled one is not run, and holds the
+restart barrier's lease until the result is stored. A gate approved inside its
+window runs at once, in no line. Each runs through the same `maybe_run_gated` (`deferred`, so the start is not
 re-checked while the end is), its output lands as a `[system]` row linked by
 `set_tray_run_result`, and `ChoiceResolved` refreshes the UI. A persisted,
 linked result or refusal then queues a non-preempting `Summon` for the

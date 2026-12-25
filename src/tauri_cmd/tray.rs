@@ -253,6 +253,10 @@ pub struct SessionTrayView {
     /// open — the scheduled strip shows it with a Cancel. False once it ran,
     /// was refused or was cancelled.
     pub scheduled: bool,
+    /// The gate in front of a scheduled one, by the start of its id: gates of
+    /// one working folder run one after another (feedback #252). Null when it
+    /// can start as its window opens.
+    pub waits_behind: Option<String>,
     /// True when this is a PENDING gated command whose requesting agent has moved
     /// on (client timeout / restart) — approving runs the command blind, so the
     /// UI warns + requires confirm. Computed at list time from the live in-memory
@@ -312,7 +316,9 @@ async fn tray_views(
     let mut views = Vec::with_capacity(rows.len());
     for e in rows {
         let reads = e.status == "pending" && crate::storage::review_state(&e) == crate::storage::ReviewState::Unrecorded;
+        let behind = if crate::signaling::is_scheduled(&e) { bridge.gate_waits_behind(&e).await } else { None };
         let mut view = SessionTrayView::from(e).with_staleness();
+        view.waits_behind = behind;
         view.notes = notes.extract_if(.., |n| n.choice_id == view.choice_id).collect();
         if let (true, Some(storage)) = (reads, &storage) {
             view.earlier_read = storage.earlier_read(&view.choice_id).await.unwrap_or_else(|e| {
@@ -350,6 +356,7 @@ impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
             asked_at: e.asked_at,
             answered_at: e.answered_at,
             scheduled,
+            waits_behind: None,
             urgent_reason: e.urgent_reason,
             run_not_before: e.run_not_before,
             run_not_after: e.run_not_after,
@@ -485,6 +492,7 @@ mod tests {
             run_not_before: None,
             run_not_after: None,
             scheduled: false,
+            waits_behind: None,
             stale: false,
             exit_code: None,
             run_refusal: None,

@@ -482,7 +482,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     },
                     "run_not_before": {
                         "type": "string",
-                        "description": "The window's start (needs run_not_after). An Approve before it schedules the run for then — bot-hq runs the command unattended, the output arrives as a [system] row, and the user has a Cancel until it runs."
+                        "description": "The window's start (needs run_not_after). An Approve before it schedules the run for then — bot-hq runs the command unattended, the output arrives as a [system] row, and the user has a Cancel until it runs. Scheduled gates of one working folder run one after another (gate_status names the one in front), each inside its own window: leave room for the one before."
                     }
                 },
                 "required": []
