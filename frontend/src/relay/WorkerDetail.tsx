@@ -105,7 +105,7 @@ export function WorkerDetail({
     if (state === "busy") return [AGENT_STATE_LABEL.busy, halted].filter(Boolean).join(" · ");
     if (state === "paused") return capitalized([who.move === "parked" ? who.reason : "paused", halted].filter(Boolean).join(" · "));
     if (!halted) return [AGENT_STATE_LABEL[state], note].filter(Boolean).join(" · ");
-    if (state === "yours" || state === "held") return capitalized([halted, runtimeWords(runtime)].filter(Boolean).join(" · "));
+    if (state === "yours" || state === "held" || state === "waking") return capitalized([halted, runtimeWords(runtime)].filter(Boolean).join(" · "));
     return `${AGENT_STATE_LABEL[state]} · ${halted}`;
   };
   // The halt that stands is drawn whole above: not a second time as last words.

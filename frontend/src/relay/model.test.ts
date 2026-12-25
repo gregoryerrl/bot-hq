@@ -133,7 +133,7 @@ describe("a session's move", () => {
     expect(sessionMember(sess("s-1", "t"), "p", undefined, "paused by you since 09:00", NOW)).toMatchObject({ move: "parked", reason: "paused by you since 09:00" });
     const wake = sessionMember(sess("s-1", "t"), "p", { ...none, wakesAt: "2026-12-21T12:30:00Z" }, null, NOW);
     expect(wake.move).toBe("parked");
-    expect(wake.reason).toMatch(/^halted · wakes /);
+    expect(wake.reason).toMatch(/^halted, wakes by itself at /);
   });
 
   it("is yours even when paused, if something waits on the user", () => {

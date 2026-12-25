@@ -52,7 +52,7 @@ describe("stationLine", () => {
     expect(stationLine(halt(null), true, "hi", NOW)).toEqual({ state: "paused", line: "Paused · Halted — waiting on CI" });
     expect(stationLine(null, true, "hi", NOW)).toEqual({ state: "paused", line: "Paused" });
     expect(stationLine(halt("2026-12-21T13:00:00Z"), false, "hi", NOW).state).toBe("waking");
-    expect(stationLine(halt("2026-12-21T13:00:00Z"), false, "hi", NOW).line).toMatch(/^Halted · wakes .+ — waiting on CI$/);
+    expect(stationLine(halt("2026-12-21T13:00:00Z"), false, "hi", NOW).line).toMatch(/^Halted, wakes by itself .+ — waiting on CI$/);
     // A wake that has passed is an ordinary halt: the user's move.
     expect(stationLine(halt("2026-12-21T11:30:00Z"), false, "hi", NOW)).toEqual({
       state: "halted",

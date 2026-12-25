@@ -373,10 +373,10 @@ describe("the Driver radio", () => {
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
     expect(
-      within(station).getByText(/^Halted · wakes .+ — Provider limit: "You've hit your 5-hour limit"/),
+      within(station).getByText(/^Halted, wakes by itself .+ — Provider limit: "You've hit your 5-hour limit"/),
     ).toBeInTheDocument();
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
-    expect(await radio().findByRole("heading", { name: /^Temporary halt · wakes / })).toBeInTheDocument();
+    expect(await radio().findByRole("heading", { name: /^Halted, wakes by itself / })).toBeInTheDocument();
     // The reason as declared, whole.
     expect(radio().getByText((_, el) => el?.tagName === "P" && el.textContent === LIMIT)).toBeInTheDocument();
     expect(radio().getByText(/^Declared by /)).toBeInTheDocument();
@@ -1329,7 +1329,7 @@ describe("the Driver radio", () => {
       await waitFor(() => expect(parked.getByRole("button", { name: /beta chore/ })).toHaveAttribute("aria-expanded", "true"));
       expect(parked.getByText("the text of plan")).toBeInTheDocument();
       expect(parked.getAllByText(reason)).toHaveLength(1);
-      expect(await parked.findByText(/^Not running · halted · wakes /)).toBeInTheDocument();
+      expect(await parked.findByText(/^Halted, wakes by itself at .+ · not running$/)).toBeInTheDocument();
       // It halts for him: open still, with the box to answer it, and its words
       // are those of the halt before, which has ended.
       halts = [{ ...(halts[0] as object), reason: "Which one?", wake_at: null }];

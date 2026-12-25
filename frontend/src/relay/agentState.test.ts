@@ -84,12 +84,16 @@ describe("agentRow", () => {
     expect(agentRow(session("a"), inputs({ runtime: [live("a", "cancelling")] })).note).toBe("its turn is being cancelled");
   });
 
-  it("is the user's move on an ordinary halt, and keeps a temporary halt ahead idle with its wake time", () => {
+  it("is the user's move on an ordinary halt, and has a temporary halt ahead stand apart, with its wake time", () => {
     const s = session("a");
     expect(agentRow(s, inputs({ runtime: [live("a", "idle")], halts: [halt("a")] }))).toMatchObject({ state: "yours", note: "r" });
     const ahead = agentRow(s, inputs({ runtime: [live("a", "awaiting_user")], halts: [halt("a", LATER)] }));
-    expect(ahead.state).toBe("idle");
-    expect(ahead.note).toMatch(/^halted · wakes /);
+    // Neither at rest nor the user's move: the group says that it wakes by itself.
+    expect(ahead.state).toBe("waking");
+    expect(ahead.note).toMatch(/^at \d\d:\d\d$/);
+    // While it works, it works; a Pause holds its wake.
+    expect(agentRow(s, inputs({ runtime: [live("a", "busy")], halts: [halt("a", LATER)] })).state).toBe("busy");
+    expect(agentRow(s, inputs({ runtime: [live("a", "paused")], halts: [halt("a", LATER)] })).state).toBe("paused");
     // Nothing on record to answer: said, and not counted as the user's move.
     expect(agentRow(s, inputs({ runtime: [live("a", "awaiting_user")] }))).toMatchObject({
       state: "idle",
@@ -112,8 +116,8 @@ describe("agentRow", () => {
       note: "r (its wake time has passed); not running",
     });
     const ahead = agentRow(s, inputs({ halts: [halt("a", LATER)] }));
-    expect(ahead.state).toBe("dormant");
-    expect(ahead.note).toMatch(/^halted · wakes [^;]+$/);
+    expect(ahead.state).toBe("waking");
+    expect(ahead.note).toMatch(/^at \d\d:\d\d; not running$/);
     // With nothing recorded: what starts it.
     expect(agentRow(s, inputs())).toMatchObject({ state: "dormant", note: "a message starts it" });
   });

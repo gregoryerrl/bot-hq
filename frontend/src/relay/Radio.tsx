@@ -2,7 +2,6 @@ import { Fragment, useEffect, useRef, useState, type MutableRefObject, type Reac
 import { useLocation, useNavigate } from "react-router-dom";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { useTauriQuery } from "../hooks/useInvoke";
-import { wakesLabel } from "../lib/attention";
 import type { SessionPause } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { haltAuthor } from "../lib/heldBy";
@@ -446,11 +445,7 @@ function DriverRecord({ station, now }: { station: Station; now: number }) {
       {h && (
         // The halt's own colour only when it needs the user.
         <section className={cn("rl-record", station.yours.ownHalt && "rl-owed")}>
-          <h3>
-            {wakesLater(h, now)
-              ? `Temporary halt · ${wakesLabel(h.wake_at!, now)}`
-              : station.haltWords && capitalized(station.haltWords)}
-          </h3>
+          <h3>{station.haltWords && capitalized(station.haltWords)}</h3>
           <small>
             Declared by {haltAuthor(h.declared_by, (by) => authorLabel(by, labels)) || "a participant"} at <When at={h.declared_at} />
             {h.wake_at && !wakesLater(h, now) && (

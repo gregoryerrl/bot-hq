@@ -8,7 +8,7 @@
  * and documents, and the Desk's moves over what stands under it
  * ({@link stationItems}).
  */
-import { wakesLabel, type NeedsYou } from "../lib/attention";
+import type { NeedsYou } from "../lib/attention";
 import type {
   ActionItemView,
   AgentMessage,
@@ -19,7 +19,7 @@ import type {
   UserWordsView,
 } from "../lib/bindings";
 import { chatRows as toolRows, isPassNotice } from "../lib/chatRows";
-import { haltStanding, haltWords, openCards, waitingCount, type DocsCount, type Waiting } from "../lib/standing";
+import { haltStanding, haltWords, openCards, waitingCount, wakingWords, type DocsCount, type Waiting } from "../lib/standing";
 import { formatShort, parseUtcMs } from "../lib/time";
 import type { Card } from "./cards";
 import { workItems, type Member, type Move, type WorkItem } from "./model";
@@ -74,7 +74,7 @@ export function stationLine(
   const halted = !halt
     ? null
     : waking
-      ? `Halted · ${wakesLabel(halt.wake_at!, now)} — ${plainLine(halt.reason)}`
+      ? `H${wakingWords(halt.wake_at!, now).slice(1)} — ${plainLine(halt.reason)}`
       : halt.at_rest
         ? `At rest since ${formatShort(halt.declared_at, now)}${said ? ` — ${said}` : ""}`
         : `Halted — ${plainLine(halt.reason)}`;

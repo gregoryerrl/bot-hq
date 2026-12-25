@@ -1,7 +1,7 @@
 import type { NeedsYou } from "../lib/attention";
 import type { SessionInfo } from "../lib/bindings";
 import { plainLine } from "../lib/plainLine";
-import { haltStanding, openCards, OVERDUE, standingWords, stoppedWord, usersMove } from "../lib/standing";
+import { haltStanding, openCards, OVERDUE, standingWords, stoppedWord, usersMove, wakeTime } from "../lib/standing";
 import type { AgentHealth } from "../stores/health";
 import { anyHealth, type SessionRuntime } from "../stores/runtime";
 import { newestLine, type NewestLine } from "./model";
@@ -21,12 +21,13 @@ import { newestLine, type NewestLine } from "./model";
  * 3. `paused` — the session is paused;
  * 4. `busy` — a turn runs (or is being cancelled);
  * 5. `held` — a halt that is its Driver's move, or its Driver's hold;
- * 6. `dormant` — `get_session_runtime` does not list it: no runtime (the
+ * 6. `waking` — a temporary halt still ahead of its wake time, with or without
+ *    a runtime: neither at rest nor anybody's move;
+ * 7. `dormant` — `get_session_runtime` does not list it: no runtime (the
  *    backend lists the live sessions and the ones stored paused);
- * 7. `idle` — the rest: at rest. A temporary halt still ahead of its wake
- *    time is said on the row of either.
+ * 8. `idle` — the rest: at rest.
  */
-export type AgentState = "yours" | "dead" | "paused" | "busy" | "held" | "dormant" | "idle";
+export type AgentState = "yours" | "dead" | "paused" | "busy" | "held" | "waking" | "dormant" | "idle";
 
 /** A participant's health where it is not running, in words beside its dot. */
 export const HEALTH_WORDS: Record<Exclude<AgentHealth, "running">, string> = {
@@ -36,11 +37,12 @@ export const HEALTH_WORDS: Record<Exclude<AgentHealth, "running">, string> = {
   dead: "stopped after errors",
 };
 
-export const AGENT_STATE_ORDER: AgentState[] = ["yours", "busy", "held", "paused", "dead", "idle", "dormant"];
+export const AGENT_STATE_ORDER: AgentState[] = ["yours", "busy", "held", "waking", "paused", "dead", "idle", "dormant"];
 
 export const AGENT_STATE_LABEL: Record<AgentState, string> = {
   yours: "Your move",
   held: "Its Driver's move",
+  waking: "Halted, wakes by itself",
   busy: "Working",
   paused: "Paused",
   dead: "Stopped after errors",
@@ -108,8 +110,6 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
     driver,
   });
   const said = input.driverSaid?.[session.id] ?? newestLine(session);
-  // What the group's name already says is not said again on the row.
-  const more = standing === "resting" ? null : words;
   /** A halt with no card beside it: its reason tells more than whose move it
    *  is, which the group's name says, or its newest line where the ring stopped
    *  by itself. Why it is not its Driver's stands before either. */
@@ -121,7 +121,7 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
     return make(state, standing === "held" || stuck ? `${words} — ${reason}` : reason + (needs?.halt?.overdue ? OVERDUE : ""), runs);
   };
   if (usersMove(needs, driver)) return openCards(needs) > 0 ? make("yours", words, runs) : halted("yours");
-  if (row && anyHealth(row, "dead")) return make("dead", more);
+  if (row && anyHealth(row, "dead")) return make("dead", standing === "resting" ? null : words);
   if (row?.activity === "paused") {
     const detail = row.pause_detail;
     const by = (input.paused?.[session.id] ?? "").replace(/^paused ?/, "");
@@ -130,11 +130,12 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   if (row?.activity === "busy") return { ...make("busy"), said };
   if (row?.activity === "cancelling") return make("busy", runs);
   if (standing === "driver" || standing === "held") return halted("held");
+  if (standing === "waking") return make("waking", wakeTime(needs!.wakesAt!, input.now), runs);
   if (standing === "none" && row?.activity === "awaiting_user") {
     return make("idle", "it says it awaits you, with no card or halt on record");
   }
-  if (!row) return make("dormant", more ?? "a message starts it");
-  return more ? make("idle", more) : { ...make("idle"), said };
+  if (!row) return make("dormant", "a message starts it");
+  return { ...make("idle"), said };
 }
 
 /** Every open session's row, grouped in {@link AGENT_STATE_ORDER}; within a

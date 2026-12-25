@@ -51,6 +51,14 @@ export const stoppedWord = (atRest: boolean | null | undefined): "at rest" | "ha
 /** What follows the words of a temporary halt that did not wake in time. */
 export const OVERDUE = " (its wake time has passed)";
 
+/** When a temporary halt ends: `at 14:05`, `tomorrow at 14:05`, `Oct 14 at 14:05`. */
+export const wakeTime = (wakeAt: string, now: number): string =>
+  wakesLabel(wakeAt, now).replace(/^wakes (.+ )?(\S+)$/, (_, day = "", time) => `${day}at ${time}`);
+
+/** A temporary halt, which is neither at rest nor anybody's move: the one way
+ *  every Relay page says it. */
+export const wakingWords = (wakeAt: string, now: number): string => `halted, wakes by itself ${wakeTime(wakeAt, now)}`;
+
 /** The halt in words; `null` without one. `now` is epoch ms. */
 export function haltWords(n: NeedsYou | undefined, isDriver: boolean, now: number): string | null {
   const overdue = n?.halt?.overdue ? OVERDUE : "";
@@ -64,7 +72,7 @@ export function haltWords(n: NeedsYou | undefined, isDriver: boolean, now: numbe
     case "resting":
       return "at rest";
     case "waking":
-      return `halted · ${wakesLabel(n!.wakesAt!, now)}`;
+      return wakingWords(n!.wakesAt!, now);
     case "none":
       return null;
   }

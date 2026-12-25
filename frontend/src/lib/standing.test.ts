@@ -13,6 +13,7 @@ import {
   waitingCount,
   waitingOf,
   waitingWords,
+  wakingWords,
 } from "./standing";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
@@ -78,7 +79,16 @@ describe("whose move a session is", () => {
   it("leaves a temporary halt ahead of its wake to the clock", () => {
     const n = needs(halt({ wake_at: "2026-12-21T12:30:00Z" }));
     expect(haltStanding(n, false)).toBe("waking");
-    expect(haltWords(n, false, NOW)).toMatch(/^halted · wakes /);
+    expect(haltWords(n, false, NOW)).toMatch(/^halted, wakes by itself at \d\d:\d\d$/);
+    // Beside a card too, and on another day with the day.
+    expect(standingWords(needs(halt({ wake_at: "2026-12-21T12:30:00Z" }), 1), false, NOW)).toMatch(/^1 question · halted, wakes by itself at /);
+    const at = (day: number) => new Date(2026, 11, day, 14, 5).toISOString();
+    const noon = new Date(2026, 11, 21, 12, 0).getTime();
+    expect([21, 22, 23].map((day) => wakingWords(at(day), noon))).toEqual([
+      "halted, wakes by itself at 14:05",
+      "halted, wakes by itself tomorrow at 14:05",
+      "halted, wakes by itself Dec 23 at 14:05",
+    ]);
     expect(usersMove(n, false)).toBe(false);
   });
 
