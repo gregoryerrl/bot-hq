@@ -759,7 +759,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "session_doc_search",
-            description: "List this session's scratch documents, newest first: rows {id, slug, phase, bytes, lines, created_at, updated_at, body}. Bodies ride within a budget (48 KB a reply): a doc that does not fit is listed with its `headings` and a `note` instead of its `body` — read a part with session_doc_read (`heading`, `lines` or `grep`). **Use the `phase` filter for prior-phase context (in Apply, `phase=\"plan\"` finds the plan; in Verify, `phase=\"apply\"` the apply summary)** instead of scrolling chat history.",
+            description: "List this session's scratch documents, newest first: rows {id, slug, phase, bytes, lines, created_at, updated_at}. **With `phase` (or `bodies: true`) a row carries its `body`**, up to 48 KB a reply (a doc over it: `headings` and a `note`); otherwise the doc's first `headings` and, for a `query`, the lines that match: read a part with session_doc_read. **Use `phase` for prior-phase context (in Apply, `plan`; in Verify, `apply`)**, not chat scroll.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -778,7 +778,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     },
                     "bodies": {
                         "type": "boolean",
-                        "description": "Default true; false leaves out bodies and headings (that does not count as reading a doc)."
+                        "description": "Default true with `phase`. false: the bare list. Only a body in the reply counts as reading the doc."
                     }
                 },
                 "required": []

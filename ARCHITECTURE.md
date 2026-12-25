@@ -3274,8 +3274,10 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   reply carries at most 48 KB of body (`DOC_REPLY_BUDGET_BYTES`), a doc past
   it is listed by its size and headings, and `session_doc_read` returns one
   section (`heading`), a line range (`lines`) or the matching lines (`grep`).
-  `session_doc_search {bodies: false}` lists the rows alone, which counts as
-  no read, and a replace names the archive it made (`previous_body`, feedback
+  `session_doc_search` carries bodies when it names a `phase` or asks with
+  `bodies: true`; otherwise a row shows the doc's first headings and, for a
+  `query`, the lines that match (`add_doc_glimpse`), and `bodies: false` lists
+  the rows alone. A search without bodies counts as no read, and a replace names the archive it made (`previous_body`, feedback
   #246).
   `session_doc_edit` corrects a passage in place with `cl_edit_file`'s
   contract (one shared `replace_exactly`); `session_doc_write` can take its

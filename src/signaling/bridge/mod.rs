@@ -86,7 +86,7 @@ pub(crate) mod prod_read_configure;
 mod readback;
 mod session_docs;
 pub(crate) use session_docs::{
-    doc_excerpt, doc_headings, doc_outline, doc_section, is_archive_slug, DOC_REPLY_BUDGET_BYTES,
+    add_doc_glimpse, doc_excerpt, doc_headings, doc_outline, doc_section, is_archive_slug, DOC_LIST_NOTE, DOC_REPLY_BUDGET_BYTES,
 };
 mod tray;
 mod turn_digest;

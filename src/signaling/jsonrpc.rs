@@ -1915,11 +1915,16 @@ async fn call_tool(
             // it needs. Every row says how big the doc is.
             let budget = crate::signaling::bridge::DOC_REPLY_BUDGET_BYTES;
             // `bodies: false` (feedback #246): the list alone, which is no read.
-            let bodies = args.get("bodies").and_then(Value::as_bool).unwrap_or(true);
+            // Without `bodies`, a `phase` still answers with the body; any
+            // other search answers with each doc's headings and, for a
+            // `query`, the lines that match.
+            let asked = args.get("bodies").and_then(Value::as_bool);
+            let bodies = asked.unwrap_or(phase.is_some());
+            let outline = asked.is_none() && !bodies;
             let mut spent = 0usize;
             // A body that rides the reply is a whole read (feedback #102).
             let mut seen_whole: Vec<crate::storage::SessionDocument> = Vec::new();
-            let trimmed: Vec<Value> = rows
+            let mut trimmed: Vec<Value> = rows
                 .into_iter()
                 .filter(|d| include_archives || !crate::signaling::bridge::is_archive_slug(&d.slug))
                 .map(|d| {
@@ -1936,6 +1941,9 @@ async fn call_tool(
                     if !bodies {
                         if let Some(kind) = &d.kind {
                             row["kind"] = json!(kind);
+                        }
+                        if outline {
+                            crate::signaling::bridge::add_doc_glimpse(&mut row, &d.body, query);
                         }
                     } else if spent + bytes <= budget {
                         spent += bytes;
@@ -1954,6 +1962,9 @@ async fn call_tool(
                 .collect();
             for d in &seen_whole {
                 bridge.note_doc_seen_whole(&caller.session_id, &caller.agent, d).await;
+            }
+            if outline && !trimmed.is_empty() {
+                trimmed.push(json!({"note": crate::signaling::bridge::DOC_LIST_NOTE}));
             }
             Ok(result_json(&trimmed, "[]"))
         }
@@ -6211,7 +6222,7 @@ mod tests {
         tool(&bridge, caller(), "session_doc_write", json!({"slug": "apply", "phase": "apply", "body": big})).await.unwrap();
         tool(&bridge, caller(), "session_doc_write", json!({"slug": "checklist", "body": "- [ ] one"})).await.unwrap();
 
-        let reply = tool(&bridge, caller(), "session_doc_search", json!({})).await.unwrap();
+        let reply = tool(&bridge, caller(), "session_doc_search", json!({"bodies": true})).await.unwrap();
         assert!(reply.len() < 2 * crate::signaling::bridge::DOC_REPLY_BUDGET_BYTES, "the reply is bounded: {} bytes", reply.len());
         let rows = parsed(&reply);
         let row = |slug: &str| rows.as_array().unwrap().iter().find(|r| r["slug"] == slug).unwrap().clone();
@@ -6231,6 +6242,30 @@ mod tests {
         // phase to pull the plan" still gets the plan's body.
         let by_phase = parsed(&tool(&bridge, caller(), "session_doc_search", json!({"phase": "plan"})).await.unwrap());
         assert_eq!(by_phase[0]["body"], json!("# Plan\nthe plan"));
+    }
+
+    /// A search that names no phase lists: no body, each doc's first headings,
+    /// and for a query the lines that hold it.
+    #[tokio::test]
+    async fn a_doc_search_without_a_phase_lists_headings_and_matching_lines() {
+        let (bridge, _storage) = two_role_session().await;
+        let body: String = (1..=20).map(|i| format!("## Part {i}\nthe needle of part {i}\nother words\n")).collect();
+        tool(&bridge, caller(), "session_doc_write", json!({"slug": "plan", "phase": "plan", "body": body})).await.unwrap();
+        tool(&bridge, caller(), "session_doc_write", json!({"slug": "todo", "body": "no heading", "kind": "user_action"})).await.unwrap();
+        let rows = parsed(&tool(&bridge, caller(), "session_doc_search", json!({})).await.unwrap());
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 3, "two docs and the note: {rows:?}");
+        let plan = rows.iter().find(|r| r["slug"] == "plan").unwrap();
+        assert!(plan.get("body").is_none() && plan.get("matches").is_none(), "{plan}");
+        assert_eq!((&plan["headings"][0], &plan["headings"][11], &plan["more_headings"]), (&json!("1: ## Part 1"), &json!("34: ## Part 12"), &json!(8)));
+        let todo = rows.iter().find(|r| r["slug"] == "todo").unwrap();
+        assert!(todo["kind"] == "user_action" && todo.get("headings").is_none(), "{todo}");
+        assert!(rows[2]["note"].as_str().unwrap().contains("session_doc_read"));
+        let hits = parsed(&tool(&bridge, caller(), "session_doc_search", json!({"query": "NEEDLE"})).await.unwrap());
+        assert_eq!(hits.as_array().unwrap().len(), 2, "one doc and the note: {hits}");
+        assert_eq!((&hits[0]["matches"][0], &hits[0]["more_matches"]), (&json!("2: the needle of part 1"), &json!(8)));
+        // Nothing found is an empty list, without a note about bodies.
+        assert_eq!(parsed(&tool(&bridge, caller(), "session_doc_search", json!({"query": "absent"})).await.unwrap()), json!([]));
     }
 
     /// Feedback #75 / #77: one section by its heading, a line range, or — for a
@@ -6661,7 +6696,11 @@ mod tests {
         write(eyes_caller(), "the reviewer's note", "append").await.unwrap();
         let err = write(caller(), "folded again", "replace").await.unwrap_err();
         assert!(err.message.contains("was changed by `eyes` at "), "{}", err.message);
-        call(caller(), "session_doc_search", json!({ "query": "reviewer" })).await.unwrap();
+        let listed = format!("{:?}", call(caller(), "session_doc_search", json!({ "query": "reviewer" })).await.unwrap());
+        assert!(listed.contains("the reviewer's note") && !listed.contains("four yeses"), "the matching line, no body: {listed}");
+        let err = write(caller(), "folded again", "replace").await.unwrap_err();
+        assert!(err.message.contains("session_doc_read"), "a search without the body is no read, and the refusal says what is: {}", err.message);
+        call(caller(), "session_doc_search", json!({ "query": "reviewer", "bodies": true })).await.unwrap();
         write(caller(), "folded again", "replace").await.unwrap();
         // Line ranges that cover the doc from line 1 to its end lift it; a
         // range with a gap before it does not.

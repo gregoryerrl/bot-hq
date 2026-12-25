@@ -142,6 +142,42 @@ pub(crate) fn doc_outline(body: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Headings, and matching lines, a listed doc shows of itself.
+const GLIMPSE_ROWS: usize = 12;
+/// One such line is cut here.
+const GLIMPSE_CHARS: usize = 120;
+
+/// What a list without bodies says about what it left out.
+pub(crate) const DOC_LIST_NOTE: &str = "bodies left out: session_doc_read(slug, heading | lines | grep) reads \
+     one doc or a part of it; a search with `phase`, or with bodies: true, carries them";
+
+/// A listed doc's glimpse: its first headings as `line: ## text` and, for a
+/// `query`, the lines that hold it, each with a count of the ones not shown.
+/// It is no read of the doc.
+pub(crate) fn add_doc_glimpse(row: &mut serde_json::Value, body: &str, query: Option<&str>) {
+    let mut add = |name: &str, lines: Vec<(usize, String)>| {
+        if lines.is_empty() {
+            return;
+        }
+        let shown: Vec<String> = lines
+            .iter()
+            .take(GLIMPSE_ROWS)
+            .map(|(n, text)| format!("{n}: {}", crate::core::session::truncate_chars(text.trim(), GLIMPSE_CHARS)))
+            .collect();
+        row[name] = serde_json::json!(shown);
+        if lines.len() > GLIMPSE_ROWS {
+            row[format!("more_{name}")] = serde_json::json!(lines.len() - GLIMPSE_ROWS);
+        }
+    };
+    add("headings", doc_headings(body).into_iter().map(|h| (h.line, format!("{} {}", "#".repeat(h.level), h.text))).collect());
+    if let Some(q) = query.map(str::to_lowercase).filter(|q| !q.trim().is_empty()) {
+        add(
+            "matches",
+            body.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&q)).map(|(i, l)| (i + 1, l.to_string())).collect(),
+        );
+    }
+}
+
 /// The section under the first heading whose text contains `needle`
 /// (case-insensitive): its heading, and the 1-based inclusive line range from
 /// that heading to the line before the next heading of the same or a higher
