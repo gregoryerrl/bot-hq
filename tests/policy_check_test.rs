@@ -423,6 +423,16 @@ async fn the_push_hook_says_whether_its_push_is_the_whole_line() {
             }
             let mut child = hook.spawn().unwrap();
             child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+            // The push hook waits for its answer for half an hour. A test that
+            // went wrong before the answer ends here, with what the hook said.
+            let started = std::time::Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if started.elapsed() > std::time::Duration::from_secs(60) {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             child.wait_with_output().unwrap()
         })
     };
@@ -444,15 +454,15 @@ async fn the_push_hook_says_whether_its_push_is_the_whole_line() {
             assert_eq!(out.status.code(), Some(0), "{case}: {}", String::from_utf8_lossy(&out.stderr));
         }
         let push = run_hook("pre-push", host, refs.clone());
-        let mut card = None;
-        for _ in 0..1000 {
+        let card = loop {
+            let ended = push.is_finished();
             let rows = storage.tray_entries_for_session("s-push").await.unwrap();
-            card = rows.into_iter().find(|row| row.status == "pending");
-            if card.is_some() || push.is_finished() {
-                break;
+            let card = rows.into_iter().find(|row| row.status == "pending");
+            if card.is_some() || ended {
+                break card;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        };
         let Some(card) = card else {
             panic!("{case}: no card: {}", String::from_utf8_lossy(&push.await.unwrap().stderr));
         };
