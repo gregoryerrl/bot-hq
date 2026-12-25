@@ -729,6 +729,22 @@ mod tests {
         assert_eq!(next["messages"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect::<Vec<_>>(), [late], "the next read has it");
     }
 
+    /// A document taken out to make room is counted with those left out before,
+    /// also when none was.
+    #[test]
+    fn a_document_cut_for_room_is_counted() {
+        for left_out in [None, Some(20)] {
+            let mut reply = json!({"messages": [], "documents": vec![json!({"slug": "x".repeat(600)}); 10]});
+            if let Some(more) = left_out {
+                reply["documents_more"] = json!(more);
+            }
+            fit(&mut reply);
+            let listed = reply["documents"].as_array().unwrap().len() as i64;
+            assert!((1..10).contains(&listed), "{listed} are left");
+            assert_eq!((listed + reply["documents_more"].as_i64().unwrap_or(0), &reply["cut"]), (10 + left_out.unwrap_or(0), &json!(true)));
+        }
+    }
+
     /// The bound: two hundred long multibyte, JSON-escaped messages and many
     /// documents fit 4096 serialized bytes with `cut`; a range of nothing but
     /// hundreds of journal gap rows is summarized and fits too.
