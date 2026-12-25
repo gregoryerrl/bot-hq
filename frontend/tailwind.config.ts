@@ -1,5 +1,9 @@
 import type { Config } from "tailwindcss";
 
+/** Code is read and typed again character by character: JetBrains Mono's
+ *  ligatures would draw `->` as one arrow. */
+const AS_TYPED = { fontFeatureSettings: '"calt" 0, "liga" 0' };
+
 /**
  * Design tokens — the Industrial Terminal palette (`docs/design/industrial_
  * terminal/DESIGN.md`) plus the participant palette. Author colour tokens are
@@ -33,18 +37,21 @@ export default {
           "sans-serif",
         ],
         mono: [
-          "JetBrains Mono",
-          "ui-monospace",
-          "SFMono-Regular",
-          "Menlo",
-          "monospace",
+          [
+            "JetBrains Mono",
+            "ui-monospace",
+            "SFMono-Regular",
+            "Menlo",
+            "monospace",
+          ],
+          AS_TYPED,
         ],
         // Industrial Terminal semantic families
         "headline-lg": ["Hanken Grotesk", "Inter", "sans-serif"],
         "headline-md": ["Hanken Grotesk", "Inter", "sans-serif"],
         "body-md": ["Inter", "ui-sans-serif", "system-ui", "sans-serif"],
-        "code-sm": ["JetBrains Mono", "ui-monospace", "monospace"],
-        "label-caps": ["JetBrains Mono", "ui-monospace", "monospace"],
+        "code-sm": [["JetBrains Mono", "ui-monospace", "monospace"], AS_TYPED],
+        "label-caps": [["JetBrains Mono", "ui-monospace", "monospace"], AS_TYPED],
       },
       fontSize: {
         // Industrial Terminal scale. `extend` keeps Tailwind's xs/sm/base/etc.

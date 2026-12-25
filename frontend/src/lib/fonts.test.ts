@@ -10,6 +10,7 @@
  * the exact shape this test exists to close.
  */
 import { describe, expect, it } from "vitest";
+import tailwindConfig from "../../tailwind.config";
 import { fontFaceUrls, publicPathOf } from "./fonts";
 
 /**
@@ -26,6 +27,18 @@ const INDEX_CSS = import.meta.glob("../index.css", {
 }) as Record<string, string>;
 const PUBLIC_FILES = Object.keys(import.meta.glob("../../public/**/*"));
 const PUBLIC_PREFIX = "../../public/";
+
+describe("the font of code", () => {
+  it("draws every character as it is typed: no ligature, in each family that uses it", () => {
+    const families = Object.entries(tailwindConfig.theme.extend.fontFamily as Record<string, unknown[]>).filter(([, f]) =>
+      JSON.stringify(f).includes("JetBrains Mono"),
+    );
+    expect(families.map(([name]) => name)).toEqual(["mono", "code-sm", "label-caps"]);
+    for (const [name, [, features]] of families) {
+      expect(features, name).toEqual({ fontFeatureSettings: '"calt" 0, "liga" 0' });
+    }
+  });
+});
 
 describe("index.css font sources", () => {
   const css = Object.values(INDEX_CSS)[0] ?? "";
