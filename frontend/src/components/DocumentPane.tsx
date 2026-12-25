@@ -53,6 +53,9 @@ interface DocumentPaneProps {
   /** The slug of the custom document to show first: Relay's link to a FOR YOU
    *  document names it. The user can click to any other tab as before. */
   openDoc?: string | null;
+  /** Which request `openDoc` is: another value shows the document again, also
+   *  when it names the same one and the user has gone to another tab. */
+  openDocAt?: string;
   /** How the custom documents are offered: a tab each (the classic pane), or
    *  one menu beside phases named in full (Relay's session page, where a dozen
    *  documents took seven rows of tabs). */
@@ -69,6 +72,7 @@ export const DocumentPane = memo(function DocumentPane({
   sessionPhase,
   openTraySignal,
   openDoc = null,
+  openDocAt,
   documents = "tabs",
   openNewest = false,
 }: DocumentPaneProps) {
@@ -97,7 +101,7 @@ export const DocumentPane = memo(function DocumentPane({
       setCustomSlug(openDoc);
       setShowTray(false);
     }
-  }, [openDoc]);
+  }, [openDoc, openDocAt]);
   // The parent's "open the tray" signal (the HaltBanner pointer).
   useEffect(() => {
     if (openTraySignal) {

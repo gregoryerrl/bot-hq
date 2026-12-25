@@ -172,6 +172,20 @@ describe("Relay's session page", () => {
     expect(menu).toHaveValue("");
   });
 
+  it("shows a linked document again when its link is followed again from another tab", async () => {
+    docs = [
+      { id: 1, session_id: "s-1", slug: "apply", phase: "apply", kind: null, body: "what was applied", created_at: "2026-12-21T10:00:00Z", updated_at: "2026-12-21T10:00:00Z" },
+      { id: 2, session_id: "s-1", slug: "letter", phase: null, kind: "user_action", body: "the letter to send", created_at: "2026-12-21T10:02:00Z", updated_at: "2026-12-21T10:02:00Z" },
+    ];
+    const router = renderPage("/relay/sessions/s-1?doc=letter");
+    const pane = await screen.findByRole("region", { name: "Documents" });
+    expect(await within(pane).findByText("the letter to send")).toBeInTheDocument();
+    fireEvent.click(within(pane).getByRole("tab", { name: "apply" }));
+    expect(await within(pane).findByText("what was applied")).toBeInTheDocument();
+    await act(() => router.navigate("/relay/sessions/s-1?doc=letter"));
+    expect(await within(pane).findByText("the letter to send")).toBeInTheDocument();
+  });
+
   it("opens the findings behind their count, and answers none of them", async () => {
     const finding = (id: number, over: Record<string, unknown>) => ({
       id, session_id: "s-1", finding_uid: `f-${id}`, agent: "eyes", severity: "advisory", summary: `finding ${id}`,

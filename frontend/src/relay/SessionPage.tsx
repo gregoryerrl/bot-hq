@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
@@ -146,6 +146,7 @@ export function SessionPage() {
 function SessionPageOf({ sessionId }: { sessionId: string }) {
   const navigate = useNavigate();
   const [search] = useSearchParams();
+  const location = useLocation();
   const queryClient = useQueryClient();
   const session = useTauriQuery<SessionInfo | null>("get_session", { sessionId }, { enabled: !!sessionId });
   const { participants, labels, hues, slugs } = useParticipantLabels(sessionId);
@@ -498,6 +499,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
             sessionPhase={phase}
             openTraySignal={openTraySignal}
             openDoc={search.get("doc")}
+            openDocAt={location.key}
             documents="menu"
             openNewest
           />
