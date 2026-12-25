@@ -365,6 +365,7 @@ async fn a_failed_builds_notice_tells_the_requester_alone_why() {
     assert!(said[0].contains("\n> scripts/build-release.sh failed (exit status: 101)"), "{}", said[0]);
     assert!(said[0].contains("\n> error[E0425]: no `x`\n> "), "{}", said[0]);
     assert!(!said[1].contains("cargo build") && !said[1].contains("E0425"), "{}", said[1]);
+    assert!(!said[0].contains("the old build's"), "the same build runs on: {}", said[0]);
     let status = crate::restart::status::report(&f.state.paths.local_dir, Some(&r.id), None).unwrap();
     assert_eq!(status["failure"]["step"], "cargo build");
     assert!(!status.to_string().contains(CANARY_VALUE));
@@ -407,6 +408,8 @@ async fn a_replacement_with_a_later_cursor_gets_its_own_restart_notice() {
         .message
         .content
         .contains(&format!("{retired}/{current}]")));
+    // Feedback #259: a resumed conversation can hold the old definitions.
+    assert!(turn.message.content.contains("may still be the old build's"), "{}", turn.message.content);
     tokio::time::timeout(Duration::from_secs(5), async {
         while !done.contains(&r.id) {
             f.state.bridge.reconcile_restarts(&mut done).await.unwrap();

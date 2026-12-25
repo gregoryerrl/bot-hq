@@ -274,8 +274,17 @@ pub(crate) async fn post_once(
     } else {
         format!(" No turn was dealt in: {}. send with deliver \"now\" wakes a session that may be woken.", others.join("; "))
     };
+    // Claude Code resumes a conversation with the definitions it already
+    // holds, until a compaction; bot-hq serves the new ones (feedback #259).
+    let tools = if matches!(outcome, "window-passed" | "candidate-serving-unsupervised" | "schemas-unexpected") {
+        " Definitions of bot-hq's tools you loaded before the restart may still be the old build's until your \
+         context is compacted. New fields work all the same: bot-hq's CHANGELOG.md and \
+         src/signaling/protocol.rs at this commit name them."
+    } else {
+        ""
+    };
     let body = format!(
-        "{key}Restart outcome {outcome} for commit {}.{kept} {source}{others}{failure}",
+        "{key}Restart outcome {outcome} for commit {}.{kept} {source}{tools}{others}{failure}",
         request.revision.commit
     );
     let mut tx = storage.pool().begin_with("BEGIN IMMEDIATE").await?;
