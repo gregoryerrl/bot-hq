@@ -874,9 +874,18 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   the `handoff-due` hook claims it on the participant's next tool call (rename,
   read, delete: told once; a helper's call leaves it), or the next dealt page
   opens with it and takes it off the count once the page has landed. A start on
-  a new conversation drops it (`Storage::unposted_at_start`). Every
+  a new conversation drops it (`Storage::untold_at_start`). Every
   failure on this path is logged and dropped: no turn, tool call or delivery
   depends on it. The Codex connector never reports one.
+- **Why a turn was cut.** A turn bot-hq ends stands in the participant's own
+  context as "[Request interrupted by user]" or a refused tool call, whoever
+  ended it. So an interrupt sent to a participant in a turn notes its reason
+  (`agents::turn_cut`: its own halt, a Pause, a newer typed message, a turn it
+  started itself, bot-hq's own stop) in `<participant>.cut` beside the count
+  above, and the next dealt page opens with one sentence, before the digest.
+  The note goes once the page has landed, and with a new conversation. A stop
+  of bot-hq is noted at the next boot, only for the turn holder the ring left
+  in the record of a session last seen working.
 
 The hooks fail open: with no file they print nothing and exit 0. The files are
 rendered at spawn too (the doc's as "you have no handoff doc" until one is

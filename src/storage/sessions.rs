@@ -1205,6 +1205,44 @@ mod tests {
         assert_eq!(s.halt_orphaned_busy_sessions().await.unwrap(), 0);
     }
 
+    /// At boot the participant whose turn the last process took with it is
+    /// noted, and nobody where the record does not show such a turn: a ring at
+    /// rest, a session last seen idle, a closed one, a paused one.
+    #[tokio::test]
+    async fn a_boot_notes_whose_turn_the_last_stop_cut() {
+        use crate::agents::turn_cut::TurnCut;
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::memory().await.unwrap().with_handoff_dir(dir.path().to_path_buf());
+        for (id, state, holder) in [
+            ("s-cut", "busy", true),
+            ("s-cancelling", "cancelling", true),
+            ("s-idle", "idle", true),
+            ("s-resting", "busy", false),
+            ("s-closed", "busy", true),
+            ("s-paused", "busy", true),
+        ] {
+            s.create_session(id, "t", None).await.unwrap();
+            s.insert_participant(id, "hands", "hands", None, None, "[]", "active", 0).await.unwrap();
+            let eyes = s.insert_participant(id, "eyes", "eyes", None, None, "[]", "active", 1).await.unwrap();
+            s.insert_activity_event(id, state, state == "busy", false).await.unwrap();
+            s.set_current_turn(id, holder.then_some(eyes)).await;
+        }
+        sqlx::query("UPDATE sessions SET closed_at = '2026-12-25T00:00:00Z' WHERE id = 's-closed'")
+            .execute(s.pool())
+            .await
+            .unwrap();
+        s.record_pause("s-paused", &crate::storage::PausedBy::User, "turn_in_flight").await.unwrap();
+        s.carry_pauses_at_boot().await.unwrap();
+        assert_eq!(s.note_turns_cut_by_a_stop().await.unwrap(), 2);
+        for id in ["s-cut", "s-cancelling"] {
+            assert_eq!(s.turn_cuts(id, "eyes"), vec![TurnCut::HostStopped], "{id}");
+            assert_eq!(s.turn_cuts(id, "hands"), vec![], "{id}: it held no turn");
+        }
+        for id in ["s-idle", "s-resting", "s-closed", "s-paused"] {
+            assert_eq!(s.turn_cuts(id, "eyes"), vec![], "{id}");
+        }
+    }
+
     #[tokio::test]
     async fn active_and_closed_lists_partition_sessions() {
         let s = Storage::memory().await.unwrap();

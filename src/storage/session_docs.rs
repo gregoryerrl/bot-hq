@@ -336,12 +336,67 @@ impl Storage {
     }
 
     /// `participant` starts on `resume`d or, with `None`, on a new
-    /// conversation: a count left by the old one is dropped, because the new
-    /// one wrote none of it.
-    pub fn unposted_at_start(&self, session_id: &str, participant: &str, resume: Option<&str>) {
-        if let (None, Some(path)) = (resume, self.unposted_path(session_id, participant)) {
+    /// conversation: a count left by the old one, and why its turns were cut,
+    /// are dropped, because the new one wrote and had none of it.
+    pub fn untold_at_start(&self, session_id: &str, participant: &str, resume: Option<&str>) {
+        if resume.is_some() {
+            return;
+        }
+        if let Some(path) = self.unposted_path(session_id, participant) {
             crate::agents::handoff::claim_unposted(&path);
         }
+        if let Some(path) = self.turn_cut_path(session_id, participant) {
+            crate::agents::turn_cut::clear(&path);
+        }
+    }
+
+    fn turn_cut_path(&self, session_id: &str, participant: &str) -> Option<std::path::PathBuf> {
+        crate::agents::turn_cut::path(self.handoff_dir.as_deref()?, session_id, participant)
+    }
+
+    /// bot-hq ended `participant`'s turn (`agents::turn_cut`): its next page
+    /// says why.
+    pub fn note_turn_cut(&self, session_id: &str, participant: &str, cut: crate::agents::turn_cut::TurnCut) {
+        if let Some(path) = self.turn_cut_path(session_id, participant) {
+            crate::agents::turn_cut::note(&path, cut);
+        }
+    }
+
+    /// The cuts not told yet, left in place until a page that tells them lands.
+    pub fn turn_cuts(&self, session_id: &str, participant: &str) -> Vec<crate::agents::turn_cut::TurnCut> {
+        self.turn_cut_path(session_id, participant)
+            .map(|path| crate::agents::turn_cut::peek(&path))
+            .unwrap_or_default()
+    }
+
+    /// That page landed.
+    pub fn settle_turn_cuts(&self, session_id: &str, participant: &str, told: &[crate::agents::turn_cut::TurnCut]) {
+        if let Some(path) = self.turn_cut_path(session_id, participant) {
+            crate::agents::turn_cut::settle(&path, told);
+        }
+    }
+
+    /// At boot, before a ring runs: whoever held a turn when the last process
+    /// ended had it cut by that. Only where the record shows both — the ring's
+    /// holder, which it clears whenever it rests, and a session last seen
+    /// working — and never for a paused session, whose holder
+    /// [`Storage::carry_pauses_at_boot`] has cleared by then. Returns how many
+    /// were noted.
+    pub async fn note_turns_cut_by_a_stop(&self) -> Result<usize> {
+        let cut: Vec<(String, String)> = sqlx::query_as(
+            "SELECT s.id, p.slug FROM sessions s \
+               JOIN session_participants p ON p.id = s.current_turn_participant_id AND p.session_id = s.id \
+              WHERE s.closed_at IS NULL \
+                AND (SELECT a.state FROM activity_events a WHERE a.session_id = s.id \
+                      ORDER BY a.id DESC LIMIT 1) IN ('busy', 'cancelling')",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .context("reading whose turn the last stop cut")?;
+        for (session, participant) in &cut {
+            self.note_turn_cut(session, participant, crate::agents::turn_cut::TurnCut::HostStopped);
+        }
+        Ok(cut.len())
     }
 
     /// The count not told yet, left in place until a page that tells it lands.

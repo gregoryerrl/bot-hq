@@ -274,7 +274,7 @@ impl Storage {
         tx.commit().await?;
         // An added or switched participant always starts a new conversation,
         // whatever thread id its metadata already carries.
-        self.unposted_at_start(session, &current.slug, None);
+        self.untold_at_start(session, &current.slug, None);
         Ok(true)
     }
 

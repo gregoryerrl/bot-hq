@@ -2760,7 +2760,7 @@ async fn build_participant_spawn(
         forwarded_mcp,
     };
     if persistence == SpawnPersistence::Immediate {
-        storage.unposted_at_start(session_id, agent_name, config.resume_session_id.as_deref());
+        storage.untold_at_start(session_id, agent_name, config.resume_session_id.as_deref());
     }
     metadata.resume_id = config.resume_session_id.clone();
     Ok(ParticipantSpawnDraft {
@@ -5854,6 +5854,8 @@ mod tests {
             sqlx::query("UPDATE session_participants SET claude_session_id = ? WHERE id = ?")
                 .bind(resumed.then_some("uuid")).bind(p.id).execute(s.pool()).await.unwrap();
             s.add_unposted("s1", "hands", 40);
+            let cut = crate::agents::turn_cut::TurnCut::Pause;
+            s.note_turn_cut("s1", "hands", cut);
             let p = reread(&s).await;
             let cfg = resolve_participant_config(&s, &p).await;
             let spawn_cfg = participant_spawn_config(&s, &p, cfg, &paths, &None, "prompt".into(), "127.0.0.1:1".parse().unwrap(), mcp_temp.path(), None, &SignalingBridge::new(), &probe, &*no_codex_probe())
@@ -5861,6 +5863,8 @@ mod tests {
                 .unwrap();
             assert_eq!(spawn_cfg.resume_session_id.is_some(), resumed);
             assert_eq!(s.unposted("s1", "hands"), resumed.then_some(40));
+            // Why its turns were cut goes the same way.
+            assert_eq!(s.turn_cuts("s1", "hands"), if resumed { vec![cut] } else { vec![] });
         }
     }
 

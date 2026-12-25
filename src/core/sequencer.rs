@@ -5482,10 +5482,13 @@ async fn deliver_backlog(
         // (feedback #244), when no tool call has told it. The count is taken
         // off only once the page lands, below.
         let unposted = (batch == 0).then(|| deps.storage.unposted(&deps.session_id, &to.slug)).flatten();
+        // And before all of it, why bot-hq ended this participant's last turn
+        // (`agents::turn_cut`): its own context shows only that it was cut.
+        let cuts = if batch == 0 { deps.storage.turn_cuts(&deps.session_id, &to.slug) } else { Vec::new() };
         let preface = {
-            let parts: Vec<String> = digest
-                .iter()
-                .map(|d| d.text.clone())
+            let parts: Vec<String> = crate::agents::turn_cut::text(&cuts)
+                .into_iter()
+                .chain(digest.iter().map(|d| d.text.clone()))
                 .chain(unposted.map(crate::agents::handoff::unposted_text))
                 .collect();
             (!parts.is_empty()).then(|| parts.join(crate::storage::WIRE_JOIN))
@@ -5608,6 +5611,9 @@ async fn deliver_backlog(
                         if let Some(bridge) = deps.bridge.as_ref() {
                             bridge.clear_host_halt_after_delivery(&deps.session_id).await;
                         }
+                    }
+                    if !cuts.is_empty() {
+                        deps.storage.settle_turn_cuts(&deps.session_id, &to.slug, &cuts);
                     }
                     if let Some(told) = unposted {
                         deps.storage.settle_unposted(&deps.session_id, &to.slug, told);
@@ -11159,6 +11165,80 @@ mod tests {
         assert_eq!(seats[0].expect_raw(1).await, vec!["[eyes] reviewed".to_string()]);
         drop(tx);
         assert!(exited(task).await);
+    }
+
+    /// A participant whose last turn bot-hq ended reads why on its next page:
+    /// first, before the reviewer's digest and the unposted characters, once,
+    /// and to it alone. The prompt gate knows the page with it.
+    #[tokio::test]
+    async fn a_page_opens_with_why_bot_hq_ended_the_last_turn() {
+        use crate::agents::turn_cut::{text, TurnCut};
+        let (mut deps, storage, mut seats, activity) = ring_with_activity(&[("hands", "active"), ("eyes", "active")]).await;
+        let dir = tempdir().unwrap();
+        let handoffs = storage.clone().with_handoff_dir(dir.path().to_path_buf());
+        deps.storage = handoffs.clone();
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        bridge.register_session_reviewers("s1".to_string(), vec!["eyes".to_string()]);
+        deps.bridge = Some(Arc::clone(&bridge));
+        bridge.session_doc_write_as("s1", "hands", "plan", "B0", Some("plan"), false).await.unwrap();
+        activity.prompt_gate.set_gated("hands", true);
+        handoffs.note_turn_cut("s1", "hands", TurnCut::OwnHalt);
+        handoffs.add_unposted("s1", "hands", 213);
+        handoffs.note_turn_cut("s1", "eyes", TurnCut::Pause);
+        post(&storage, "user", None, "go").await;
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, user_message()).await;
+
+        let sent = tokio::time::timeout(DEADLINE, seats[0].rx.recv()).await.unwrap().unwrap().message.content;
+        let join = crate::storage::WIRE_JOIN;
+        let (line, page) = sent.split_once("[bot-hq] bot-hq ended").expect("the reason is on the page");
+        assert_eq!(crate::core::prompt_gate::page_id_of(&sent).map(crate::core::prompt_gate::page_line).as_deref(), Some(line));
+        let page = crate::storage::untimed_wire(&format!("[bot-hq] bot-hq ended{page}"));
+        assert_eq!(
+            page,
+            [text(&[TurnCut::OwnHalt]).unwrap(), crate::agents::handoff::unposted_text(213), "[user] go".into()].join(join)
+        );
+        assert!(
+            matches!(activity.prompt_gate.decide("hands", &sent, true), crate::core::prompt_gate::Decision::Block { dealt: Some(1), .. }),
+            "the gate knows the page it was dealt with"
+        );
+
+        post(&storage, "participant", Some("hands"), "done").await;
+        send(&tx, SequencerCommand::TurnComplete { participant_id: seats[0].id, epoch: 1, ending: SPOKE }).await;
+        let eyes = seats[1].expect_raw(1).await.remove(0);
+        let rest = eyes.strip_prefix(&format!("{}{join}", text(&[TurnCut::Pause]).unwrap())).expect("the reason is first");
+        assert!(rest.starts_with("[bot-hq] ") && rest.contains("plan"), "then the digest: {rest}");
+        assert_eq!((handoffs.turn_cuts("s1", "hands"), handoffs.turn_cuts("s1", "eyes")), (vec![], vec![]), "told");
+
+        post(&storage, "participant", Some("eyes"), "reviewed").await;
+        send(&tx, SequencerCommand::TurnComplete { participant_id: seats[1].id, epoch: 2, ending: SPOKE }).await;
+        let next = tokio::time::timeout(DEADLINE, seats[0].rx.recv()).await.unwrap().unwrap().message.content;
+        assert!(next.contains("reviewed") && !next.contains("bot-hq ended"), "said once: {next}");
+        drop(tx);
+        bridge.unregister_session("s1").await;
+        assert!(exited(task).await);
+    }
+
+    /// A page that never landed told nobody: the reason waits for the next one.
+    #[tokio::test]
+    async fn a_page_that_did_not_land_leaves_the_reason_untold() {
+        use crate::agents::turn_cut::TurnCut;
+        let (mut deps, storage, mut seats, activity) = ring_with_activity(&[("hands", "active")]).await;
+        let dir = tempdir().unwrap();
+        let handoffs = storage.clone().with_handoff_dir(dir.path().to_path_buf());
+        deps.storage = handoffs.clone();
+        handoffs.note_turn_cut("s1", "hands", TurnCut::HostStopped);
+        post(&storage, "user", None, "go").await;
+        drop(seats.remove(0));
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, user_message()).await;
+        drop(tx);
+        assert!(exited(task).await);
+        assert!(!activity.is_busy_slug("hands"), "the deal was tried and undone");
+        assert_eq!(handoffs.turn_cuts("s1", "hands"), vec![TurnCut::HostStopped]);
     }
 
     /// A page boundary is the only thing that splits a backlog — the companion

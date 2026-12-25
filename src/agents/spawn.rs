@@ -1097,8 +1097,9 @@ pub(crate) struct PageEpoch<'a> {
 }
 
 /// The exact text one turn page puts on a participant's stdin: the page line
-/// when the page has an id the prompt gate knows it by (#216), the preface
-/// (the reviewer's digest), then the batch. One definition, because the prompt
+/// when the page has an id the prompt gate knows it by (#216), the preface (why
+/// bot-hq ended the last turn, the reviewer's digest, what was not posted),
+/// then the batch. One definition, because the prompt
 /// gate compares a dealt page with this text byte for byte.
 pub(crate) fn turn_page_text(page_id: Option<&uuid::Uuid>, preface: Option<&str>, msgs: &[PersistedMessage]) -> String {
     let page = PersistedMessage::wire_batch(msgs);

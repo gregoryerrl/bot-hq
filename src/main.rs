@@ -292,6 +292,11 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                 Ok(_) => {}
                 Err(e) => tracing::warn!(?e, "boot: the stored Pauses could not be carried; they still hold their sessions"),
             }
+            // Whose turn that stop cut: its next page says so. After the
+            // Pauses, whose sessions hold no turn any more.
+            if let Err(e) = storage.note_turns_cut_by_a_stop().await {
+                tracing::warn!(?e, "boot: whose turn the last stop cut could not be read");
+            }
             // Boot orphan sweep (2026-08-15): a restart over a mid-turn session
             // kills the turn without a stop — the box reopens bannerless and
             // the watchdog needs its whole grace to notice. Sessions whose

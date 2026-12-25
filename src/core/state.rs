@@ -1,5 +1,6 @@
 //! `AppState`: top-level handle the UI layer holds.
 
+use crate::agents::turn_cut::TurnCut;
 use crate::core::activity::ActivityTracker;
 use crate::core::broadcast::{broadcast_user_message, Authored};
 use crate::core::close_learnings;
@@ -265,6 +266,17 @@ impl UserSend {
     pub fn preempts_while(self, booting: bool) -> bool {
         self.preempts() && !booting
     }
+}
+
+/// What an interrupt sent to `slug` now ends: `why` for a turn the ring dealt,
+/// [`TurnCut::PausedStray`] for one that started by itself and is met by a
+/// Pause, nothing for a participant at rest. Read BEFORE the interrupt, whose
+/// completion clears both flags.
+fn turn_cut_by(handle: &SessionHandle, slug: &str, why: TurnCut) -> Option<TurnCut> {
+    if handle.activity.is_busy_slug(slug) {
+        return Some(why);
+    }
+    handle.activity.stray_in_flight(slug).map(|_| if why == TurnCut::Pause { TurnCut::PausedStray } else { why })
 }
 
 /// A liveness reading as the cancel row records it (feedback #44(2)).
@@ -1345,6 +1357,14 @@ impl AppState {
         })
     }
 
+    /// Note why `slug`'s turn was ended, for its next page. `None`: it was in
+    /// no turn, so there is nothing to say.
+    fn note_cut(&self, session_id: &str, slug: &str, cut: Option<TurnCut>) {
+        if let Some(cut) = cut {
+            self.storage.note_turn_cut(session_id, slug, cut);
+        }
+    }
+
     /// The interrupt half of a cancel: send a `control_request` interrupt to both
     /// live agents (abort the in-flight turn, keep the process — warm cache, no
     /// `--resume` respawn), wait up to `INTERRUPT_ESCALATION` for them to go idle,
@@ -1395,15 +1415,22 @@ impl AppState {
             // this session has no non-mutating peer.
             let mut eyes_queued: Option<bool> = None;
             for agent in handle.agents().filter(|a| !a.edits_files() && ticket.owns(a)) {
+                let cut = turn_cut_by(handle, &agent.slug, TurnCut::Pause);
                 let queued = agent.interrupt("cancel");
+                self.note_cut(session_id, &agent.slug, cut);
                 if !queued {
                     tracing::warn!(session_id, slug = %agent.slug, "cancel: peer interrupt was NOT queued");
                 }
                 eyes_queued = Some(eyes_queued.unwrap_or(true) && queued);
             }
-            let hands_queued = handle
-                .hands()
-                .is_some_and(|h| ticket.owns(h) && h.interrupt("cancel"));
+            let hands_queued = handle.hands().is_some_and(|h| {
+                ticket.owns(h) && {
+                    let cut = turn_cut_by(handle, &h.slug, TurnCut::Pause);
+                    let queued = h.interrupt("cancel");
+                    self.note_cut(session_id, &h.slug, cut);
+                    queued
+                }
+            });
             if !hands_queued {
                 tracing::warn!(session_id, "cancel: HANDS interrupt was NOT queued");
             }
@@ -2603,7 +2630,10 @@ impl AppState {
         // pump reported as a turn: the 2026-09-24 epoch-1 error in s-84c59f27.
         if handle.preempts(send) {
             for agent in handle.agents().filter(|a| !handle.is_orienting(a)) {
-                agent.interrupt("user-preempt");
+                let cut = turn_cut_by(handle, &agent.slug, TurnCut::NewerMessage);
+                if agent.interrupt("user-preempt") {
+                    self.note_cut(session_id, &agent.slug, cut);
+                }
             }
         }
         // No recipient list: the row IS the delivery (rc3 D19). The ring hands
@@ -3426,7 +3456,10 @@ impl AppState {
                     // turn ends either way, but a Codex driver keeps the
                     // commands the declarer left running — the external job
                     // its halt waits on — for this reason only.
-                    agent.interrupt(if temporary { crate::agents::protocol::TEMPORARY_HALT_INTERRUPT } else { "halt-self-declared" });
+                    let reason = if temporary { crate::agents::protocol::TEMPORARY_HALT_INTERRUPT } else { "halt-self-declared" };
+                    if agent.interrupt(reason) {
+                        self.note_cut(session_id, agent_slug, Some(TurnCut::OwnHalt));
+                    }
                 }
             }
         }
@@ -3524,7 +3557,9 @@ impl AppState {
                 );
                 return;
             };
-            agent.handle.interrupt_at("stray-turn", epoch);
+            if agent.handle.interrupt_at("stray-turn", epoch) {
+                self.note_cut(session_id, agent_slug, Some(TurnCut::Stray));
+            }
             holder
         };
         tracing::info!(
@@ -3595,6 +3630,9 @@ impl AppState {
             Some(false)
         };
         let interrupted = stop(&mut *self.sessions.lock().await, true);
+        if interrupted.is_some() {
+            self.note_cut(session_id, agent_slug, Some(TurnCut::PausedStray));
+        }
         let ended = match interrupted {
             None => return,
             Some(true) => {
@@ -5139,6 +5177,87 @@ mod tests {
         assert_eq!(control_rx.try_recv().unwrap().request_id, crate::agents::protocol::TEMPORARY_HALT_INTERRUPT);
         state.halt_declared("s1", "hands", None, false).await;
         assert_eq!(control_rx.try_recv().unwrap().request_id, "halt-self-declared");
+    }
+
+    /// Every way bot-hq ends a turn notes why, and an interrupt that meets a
+    /// participant at rest, or that could not be sent for a newer message or
+    /// a stray turn, notes nothing: no turn ended by it.
+    #[tokio::test]
+    async fn an_interrupt_notes_why_it_ended_a_turn() {
+        use TurnCut::*;
+        for (case, busy, stray, sent, want) in [
+            ("halt", true, false, true, Some(OwnHalt)),
+            ("temporary halt", true, false, true, Some(OwnHalt)),
+            ("pause", true, false, true, Some(Pause)),
+            ("pause", true, false, false, Some(Pause)),
+            ("pause", false, true, true, Some(PausedStray)),
+            ("pause", false, false, true, None),
+            ("message", true, false, true, Some(NewerMessage)),
+            ("message", true, false, false, None),
+            ("message", false, false, true, None),
+            ("stray", false, true, true, Some(Stray)),
+            ("stray", false, true, false, None),
+            ("paused stray", false, true, true, Some(PausedStray)),
+        ] {
+            let label = format!("{case}, busy {busy}, stray {stray}, sent {sent}");
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Storage::open(&dir.path().join("t.db")).await.unwrap();
+            storage.create_session("s1", "t", None).await.unwrap();
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            let server = crate::signaling::start_signaling_server(Arc::clone(&bridge)).await.unwrap();
+            let paths = crate::paths::Paths::for_data_dir(dir.path().to_path_buf());
+            let state = Arc::new(AppState::new(paths, storage.clone(), server).await);
+            let (mut handle, _stdin) = crate::core::session::stub_session_for_tests("s1", &bridge).await;
+            let (ctx, crx) = tokio::sync::mpsc::channel(4);
+            let (ktx, _krx) = tokio::sync::oneshot::channel();
+            let (itx, _irx) = tokio::sync::mpsc::channel(4);
+            let (_etx, erx) = tokio::sync::mpsc::channel(1);
+            let agent = &mut handle.participants[0];
+            agent.handle = crate::agents::AgentHandle::from_parts("hands".into(), "s1", erx, itx, ctx, ktx);
+            agent.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(15)));
+            let incarnation = agent.handle.incarnation();
+            let activity = Arc::clone(&handle.activity);
+            state.sessions.lock().await.insert("s1".into(), handle);
+            let _crx = sent.then_some(crx); // dropped: the interrupt cannot be queued
+            activity.set_busy_slug("hands", busy);
+            if stray {
+                activity.stray_started("hands", 7);
+            }
+            // The turn ends a moment after it was asked to.
+            let ends = tokio::spawn({
+                let activity = Arc::clone(&activity);
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    activity.set_busy_slug("hands", false);
+                    activity.stray_ended("hands", 7);
+                }
+            });
+            match case {
+                "halt" => state.halt_declared("s1", "hands", None, false).await,
+                "temporary halt" => state.halt_declared("s1", "hands", None, true).await,
+                "pause" => {
+                    activity.set_paused(true);
+                    let t = ticket(&state, "s1").await;
+                    state.interrupt_then_escalate("s1", "2026-12-25T18:00:00Z", 0, false, None, t).await;
+                }
+                "message" => {
+                    state.broadcast("s1", "something newer", Authored::ByUser).await.unwrap();
+                }
+                "stray" => {
+                    activity.set_busy_slug("eyes", true);
+                    state.stray_turn("s1", "hands", 15, None).await;
+                }
+                "paused stray" => {
+                    activity.set_paused(true);
+                    state.paused_stray_turn("s1", "hands", 15, 7, incarnation).await;
+                }
+                other => unreachable!("{other}"),
+            }
+            assert_eq!(storage.turn_cuts("s1", "hands"), want.into_iter().collect::<Vec<_>>(), "{label}");
+            ends.await.unwrap();
+            activity.set_paused(false);
+        }
     }
 
     #[tokio::test]

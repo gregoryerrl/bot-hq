@@ -25,6 +25,8 @@ and in `docs/rebuild-archive/`.
 
 **A watch survives a short outage.** When GitHub or the network does not answer, a Driver's watch keeps trying until its deadline, less often after a few tries. Before, three failed looks in a row ended it. The watch says since when it could not read anything, and so does its last word if the deadline comes first. An error that does not pass by itself still ends it after three.
 
+**An agent is told who ended its turn.** When bot-hq stopped an agent in a turn, because of the agent's own halt, a Pause, a newer message or a restart, the agent saw only "interrupted by user" or a refused call, and could take it for your refusal. Its next turn now opens with one sentence that says why the last one ended.
+
 **A library file is indexed also while the database is busy.** After a write or a save, and after a change made outside bot-hq, the index step is tried again for some seconds when another write is in the way. Before, the answer was "written but NOT indexed" at the first try.
 
 **A Driver's read of what changed leaves nothing out at its edge.** `app_control since` left out a document or a finding written in the same millisecond as the mark it starts from. Such a one is told now, and told again in every read that starts from a mark of that time; a document's time in the reply is then the mark's. (#276)
