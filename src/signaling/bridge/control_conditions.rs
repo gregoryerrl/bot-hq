@@ -114,6 +114,18 @@ pub enum Condition {
     Time {
         at: String,
     },
+    /// Met when the volume that holds `path` has less free than this.
+    Disk {
+        path: String,
+        below_gib: u64,
+    },
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Free space as a watch says it.
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / GIB as f64)
 }
 
 impl Condition {
@@ -124,6 +136,7 @@ impl Condition {
             Self::Path { .. } => "path",
             Self::Process { .. } => "process",
             Self::Time { .. } => "time",
+            Self::Disk { .. } => "disk",
         }
     }
 }
@@ -179,6 +192,16 @@ pub trait ConditionProbe: Send + Sync {
     fn stat<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<Stat>>;
     /// The process's start time, `None` when the pid runs nothing.
     fn process_start(&self, pid: u32) -> BoxFuture<'_, Result<Option<String>>>;
+    /// Free bytes on the volume that holds `path`.
+    fn free_disk<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let at = path.to_path_buf();
+            tokio::task::spawn_blocking(move || crate::paths::free_bytes(&at))
+                .await
+                .context("the disk read did not finish")?
+                .with_context(|| format!("the free space at {} could not be read", path.display()))
+        })
+    }
 }
 
 /// The host's reads.
@@ -321,6 +344,8 @@ enum Verdict {
 enum Seen {
     Met(String),
     Nothing,
+    /// Not met, with what was seen: an expiry says it.
+    Not(String),
     Run(CiRun),
 }
 
@@ -445,6 +470,14 @@ impl SignalingBridge {
                 anyhow::ensure!(at > now, "at {} has passed", stamp(at));
                 anyhow::ensure!(at <= deadline, "at must be at or before the deadline");
                 (Condition::Time { at: stamp(at) }, at)
+            }
+            Condition::Disk { path, below_gib } => {
+                anyhow::ensure!(Path::new(&path).is_absolute(), "path must be an absolute path");
+                anyhow::ensure!((1..=1_000_000).contains(&below_gib), "below_gib must be a whole number of GiB, 1–1000000");
+                let free = probe.free_disk(Path::new(&path)).await?;
+                base.last = Some(LastLook { at: stamp(now), saw: format!("{} free", gib(free)) });
+                base.commands.push(format!("the free space of the volume of {path} (statvfs)"));
+                (Condition::Disk { path, below_gib }, now)
             }
         };
         let condition_json = serde_json::to_value(&condition)?;
@@ -634,6 +667,13 @@ impl SignalingBridge {
                     Some(_) => None,
                 },
                 Condition::Time { .. } => None,
+                Condition::Disk { path, below_gib } => {
+                    let free = probe.free_disk(Path::new(path)).await?;
+                    if free >= below_gib.saturating_mul(GIB) {
+                        return Ok(Seen::Not(format!("{} free", gib(free))));
+                    }
+                    Some(format!("{} free on the volume of {path}, below {below_gib} GiB", gib(free)))
+                }
             }
             .map_or(Seen::Nothing, Seen::Met))
         };
@@ -647,6 +687,7 @@ impl SignalingBridge {
         match looked {
             Ok(Seen::Met(detail)) => Verdict::Met(detail),
             Ok(Seen::Nothing) => Verdict::NotMet(None),
+            Ok(Seen::Not(saw)) => Verdict::NotMet(Some(saw)),
             Ok(Seen::Run(run)) => self.judge_run(condition, base, &run).await,
             Err(e) => Verdict::ProbeError(first_line(&format!("{e:#}"))),
         }
@@ -881,6 +922,7 @@ pub(crate) mod tests {
         pub(crate) revs: StdMutex<HashMap<String, String>>,
         pub(crate) stats: StdMutex<HashMap<String, Stat>>,
         pub(crate) procs: StdMutex<HashMap<u32, Option<String>>>,
+        pub(crate) free: StdMutex<Option<u64>>,
         pub(crate) calls: std::sync::atomic::AtomicUsize,
         /// Runs inside every probe, before it answers: the world changing
         /// while a read is in flight.
@@ -930,6 +972,12 @@ pub(crate) mod tests {
             Box::pin(async move {
                 self.next_error().await?;
                 Ok(self.procs.lock().unwrap().get(&pid).cloned().flatten())
+            })
+        }
+        fn free_disk<'a>(&'a self, _: &'a Path) -> BoxFuture<'a, Result<u64>> {
+            Box::pin(async move {
+                self.next_error().await?;
+                self.free.lock().unwrap().context("the free space could not be read")
             })
         }
     }
@@ -1292,6 +1340,35 @@ pub(crate) mod tests {
         shift(&r, 31);
         r.bridge.run_condition_pass().await;
         assert_eq!(endings(&r).await.iter().find(|e| e.session_id == "condition:gone").and_then(|e| e.detail.clone()).as_deref(), Some(format!("{kept} is gone").as_str()));
+    }
+
+    /// A disk watch is met once less than its figure is free, waits while just
+    /// that much is, and an expiry says what was free at the last look.
+    #[tokio::test]
+    async fn a_disk_watch_is_met_when_the_free_space_falls_under_its_figure() {
+        let r = rig().await;
+        let disk = |gib: u64| json!({"kind": "disk", "path": r.repo, "below_gib": gib});
+        assert!(register(&r, "disk", disk(25), &ahead(&r, 3600), None, true).await.unwrap_err().to_string().contains("could not be read"));
+        *r.probe.free.lock().unwrap() = Some(25 * GIB);
+        assert!(register(&r, "disk", disk(0), &ahead(&r, 3600), None, true).await.unwrap_err().to_string().contains("below_gib"));
+        register(&r, "disk", disk(25), &ahead(&r, 3600), Some(30), true).await.unwrap();
+        register(&r, "short", disk(10), &ahead(&r, 60), Some(30), true).await.unwrap();
+        r.bridge.run_condition_pass().await;
+        assert!(endings(&r).await.is_empty(), "25 GiB free is not under 25");
+        *r.probe.free.lock().unwrap() = Some(25 * GIB - GIB / 5);
+        shift(&r, 31);
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        assert_eq!(ended.len(), 1, "{ended:#?}");
+        assert_eq!(ended[0].detail.as_deref(), Some(format!("24.8 GiB free on the volume of {}, below 25 GiB", r.repo).as_str()));
+        shift(&r, 31);
+        r.bridge.run_condition_pass().await;
+        let expired = endings(&r).await.into_iter().find(|e| e.session_id == "condition:short").expect("expired");
+        assert_eq!(expired.kind, "condition_expired");
+        assert!(expired.detail.as_deref().unwrap().ends_with("24.8 GiB free"), "{expired:?}");
+        // The host's own read answers for a folder that is there.
+        assert!(HostProbe.free_disk(Path::new(&r.repo)).await.unwrap() > 0);
+        assert!(HostProbe.free_disk(Path::new(&under(&r, "nowhere"))).await.is_err());
     }
 
     /// A process watch is met when its pid is gone or runs another process;

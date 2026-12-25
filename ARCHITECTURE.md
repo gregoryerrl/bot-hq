@@ -1550,11 +1550,12 @@ the loop two controllers can build by naming each other's sessions with
 migration 0119). `watch` with a `condition` in place of `sessions`/`kinds` —
 `ci_run {repo_path, run_id, job?, until?, after_attempt?}`,
 `git_ref {repo_path, ref, from?}`,
-`path {path, until: exists|gone|changed}`, `process {pid}` (unix) or
-`time {at}` — plus a `deadline` (RFC 3339 UTC, at most 48 h ahead) and
+`path {path, until: exists|gone|changed}`, `process {pid}` (unix),
+`time {at}` or `disk {path, below_gib}` (met when less than that is free on the
+volume of `path`, at once if it already is; an expiry says what was free) — plus a `deadline` (RFC 3339 UTC, at most 48 h ahead) and
 `every_secs` (default 60; 30–3600, at least 60 for `ci_run`; `wake` defaults to
 true). Registration validates, reads the baseline once (the ref's commit, the
-path's stat, the process's start time; `ci_run` resolves the GitHub repository
+path's stat, the process's start time, the free space; `ci_run` resolves the GitHub repository
 from the checkout's origin) and refuses what it cannot read, and writes inside
 one `BEGIN IMMEDIATE` transaction that rereads the controller's grant on that
 connection (`ControlClaim::reverify_on`) and checks token, runtime and Pause,
