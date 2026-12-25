@@ -1,4 +1,5 @@
 import { render } from "@testing-library/react";
+import { createElement } from "react";
 import { describe, expect, it } from "vitest";
 import { Markdown } from "../components/Markdown";
 import type { MarkRange } from "./markRanges";
@@ -9,11 +10,12 @@ const rangesOf = (source: string, ...words: string[]): MarkRange[] =>
     .flatMap((w) => [...source.matchAll(new RegExp(w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"))].map((m) => ({ from: m.index, to: m.index + w.length })))
     .sort((a, b) => a.from - b.from);
 
+/** `source` drawn with `marks`. */
+const draw = (source: string, marks: MarkRange[] | undefined) => render(createElement(Markdown, { marks, children: source })).container;
+
 /** What is drawn as marked, by the number of its range. */
-const drawn = (source: string, marks: MarkRange[]) => {
-  const { container } = render(<Markdown marks={marks}>{source}</Markdown>);
-  return [...container.querySelectorAll("mark")].map((m) => `${m.dataset["mark"]}:${m.textContent}`);
-};
+const drawn = (source: string, marks: MarkRange[]) =>
+  [...draw(source, marks).querySelectorAll("mark")].map((m) => `${m.dataset["mark"]}:${m.textContent}`);
 
 describe("ranges marked in drawn Markdown", () => {
   it("marks a word in prose, a heading, a list, a table, a link and a quote", () => {
@@ -52,11 +54,11 @@ describe("ranges marked in drawn Markdown", () => {
 
   it("leaves everything as it is without ranges", () => {
     const source = "# T\n\nsome `code` and\n\n```js\na\nb\n```\n\n- x\n- y\n\n| a |\n|---|\n| b |\n";
-    const plain = render(<Markdown>{source}</Markdown>).container.innerHTML;
-    expect(render(<Markdown marks={[]}>{source}</Markdown>).container.innerHTML).toBe(plain);
-    expect(render(<Markdown marks={undefined}>{source}</Markdown>).container.innerHTML).toBe(plain);
+    const plain = render(createElement(Markdown, null, source)).container.innerHTML;
+    expect(draw(source, []).innerHTML).toBe(plain);
+    expect(draw(source, undefined).innerHTML).toBe(plain);
     // And with one, the rest of it is what it was.
-    const marked = render(<Markdown marks={rangesOf(source, "some")}>{source}</Markdown>).container.innerHTML;
+    const marked = draw(source, rangesOf(source, "some")).innerHTML;
     expect(marked.replace(/<\/?mark[^>]*>/g, "")).toBe(plain);
   });
 });
