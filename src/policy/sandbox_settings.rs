@@ -234,6 +234,8 @@ fn data_anchors(data_dir: &Path) -> Vec<PathBuf> {
     .iter()
     .map(|name| local.join(name))
     .collect();
+    // The index of Find in record: as private as the database it is made from.
+    out.extend(["", "-wal", "-shm"].map(|end| local.join(format!("{}{end}", crate::storage::record_index::FILE_NAME))));
     out.push(crate::policy::hook_trust::probe_path(data_dir));
     out.push(crate::policy::hook_trust::verify_key_path(data_dir));
     out.push(crate::policy::hook_trust::signing_key_dir(data_dir));
@@ -1279,6 +1281,24 @@ mod tests {
             assert!(!w.contains(&s(&p)), "{} must stay writable: {w:?}", p.display());
         }
         assert!(w.iter().all(|p| !mine.starts_with(p)), "no denied ancestor of the working folder: {w:?}");
+    }
+
+    /// The index of Find in record holds the words of the record: a sandboxed
+    /// command writes neither it nor SQLite's two files beside it, as with
+    /// `bot-hq.db`. The path is the one the index itself is made at.
+    #[cfg(unix)] // POSIX lists: see the note above.
+    #[test]
+    fn the_records_index_is_denied_beside_the_database() {
+        let data = tempfile::tempdir().unwrap();
+        let database = crate::paths::Paths::for_data_dir(data.path().to_path_buf()).db_path;
+        let index = crate::storage::record_index::RecordIndex::new(&database, crate::policy::secret_scan::redact);
+        let w = deny_writes(&inputs(data.path(), None, None)).unwrap();
+        for file in [&database, index.file()] {
+            for end in ["", "-wal", "-shm"] {
+                let path = format!("{}{end}", s(file));
+                assert!(w.contains(&path), "{path} in {w:?}");
+            }
+        }
     }
 
     /// The Linux forms: a root before each `**`, never a leading wildcard.

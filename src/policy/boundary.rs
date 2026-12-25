@@ -932,6 +932,26 @@ mod tests {
         }
     }
 
+    /// The index of Find in record holds the words of the record: the rules a
+    /// participant is started with cover it and SQLite's files beside it as
+    /// they cover `bot-hq.db`. The path is the one the index is made at.
+    #[cfg(unix)]
+    #[test]
+    fn the_records_index_is_covered_as_the_database_is() {
+        let home = "/Users/u";
+        let data = Path::new("/srv/bot-hq");
+        let database = crate::paths::Paths::for_data_dir(data.to_path_buf()).db_path;
+        let index = crate::storage::record_index::RecordIndex::new(&database, crate::policy::secret_scan::redact);
+        let rules = read_deny_rules_in(Some(data), None, Some(Path::new(home)));
+        for file in [&database, index.file()] {
+            for end in ["", "-wal", "-shm"] {
+                let path = format!("{}{end}", file.display());
+                assert!(test_glob::covered(&rules, home, &path), "{path} is not denied: {rules:?}");
+            }
+        }
+        assert!(!test_glob::covered(&rules, home, "/srv/bot-hq/.local/logs/a.log"));
+    }
+
     #[test]
     fn a_windows_path_is_written_in_its_posix_form() {
         assert_eq!(absolute_rule_path(Path::new(r"D:\data\bot-hq")).as_deref(), Some("//d/data/bot-hq"));

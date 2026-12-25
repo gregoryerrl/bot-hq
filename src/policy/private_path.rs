@@ -1128,6 +1128,22 @@ mod tests {
         }
     }
 
+    /// The index of Find in record is found in a command's text as the
+    /// database is. The path is the one the index is made at.
+    #[test]
+    fn the_records_index_is_found_as_the_database_is() {
+        let database = crate::paths::Paths::for_data_dir(Path::new("/home/u/.bot-hq").to_path_buf()).db_path;
+        let index = crate::storage::record_index::RecordIndex::new(&database, crate::policy::secret_scan::redact);
+        for file in [&database, index.file()] {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            for end in ["", "-wal", "-shm"] {
+                let command = format!("strings /home/u/.bot-hq/.local/{name}{end}; echo $?");
+                let why = refused(&command).unwrap_or_else(|| panic!("passed: {command}"));
+                assert!(why.contains(&format!("`bot-hq's .local/{name}{end}`")), "{command}: {why}");
+            }
+        }
+    }
+
     #[test]
     fn private_places_by_home_data_folder_and_assignment_are_found() {
         for (command, name) in [
