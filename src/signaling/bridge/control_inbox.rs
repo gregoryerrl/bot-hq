@@ -283,7 +283,12 @@ impl SignalingBridge {
             };
         }
         if let (Some(card), None) = (&card, open) {
-            said += &format!(", card {} ({}) is no longer open", card.choice_id, card.kind);
+            let ended = match card.status.as_str() {
+                "withdrawn" => "was withdrawn, so nobody waits for it",
+                "superseded" => "was replaced by a newer one",
+                _ => "is no longer open",
+            };
+            said += &format!(", card {} ({}) {ended}", card.choice_id, card.kind);
         }
         if let Some(card) = open {
             said += &format!(", card {} ({}), reviewer's read: {}", card.choice_id, card.kind, crate::storage::review_state(card).as_str());
@@ -518,6 +523,10 @@ mod tests {
         assert!(line(gate).await.contains("reviewer's read: reviewed"));
         sqlx::query("UPDATE session_tray SET status = 'answered' WHERE choice_id = 'gate-1'").execute(r.storage.pool()).await.unwrap();
         assert_eq!(line(gate).await, "decision_pending in t by hands, card gate-1 (approval) is no longer open: \"Run it?\"");
+        for (status, ended) in [("withdrawn", "was withdrawn, so nobody waits for it"), ("superseded", "was replaced by a newer one")] {
+            sqlx::query("UPDATE session_tray SET status = ? WHERE choice_id = 'gate-1'").bind(status).execute(r.storage.pool()).await.unwrap();
+            assert!(line(gate).await.contains(&format!("card gate-1 (approval) {ended}: ")), "{}", line(gate).await);
+        }
 
         let at = "2099-01-01T00:00:00.000Z";
         let halt = r.storage.declare_temporary_session_halt_stamped("t", "hands", "x", at).await.unwrap().unwrap();

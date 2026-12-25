@@ -1687,8 +1687,9 @@ watch is looked up before the first cursor moves, so an unknown id
 acknowledges nothing, and either form of `ack` answers `watches [{request_id,
 cursor, removed, pending {event, kind} | null}]`, never the watch itself. The
 wake row says its own event the same way (`wake_line`): a card's id, kind and
-`review_state`, or that it is no longer open; whether a halt stands and when it
-wakes; then the same text, in JSON quotes it cannot close (at most 600 B, which
+`review_state`, or that it was withdrawn, replaced or is no longer open (such a
+wake is written all the same: only the caller's `ack` moves a watch past its
+event); whether a halt stands and when it wakes; then the same text, in JSON quotes it cannot close (at most 600 B, which
 only a halt's reason and the end of the caller's own condition can pass). It carries the `ack` for that one event as
 the call to send, and names `inbox` for the rest.
 
