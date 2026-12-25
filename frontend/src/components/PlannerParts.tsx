@@ -85,7 +85,8 @@ export function RunModel({
   run,
   className,
 }: {
-  run: Pick<RunView, "id" | "model_label" | "model_asked" | "effort_asked" | "model_seen" | "effort_seen" | "model_seen_at" | "ended_at">;
+  run: Pick<RunView, "id" | "model_label" | "model_asked" | "effort_asked" | "model_seen" | "effort_seen" | "model_seen_at" | "ended_at"> &
+    Partial<Pick<RunView, "codex">>;
   className?: string;
 }) {
   const words = modelWords(run);

@@ -3,7 +3,8 @@ import { TaskPage } from "../app/TaskPage";
 import type { TaskView } from "../lib/bindings";
 import { sightWords, statusWord } from "../lib/nativeTasks";
 import { BackLink } from "./BackLink";
-import { HOSTED_BASE } from "./shellSetting";
+import { HOSTED_BASE, relayChatPath } from "./shellSetting";
+import { useTaskDrivers } from "./useRelayData";
 
 const classicTaskPath = (project: string, task: string) =>
   `${HOSTED_BASE}/projects/${encodeURIComponent(project)}/tasks/${encodeURIComponent(task)}`;
@@ -11,6 +12,8 @@ const classicTaskPath = (project: string, task: string) =>
 /** The task in Relay's look: what it is, where it stands, and the ways to the classic pages. */
 function RelayTaskHeader({ row, project, task }: { row: TaskView | null; project: string; task: string }) {
   const sight = row?.run ? sightWords(row.run) : null;
+  const driverOf = useTaskDrivers();
+  const driver = row ? driverOf(project, row.id) : undefined;
   return (
     <header className="rl-taskhead">
       <BackLink />
@@ -28,6 +31,11 @@ function RelayTaskHeader({ row, project, task }: { row: TaskView | null; project
         <p className="rl-sessline">
           Its session: {sight.label}
           {sight.detail ? ` — ${sight.detail}` : ""}
+        </p>
+      )}
+      {driver && (
+        <p className="rl-sessline">
+          Directed by <Link to={relayChatPath(driver.id)}>{driver.title}</Link>
         </p>
       )}
       <p className="rl-sessline">

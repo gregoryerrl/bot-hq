@@ -94,6 +94,8 @@ beforeEach(() => {
         return halts;
       case "list_session_drivers":
         return drivers;
+      case "list_task_drivers":
+        return [{ project: "alpha", task: 30, driver: "s-drv" }];
       case "list_action_items":
         return { items: docs, next: null, open_count: docs.length, done_count: 0 };
       case "native_projects":
@@ -172,6 +174,8 @@ describe("the Desk", () => {
       "title",
       expect.stringMatching(/^fix the parser #7 — /),
     );
+    // A task is no session of a Driver's: whose it is, is said in words.
+    expect(await within(tile).findByText("Its task is directed by alpha driver")).toBeInTheDocument();
     // The idea without a run is not on the Desk.
     expect(screen.queryByText("an idea")).toBeNull();
   });

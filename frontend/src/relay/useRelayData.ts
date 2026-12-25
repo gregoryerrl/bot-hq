@@ -175,13 +175,27 @@ export function useStationDocs(): StationDocsRead {
  *  for a call written down after the change it made. */
 function useDirection() {
   const read = useTauriQuery<SessionDriverView[]>("list_session_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
-  const taskRead = useTauriQuery<TaskDriverView[]>("list_task_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
+  const taskRead = useTaskDirection();
   const driverOf: DriverOf = Object.fromEntries([
     ...(read.data ?? []).map((d) => [d.session_id, d.driver]),
     ...(taskRead.data ?? []).map((d) => [taskKey(d.project, d.task), d.driver]),
   ]);
   const said = (read.data ?? []).filter((d) => d.said && d.said_at);
   return { driverOf, said, read, taskRead };
+}
+
+const useTaskDirection = () =>
+  useTauriQuery<TaskDriverView[]>("list_task_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
+
+/** The open Driver session that directs a planner task, by its title;
+ *  `undefined` for a task no open Driver instructed, and until it is read. */
+export function useTaskDrivers(): (project: string, task: number) => { id: string; title: string } | undefined {
+  const drivers = useTaskDirection().data;
+  const sessions = useTauriQuery<SessionInfo[]>("list_sessions").data;
+  return (project, task) => {
+    const id = drivers?.find((d) => d.project === project && d.task === task)?.driver;
+    return id === undefined ? undefined : { id, title: sessions?.find((s) => s.id === id)?.title || id };
+  };
 }
 
 /** Whose move one session is, by the derivation every Relay surface reads. */

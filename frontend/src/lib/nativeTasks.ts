@@ -126,9 +126,18 @@ export function marksFor(task: TaskView): string[] {
 /** Why the task is not offered "Back to an idea" now, or `null` when it is
  *  (or is an idea already, and nothing is wrong with that). A task that is an
  *  idea while its run is not over (put back before bot-hq refused that) is
- *  told how it is put right: an ordinary mark, which touches no session. */
+ *  told how it is put right: an ordinary mark, which touches no session.
+ *  Claude Code may have no such session any more while the run still stands:
+ *  then its button, named here, is what ends the run. */
 export function ideaNote(task: TaskView): string | null {
-  if (task.run === null) return null;
+  const run = task.run;
+  if (run === null) return null;
+  if (run.sight === "gone" && !run.codex && !run.refused.includes("remove")) {
+    const ends = "Its session is gone: “Remove its session…” ends the run, and leaves its worktree where it is.";
+    return task.status === "idea"
+      ? `This task is an idea while its run is not over, so it is not started again. ${ends}`
+      : `Back to an idea is offered once the task's run is over. ${ends}`;
+  }
   if (task.status === "idea") {
     return "This task is an idea while its session is not over. It is not started again from here: mark it agreed, done or dropped to put it right. That leaves the session as it is.";
   }
@@ -843,6 +852,17 @@ export function describeStartCancel(cancelled: StartCancelView): Outcome {
     : { tone: "warning", headline: "Cancel the waiting start: not done", code: cancelled.state, lines: [cancelled.text] };
 }
 
+/** What removing the session of `run` does, for whoever is about to ask for it
+ *  (`src/native/runner.rs`, `remove_of` and `remove_codex`). bot-hq reads
+ *  Claude Code's list again before it removes anything. */
+export function removeWords(run: Pick<RunView, "sight"> & Partial<Pick<RunView, "codex">>): string {
+  if (run.codex)
+    return "The run's worktree is removed and its branch kept, and its Codex thread is archived. Nothing is removed while the run still works, or while its worktree holds changes that are not committed or files that git ignores: the answer says so then.";
+  if (run.sight === "gone")
+    return "Claude Code no longer lists this session, so nothing is removed from it. This ends the run here and closes its terminal; its worktree stays where it is. Should Claude Code list the session again by then, it is removed with its worktree, unless work in it was not pushed.";
+  return "Its session is removed from Claude Code, with its worktree, and its terminal is closed. Work that was not pushed is not thrown away by this: Claude Code keeps the session then, and says what would be lost.";
+}
+
 /** What a stop does, for whoever is about to ask for it. */
 export const STOP_WORDS =
   "The session is stopped; it can be woken again. The task is put on hold first: nothing is sent to it until you take the hold off, whatever becomes of the stop. Its terminal is closed with it.";
@@ -1014,8 +1034,10 @@ export function reportedWords(
   return { model: run.model_seen, effort: run.effort_seen ?? "none reported", at: run.model_seen_at ?? null };
 }
 
-/** What is said of a run whose session has reported nothing: not yet while it goes on, none once it is over. */
-export function notReportedWords(run: Pick<RunView, "ended_at">): string {
+/** What is said of a run whose session has reported nothing: not yet while it goes on, none once it is over.
+ *  Of a Codex run nothing is ever written down: the watcher reads Claude Code's records (`src/native/watch.rs`). */
+export function notReportedWords(run: Pick<RunView, "ended_at"> & Partial<Pick<RunView, "codex">>): string {
+  if (run.codex) return "bot-hq does not record this for a Codex run";
   return run.ended_at ? "none read from its record" : "not yet: read from its record once it has answered";
 }
 
@@ -1027,7 +1049,8 @@ export function notReportedWords(run: Pick<RunView, "ended_at">): string {
  * neither. Nothing here compares the two: a requested alias is not the reported id.
  */
 export function modelWords(
-  run: Pick<RunView, "model_label" | "model_asked" | "effort_asked" | "model_seen" | "effort_seen" | "model_seen_at" | "ended_at">,
+  run: Pick<RunView, "model_label" | "model_asked" | "effort_asked" | "model_seen" | "effort_seen" | "model_seen_at" | "ended_at"> &
+    Partial<Pick<RunView, "codex">>,
 ): { requested: string | null; reported: string; at: string | null } | null {
   const holds = Boolean(run.model_label || run.model_asked || run.effort_asked);
   const reported = reportedWords(run);

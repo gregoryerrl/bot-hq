@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import type { NativeHealthView, RunView, TaskPageView, TaskView } from "../lib/bindings";
+import type { MessageView, NativeHealthView, RunView, TaskPageView, TaskView } from "../lib/bindings";
 import { RelayTask } from "./RelayTask";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -79,7 +79,7 @@ const page = (t: TaskView): TaskPageView => ({
     project: "pilot",
     task: t,
     start_requests: [],
-    runs: t.run ? [{ run: t.run, messages: [], copies: [], requested: null }] : [],
+    runs: t.run ? [{ run: t.run, messages, copies: [], requested: null }] : [],
     ops: [],
     archive: [],
   },
@@ -88,14 +88,18 @@ const page = (t: TaskView): TaskPageView => ({
 });
 
 let current: TaskView;
+let messages: MessageView[];
 
 beforeEach(() => {
+  messages = [];
   current = task();
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (cmd: string) => {
     if (cmd === "native_health") return ready;
     if (cmd === "native_task_detail") return page(current);
     if (cmd === "native_task_hold") return null;
+    if (cmd === "list_task_drivers") return [{ project: "pilot", task: 10, driver: "s-drv" }, { project: "other", task: 10, driver: "s-1" }];
+    if (cmd === "list_sessions") return [{ id: "s-drv", title: "pilot driver" }];
     throw { kind: "Internal", message: `no answer for ${cmd}` };
   });
 });
@@ -187,6 +191,23 @@ describe("Relay's task page", () => {
     const said = await screen.findByTestId("last-said");
     expect(within(said).getByText("Done.").tagName).toBe("STRONG");
     expect(within(said).getByRole("listitem")).toHaveTextContent("read the report");
+  });
+
+  it("names the Driver that directs the task, and leads to its chat", async () => {
+    renderTask();
+    const head = await screen.findByRole("banner");
+    expect(await within(head).findByRole("link", { name: "pilot driver" })).toHaveAttribute("href", "/relay?radio=s-drv&pane=chat");
+    expect(within(head).getByText(/^Directed by/)).toBeInTheDocument();
+  });
+
+  it("says what the message field is for and in which time the log is, and draws a message's code", async () => {
+    messages = [
+      { id: 1, tag: "bhq-fu-1", text: "Run `npm test`\nthen stop.", from: "driver", state: "queued", route: null, offers: 0, created_at: "2026-11-12T00:40:00Z", claimed_at: null, accepted_at: null, sent_again: false },
+    ];
+    renderTask();
+    expect(await screen.findByPlaceholderText("Message this task's session…")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Log, its times in UTC" })).toBeInTheDocument();
+    expect(within(screen.getByTestId("message-bhq-fu-1")).getByText("npm test").tagName).toBe("CODE");
   });
 
   it("acts through the classic page's own controls and commands", async () => {

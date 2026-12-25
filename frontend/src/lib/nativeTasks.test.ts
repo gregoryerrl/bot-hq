@@ -57,6 +57,7 @@ import {
   requestedWords,
   reportedWords,
   notReportedWords,
+  removeWords,
   modelWords,
   sightWords,
   sightNotes,
@@ -759,9 +760,14 @@ describe("which buttons show", () => {
       for (const status of ["agreed", "running", "done", "dropped"]) {
         const live = task({ status, run: run({ sight }) });
         expect(marksFor(live)).not.toContain("idea");
-        expect(ideaNote(live)).toMatch(/^Back to an idea is offered once its session is over/);
+        // A session that is gone never gets over by itself: the button that ends its run is named.
+        expect(ideaNote(live)).toMatch(
+          sight === "gone" ? /^Back to an idea is offered once the task's run is over\. .*“Remove its session…” ends the run/ : /^Back to an idea is offered once its session is over/,
+        );
       }
     }
+    // Not where that button is not offered.
+    expect(ideaNote(task({ status: "done", run: run({ sight: "gone", refused: ["remove"] }) }))).not.toMatch(/Remove/);
     // A start that was never seen to arrive keeps its run all the same.
     expect(marksFor(task({ status: "running", run: run({ session: null, short: null }) }))).toEqual(["agreed", "done", "dropped"]);
     // An idea already, from before: put right by an ordinary mark, and not started again from here.
@@ -769,6 +775,15 @@ describe("which buttons show", () => {
     expect(marksFor(stranded)).toEqual(["agreed", "done", "dropped"]);
     expect(actionsFor(stranded)).not.toContain("start");
     expect(ideaNote(stranded)).toMatch(/mark it agreed, done or dropped/);
+    expect(ideaNote(task({ status: "idea", run: run({ sight: "gone" }) }))).toMatch(/not started again\. .*“Remove its session…” ends the run/);
+  });
+
+  it("says what a removal does with the worktree: gone with the session, kept with one that is gone already", () => {
+    expect(removeWords(run({ sight: "idle" }))).toMatch(/^Its session is removed from Claude Code, with its worktree/);
+    expect(removeWords(run({ sight: "gone" }))).toMatch(/no longer lists this session.*its worktree stays where it is/);
+    const codex = { thread: "t" } as NonNullable<RunView["codex"]>;
+    expect(removeWords(run({ sight: "idle", codex }))).toMatch(/worktree is removed and its branch kept/);
+    expect(notReportedWords({ ended_at: null, codex })).toBe("bot-hq does not record this for a Codex run");
   });
 });
 

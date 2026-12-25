@@ -33,6 +33,10 @@ and in `docs/rebuild-archive/`.
 
 **Relay: on Day the cards come first, and open beside it.** The Drivers' cards stood under a page of documents, although only a card holds a session up. They stand above them now. A card on Day opens at its Driver's station, as on the Desk, and you stay on Day. The heading says how many of the open documents are listed so far, "20 of 28 open".
 
+**Relay: a planner task names its Driver.** Its page, its row in Agents and its tile on the Desk say which Driver directs it; on the page the name leads to that Driver's chat. The page draws code in messages as code, its message field says what it is for, and the log says that its times are in UTC.
+
+**A planner task says what ends the run of a session that is gone.** The page said that "Back to an idea" comes back once the session is over, which a gone session never is. It names the button now: "Remove its session…" ends the run. What that button asks first is said of the session at hand: the worktree of a gone session stays, that of any other goes with it, and a Codex run keeps its branch. For a Codex run the page no longer says "not yet" under what it ran on: bot-hq does not record that. In both interfaces.
+
 **Relay: a Driver's Chat keeps what was said while it works.** The Chat read the session's newest 200 rows, and every tool call is a row: after half an hour of a Driver's work your words and its answers were gone, and the pane said "Nothing said between you and this Driver yet." It reads the Driver's own last 200 lines now, its halts among them, however many tool calls stand between. Your own words are never left out because the Driver's lines start later; where they do, one line says so. The sentence stands only where really nothing was said.
 
 **Relay: a station's line is the Driver's own.** It showed the session's last message, so your answer to a card stood there as if the Driver had said it. It shows the Driver's last words now, a halt's reason included, and when it said them.

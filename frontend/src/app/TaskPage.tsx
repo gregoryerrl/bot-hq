@@ -56,6 +56,7 @@ import {
   requestedWords,
   reportedWords,
   notReportedWords,
+  removeWords,
   lastSeenAlive,
   messageNotes,
   shortIdInDoubt,
@@ -492,7 +493,7 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
           )}
           <FilePart heading="Brief" body={page.file.brief} empty="It has no brief yet: a session cannot be started with nothing to do." />
           <FilePart heading="Decisions" body={page.file.decisions} empty="None is noted." />
-          <FilePart heading="Log" body={page.file.log} empty="Nothing is noted yet." />
+          <FilePart heading={contentFirst ? "Log, its times in UTC" : "Log"} body={page.file.log} empty="Nothing is noted yet." />
         </div>
       )}
     </section>
@@ -786,6 +787,7 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
                     would be wiped with the box when the answer comes. */}
                 <Textarea
                   aria-label="A message for the session"
+                  placeholder={contentFirst ? "Message this task's session…" : undefined}
                   rows={3}
                   value={text}
                   disabled={action.busy === "Message"}
@@ -819,6 +821,7 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
                 run={one}
                 isLive={one.run.id === live?.id}
                 canReuse={canMessage}
+                drawn={contentFirst}
                 busy={busy}
                 onAsk={setAsking}
                 onReuse={addToBox}
@@ -855,6 +858,8 @@ function TaskPageOf({ header }: { header?: TaskPageHeader }) {
             </>
           ) : asking?.kind === "deliver_now" ? (
             deliverNowWords(row)
+          ) : asking?.kind === "remove" ? (
+            live && removeWords(live)
           ) : asking ? (
             ASKING[asking.kind].words
           ) : (
@@ -889,8 +894,8 @@ const ASKING: Record<Asking["kind"], { title: string; words: string; confirm: st
   },
   remove: {
     title: "Remove the task's session?",
-    words:
-      "Its session is removed from Claude Code, with its worktree, and its terminal is closed. Work that was not pushed is not thrown away by this: Claude Code keeps the session then, and says what would be lost.",
+    // Said of the run itself: `removeWords`.
+    words: "",
     confirm: "Remove",
     danger: true,
   },
@@ -909,6 +914,7 @@ function RunMessages({
   run,
   isLive,
   canReuse,
+  drawn,
   busy,
   onAsk,
   onReuse,
@@ -917,6 +923,8 @@ function RunMessages({
   isLive: boolean;
   /** Whether there is a message box a text could be put into. */
   canReuse: boolean;
+  /** Drawn as the Markdown it is written in, not as plain text. */
+  drawn: boolean;
   busy: boolean;
   onAsk: (asking: Asking) => void;
   onReuse: (text: string) => void;
@@ -948,7 +956,11 @@ function RunMessages({
                   {words.detail && ` · ${words.detail}`}
                 </span>
               </div>
-              <p className="mt-1 whitespace-pre-wrap break-words font-body-md text-body-md text-on-surface">{message.text}</p>
+              {drawn ? (
+                <Markdown className="mt-1">{message.text}</Markdown>
+              ) : (
+                <p className="mt-1 whitespace-pre-wrap break-words font-body-md text-body-md text-on-surface">{message.text}</p>
+              )}
               {(words.sendAgain || words.drop || (words.reuse && canReuse)) && (
                 <div className="mt-1 flex flex-wrap items-center gap-2">
                   {words.sendAgain && (

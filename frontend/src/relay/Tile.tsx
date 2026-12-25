@@ -27,19 +27,21 @@ const memberHint = (m: Member, n?: number) =>
 /** One work item on the Desk. `tone` is its project's colour; `firstCard` the
  *  first card it has in the queue; `docs` the open documents for the user of
  *  its sessions, the newest first; `said` the last message a Driver wrote into
- *  one. */
+ *  one; `taskDriver` what the Driver of its planner task is called. */
 export function Tile({
   item,
   tone,
   firstCard,
   docs,
   said,
+  taskDriver,
 }: {
   item: WorkItem;
   tone: string;
   firstCard?: Card;
   docs: ActionItemView[];
   said?: SessionDriverView;
+  taskDriver?: string;
 }) {
   const navigate = useNavigate();
   const doc = docs[0];
@@ -81,6 +83,11 @@ export function Tile({
         // Two lines: a Driver's message often opens with who writes, and when.
         <div className="rl-tilenote rl-clamp2" title={told}>
           Its Driver, <When at={said!.said_at!} age />: {told}
+        </div>
+      )}
+      {taskDriver && (
+        <div className="rl-tilenote" title={taskDriver}>
+          Its task is directed by {taskDriver}
         </div>
       )}
       {doc && (

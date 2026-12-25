@@ -20,6 +20,7 @@ import {
   useOpenDocs,
   useRuntimes,
   useSessionProjects,
+  useTaskDrivers,
 } from "./useRelayData";
 
 const sessionPath = relaySessionPath;
@@ -43,10 +44,12 @@ function finishedWords(tasks: TaskView[]): string {
 }
 
 function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {
+  const driverOf = useTaskDrivers();
   return (
     <ul>
       {tasks.map((t) => {
         const sight = t.run ? sightWords(t.run) : null;
+        const driver = driverOf(project, t.id);
         return (
           <li key={t.id}>
             <Link to={taskPath(project, t)} className="rl-arow rl-trow" data-rl-item>
@@ -56,6 +59,8 @@ function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {
               <span className="rl-anote">
                 {sight?.label}
                 {sight?.detail ? ` — ${sight.detail}` : ""}
+                {sight && driver && " · "}
+                {driver && `directed by ${driver.title}`}
               </span>
             </Link>
           </li>

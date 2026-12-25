@@ -81,6 +81,8 @@ beforeEach(() => {
         return a["key"] === "worktree_default" ? "0" : null;
       case "create_session":
         return session(a["id"] as string, a["title"] as string);
+      case "list_task_drivers":
+        return [{ project: "alpha", task: 31, driver: "s-drv" }];
       case "native_projects":
         return [{ project: "alpha" }];
       case "native_tasks":
@@ -186,7 +188,7 @@ describe("Agents", () => {
     const link = tasks.getByRole("link", { name: /the planner task/ });
     expect(link).toHaveAttribute("href", "/relay/tasks/alpha/31");
     expect(within(link).getByText("Held")).toBeInTheDocument();
-    expect(within(link).getByText(/^Working/)).toBeInTheDocument();
+    expect(await within(link).findByText(/^Working · directed by alpha driver$/)).toBeInTheDocument();
     expect(tasks.queryByText("an archived one")).not.toBeInTheDocument();
   });
 

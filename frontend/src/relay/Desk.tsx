@@ -10,7 +10,7 @@ import { projectTones } from "./pixelArt";
 import { RELAY_BASE, relayCardPath, relayChatPath, relayStationDocPath } from "./shellSetting";
 import { Icon } from "./Pixels";
 import { Tile } from "./Tile";
-import { STATION_DOCS_MAX, useCritical, useDesk, useOpenDocs, useStationDocs } from "./useRelayData";
+import { STATION_DOCS_MAX, useCritical, useDesk, useOpenDocs, useStationDocs, useTaskDrivers } from "./useRelayData";
 import { Vista } from "./Vista";
 
 const same = (a: DeskFilter, b: DeskFilter) =>
@@ -31,6 +31,7 @@ export function Desk() {
   const critical = useCritical(desk);
   const docs = useOpenDocs();
   const forYou = useStationDocs();
+  const taskDriver = useTaskDrivers();
   const said = [...desk.said].sort((a, b) => parseUtcMs(b.said_at!) - parseUtcMs(a.said_at!));
   const navigate = useNavigate();
   /** An item's first open card in queue order, if any of its sessions has one. */
@@ -138,6 +139,9 @@ export function Desk() {
                     docs={docsIn(ids)}
                     // The newest first.
                     said={said.find((d) => ids.includes(d.session_id))}
+                    taskDriver={item.members
+                      .map((m) => (m.kind === "task" ? taskDriver(m.project, m.id)?.title : undefined))
+                      .find(Boolean)}
                   />
                 );
               })}
