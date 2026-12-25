@@ -482,7 +482,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     },
                     "run_not_before": {
                         "type": "string",
-                        "description": "The window's start (needs run_not_after). An Approve before it schedules the run for then — bot-hq runs the command unattended, the output arrives as a [system] row, and the user has a Cancel until it runs. Scheduled gates of one working folder run one after another (gate_status names the one in front), each inside its own window: leave room for the one before. Sessions with worktrees of their own do not wait for each other, and a gate approved inside its window starts at once, also beside a running one: what must not run together belongs in one command."
+                        "description": "The window's start (needs run_not_after). An Approve before it schedules the run for then: it runs unattended, its output arrives as a [system] row, and the user has a Cancel until it runs. Scheduled gates of one folder run in turn (gate_status names the one in front); another worktree's, or one approved inside its window, run beside them: put what must not overlap in one command."
                     }
                 },
                 "required": []
@@ -690,7 +690,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "session_doc_write",
-            description: "Upsert a per-session scratch document (plan, findings, notes — free-form text). Isolated to THIS session; does NOT appear in cl_index_search and won't pollute the CL. **Tag with `phase` (one of `investigate`/`plan`/`apply`/`verify`) and the doc is keyed BY PHASE — exactly ONE rewritable doc per phase. Writing that phase again (even under a different slug) overwrites the single doc; if you found new info, rewrite the whole doc, never create a `-v2`.** Phase-tagged docs surface in the matching IPAV document tab and are retrievable via `session_doc_search(phase=...)`. Untagged docs are keyed by `slug` (many allowed) and are CUSTOM documents: each surfaces as its own tab beside I/P/A/V, named by its slug — for a document the IPAV set does not cover (a task checklist, an issue write-up), when the user asks or the work needs one; they stay out of phase-filtered searches. Two mechanics to know: a caller that files review findings (a reviewer) has its write redirected to the co-located `<phase>-eyes` doc whenever it carries a `phase` or its slug names a phase or that co-doc, so the executor's doc is never overwritten by a review (the reviewer's write withdraws its OWN phase vote and leaves the others standing; an executor's untagged write to a `<phase>-eyes` slug is refused); and every REPLACE — of a phase doc or an untagged one — archives the previous body as an untagged `<slug>@<n>` doc (capped: 50 per phase doc, 10 per untagged doc), which `session_doc_search` lists only with `include_archives`. Promote a doc to the CL only when the user asks, via cl_write_file — never a bare Write into the library.\n\n`mode: \"append\"` adds under a timestamped separator (nothing archived) — for a phase that ships in slices; default `replace`, whose reply names the archived body as `previous_body`. A replace of a doc that the user or a peer changed since you last saw it whole is REFUSED (naming who and when) until you read it whole — session_doc_read with no part, or a search reply carrying its body — so your rewrite cannot bury what they wrote; an append or session_doc_edit is never refused for that.",
+            description: "Upsert a per-session scratch document (plan, findings, notes — free-form text). Isolated to THIS session; does NOT appear in cl_index_search and won't pollute the CL. **Tag with `phase` (one of `investigate`/`plan`/`apply`/`verify`) and the doc is keyed BY PHASE — exactly ONE rewritable doc per phase. Writing that phase again (even under a different slug) overwrites the single doc; if you found new info, rewrite the whole doc, never create a `-v2`.** Phase-tagged docs surface in the matching IPAV document tab and are retrievable via `session_doc_search(phase=...)`. Untagged docs are keyed by `slug` (many allowed) and are CUSTOM documents: each surfaces as its own tab beside I/P/A/V, named by its slug — for a document the IPAV set does not cover (a task checklist, an issue write-up), when the user asks or the work needs one; they stay out of phase-filtered searches. Two mechanics to know: a caller that files review findings (a reviewer) has its write redirected to the co-located `<phase>-eyes` doc whenever it carries a `phase` or its slug names a phase or that co-doc, so the executor's doc is never overwritten by a review (the reviewer's write withdraws its OWN phase vote and leaves the others standing; an executor's untagged write to a `<phase>-eyes` slug is refused); and every REPLACE — of a phase doc or an untagged one — archives the previous body as an untagged `<slug>@<n>` doc (capped: 50 per phase doc, 10 per untagged doc), which `session_doc_search` lists only with `include_archives`. Promote a doc to the CL only when the user asks, via cl_write_file — never a bare Write into the library.\n\n`mode: \"append\"` adds under a timestamped separator (nothing archived) — for a phase that ships in slices; default `replace`. A replace of a doc that the user or a peer changed since you last saw it whole is REFUSED (naming who and when) until you read it whole — session_doc_read with no part, or a search reply carrying its body — so your rewrite cannot bury what they wrote; an append or session_doc_edit is never refused for that.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -759,7 +759,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "session_doc_search",
-            description: "List this session's scratch documents, newest first: rows {id, slug, phase, bytes, lines, created_at, updated_at, body}. Bodies ride within a budget (48 KB a reply): a doc that does not fit is listed with its `headings` ({line, level, text}) and a `note` instead of its `body` — read the part you need with session_doc_read (`heading`, `lines` or `grep`). **Use the `phase` filter to pull prior-phase context (e.g., in Apply: `session_doc_search(phase=\"plan\")` finds the plan to implement; in Verify: `session_doc_search(phase=\"apply\")` finds the apply summary).** Prefer this over scrolling chat history.",
+            description: "List this session's scratch documents, newest first: rows {id, slug, phase, bytes, lines, created_at, updated_at, body}. Bodies ride within a budget (48 KB a reply): a doc that does not fit is listed with its `headings` and a `note` instead of its `body` — read a part with session_doc_read (`heading`, `lines` or `grep`). **Use the `phase` filter for prior-phase context (in Apply, `phase=\"plan\"` finds the plan; in Verify, `phase=\"apply\"` the apply summary)** instead of scrolling chat history.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -770,15 +770,15 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     "phase": {
                         "type": "string",
                         "enum": ["investigate", "plan", "apply", "verify"],
-                        "description": "Optional. Filter results to docs tagged with this IPAV phase. Use for cross-phase context retrieval."
+                        "description": "Optional. Filter results to docs tagged with this IPAV phase."
                     },
                     "include_archives": {
                         "type": "boolean",
-                        "description": "Optional. Include archived versions (`<slug>@<n>`, the bodies a replace superseded). Default false; a query containing `@` includes them too."
+                        "description": "Include archived versions (`<slug>@<n>`). Default false; a query containing `@` includes them too."
                     },
                     "bodies": {
                         "type": "boolean",
-                        "description": "Optional, default true. false: the rows without bodies and headings (slug, kind, phase, bytes, lines, times), to find a slug or a size. Listing a doc this way does not count as having read it."
+                        "description": "Default true; false leaves out bodies and headings (that does not count as reading a doc)."
                     }
                 },
                 "required": []
