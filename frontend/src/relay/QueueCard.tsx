@@ -21,6 +21,7 @@ import {
   type Card,
   type Outcome,
 } from "./cards";
+import { inView } from "./inView";
 import { StagedNote } from "./MessageBox";
 import { once } from "./once";
 import { relaySessionPath } from "./shellSetting";
@@ -28,12 +29,17 @@ import { useAim } from "./useAim";
 import { useStaged, useWorking } from "./useStaged";
 import { When } from "./When";
 
+/** A second press sooner than this after the answers came into view is of the
+ *  same hurry as the first, by someone who has not read them. */
+const SEEN_MS = 500;
+
 /**
  * One open card, answered on the spot. Keyed by its `choice_id` by the
  * caller, so nothing typed or confirmed here can carry to another card.
  *
  * The truths it keeps (the brief, §2): a key acts only while this card holds
- * the focus and never while typing; one click sends exactly one answer (the
+ * the focus and the button it presses is in view (`inView`), and never while
+ * typing; one click sends exactly one answer (the
  * buttons lock while it is in flight), and the second click of a double click
  * none (`once`); no click of the mouse is taken until it has moved since the
  * card came or something on it or beside it changed (`useAim`); an aged
@@ -78,6 +84,10 @@ export function QueueCard({
   const [discarding, setDiscarding] = useState(false);
   const [stale, setStale] = useState<{ picked: string; command: string; askedAt: string | null } | null>(null);
   const [reason, setReason] = useState("");
+  const answers = useRef<HTMLDivElement>(null);
+  // The answer a key asked for while its button was out of view.
+  const [again, setAgain] = useState<number | null>(null);
+  const broughtAt = useRef(-Infinity);
   // The classic composer's lock: while a turn runs nothing the user sends
   // lands mid-turn, it is staged for the turn's end. An answer to a question is
   // a send; a gate's answer is not (the gate holds the turn).
@@ -97,6 +107,7 @@ export function QueueCard({
       !!stale,
       discarding,
       !!error,
+      again,
       review,
       ...(card.notes ?? []).map((n) => `${n.at}${n.outdated}`),
     ].join(" "),
@@ -177,27 +188,47 @@ export function QueueCard({
       "discarded",
     );
 
+  /** What a key does, by the place of the button it presses among the answers:
+   *  its press, where he can see that button. Where he cannot, the first press
+   *  brings the answers into view and the card asks for the key again. */
+  const byKey = (place: number, press: () => void) => {
+    const button = answers.current?.children[place];
+    if (button && !inView(button)) {
+      answers.current?.scrollIntoView({ block: "nearest" });
+      button.scrollIntoView({ block: "nearest" });
+      broughtAt.current = performance.now();
+      setAgain(place);
+      return;
+    }
+    if (performance.now() - broughtAt.current < SEEN_MS) return;
+    setAgain(null);
+    press();
+  };
+
   const onKey = (e: KeyboardEvent<HTMLElement>) => {
     // Only the card itself: a key pressed on one of its controls (Reject,
     // the reason field, the session link) is that control's, never a decision.
-    if (e.target !== e.currentTarget || e.metaKey || e.ctrlKey || e.altKey || busy || stale || discarding) return;
+    // A key held down is one press.
+    if (e.target !== e.currentTarget || e.repeat || e.metaKey || e.ctrlKey || e.altKey || busy || stale || discarding) return;
     const k = e.key.toLowerCase();
     if (gate && canonical) {
       if (k === "a" && !locked) {
         e.preventDefault();
-        void resolve("Approve");
+        byKey(0, () => void resolve("Approve"));
       } else if (k === "x") {
         e.preventDefault();
-        void resolve(rejectPick(reason));
+        byKey(1, () => void resolve(rejectPick(reason)));
       }
     } else if (!gate && !held && /^[1-9]$/.test(k)) {
-      const option = card.options[Number(k) - 1];
+      const place = Number(k) - 1;
+      const option = card.options[place];
       if (option !== undefined) {
         e.preventDefault();
-        void pick(option);
+        byKey(place, () => void pick(option));
       }
     }
   };
+  const cap = (place: number, key: string | number) => <kbd>{again === place ? `press ${key} again` : key}</kbd>;
 
   return (
     <section
@@ -287,7 +318,7 @@ export function QueueCard({
         </div>
       ) : gate && canonical ? (
         <>
-          <div className="rl-acts">
+          <div className="rl-acts" ref={answers}>
             <button
               type="button"
               className="rl-solid"
@@ -296,11 +327,11 @@ export function QueueCard({
               onClick={once(() => void resolve("Approve"))}
             >
               {busy === "Approve" ? (close ? "Closing…" : "Approving…") : close ? "Close the session" : "Approve"}
-              <kbd>A</kbd>
+              {cap(0, "A")}
             </button>
             <button type="button" className="rl-soft" disabled={!!busy} onClick={once(() => void resolve(rejectPick(reason)))}>
               {busy?.startsWith("Reject") ? (close ? "Keeping open…" : "Rejecting…") : close ? "Keep open" : "Reject"}
-              <kbd>X</kbd>
+              {cap(1, "X")}
             </button>
           </div>
           <input
@@ -339,7 +370,7 @@ export function QueueCard({
               </p>
             ))}
           {card.options.length > 0 && (
-            <div className="rl-opts">
+            <div className="rl-opts" ref={answers}>
               {card.options.map((option, i) => (
                 <button
                   key={option}
@@ -348,7 +379,7 @@ export function QueueCard({
                   disabled={!!busy || held}
                   onClick={once(() => void (gate ? resolve(option) : pick(option)))}
                 >
-                  {i < 9 && <kbd>{i + 1}</kbd>}
+                  {i < 9 && cap(i, i + 1)}
                   {busy === option ? (working ? "Staging…" : "Sending…") : option}
                 </button>
               ))}
@@ -378,6 +409,11 @@ export function QueueCard({
             </div>
           )}
         </>
+      )}
+      {again !== null && (
+        <span className="rl-sr" role="status">
+          It was out of view: press {gate ? "AX"[again] : again + 1} again to answer.
+        </span>
       )}
       {error && (
         <p className="rl-alert" role="alert">

@@ -185,7 +185,7 @@ export function Queue() {
         <button type="button" aria-pressed={tab === "answered"} onClick={() => setTab("answered")}>
           Answered
         </button>
-        {tab === "open" && <span>A and X act on a focused gate; 1–9 pick a focused question's option.</span>}
+        {tab === "open" && <span>A and X act on a focused gate; 1–9 pick a focused question's option; each once its button is in view.</span>}
       </div>
       {tab === "answered" ? (
         <div className="rl-scroll rl-qscroll">

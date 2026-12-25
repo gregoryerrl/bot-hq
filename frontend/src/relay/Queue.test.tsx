@@ -230,6 +230,77 @@ describe("the keys", () => {
     fireEvent.keyDown(link, { key: "x" });
     expect(calls("resolve_choice")).toHaveLength(0);
   });
+
+  /** Lays out a pane 0 to 400 high with every button of the card at `top`;
+   *  scrolling to one puts them into view. */
+  const layOut = (top: number) => {
+    let at = top;
+    const box = (y: number, height: number) => ({ top: y, bottom: y + height, left: 0, right: 300, width: 300, height, x: 0, y }) as DOMRect;
+    const rects = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      return this.classList.contains("rl-scroll") ? box(0, 400) : this.tagName === "BUTTON" ? box(at, 40) : box(0, 0);
+    });
+    const style = document.createElement("style");
+    style.textContent = ".rl-scroll { overflow-y: auto; }";
+    document.head.append(style);
+    const scrollTo = vi.fn(() => {
+      at = 300;
+    });
+    Element.prototype.scrollIntoView = scrollTo;
+    let now = 10_000;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    return {
+      scrollTo,
+      later: () => (now += 1_000),
+      undo: () => {
+        rects.mockRestore();
+        clock.mockRestore();
+        style.remove();
+        Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+      },
+    };
+  };
+
+  it("answer nothing while the button they press is out of view: they bring it there, and the next press answers", async () => {
+    pending = [gate()];
+    const layout = layOut(380); // Half of it is below the pane's end.
+    try {
+      renderQueue();
+      const cardEl = await screen.findByRole("region", { name: /Approval from/ });
+      cardEl.focus();
+      fireEvent.keyDown(cardEl, { key: "a" });
+      expect(layout.scrollTo).toHaveBeenCalled();
+      expect(within(cardEl).getByRole("button", { name: /Approve/ })).toHaveTextContent("press A again");
+      expect(within(cardEl).getByRole("status")).toHaveTextContent("It was out of view: press A again to answer.");
+      // A key held down, or pressed twice in a hurry, is no answer to what he has not seen yet.
+      layout.later();
+      fireEvent.keyDown(cardEl, { key: "a", repeat: true });
+      expect(calls("resolve_choice")).toHaveLength(0);
+      fireEvent.keyDown(cardEl, { key: "a" });
+      await waitFor(() => expect(calls("resolve_choice").map(([, a]) => a)).toEqual([{ choiceId: "c-1", picked: "Approve", confirmStale: false }]));
+    } finally {
+      layout.undo();
+    }
+  });
+
+  it("answer nothing at a second press in the same half second as the first", async () => {
+    pending = [card({ prompt: "Which branch?", options: ["main", "next"] })];
+    const layout = layOut(900);
+    try {
+      renderQueue();
+      const cardEl = await screen.findByRole("region", { name: /Question from/ });
+      cardEl.focus();
+      fireEvent.keyDown(cardEl, { key: "2" });
+      fireEvent.keyDown(cardEl, { key: "2" });
+      expect(within(cardEl).getByRole("button", { name: /next/ })).toHaveTextContent("press 2 again");
+      expect(calls("send_user_response")).toHaveLength(0);
+      layout.later();
+      fireEvent.keyDown(cardEl, { key: "2" });
+      await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+      expect(calls("send_user_response")[0][1]).toMatchObject({ picks: [{ choice_id: "c-1", picked: "next" }] });
+    } finally {
+      layout.undo();
+    }
+  });
 });
 
 describe("a question", () => {
