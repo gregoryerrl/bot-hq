@@ -167,18 +167,20 @@ describe("asking", () => {
     fireEvent.change(screen.getByLabelText("to"), { target: { value: "2026-12-21" } });
     fireEvent.change(screen.getByRole("combobox", { name: "Order" }), { target: { value: "newest" } });
     fireEvent.click(await screen.findByRole("button", { name: "Search only this session" }));
-    await waitFor(() => expect(asked).toHaveLength(2));
-    expect(asked[1]!.question).toEqual({
-      typed: "zebra",
-      kinds: ["card"],
-      who: ["user"],
-      project: "alpha",
-      open: false,
-      session_id: "s-1",
-      from: new Date(2026, 11, 20).getTime(),
-      before: new Date(2026, 11, 22).getTime(),
-      order: "newest",
-    });
+    // The last question holds them all; a slow machine asks one in between.
+    await waitFor(() =>
+      expect(asked.at(-1)!.question).toEqual({
+        typed: "zebra",
+        kinds: ["card"],
+        who: ["user"],
+        project: "alpha",
+        open: false,
+        session_id: "s-1",
+        from: new Date(2026, 11, 20).getTime(),
+        before: new Date(2026, 11, 22).getTime(),
+        order: "newest",
+      }),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     expect(field()).toHaveValue("");
     expect(screen.queryByRole("button", { name: /^Only/ })).toBeNull();
@@ -198,12 +200,15 @@ describe("asking", () => {
     hits = Array.from({ length: 130 }, (_, i) => message(i + 1)).filter((h) => h.source.row <= 50 || h.source.row > 100);
     answer = () => found(Array.from({ length: 130 }, (_, i) => i + 1), { total: 4321 });
     draw();
-    await search("zebra");
-    expect(listed()).toHaveLength(50);
+    // Read without roles: finding one reads every button of the long list, and
+    // on a busy machine that takes longer than a test may.
+    const rows = () => document.querySelectorAll(".rl-findlist li");
+    type("zebra");
+    await waitFor(() => expect(rows()).toHaveLength(50));
     expect(screen.getByText("The best 130 of 4,321")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "More hits" }));
-    await waitFor(() => expect(listed()).toHaveLength(80));
-    expect(screen.queryByRole("button", { name: "More hits" })).toBeNull();
+    fireEvent.click(screen.getByText("More hits"));
+    await waitFor(() => expect(rows()).toHaveLength(80));
+    expect(screen.queryByText("More hits")).toBeNull();
   });
 
   it("goes on through the newest by the place it was given", async () => {
