@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
-import { Fragment, useState } from "react";
+import { Fragment, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ActionItemBodyView, ActionItemView } from "../lib/bindings";
@@ -103,7 +103,8 @@ export function DocRows({
 }
 
 /** One document, whole, as it stood when it was opened: a rewrite is said and
- *  read on the user's click, never put in place of what is being read. */
+ *  read on the user's click, never put in place of what is being read. It is
+ *  shown from its row on, at the top of the pane, like a card that opens. */
 function DocText({ item }: { item: ActionItemView }) {
   const read = useTauriQuery<ActionItemBodyView | null>(
     "read_action_item",
@@ -111,8 +112,16 @@ function DocText({ item }: { item: ActionItemView }) {
     { staleTime: Infinity, gcTime: 0, refetchOnWindowFocus: false },
   );
   const doc = read.data;
+  const text = useRef<HTMLElement>(null);
+  // Again once its text stands there: under a last row there was nothing yet
+  // to scroll to.
+  useLayoutEffect(() => {
+    const row = text.current?.closest("li")?.previousElementSibling;
+    const pane = row?.closest(".rl-rscroll, .rl-scroll");
+    if (row && pane) pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+  }, [read.isPending]);
   return (
-    <section className="rl-doc" aria-label={item.slug}>
+    <section className="rl-doc" aria-label={item.slug} ref={text}>
       {read.isPending && <p className="rl-empty">Reading the document…</p>}
       {read.isError && (
         <p className="rl-alert" role="alert">

@@ -1045,6 +1045,34 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(calls("cancel_session_turn")).toEqual([["cancel_session_turn", { sessionId: "s-1" }]]));
   });
 
+  it("shows a document that opens from its row on, once its text stands there", async () => {
+    forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-1", "a-draft")];
+    // The second row stands 900 px down; there is nothing to scroll to it by
+    // before the text under it is drawn.
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const pane = this.closest(".rl-rscroll");
+      const at = [...(pane?.querySelectorAll(".rl-foryou > li") ?? [])].indexOf(this);
+      return { top: at < 0 ? 100 : 100 + 900 * at - (pane?.scrollTop ?? 0) } as DOMRect;
+    });
+    const top = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+    const seen = vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation(function (this: HTMLElement, y: number) {
+      if (this.textContent!.includes("Reading the document…")) return;
+      top.set!.call(this, y);
+    });
+    try {
+      renderRelay();
+      const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+      await alpha.findByRole("button", { name: "Docs 2" });
+      fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+      fireEvent.click(radio().getByRole("button", { name: /^Document for you\s*a-draft/ }));
+      const text = await radio().findByText("the whole of a-draft");
+      expect(text.closest(".rl-rscroll")!.scrollTop).toBe(900);
+    } finally {
+      seen.mockRestore();
+      box.mockRestore();
+    }
+  });
+
   it("names what is critical first, there and on the Desk, each with the way to it", async () => {
     pending = [{ ...tray("s-1", "approval", "Stop the job?"), urgent_reason: "it overruns" }];
     stuck = [{ session_id: "s-drv", kind: "provider_limit", why: "provider limit until later" }];

@@ -11,6 +11,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: Pause, "Close…" and Done wait for the mouse.** A click that opened or closed a row could put one of these buttons under a mouse that had not moved, and the next click paused a session or marked a document done. After a click they now take another only once the mouse has moved.
 
+**Relay: a document that opens is brought into view.** It is shown from its row on, at the top of the pane, also when a tile or Standing leads to it.
+
 **Relay: a card at a station waits for the mouse when anything above it changes.** An approval that arrived above an open question moved the question's answers under a mouse that had not moved, and the next click could give another answer. The card takes no click now until the mouse has moved, as it already did when it opened.
 
 **Relay: a card says why it did not take a click.** A click made before the mouse had moved did nothing, without a word. "Move the mouse first" now stands at the pointer.
