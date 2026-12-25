@@ -3290,7 +3290,7 @@ async fn tell_gate_unarmed(storage: &Storage, cfg: &PumpConfig) {
         "[System: bot-hq's Pause guard did not run before a turn of {slug}: its hook was not set up, could \
          not run, or a Claude Code setting outside bot-hq turns hooks off. Until {slug} is restarted with the \
          guard running, a Pause also stops {slug}'s process, or ends it where it cannot be stopped (Windows); \
-         Resume starts it again.{now}]",
+         Resume starts it again. The guard stays off until then; a later turn does not bring it back.{now}]",
         slug = cfg.slug
     );
     if crate::core::post_system_notice(storage, cfg.bridge.as_deref(), &cfg.session_id, MessageKind::SystemNotice, text, None)
