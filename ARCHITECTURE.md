@@ -2128,7 +2128,8 @@ inside a string is read one escape level down.
   second supersedes the first; two options that differ only in a secret show as
   one label. The close card's decline notice quotes the user's typed words
   redacted, while their answer row keeps them verbatim. An agent edit that
-  carries a user-typed secret through a CL file rewrites it to its marker.
+  changes a CL line the user typed a secret into, and carries the secret along,
+  rewrites it to its marker.
 - A secret with no self-identifying shape is found only when it is assigned to
   a credential-named key. A bare password in prose, a short flag (`-p…`), a
   URL userinfo with no password (`https://tok@host`) and cookies are not
