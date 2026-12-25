@@ -333,7 +333,16 @@ async fn both_native_hooks_queue_auto_publications_and_the_host_runs_them_once()
         assert!(!row.approval_required);
         assert!(storage.pending_gate_ids("s-hook").await.unwrap().is_empty());
         storage.commit_delivery(reviewer, &[(row.body_row_id.unwrap(), None)]).await.unwrap();
-        bridge.settle_queued_outward("s-hook", reviewer).await;
+        // Which turn received a text is the ring's to say, inside the crate. An
+        // ending bot-hq knows nothing more of is no read: nothing runs, and the
+        // text is shown again.
+        bridge.reviewer_turn_ended("s-hook", reviewer, 1, bot_hq::signaling::TurnEnd::Completed, false).await;
+        assert_eq!(bridge.run_reviewed_auto_publications().await, 0, "not known to be read");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap_or_default(), expected);
+        let shown = storage.get_tray_entry(&row.choice_id).await.unwrap().unwrap().body_row_id.unwrap();
+        assert!(shown > row.body_row_id.unwrap(), "shown again");
+        // The read of that text, as the settlement records it on the gate.
+        assert!(storage.mark_auto_gate_reviewed_by(&row.choice_id, shown, Some("eyes")).await.unwrap());
         assert_eq!(bridge.run_reviewed_auto_publications().await, 1);
         assert_eq!(bridge.run_reviewed_auto_publications().await, 0);
         expected.push_str(&body);
