@@ -225,9 +225,10 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
     ...trayRows.filter((r) => r.status === "pending" || r.scheduled).map((r) => r.choice_id),
   ].join(" ");
   // Pause acts at one click and "Close…" asks: both wait for the mouse as they
-  // do at the station, and again when something in the head moves them.
+  // do at the station, and again when something in the head moves them. The
+  // question of "Close…" comes after a read, so it waits from when it comes.
   const aim = useAim(
-    [session.data?.title, project, renaming !== null, phaseAsked, headError, controls.line].join(" "),
+    [session.data?.title, project, renaming !== null, phaseAsked, headError, controls.line, JSON.stringify(controls.confirm)].join(" "),
     { afterClick: true },
   );
   const slugOf = (key: string) => (Object.hasOwn(slugs, key) ? slugs[key]! : key);

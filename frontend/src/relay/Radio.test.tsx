@@ -1685,6 +1685,30 @@ describe("the radio's Log and Control", () => {
     await waitFor(() => expect(calls("close_session")).toEqual([["close_session", { sessionId: "s-1", archive: true }]]));
   });
 
+  it("lets Close's question wait from when it comes, though the mouse moved while it was read", async () => {
+    let answer = (_: { dirty_count: number }) => {};
+    const others = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((command, args) =>
+      command === "check_session_dirty" ? new Promise((r) => (answer = r)) : others(command, args),
+    );
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    const under = within(await radio().findByRole("region", { name: "Sessions here" }));
+    fireEvent.click(under.getByRole("button", { name: /fix the parser #7/ }));
+    fireEvent.click(await under.findByRole("button", { name: "Close…" }));
+    fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 40 });
+    await act(async () => answer({ dirty_count: 0 }));
+    const close = within(await under.findByRole("alertdialog")).getByRole("button", { name: "Close it" });
+    fireEvent.click(close, { detail: 1 });
+    expect(calls("close_session")).toHaveLength(0);
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 40 });
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 90 });
+    fireEvent.click(close, { detail: 1 });
+    await waitFor(() => expect(calls("close_session")).toHaveLength(1));
+  });
+
   it("says in how many work items its sessions stand and what Close does, and colours only what is worked", async () => {
     created = [session("s-new", "review the parser #7", "reading")];
     projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });

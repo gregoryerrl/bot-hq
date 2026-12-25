@@ -420,6 +420,26 @@ describe("Relay's session page", () => {
     await waitFor(() => expect(calls("close_session")).toHaveLength(1));
   });
 
+  it("lets Close's question wait from when it comes, though the mouse moved while it was read", async () => {
+    let answer = (_: { dirty_count: number }) => {};
+    const others = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((command, args) =>
+      command === "check_session_dirty" ? new Promise((r) => (answer = r)) : others(command, args),
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Close…" }));
+    fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 40 });
+    await act(async () => answer({ dirty_count: 0 }));
+    const close = within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Close it" });
+    fireEvent.click(close, { detail: 1 });
+    expect(calls("close_session")).toHaveLength(0);
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 40 });
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 90 });
+    fireEvent.click(close, { detail: 1 });
+    await waitFor(() => expect(calls("close_session")).toHaveLength(1));
+  });
+
   it("keeps an unsent message in its box when a card is answered while a turn runs", async () => {
     rows = [tray("c-1", "choice", "Which way?")];
     localStorage.setItem("bothq:draft:s-1", "half a thought");

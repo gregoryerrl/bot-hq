@@ -183,7 +183,7 @@ export function ControlAsk({
 
 /** `beside`: what stands above it and can move it when it changes. Pause acts at
  *  one click, among rows that open and close: it waits for the mouse as an open
- *  card does. */
+ *  card does. So does what "Close…" asks, which comes after a read. */
 export function SessionControls({
   sessionId,
   noun,
@@ -196,7 +196,7 @@ export function SessionControls({
   beside: string;
 }) {
   const controls = useSessionControls(sessionId);
-  const aim = useAim(`${beside} ${controls.line}`, { afterClick: true });
+  const aim = useAim(`${beside} ${controls.line} ${JSON.stringify(controls.confirm)}`, { afterClick: true });
   return (
     <section
       className={cn("rl-record", aim.unaimed && "rl-unaimed")}
