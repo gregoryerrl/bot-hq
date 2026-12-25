@@ -2995,7 +2995,9 @@ the asker. A message the user types or a controller sends after the stop
 (`Storage::newest_message_from_outside`), or after the reviewer met its limit,
 also shows it again, unless the card was answered with the second. "After" is a
 later row of the channel, not a later stamp, so a message in the same
-millisecond counts (#277). If the asker
+millisecond counts (#277); it is counted from the end of the reviewer's turn,
+read before that ending is recorded, so none is missed while the stop is written.
+If the asker
 then withdraws nothing, the gate stays queued and unshown: an identical request
 or a relaunch shows it again. The card's first words say that bot-hq wrote it,
 because the row stands under the asker. The idle watchdog counts neither the gate nor its card as a

@@ -3143,17 +3143,15 @@ impl SignalingBridge {
         retry_follows: bool,
     ) {
         let storage = self.storage.lock().await.clone();
-        // Read before the ending is recorded: a message in between counts as
-        // later than the limit, and none is missed.
-        let limit_after = match &storage {
-            Some(storage) if end == super::TurnEnd::AtLimit => Some(super::review_reads::newest_row(storage, session_id).await),
-            _ => None,
+        // Read before the ending is recorded: a message that lands from here on
+        // counts as later than the limit, and than the stop below.
+        let newest = match &storage {
+            Some(storage) => super::review_reads::newest_row(storage, session_id).await,
+            None => 0,
         };
         self.review_reads_of(session_id, |reads| {
             reads.ended(participant_id, epoch, end, crate::storage::now_utc());
-            if let Some(newest) = limit_after {
-                reads.limit_met_after(participant_id, epoch, newest);
-            }
+            reads.limit_met_after(participant_id, epoch, newest);
         });
         let Some(storage) = storage else { return };
         let Ok(queued) = storage.queued_gates_for_session(session_id).await else { return };
@@ -3200,11 +3198,11 @@ impl SignalingBridge {
                 // An automatic gate whose read is on its row already.
                 _ if row.reviewed_at.is_some() => continue,
                 super::review_reads::Seen::Unread(end) => {
-                    self.shown_and_not_read(&storage, session_id, &row, &reviewer, Some(end), !retry_follows).await;
+                    self.shown_and_not_read(&storage, &row, &reviewer, Some(end), newest, !retry_follows).await;
                     continue;
                 }
                 super::review_reads::Seen::Unknown => {
-                    self.shown_and_not_read(&storage, session_id, &row, &reviewer, None, !retry_follows).await;
+                    self.shown_and_not_read(&storage, &row, &reviewer, None, newest, !retry_follows).await;
                     continue;
                 }
             };
@@ -3542,7 +3540,8 @@ impl SignalingBridge {
                     None => false,
                 };
                 if dealt && row.reviewed_at.is_none() {
-                    self.shown_and_not_read(&storage, session_id, &row, &reviewer, None, false).await;
+                    let newest = super::review_reads::newest_row(&storage, session_id).await;
+                    self.shown_and_not_read(&storage, &row, &reviewer, None, newest, false).await;
                 }
                 if !summoned.contains(&reviewer.id) {
                     summoned.push(reviewer.id);
@@ -7850,6 +7849,61 @@ mod tests {
         }
         assert!(summons_in(&drain(&mut ring)).is_empty());
         assert_eq!(status_of(&storage, &unread_card_of(&storage, &gate).await.choice_id).await, "pending", "its card waits on");
+    }
+
+    /// A message that lands after the turn ended and before the stop is
+    /// recorded asks for a showing too. Two gates are given up after one turn;
+    /// the message comes as the first is said to be, so it lies before the
+    /// second one's stop. Both are shown again.
+    #[tokio::test]
+    async fn a_message_between_the_turns_end_and_the_stop_shows_the_gate_again() {
+        use super::super::TurnEnd;
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let mut gates = Vec::new();
+        for issue in [5, 6] {
+            let command = format!("gh issue comment {issue} --body-file {path}");
+            gates.push(queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap()).0);
+        }
+        sqlx::query(
+            "CREATE TRIGGER a_message_at_the_first_stop AFTER INSERT ON messages \
+             WHEN NEW.content LIKE 'Gate % stays queued and is not shown again by itself%' \
+                 AND NOT EXISTS (SELECT 1 FROM delegated_messages) \
+             BEGIN \
+                 INSERT INTO messages (session_id, origin, kind, content, author, created_at) \
+                     VALUES ('s1', 'system', 'system_notice', 'go on', 'user', NEW.created_at); \
+                 INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id) \
+                     VALUES ('c', 1, 'at-the-stop', 's1', 'x', last_insert_rowid()); \
+             END",
+        )
+        .execute(storage.pool())
+        .await
+        .unwrap();
+        let mut last = Vec::new();
+        for epoch in [1, 2] {
+            last.clear();
+            for gate in &gates {
+                last.push(body_row_of(&storage, gate).await);
+                deal(&bridge, &storage, eyes, *last.last().unwrap(), epoch).await;
+            }
+            bridge.reviewer_turn_ended("s1", eyes, epoch, TurnEnd::Passed, false).await;
+        }
+        assert_eq!(bridge.unread_gates("s1").len(), 2, "both were given up");
+        let message = storage.newest_message_from_outside("s1").await.unwrap().expect("the message of the first stop");
+        let stops: Vec<i64> = sqlx::query_scalar("SELECT id FROM messages WHERE content LIKE 'Gate % stays queued and is not shown again by itself%' ORDER BY id")
+            .fetch_all(storage.pool())
+            .await
+            .unwrap();
+        assert!(stops.len() == 2 && stops[0] < message && message < stops[1], "{stops:?} {message}");
+
+        bridge.show_idle_reviews_again().await;
+        assert!(bridge.unread_gates("s1").is_empty(), "no message is left out: {:?}", bridge.unread_gates("s1"));
+        for (gate, before) in gates.iter().zip(last) {
+            assert!(body_row_of(&storage, gate).await > before);
+            assert_eq!(status_of(&storage, gate).await, "queued");
+        }
     }
 
     /// A card that outlived a relaunch: the new ring shows the gate again, and

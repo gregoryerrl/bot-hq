@@ -202,8 +202,8 @@ impl ReviewReads {
 
     /// `gate`'s body row `row` was shown in a turn that ended as `end` and did
     /// not read it (`None`: nothing is known of that turn). `newest`: the
-    /// channel's newest row now, which a message must come after to have the
-    /// gate shown again once it is stopped.
+    /// channel's newest row at that ending, which a message must come after to
+    /// have the gate shown again once it is stopped.
     pub(super) fn not_read(&mut self, gate: &str, row: i64, end: Option<TurnEnd>, newest: i64) -> Next {
         let tries = self.tries.entry(gate.to_string()).or_default();
         if tries.stopped.is_some() {
@@ -362,21 +362,22 @@ impl SignalingBridge {
     /// (`None`: nothing is known of it) and did not read it. Shown again, or,
     /// at the bound, said once that it is not. Neither while the reviewer is at
     /// its provider's limit: the next turn it ends without one looks again.
+    /// `newest` is the channel's newest row at the ending, or, where no turn
+    /// ended, now: a message after it asks for a showing.
     pub(super) async fn shown_and_not_read(
         &self,
         storage: &Storage,
-        session_id: &str,
         row: &SessionTrayEntry,
         reviewer: &Participant,
         end: Option<TurnEnd>,
+        newest: i64,
         summon: bool,
     ) {
         let Some(body_row) = row.body_row_id else { return };
-        let gate = &row.choice_id;
+        let (session_id, gate) = (row.session_id.as_str(), &row.choice_id);
         if self.review_reads_of(session_id, |reads| reads.at_limit(reviewer.id)) {
             return;
         }
-        let newest = newest_row(storage, session_id).await;
         match self.review_reads_of(session_id, |reads| reads.not_read(gate, body_row, end, newest)) {
             Next::ShowAgain => {
                 self.show_again(storage, session_id, gate, body_row, &shown_again_because(gate, end), reviewer.id, summon).await;
@@ -622,7 +623,8 @@ impl SignalingBridge {
                 Seen::Open => Some(TurnEnd::CutOff),
                 Seen::Unknown | Seen::Read { .. } => None,
             };
-            self.shown_and_not_read(&storage, session, &row, &reviewer, end, true).await;
+            let newest = newest_row(&storage, session).await;
+            self.shown_and_not_read(&storage, &row, &reviewer, end, newest, true).await;
         }
     }
 }
