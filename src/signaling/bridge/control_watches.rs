@@ -1395,6 +1395,10 @@ mod tests {
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);
         let read = r.bridge.control_inbox(&r.storage, &holder, None).await.unwrap();
         assert_eq!((&read["events"][1]["choice_id"], &read["events"][1]["text"]), (&json!("own"), &json!(cancel)), "{read}");
+        // It names the user as who cancelled, not the approver as who answered.
+        assert_eq!((&read["events"][1]["cancelled_by"], &read["events"][1]["answered_by"]), (&json!("the user"), &json!(null)), "{read}");
+        let rows = r.storage.messages_for_session("c", None).await.unwrap();
+        assert!(rows.iter().any(|m| m.content.contains("card own, its scheduled run cancelled by the user: ")), "{rows:#?}");
     }
 
     /// Feedback #144, the upgrade residue: a default watch left PENDING on a

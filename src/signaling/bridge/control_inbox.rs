@@ -219,10 +219,15 @@ impl SignalingBridge {
                     None => None,
                 };
                 shown["choice_id"] = json!(event.ref_id);
-                if let Some(by) = row.and_then(|r| crate::storage::tray_decider(&r.status, Ok(Some(r.decision_actor_json)))) {
+                let said = crate::storage::answer_parts(event.detail.as_deref().unwrap_or("")).0;
+                // The user's cancel of a scheduled run: the card still names
+                // who approved it, who did not do this.
+                if row.as_ref().is_some_and(|r| r.run_refusal.as_deref() == Some(said)) {
+                    shown["cancelled_by"] = json!("the user");
+                } else if let Some(by) = row.and_then(|r| crate::storage::tray_decider(&r.status, Ok(Some(r.decision_actor_json)))) {
                     shown["answered_by"] = json!(by.unwrap_or_else(|_| "unknown".into()));
                 }
-                shown["text"] = json!(clean_line(crate::storage::answer_parts(event.detail.as_deref().unwrap_or("")).0, DETAIL_BYTES));
+                shown["text"] = json!(clean_line(said, DETAIL_BYTES));
                 return Ok(shown);
             }
             _ => {}
@@ -249,7 +254,11 @@ impl SignalingBridge {
             said += &format!(" {} {by}", if event.kind == ANSWERED_KIND { "for" } else { "by" });
         }
         if event.kind == ANSWERED_KIND {
-            said += &format!(", card {}, answered by {}", word("choice_id").unwrap_or("unknown"), word("answered_by").unwrap_or("nobody"));
+            said += &format!(", card {}, ", word("choice_id").unwrap_or("unknown"));
+            said += &match word("cancelled_by") {
+                Some(by) => format!("its scheduled run cancelled by {by}"),
+                None => format!("answered by {}", word("answered_by").unwrap_or("nobody")),
+            };
         }
         if let (Some(card), None) = (&card, open) {
             said += &format!(", card {} ({}) is no longer open", card.choice_id, card.kind);

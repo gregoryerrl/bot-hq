@@ -15,6 +15,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a document's link works a second time.** After you had gone to another tab of a session's documents, a second click on the same link did nothing.
 
+**A Driver is told who cancelled a scheduled command.** When you cancelled a run, the message to the Driver named the one who had approved it as the one who answered. It says now that you cancelled it.
+
 **Relay: the message box stands still when a turn ends.** Its field and button moved, and the button changed its width. What the button does now is said in one place, of one height. A Driver without a project goes by its own name in the radio instead of "No project", which stood right above "No Driver".
 
 **Relay: "Your move" on the Desk names what a Driver itself asks.** Under the headline "2 cards to answer" that filter could say "Nothing here", because a Driver has no tile. Its cards, or its halt, now stand there and open at its station.
