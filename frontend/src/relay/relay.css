@@ -451,7 +451,10 @@
 .relay .rl-receipt small { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .relay .rl-receipt small a { color: var(--info); }
 .relay .rl-receipt > code { font: 12px var(--mono); color: var(--mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.relay .rl-receipt span { color: var(--mute); font-size: 12.5px; }
+.relay .rl-receipt > span { color: var(--mute); font-size: 12.5px; overflow-wrap: anywhere; }
+.relay .rl-receipt > span code,
+.relay .rl-offered code { padding: 1px 4px; border-radius: 4px; background: var(--surf2); font: 0.92em var(--mono); }
+.relay .rl-offered ul { margin: 2px 0 0; padding-left: 18px; color: var(--mute); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
 
 /* ---- the Driver radio ---- */
 .relay .rl-standing { flex: none; max-height: 54%; overflow: auto; padding: 19px 17px 4px; }

@@ -646,6 +646,28 @@ describe("the queue's reads", () => {
     expect(screen.queryByText(/^Withdrawn, replaced by a newer card/)).toBeNull();
   });
 
+  it("lists what else an answered question offered, once it is opened", async () => {
+    const options = ["Merge `feature-x`", "Wait", "Drop it"];
+    settled = [
+      card({ choice_id: "a", prompt: "Now?", options, status: "answered", picked_option: options[0], decided_by: "the user", answered_at: "2026-12-21T12:00:00Z" }),
+      card({ choice_id: "b", prompt: "Own words?", options, status: "answered", picked_option: "Ask me on Monday", decided_by: "the user", answered_at: "2026-12-21T11:00:00Z" }),
+      gate({ choice_id: "g", status: "answered", picked_option: "Approve", decided_by: "the user", answered_at: "2026-12-21T10:00:00Z" }),
+    ];
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
+    const rows = await screen.findAllByRole("article");
+    expect(screen.queryByRole("list")).toBeNull();
+    for (const row of rows) fireEvent.click(within(row).getByRole("button"), { detail: 1 });
+    const offered = (row: HTMLElement) => within(row).queryAllByRole("listitem").map((li) => li.textContent);
+    // The answer reads as it was offered, its code as code.
+    expect(rows[0]).toHaveTextContent("You answered: Merge feature-x");
+    expect(offered(rows[0])).toEqual(["Wait", "Drop it"]);
+    expect(within(rows[0]).getByText("Not picked")).toBeInTheDocument();
+    expect(offered(rows[1])).toEqual(["Merge feature-x", "Wait", "Drop it"]);
+    expect(within(rows[1]).getByText("What it offered")).toBeInTheDocument();
+    expect(offered(rows[2])).toEqual([]);
+  });
+
   it("goes back a step at a time until every answered card is drawn", async () => {
     settled = Array.from({ length: LEDGER_STEP + 3 }, (_, i) =>
       card({ choice_id: `c${i}`, prompt: `Ask ${i}?`, status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: new Date(Date.UTC(2026, 11, 21, 10, i)).toISOString() }),

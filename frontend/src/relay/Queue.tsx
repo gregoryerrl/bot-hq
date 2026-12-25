@@ -12,6 +12,7 @@ import {
   cardRow,
   decidedBy,
   gateQuestion,
+  isCanonicalMenu,
   ledger,
   ledgerWords,
   queueOrder,
@@ -116,6 +117,8 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
   const [open, setOpen] = useState(false);
   const { read, ended, failed } = runFacts(r);
   const line = cardLine(r);
+  // A gate's own Approve and Reject say nothing that its answer does not.
+  const others = isCanonicalMenu(r.options) ? [] : r.options.filter((option) => option !== r.picked_option);
   return (
     <article className="rl-receipt" aria-label={line}>
       <button type="button" className="rl-asked rl-opens" aria-expanded={open} onClick={once(() => setOpen(!open))}>
@@ -137,7 +140,21 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
           {titleOf(r.session_id)}
         </Link>
       </small>
-      <span>{ledgerWords(r, titleOf)}</span>
+      <span>
+        <InlineCode text={ledgerWords(r, titleOf)} />
+      </span>
+      {open && others.length > 0 && (
+        <div className="rl-offered">
+          <small>{others.length < r.options.length ? "Not picked" : "What it offered"}</small>
+          <ul>
+            {others.map((option) => (
+              <li key={option}>
+                <InlineCode text={option} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {read && <p className="rl-rr">{read}</p>}
       {ended && <p className={cn("rl-rr", failed ? "rl-no" : "rl-ok")}>{ended}</p>}
     </article>
