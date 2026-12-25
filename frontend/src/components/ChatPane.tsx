@@ -9,6 +9,7 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery } from "../hooks/useInvoke";
+import { useResized } from "../hooks/useResized";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { CHAT_PAGE, useChatStore } from "../stores/chat";
 import { ChatMessage, MessageHeader } from "./ChatMessage";
@@ -226,13 +227,16 @@ export function ChatPane({
   // virtualizer's measured total grows (estimated rows measuring taller would
   // otherwise drift the view off the bottom). Layout effect: reposition
   // before paint so following a live stream doesn't jitter.
-  useLayoutEffect(() => {
-    if (!stuck) return;
+  const pin = () => {
     const el = scrollRef.current;
-    if (!el) return;
+    if (!stuck || !el) return;
     el.scrollTop = el.scrollHeight;
     pinnedTop.current = el.scrollTop;
-  }, [messages.length, totalSize, stuck]);
+  };
+  useLayoutEffect(pin, [messages.length, totalSize, stuck]);
+  // And when a card or a growing composer under the chat takes of its height:
+  // the newest lines went out of view then, and nothing said so.
+  useResized(scrollRef, pin);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;

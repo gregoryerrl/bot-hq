@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
+import { useResized } from "../hooks/useResized";
 import type { AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { haltAuthor } from "../lib/heldBy";
@@ -65,15 +66,17 @@ export function RadioChat({ station }: { station: Station }) {
     ));
   // The chat opens at its newest line and follows new ones, as the classic
   // chat does, until the user scrolls up to read; back at the end, it follows
-  // again. The box under it shrinks the pane as it grows, so it re-places it too.
+  // again. What takes of the pane's height (the box under it as it grows, a
+  // station above it) re-places it too.
   const pane = useRef<HTMLDivElement>(null);
   const atEnd = useRef(true);
   const newest = `${chat?.rows[chat.rows.length - 1]?.id} ${halt?.declared_at}`;
-  const follow = useCallback(() => {
+  const follow = () => {
     const el = pane.current;
     if (el && atEnd.current) el.scrollTop = el.scrollHeight;
-  }, []);
-  useLayoutEffect(follow, [newest, follow]);
+  };
+  useLayoutEffect(follow, [newest]);
+  useResized(pane, follow);
   const onScroll = () => {
     const el = pane.current;
     if (el) atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX;
@@ -124,7 +127,6 @@ export function RadioChat({ station }: { station: Station }) {
         sendLabel="Send to Driver"
         placeholder={station.project ? `Message ${station.project}'s Driver…` : "Message this Driver…"}
         effect={effect}
-        onGrow={follow}
       />
     </>
   );

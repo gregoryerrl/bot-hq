@@ -621,6 +621,15 @@ describe("the Driver radio", () => {
     let height = 5000;
     const full = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => height);
     const seen = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+    const resized = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly told: () => void) {}
+        observe = (el: Element) => void resized.set(el, this.told);
+        disconnect = () => {};
+      },
+    );
     try {
       messages = [msg(8, "driver", "text", "An hours-old line."), msg(9, "driver", "text", "The newest line.")];
       renderRelay();
@@ -652,7 +661,13 @@ describe("the Driver radio", () => {
       act(() => fire("session:resync", {}));
       expect(await radio().findByText("The last one.")).toBeInTheDocument();
       expect(chat.scrollTop).toBe(5600);
+
+      // What takes of its own height leaves it at the end.
+      height = 5700;
+      resized.get(chat)!();
+      expect(chat.scrollTop).toBe(5700);
     } finally {
+      vi.unstubAllGlobals();
       full.mockRestore();
       seen.mockRestore();
     }

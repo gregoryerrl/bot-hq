@@ -70,7 +70,6 @@ export function MessageBox({
   placeholder,
   effect,
   onSent,
-  onGrow,
 }: {
   sessionId: string;
   /** The session as its notes name it: "This Driver", "This session". */
@@ -81,10 +80,7 @@ export function MessageBox({
   /** What sending does to the session as it stands, said before the click. */
   effect: string | null;
   /** Told once a message was sent; not when it was staged. */
-  onSent?: () => void;
-  /** Told when the box's height may have changed. */
-  onGrow?: () => void;
-}) {
+  onSent?: () => void;}) {
   const queryClient = useQueryClient();
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -106,7 +102,6 @@ export function MessageBox({
     el.style.height = `${Math.min(el.scrollHeight + 2, FIELD_MAX_PX)}px`;
   }, [text]);
   const { helping, onFocus, onBlur } = useHelpWhileFocused();
-  useLayoutEffect(() => onGrow?.(), [working, staged, error, helping, text, onGrow]);
 
   const act = async (what: string, run: () => Promise<void>) => {
     if (inFlight.current) return;

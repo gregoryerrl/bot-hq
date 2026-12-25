@@ -7,11 +7,20 @@ import { useChatStore } from "../stores/chat";
 import type { AgentMessage } from "../lib/bindings";
 
 // The virtualizer observes the scroll element; jsdom has no ResizeObserver.
+const observed = new Map<Element, Set<() => void>>();
 class ResizeObserverStub {
-  observe() {}
+  constructor(private readonly told: (entries: never[], observer: unknown) => void) {}
+  private readonly run = () => this.told([], this);
+  observe(el: Element) {
+    observed.set(el, (observed.get(el) ?? new Set()).add(this.run));
+  }
   unobserve() {}
-  disconnect() {}
+  disconnect() {
+    observed.forEach((runs) => runs.delete(this.run));
+  }
 }
+/** The browser's word that `el` has another size now. */
+const resized = (el: Element) => act(() => observed.get(el)?.forEach((run) => run()));
 vi.stubGlobal("ResizeObserver", ResizeObserverStub);
 
 // jsdom elements measure 0×0, which makes the virtualizer compute an empty
@@ -508,6 +517,35 @@ describe("ChatPane", () => {
     fireEvent.click(await screen.findByRole("button", { name: /2 tools/ }));
     const lines = await screen.findAllByRole("listitem");
     expect(lines.some((li) => li.textContent?.includes(long))).toBe(true);
+  });
+
+  it("stays at its newest line when something beside it takes its height, and leaves a reader who scrolled up", async () => {
+    const full = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(5000);
+    let own = 600;
+    const seen = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => own);
+    // As a browser keeps it: never past the end.
+    const top = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+    const kept = vi.spyOn(HTMLElement.prototype, "scrollTop", "set").mockImplementation(function (this: HTMLElement, y: number) {
+      top.set!.call(this, Math.min(y, 5000 - own));
+    });
+    try {
+      renderPane();
+      const pane = (await screen.findByText("hello one")).closest(".overflow-y-auto")!;
+      expect(pane.scrollTop).toBe(4400);
+      // A card comes to stand under the chat.
+      own = 200;
+      resized(pane);
+      expect(pane.scrollTop).toBe(4800);
+      pane.scrollTop = 1000;
+      fireEvent.scroll(pane);
+      own = 150;
+      resized(pane);
+      expect(pane.scrollTop).toBe(1000);
+    } finally {
+      kept.mockRestore();
+      seen.mockRestore();
+      full.mockRestore();
+    }
   });
 
   it("opens and closes a burst via the lifted state, and its raw call behind 'raw'", async () => {

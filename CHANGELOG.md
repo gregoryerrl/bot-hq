@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The chat stays at its newest line when a card comes.** A card, a halt or a growing message box under a session's chat made the chat lower and left its newest lines below the edge, without "Jump to latest". A chat that stood at its end stays there now, in both interfaces; one you scrolled up stays where you read.
+
 **Relay: a card's key answers only what you can see.** A card at a station takes the keyboard when it opens, also when its command or question is so long that its answers stand below the pane, and A, X or a number answered it all the same. Such a press now brings the answers into view and the button asks for the key again; the next press answers. A key held down counts as one press.
 
 **Relay: a button that waits for the mouse looks as if it waits.** It is drawn as a dashed outline until the mouse has moved: the answers of a card, Pause and "Close…" in Control, Done of a document. A card shows its keys (A, X, 1 to 9) only while they act on it, so of one card open in two places you see which one they answer.
