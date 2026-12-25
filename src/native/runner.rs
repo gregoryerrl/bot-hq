@@ -7420,7 +7420,7 @@ mod tests {
             let root = dir.path().to_path_buf();
             fixture::lay_out(&root);
             std::fs::create_dir_all(root.join("home")).unwrap();
-            let env: Vec<(OsString, OsString)> = [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string())]
+            let env: Vec<(OsString, OsString)> = [("PATH", fixture::path().into_string().unwrap()), ("HOME", root.join("home").display().to_string())]
                 .into_iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v)))
                 .chain([(OsString::from("GIT_CONFIG_GLOBAL"), OsString::from("/dev/null")), (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1"))])
@@ -16995,7 +16995,7 @@ mod tests {
         /// A runner as an app that was restarted has it, with git kept apart
         /// from the user's configuration as the first one had it.
         fn reborn(&self) -> Arc<Runner> {
-            let env = [("PATH", std::env::var("PATH").unwrap()), ("HOME", self.path("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
+            let env = [("PATH", fixture::path().into_string().unwrap()), ("HOME", self.path("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
                 .into_iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v)));
             let places = Places { native_dir: self.path("data/native"), exe: PathBuf::from("/Applications/bot-hq"), data_dir: Some(PathBuf::from("/nonexistent-bot-hq-data")), socket: self.path("data/native/hook.sock") };

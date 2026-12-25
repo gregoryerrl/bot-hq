@@ -5,6 +5,7 @@
 //! What the tests are about stays git's own work in each of them: the clone
 //! bot-hq makes, its worktrees, fetches and commits.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -13,12 +14,31 @@ use std::sync::OnceLock;
 
 use crate::process::command;
 
+/// The `PATH` the tests give git: the process's own, with the folder of the
+/// git it finds in front. On a Mac `/usr/bin/git` is Apple's shim, which looks
+/// for the real git and starts it, at every call; this is that same git. The
+/// process's own `PATH` is not changed.
+pub(crate) fn path() -> OsString {
+    static PATH: OnceLock<OsString> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let own = std::env::var_os("PATH").expect("a PATH");
+        let said = command("git").arg("--exec-path").output().expect("git runs");
+        let folder = PathBuf::from(String::from_utf8(said.stdout).unwrap().trim());
+        if !folder.join("git").is_file() {
+            return own;
+        }
+        std::env::join_paths(std::iter::once(folder).chain(std::env::split_paths(&own))).unwrap()
+    })
+    .clone()
+}
+
 /// git for a test's own setup, apart from the user's configuration.
 pub(crate) fn git(cwd: &Path, args: &[&str]) -> String {
     let out = command("git")
         .current_dir(cwd)
         .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
         .args(args)
+        .env("PATH", path())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
@@ -198,5 +218,14 @@ mod tests {
         git(&copied.path().join("user"), &["fetch", "-q"]);
         let main = |root: &Path| git(&root.join("remote.git"), &["log", "--format=%s", "main"]);
         assert_eq!((main(copied.path()), main(other.path())), ("two\none".to_string(), "one".to_string()));
+    }
+
+    /// The git the tests run is the one the process's own `PATH` finds.
+    #[test]
+    fn the_tests_git_is_the_one_on_the_path() {
+        let says = |path: OsString| command("git").env("PATH", path).args(["version", "--build-options"]).output().unwrap().stdout;
+        let own = says(std::env::var_os("PATH").unwrap());
+        assert!(!own.is_empty());
+        assert_eq!(says(path()), own);
     }
 }

@@ -1177,7 +1177,7 @@ mod tests {
             let root = dir.path();
             fixture::lay_out(root);
             // Apart from the developer's own git configuration, as the tests' setup is.
-            let env = [("PATH", std::env::var("PATH").unwrap()), ("HOME", root.join("home").display().to_string())]
+            let env = [("PATH", fixture::path().into_string().unwrap()), ("HOME", root.join("home").display().to_string())]
                 .into_iter()
                 .map(|(k, v)| (OsString::from(k), OsString::from(v)))
                 .chain([
@@ -1794,7 +1794,7 @@ mod tests {
     /// configuration: the World's own reads none.
     #[cfg(unix)]
     fn reading(w: &World, global: &Path) -> Checkouts {
-        let env = [("PATH", std::env::var("PATH").unwrap()), ("HOME", w.path("home").display().to_string())]
+        let env = [("PATH", fixture::path().into_string().unwrap()), ("HOME", w.path("home").display().to_string())]
             .into_iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v)))
             .chain([(OsString::from("GIT_CONFIG_GLOBAL"), global.as_os_str().to_os_string()), (OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1"))]);

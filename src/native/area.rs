@@ -1719,7 +1719,7 @@ mod tests {
                 models: Arc::new(crate::native::models::NoModels),
                 claude: self.list.clone(),
                 checkouts: Checkouts::with_env(
-                    [("PATH", std::env::var("PATH").unwrap()), ("HOME", self.dir.path().join("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
+                    [("PATH", fixture::path().into_string().unwrap()), ("HOME", self.dir.path().join("home").display().to_string()), ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()), ("GIT_CONFIG_NOSYSTEM", "1".to_string())]
                         .into_iter()
                         .map(|(name, value)| (OsString::from(name), OsString::from(value))),
                 ),
