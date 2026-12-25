@@ -489,7 +489,7 @@ async fn cl_write_file_inner(
     })
     .await
     .map_err(|e| AppError::Internal(format!("cl_write_file task panicked: {e}")))??;
-    bridge.cl_rescan(&saved_project).await.map_err(|e| AppError::Internal(format!(
+    bridge.cl_rescan_patiently(&saved_project).await.map_err(|e| AppError::Internal(format!(
         "written but NOT indexed: '{saved_file_path}' was saved. Indexing failed: {e}. Run cl_rescan for project {saved_project:?}; do not repeat the save to repair the index."
     )))?;
     Ok(())

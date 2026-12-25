@@ -151,8 +151,10 @@ where
                         batch.iter().filter_map(|p| scope_for_path(p, &cl_dir)).collect();
                     for scope in cl_scopes {
                         // Re-index disk→SQLite BEFORE telling the UI to refetch,
-                        // or it would re-read a stale index.
-                        if let Err(e) = bridge.cl_rescan(&scope).await {
+                        // or it would re-read a stale index. While this waits
+                        // for another writer, later paths queue in the channel
+                        // and are the next batch.
+                        if let Err(e) = bridge.cl_rescan_patiently(&scope).await {
                             tracing::warn!(error = ?e, scope = %scope, "fs watcher: cl_rescan failed");
                             continue;
                         }
@@ -329,6 +331,41 @@ fn has_ignored_build_dir(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file written while another writer holds the database is indexed when
+    /// that writer lets go, and so is one written while the first still waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_written_under_a_held_lock_are_indexed_after_it() {
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        // macOS reports the real path of a temporary folder.
+        let root = tmp.path().canonicalize().unwrap();
+        let paths = crate::paths::Paths::for_data_dir(root.clone());
+        let notes = paths.cl_dir.join("projects/p");
+        std::fs::create_dir_all(&notes).unwrap();
+        let storage = crate::storage::Storage::open_waiting(&root.join("t.db"), Duration::from_millis(30)).await.unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(root.clone()));
+        bridge.set_storage(storage.clone()).await;
+        let _watcher = spawn_fs_watcher(paths, bridge, |_, _| {}).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut writer = storage.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+        std::fs::write(notes.join("first.md"), "# First\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        std::fs::write(notes.join("second.md"), "# Second\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();
+        drop(writer);
+
+        let began = std::time::Instant::now();
+        for file in ["first.md", "second.md"] {
+            while storage.get_cl_index("p", file).await.unwrap().is_none() {
+                assert!(began.elapsed() < Duration::from_secs(15), "{file} was never indexed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
 
     fn cl() -> PathBuf {
         PathBuf::from("/data/library")

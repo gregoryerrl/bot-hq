@@ -8,6 +8,25 @@ use crate::storage::{ClIndexEntry, Project};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// The rests between the four tries of [`SignalingBridge::cl_rescan_patiently`].
+/// Each try waits for the lock itself (5 s, the pool's busy timeout), so the
+/// last one ends about 22 s after the first began.
+const INDEX_RESTS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(200),
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(1),
+];
+
+/// SQLite's "another writer holds it" (BUSY, LOCKED and their extended codes):
+/// the one failure of the index step that passes by itself.
+fn is_busy(e: &anyhow::Error) -> bool {
+    let code = e.chain().find_map(|cause| match cause.downcast_ref::<sqlx::Error>()? {
+        sqlx::Error::Database(db) => db.code()?.parse::<i32>().ok(),
+        _ => None,
+    });
+    matches!(code.map(|c| c & 0xff), Some(5 | 6))
+}
+
 /// Age threshold for the repo-less staleness fallback (issues.md #23). With no
 /// repo to hash-check against, an atom this old gets an age-worded ⚠ flag —
 /// the CL's own drift record (handoffs going wrong within days, a followups
@@ -401,6 +420,24 @@ impl SignalingBridge {
         storage.record_cl_read(entry.id, session_id, agent).await
     }
 
+    /// [`Self::cl_rescan`] for a file that has just been written, by an agent,
+    /// the user or a program outside: tried again while another writer holds
+    /// the database (feedback #265). A rescan compares the disk with the index
+    /// and can be repeated; nothing is held between the tries. Any other
+    /// failure is returned at once.
+    pub async fn cl_rescan_patiently(&self, project: &str) -> Result<ClRescanReport> {
+        for rest in INDEX_RESTS {
+            match self.cl_rescan(project).await {
+                Err(e) if is_busy(&e) => {
+                    tracing::info!(project, error = %format!("{e:#}"), "the library's index is busy; tried again");
+                    tokio::time::sleep(rest).await;
+                }
+                done => return done,
+            }
+        }
+        self.cl_rescan(project).await
+    }
+
     /// Diff a project's on-disk CL directory against the index. Three outcomes:
     ///   - added:    file on disk, no index row → insert with auto-extracted description
     ///   - touched:  index row exists, mtime newer than stored updated_at → bump
@@ -643,6 +680,26 @@ mod tests {
         assert_eq!(retrieved[0].file_path, "notes.md");
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Only a held lock is worth another try.
+    #[tokio::test]
+    async fn only_another_writers_lock_counts_as_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("t.db");
+        let storage = Storage::open_waiting(&db, std::time::Duration::from_millis(20)).await.unwrap();
+        let mut writer = storage.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+        let held = storage.ensure_project("p").await.unwrap_err();
+        assert!(super::is_busy(&held) && super::is_busy(&held.context("around it")));
+        sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();
+        sqlx::query("CREATE TRIGGER refuse BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'database is locked'); END")
+            .execute(storage.pool())
+            .await
+            .unwrap();
+        let refused = storage.ensure_project("p").await.unwrap_err();
+        assert!(format!("{refused:#}").contains("database is locked") && !super::is_busy(&refused), "{refused:#}");
+        assert!(!super::is_busy(&anyhow::anyhow!("database is locked")));
     }
 
     #[tokio::test]

@@ -676,7 +676,7 @@ impl SignalingBridge {
             .map(|d| crate::paths::Paths::for_data_dir(d.clone()).cl_dir.display().to_string())
             .unwrap_or_default();
         let concurrent = note_cl_writer(&library, &project, &file_path, &session_id);
-        let index_error = self.cl_rescan(&project).await.err();
+        let index_error = self.cl_rescan_patiently(&project).await.err();
         if index_error.is_none() {
             // Only successful indexing earns successful-rescan bookkeeping.
             self.mark_cl_rescan(&session_id).await;
@@ -2270,6 +2270,54 @@ mod tests {
         bridge.cl_rescan("bot-hq").await.unwrap();
         assert!(storage.get_cl_index("bot-hq", "focus.md").await.unwrap().is_some());
         assert_eq!(std::fs::read_to_string(file).unwrap(), saved);
+    }
+
+    /// A bridge on a database file where a statement waits 30 ms for a lock,
+    /// and a connection that takes the write lock now.
+    async fn with_a_writer_in_the_way() -> (Arc<SignalingBridge>, Storage, tempfile::TempDir, sqlx::pool::PoolConnection<sqlx::Sqlite>) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("library/projects/bot-hq")).unwrap();
+        let storage = Storage::open_waiting(&tmp.path().join("t.db"), std::time::Duration::from_millis(30)).await.unwrap();
+        storage.upsert_project("bot-hq", "bot-hq", None, None, None).await.unwrap();
+        storage.create_session("s1", "CL write", None).await.unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(tmp.path().to_path_buf()));
+        bridge.set_storage(storage.clone()).await;
+        let mut writer = storage.pool().acquire().await.unwrap();
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *writer).await.unwrap();
+        (bridge, storage, tmp, writer)
+    }
+
+    /// Feedback #265: under load a write answered "written but NOT indexed …
+    /// database is locked". The index step waits the other writer out.
+    #[tokio::test]
+    async fn a_write_is_indexed_after_another_writer_lets_go() {
+        let (bridge, storage, _tmp, mut writer) = with_a_writer_in_the_way().await;
+        let let_go = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();
+        });
+        let said = bridge.cl_write_file("s1".into(), "hands".into(), "bot-hq".into(), "notes.md".into(),
+            "# Notes\n\nWritten under load.\n".into(), false, false).await.unwrap();
+        assert!(said.starts_with("created 'notes.md'"), "{said}");
+        assert!(storage.get_cl_index("bot-hq", "notes.md").await.unwrap().is_some());
+        assert!(bridge.session_close_gate.lock().await.get("s1").is_some_and(|s| s.cl_written), "it counts for the close");
+        let_go.await.unwrap();
+    }
+
+    /// A lock that outlasts the tries: the answer is the one it always was,
+    /// within a bound, and the bytes are there for a later rescan.
+    #[tokio::test]
+    async fn a_write_under_a_lasting_lock_says_it_is_not_indexed() {
+        let (bridge, storage, tmp, mut writer) = with_a_writer_in_the_way().await;
+        let began = std::time::Instant::now();
+        let error = bridge.cl_write_file("s1".into(), "hands".into(), "bot-hq".into(), "notes.md".into(),
+            "# Notes\n".into(), false, false).await.unwrap_err().to_string();
+        assert!(began.elapsed() >= std::time::Duration::from_millis(1700), "tried again: {:?}", began.elapsed());
+        assert!(error.starts_with("written but NOT indexed:") && error.contains("database is locked") && error.contains("do NOT repeat"), "{error}");
+        assert_eq!(std::fs::read_to_string(tmp.path().join("library/projects/bot-hq/notes.md")).unwrap(), "# Notes\n");
+        sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();
+        bridge.cl_rescan("bot-hq").await.unwrap();
+        assert!(storage.get_cl_index("bot-hq", "notes.md").await.unwrap().is_some());
     }
 
     #[tokio::test]

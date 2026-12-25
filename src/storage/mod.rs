@@ -347,11 +347,18 @@ impl Storage {
     /// Open the database at `db_path`, run migrations, return a ready Storage.
     /// Creates the file if missing. The parent directory must already exist.
     pub async fn open(db_path: &Path) -> Result<Self> {
+        Self::open_waiting(db_path, std::time::Duration::from_secs(5)).await
+    }
+
+    /// [`Self::open`], where a statement waits `for_a_lock` for another writer
+    /// before it fails as busy.
+    pub(crate) async fn open_waiting(db_path: &Path, for_a_lock: std::time::Duration) -> Result<Self> {
         let dsn = format!("sqlite://{}", db_path.display());
         let opts = SqliteConnectOptions::from_str(&dsn)
             .with_context(|| format!("invalid sqlite dsn: {dsn}"))?
             .create_if_missing(true)
             .foreign_keys(true)
+            .busy_timeout(for_a_lock)
             // **WAL, for the reader this app does not own** (F1). The journal
             // mode was `delete`, which takes an exclusive lock for the length of
             // every write — against an 8-connection pool AND the git hooks,
