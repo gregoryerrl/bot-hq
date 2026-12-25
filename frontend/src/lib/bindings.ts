@@ -515,6 +515,19 @@ async getDriverLines(sessionId: string, limit: number) : Promise<Result<DriverLi
 }
 },
 /**
+ * What a session's participants said last and what its Driver last wrote to
+ * it, both whole, for a row that opens in place. The window's alone, as
+ * [`get_driver_lines`]. Read only.
+ */
+async readSessionLastWords(sessionId: string) : Promise<Result<LastWordsView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_session_last_words", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * The FOR YOU documents of open sessions, last written first, `limit` a page
  * (20 without one, at most 200) — the read behind `app_control action_items`;
  * `done` narrows it to the done or the open ones. Read only.
@@ -2811,7 +2824,7 @@ verdict: string; created_at: string }
 /**
  * One journal row, as stored.
  */
-export type ControlEventView = { id: number; at: string; session_id: string; kind: string; agent: string | null; ref_id: string | null; detail: string | null; source_session: string | null; source_slug: string | null;
+export type ControlEventView = { id: number; at: string; session_id: string; kind: string; agent: string | null; ref_id: string | null; detail: string | null; source_session: string | null; source_slug: string | null; 
 /**
  * A halt by which the ring stopped itself, nobody asking anything
  * (`core::sequencer::halt_is_at_rest`); `false` on every other row.
@@ -2888,8 +2901,6 @@ at_ms: number }
  * window.
  */
 export type DiagMarkKind = "user_turn_started" | "user_turn_done" | "assistant_turn_started" | "assistant_turn_done" | "local_speech_started" | "stop_pressed"
-export type LastWordsView = { own: AgentMessage[]; driver: DriverWordsView | null }
-export type DriverWordsView = { text: string; at: string }
 /**
  * What a Driver itself said in its session, oldest first.
  */
@@ -2902,6 +2913,7 @@ rows: AgentMessage[];
  * Older lines were left out: nothing of it before the first row was read.
  */
 more: boolean }
+export type DriverWordsView = { text: string; at: string }
 /**
  * A read recorded on an earlier, identical gate ([`Storage::earlier_read`]).
  * It is that gate's read: the card that names it stays `unrecorded`.
@@ -3221,6 +3233,20 @@ export type KeptView = { number: number; why: string }
  * The user's last recorded words: where and when.
  */
 export type LastUserActivityView = { session_id: string; at: string }
+/**
+ * The last words in a session, whole: its own participants' and its Driver's.
+ */
+export type LastWordsView = { 
+/**
+ * The newest text of any of its participants, and the halts declared
+ * since (each call with its result). Empty when none said anything.
+ */
+own: AgentMessage[]; 
+/**
+ * The last message the Driver it stands under wrote into it, and when;
+ * `None` when it wrote none or the session stands under none.
+ */
+driver: DriverWordsView | null }
 /**
  * What the last attempt to push the WHOLE library to its remote came to,
  * in this run of the app. It is the library's: of any project's write, and
@@ -4514,11 +4540,11 @@ export type SessionHaltView = { declared_by: string; reason: string; declared_at
  * A TEMPORARY halt's wake instant (RFC3339-Z; round 12) — the banner
  * counts down to it. `None` = an ordinary halt, until the user's message.
  */
-wake_at: string | null;
+wake_at: string | null; 
 /**
  * As in [`OpenSessionHalt`].
  */
-at_rest: boolean;
+at_rest: boolean; 
 /**
  * Whose move it is, when not the user's (`bridge.halt_drivers`).
  */
