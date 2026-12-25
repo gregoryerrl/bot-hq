@@ -2929,7 +2929,27 @@ exact body" and the check for a merge or close all ask this record. A gate whose
 body was dealt and not read is shown again, its notice under a new code, and the
 reviewer summoned; after two passes, or three turns that were cut off or failed,
 it stays queued, a row names the ways on, and the identical command (or
-`close_session`) shows it again. The record is in memory: after a relaunch, and
+`close_session`) shows it again.
+
+A turn that met the provider's limit (`TurnEnd::AtLimit`) is neither: the gate
+waits, unshown, until a turn of that participant ends without one.
+
+A gate that is shown no more does not rest on that row. bot-hq parks an ordinary
+question in the name of the gate's asker, so the journal records
+`decision_pending` and a Driver's watch hears it. The card shows one masked line
+of the command and nothing of a body. Its id is made of the gate's id and its
+body row (`storage::unread_card_id`), so one showing has one card, and a card is
+withdrawn once its gate was shown again or waits no more. Neither answer touches
+the gate: the first has bot-hq show it again, the second leaves the withdrawal to
+the asker. A message the user types or a controller sends after the stop
+(`Storage::newest_message_from_outside`), or after the reviewer met its limit,
+also shows it again, unless the card was answered with the second. If the asker
+then withdraws nothing, the gate stays queued and unshown: an identical request
+or a relaunch shows it again. The card's first words say that bot-hq wrote it,
+because the row stands under the asker. The idle watchdog counts neither the gate nor its card as a
+wait (`has_pending_tray_besides`), and its nudge names the gate.
+
+The record is in memory: after a relaunch, and
 after a roster change, nothing is known to be read and a waiting gate is shown
 once more. A turn whose ending never comes is found by the background tick
 (`show_idle_reviews_again`) at its second sight of an idle reviewer.
@@ -2953,8 +2973,10 @@ after the read; approval checks the real bytes as before (0084).
 `cd <absolute path> &&` is read in that folder, a script behind it is pinned
 there (`outward_body::leading_folder`; a folder with `..` is not followed).
 Behind any other `cd` a relative body file is refused with the way out, for
-bot-hq would read a file of the same name in another folder. `source`, a
-function, an alias and `env -C` are not seen.
+bot-hq would read a file of the same name in another folder. A `~/` path is known
+behind any `cd`, but not on a line that sets `HOME` (`sets_home`): the body file
+is refused, the script is not pinned. `source`, a function, an alias, `eval` and
+`env -C` are not seen.
 
 ---
 
