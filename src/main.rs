@@ -301,10 +301,18 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
             // stays bounded — resolved rows are never read again (the in-chat
             // tray + counters only surface pending).
             match storage.purge_resolved_tray(GC_RETENTION_DAYS).await {
-                Ok(n) if n > 0 => {
-                    tracing::info!(purged = n, "purged old resolved tray rows at startup")
+                Ok(gc) => {
+                    if gc.purged > 0 {
+                        tracing::info!(purged = gc.purged, "purged old resolved tray rows at startup")
+                    }
+                    if !gc.left.is_empty() {
+                        tracing::info!(
+                            count = gc.left.len(),
+                            first = ?gc.left.iter().take(20).collect::<Vec<_>>(),
+                            "left old resolved tray rows that a newer row replaces"
+                        )
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => tracing::warn!(?e, "startup tray GC failed"),
             }
             // Same GC posture for the activity timeline: small per session, but

@@ -1303,20 +1303,44 @@ impl Storage {
     /// stays NULL) — falling back to `asked_at` (always set at insert) ensures no
     /// resolved row escapes the cutoff. The cutoff is built in Rust in the same
     /// RFC3339-Z format `now_utc()` writes, so the string `<` is a valid
-    /// chronological compare. Returns the number of rows deleted.
-    pub async fn purge_resolved_tray(&self, retention_days: i64) -> Result<u64> {
+    /// chronological compare.
+    ///
+    /// A row that a kept row replaces (`supersedes_id`, the one foreign key to
+    /// this table) stays until that one goes, and so does the row it replaced
+    /// in turn: deleting any of them would fail the whole purge.
+    pub async fn purge_resolved_tray(&self, retention_days: i64) -> Result<TrayPurge> {
+        const OLD: &str = "status NOT IN ('pending', 'queued', 'auto_running') \
+                           AND COALESCE(answered_at, run_started_at, asked_at) < ?1";
         let cutoff = crate::storage::cutoff_days_ago(retention_days);
-        let res = sqlx::query(
-            "DELETE FROM session_tray \
-             WHERE status NOT IN ('pending', 'queued', 'auto_running') \
-               AND COALESCE(answered_at, run_started_at, asked_at) < ?",
-        )
-        .bind(cutoff)
-        .execute(&self.pool)
+        let mut tx = self.pool.begin().await.context("purging resolved tray rows")?;
+        let res = sqlx::query(&format!(
+            "WITH RECURSIVE held(id) AS ( \
+                 SELECT supersedes_id FROM session_tray WHERE supersedes_id IS NOT NULL AND NOT ({OLD}) \
+                 UNION \
+                 SELECT t.supersedes_id FROM session_tray t JOIN held ON t.id = held.id WHERE t.supersedes_id IS NOT NULL) \
+             DELETE FROM session_tray WHERE {OLD} AND id NOT IN (SELECT id FROM held)"
+        ))
+        .bind(&cutoff)
+        .execute(&mut *tx)
         .await
         .context("purging resolved tray rows")?;
-        Ok(res.rows_affected())
+        let left = sqlx::query_scalar(&format!("SELECT choice_id FROM session_tray WHERE {OLD} ORDER BY id"))
+            .bind(&cutoff)
+            .fetch_all(&mut *tx)
+            .await
+            .context("reading the resolved tray rows the purge left")?;
+        tx.commit().await.context("purging resolved tray rows")?;
+        Ok(TrayPurge { purged: res.rows_affected(), left })
     }
+}
+
+/// What [`Storage::purge_resolved_tray`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrayPurge {
+    pub purged: u64,
+    /// The `choice_id`s old enough to go that stayed, because a kept row
+    /// replaces them.
+    pub left: Vec<String>,
 }
 
 #[cfg(test)]
@@ -1908,7 +1932,7 @@ mod tests {
 
         // A real retention window keeps freshly-resolved rows.
         assert_eq!(
-            s.purge_resolved_tray(90).await.unwrap(),
+            s.purge_resolved_tray(90).await.unwrap().purged,
             0,
             "recent resolved rows are within the window"
         );
@@ -1922,7 +1946,7 @@ mod tests {
 
         // Future-dated cutoff (negative retention) purges every resolved row,
         // incl. the withdrawn one whose answered_at is NULL — and nothing live.
-        let purged = s.purge_resolved_tray(-1).await.unwrap();
+        let purged = s.purge_resolved_tray(-1).await.unwrap().purged;
         assert_eq!(purged, 2, "answered + withdrawn purged; pending and queued untouched");
 
         let rows = s.tray_entries_for_session("s1").await.unwrap();
@@ -1946,9 +1970,46 @@ mod tests {
                 .bind(id).execute(s.pool()).await.unwrap();
             if id == "finished" { s.set_tray_run_result(id, Some(body), Some(0), 1).await.unwrap(); }
         }
-        assert_eq!(s.purge_resolved_tray(90).await.unwrap(), 0, "a recent run of an old request is still recent");
-        assert_eq!(s.purge_resolved_tray(-1).await.unwrap(), 1, "only the finished run may be purged");
+        assert_eq!(s.purge_resolved_tray(90).await.unwrap().purged, 0, "a recent run of an old request is still recent");
+        assert_eq!(s.purge_resolved_tray(-1).await.unwrap().purged, 1, "only the finished run may be purged");
         assert_eq!(s.get_tray_entry("running").await.unwrap().unwrap().status, "auto_running");
+    }
+
+    /// A kept row that replaces an old one failed the whole purge on the
+    /// foreign key: the chain behind a kept row stays, the rest goes, and
+    /// nothing else points at this table.
+    #[tokio::test]
+    async fn the_purge_leaves_what_a_kept_row_replaces_and_says_so() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s1", "t", None).await.unwrap();
+        // Two chains a <- b <- c; the last of the first is still open.
+        for chain in ["open", "done"] {
+            let mut before = None;
+            for n in 1..=3 {
+                let id = format!("{chain}-{n}");
+                let row = s.insert_tray_entry("s1", &id, "hands", QuestionKind::Choice, "q?", None, before, None).await.unwrap();
+                before = Some(row);
+                if id != "open-3" {
+                    s.withdraw_tray_entry(&id).await.unwrap();
+                }
+            }
+        }
+        sqlx::query("UPDATE session_tray SET asked_at = '2000-01-01T00:00:00Z'").execute(s.pool()).await.unwrap();
+        let gc = s.purge_resolved_tray(90).await.unwrap();
+        assert_eq!(gc, TrayPurge { purged: 3, left: vec!["open-1".into(), "open-2".into()] });
+        assert_eq!(s.get_tray_entry("open-2").await.unwrap().unwrap().supersedes_id, s.get_tray_entry("open-1").await.unwrap().map(|r| r.id));
+        // Once the last one is done and old, all of it goes.
+        s.withdraw_tray_entry("open-3").await.unwrap();
+        assert_eq!(s.purge_resolved_tray(90).await.unwrap(), TrayPurge { purged: 3, left: vec![] });
+
+        let keys: Vec<(String, String)> = sqlx::query_as(
+            "SELECT m.name, f.\"from\" FROM sqlite_master m, pragma_foreign_key_list(m.name) f \
+             WHERE m.type = 'table' AND f.\"table\" = 'session_tray'",
+        )
+        .fetch_all(s.pool())
+        .await
+        .unwrap();
+        assert_eq!(keys, [("session_tray".to_string(), "supersedes_id".to_string())], "a new key needs a word in the purge");
     }
 
     /// F10: the store redacts a tray row's prompt and each option (before the

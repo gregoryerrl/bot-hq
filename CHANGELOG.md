@@ -17,6 +17,8 @@ and in `docs/rebuild-archive/`.
 
 **A Driver is told who cancelled a scheduled command.** When you cancelled a run, the message to the Driver named the one who had approved it as the one who answered. It says now that you cancelled it.
 
+**Old answered cards are cleared at the start again.** One old card that a newer card had replaced made the whole clearing fail at each start. Such a card now stays until the newer one goes, and the log names it.
+
 **Relay: the message box stands still when a turn ends.** Its field and button moved, and the button changed its width. What the button does now is said in one place, of one height. A Driver without a project goes by its own name in the radio instead of "No project", which stood right above "No Driver".
 
 **Relay: "Your move" on the Desk names what a Driver itself asks.** Under the headline "2 cards to answer" that filter could say "Nothing here", because a Driver has no tile. Its cards, or its halt, now stand there and open at its station.
