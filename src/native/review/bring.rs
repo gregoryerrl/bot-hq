@@ -11,6 +11,9 @@
 //! with settings of its own ([`SERVE`]), so no program the checkout's
 //! configuration names runs, and nothing is asked of any remote.
 //!
+//! A task that starts from the checkout's own `main` is brought in the same
+//! way ([`Checkouts::task_base`]).
+//!
 //! **What the clone gets.** Objects, and nothing else: no ref, no tag, no
 //! `FETCH_HEAD`. Its branches, its `HEAD` and what a task starts from stay.
 //!
@@ -20,7 +23,7 @@
 //! otherwise answer for a commit the caller does not mean. `HEAD` is the
 //! clone's, always.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -58,11 +61,27 @@ fn failed(why: impl std::fmt::Display) -> Refusal {
 }
 
 /// git in `repo`, hardened as every call of a review is, within `limit`.
-async fn git(repo: &Path, args: &[&OsStr], limit: Duration) -> anyhow::Result<Output> {
+pub(crate) async fn git(repo: &Path, args: &[&OsStr], limit: Duration) -> anyhow::Result<Output> {
     let mut command = git_command(repo);
     // Its words are read below: in English, whatever the app was started with.
     command.args(args).env("LC_ALL", "C").env("LANGUAGE", "");
     run_bounded(tokio::process::Command::from(command), 64 * 1024, limit).await
+}
+
+/// Fetch the commit `id` from the checkout at `top` into `clone`: objects
+/// alone, no ref and no `FETCH_HEAD`, and no program either repository's
+/// configuration names. What git came to; that the clone holds the commit
+/// afterwards is the caller's to check.
+pub(crate) async fn fetch_commit(clone: &Path, top: &Path, id: &str) -> anyhow::Result<Output> {
+    let mut args: Vec<&OsStr> = [
+        // One commit by its id is served from protocol 2 on; and no maintenance starts behind the fetch.
+        "-c", "protocol.version=2", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+        "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", SERVE, "--",
+    ]
+    .map(OsStr::new)
+    .to_vec();
+    args.extend([top.as_os_str(), OsStr::new(id)]);
+    git(clone, &args, FETCH).await
 }
 
 fn is_id(text: &str) -> bool {
@@ -189,17 +208,7 @@ impl Places<'_> {
         let _owner = self.checkouts.own(self.clone).await;
         // Whoever asked may have lost the word to while this waited.
         crate::native::asked::still().await.map_err(failed)?;
-        let mut args: Vec<OsString> = [
-            // One commit by its id is served from protocol 2 on; and no maintenance starts behind the fetch.
-            "-c", "protocol.version=2", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
-            "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", SERVE, "--",
-        ]
-        .map(OsString::from)
-        .to_vec();
-        args.push(top.as_os_str().to_owned());
-        args.push(id.into());
-        let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-        let fetched = git(self.clone, &args, FETCH).await.map_err(|e| not(format!("it could not be brought into the native clone: {e:#}")))?;
+        let fetched = fetch_commit(self.clone, top, id).await.map_err(|e| not(format!("it could not be brought into the native clone: {e:#}")))?;
         let holds = matches!(look(self.clone, id).await?, Found::At(held) if held == id);
         if fetched.code != Some(0) || !holds {
             return Err(not(format!("it could not be brought into the native clone: {}", fetched.reason())));

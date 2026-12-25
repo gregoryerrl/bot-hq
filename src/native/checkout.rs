@@ -42,6 +42,7 @@ use serde_json::Value;
 
 use crate::meeting::external::{clip_chars, run_bounded, Output};
 use crate::native::claude_cli::task_env;
+use crate::native::review::bring;
 
 mod commit;
 pub use commit::{added_lines, lock_identity, CommitPlace, Ident, IndexLock, Made, Refusal, Screens};
@@ -880,12 +881,19 @@ impl Checkouts {
     /// The default follows the project's published branch. A project can opt
     /// into committed local main in its own Git config; its native clone then
     /// imports objects locally and disables pushes to origin before launch.
+    ///
+    /// The project's checkout is read and served with a review's settings
+    /// ([`bring`]): no hook, no file-system monitor and no other program its
+    /// configuration names runs for it, and neither the user's nor the
+    /// system's git configuration is read. The opt-in key is the
+    /// repository's own, so it is found as before.
     pub async fn task_base(&self, user: &Path, checkout: &Path) -> Result<(Base, bool)> {
-        match self.run(user, ["config","--local","--get-all","bothq.taskBase"], LOCAL).await? {
-            (Some(1), _, _) => return Ok((self.refresh(checkout, None).await?, false)),
-            (Some(0), value, _) if value == "local-main" => {}
-            (Some(0), _, _) => bail!("unsupported bothq.taskBase in the registered project's local Git config"),
-            (_, _, reason) => bail!("could not read the project's task base: {reason}"),
+        let asked = bring::git(user, &["config", "--local", "--get-all", "bothq.taskBase"].map(OsStr::new), LOCAL).await.context("reading the project's task base")?;
+        match (asked.code, String::from_utf8_lossy(&asked.stdout).trim()) {
+            (Some(1), _) => return Ok((self.refresh(checkout, None).await?, false)),
+            (Some(0), "local-main") => {}
+            (Some(0), _) => bail!("unsupported bothq.taskBase in the registered project's local Git config"),
+            _ => bail!("could not read the project's task base: {}", asked.reason()),
         }
 
         let _owner = self.own(checkout).await;
@@ -903,14 +911,15 @@ impl Checkouts {
             "origin's effective push URL must be disabled for a local-main task");
 
         let source = user.canonicalize().context("locating the registered checkout")?;
-        let expected = self.git(&source, ["rev-parse", "--verify", "refs/heads/main^{commit}"], LOCAL).await
+        let main = bring::git(&source, &["rev-parse", "--verify", "refs/heads/main^{commit}"].map(OsStr::new), LOCAL).await
             .context("reading committed main from the registered local repository")?;
-        self.git(checkout, [
-            OsStr::new("fetch"), OsStr::new("--quiet"), OsStr::new("--no-tags"), OsStr::new("--no-recurse-submodules"),
-            OsStr::new("--"), source.as_os_str(), OsStr::new("refs/heads/main"),
-        ], FETCH).await.context("fetching committed main from the registered local repository")?;
-        let commit = self.git(checkout, ["rev-parse","--verify","FETCH_HEAD^{commit}"], LOCAL).await?;
-        ensure!(commit == expected, "local main changed or the fetched commit differs; retry the start");
+        ensure!(main.code == Some(0), "reading committed main from the registered local repository: {}", main.reason());
+        let commit = String::from_utf8_lossy(&main.stdout).trim().to_string();
+        // The commit just read, by its id: a commit made there meanwhile changes nothing.
+        let fetched = bring::fetch_commit(checkout, &source, &commit).await.context("fetching committed main from the registered local repository")?;
+        ensure!(fetched.code == Some(0), "fetching committed main from the registered local repository: {}", fetched.reason());
+        let held = self.git(checkout, ["rev-parse", "--verify", &format!("{commit}^{{commit}}")], LOCAL).await?;
+        ensure!(held == commit, "the native checkout does not hold local main's commit {commit}");
         let before = self.git(checkout, ["rev-parse","--verify","HEAD"], LOCAL).await?;
         let tree = self.settle(checkout, "main", &commit, &commit, &before).await?;
         let head = self.git(checkout, ["rev-parse","--verify","HEAD"], LOCAL).await?;
@@ -1222,6 +1231,11 @@ mod tests {
             git(&self.path(repo), &["rev-parse", "HEAD"])
         }
 
+        /// The refs of the user's own checkout, read without its monitor or hooks.
+        fn user_refs(&self) -> String {
+            git(&self.path("user"), &["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--no-pager", "for-each-ref"])
+        }
+
         /// Everything about the user's own checkout that must not change.
         fn user_state(&self) -> (String, String, Vec<String>) {
             let user = self.path("user");
@@ -1235,6 +1249,64 @@ mod tests {
     // The tests below build real repositories with the `git` on PATH, kept
     // apart from the developer's configuration through `/dev/null`. They are
     // Unix-only for that reason; nothing in the module itself is.
+    /// Every setting and hook that names a program in the project's checkout
+    /// is one that leaves a mark, as is one in the user's own configuration;
+    /// a task's base is read and brought in, and nothing has run. The one git
+    /// did run before this read was the review's is the user's own
+    /// `uploadpack.packObjectsHook`; the others hold the rest shut.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_main_base_is_brought_in_with_no_program_of_the_checkouts_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new();
+        let (user, dest) = (w.path("user"), w.path("native/checkouts/pilot"));
+        w.checkouts.ensure(&user, &dest).await.expect("cloned");
+        git(&user, &["config", "--local", "bothq.taskBase", "local-main"]);
+        fs::write(user.join("README.md"), "two\n").unwrap();
+        git(&user, &["commit", "-qam", "two, only here"]);
+        let main = w.head("user");
+
+        let (programs, mark) = (w.path("programs"), w.path("programs/ran"));
+        fs::create_dir(&programs).unwrap();
+        let program = |name: &str| {
+            let at = programs.join(name);
+            fs::write(&at, format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", mark.display())).unwrap();
+            fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).unwrap();
+            at.to_string_lossy().into_owned()
+        };
+        for hook in ["pre-auto-gc", "post-checkout", "reference-transaction", "post-index-change"] {
+            program(hook);
+        }
+        for key in ["core.pager", "core.sshCommand", "core.alternateRefsCommand", "uploadpack.packObjectsHook", "credential.helper", "pager.config", "pager.rev-parse"] {
+            git(&user, &["config", key, &program(key)]);
+        }
+        git(&user, &["config", "core.hooksPath", programs.to_str().unwrap()]);
+        git(&user, &["config", "core.fsmonitor", &program("core.fsmonitor")]);
+        // They do run for git as anybody calls it there.
+        git(&user, &["status"]);
+        assert!(mark.exists(), "the file monitor did not run even for a plain status");
+        fs::remove_file(&mark).unwrap();
+        // git runs this one only where the user's own configuration names it.
+        let global = w.path("global-config");
+        git(&user, &["config", "--file", global.to_str().unwrap(), "uploadpack.packObjectsHook", &program("user.packObjectsHook")]);
+        let mut settings = w.checkouts.env.clone();
+        settings.push(("GIT_CONFIG_GLOBAL".into(), global.into()));
+        let checkouts = Checkouts::with_env(settings);
+
+        let before = w.user_refs();
+        let read = checkouts.task_base(&user, &dest).await;
+        assert_eq!(fs::read_to_string(&mark).unwrap_or_default(), "", "{read:?}");
+        let (base, local_main) = read.expect("a base");
+        assert!(local_main);
+        assert_eq!((base.commit.as_str(), base.head.as_str()), (main.as_str(), main.as_str()));
+        assert_eq!(w.head("native/checkouts/pilot"), main);
+        assert_eq!(fs::read_to_string(dest.join("README.md")).unwrap(), "two\n");
+        assert!(!dest.join(".git/FETCH_HEAD").exists());
+        assert_eq!(w.user_refs(), before);
+        // Asked again with nothing new there: the same base.
+        assert_eq!(checkouts.task_base(&user, &dest).await.expect("again").0.head, main);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_checkout_is_cloned_from_the_projects_remote_and_the_users_is_untouched() {

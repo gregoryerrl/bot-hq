@@ -4400,9 +4400,15 @@ folder; its runs are in the Context Library's notes, not here.
   - Schema 4 stores deferred launches in `start_requests`. Each task can have one open request, and each launch operation can claim one request. The upgrade preserves archive history and existing run identities. A pending request for a task marked done is refused when the scheduler next checks eligibility.
 - **Committed local main as a task base.** A project may set
   `bothq.taskBase=local-main` in the registered user repository's local
-  Git config. At start the runner fetches only its committed refs/heads/main
-  from that checkout, verifies the fetched SHA and fast-forwards the clean
-  native main under the normal checkout guards. The run records the SHA.
+  Git config. At start the runner reads its committed refs/heads/main there,
+  fetches that commit by its id, verifies the clone holds it and fast-forwards
+  the clean native main under the normal checkout guards. The run records the
+  SHA. The checkout is read and served with a review's git settings
+  (`review/bring.rs`): no hook, file-system monitor or other program its
+  configuration names runs, and the user's and the system's git configuration
+  are not read. A checkout git trusts only through `safe.directory` there is
+  therefore refused, and so is a partial clone that lacks an object of the
+  commit: nothing is fetched to fill it.
   Launch settings select Claude Code's `worktree.baseRef=head` so the task
   branches there even when origin/main is older. The native checkout keeps
   its fetch origin but gets a disabled origin push URL and a local-only
