@@ -208,6 +208,8 @@ describe("the Desk", () => {
     await on("alpha");
     act(() => useDeskFilter.getState().keep({ kind: "project", project: "gone" }));
     await on("All");
+    // For good: it does not come back by itself with the project's next item.
+    expect(useDeskFilter.getState().kept).toEqual({ kind: "all" });
   });
 
   it("says on a paused session's tile who paused it and since when", async () => {

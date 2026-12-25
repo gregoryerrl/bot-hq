@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { create } from "zustand";
 import { cardsWords, docsWords, haltStanding } from "../lib/standing";
@@ -37,8 +38,14 @@ export function Desk() {
   const { kept, keep } = useDeskFilter();
   // A project still being read is no filter yet.
   const shownProjects = [...new Set(desk.items.map((i) => i.project))].filter((p) => p !== undefined);
-  // One whose last item left the Desk has no button to be seen, or let go, by.
-  const filter = kept.kind === "project" && !shownProjects.some((p) => p === kept.project) ? ALL : kept;
+  // One whose last item left the Desk has no button to be seen, or let go, by:
+  // it is let go for good, not taken up again when the project comes back.
+  const left = kept.kind === "project" && !shownProjects.some((p) => p === kept.project);
+  const filter = left ? ALL : kept;
+  const letGo = left && desk.reads.state === "ready";
+  useEffect(() => {
+    if (letGo) keep(ALL);
+  }, [letGo, keep]);
   const tones = projectTones(desk.projects, shownProjects.filter((p) => p !== null));
   /** A project's colour here; no project is dim. */
   const toneOf = (project: string | null | undefined) => (project ? tones[project] : "var(--dim)");
