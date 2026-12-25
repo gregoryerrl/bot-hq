@@ -7,8 +7,9 @@
 //! fetched into the clone by its full id, and only when a branch, a tag or a
 //! remote branch of the checkout reaches it. Nothing is written there and
 //! nothing is pushed. Every git call is the review's own
-//! ([`super::git_command`]), so no program the checkout's configuration
-//! names runs, and nothing is asked of any remote.
+//! ([`super::git_command`]), and the serving half of the fetch is started
+//! with settings of its own ([`SERVE`]), so no program the checkout's
+//! configuration names runs, and nothing is asked of any remote.
 //!
 //! **What the clone gets.** Objects, and nothing else: no ref, no tag, no
 //! `FETCH_HEAD`. Its branches, its `HEAD` and what a task starts from stay.
@@ -30,6 +31,11 @@ use crate::native::checkout::Checkouts;
 /// Time limits: for a question git answers from the disk, for bringing a commit in.
 const LOOK: Duration = Duration::from_secs(30);
 const FETCH: Duration = Duration::from_secs(180);
+
+/// How the fetch starts the half of git that reads the checkout. git hands
+/// none of the caller's `-c` settings to it, so it is given them here; the
+/// caller's environment ([`super::git_command`]) it does get.
+const SERVE: &str = "--upload-pack=git --no-replace-objects -c core.fsmonitor=false -c core.hooksPath=/dev/null upload-pack";
 
 /// Where a revision was found, or why it was not.
 enum Found {
@@ -179,7 +185,7 @@ impl Places<'_> {
         let mut args: Vec<OsString> = [
             // One commit by its id is served from protocol 2 on; and no maintenance starts behind the fetch.
             "-c", "protocol.version=2", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
-            "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--",
+            "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", SERVE, "--",
         ]
         .map(OsString::from)
         .to_vec();

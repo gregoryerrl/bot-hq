@@ -5147,8 +5147,9 @@ worker); no Claude reviewer and no desktop command.
   checkout has is fetched into the clone by its full id, under the clone's
   owner lock, when a branch, a tag or a remote branch of the checkout
   reaches it; the clone gets objects and no ref, the checkout is only read,
-  by the same hardened git. So a controller's review can read commits that
-  are on no remote. A full id the clone holds needs no look at the checkout.
+  by the same hardened git (the fetch's serving half, which gets none of the
+  caller's `-c` settings, is started with its own). So a controller's review
+  can read commits that are on no remote. A full id the clone holds needs no look at the checkout.
   A branch, a tag or a short id is refused when the two places disagree
   (`review_ambiguous_rev`, both ids named); `HEAD` is the clone's. Refused
   as well: a commit in neither place (`review_unknown_rev`, both named), one
