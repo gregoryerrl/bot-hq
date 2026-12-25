@@ -414,6 +414,22 @@ describe("only a hand asks", () => {
     expect(real({ isTrusted: true } as Event)).toBe(true);
   });
 
+  it("says that an empty date field means any day, where the engine draws today's date", async () => {
+    draw();
+    await search("zebra");
+    const day = (label: string) => screen.getByLabelText(label).parentElement!;
+    expect(day("From")).toHaveTextContent("any day");
+    expect(day("to")).toHaveTextContent("any day");
+    fireEvent.change(screen.getByLabelText("From"), { target: { value: "2026-12-20" } });
+    expect(day("From")).not.toHaveTextContent("any day");
+    expect(day("to")).toHaveTextContent("any day");
+    // The words are drawn over a field whose own are not (`find.css`), and
+    // change nothing of what is asked.
+    expect(day("to")).toHaveClass("rl-anyday");
+    expect(day("From")).not.toHaveClass("rl-anyday");
+    await waitFor(() => expect(asked.at(-1)!.question).toMatchObject({ from: expect.any(Number), before: null }));
+  });
+
   it("asks nothing when the window tools type, press or pick, and puts back what stood there", async () => {
     draw();
     await search("zebra");

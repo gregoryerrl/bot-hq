@@ -139,7 +139,17 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
   const day = (label: string, name: "from" | "until") => (
     <label>
       {label}{" "}
-      <input type="date" value={filters[name]} onChange={(e) => filter(e.nativeEvent, { [name]: e.target.value })} />
+      {/* The window's engine draws today's date in an empty field, as if only
+          today were searched. The field shows its own while the user is in it. */}
+      <span className={filters[name] ? undefined : "rl-anyday"}>
+        {!filters[name] && <i aria-hidden="true">any day</i>}
+        <input
+          type="date"
+          aria-label={label}
+          value={filters[name]}
+          onChange={(e) => filter(e.nativeEvent, { [name]: e.target.value })}
+        />
+      </span>
     </label>
   );
 

@@ -32,6 +32,10 @@
 .relay .rl-findfilters { background: var(--surf); color: var(--mute); font-size: 12px; }
 .relay .rl-findfilters select,
 .relay .rl-findfilters input { max-width: 180px; padding: 3px 6px; border: 1px solid var(--line2); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 12px; }
+.relay .rl-anyday { position: relative; }
+.relay .rl-anyday i { position: absolute; left: 7px; top: 50%; transform: translateY(-50%); font-style: normal; white-space: nowrap; pointer-events: none; }
+.relay .rl-anyday:focus-within i { display: none; }
+.relay .rl-anyday input:not(:focus) { color: var(--clear); }
 .relay .rl-findfilters button { max-width: 260px; white-space: normal; overflow-wrap: anywhere; }
 .relay .rl-findcount { margin-left: auto; font-variant-numeric: tabular-nums; }
 .relay .rl-findline { margin: 0; padding: 7px 16px; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--warn); }
