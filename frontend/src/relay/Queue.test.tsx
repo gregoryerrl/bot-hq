@@ -650,6 +650,11 @@ describe("the queue's reads", () => {
     const run = within(await screen.findByRole("article", { name: "Run: git push origin feature" }));
     expect(run.getByRole("link", { name: "fix the parser #7" })).toHaveAttribute("href", "/relay/sessions/s-1");
     expect(run.getByText("Answered: Approve — the Driver “fix the parser #7”")).toBeInTheDocument();
+    // Opened, it says all that was asked, the command with it.
+    expect(run.queryByText("git push origin feature")).toBeNull();
+    fireEvent.click(run.getByRole("button", { name: "Run: git push origin feature", expanded: false }));
+    expect(run.getByText("git push origin feature").tagName).toBe("PRE");
+    expect(run.getByRole("button", { expanded: true })).toHaveTextContent(/^Run gated command/);
     // A withdrawn row keeps no time of its own: when it was asked is said as that.
     const gone = within(screen.getByRole("article", { name: "Which key?" }));
     expect(gone.getByText(/^Question ·/)).toHaveTextContent(/· asked \S/);

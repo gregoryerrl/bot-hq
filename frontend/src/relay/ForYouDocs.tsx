@@ -80,7 +80,8 @@ export function DocRows({
                 onClick={once(() => setOpenId(d.id === openId ? null : d.id))}
               >
                 <span className="rl-atitle">{d.slug}</span>
-                <span className="rl-preview">{docPreview(d.first_line)}</span>
+                {/* Open, its first line stands under it. */}
+                {d.id !== openId && <span className="rl-preview">{docPreview(d.first_line)}</span>}
                 <small>
                   {d.title} · <When at={d.updated_at} />
                 </small>

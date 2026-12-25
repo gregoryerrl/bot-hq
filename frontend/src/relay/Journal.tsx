@@ -198,9 +198,15 @@ function Row({ event: e, words, titleOf }: { event: ControlEventView; words: Row
       <b className="rl-evkind" title={e.ref_id ? `${e.kind} · ${e.ref_id}` : e.kind}>
         {words.what}
       </b>
-      {target.to ? <Link to={target.to}>{target.text}</Link> : <span className="rl-evsrc">{target.text}</span>}
+      {target.to ? (
+        <Link to={target.to} title={target.text}>
+          {target.text}
+        </Link>
+      ) : (
+        <span className="rl-evsrc">{target.text}</span>
+      )}
       {e.source_session ? (
-        <span className="rl-evagent">
+        <span className="rl-evagent" title={titleOf(e.source_session)}>
           {/* A limit's row stands under its account and names the Driver it stopped. */}
           {e.kind === "provider_limit" ? "" : "by "}the Driver “{titleOf(e.source_session) ?? e.source_session}”
         </span>

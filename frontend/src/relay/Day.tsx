@@ -3,7 +3,8 @@ import { Link, useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { LastUserActivityView, SessionInfo } from "../lib/bindings";
 import { formatShort } from "../lib/time";
-import { cardRow, type Card } from "./cards";
+import { CardRow } from "./CardRow";
+import type { Card } from "./cards";
 import { DocRows } from "./ForYouDocs";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
 import { RELAY_BASE } from "./shellSetting";
@@ -202,21 +203,12 @@ function DriverCards({
   titleOf: (id: string) => string | undefined;
 }) {
   const navigate = useNavigate();
-  return cards.map((card) => {
-    const { what, line } = cardRow(card);
-    return (
-      <button
-        key={card.choice_id}
-        type="button"
-        className="rl-rcard rl-opens"
-        onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(card.choice_id)}`)}
-      >
-        <small>
-          {what}
-          {card.session_id !== own && ` · ${titleOf(card.session_id) ?? card.session_id}`}
-        </small>
-        {line}
-      </button>
-    );
-  });
+  return cards.map((card) => (
+    <CardRow
+      key={card.choice_id}
+      card={card}
+      of={card.session_id === own ? undefined : (titleOf(card.session_id) ?? card.session_id)}
+      onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(card.choice_id)}`)}
+    />
+  ));
 }

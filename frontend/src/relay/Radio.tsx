@@ -16,7 +16,7 @@ import { CriticalStrip } from "./CriticalStrip";
 import type { CriticalStep } from "./critical";
 import { StationDocs } from "./ForYouDocs";
 import { MessageBox } from "./MessageBox";
-import { MOVE_LABEL, refLabel, type Member, type Move, type WorkItem } from "./model";
+import { MOVE_LABEL, type Member, type Move, type WorkItem } from "./model";
 import { Icon, Sprite } from "./Pixels";
 import { once } from "./once";
 import { CardAfter, QueueCard } from "./QueueCard";
@@ -77,7 +77,7 @@ export function Radio() {
   const [wanted, setWanted] = useState<string | number | null>(null);
   const [gone, setGone] = useState<"card" | "document" | null>(null);
   // An open card has the radio's height: the stations are put away until it is
-  // closed or they are asked for.
+  // closed, the last one here is answered, or they are asked for.
   const [spread, setSpread] = useState(false);
   // The card the user picked a moment ago: opened, it takes the focus, once.
   const picked = useRef<string | null>(null);
@@ -95,7 +95,8 @@ export function Radio() {
     // What a link asked for before does not take the radio back.
     setWanted(null);
   };
-  const folded = pane === "cards" && !!cardId && !!place && tuned === place.sessionId && !spread;
+  const folded =
+    pane === "cards" && !!cardId && !!place && tuned === place.sessionId && place.yours.cards.length > 0 && !spread;
   const failed =
     state.state === "failed"
       ? `No answer from ${state.what.join(", ")}: the stations are ${stood ? "shown as they last stood" : "not shown"}.`
@@ -383,8 +384,8 @@ function Tuned({
             <DriverRecord station={station} now={now} />
           ) : (
             <p className="rl-note">
-              Here stands what no Driver directed yet, or one whose session is closed or lost control, while its project has no Driver
-              open.
+              {place.line}. Here stands what no Driver directed yet, or one whose session is closed or lost control, while its project
+              has no Driver open.
             </p>
           )}
           <Moves
@@ -592,7 +593,6 @@ function Moves({
           {rowsOf(m).map((i) => (
             <button key={i.key} type="button" className="rl-rcard" onClick={() => open(i)}>
               {elsewhere(i.project)}
-              {i.ref && <b>{refLabel(i.ref)} </b>}
               {i.title}
               <span className={m === "watching" ? "rl-live" : undefined}>{i.reason}</span>
             </button>

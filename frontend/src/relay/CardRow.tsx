@@ -1,8 +1,9 @@
 import { cardRow, type Card } from "./cards";
 import { once } from "./once";
 
-/** One open card on one line; a double click opens it and no more. */
-export function CardRow({ card, expanded, onClick }: { card: Card; expanded?: boolean; onClick: () => void }) {
+/** One open card as a row of four lines at most; a double click opens it and no
+ *  more. `of`: whose it is, where that is not plain. */
+export function CardRow({ card, of, expanded, onClick }: { card: Card; of?: string; expanded?: boolean; onClick: () => void }) {
   const { what, line } = cardRow(card);
   return (
     <button
@@ -11,9 +12,12 @@ export function CardRow({ card, expanded, onClick }: { card: Card; expanded?: bo
       aria-expanded={expanded}
       onClick={once(onClick)}
     >
-      <small>{what}</small>
-      {/* Its card stands whole under an open row. */}
-      <strong className={expanded ? "rl-clamp2" : undefined}>{line}</strong>
+      <small>
+        {what}
+        {of && ` · ${of}`}
+      </small>
+      {/* Its card stands whole under an open row, and where a closed one leads. */}
+      <strong className={expanded ? "rl-clamp2" : "rl-clamp4"}>{line}</strong>
     </button>
   );
 }

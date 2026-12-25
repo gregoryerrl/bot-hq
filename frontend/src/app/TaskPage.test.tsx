@@ -900,7 +900,7 @@ describe("TaskPage — messages", () => {
     const session = within(await screen.findByRole("region", { name: "The task's session" }));
     const live = session.getByTestId("requested-1");
     expect(live.textContent).toContain("Requested at start: model opus · effort high");
-    expect(session.getByText(/Requested at start: what its start asked Claude Code for\. Reported by its session: what the session's own record says its newest answered reply ran on, and when\./)).toBeTruthy();
+    expect(session.getByText(/Requested at start: what its start asked for\. Reported by its session: what the session's own record says its newest answered reply ran on, and when\./)).toBeTruthy();
     expect(session.getByTestId("requested-7").textContent).toContain("Requested at start: model none requested · effort low");
     expect(session.getByTestId("requested-6").textContent).toContain("Requested at start: model not recorded · effort not recorded");
     expect(session.getByTestId("earlier-6").textContent).toContain("bothq-pilot-1-0006");

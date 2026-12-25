@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: small things put right.** A card's row stops at four lines, so a long question does not push the next card out of view. In the Queue, "Answered" opens a card's question and command whole, and the open list says how many options a question has. The stations come back once the last card at one is answered. "No Driver" says whole which projects' tasks no Driver directs. A long session title no longer takes a line for itself in the journal and in "Answered". An open document's row does not repeat its first line, and "its session's page" under it looks like the link it is. The bottom line says "stopped" where it said "halted" for a Driver at rest. A Codex task is no longer explained as a Claude Code one.
+
 **What a wrapped line of code goes on with is indented,** in documents, chats and a card's command, so that one long command does not look like two. Nothing scrolls sideways.
 
 **A card reads as it was written.** What an agent names between backticks in a question is drawn as code in Relay. A Driver's read on a card begins "Driver's read" in both interfaces and names the Driver's session after it: under the session's own title it looked like one more line of the card.

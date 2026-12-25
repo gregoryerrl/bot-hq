@@ -990,7 +990,7 @@ export function roomStopWords(stop: RoomStopView): { what: string; state: Worded
 /** Said beside a run's requested and reported model and effort: what each of the two is. Neither is
  *  said to be in effect, and nothing compares them. */
 export const REQUESTED_NOTE =
-  "Requested at start: what its start asked Claude Code for. Reported by its session: what the session's own record says its newest answered reply ran on, and when. A requested alias is not the id the record shows, so the two can differ in words alone.";
+  "Requested at start: what its start asked for. Reported by its session: what the session's own record says its newest answered reply ran on, and when. A requested alias is not the id the record shows, so the two can differ in words alone.";
 
 /**
  * The Claude model and effort a run's start requested, in words, each as it was saved. A field

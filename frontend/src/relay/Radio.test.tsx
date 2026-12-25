@@ -797,6 +797,12 @@ describe("the Driver radio", () => {
     expect(stationsShown()).toBe(1);
     fireEvent.click(within(radio().getByRole("region", { name: "Driver of alpha" })).getByRole("button", { pressed: true }), { detail: 2 });
     expect(radio().getByRole("tab", { name: "Cards 2" })).toHaveAttribute("aria-selected", "true");
+    // With no card left there is nothing to make room for.
+    fireEvent.click(other, { detail: 1 });
+    expect(stationsShown()).toBe(0);
+    pending = [];
+    act(() => fire("session:choice_resolved", { session_id: "s-1" }));
+    await waitFor(() => expect(stationsShown()).toBe(1));
   });
 
   it("takes no answer by the mouse from a card that has just opened, until the mouse has moved", async () => {
@@ -965,6 +971,8 @@ describe("the Driver radio", () => {
     const none = within(await radio().findByRole("region", { name: "No Driver" }));
     expect(none.getByText("1 open card · No Driver session open for beta")).toBeInTheDocument();
     fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
+    // Its line, cut in the entry, stands whole here, with what the entry is.
+    expect(radio().getByText(/^1 open card · No Driver session open for beta\. Here stands what no Driver directed yet/)).toBeInTheDocument();
     expect(radio().getAllByRole("tab").map((t) => t.textContent)).toEqual(["Standing", "Cards 1", "Control"]);
     fireEvent.click(await radio().findByRole("button", { name: /Which colour\?/ }));
     fireEvent.click(within(await radio().findByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ }));

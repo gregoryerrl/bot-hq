@@ -4,7 +4,19 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
-import { KIND_LABEL, cardKind, cardLine, decidedBy, ledger, ledgerWords, queueOrder, type Outcome } from "./cards";
+import {
+  KIND_LABEL,
+  cardKind,
+  cardLine,
+  cardRow,
+  decidedBy,
+  gateQuestion,
+  ledger,
+  ledgerWords,
+  queueOrder,
+  type Outcome,
+} from "./cards";
+import { InlineCode } from "./InlineCode";
 import { CardAfter, QueueCard } from "./QueueCard";
 import { relaySessionPath } from "./shellSetting";
 import { FileViewerDialog } from "../components/FileViewerDialog";
@@ -82,34 +94,47 @@ function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: 
           The newest {rows.length} of {chosen.length}.
         </p>
       )}
-      {rows.map((r) => {
-        const { what, who } = ledgerWords(r, titleOf);
-        const line = cardLine(r);
-        // A row withdrawn or replaced can carry no time of its own.
-        const at = r.answered_at ?? r.asked_at;
-        return (
-          <article key={r.choice_id} className="rl-receipt" aria-label={line}>
-            <strong className="rl-clamp2" title={r.command_text ?? line}>
-              {line}
-            </strong>
-            {r.command_text && !line.startsWith("Run: ") && <code title={r.command_text}>{r.command_text}</code>}
-            <small>
-              {KIND_LABEL[cardKind(r)]} · <Link to={relaySessionPath(r.session_id)}>{titleOf(r.session_id)}</Link> ·{" "}
-              {r.answered_at ? "" : "asked "}
-              <When at={at} />
-            </small>
-            <span>
-              {what} — {who}
-            </span>
-          </article>
-        );
-      })}
+      {rows.map((r) => (
+        <Receipt key={r.choice_id} row={r} titleOf={titleOf} />
+      ))}
       {older > 0 && (
         <button type="button" className="rl-soft" onClick={() => setDrawn(rows.length + LEDGER_STEP)}>
           Older · {older} more
         </button>
       )}
     </div>
+  );
+}
+
+/** One settled card: what was asked, on two lines until it is opened, then
+ *  whole with its command; and what became of it. */
+function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: string) => string }) {
+  const [open, setOpen] = useState(false);
+  const { what, who } = ledgerWords(r, titleOf);
+  const line = cardLine(r);
+  return (
+    <article className="rl-receipt" aria-label={line}>
+      <button type="button" className="rl-asked" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <strong className={open ? undefined : "rl-clamp2"}>{open ? <InlineCode text={gateQuestion(r)} /> : line}</strong>
+      </button>
+      {r.command_text &&
+        (open ? (
+          <pre className="rl-cmd">{r.command_text}</pre>
+        ) : (
+          !line.startsWith("Run: ") && <code title={r.command_text}>{r.command_text}</code>
+        ))}
+      <small>
+        {/* A row withdrawn or replaced can carry no time of its own. */}
+        {KIND_LABEL[cardKind(r)]} · {r.answered_at ? "" : "asked "}
+        <When at={r.answered_at ?? r.asked_at} /> ·{" "}
+        <Link to={relaySessionPath(r.session_id)} title={titleOf(r.session_id)}>
+          {titleOf(r.session_id)}
+        </Link>
+      </small>
+      <span>
+        {what} — {who}
+      </span>
+    </article>
   );
 }
 
@@ -210,7 +235,7 @@ export function Queue() {
                 onClick={() => select(c.choice_id)}
               >
                 <small>
-                  {KIND_LABEL[cardKind(c)]} · <When at={c.asked_at} age />
+                  {cardRow(c).what} · <When at={c.asked_at} age />
                 </small>
                 <strong title={cardLine(c)}>{cardLine(c)}</strong>
                 <small>{titleOf(c.session_id)}</small>
