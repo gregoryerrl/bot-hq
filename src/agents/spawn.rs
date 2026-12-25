@@ -2353,7 +2353,11 @@ fn pre_compact_hook(exe: &std::path::Path, cfg: &SpawnConfig) -> serde_json::Val
 /// How long claude-code waits for the `PreCompact` hook, in seconds.
 pub const PRE_COMPACT_HOOK_TIMEOUT_SECS: u64 = 10;
 
-/// The read-only posture's `PreToolUse` entry: before each Bash call,
+/// The tools of claude-code that run a shell command, by the list 2.1.354
+/// gives. No check of a command sees a later tool until it stands here.
+const SHELL_TOOLS: &str = "Bash|Monitor";
+
+/// The read-only posture's `PreToolUse` entry: before each shell command,
 /// claude-code runs this binary's `policy-check shell-lint`, which refuses
 /// the zsh `"$var:x"` trap (exit 2, the corrected command on stderr) and
 /// otherwise exits 0 printing nothing (`policy::hooks::run_shell_lint`). An
@@ -2371,7 +2375,7 @@ fn shell_lint_hook(exe: &std::path::Path, cfg: &SpawnConfig, judges_gh: bool) ->
         if judges_gh { " --gh-reads" } else { "" },
     );
     serde_json::json!([{
-        "matcher": "Bash",
+        "matcher": SHELL_TOOLS,
         "hooks": [{ "type": "command", "command": command }],
     }])
 }
@@ -2381,11 +2385,11 @@ fn shell_lint_hook(exe: &std::path::Path, cfg: &SpawnConfig, judges_gh: bool) ->
 /// `gh` command, `git stash` and `git apply` but the reads that
 /// `policy::read_only_rules::opened_denial` lets pass. It fails closed: `||
 /// exit 2` turns a missing or crashed program into a refusal, `onFailure` does
-/// so for one that stalls. The Monitor tool runs shell commands too.
+/// so for one that stalls.
 fn read_only_gate_hook(exe: &std::path::Path) -> serde_json::Value {
     let command = format!("\"{}\" policy-check read-only-gate || exit 2", exe.display());
     serde_json::json!({
-        "matcher": "Bash|Monitor",
+        "matcher": SHELL_TOOLS,
         "hooks": [{
             "type": "command",
             "command": command,
@@ -2763,8 +2767,8 @@ fn build_command(cfg: &SpawnConfig) -> Command {
         // Mechanical backstop for a role that may edit. It runs in bypass mode,
         // where permission prompts are skipped. Bare-name native delegation
         // removal above does not enforce shell policy, so inject a
-        // PreToolUse Bash hook that calls back into THIS binary's `policy-check
-        // tool-gate` to match each Bash command against the GLOBAL Tool Gate
+        // PreToolUse hook that calls back into THIS binary's `policy-check
+        // tool-gate` to match each shell command against the GLOBAL Tool Gate
         // keyword config BEFORE it executes: a `gate` keyword blocks the direct
         // call (exit 2) and routes the agent to the `action_gate` MCP tool,
         // which surfaces Approve/Reject and runs the command on approval; an
@@ -2790,7 +2794,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                     "hooks": {
                         "PreToolUse": [
                             {
-                                "matcher": "Bash",
+                                "matcher": SHELL_TOOLS,
                                 "hooks": [{ "type": "command", "command": hook_cmd }],
                             },
                             handoff_due_hook(&exe, cfg),
@@ -4968,8 +4972,8 @@ mod tests {
             "hook must be bound to the session's project: {settings}"
         );
         assert!(
-            settings.contains("\"matcher\":\"Bash\""),
-            "hook must match the Bash tool: {settings}"
+            settings.contains("\"matcher\":\"Bash|Monitor\""),
+            "hook must match every tool that runs a shell command: {settings}"
         );
     }
 
@@ -4994,7 +4998,7 @@ mod tests {
         let s = settings_arg_of(&eyes_cfg()).expect("--settings");
         let entries = s["hooks"]["PreToolUse"].as_array().expect("a PreToolUse list").clone();
         assert_eq!(entries.len(), 2, "{s}");
-        assert_eq!(entries[0]["matcher"], serde_json::json!("Bash"), "{s}");
+        assert_eq!(entries[0]["matcher"], serde_json::json!("Bash|Monitor"), "{s}");
         let command = entries[0]["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains("policy-check shell-lint"), "{command}");
         assert!(command.contains(&format!("--session \"{}\"", eyes_cfg().session_id)), "{command}");
@@ -5063,7 +5067,7 @@ mod tests {
             let hook = &due[0]["hooks"][0];
             assert!(hook["command"].as_str().unwrap().contains(&format!("--session \"{}\"", c.session_id)), "{who}: {s}");
             assert_eq!(hook["timeout"], serde_json::json!(HANDOFF_DUE_HOOK_TIMEOUT_SECS), "{who}: {s}");
-            // The permission-deciding entry is a different one, still Bash-matched.
+            // The permission-deciding entry is a different one, matched by tool.
             let gate_or_lint: Vec<&serde_json::Value> = entries
                 .iter()
                 .filter(|e| {
@@ -5072,7 +5076,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(gate_or_lint.len(), 1, "{who}: {s}");
-            assert_eq!(gate_or_lint[0]["matcher"], serde_json::json!("Bash"), "{who}: {s}");
+            assert_eq!(gate_or_lint[0]["matcher"], serde_json::json!("Bash|Monitor"), "{who}: {s}");
             assert!(!gate_or_lint[0].to_string().contains("handoff-due"), "{who}: separate entries: {s}");
         }
     }

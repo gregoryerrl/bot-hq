@@ -2663,8 +2663,7 @@ three stays refused, and so does every form the check does not know.
   command through only when it names it from its beginning in whole words (`gh`,
   `gh pr`, `gh pr comment`); a line with several is held for the first that no
   keyword names. Not seen: a `gh` inside a script file or an interpreter's text,
-  a program that gh itself starts (a pager, an extension), and a Monitor call of
-  an editing role.
+  and a program that gh itself starts (a pager, an extension).
 - **Pushes past the hook** (`policy/push_check.rs`; same date). The push gate is
   a git hook, and a repository inside the session's folder has none of bot-hq's.
   Before a line with a push runs, git is asked which hooks each push in it uses
@@ -2686,9 +2685,14 @@ three stays refused, and so does every form the check does not know.
   interpreter's text, one whose word `push` the shell computes, one that
   `--recurse-submodules` makes, a forced push that a repository's own
   configuration or a `GIT_CONFIG_*` makes, a hooks folder that an earlier command
-  of the line moves, `git send-pack`, and a Monitor call. The Claude hook lets a
+  of the line moves, and `git send-pack`. The Claude hook lets a
   call go on when it stalls; the Codex hook does not.
-- **Tripwire:** the PreToolUse Bash hook (`policy-check tool-gate`, injected
+- **Bash and Monitor** are the tools of Claude Code that run a shell command, by
+  the list 2.1.354 gives (`spawn::SHELL_TOOLS`); the hooks of both postures look
+  at both. A later tool of that kind is not seen until it is added there. A held
+  Monitor call is parked like any other, and approved it runs once as an ordinary
+  command within the usual bound: its lines start no turns, and the refusal says so.
+- **Tripwire:** the PreToolUse hook (`policy-check tool-gate`, injected
   at spawn via `--settings` into every participant whose role holds
   `edit_files` — `src/policy/hooks.rs`
   `run_tool_gate`) blocks a `gate`-matched command with **exit 2** and parks it

@@ -1956,8 +1956,8 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
     if std::io::stdin().read_to_string(&mut buf).is_err() {
         return Ok(0); // fail-open: couldn't read the payload
     }
-    let Some(command) = parse_pretool_bash_command(&buf) else {
-        return Ok(0); // not a Bash tool call (or empty command) → allow
+    let Some(ShellCall { command, monitor }) = pretool_shell_call(&buf) else {
+        return Ok(0); // no shell call (or an empty command) → allow
     };
     if let Some(session) = session_id {
         note_push_line(data_dir, session, &hook_agent(), &command);
@@ -2004,7 +2004,8 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
             _ => None,
         };
         let (code, message) = auto_review_exit(&command, prepared.as_ref());
-        if let Some(message) = message { eprintln!("{message}"); }
+        let waits = matches!(prepared, Some(AutoHookDecision::Deferred { .. }));
+        if let Some(message) = message { eprintln!("{}", waiting_text(message, monitor && waits)); }
         return Ok(code);
     }
     // Auto-park (issues.md #29): when the command is gated AND we know the
@@ -2037,7 +2038,8 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
     if let Some(m) = message {
         // Exit 2 = claude-code "blocking error": stops the tool call and feeds
         // stderr to the agent. The ONLY block form honored under bypass.
-        eprintln!("{m}");
+        let waits = parked.as_ref().is_some_and(|gate| gate.paused.is_none());
+        eprintln!("{}", waiting_text(m, monitor && waits));
     }
     Ok(code)
 }
@@ -2415,7 +2417,7 @@ fn run_shell_lint(data_dir: &Path, session_id: Option<&str>, gh_reads: bool) -> 
     if std::io::stdin().read_to_string(&mut buf).is_err() {
         return Ok(0);
     }
-    let Some(command) = parse_pretool_bash_command(&buf) else {
+    let Some(command) = parse_pretool_command(&buf) else {
         return Ok(0);
     };
     if let Some(refusal) = shell_trap_refusal(&command) {
@@ -2860,8 +2862,6 @@ fn classify_park_response(status: reqwest::StatusCode, body: &str) -> Option<Par
     })
 }
 
-/// Extract the Bash command from a claude-code PreToolUse payload. None for
-/// non-Bash tools or a missing/empty command.
 /// The private-path refusal for a Bash PreToolUse payload `json` whose
 /// command is `command`: the current folder from the payload's `cwd`, the
 /// folder the participant was started in from Claude Code's
@@ -2887,7 +2887,7 @@ fn run_private_path(data_dir: &Path) -> i32 {
     if std::io::stdin().read_to_string(&mut buf).is_err() {
         return 0;
     }
-    let Some(command) = parse_pretool_bash_command(&buf) else { return 0 };
+    let Some(command) = parse_pretool_command(&buf) else { return 0 };
     match private_path_refusal_for(&buf, &command, data_dir, true) {
         Some(refusal) => {
             eprintln!("{refusal}");
@@ -2897,17 +2897,42 @@ fn run_private_path(data_dir: &Path) -> i32 {
     }
 }
 
-fn parse_pretool_bash_command(json: &str) -> Option<String> {
+/// A shell command that claude-code is about to run.
+struct ShellCall {
+    command: String,
+    /// The Monitor tool runs it: in the background, a turn per line it prints.
+    monitor: bool,
+}
+
+/// The shell call of a claude-code PreToolUse payload. `None` for a tool that
+/// runs no shell (a Monitor call that watches a socket is one) and for a
+/// missing or empty command.
+fn pretool_shell_call(json: &str) -> Option<ShellCall> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    if v.get("tool_name").and_then(|t| t.as_str()) != Some("Bash") {
-        return None;
+    let monitor = match v.get("tool_name")?.as_str()? {
+        "Bash" => false,
+        "Monitor" => true,
+        _ => return None,
+    };
+    let command = v.get("tool_input")?.get("command")?.as_str()?.trim();
+    (!command.is_empty()).then(|| ShellCall { command: command.to_string(), monitor })
+}
+
+fn parse_pretool_command(json: &str) -> Option<String> {
+    pretool_shell_call(json).map(|call| call.command)
+}
+
+/// `message` for a call that waits, with what becomes of a Monitor call: its
+/// lines would have started turns, and bot-hq's own run starts none.
+fn waiting_text(message: String, monitor: bool) -> String {
+    if !monitor {
+        return message;
     }
-    let cmd = v.get("tool_input")?.get("command")?.as_str()?.trim();
-    if cmd.is_empty() {
-        None
-    } else {
-        Some(cmd.to_string())
-    }
+    let bound = crate::policy::tool_gate::DEFAULT_TIMEOUT.as_secs();
+    format!(
+        "{message}\nThis was a Monitor call. When it may run, bot-hq runs it once as an ordinary command, for at most \
+         {bound} s, and returns its output at the end."
+    )
 }
 
 /// Install bot-hq hooks into `<working_repo>/.git/hooks/`. Idempotent.
@@ -4960,32 +4985,42 @@ mod tests {
     fn pretool_parses_bash_command() {
         let j = r#"{"tool_name":"Bash","tool_input":{"command":"gh issue comment 41 --body x"}}"#;
         assert_eq!(
-            parse_pretool_bash_command(j).as_deref(),
+            parse_pretool_command(j).as_deref(),
             Some("gh issue comment 41 --body x")
         );
     }
 
     #[test]
-    fn pretool_ignores_non_bash_tools() {
+    fn a_monitor_call_is_a_shell_call_and_one_that_waits_is_told_how_it_runs() {
+        let call = pretool_shell_call(r#"{"tool_name":"Monitor","tool_input":{"command":"tail -f x","description":"d"}}"#).unwrap();
+        assert_eq!((call.command.as_str(), call.monitor), ("tail -f x", true));
+        assert!(pretool_shell_call(r#"{"tool_name":"Monitor","tool_input":{"ws":{"url":"wss://example.test"}}}"#).is_none());
+        assert!(!pretool_shell_call(r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#).unwrap().monitor);
+        assert_eq!(waiting_text("PARKED".into(), false), "PARKED");
+        assert!(waiting_text("PARKED".into(), true).ends_with("once as an ordinary command, for at most 120 s, and returns its output at the end."));
+    }
+
+    #[test]
+    fn pretool_ignores_tools_that_run_no_shell() {
         let j = r#"{"tool_name":"Write","tool_input":{"file_path":"/x","content":"y"}}"#;
-        assert_eq!(parse_pretool_bash_command(j), None);
+        assert_eq!(parse_pretool_command(j), None);
     }
 
     #[test]
     fn pretool_ignores_empty_or_missing_command() {
         assert_eq!(
-            parse_pretool_bash_command(r#"{"tool_name":"Bash","tool_input":{"command":"   "}}"#),
+            parse_pretool_command(r#"{"tool_name":"Bash","tool_input":{"command":"   "}}"#),
             None
         );
         assert_eq!(
-            parse_pretool_bash_command(r#"{"tool_name":"Bash","tool_input":{}}"#),
+            parse_pretool_command(r#"{"tool_name":"Bash","tool_input":{}}"#),
             None
         );
     }
 
     #[test]
     fn pretool_malformed_json_is_none() {
-        assert_eq!(parse_pretool_bash_command("not json at all"), None);
+        assert_eq!(parse_pretool_command("not json at all"), None);
     }
 
     #[test]

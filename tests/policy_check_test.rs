@@ -35,7 +35,11 @@ fn hook_with(
     if let Some(folder) = folder {
         payload["cwd"] = folder.to_str().unwrap().into();
     }
-    let payload = payload.to_string();
+    hook_on(data, sub, flags, shell, &payload.to_string())
+}
+
+/// [`hook_with`] on a payload as it stands.
+fn hook_on(data: &std::path::Path, sub: &str, flags: &[&str], shell: &str, payload: &str) -> (i32, String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_bot-hq"))
         .args(["policy-check", sub, "--data-dir", data.to_str().unwrap()])
         .args(flags)
@@ -150,6 +154,40 @@ fn a_missing_program_refuses_behind_the_read_only_gate() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(2));
+}
+
+/// A Monitor call runs a shell command too: both postures' hooks judge it as
+/// they judge Bash. One that watches a socket has no command.
+#[test]
+fn a_monitor_call_meets_the_checks_of_a_bash_call() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(data.path().join("config")).unwrap();
+    std::fs::write(data.path().join("config/general-policy.yaml"), "production_reads:\n  - gcloud logging read\n").unwrap();
+    std::fs::write(data.path().join("config/tool-gate.json"), r#"[{"keyword":"deploy-fixture","mode":"gate"}]"#).unwrap();
+    let run = |sub: &str, input: serde_json::Value| {
+        let payload = serde_json::json!({"tool_name": "Monitor", "tool_input": input}).to_string();
+        hook_on(data.path(), sub, &[], "/bin/bash", &payload)
+    };
+    for (sub, command, says) in [
+        ("tool-gate", "gh workflow run x.yml", "`gh workflow run` is not one of the plain reads"),
+        ("tool-gate", "while true; do deploy-fixture x; sleep 5; done", "action_gate"),
+        ("tool-gate", "gcloud logging read x", "A LISTED production read"),
+        ("tool-gate", "grep = .env", "private file (`.env`)"),
+        ("shell-lint", "gcloud logging read x", "Use your `read_gate` tool"),
+        ("shell-lint", "grep = .env", "private file (`.env`)"),
+    ] {
+        let (code, out, err) = run(sub, serde_json::json!({"command": command, "description": "d"}));
+        assert_eq!((code, out.as_str()), (2, ""), "{sub}: {command}: {err}");
+        assert!(err.contains(says) && !err.contains("This was a Monitor call"), "{sub}: {command}: {err}");
+    }
+    for sub in ["tool-gate", "shell-lint"] {
+        for input in [
+            serde_json::json!({"command": "while true; do gh run view 5; sleep 30; done"}),
+            serde_json::json!({"ws": {"url": "wss://example.test"}}),
+        ] {
+            assert_eq!(run(sub, input.clone()), (0, String::new(), String::new()), "{sub}: {input}");
+        }
+    }
 }
 
 /// The private-path check (#217, option B): the executor's, the reviewer's
