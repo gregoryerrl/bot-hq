@@ -164,6 +164,8 @@ pub struct FoundText {
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FindState {
+    /// The app has just started and has not opened the index yet.
+    Starting,
     /// Every message up to `done` is in, of `last`: numbers of messages, which
     /// say how far it is and count nothing.
     Building { done: i64, last: i64 },
@@ -368,6 +370,7 @@ pub async fn read_found(
 #[specta::specta]
 pub fn find_state(index: tauri::State<'_, Arc<RecordIndex>>) -> FindState {
     match index.state() {
+        State::Starting => FindState::Starting,
         State::Building { done, last } => FindState::Building { done, last },
         State::Complete => FindState::Complete,
         State::Failed { step, code } => FindState::Failed { step: step.to_string(), code },

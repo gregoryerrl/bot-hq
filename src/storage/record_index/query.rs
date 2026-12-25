@@ -356,7 +356,9 @@ impl RecordIndex {
             let snippet = snippet(&source.text[own..], &marks);
             Hit { row: source.row, session: source.session, at: source.at, who: source.who, place: source.place, snippet }
         };
-        Ok((sources.into_iter().zip(marks).map(hit).collect(), read))
+        // A row in which nothing matches is another one under a number of an
+        // earlier answer: the index was made again meanwhile.
+        Ok((sources.into_iter().zip(marks).filter(|(_, marks)| !marks.is_empty()).map(hit).collect(), read))
     }
 
     /// One hit whole; for a document its part, or all of it. None when its
@@ -618,7 +620,7 @@ fn in_utf16(text: &str, ranges: &[Range<usize>]) -> Vec<Mark> {
 fn snippet(text: &str, marks: &[Range<usize>]) -> Shown {
     let within = |from: usize| marks.iter().filter(|m| m.start >= from && m.end <= from + SNIPPET).count();
     // The first of the best, so the earliest stands.
-    let first = marks.iter().take(200).map(|m| m.start).rev().max_by_key(|m| within(*m)).unwrap_or(0);
+    let (first, end) = marks.iter().take(200).rev().max_by_key(|m| within(m.start)).map_or((0, 0), |m| (m.start, m.end));
     let floor = |mut at: usize| {
         while !text.is_char_boundary(at) {
             at -= 1;
@@ -633,12 +635,13 @@ fn snippet(text: &str, marks: &[Range<usize>]) -> Shown {
     }
     let mut to = floor((from + SNIPPET).min(text.len()));
     if to < text.len() {
-        to = text[from..to].rfind(char::is_whitespace).map_or(to, |n| from + n).max(floor(first));
+        // At a word's end, but never before the match's.
+        to = text[from..to].rfind(char::is_whitespace).map(|n| from + n).filter(|n| *n >= end).unwrap_or(to);
     }
     let mut out = String::new();
     let mut own = Vec::new();
     let mut open = None;
-    let inside: Vec<&Range<usize>> = marks.iter().filter(|m| m.start >= from && m.end <= to).collect();
+    let inside: Vec<Range<usize>> = marks.iter().filter(|m| m.start >= from && m.start < to).map(|m| m.start..m.end.min(to)).collect();
     if from > 0 {
         out.push('…');
     }
@@ -772,5 +775,16 @@ mod tests {
         // One long word without a space.
         let long = "x".repeat(2_000);
         assert!(snippet(&long, &[0..2_000]).text.len() <= SNIPPET + 6);
+        // The match is shown also where no white space follows it for long.
+        for path in ["/a-long-path".repeat(60), "é".repeat(400)] {
+            let text = format!("it stands before needle{path} and after");
+            let from = text.find("needle").unwrap();
+            let shown = snippet(&text, &[from..from + 6]);
+            assert_eq!(shown.marks, [Mark { from: 17, to: 23 }], "{shown:?}");
+            assert!(shown.text.len() <= SNIPPET + 6);
+        }
+        // A match longer than the sentence is marked as far as it is shown.
+        let shown = snippet(&long, &[0..2_000]);
+        assert!(shown.marks.len() == 1 && shown.marks[0].from == 0 && shown.marks[0].to > 100, "{shown:?}");
     }
 }

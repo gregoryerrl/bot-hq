@@ -21,6 +21,10 @@ const LOOK_EVERY: Duration = Duration::from_secs(2);
 /// A sweep over documents and cards waits this many times as long as the last
 /// one took: under 1 % of one core.
 const SWEEP_REST: u32 = 100;
+/// Between deleting the file and making it again. bot-hq waits for its own
+/// connections to close; one that failed while it was opened is closed by
+/// sqlx on a thread of its own, a moment later.
+const REMAKE_REST: Duration = Duration::from_secs(1);
 const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_LAST: Duration = Duration::from_secs(600);
 
@@ -82,6 +86,9 @@ pub struct Indexer {
     /// applied. Stored with the rows.
     message: i64,
     words: i64,
+    /// The row number the next document part gets, stored too: none is given
+    /// twice, for the window can still hold the numbers of an earlier answer.
+    next_part: i64,
     pub complete: bool,
     /// The messages that hold exactly what the user typed, by the record of
     /// his own words; how far that record is read; its first message.
@@ -101,7 +108,7 @@ pub struct Indexer {
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE mark (one INTEGER PRIMARY KEY CHECK (one = 1), derivation INTEGER NOT NULL, record_schema INTEGER NOT NULL, \
-     message INTEGER NOT NULL, message_print TEXT, words INTEGER NOT NULL, complete INTEGER NOT NULL)",
+     message INTEGER NOT NULL, message_print TEXT, words INTEGER NOT NULL, next_part INTEGER NOT NULL, complete INTEGER NOT NULL)",
     "CREATE TABLE sess (n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE)",
     "CREATE TABLE item (id INTEGER PRIMARY KEY, sess INTEGER NOT NULL, at INTEGER NOT NULL, who INTEGER NOT NULL, source INTEGER, part INTEGER NOT NULL)",
     "CREATE INDEX item_source ON item(source) WHERE source IS NOT NULL",
@@ -125,17 +132,62 @@ fn list(ids: &[i64]) -> String {
 impl Indexer {
     /// Open the record and the index, and make the index's tables if the file
     /// is new. A file of another version or another record is refused with
-    /// `remake`.
+    /// `remake`, both connections closed.
     pub async fn open(record: &Path, file: &Path, mask: Mask) -> Result<Self, Trouble> {
-        let mut record = read_options(record).connect().await.record("opening the record")?;
-        let mut index = index_options(file).create_if_missing(true).connect().await.index("opening the index")?;
+        let record = read_options(record).connect().await.record("opening the record")?;
+        let index = match index_options(file).create_if_missing(true).connect().await.index("opening the index") {
+            Ok(index) => index,
+            Err(trouble) => {
+                let _ = record.close().await;
+                return Err(trouble);
+            }
+        };
+        let mut indexer = Self {
+            record,
+            index,
+            mask,
+            message: 0,
+            words: 0,
+            next_part: FIRST_PART,
+            complete: false,
+            typed: HashSet::new(),
+            words_read: 0,
+            first_words: None,
+            late: Vec::new(),
+            directions: HashSet::new(),
+            directions_read: 0,
+            sessions: HashMap::new(),
+            documents: HashMap::new(),
+            cards: HashMap::new(),
+            counts: Counts::default(),
+        };
+        match indexer.take_up().await {
+            Ok(()) => Ok(indexer),
+            Err(trouble) => {
+                indexer.close().await;
+                Err(trouble)
+            }
+        }
+    }
+
+    /// Close both connections and wait for it. One that is only dropped is
+    /// closed later, and the last to close deletes the log's files by name:
+    /// by then they can be the next index's.
+    pub async fn close(self) {
+        let _ = self.index.close().await;
+        let _ = self.record.close().await;
+    }
+
+    /// Go on where the file stands, or begin it.
+    async fn take_up(&mut self) -> Result<(), Trouble> {
+        let (record, index) = (&mut self.record, &mut self.index);
         let record_schema: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations")
-            .fetch_one(&mut record)
+            .fetch_one(&mut *record)
             .await
             .record("reading the record's version")?;
         let step = "reading the index's mark";
-        let format: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut index).await.index(step)?;
-        let tables: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master").fetch_one(&mut index).await.index(step)?;
+        let format: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *index).await.index(step)?;
+        let tables: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master").fetch_one(&mut *index).await.index(step)?;
         if tables == 0 {
             let step = "making the index's tables";
             let mut tx = index.begin().await.index(step)?;
@@ -143,9 +195,10 @@ impl Indexer {
             for sql in SCHEMA.iter().copied().chain([words.as_str()]) {
                 sqlx::query(sql).execute(&mut *tx).await.index(step)?;
             }
-            sqlx::query("INSERT INTO mark VALUES (1, ?, ?, 0, NULL, 0, 0)")
+            sqlx::query("INSERT INTO mark VALUES (1, ?, ?, 0, NULL, 0, ?, 0)")
                 .bind(parts::DERIVATION)
                 .bind(record_schema)
+                .bind(FIRST_PART)
                 .execute(&mut *tx)
                 .await
                 .index(step)?;
@@ -154,8 +207,8 @@ impl Indexer {
         } else if format != FORMAT {
             return Err(Trouble::remake("the index is of another version"));
         }
-        let mark = sqlx::query("SELECT derivation, record_schema, message, message_print, words, complete FROM mark")
-            .fetch_optional(&mut index)
+        let mark = sqlx::query("SELECT derivation, record_schema, message, message_print, words, next_part, complete FROM mark")
+            .fetch_optional(&mut *index)
             .await
             .index(step)?
             .ok_or_else(|| Trouble::remake(step))?;
@@ -166,33 +219,23 @@ impl Indexer {
         }
         let message: i64 = mark.get("message");
         if message > 0 {
-            let there: Option<String> = sqlx::query_scalar(PRINT).bind(message).fetch_optional(&mut record).await.record("comparing the mark")?;
+            let there: Option<String> = sqlx::query_scalar(PRINT).bind(message).fetch_optional(&mut *record).await.record("comparing the mark")?;
             if there.as_deref().map(printed) != mark.get::<Option<String>, _>("message_print") {
                 return Err(Trouble::remake("the index is of another record"));
             }
         }
-        let sessions: Vec<(String, i64)> = sqlx::query_as("SELECT id, n FROM sess").fetch_all(&mut index).await.index(step)?;
+        let sessions: Vec<(String, i64)> = sqlx::query_as("SELECT id, n FROM sess").fetch_all(&mut *index).await.index(step)?;
         let documents: Vec<(i64, String, String, i64)> =
-            sqlx::query_as("SELECT id, slug, updated_at, bytes FROM doc").fetch_all(&mut index).await.index(step)?;
-        let cards: Vec<(i64, i64)> = sqlx::query_as("SELECT id, state FROM card").fetch_all(&mut index).await.index(step)?;
-        Ok(Self {
-            message,
-            words: mark.get("words"),
-            complete: mark.get::<i64, _>("complete") != 0,
-            record,
-            index,
-            mask,
-            typed: HashSet::new(),
-            words_read: 0,
-            first_words: None,
-            late: Vec::new(),
-            directions: HashSet::new(),
-            directions_read: 0,
-            sessions: sessions.into_iter().collect(),
-            documents: documents.into_iter().map(|(id, slug, updated_at, bytes)| (id, DocState { slug, updated_at, bytes })).collect(),
-            cards: cards.into_iter().collect(),
-            counts: Counts::default(),
-        })
+            sqlx::query_as("SELECT id, slug, updated_at, bytes FROM doc").fetch_all(&mut *index).await.index(step)?;
+        let cards: Vec<(i64, i64)> = sqlx::query_as("SELECT id, state FROM card").fetch_all(&mut *index).await.index(step)?;
+        self.message = message;
+        self.words = mark.get("words");
+        self.next_part = mark.get("next_part");
+        self.complete = mark.get::<i64, _>("complete") != 0;
+        self.sessions = sessions.into_iter().collect();
+        self.documents = documents.into_iter().map(|(id, slug, updated_at, bytes)| (id, DocState { slug, updated_at, bytes })).collect();
+        self.cards = cards.into_iter().collect();
+        Ok(())
     }
 
     /// How far the messages are, and the newest one there is.
@@ -408,8 +451,7 @@ impl Indexer {
             }
             sqlx::query("DELETE FROM doc WHERE id = ?").bind(id).execute(&mut *tx).await.index(step)?;
         }
-        let newest: Option<i64> = sqlx::query_scalar("SELECT MAX(id) FROM item WHERE id < ?").bind(FIRST_CARD).fetch_one(&mut *tx).await.index(step)?;
-        let mut next = newest.map_or(FIRST_PART, |n| (n + 1).max(FIRST_PART));
+        let mut next = self.next_part;
         let mut states = Vec::with_capacity(made.len());
         for (id, state, mut entries) in made {
             for entry in &mut entries {
@@ -430,7 +472,9 @@ impl Indexer {
             self.counts.text_bytes += entries.iter().map(|e| e.text.len() as u64).sum::<u64>();
             states.push((id, state));
         }
+        sqlx::query("UPDATE mark SET next_part = ?").bind(next).execute(&mut *tx).await.index(step)?;
         tx.commit().await.index(step)?;
+        self.next_part = next;
         for id in gone.iter().chain(&changed) {
             self.documents.remove(id);
         }
@@ -549,9 +593,12 @@ impl RecordIndex {
                 tracing::info!(why = %trouble, "find in record: the index is made again");
                 self.set_state(State::Building { done: 0, last: 0 });
                 match self.discard().await {
-                    // At once the first time; a file that is refused again
+                    // Soon the first time; a file that is refused again
                     // waits like any other failure.
-                    Ok(()) if !std::mem::replace(&mut remade, true) => continue,
+                    Ok(()) if !std::mem::replace(&mut remade, true) => {
+                        tokio::time::sleep(REMAKE_REST).await;
+                        continue;
+                    }
                     Ok(()) => {}
                     Err(e) => tracing::warn!(kind = ?e.kind(), "find in record: the index's file could not be deleted"),
                 }
@@ -566,15 +613,21 @@ impl RecordIndex {
 
     /// Build what is missing, then follow. Ends only with trouble.
     async fn follow(&self, pause: &mut Duration) -> Result<std::convert::Infallible, Trouble> {
-        let started = Instant::now();
         let mut indexer = Indexer::open(&self.record, &self.file, self.mask).await?;
+        let ended = self.follow_with(&mut indexer, pause).await;
+        indexer.close().await;
+        ended
+    }
+
+    async fn follow_with(&self, indexer: &mut Indexer, pause: &mut Duration) -> Result<std::convert::Infallible, Trouble> {
+        let started = Instant::now();
         self.open_readers().await?;
-        if !indexer.complete {
-            self.set_state(indexer.progress().await?);
-        }
+        // A finished index is asked from here on; what came while the app was
+        // closed is in it a moment later.
+        self.set_state(if indexer.complete { State::Complete } else { indexer.progress().await? });
         let mut seen = indexer.version().await?;
-        self.catch_up(&mut indexer).await?;
-        self.sweep(&mut indexer).await?;
+        self.catch_up(indexer).await?;
+        self.sweep(indexer).await?;
         if !indexer.complete {
             indexer.finish().await?;
             let counts = indexer.counts;
@@ -603,12 +656,12 @@ impl RecordIndex {
             if version != seen {
                 seen = version;
                 due = true;
-                self.catch_up(&mut indexer).await?;
+                self.catch_up(indexer).await?;
             }
             if due && swept.elapsed() >= rest {
                 due = false;
                 let began = Instant::now();
-                self.sweep(&mut indexer).await?;
+                self.sweep(indexer).await?;
                 rest = began.elapsed() * SWEEP_REST;
                 swept = Instant::now();
             }

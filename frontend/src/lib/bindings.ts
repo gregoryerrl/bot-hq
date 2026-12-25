@@ -3035,6 +3035,10 @@ field: FindField | null; body: FindText }
 export type FindSource = { row: number; session_id: string; session_title: string; session_open: boolean; project: string | null; at: number; who: FindWho; place: FindPlace }
 export type FindState = 
 /**
+ * The app has just started and has not opened the index yet.
+ */
+{ kind: "starting" } | 
+/**
  * Every message up to `done` is in, of `last`: numbers of messages, which
  * say how far it is and count nothing.
  */

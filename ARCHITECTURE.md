@@ -3348,8 +3348,8 @@ main database and nothing written to it, so an older build ignores the file.
 It is DERIVED + disposable. It is deleted and made again when it is damaged, of
 another version (`FORMAT`), of another record (the mark's message is compared),
 after a migration of the main database, or when the masking or the cutting
-changed (`parts::DERIVATION`; a test over one fixed sample fails when their
-result changes without a new number). **A change that rewrites stored text of
+changed (`parts::DERIVATION`; a test holds a digest of one masked and cut sample
+and one of the masking rules' source). **A change that rewrites stored text of
 messages must reset the index** (raise `DERIVATION` with it): messages are read
 once, in the order of their ids. Documents and cards are compared again.
 
@@ -3366,7 +3366,8 @@ long as the cards are kept (90 days once answered).
 exactly that text, a card he answered, and, from before that ledger, a row of
 origin `user`. A Driver's: a `delegated_messages` row whose request id has no
 colon (one with a colon is a watch's wake or a relayed peer message). An
-agent's: a participant's row, every document, a card nobody decided. bot-hq's:
+agent's: a participant's row, every document (one the user edited too), a card
+nobody decided. bot-hq's:
 the rest, the channel's row of a card's answer too.
 
 **Masked twice.** Everything except what the user provably typed passes through
@@ -3383,7 +3384,9 @@ most 500 rows or 1 MB and is written together with the mark that says how far
 it came; it rests after each batch for as long as the batch took. Then it looks
 every 2 s for something new. Documents and cards are compared at most once in
 100 times the duration of the last comparison. Trouble is tried again after 5 s
-up to 10 min; `find_state` says `building`, `complete` or `failed`. The log has
+up to 10 min; `find_state` says `starting`, `building`, `complete` or `failed`.
+Putting the first build together writes the index once more through its log, so
+it takes about twice the file's size for a moment. The log has
 counts and SQLite's codes, never text.
 
 **A question** (`find_in_record`) is never query syntax: every word is quoted;

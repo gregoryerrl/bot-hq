@@ -78,6 +78,8 @@ impl Who {
 /// How far the index is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
+    /// Not opened yet since the app started.
+    Starting,
     /// Being made: every message up to `done` is in, of `last`. Ids, not counts.
     Building { done: i64, last: i64 },
     Complete,
@@ -169,7 +171,7 @@ impl RecordIndex {
             record: record.to_path_buf(),
             mask,
             readers: RwLock::new(None),
-            state: StdMutex::new(State::Building { done: 0, last: 0 }),
+            state: StdMutex::new(State::Starting),
             newest: Arc::default(),
             running: Arc::default(),
             damaged: AtomicBool::new(false),
@@ -206,7 +208,8 @@ impl RecordIndex {
         Ok(())
     }
 
-    /// Close and delete the file.
+    /// Close and delete the file. The indexer's own connections are closed
+    /// before this.
     async fn discard(&self) -> std::io::Result<()> {
         // A search that runs is stopped, so this does not wait for it.
         self.newest.fetch_add(1, Ordering::Relaxed);
@@ -216,7 +219,9 @@ impl RecordIndex {
             }
         }
         self.damaged.store(false, Ordering::Relaxed);
-        for suffix in ["", "-wal", "-shm"] {
+        // The file last: stopped before it is gone, the next start finds an
+        // index without its log, never an old log beside a new file.
+        for suffix in ["-wal", "-shm", ""] {
             let mut name = self.file.clone().into_os_string();
             name.push(suffix);
             match std::fs::remove_file(PathBuf::from(name)) {

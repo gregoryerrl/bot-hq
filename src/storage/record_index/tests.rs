@@ -405,6 +405,51 @@ async fn followed_with_stops_it_equals_a_fresh_one() {
     assert_eq!(content(&index).await, followed);
 }
 
+/// A refused file is closed when its refusal comes back: a connection closed
+/// later would delete the log of the file made in its place.
+#[tokio::test]
+async fn a_refused_file_is_closed_at_once() {
+    let f = fixture().await;
+    f.row("s1", "participant", "text", "zebra").await;
+    let mut indexer = f.indexer().await.unwrap();
+    all(&mut indexer).await;
+    let log = f.path.with_file_name(format!("{FILE_NAME}-wal"));
+    assert!(log.exists());
+    indexer.close().await;
+    assert!(!log.exists(), "the last connection takes the log with it");
+    let mut changing = index_options(&f.path.with_file_name(FILE_NAME)).connect().await.unwrap();
+    sqlx::query("UPDATE mark SET derivation = derivation + 1").execute(&mut changing).await.unwrap();
+    changing.close().await.unwrap();
+    for _ in 0..20 {
+        assert!(f.indexer().await.err().unwrap().remake);
+        assert!(!log.exists());
+    }
+}
+
+/// The window can hold a row's number longer than its document stands: the
+/// number is not given to another part.
+#[tokio::test]
+async fn a_parts_number_is_not_given_twice() {
+    let f = fixture().await;
+    f.doc("s1", "plan", "zebra one").await;
+    let (index, mut indexer) = f.indexed().await;
+    let held = ask(&index, &question("zebra ")).await;
+    assert_eq!(held.len(), 1);
+    sqlx::query("DELETE FROM session_documents").execute(f.db.pool()).await.unwrap();
+    while indexer.sweep_documents().await.unwrap() {}
+    indexer.close().await;
+    f.doc("s1", "notes", "zebra two").await;
+    let mut indexer = f.indexer().await.unwrap();
+    while indexer.sweep_documents().await.unwrap() {}
+    let now = ask(&index, &question("zebra ")).await;
+    assert!(now.len() == 1 && now != held, "{now:?} {held:?}");
+    let words = question("zebra ").words;
+    assert_eq!(index.hits(f.db.pool(), &words, &held).await.unwrap().0, []);
+    // Nor is a row shown in which nothing matches.
+    let other = question("lion ").words;
+    assert_eq!(index.hits(f.db.pool(), &other, &now).await.unwrap().0, []);
+}
+
 /// Each reason to make the file again is seen when it is opened.
 #[tokio::test]
 async fn a_file_of_another_version_or_record_is_refused() {
@@ -447,6 +492,7 @@ async fn the_task_makes_a_damaged_file_again_and_follows() {
     let f = fixture().await;
     f.row("s1", "participant", "text", "zebra").await;
     let index = f.index();
+    assert_eq!(index.state(), State::Starting);
     assert_eq!(index.ask(&question("zebra"), Older::default()).await.unwrap(), Asked::NotYet);
     std::fs::write(index.file(), "no database, and long enough to be looked at as one ".repeat(40)).unwrap();
     let task = tokio::spawn(Arc::clone(&index).run());

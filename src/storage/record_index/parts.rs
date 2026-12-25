@@ -189,12 +189,14 @@ impl CardRow {
     /// Its text by field, masked. A pick stands as written only where the user
     /// typed it: he decided the card, and it is none of the options.
     pub fn sections(&self, mask: Mask) -> Vec<(Field, String)> {
-        let options: Vec<String> = self.options_json.as_deref().and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
+        // None when they cannot be read: then nobody can say that the pick is
+        // not one of them.
+        let options: Option<Vec<String>> = self.options_json.as_deref().map_or(Some(Vec::new()), |o| serde_json::from_str(o).ok());
         let mut out = vec![(Field::Question, mask(&self.prompt).into_owned())];
-        out.extend(options.iter().map(|o| (Field::Option, mask(o).into_owned())));
+        out.extend(options.iter().flatten().map(|o| (Field::Option, mask(o).into_owned())));
         out.extend(self.command_text.as_deref().map(|c| (Field::Command, mask(c).into_owned())));
         out.extend(self.picked_option.as_ref().map(|p| {
-            let typed = self.decided_by_the_user() && !options.contains(p);
+            let typed = self.decided_by_the_user() && options.as_ref().is_some_and(|o| !o.contains(p));
             (Field::Pick, if typed { p.clone() } else { mask(p).into_owned() })
         }));
         out.extend(self.urgent_reason.as_deref().map(|r| (Field::Urgent, mask(r).into_owned())));
@@ -296,9 +298,35 @@ mod tests {
         assert_eq!(states.len(), 9);
     }
 
+    /// What he typed into a card stands as typed; what an option says, or may
+    /// say, does not.
+    #[test]
+    fn a_pick_stands_as_typed_only_when_it_is_no_option() {
+        fn masked(_: &str) -> std::borrow::Cow<'_, str> {
+            "masked".into()
+        }
+        let pick = |options: Option<&str>| {
+            let card = CardRow {
+                status: "answered".into(),
+                options_json: options.map(Into::into),
+                picked_option: Some("yes".into()),
+                ..Default::default()
+            };
+            card.sections(masked).into_iter().find(|(f, _)| *f == Field::Pick).unwrap().1
+        };
+        assert_eq!(pick(None), "yes");
+        assert_eq!(pick(Some(r#"["no"]"#)), "yes");
+        assert_eq!(pick(Some(r#"["no", "yes"]"#)), "masked");
+        assert_eq!(pick(Some(r#"[{"label": "yes"}]"#)), "masked");
+    }
+
     /// **The masking or the cutting changed: raise [`DERIVATION`]**, then put
     /// the new digest here. The index holds words and part numbers made by the
     /// old rules until it is made again.
+    ///
+    /// The second digest is over the source of the masking rules, because a new
+    /// rule can be one the sample holds no value for. When a change there does
+    /// not touch what is masked, put its digest here and leave the version.
     #[test]
     fn new_rules_of_masking_or_cutting_raise_the_version() {
         use sha2::{Digest, Sha256};
@@ -317,6 +345,12 @@ mod tests {
         for part in &parts {
             hash.update(format!("{:?} {:?}\n{}\n", part.heading, part.range, &masked[part.range.clone()]));
         }
+        let mut rules = Sha256::new();
+        for source in [include_str!("../../policy/secret_scan.rs"), include_str!("../../policy/assigned_secrets.rs")] {
+            let source = source.replace('\r', "");
+            rules.update(source.split("\n#[cfg(test)]\nmod tests").next().unwrap());
+        }
+        assert_eq!(format!("{:x}", rules.finalize()), "8a228eea6c2bb3af8cc2b9e8f84c5253cc0a99fab7a1a38113d007437b3c6021");
         assert_eq!((DERIVATION, format!("{:x}", hash.finalize()).as_str()), (1, "239c2a22a31aadb073cd1e6f74e5d7d579231441ae21b9f2d86cb66209de5248"));
     }
 }
