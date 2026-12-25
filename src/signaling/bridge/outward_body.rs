@@ -818,8 +818,13 @@ fn quoted_endpoint_shape(w: &Word) -> bool {
 /// The folder a command line starts in when its FIRST command is a literal
 /// `cd <absolute path> &&` (#213, #220): relative paths after it resolve
 /// there. `None` for every other form: a relative or computed folder, `;` or
-/// `||` instead of `&&`, a `cd` inside parentheses, or a line with a part in
-/// the background (`cd /x && a & b` runs `b` in the folder the line began in).
+/// `||` instead of `&&`, a `cd` inside parentheses, a line with a part in the
+/// background (`cd /x && a & b` runs `b` in the folder the line began in), or
+/// a folder with a `..` in it, which the shell resolves by name and the file
+/// system through a link's target.
+///
+/// Not seen: a script read with `source`, a function or an alias that changes
+/// the folder, and `env -C`.
 ///
 /// What follows a later `;` or `||` runs even when the `cd` failed, and then
 /// in the session's folder. It cannot fail for a file bot-hq resolved there:
@@ -834,6 +839,7 @@ pub(crate) fn leading_folder(command: &str) -> Option<String> {
         && cd.text == "cd"
         && literal(folder)
         && std::path::Path::new(&folder.text).is_absolute()
+        && !folder.text.split('/').any(|part| part == "..")
         && first.end == SegmentEnd::And
         && !segs.iter().any(|s| s.end == SegmentEnd::Background))
     .then(|| folder.text.clone())
@@ -2650,6 +2656,7 @@ mod tests {
             "cd \"$DIR\" && ./x.sh",
             "cd /srv/$APP && ./x.sh",
             "cd /srv/* && ./x.sh",
+            "cd /srv/link/../app && ./x.sh",
             "cd /srv/app; ./x.sh",
             "cd /srv/app || ./x.sh",
             "cd /srv/app\n./x.sh",
