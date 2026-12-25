@@ -57,7 +57,8 @@ pub const NO_AUTHORITY: &str = "A review carries no merge or publication authori
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
-    /// The commits from `base` (excluded) to `head`, as the project's native clone resolves them.
+    /// The commits from `base` (excluded) to `head`, found in the project's
+    /// native clone or brought into it from the project's checkout ([`bring`]).
     Range { base: String, head: String },
     /// What a task's run has committed on its branch since it branched.
     Run { task: i64, run: i64 },
@@ -945,6 +946,7 @@ pub fn bounded(raw: &str) -> String {
     format!("{}\n[cut at {MAX_RAW_BYTES} bytes]", &raw[..end])
 }
 
+pub mod bring;
 pub mod life;
 
 #[cfg(test)]

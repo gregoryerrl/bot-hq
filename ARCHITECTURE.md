@@ -5105,7 +5105,20 @@ worker); no Claude reviewer and no desktop command.
   borrows no objects (no alternates, no grafts, no link anywhere in
   `.git/objects`). Every git call drops each
   inherited `GIT_*` variable, reads no system or user configuration,
-  honours no replace object and fetches nothing (`git_command`).
+  honours no replace object and asks nothing of a remote (`git_command`).
+- **Its commits, from the clone or the checkout** (`review::bring`). A
+  range's and a file's revisions are looked up in the clone and in the
+  project's own checkout (`projects_native.user_repo`). A commit only the
+  checkout has is fetched into the clone by its full id, under the clone's
+  owner lock, when a branch, a tag or a remote branch of the checkout
+  reaches it; the clone gets objects and no ref, the checkout is only read,
+  by the same hardened git. So a controller's review can read commits that
+  are on no remote. A full id the clone holds needs no look at the checkout.
+  A branch, a tag or a short id is refused when the two places disagree
+  (`review_ambiguous_rev`, both ids named); `HEAD` is the clone's. Refused
+  as well: a commit in neither place (`review_unknown_rev`, both named), one
+  no branch reaches or a shallow checkout holds (`review_not_brought_in`).
+  A run's commits are the clone's own.
 - **Pinned, then copied.** The target (`range {base, head}`, `run {task,
   run}`: the run's branch against `runs.base_commit` — a Codex run's
   `bhq/<name>`, a Claude Code run's the branch git lists for its own

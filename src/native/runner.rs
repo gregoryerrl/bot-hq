@@ -8730,6 +8730,38 @@ mod tests {
         PathBuf::from(git(tree, &["rev-parse", "--absolute-git-dir"]))
     }
 
+    /// A review of a range names a commit only the project's own checkout
+    /// has: it is brought into the clone, and the review reads it.
+    #[tokio::test]
+    async fn a_review_finds_a_commit_only_the_projects_checkout_has() {
+        let w = World::new().await;
+        let daemons = Arc::new(crate::native::codex::fake::FakeDaemons::new());
+        let runner = codex_runner(&w, &daemons);
+        let (user, clone) = (w.path("user"), checkout::dest_under(&w.path("data/native"), "pilot").unwrap());
+        let base = git(&user, &["rev-parse", "HEAD"]);
+        git(&user, &["checkout", "-qb", "work"]);
+        std::fs::write(user.join("work.txt"), "one\n").unwrap();
+        git(&user, &["add", "work.txt"]);
+        git(&user, &["commit", "-qm", "add: the work"]);
+        let head = git(&user, &["rev-parse", "HEAD"]);
+        let ask = |id: &str, head: &str| ReviewAsk {
+            request_id: id.into(),
+            target: crate::native::review::Target::Range { base: "HEAD".into(), head: head.into() },
+            model_id: "builder".into(),
+            effort: None,
+            prior_review_id: None,
+            deadline_secs: None,
+        };
+        let refused = runner.review_start("pilot", ask("q0", &"0".repeat(40)), Actor::Controller).await.unwrap().unwrap_err();
+        assert_eq!(refused.0, "review_unknown_rev", "{refused:?}");
+        let accepted = runner.review_start("pilot", ask("q1", "work"), Actor::Controller).await.unwrap().unwrap();
+        let read = runner.review_read("pilot", accepted.review, ReviewPage::default()).await.unwrap().unwrap();
+        assert_eq!((read["pinned"]["base"].as_str(), read["pinned"]["head"].as_str()), (Some(base.as_str()), Some(head.as_str())), "{read}");
+        assert_eq!(read["target"], json!({"kind": "range", "base": "HEAD", "head": "work"}), "the target as it was asked");
+        assert_eq!(git(&clone, &["rev-parse", "HEAD"]), base);
+        assert!(git(&clone, &["branch", "--list", "work"]).is_empty());
+    }
+
     /// A review of what a Codex run committed: pinned to the run's branch
     /// against where it branched, sent on the worker daemon, its answer
     /// checked, read, and delivered to the run as a follow-up once.

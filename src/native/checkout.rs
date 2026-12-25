@@ -521,7 +521,7 @@ impl Checkouts {
     }
 
     /// Wait to be the one caller working on the checkout at `dest`.
-    async fn own(&self, dest: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn own(&self, dest: &Path) -> tokio::sync::OwnedMutexGuard<()> {
         let owner = {
             let mut owners = self.owners.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             owners.entry(dest.to_path_buf()).or_default().clone()

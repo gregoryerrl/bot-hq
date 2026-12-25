@@ -81,10 +81,18 @@ impl Runner {
         if let Err(refused) = owned {
             return Ok(Err(refused));
         }
-        let pinned = match review::pin(&self.db, &repo, project, &ask.target).await {
+        // A commit only the project's own checkout has is brought into the clone first.
+        let user = self.project(project).await?.map(|known| known.user_repo);
+        let settled = match review::bring::settle(&self.checkouts, &repo, user.as_deref(), &ask.target).await {
+            Ok(settled) => settled,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        let mut pinned = match review::pin(&self.db, &repo, project, &settled).await {
             Ok(pinned) => pinned,
             Err(refused) => return Ok(Err(refused)),
         };
+        // Kept as it was asked; the pins beside it say which commits it named.
+        pinned.target = ask.target.clone();
         let prior = match reviews.prior(project, ask.prior_review_id).await {
             Ok(prior) => prior,
             Err(refused) => return Ok(Err(refused)),

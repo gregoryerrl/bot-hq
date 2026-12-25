@@ -5,7 +5,7 @@ use crate::native::db::NativeDb;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn git_in(repo: &Path, args: &[&str]) -> String {
+pub(super) fn git_in(repo: &Path, args: &[&str]) -> String {
     let out = crate::process::command("git").current_dir(repo).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -13,7 +13,7 @@ fn git_in(repo: &Path, args: &[&str]) -> String {
 
 /// A repository with a base commit and a head commit: `a.txt` changed,
 /// `b.txt` deleted, `c.txt` added, a symlink kept as it was.
-fn repo() -> (tempfile::TempDir, String, String) {
+pub(super) fn repo() -> (tempfile::TempDir, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     git_in(repo, &["init", "-q", "-b", "main"]);

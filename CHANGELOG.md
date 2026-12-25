@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A review on call finds the commits it is asked about.** A review of a range or a file was refused, or read an older commit, when the project's native clone stood behind the project's own checkout. bot-hq now looks in both, and brings a commit that only the checkout has into the clone. The checkout is only read and nothing is pushed. A branch or a short id that means different commits in the two is refused with both ids, and a refusal says where bot-hq looked. For every project with the planner on, a review that a controller asks for can therefore read commits that are not on the project's remote.
+
 **Relay: small things put right.** A card's row stops at four lines, so a long question does not push the next card out of view. In the Queue, "Answered" opens a card's question and command whole, and the open list says how many options a question has. The stations come back once the last card at one is answered. "No Driver" says whole which projects' tasks no Driver directs. A long session title no longer takes a line for itself in the journal and in "Answered". An open document's row does not repeat its first line, and "its session's page" under it looks like the link it is. The bottom line says "stopped" where it said "halted" for a Driver at rest. A Codex task is no longer explained as a Claude Code one.
 
 **What a wrapped line of code goes on with is indented,** in documents, chats and a card's command, so that one long command does not look like two. Nothing scrolls sideways.
