@@ -617,7 +617,9 @@ fn run_capture(
     )
 }
 
-#[cfg(all(test, target_os = "linux"))]
+// The backends are plain data and the checks plain arithmetic: every platform
+// compiles and runs them, so a change made on a Mac cannot break them unseen.
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -780,10 +782,10 @@ mod tests {
     #[test]
     fn backends_declare_whether_they_apply_our_geometry() {
         let path = Path::new("/tmp/s.png");
-        assert!(!only(linux_captures(|p| p == "spectacle", R, path)).geometry);
-        assert!(only(linux_captures(|p| p == "grim", R, path)).geometry);
-        assert!(only(linux_captures(|p| p == "import", R, path)).geometry);
-        assert!(!only(linux_captures(|p| p == "gnome-screenshot", R, path)).geometry);
+        assert!(!only(linux_captures(|p| p == "spectacle", R, None, path)).geometry);
+        assert!(only(linux_captures(|p| p == "grim", R, None, path)).geometry);
+        assert!(only(linux_captures(|p| p == "import", R, None, path)).geometry);
+        assert!(!only(linux_captures(|p| p == "gnome-screenshot", R, None, path)).geometry);
     }
 
     #[test]
@@ -799,7 +801,7 @@ mod tests {
     }
 }
 
-/// What needs no Linux to be checked.
+/// The picture of bot-hq's own window (feedback #178).
 #[cfg(test)]
 mod own_window_tests {
     use super::*;
