@@ -2337,7 +2337,7 @@ async fn automatic_publication_runs_after_adding_or_removing_a_reviewer() {
                 .unwrap();
             f.state
                 .bridge
-                .settle_queued_outward("s1", f.rows[1].id)
+                .settle_after_a_read("s1", f.rows[1].id)
                 .await;
             assert_eq!(f.state.bridge.run_reviewed_auto_publications().await, 1);
         }

@@ -2303,6 +2303,16 @@ impl Storage {
             .collect())
     }
 
+    /// When `participant` wrote row `id` itself; `None` for anybody else's.
+    pub(crate) async fn own_row_time(&self, participant: i64, id: i64) -> Result<Option<String>> {
+        sqlx::query_scalar("SELECT created_at FROM messages WHERE id = ? AND participant_id = ?")
+            .bind(id)
+            .bind(participant)
+            .fetch_optional(&self.pool)
+            .await
+            .context("reading when a participant wrote a row")
+    }
+
     /// One row's stored text and envelope.
     pub(crate) async fn row_with_envelope(&self, session_id: &str, id: i64) -> Result<Option<(String, Option<Envelope>)>> {
         let row: Option<(String, Option<String>)> =

@@ -1,0 +1,571 @@
+//! What each participant READ: the rows of the turns it was dealt, and how
+//! each of those turns ended (#157, #154).
+//!
+//! A participant's cursor says a row was handed over. It moves at the deal,
+//! before the model has seen a word, so it cannot say that anybody read the
+//! row: the turn may be cut off, fail, or be passed. A gate queued for a
+//! review needs the stronger fact, and this record holds it: a row was read
+//! when a turn that received it ENDED BY ITSELF and was not a pass.
+//!
+//! In memory, by design (no table): after a relaunch nothing is known to be
+//! read, and a gate that still waits is shown to its reviewer once more.
+//! Unread is the default everywhere: a turn whose ending never arrives, a row
+//! no turn is known to have received, a turn older than the record.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use super::action_gate::{revises_queued_gate, vetoes_queued_gate};
+use super::SignalingBridge;
+use crate::storage::{ExactText, MessageKind, Participant, SessionTrayEntry, Storage};
+
+/// How many turns of one participant are kept.
+const KEPT_TURNS: usize = 64;
+/// After this many passes a gate is not shown again by itself.
+const PASSES: u32 = 2;
+/// After this many turns that were cut off or failed, neither.
+const BROKEN_TURNS: u32 = 3;
+
+/// How a dealt turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// By itself, and not as a pass: what it received was read. A closing
+    /// `peer_ack` is one; so is a turn that called `pass_turn` and wrote more
+    /// than a pass may, because there the text wins
+    /// (`core::sequencer::turn_ending`).
+    Completed,
+    /// The participant declined the turn.
+    Passed,
+    /// The host stopped it: a Pause, a message, the participant's own halt.
+    CutOff,
+    /// It ended in an error, or at the provider's limit.
+    Failed,
+}
+
+struct Turn {
+    epoch: u64,
+    rows: Vec<i64>,
+    dealt_at: String,
+    ended: Option<(TurnEnd, String)>,
+}
+
+/// What is known about one row and one participant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Seen {
+    /// In a turn that ended at `at`, the turn numbered `epoch`.
+    Read { epoch: u64, at: String },
+    /// The last turn that received it ended this way.
+    Unread(TurnEnd),
+    /// The turn that received it has not ended.
+    Open,
+    /// No turn is known to have received it.
+    Unknown,
+}
+
+/// How often a queued gate was shown without being read.
+#[derive(Debug, Default)]
+struct Tries {
+    passes: u32,
+    broken: u32,
+    /// The body row counted last, so that one showing counts once however
+    /// often the gate is looked at.
+    counted: Option<i64>,
+    stopped: bool,
+    /// The body row a background pass found without a live reader.
+    idle: Option<i64>,
+}
+
+/// What follows for a gate that was shown and not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Next {
+    ShowAgain,
+    /// It is not shown again by itself; said once. After its passes, or after
+    /// turns that were cut off or failed.
+    Stop { passes: bool },
+    /// That was said before.
+    Stopped,
+}
+
+/// One session's record.
+#[derive(Default)]
+pub(super) struct ReviewReads {
+    turns: HashMap<i64, VecDeque<Turn>>,
+    tries: HashMap<String, Tries>,
+}
+
+impl ReviewReads {
+    /// A page of `rows` reached the participant in the turn numbered `epoch`.
+    /// A turn may take several pages.
+    pub(super) fn dealt(&mut self, participant: i64, epoch: u64, rows: impl IntoIterator<Item = i64>, now: String) {
+        let turns = self.turns.entry(participant).or_default();
+        if turns.back().is_none_or(|turn| turn.epoch != epoch || turn.ended.is_some()) {
+            turns.push_back(Turn { epoch, rows: Vec::new(), dealt_at: now, ended: None });
+            while turns.len() > KEPT_TURNS {
+                turns.pop_front();
+            }
+        }
+        if let Some(turn) = turns.back_mut() {
+            turn.rows.extend(rows);
+        }
+    }
+
+    /// The turn numbered `epoch` ended. A number the record does not know, or
+    /// an ending that comes twice, changes nothing: a late ending of an old
+    /// turn never speaks for another one.
+    pub(super) fn ended(&mut self, participant: i64, epoch: u64, end: TurnEnd, now: String) {
+        let turn = self.turns.get_mut(&participant).and_then(|turns| turns.iter_mut().rev().find(|t| t.epoch == epoch));
+        if let Some(turn) = turn.filter(|turn| turn.ended.is_none()) {
+            turn.ended = Some((end, now));
+        }
+    }
+
+    /// Another ring, whose turn numbers start over, or another roster: no turn
+    /// before it says anything about the participants there are now.
+    pub(super) fn forget_turns(&mut self) {
+        self.turns.clear();
+    }
+
+    pub(super) fn seen(&self, participant: i64, row: i64) -> Seen {
+        let mut last = Seen::Unknown;
+        for turn in self.turns.get(&participant).into_iter().flatten().filter(|turn| turn.rows.contains(&row)) {
+            last = match &turn.ended {
+                Some((TurnEnd::Completed, at)) => return Seen::Read { epoch: turn.epoch, at: at.clone() },
+                Some((end, _)) => Seen::Unread(*end),
+                None => Seen::Open,
+            };
+        }
+        last
+    }
+
+    /// When the participant read what it opened itself at `at` (a file, a
+    /// document): the end of the read turn that instant falls in.
+    pub(super) fn read_turn_at(&self, participant: i64, at: &str) -> Option<String> {
+        self.read_turns(participant)
+            .find(|(turn, ended)| turn.dealt_at.as_str() <= at && at <= *ended)
+            .map(|(_, ended)| ended.to_string())
+    }
+
+    /// Whether a turn dealt after `after` and at or before `until` was read.
+    pub(super) fn read_turn_between(&self, participant: i64, after: &str, until: &str) -> bool {
+        self.read_turns(participant).any(|(turn, _)| turn.dealt_at.as_str() > after && turn.dealt_at.as_str() <= until)
+    }
+
+    fn read_turns(&self, participant: i64) -> impl Iterator<Item = (&Turn, &str)> {
+        self.turns.get(&participant).into_iter().flatten().filter_map(|turn| match &turn.ended {
+            Some((TurnEnd::Completed, at)) => Some((turn, at.as_str())),
+            _ => None,
+        })
+    }
+
+    /// `gate`'s body row `row` was shown in a turn that ended as `end` and did
+    /// not read it (`None`: nothing is known of that turn).
+    pub(super) fn not_read(&mut self, gate: &str, row: i64, end: Option<TurnEnd>) -> Next {
+        let tries = self.tries.entry(gate.to_string()).or_default();
+        if tries.stopped {
+            return Next::Stopped;
+        }
+        if tries.counted != Some(row) {
+            tries.counted = Some(row);
+            match end {
+                Some(TurnEnd::Passed) => tries.passes += 1,
+                Some(TurnEnd::CutOff | TurnEnd::Failed) => tries.broken += 1,
+                Some(TurnEnd::Completed) | None => {}
+            }
+        }
+        if tries.passes < PASSES && tries.broken < BROKEN_TURNS {
+            return Next::ShowAgain;
+        }
+        tries.stopped = true;
+        Next::Stop { passes: tries.passes >= PASSES }
+    }
+
+    /// The asker issued a gate again that had stopped being shown: its count
+    /// starts over. False when it had not stopped.
+    pub(super) fn start_over(&mut self, gate: &str) -> bool {
+        if !self.tries.get(gate).is_some_and(|tries| tries.stopped) {
+            return false;
+        }
+        self.tries.remove(gate);
+        true
+    }
+
+    /// A background pass found `gate`'s body unread and nobody reading it.
+    /// True the second time in a row, so that a turn whose ending is on its
+    /// way is not taken for one that has none.
+    pub(super) fn idle_twice(&mut self, gate: &str, row: i64) -> bool {
+        let tries = self.tries.entry(gate.to_string()).or_default();
+        if tries.stopped {
+            return false;
+        }
+        tries.idle.replace(row) == Some(row)
+    }
+
+    pub(super) fn not_idle(&mut self, gate: &str) {
+        if let Some(tries) = self.tries.get_mut(gate) {
+            tries.idle = None;
+        }
+    }
+
+    /// Drop the counts of gates that wait no longer.
+    pub(super) fn keep_gates(&mut self, waiting: &HashSet<String>) {
+        self.tries.retain(|gate, _| waiting.contains(gate));
+    }
+}
+
+/// How a notice begins that shows a gate again.
+const SHOWN_AGAIN: &str = "Shown again: gate ";
+
+/// Why a gate that was shown is shown again, for its reviewer.
+fn shown_again_because(gate: &str, end: Option<TurnEnd>) -> String {
+    let because = match end {
+        Some(TurnEnd::Passed) => {
+            return format!(
+                "{SHOWN_AGAIN}{gate} is still queued, because a pass is not a read. One line that says you \
+                 read it is enough; after another pass it is not shown a third time."
+            )
+        }
+        Some(TurnEnd::CutOff) => "the turn that received it was cut off",
+        Some(TurnEnd::Failed) => "the turn that received it failed",
+        Some(TurnEnd::Completed) | None => "bot-hq has no record that it was read",
+    };
+    format!("{SHOWN_AGAIN}{gate} is still queued, because {because}.")
+}
+
+impl SignalingBridge {
+    pub(super) fn review_reads_of<R>(&self, session_id: &str, of: impl FnOnce(&mut ReviewReads) -> R) -> R {
+        let mut sessions = self.review_reads.lock().unwrap_or_else(|p| p.into_inner());
+        of(sessions.entry(session_id.to_string()).or_default())
+    }
+
+    /// The ring handed `rows` to a participant in the turn numbered `epoch`.
+    pub(crate) fn note_rows_dealt(&self, session_id: &str, participant_id: i64, epoch: u64, rows: impl IntoIterator<Item = i64>) {
+        self.review_reads_of(session_id, |reads| reads.dealt(participant_id, epoch, rows, crate::storage::now_utc()));
+    }
+
+    /// When the participant read message `row`: the end of the turn that
+    /// received it, or, for a row it wrote itself (a file it opened), of the
+    /// turn it wrote it in. `None` while it has not.
+    pub(super) async fn read_at(&self, storage: &Storage, session_id: &str, participant_id: i64, row: i64) -> anyhow::Result<Option<String>> {
+        if let Seen::Read { at, .. } = self.review_reads_of(session_id, |reads| reads.seen(participant_id, row)) {
+            return Ok(Some(at));
+        }
+        let Some(wrote) = storage.own_row_time(participant_id, row).await? else { return Ok(None) };
+        Ok(self.review_reads_of(session_id, |reads| reads.read_turn_at(participant_id, &wrote)))
+    }
+
+    /// `row`'s body was dealt to its reviewer in a turn that ended as `end`
+    /// (`None`: nothing is known of it) and did not read it. Shown again, or,
+    /// at the bound, said once that it is not.
+    pub(super) async fn shown_and_not_read(
+        &self,
+        storage: &Storage,
+        session_id: &str,
+        row: &SessionTrayEntry,
+        reviewer: &Participant,
+        end: Option<TurnEnd>,
+        summon: bool,
+    ) {
+        let Some(body_row) = row.body_row_id else { return };
+        let gate = &row.choice_id;
+        match self.review_reads_of(session_id, |reads| reads.not_read(gate, body_row, end)) {
+            Next::ShowAgain => {
+                self.show_again(storage, session_id, gate, body_row, &shown_again_because(gate, end), reviewer.id, summon).await;
+            }
+            Next::Stopped => {}
+            Next::Stop { passes } => {
+                let why = if passes {
+                    format!("{} passed twice on it", reviewer.slug)
+                } else {
+                    "three turns that received it were cut off or failed".to_string()
+                };
+                let again = if row.kind == crate::storage::QuestionKind::Close.as_str() {
+                    "call close_session again"
+                } else {
+                    "issue the identical command again"
+                };
+                let said = format!(
+                    "Gate {gate} stays queued and is not shown again by itself: {why}. {}: to have it shown \
+                     again, {again}; to drop it, withdraw_question(\"{gate}\").",
+                    row.agent
+                );
+                let _ = crate::core::post_system_notice(storage, Some(self), session_id, MessageKind::SystemNotice, said, None).await;
+            }
+        }
+    }
+
+    /// `agent` issued a queued gate's command again, unchanged. When bot-hq had
+    /// stopped showing it, it is shown again and its count starts over.
+    pub(super) async fn show_again_on_request(
+        &self,
+        storage: &Storage,
+        session_id: &str,
+        row: &SessionTrayEntry,
+        agent: &str,
+        reviewer_id: i64,
+    ) {
+        let Some(body_row) = row.body_row_id else { return };
+        let gate = &row.choice_id;
+        if !self.review_reads_of(session_id, |reads| reads.start_over(gate)) {
+            return;
+        }
+        let lead = format!(
+            "{SHOWN_AGAIN}{gate} is still queued, and {agent} issued it again. One line that says you read \
+             it is enough; a pass is not a read."
+        );
+        self.show_again(storage, session_id, gate, body_row, &lead, reviewer_id, true).await;
+    }
+
+    /// The session's close was asked for again while its recap is queued.
+    pub(crate) async fn close_requested_again(&self, session_id: &str, agent: &str) {
+        let Some(storage) = self.storage.lock().await.clone() else { return };
+        let Ok(queued) = storage.queued_gates_for_session(session_id).await else { return };
+        let Some(row) = queued.iter().find(|row| row.kind == crate::storage::QuestionKind::Close.as_str()) else { return };
+        if let Some(reviewer) = self.queued_reviewer(session_id, &row.agent).await {
+            self.show_again_on_request(&storage, session_id, row, agent, reviewer.id).await;
+        }
+    }
+
+    /// Post a queued gate's stored notice once more, its blocks under a new
+    /// code, and point the gate at it. The text is the one its hash was taken
+    /// of, whatever the file holds now.
+    #[allow(clippy::too_many_arguments)]
+    async fn show_again(
+        &self,
+        storage: &Storage,
+        session_id: &str,
+        gate: &str,
+        body_row: i64,
+        lead: &str,
+        reviewer_id: i64,
+        summon: bool,
+    ) {
+        let _one = self.showing_again.lock().await;
+        let waits = matches!(storage.get_tray_entry(gate).await, Ok(Some(row))
+            if row.status == crate::storage::TRAY_STATUS_QUEUED && row.run_started_at.is_none() && row.body_row_id == Some(body_row));
+        if !waits {
+            return;
+        }
+        let (body, envelope) = match storage.row_with_envelope(session_id, body_row).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(%gate, error = %e, "a queued gate's notice could not be read to show it again");
+                return;
+            }
+        };
+        // Without the line an earlier showing began with.
+        let body = match body.strip_prefix(SHOWN_AGAIN).and_then(|rest| rest.split_once("\n\n")) {
+            Some((_, notice)) => notice,
+            None => &body,
+        };
+        let (body, envelope) = ExactText::again(body, envelope.as_ref());
+        let mut notice = format!("{lead}\n\n{body}");
+        if !crate::storage::body_delivered_whole(envelope.as_ref(), &notice) {
+            // The notice fits alone, or it would not have been queued.
+            notice = body;
+        }
+        let Some(posted) =
+            crate::core::post_system_notice(storage, Some(self), session_id, MessageKind::SystemNotice, notice, envelope).await
+        else {
+            return;
+        };
+        match storage.move_queued_body_row(gate, body_row, posted.message_id()).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!(%gate, error = %e, "could not point a queued gate at its body shown again");
+                return;
+            }
+        }
+        if summon {
+            self.summon_participant(session_id, reviewer_id).await;
+        }
+    }
+
+    /// The background pass: a gate whose body was dealt and not read, and whose
+    /// reviewer holds no turn. That is a turn whose ending never came (its
+    /// process died, the ring released it) and nobody else would notice.
+    pub(super) async fn show_idle_reviews_again(&self) {
+        let Some(storage) = self.storage.lock().await.clone() else { return };
+        let waiting = match storage.gates_waiting_for_a_read().await {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                tracing::warn!(%error, "the gates that wait for a read could not be read");
+                return;
+            }
+        };
+        let gates: HashSet<String> = waiting.iter().map(|row| row.choice_id.clone()).collect();
+        for reads in self.review_reads.lock().unwrap_or_else(|p| p.into_inner()).values_mut() {
+            reads.keep_gates(&gates);
+        }
+        for row in waiting {
+            let session = row.session_id.as_str();
+            // No ring: nobody can be dealt a turn, and the ring's start looks
+            // at the gate itself (`rearm_queued_outward_for`).
+            if !self.session_sequencer.lock().await.contains_key(session) {
+                continue;
+            }
+            let Some(reviewer) = self.queued_reviewer(session, &row.agent).await else { continue };
+            let Some(body_row) = row.body_row_id else { continue };
+            let activity = self.session_activity.lock().await.get(session).and_then(std::sync::Weak::upgrade);
+            let resting = activity.is_none_or(|a| !a.holds_wakes() && !a.busy_slugs().contains(&reviewer.slug));
+            let dealt = storage.cursor_for(reviewer.id).await.is_ok_and(|cursor| body_row <= cursor);
+            let seen = self.review_reads_of(session, |reads| reads.seen(reviewer.id, body_row));
+            if !resting || !dealt || matches!(seen, Seen::Read { .. }) {
+                self.review_reads_of(session, |reads| reads.not_idle(&row.choice_id));
+                continue;
+            }
+            if !self.review_reads_of(session, |reads| reads.idle_twice(&row.choice_id, body_row)) {
+                continue;
+            }
+            let Ok(findings) = storage.findings_for_session(session).await else { continue };
+            if let Some(veto) = findings.iter().find(|f| vetoes_queued_gate(f, &row)) {
+                self.withdraw_vetoed_row(&storage, session, &row, veto).await;
+                continue;
+            }
+            if findings.iter().any(|f| revises_queued_gate(f, &row)) {
+                continue;
+            }
+            let end = match seen {
+                Seen::Unread(end) => Some(end),
+                Seen::Open => Some(TurnEnd::CutOff),
+                Seen::Unknown | Seen::Read { .. } => None,
+            };
+            self.shown_and_not_read(&storage, session, &row, &reviewer, end, true).await;
+        }
+    }
+}
+
+/// For the tests of what follows a read: the reviewer's cursor stands where a
+/// test put it, and these say what the turn did that moved it there.
+#[cfg(test)]
+impl SignalingBridge {
+    /// The participant read everything up to its cursor, in a turn dealt when
+    /// its last delivery was recorded. Returns that turn's number.
+    pub(crate) async fn note_read_to_cursor(&self, session_id: &str, participant_id: i64) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 32);
+        let epoch = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let storage = self.storage.lock().await.clone().expect("a storage");
+        let cursor = storage.cursor_for(participant_id).await.unwrap();
+        let rows: Vec<i64> = sqlx::query_scalar("SELECT id FROM messages WHERE session_id = ? AND id <= ?")
+            .bind(session_id)
+            .bind(cursor)
+            .fetch_all(storage.pool())
+            .await
+            .unwrap();
+        let dealt_at = storage.deal_instants(participant_id, 1).await.unwrap().pop().unwrap_or_default();
+        self.review_reads_of(session_id, |reads| {
+            reads.dealt(participant_id, epoch, rows, dealt_at);
+            reads.ended(participant_id, epoch, TurnEnd::Completed, crate::storage::now_utc());
+        });
+        epoch
+    }
+
+    /// The participant's turn that read everything up to its cursor ends now,
+    /// and the queued gates are settled.
+    pub(crate) async fn settle_after_a_read(&self, session_id: &str, participant_id: i64) {
+        let epoch = self.note_read_to_cursor(session_id, participant_id).await;
+        self.reviewer_turn_ended(session_id, participant_id, epoch, TurnEnd::Completed, false).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(second: u32) -> String {
+        format!("2026-01-01T00:00:{second:02}.000000Z")
+    }
+
+    #[test]
+    fn a_row_is_read_only_by_a_turn_that_ended_by_itself_and_was_no_pass() {
+        let mut reads = ReviewReads::default();
+        assert_eq!(reads.seen(1, 10), Seen::Unknown);
+        for (epoch, end) in [(1, TurnEnd::Passed), (2, TurnEnd::CutOff), (3, TurnEnd::Failed)] {
+            let row = 10 + epoch as i64;
+            reads.dealt(1, epoch, [row], at(0));
+            assert_eq!(reads.seen(1, row), Seen::Open, "unread until an ending says otherwise");
+            reads.ended(1, epoch, end, at(1));
+            assert_eq!(reads.seen(1, row), Seen::Unread(end));
+        }
+        // Two pages of one turn are one turn.
+        reads.dealt(1, 4, [20], at(2));
+        reads.dealt(1, 4, [21], at(3));
+        reads.ended(1, 4, TurnEnd::Completed, at(4));
+        for row in [20, 21] {
+            assert_eq!(reads.seen(1, row), Seen::Read { epoch: 4, at: at(4) });
+        }
+        assert_eq!(reads.seen(2, 20), Seen::Unknown, "another participant's turn says nothing");
+        reads.forget_turns();
+        assert_eq!(reads.seen(1, 20), Seen::Unknown);
+    }
+
+    #[test]
+    fn a_late_ending_speaks_for_its_own_turn_only() {
+        let mut reads = ReviewReads::default();
+        reads.dealt(1, 1, [10], at(0));
+        reads.dealt(1, 2, [11], at(1));
+        reads.ended(1, 1, TurnEnd::Completed, at(2));
+        assert_eq!(reads.seen(1, 11), Seen::Open);
+        reads.ended(1, 7, TurnEnd::Completed, at(2));
+        assert_eq!(reads.seen(1, 11), Seen::Open, "a number the record does not know");
+        reads.ended(1, 2, TurnEnd::CutOff, at(3));
+        reads.ended(1, 2, TurnEnd::Completed, at(4));
+        assert_eq!(reads.seen(1, 11), Seen::Unread(TurnEnd::CutOff), "the first ending stands");
+    }
+
+    #[test]
+    fn a_turn_counts_for_an_instant_only_when_it_was_read() {
+        let mut reads = ReviewReads::default();
+        reads.dealt(1, 1, [10], at(10));
+        reads.ended(1, 1, TurnEnd::Passed, at(20));
+        reads.dealt(1, 2, [11], at(30));
+        assert!(!reads.read_turn_between(1, "", &at(59)));
+        assert_eq!(reads.read_turn_at(1, &at(35)), None);
+        reads.ended(1, 2, TurnEnd::Completed, at(40));
+        assert_eq!(reads.read_turn_at(1, &at(35)), Some(at(40)));
+        assert_eq!(reads.read_turn_at(1, &at(15)), None, "a passed turn");
+        assert_eq!(reads.read_turn_at(1, &at(41)), None);
+        assert!(reads.read_turn_between(1, &at(20), &at(30)));
+        assert!(!reads.read_turn_between(1, &at(30), &at(59)), "after the deal, strictly");
+    }
+
+    #[test]
+    fn the_record_keeps_the_last_turns_only() {
+        let mut reads = ReviewReads::default();
+        for epoch in 1..=KEPT_TURNS as u64 + 1 {
+            reads.dealt(1, epoch, [epoch as i64], at(0));
+            reads.ended(1, epoch, TurnEnd::Completed, at(1));
+        }
+        assert_eq!(reads.seen(1, 1), Seen::Unknown);
+        assert!(matches!(reads.seen(1, 2), Seen::Read { .. }));
+    }
+
+    #[test]
+    fn two_passes_or_three_broken_turns_end_the_showing() {
+        let mut reads = ReviewReads::default();
+        assert_eq!(reads.not_read("g", 1, Some(TurnEnd::Passed)), Next::ShowAgain);
+        assert_eq!(reads.not_read("g", 1, Some(TurnEnd::Passed)), Next::ShowAgain, "one showing counts once");
+        assert_eq!(reads.not_read("g", 2, Some(TurnEnd::Passed)), Next::Stop { passes: true });
+        assert_eq!(reads.not_read("g", 2, Some(TurnEnd::Passed)), Next::Stopped);
+        assert!(!reads.idle_twice("g", 2) && !reads.idle_twice("g", 2), "a stopped gate is left alone");
+        assert!(reads.start_over("g") && !reads.start_over("g"));
+
+        assert_eq!(reads.not_read("h", 1, Some(TurnEnd::CutOff)), Next::ShowAgain);
+        assert_eq!(reads.not_read("h", 2, Some(TurnEnd::Passed)), Next::ShowAgain);
+        assert_eq!(reads.not_read("h", 3, None), Next::ShowAgain, "nothing known of the turn counts as neither");
+        assert_eq!(reads.not_read("h", 4, Some(TurnEnd::Failed)), Next::ShowAgain);
+        assert_eq!(reads.not_read("h", 5, Some(TurnEnd::CutOff)), Next::Stop { passes: false });
+        reads.keep_gates(&Default::default());
+        assert!(!reads.start_over("h"));
+    }
+
+    #[test]
+    fn only_the_second_idle_sight_in_a_row_counts() {
+        let mut reads = ReviewReads::default();
+        assert!(!reads.idle_twice("g", 1));
+        reads.not_idle("g");
+        assert!(!reads.idle_twice("g", 1));
+        assert!(!reads.idle_twice("g", 2), "another body row starts over");
+        assert!(reads.idle_twice("g", 2));
+    }
+}

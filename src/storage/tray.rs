@@ -531,6 +531,29 @@ impl Storage {
         Ok(res.rows_affected())
     }
 
+    /// Point a queued gate at the message that shows its body again. One
+    /// update, only while the gate still waits on `from`, so that a crash
+    /// leaves the old message and never none.
+    pub async fn move_queued_body_row(&self, choice_id: &str, from: i64, to: i64) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE session_tray SET body_row_id = ?, reviewed_at = NULL, reviewed_by = NULL \
+             WHERE choice_id = ? AND body_row_id = ? AND status = 'queued' AND run_started_at IS NULL",
+        ).bind(to).bind(choice_id).bind(from).execute(&self.pool).await
+            .context("pointing a queued gate at its body shown again")?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Every open session's gate that waits for a reviewer's read of a posted
+    /// body.
+    pub async fn gates_waiting_for_a_read(&self) -> Result<Vec<SessionTrayEntry>> {
+        sqlx::query_as::<_, SessionTrayEntry>(&format!(
+            "SELECT {TRAY_COLUMNS} FROM session_tray \
+             WHERE status = 'queued' AND body_row_id IS NOT NULL AND reviewed_at IS NULL AND run_started_at IS NULL \
+               AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = session_tray.session_id AND s.closed_at IS NULL) \
+             ORDER BY id"
+        )).fetch_all(&self.pool).await.context("reading the gates that wait for a read")
+    }
+
     /// A stronger request can require user approval, never remove it. It
     /// invalidates automatic review authority before a run can be claimed.
     pub async fn require_queued_gate_approval(&self, choice_id: &str) -> Result<u64> {
@@ -565,6 +588,11 @@ impl Storage {
     /// (0117, feedback #143) — the production path; the unnamed form is kept
     /// for the fixtures that only exercise the authority.
     pub async fn mark_auto_gate_reviewed_by(&self, choice_id: &str, body_row_id: i64, reviewer: Option<&str>) -> Result<bool> {
+        self.mark_auto_gate_read(choice_id, body_row_id, reviewer, &now_utc()).await
+    }
+
+    /// [`Self::mark_auto_gate_reviewed_by`] with the time the read ended.
+    pub async fn mark_auto_gate_read(&self, choice_id: &str, body_row_id: i64, reviewer: Option<&str>, at: &str) -> Result<bool> {
         let res = sqlx::query(
             "UPDATE session_tray SET reviewed_at = ?, reviewed_by = ? \
              WHERE choice_id = ? AND status = 'queued' AND kind = 'approval' \
@@ -574,7 +602,7 @@ impl Storage {
                AND command_text IS NOT NULL AND result_row_id IS NULL \
                AND exec_kind IS NULL AND urgent_reason IS NULL \
                AND run_not_before IS NULL AND run_not_after IS NULL",
-        ).bind(now_utc()).bind(reviewer).bind(choice_id).bind(body_row_id).execute(&self.pool).await
+        ).bind(at).bind(reviewer).bind(choice_id).bind(body_row_id).execute(&self.pool).await
             .context("recording review authority for automatic gate")?;
         Ok(res.rows_affected() == 1)
     }
@@ -713,32 +741,32 @@ impl Storage {
         Ok(())
     }
 
-    /// Whether a queue notice delivered up to message `upto` showed this exact
-    /// edit against this exact live text (feedback #260). Only a gate that was
-    /// QUEUED has a body row, and only one whose live text could be read has a
-    /// live hash, so a row without either proves nothing.
-    pub async fn edit_diff_delivered(
+    /// The queue notices delivered up to message `upto` that showed this exact
+    /// edit against this exact live text (feedback #260); whether one of them
+    /// was read is the caller's to ask. Only a gate that was QUEUED has a body
+    /// row, and only one whose live text could be read has a live hash, so a
+    /// row without either proves nothing.
+    pub async fn edit_diff_rows(
         &self,
         session_id: &str,
         command: &str,
         body_sha: Option<&str>,
         live_sha: &str,
         upto: i64,
-    ) -> Result<bool> {
-        let row: (i64,) = sqlx::query_as(
-            "SELECT EXISTS(SELECT 1 FROM session_tray \
+    ) -> Result<Vec<i64>> {
+        sqlx::query_scalar(
+            "SELECT body_row_id FROM session_tray \
              WHERE session_id = ? AND command_text = ? AND body_sha256 IS ? \
-               AND live_body_sha256 = ? AND body_row_id <= ?)",
+               AND live_body_sha256 = ? AND body_row_id <= ?",
         )
         .bind(session_id)
         .bind(command)
         .bind(body_sha)
         .bind(live_sha)
         .bind(upto)
-        .fetch_one(&self.pool)
+        .fetch_all(&self.pool)
         .await
-        .context("reading whether an edit's diff was delivered")?;
-        Ok(row.0 != 0)
+        .context("reading where an edit's diff was delivered")
     }
 
     /// The newest earlier gate of the same session with this gate's exact

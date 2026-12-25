@@ -1374,9 +1374,15 @@ async fn call_tool(
                     }
                 }
                 if let Some(card) = storage.active_close_card(&caller.session_id).await.map_err(internal_err_no_prefix)? {
+                    // A queued recap bot-hq had stopped showing its reviewer is
+                    // shown again: its row told the asker to call this.
+                    if card.status == "queued" {
+                        bridge.close_requested_again(&caller.session_id, &caller.agent).await;
+                    }
                     let waiting = if card.status == "queued" { "QUEUED for the reviewer's read" } else { "PARKED for the user's approval" };
                     return Ok(ToolCallResult::text(format!(
-                        "close already {waiting} (card {}). End your turn; no further close_session call is needed. \
+                        "close already {waiting} (card {}). End your turn without a halt; no further close_session call is \
+                         needed unless a row of bot-hq's asks for it. \
                          Approve closes; Reject keeps the session open and its answer is the next instruction. \
                          Existing card:\n{}", card.choice_id, card.prompt,
                     )).with_structured(json!({"status":card.status, "choice_id":card.choice_id, "archive":card.close_archive, "next_action":"end_turn"})));
@@ -1407,7 +1413,7 @@ async fn call_tool(
             };
             // Feedback #73 (2), the user's pick: the reviewer reads the recap
             // BEFORE the user sees the card. With a reviewer in the session the
-            // close is queued for its read and parks after its turn; without
+            // close is queued for its read and parks after it; without
             // one it parks directly, as before.
             let queued = bridge
                 .queue_close_card(&caller.session_id, &caller.agent, &recap.card, &recap.detail, archive)
@@ -1417,10 +1423,11 @@ async fn call_tool(
             if let CloseQueue::Queued(card) = &queued {
                 return Ok(ToolCallResult::text(format!(
                     "close QUEUED for the reviewer's read (card {card}) — the recap is posted for \
-                     them; after their turn the card parks for the user's approval on its own, or a \
+                     them; after their read the card parks for the user's approval on its own, or a \
                      blocking finding naming it keeps the session open. The session closes on the \
                      user's Approve; on Reject a system row tells you to keep working. End your \
-                     turn so review can proceed; no further close_session call is needed. Recap on the card:\n{}{detail}",
+                     turn without a halt so review can proceed; no further close_session call is needed \
+                     unless a row of bot-hq's asks for it. Recap on the card:\n{}{detail}",
                     recap.card
                 )).with_structured(json!({"status":"queued", "choice_id":card, "archive":archive, "next_action":"end_turn"})));
             }
@@ -3972,7 +3979,7 @@ mod tests {
                     assert_eq!(notice.content.contains("Close and archive this session"), archive, "the reviewer sees the card's archive intent too");
                     let reviewer = storage.participant_by_slug("s1", "eyes").await.unwrap().unwrap().id;
                     storage.commit_delivery(reviewer, &[(row.body_row_id.unwrap(), None)]).await.unwrap();
-                    bridge.settle_queued_outward("s1", reviewer).await;
+                    bridge.settle_after_a_read("s1", reviewer).await;
                 }
                 let restarted = SignalingBridge::new();
                 restarted.set_storage(storage.clone()).await;
@@ -4031,7 +4038,7 @@ mod tests {
         assert_eq!(close_result(&bridge, 3).await["structuredContent"]["choice_id"], id);
         let row = storage.get_tray_entry(id).await.unwrap().unwrap();
         storage.commit_delivery(reviewer, &[(row.body_row_id.unwrap(), None)]).await.unwrap();
-        bridge.settle_queued_outward("s1", reviewer).await;
+        bridge.settle_after_a_read("s1", reviewer).await;
         let pending = close_result(&bridge, 4).await;
         assert_eq!(pending["structuredContent"]["status"], "pending");
         assert_eq!(pending["structuredContent"]["choice_id"], id);

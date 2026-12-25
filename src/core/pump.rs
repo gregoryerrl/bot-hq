@@ -2668,6 +2668,8 @@ pub async fn pump_agent(
                     }
                 }
                 let limit_halted = std::mem::take(&mut limit_halted_turn);
+                // Set when a retry of this failed turn is on its way.
+                let mut retry_follows = false;
                 turn_started_at = None;
                 let ending = if is_error {
                     crate::core::sequencer::TurnEnding::Spoke
@@ -2749,6 +2751,7 @@ pub async fn pump_agent(
                         let delay = cfg.retry_ladder[retry_attempt];
                         retry_attempt += 1;
                         retried = true;
+                        retry_follows = true;
                         let attempt = retry_attempt;
                         let total = cfg.retry_ladder.len();
                         // The error line is already the notice above when the
@@ -3039,15 +3042,27 @@ pub async fn pump_agent(
                 } else if let (Some(sequencer_tx), Some(participant_id)) =
                     (&cfg.sequencer_tx, cfg.participant_id)
                 {
-                    // 0080: settle the queued outward publishes THIS participant
-                    // was summoned to read — BEFORE the ring is told the turn is
-                    // over, so the gate latch (opened by a promotion) is set
-                    // before the next deal is decided. The bridge skips rows
-                    // whose reviewer is someone else and rows whose body this
-                    // participant's cursor has not passed.
-                    if let (true, Some(bridge)) = (current_completion && !interrupted_completion && !is_error, &cfg.bridge) {
+                    // 0080: settle the gates queued for THIS participant's
+                    // read — BEFORE the ring is told the turn is over, so the
+                    // gate latch (opened by a promotion) is set before the next
+                    // deal is decided. Every ending is reported with what it
+                    // was: only a turn that ended by itself and was no pass has
+                    // read what it received (#157, #154). A completion the ring
+                    // has moved past, or one with no turn of its own, reads
+                    // nothing.
+                    if let (Some(epoch), Some(bridge)) = (completed_epoch, &cfg.bridge) {
+                        use crate::signaling::TurnEnd;
+                        let end = if !current_completion || interrupted_completion {
+                            TurnEnd::CutOff
+                        } else if is_error || limit_halted {
+                            TurnEnd::Failed
+                        } else if ending == crate::core::sequencer::TurnEnding::Passed {
+                            TurnEnd::Passed
+                        } else {
+                            TurnEnd::Completed
+                        };
                         bridge
-                            .settle_queued_outward(&cfg.session_id, participant_id)
+                            .reviewer_turn_ended(&cfg.session_id, participant_id, epoch, end, retry_follows)
                             .await;
                     }
                     let epoch = turn_epoch.unwrap_or(0);
@@ -7392,8 +7407,8 @@ mod tests {
 
     /// 0080's pump→bridge wire: the reviewer's `TurnComplete` is what settles a
     /// queued outward publish. The bridge-level tests call
-    /// `settle_queued_outward` directly; this one proves the pump calls it —
-    /// kill-test: delete the `settle_queued_outward` call in the TurnComplete
+    /// `reviewer_turn_ended` directly; this one proves the pump calls it —
+    /// kill-test: delete the `reviewer_turn_ended` call in the TurnComplete
     /// arm and this goes red while every bridge test stays green.
     #[tokio::test(flavor = "current_thread")]
     async fn the_reviewers_turn_complete_settles_a_queued_outward_publish() {
@@ -7419,8 +7434,18 @@ mod tests {
             .await
             .unwrap();
         storage.set_tray_body_row("q-1", body.message_id()).await.unwrap();
+        bridge.note_rows_dealt("s1", eyes, 1, [body.message_id()]);
         storage.commit_delivery(eyes, &[(body.message_id(), None)]).await.unwrap();
         while ring_rx.try_recv().is_ok() {}
+        // What a broken turn received is posted again, and the ring deals that
+        // row in the reviewer's next turn.
+        let deal_again = |bridge: Arc<SignalingBridge>, storage: Storage, epoch: u64, before: i64| async move {
+            let row = storage.get_tray_entry("q-1").await.unwrap().unwrap().body_row_id.unwrap();
+            assert!(row > before, "the body is shown again");
+            bridge.note_rows_dealt("s1", eyes, epoch, [row]);
+            storage.commit_delivery(eyes, &[(row, None)]).await.unwrap();
+            row
+        };
 
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(2));
         let cfg = PumpConfig {
@@ -7437,17 +7462,21 @@ mod tests {
             stop_reason: Some("interrupted".into()), subtype: None, is_error: false,
             api_error_status: None, context: ContextReport::none(ContextVerdict::NoWindow),
         }).await.unwrap();
+        assert!(matches!(ring_rx.recv().await, Some(crate::core::sequencer::SequencerCommand::Summon { participant_id }) if participant_id == eyes));
         assert_eq!(next_epoch(&mut ring_rx).await, 1);
         assert_eq!(storage.get_tray_entry("q-1").await.unwrap().unwrap().status, "queued",
             "an interrupted review cannot promote the publish just because the cursor passed its body");
+        let second = deal_again(Arc::clone(&bridge), storage.clone(), 2, body.message_id()).await;
         let mut failed = turn_end();
         if let AgentEvent::TurnComplete { is_error, .. } = &mut failed {
             *is_error = true;
         }
         ev_tx.send(failed).await.unwrap();
+        assert!(matches!(ring_rx.recv().await, Some(crate::core::sequencer::SequencerCommand::Summon { participant_id }) if participant_id == eyes));
         assert_eq!(next_epoch(&mut ring_rx).await, 2);
         assert_eq!(storage.get_tray_entry("q-1").await.unwrap().unwrap().status, "queued",
             "a failed review cannot promote it either");
+        deal_again(Arc::clone(&bridge), storage.clone(), 3, second).await;
         epoch.store(3, Ordering::Release);
         ev_tx
             .send(AgentEvent::TurnComplete {

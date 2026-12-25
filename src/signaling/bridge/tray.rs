@@ -2630,6 +2630,7 @@ impl SignalingBridge {
     pub(super) async fn scheduler_tick(self: &Arc<Self>) {
         self.start_due_gate_lines().await;
         self.spawn_one_pass(|b| &b.publications_running, |b| Box::pin(async move { b.run_reviewed_auto_publications().await; }));
+        self.spawn_one_pass(|b| &b.reviews_running, |b| Box::pin(async move { b.show_idle_reviews_again().await; }));
         // Plan 5c-2: a watch wake deferred for busyness, a gate or the
         // rate limit fires here once nothing else prompts it.
         self.retry_all_watches().await;

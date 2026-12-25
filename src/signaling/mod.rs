@@ -31,7 +31,8 @@ pub use bridge::control_hold::{HaltDriver, HoldRequest};
 pub use bridge::control_watches::Stuck;
 pub(crate) use bridge::control_hold::HoldSet;
 pub(crate) use bridge::is_archive_slug;
-pub(crate) use bridge::task_drivers;
+pub(crate) use bridge::{task_drivers, QUEUED_WHAT_NOW};
+pub use bridge::TurnEnd;
 #[cfg(all(unix, test))]
 pub(crate) use bridge::restart_worker::QuietWait;
 #[cfg(test)]

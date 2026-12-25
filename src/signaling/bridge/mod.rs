@@ -65,7 +65,7 @@ pub use action_gate::{
     command_from_file, validate_run_timeout, validate_run_window, validate_urgent_reason, GateRequest,
     GATE_HISTORY_DEFAULT,
 };
-pub(crate) use action_gate::{AutoPublishPreparation, ParkOutcome};
+pub(crate) use action_gate::{AutoPublishPreparation, ParkOutcome, QUEUED_WHAT_NOW};
 mod cl_facade;
 mod cl_push;
 pub use cl_push::{scan_then_push, LibraryPushKind, LibraryPushSeen, PushOutcome};
@@ -84,6 +84,8 @@ pub(crate) mod hook_answers;
 pub(crate) use prompt_gate::PAUSED_ACTION_REFUSAL;
 pub(crate) mod prod_read_configure;
 mod readback;
+mod review_reads;
+pub use review_reads::TurnEnd;
 mod session_docs;
 pub(crate) use cl_facade::cl_index_page;
 pub(crate) use session_docs::{
@@ -849,6 +851,14 @@ pub struct SignalingBridge {
     pub(crate) conditions_running: AtomicBool,
     /// One pass of the reviewed automatic publications at a time.
     publications_running: AtomicBool,
+    /// One pass over the queued gates nobody is reading at a time.
+    reviews_running: AtomicBool,
+    /// What each session's participants read, and how often a queued gate was
+    /// shown (`review_reads.rs`).
+    review_reads: std::sync::Mutex<HashMap<String, review_reads::ReviewReads>>,
+    /// One queued gate is shown again at a time, so that two reasons to do it
+    /// never post it twice.
+    showing_again: Mutex<()>,
     /// The working folders whose line of scheduled gates runs now
     /// (`gate_lines.rs`).
     gate_lines: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
@@ -1010,6 +1020,9 @@ impl SignalingBridge {
             condition_probe: std::sync::OnceLock::new(),
             conditions_running: AtomicBool::new(false),
             publications_running: AtomicBool::new(false),
+            reviews_running: AtomicBool::new(false),
+            review_reads: Default::default(),
+            showing_again: Mutex::new(()),
             gate_lines: Default::default(),
             condition_clock_offset_secs: std::sync::atomic::AtomicI64::new(0),
             condition_starts: std::sync::Mutex::new(HashMap::new()),
@@ -1163,6 +1176,8 @@ impl SignalingBridge {
         tx: tokio::sync::mpsc::Sender<crate::core::sequencer::SequencerCommand>,
     ) {
         self.session_sequencer.lock().await.insert(session_id.clone(), tx);
+        // The turn numbers start over with the ring.
+        self.review_reads_of(&session_id, |reads| reads.forget_turns());
         // Round 12: a TEMPORARY halt's timer is in-memory. A session that
         // comes (back) up with a wake instant in its slot — after a relaunch,
         // a respawn, a reopen — re-arms it here, the moment it has a ring to
@@ -1956,6 +1971,7 @@ impl SignalingBridge {
         // entries are also pruned whenever another preparation starts.
         self.gate_preparations.lock().await.retain(|(sid, _), lock| sid != session_id || lock.strong_count() > 0);
         self.session_projects.lock().await.remove(session_id);
+        self.review_reads.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
         self.halt_handoffs.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
         self.condition_starts.lock().unwrap_or_else(|p| p.into_inner()).remove(session_id);
         self.watch_handoffs.lock().unwrap_or_else(|p| p.into_inner()).retain(|(s, _, _), _| s != session_id);
@@ -2465,7 +2481,7 @@ impl SignalingBridge {
     /// (feedback #73 (2), the user's pick): the recap — the card text and its
     /// detail — is posted as the body row the reviewer must read, the reviewer
     /// is summoned, and the row sits QUEUED (kind `close`) until the reviewer's
-    /// turn ends: `settle_queued_outward` then parks it for the user, or a
+    /// turn ends: `reviewer_turn_ended` then parks it for the user, or a
     /// blocking finding naming it withdraws it and the session keeps working.
     /// `None` when the agent has no reviewer in the session (a solo roster): the
     /// caller parks the card directly, as before. An existing queued or
@@ -2504,6 +2520,9 @@ impl SignalingBridge {
             .chain(storage.tray_entries_for_session(session_id).await?.into_iter().filter(|r| r.status == "pending"))
             .find(|r| r.kind == close_kind)
         {
+            if existing.status == crate::storage::TRAY_STATUS_QUEUED {
+                self.show_again_on_request(&storage, session_id, &existing, agent, reviewer.id).await;
+            }
             return Ok(CloseQueue::Queued(existing.choice_id));
         }
         let choice_id = uuid::Uuid::new_v4().to_string();
@@ -2523,8 +2542,9 @@ impl SignalingBridge {
             "📋 Close recap queued for review (gate {choice_id}) — {agent}: {action} this \
              session.\n{recap_card}{detail}\n\nReviewer: read the recap on this turn — what would \
              archive, what is still open. To keep the session open, file a `blocking` finding with \
-             gate_id \"{choice_id}\" saying what must happen first; anything else lets the close \
-             card park for the user after your turn."
+             gate_id \"{choice_id}\" saying what must happen first. To let the close card park for \
+             the user, end this turn with one line that says you read it. A pass is not a read: the \
+             gate stays queued."
         );
         let Some(row) = crate::core::post_system_notice(
             &storage,
@@ -3663,6 +3683,7 @@ mod tests {
                 .insert(s.into(), Arc::new(AtomicBool::new(true)));
             b.awaiting_marks.lock().unwrap().insert(s.into(), Default::default());
             b.session_activity.lock().await.insert(s.into(), Weak::new());
+            b.review_reads.lock().unwrap().insert(s.into(), Default::default());
             b.work_hold_locks.lock().unwrap().insert(s.into(), Arc::new(Mutex::new(())));
             b.session_phase.lock().await.insert(s.into(), Weak::new());
             b.session_close_gate
@@ -3834,6 +3855,9 @@ mod tests {
         check!("digest_cursor", b.digest_cursor.lock().unwrap(), |m, s| {
             m.keys().any(|(k, _)| k == s)
         });
+        check!("review_reads", b.review_reads.lock().unwrap(), |m, s| {
+            m.contains_key(s)
+        });
 
         // Tracks THIS test's manual `check!` list, so it moves when a map is
         // legitimately added or removed — 16 until round 6 deleted
@@ -3842,8 +3866,9 @@ mod tests {
         // start (2026-10-03), 17 with `doc_seen` (feedback #102, 2026-10-12),
         // 19 with `cl_write_log` + `digest_cursor` (feedback #76, 2026-10-13),
         // 20 with `work_hold_locks` (the session meeting's hold, 2026-11-01),
-        // 21 with `awaiting_marks` (feedback #263, 2026-12-25).
-        assert_eq!(report.len(), 21, "a map was dropped from this test's sweep");
+        // 22 with `awaiting_marks` (feedback #263) and `review_reads` (#157),
+        // both 2026-12-25.
+        assert_eq!(report.len(), 22, "a map was dropped from this test's sweep");
         let undrained: Vec<&str> = report
             .iter()
             .filter(|(_, doomed, _)| *doomed)

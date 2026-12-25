@@ -5618,6 +5618,12 @@ async fn deliver_backlog(
                     // `None` = delivered. Nothing on the turn path
                     // withholds; see the module doc.
                     landed.extend(receipts.iter().map(|m| (m.message_id(), None)));
+                    // Which turn received which rows: whether they were READ
+                    // is known when that turn ends. Before the await below, so
+                    // no ending can come first.
+                    if let Some(bridge) = deps.bridge.as_ref() {
+                        bridge.note_rows_dealt(&deps.session_id, to.id, epoch, landed.iter().map(|(id, _)| *id));
+                    }
                     break;
                 }
             }

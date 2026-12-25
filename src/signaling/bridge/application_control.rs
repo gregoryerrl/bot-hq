@@ -884,7 +884,7 @@ impl SignalingBridge {
             ReviewState::Reviewed if row.reviewed_by.is_none() => ("reviewed", "the queued body was read and nothing blocking was filed, at `at`; who read it was not recorded (a read from before readers were recorded) — the session's current reviewer is not assumed"),
             ReviewState::Reviewed => ("reviewed", "the reviewer read the queued body and filed nothing blocking; the card was parked for the user after that read"),
             ReviewState::Skipped => ("skipped", "the card reached the user WITHOUT a reviewer's read; the prompt says why"),
-            ReviewState::QueuedForReview => ("queued_for_review", "waiting for the reviewer's read; it parks for the user (or runs under auto_allow) after their turn"),
+            ReviewState::QueuedForReview => ("queued_for_review", "waiting for the reviewer's read; it parks for the user (or runs under auto_allow) once they have read it"),
             ReviewState::NotApplicable if row.command_text.is_some() => ("not_applicable", "a push gate has no reviewer step: the pre-push hook parks it for the user directly; whether the pushed commits were reviewed is a matter of the session's review record, not of this card"),
             ReviewState::NotApplicable => ("not_applicable", "a question or request is answered, not reviewed"),
             ReviewState::Unrecorded => ("unrecorded", "no structured review provenance on this row (a card older than the column, or one that never went through the review queue); this is not evidence that it was unreviewed — read the prompt"),

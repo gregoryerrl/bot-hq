@@ -2346,7 +2346,8 @@ fn auto_review_exit(command: &str, decision: Option<&AutoHookDecision>) -> (i32,
         Some(AutoHookDecision::Deferred { gate, approval_required: true, .. }) => gate_refusal_text(command, Some(gate), None),
         Some(AutoHookDecision::Deferred { gate, claimed, .. }) => format!(
             "{} under auto_allow (gate_id: {}). No user approval card is required. The host owns execution and returns its result. \
-             Finish your turn so review can proceed. Do NOT re-issue the command, call action_gate, or post its body again. \
+             End your turn without a halt so review can proceed (a halt keeps the reviewer from its turn). Do NOT call \
+             action_gate or post its body again, and do NOT re-issue the command unless a row of bot-hq's asks for it. \
              gate_status(\"{}\") reports the current state.",
             if *claimed { "The identical automatic run was already claimed" } else { "QUEUED for the reviewer's read, then automatic execution" },
             gate.gate_id, gate.gate_id,
@@ -2375,9 +2376,10 @@ fn listed_read_refusal(
     );
     let next = match parked {
         Some(gate) if gate.queued => format!(
-            "bot-hq has QUEUED it for the reviewer (gate_id: {}); after their turn it parks for \
-             the user on its own. Do NOT call action_gate and do NOT re-issue it; \
-             gate_status(\"{}\") reports its state.",
+            "bot-hq has QUEUED it for the reviewer (gate_id: {}); once they have read it, it parks for \
+             the user on its own. End your turn without a halt so review can proceed (a halt keeps the \
+             reviewer from its turn). Do NOT call action_gate, and do NOT re-issue it unless a row of \
+             bot-hq's asks for it; gate_status(\"{}\") reports its state.",
             gate.gate_id, gate.gate_id
         ),
         Some(gate) => format!(
@@ -2442,13 +2444,12 @@ fn gate_refusal_text(
                 "QUEUED for review (a Tool Gate stop, NOT an error): `{command}`{why_line}\n\
                  This is an OUTWARD publish and the reviewer has not read its content yet \
                  — {lead} (gate_id: {}). bot-hq posted the body to the channel and \
-                 summoned the reviewer; after their turn the gate parks for the user's \
+                 summoned the reviewer; once they have read it the gate parks for the user's \
                  approval on its own, unless they file a blocking finding (then it is \
-                 withdrawn and a system row says so). Do NOT call `action_gate`, do NOT \
-                 post the body yourself, and halting is fine — the queued row keeps the \
-                 session from reading as idle. `gate_status(\"{}\")` reports its state.\n\
+                 withdrawn and a system row says so). Do NOT call `action_gate`. {} \
+                 `gate_status(\"{}\")` reports its state.\n\
                  {no_dodging}",
-                gate.gate_id, gate.gate_id
+                gate.gate_id, crate::signaling::QUEUED_WHAT_NOW, gate.gate_id
             )
         }
         Some(gate) => {
@@ -5068,8 +5069,8 @@ mod tests {
             "QUEUED for review",
             "gate_id: cid-9",
             "Do NOT call `action_gate`",
-            "do NOT post the body",
-            "halting is fine",
+            "Do NOT post the body",
+            "End your turn now without a halt",
             "Do NOT rewrite the command",
         ] {
             assert!(q.contains(needle), "queued refusal lacks {needle:?}: {q}");
@@ -5136,7 +5137,7 @@ mod tests {
         let (code, text) = auto_review_exit("gh issue create", Some(&auto));
         assert_eq!(code, 2);
         let text = text.unwrap();
-        assert!(text.contains("No user approval card") && text.contains("Finish your turn"));
+        assert!(text.contains("No user approval card") && text.contains("End your turn without a halt"));
         assert_eq!(auto_review_exit("gh issue create", Some(&AutoHookDecision::Allow)), (0, None));
         assert_eq!(auto_review_exit("gh issue create", None).0, 2, "a lost response cannot authorize a run");
     }
