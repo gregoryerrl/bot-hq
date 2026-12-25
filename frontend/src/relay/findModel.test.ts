@@ -38,6 +38,8 @@ describe("what is said", () => {
     expect(stateWords({ kind: "complete" })).toBeNull();
     expect(stateWords({ kind: "starting" })).toMatch(/not opened the index/);
     expect(stateWords({ kind: "failed", step: "x", code: null })).toMatch(/stands still at "x" and/);
+    const [free, needed] = [5 * 2 ** 30 - 1, 5 * 2 ** 30];
+    expect(stateWords({ kind: "low_disk", free, needed })).toMatch(/: 5\.3 GB are free, and it goes on at 5\.4 GB\./);
   });
 
   it("names who said or decided it only where the record tells", () => {

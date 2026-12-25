@@ -55,6 +55,7 @@ export function pieces({ text, marks }: FindText): { text: string; mark?: number
 }
 
 const number = (n: number) => n.toLocaleString("en-US");
+const gigabytes = (round: (n: number) => number, bytes: number) => `${(round(bytes / 1e8) / 10).toFixed(1)} GB`;
 const hitsWord = (n: number) => (n === 1 ? "1 hit" : `${number(n)} hits`);
 
 /** How many there are, as far as it is known: "best first" counts them all and
@@ -71,6 +72,9 @@ export function stateWords(state: FindState | undefined): string | null {
       return "bot-hq has just started and has not opened the index of the record yet.";
     case "building":
       return `The index is being made: indexed up to message ${number(state.done)} of ${number(state.last)}. Newer ones may be missing.`;
+    case "low_disk":
+      // Rounded away from each other: what is short never reads as enough.
+      return `The index waits for disk space: ${gigabytes(Math.floor, state.free)} are free, and it goes on at ${gigabytes(Math.ceil, state.needed)}. What is new may be missing.`;
     case "failed":
       return `The index stands still at "${state.step}"${state.code ? ` (SQLite error ${state.code})` : ""} and is tried again. What is new may be missing.`;
     default:
