@@ -875,6 +875,12 @@ pub struct SpawnConfig {
     /// agent to write a commit the `commit-msg` hook refuses. `false` leaves
     /// the CLI's default alone.
     pub blank_cli_attribution: bool,
+    /// Give a Claude participant that may not edit the reads of `gh api`,
+    /// `git stash` and `git apply`, judged by a hook, in place of three whole
+    /// bans. Set only when its Claude Code refuses a call whose hook fails
+    /// ([`hook_failure_blocks`]). No effect on an editing participant, nor on
+    /// Codex, whose own hook decides.
+    pub opened_reads: bool,
     /// Claude Code's sandbox for this participant (#217 C2b-3), prepared by
     /// the caller when the session's policy says `on`
     /// (`policy::sandbox_settings::prepare`, which refuses the spawn when it
@@ -2092,8 +2098,8 @@ fn model_cli_settings(
 ///
 /// Selected by CAPABILITY, never by slug — the caller is
 /// `if !cfg.capabilities.grants(Capability::EditFiles)`.
-fn build_read_only_disallowed_tools() -> String {
-    crate::policy::read_only_rules::claude_disallowed_tools()
+fn build_read_only_disallowed_tools(opened: bool) -> String {
+    crate::policy::read_only_rules::claude_disallowed_tools(opened)
 }
 
 /// Pre-flight: ensure the `claude` binary is launchable on this platform, with
@@ -2366,6 +2372,66 @@ fn shell_lint_hook(exe: &std::path::Path, cfg: &SpawnConfig) -> serde_json::Valu
     }])
 }
 
+/// The read-only posture's deciding `PreToolUse` entry, present only under
+/// [`SpawnConfig::opened_reads`]: `policy-check read-only-gate` refuses every
+/// `gh api`, `git stash` and `git apply` but the reads that
+/// `policy::read_only_rules::opened_denial` lets pass. It fails closed: `||
+/// exit 2` turns a missing or crashed program into a refusal, `onFailure` does
+/// so for one that stalls. The Monitor tool runs shell commands too.
+fn read_only_gate_hook(exe: &std::path::Path) -> serde_json::Value {
+    let command = format!("\"{}\" policy-check read-only-gate || exit 2", exe.display());
+    serde_json::json!({
+        "matcher": "Bash|Monitor",
+        "hooks": [{
+            "type": "command",
+            "command": command,
+            "timeout": READ_ONLY_GATE_TIMEOUT_SECS,
+            "onFailure": "block",
+        }],
+    })
+}
+
+/// How long claude-code waits for that hook, in seconds, before it refuses
+/// the call.
+const READ_ONLY_GATE_TIMEOUT_SECS: u64 = 10;
+
+/// The first Claude Code whose hooks know `onFailure: "block"` (its hooks
+/// page). An older one lets the call go on when a hook stalls or dies.
+const HOOK_FAILURE_BLOCKS_SINCE: (u32, u32, u32) = (2, 1, 295);
+
+/// How long the version may take to come. It took 0.01 s when measured; the
+/// first start of a program that is new on the disk takes longer, for macOS
+/// checks it, and much longer on a busy machine.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Whether this Claude Code refuses a call whose hook stalls or dies, by what
+/// `<bin> --version` answers now (it updates itself between two starts). No
+/// answer, an unknown one, or Windows, where the hook's command line may meet
+/// a shell without `||`: no.
+pub(crate) async fn hook_failure_blocks(bin: &str) -> bool {
+    hook_failure_blocks_within(bin, VERSION_PROBE_TIMEOUT).await
+}
+
+async fn hook_failure_blocks_within(bin: &str, limit: Duration) -> bool {
+    if !cfg!(unix) {
+        return false;
+    }
+    let mut cmd = crate::process::tokio_command(bin);
+    cmd.arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    match tokio::time::timeout(limit, cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => version_blocks(&String::from_utf8_lossy(&out.stdout)),
+        _ => false,
+    }
+}
+
+/// The version is the answer's first word: `2.1.354 (Claude Code)`.
+fn version_blocks(answer: &str) -> bool {
+    let word = answer.split_whitespace().next().unwrap_or_default();
+    let numbers: Option<Vec<u32>> = word.split('.').map(|n| n.parse().ok()).collect();
+    matches!(numbers.as_deref(), Some([major, minor, patch])
+        if (*major, *minor, *patch) >= HOOK_FAILURE_BLOCKS_SINCE)
+}
+
 /// The mid-turn handoff reminder's `PreToolUse` entry (B1e), for BOTH
 /// postures and every tool (no matcher): `policy-check handoff-due` prints the
 /// participant's due file — written by its pump when a mid-turn reading
@@ -2626,16 +2692,22 @@ fn build_command(cfg: &SpawnConfig) -> Command {
         // rationale live on the `*_WRITE_VERBS` consts above; the value is
         // assembled by `build_read_only_disallowed_tools`, and the `eyes_denies_*`
         // tests assert against the SAME consts so enforcement + test can't drift.
-        let disallowed = build_read_only_disallowed_tools();
+        //
+        // The narrower bans go only together with the hook that then decides,
+        // and that hook needs this program's path.
+        let exe = std::env::current_exe();
+        let opened = cfg.opened_reads && exe.is_ok();
+        let disallowed = build_read_only_disallowed_tools(opened);
         cmd.args(["--disallowedTools", &disallowed]);
         // The model's own CLI settings (0079) ride `--settings` on THIS branch
         // too. Until 2026-09-06 only the edit-capable branch passed
         // `--settings` (it carries the Tool-Gate hook), so a `modelOverrides`
         // entry would have reached the executor and left the reviewer on the
-        // CLI's 200k default for the same model. No ENFORCEMENT hook here —
-        // the read-only posture is `dontAsk` + the lists above, not a hook.
+        // CLI's 200k default for the same model. The read-only posture is
+        // `dontAsk` + the lists above; one hook decides beside them, for the
+        // three kinds that have a read which passes (`read_only_gate_hook`).
         //
-        // The two hooks this posture does carry are not permission hooks: the
+        // The other hooks this posture carries are not permission hooks: the
         // post-compaction handoff (`agents::handoff`), which every participant
         // gets because every participant's context is compacted, and the zsh
         // `$var:x` lint (`policy-check shell-lint`, feedback #96 — filed by a
@@ -2644,10 +2716,13 @@ fn build_command(cfg: &SpawnConfig) -> Command {
         // permission layer above still decides. The model row's keys fill in
         // around them.
         let mut settings = serde_json::Map::new();
-        match std::env::current_exe() {
+        match exe {
             Ok(exe) => {
                 let mut pre_tool_use = shell_lint_hook(&exe, cfg);
                 if let Some(groups) = pre_tool_use.as_array_mut() {
+                    if opened {
+                        groups.push(read_only_gate_hook(&exe));
+                    }
                     groups.push(handoff_due_hook(&exe, cfg));
                 }
                 let mut hooks = serde_json::json!({
@@ -3038,6 +3113,7 @@ mod tests {
             ),
             overrides: crate::claude_config::AgentOverride::default(),
             blank_cli_attribution: false,
+            opened_reads: false,
             sandbox: None,
             hook_ticket: None,
             account_dir: None,
@@ -4659,6 +4735,88 @@ mod tests {
                 "read form should not be explicitly denied: {read}"
             );
         }
+    }
+
+    /// The three kinds with a read that passes: under `opened_reads` a hook
+    /// that fails closed decides them and the whole bans are gone; without it
+    /// the bans stand whole and there is no such hook. Never one without the
+    /// other, and never on an editing participant.
+    #[test]
+    fn the_opened_reads_come_only_with_the_hook_that_decides_them() {
+        let whole = ["Bash(gh api:*)", "Bash(git stash:*)", "Bash(git apply:*)"];
+        let of = |c: &SpawnConfig| {
+            let argv = debug_command(c);
+            let denied = argv.windows(2).find(|w| w[0] == "--disallowedTools").map(|w| w[1].clone()).unwrap();
+            let hooks = settings_arg_of(c).unwrap()["hooks"]["PreToolUse"].as_array().unwrap().clone();
+            let gate: Vec<_> = hooks.into_iter().filter(|h| h.to_string().contains("read-only-gate")).collect();
+            (denied, gate)
+        };
+        let mut c = eyes_cfg();
+        let (denied, gate) = of(&c);
+        assert!(whole.iter().all(|w| denied.contains(w)) && gate.is_empty(), "{denied}");
+
+        c.opened_reads = true;
+        let (denied, gate) = of(&c);
+        assert!(!whole.iter().any(|w| denied.contains(w)), "{denied}");
+        for ban in [
+            "Bash(git stash)", "Bash(git stash -*)", "Bash(git stash drop:*)", "Bash(git stash show:*)",
+            "Bash(git apply --index*)", "Bash(git apply * --index*)", "Bash(gh api -X D*)", "Bash(gh api * -X D*)",
+            "Bash(gh api * --input*)", "Bash(gh api graphql*)", "Bash(git push:*)", "Bash(git checkout:*)",
+        ] {
+            assert!(denied.contains(ban), "{ban} missing from {denied}");
+        }
+        let [gate] = gate.as_slice() else { panic!("one deciding hook: {gate:?}") };
+        assert_eq!(gate["matcher"], "Bash|Monitor");
+        let entry = &gate["hooks"][0];
+        assert!(entry["command"].as_str().unwrap().ends_with("policy-check read-only-gate || exit 2"), "{entry}");
+        assert_eq!((entry["timeout"].as_u64(), entry["onFailure"].as_str()), (Some(10), Some("block")));
+
+        let mut hands = cfg();
+        hands.opened_reads = true;
+        assert!(of(&hands).1.is_empty(), "an editing participant has the Tool Gate");
+    }
+
+    #[test]
+    fn only_a_known_version_blocks_on_a_failed_hook() {
+        for yes in ["2.1.354 (Claude Code)\n", "2.1.295", "2.2.0 (Claude Code)", "3.0.0"] {
+            assert!(version_blocks(yes), "{yes}");
+        }
+        for no in ["2.1.294 (Claude Code)", "2.0.999", "1.9.300", "", "Claude Code 2.1.354", "2.1", "2.1.300-beta.1", "2.1.300.4"] {
+            assert!(!version_blocks(no), "{no}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_version_is_asked_of_the_program_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        // What is asked here is the answer, not how fast it comes.
+        let asked = |bin: std::path::PathBuf| async move {
+            hook_failure_blocks_within(bin.to_str().unwrap(), Duration::from_secs(600)).await
+        };
+        for (name, body, blocks) in [
+            ("new", "echo '2.1.354 (Claude Code)'", true),
+            ("old", "echo '2.1.200 (Claude Code)'", false),
+            ("broken", "echo '2.1.354 (Claude Code)'; exit 1", false),
+        ] {
+            let bin = dir.path().join(name);
+            let text = bin.with_extension("txt");
+            std::fs::write(&text, format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 9\n{body}\n")).unwrap();
+            // Another process writes the program: a child started by a test
+            // beside this one could hold a file open that we wrote, and Linux
+            // runs no program that is open for writing.
+            let made = std::process::Command::new("/bin/sh")
+                .args(["-c", "cp \"$1\" \"$2\" && chmod 755 \"$2\"", "sh"])
+                .args([&text, &bin])
+                .status()
+                .unwrap();
+            assert!(made.success());
+            assert_eq!(asked(bin).await, blocks, "{name}");
+        }
+        assert!(!asked(dir.path().join("missing")).await);
+        // One that does not answer in time is not known.
+        let slow = dir.path().join("new");
+        assert!(!hook_failure_blocks_within(slow.to_str().unwrap(), Duration::ZERO).await);
     }
 
     #[test]

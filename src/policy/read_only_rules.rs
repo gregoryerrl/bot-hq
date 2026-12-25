@@ -16,6 +16,14 @@
 //! `sh -c '…'`, `env`, `$(…)` — `signaling::commands_run`) and skips git's
 //! global options (`git -C . push`, `git -c k=v push`), because a reviewer
 //! that can type `cd x && git push` has every chance to.
+//!
+//! Three kinds have a read that passes: `gh api` for one repository, `git
+//! stash list` and `git apply --numstat`. A ban cannot tell them from the
+//! rest, so on claude-code a hook decides these three ([`opened_denial`],
+//! `policy-check read-only-gate`); a participant whose Claude Code cannot be
+//! trusted to stop a call when that hook fails keeps the whole bans.
+
+use crate::signaling::{commands_run, gh_api_read, GhApiGet, RunCommand};
 
 /// Mutating `git branch` forms. Read forms (bare / `--show-current` / `-a` /
 /// `-r` / `--list` / `--contains`) fall through. 2026-06-17: replaced the
@@ -99,14 +107,61 @@ fn deny_write_verbs(tool: &str, verbs: &[&str]) -> String {
         .join(" ")
 }
 
+/// Every `git stash` verb but `list`, for the bans of a role whose hook opens
+/// that one.
+const GIT_STASH_OTHER_VERBS: &[&str] = &[
+    "push", "save", "pop", "apply", "drop", "clear", "branch", "create", "store", "show", "export", "import",
+];
+/// The options of `git apply` that make it write even beside `--numstat`.
+const GIT_APPLY_WRITE_OPTIONS: &[&str] = &[
+    "--apply", "--index", "--cached", "-3", "--3way", "--reject", "-N", "--intent-to-add", "--build-fake-ancestor",
+];
+/// The usual spellings of a `gh api` call that is no read. `-X` alone is not
+/// among them, because `-X GET` is one.
+const GH_API_WRITE_WORDS: &[&str] = &[
+    "-X P", "-X D", "-X p", "-X d", "-XP", "-XD", "-Xp", "-Xd", "--method P", "--method D", "--method p",
+    "--method d", "--method=P", "--method=D", "--method=p", "--method=d", "-f", "-F", "--field", "--raw-field",
+    "--input", "graphql", "/graphql",
+];
+
+/// The bans a role keeps beside the hook `policy-check read-only-gate`, in
+/// place of the three whole ones: a ban beats everything, so a whole ban
+/// would refuse the reads too. They name what a pattern can name; the hook
+/// decides.
+///
+/// A `*` before a word reaches over the whole line, a pipe's filters included
+/// (measured on Claude Code 2.1.354). So a one-letter option is banned at the
+/// first place alone: behind it, `-f*` would refuse `… | cut -f1`, `-F*` would
+/// refuse `… | grep -F x` and `-3*` would refuse `… | head -3`. A field of the
+/// API call holds a `=`, which tells it from those filters; the price is that
+/// `… | grep -F a=b` is refused.
+fn opened_bans() -> Vec<String> {
+    let mut bans = vec!["Bash(git stash)".to_string(), "Bash(git stash -*)".to_string()];
+    bans.push(deny_write_verbs("git stash", GIT_STASH_OTHER_VERBS));
+    for (tool, words) in [("git apply", GIT_APPLY_WRITE_OPTIONS), ("gh api", GH_API_WRITE_WORDS)] {
+        for word in words {
+            bans.push(format!("Bash({tool} {word}*)"));
+            if word.len() > 2 {
+                bans.push(format!("Bash({tool} * {word}*)"));
+            }
+        }
+    }
+    bans.extend(["Bash(gh api * -f*=*)", "Bash(gh api * -F*=*)"].map(str::to_string));
+    bans
+}
+
 /// claude-code's `--disallowedTools` value for a read-only role: the static
 /// denies (file editors/native delegation + `git commit` / `git push`), the
 /// verb-denied `git branch`, the full-noun git mutations, the verb-denied `gh`
-/// nouns, and `gh api` — the POST/PATCH/DELETE escape hatch, fully denied.
+/// nouns, and `gh api` — the POST/PATCH/DELETE escape hatch.
 /// Tools with a read form worth keeping (`git branch`, `gh`) are denied BY
 /// WRITE VERB rather than by blanket noun, so the read forms fall through to
 /// the allowed `Bash` (deny wins over allow).
-pub fn claude_disallowed_tools() -> String {
+///
+/// `opened`: the participant's hook judges `gh api`, `git stash` and `git
+/// apply` ([`opened_denial`]), so their whole bans give way to narrower ones.
+/// Without that hook the three stay banned whole.
+pub fn claude_disallowed_tools(opened: bool) -> String {
     let mut parts: Vec<String> = ["Edit", "Write", "NotebookEdit"]
         .iter()
         .chain(NATIVE_DELEGATION_TOOL_NAMES)
@@ -121,12 +176,17 @@ pub fn claude_disallowed_tools() -> String {
         GIT_DENIED_NOUNS
             .iter()
             .filter(|n| !matches!(**n, "commit" | "push"))
+            .filter(|n| !(opened && matches!(**n, "stash" | "apply")))
             .map(|n| format!("Bash(git {n}:*)")),
     );
     for (noun, verbs) in GH_WRITE_VERBS {
         parts.push(deny_write_verbs(&format!("gh {noun}"), verbs));
     }
-    parts.push("Bash(gh api:*)".to_string());
+    if opened {
+        parts.extend(opened_bans());
+    } else {
+        parts.push("Bash(gh api:*)".to_string());
+    }
     parts.join(" ")
 }
 
@@ -138,6 +198,8 @@ pub struct Denial {
     pub command: String,
     /// The rule it hit, as the deny list spells it (`git push`, `gh pr merge`).
     pub rule: String,
+    /// For a kind with reads that pass ([`opened_denial`]): which do.
+    pub hint: Option<String>,
 }
 
 /// Whether a read-only role may call a tool of this name at all.
@@ -145,7 +207,7 @@ pub fn tool_denial(tool_name: &str) -> Option<Denial> {
     DENIED_TOOL_NAMES
         .iter()
         .find(|n| **n == tool_name)
-        .map(|n| Denial { command: n.to_string(), rule: format!("the {n} tool") })
+        .map(|n| Denial { command: n.to_string(), rule: format!("the {n} tool"), hint: None })
 }
 
 /// The first command a Bash line RUNS that a read-only role may not run —
@@ -153,15 +215,203 @@ pub fn tool_denial(tool_name: &str) -> Option<Denial> {
 /// and past git's and gh's global options — or `None` when every command the
 /// line runs is a read.
 pub fn command_denial(command: &str) -> Option<Denial> {
-    for run in crate::signaling::commands_run(command) {
-        if let Some(rule) = rule_for(&run.tool, &run.args, 0) {
-            let mut words = run.prefix.clone();
-            words.push(run.tool.clone());
-            words.extend(run.args.iter().cloned());
-            return Some(Denial { command: words.join(" "), rule });
+    denials(command).into_iter().next()
+}
+
+/// [`command_denial`] for the three kinds that have a read which passes, `gh
+/// api`, `git stash` and `git apply`, and for nothing else: what the Claude
+/// hook judges, where the rest of the list is claude-code's own bans.
+pub fn opened_denial(command: &str) -> Option<Denial> {
+    denials(command).into_iter().find(|d| d.hint.is_some())
+}
+
+/// One denial for each command of the line that has one.
+fn denials(command: &str) -> Vec<Denial> {
+    let judge = |run: RunCommand| {
+        let rule = rule_for(&run.tool, &run.args, 0)?;
+        let hint = match rule.as_str() {
+            "gh api" => match gh_api_read(command) {
+                Some(call) if is_repository_read(&call) => return None,
+                _ => Some(GH_API_HINT.to_string()),
+            },
+            "git stash" | "git apply" => match git_read(&run) {
+                Ok(()) => return None,
+                Err(word) => Some(git_hint(&word)),
+            },
+            _ => None,
+        };
+        let mut words = run.prefix;
+        words.push(run.tool);
+        words.extend(run.args);
+        Some(Denial { command: words.join(" "), rule, hint })
+    };
+    commands_run(command).into_iter().filter_map(judge).collect()
+}
+
+/// Added at the end of the prompt of a role these reads are open to. A role's
+/// own text is the user's and can still call the three blocked.
+pub const OPENED_READS_NOTE: &str = "## Three commands with a read that passes\n\nWhatever a text above says of these \
+    three: `gh api` reads of a path under `repos/<owner>/<repo>`, `git stash list` and `git apply --numstat <patch>` \
+    pass; every other form of these three is refused.";
+
+/// What of `gh api` passes, for the refusal of the rest.
+const GH_API_HINT: &str = "`gh api` is open to you only as a read of a repository: one GET whose path begins with \
+    `repos/<owner>/<repo>`, alone on its line, piped at most into head, tail, jq, grep, rg --no-config, wc or cut. No \
+    field, body, other method, other host, or header but Accept and X-GitHub-Api-Version, and no path about an \
+    account, an organisation, notifications, webhooks, variables or secrets. Ask the participant that may edit for \
+    anything else.";
+
+fn git_hint(word: &str) -> String {
+    format!(
+        "Of `git stash` and `git apply` you may run only `git stash list` and `git apply --numstat <patch>`, with the \
+         options bot-hq knows; `{word}` is not one of them."
+    )
+}
+
+/// The call reads one repository and says nothing about the account behind
+/// the sign-in. Its shape (one GET, nothing the shell computes, known filters
+/// behind it) is [`gh_api_read`]'s; this is what a role that may not edit is
+/// held to beyond that.
+fn is_repository_read(call: &GhApiGet) -> bool {
+    !call.fields
+        && !call.other_host
+        && !call.more_words
+        // The answer's headers name what the sign-in may do.
+        && !call.prints_headers
+        && call.headers.iter().all(|h| ["accept", "x-github-api-version"].contains(&h.to_ascii_lowercase().as_str()))
+        && is_repository_path(&call.endpoint)
+}
+
+/// Parts of a repository's path that are about the account (`notifications`,
+/// `subscription`, `codespaces`), about its organisation (`teams`), or whose
+/// answer can hold a credential (`hooks`, `variables`). Every part beginning
+/// with `secret` or `organization-` is refused beside them.
+const CLOSED_PARTS: &[&str] = &["notifications", "subscription", "codespaces", "teams", "hooks", "variables"];
+
+/// Below these the parts are names in the repository (files, branches,
+/// commits), and a source folder is often called `hooks`.
+const NAMES_BELOW: &[&str] = &["contents", "commits", "compare", "git"];
+
+/// Whether `endpoint` is `repos/<owner>/<repo>` or a path below it that
+/// [`CLOSED_PARTS`] leaves open. Everything it does not know is refused, so
+/// that no spelling leads out of the repository.
+fn is_repository_path(endpoint: &str) -> bool {
+    let path = endpoint.split(['?', '#']).next().unwrap_or_default();
+    // gh itself drops one leading slash.
+    let path = path.strip_prefix('/').unwrap_or(path);
+    if path.chars().any(|c| !c.is_ascii_graphic() || matches!(c, '%' | '\\')) {
+        return false;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    let ["repos", owner, repo, below @ ..] = parts.as_slice() else { return false };
+    let is_name = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if parts.iter().any(|p| matches!(*p, "" | "." | ".."))
+        || !(is_name(owner) || matches!(*owner, "{owner}" | ":owner"))
+        || !(is_name(repo) || matches!(*repo, "{repo}" | ":repo"))
+    {
+        return false;
+    }
+    let root = below.first().map(|p| p.to_ascii_lowercase()).unwrap_or_default();
+    let names_below = NAMES_BELOW.contains(&root.as_str());
+    below.iter().enumerate().all(|(i, part)| {
+        // gh writes the checkout's own names in place of these.
+        if part.contains('{') || part.starts_with(':') {
+            let after = i.checked_sub(1).map(|k| below[k]).unwrap_or_default();
+            return matches!(*part, "{branch}" | ":branch")
+                && ["branches", "commits", "heads", "compare"].contains(&after);
+        }
+        let lower = part.to_ascii_lowercase();
+        let closed =
+            CLOSED_PARTS.contains(&lower.as_str()) || lower.starts_with("secret") || lower.starts_with("organization-");
+        if i > 0 && names_below {
+            root != "contents" || !super::private_path::is_private_name(part)
+        } else {
+            !closed
+        }
+    })
+}
+
+/// Whether this run is one of the two git reads; else the word that is none.
+fn git_read(run: &RunCommand) -> Result<(), String> {
+    if !matches!(run.program.as_str(), "git" | "/bin/git" | "/usr/bin/git") {
+        return Err(run.program.clone());
+    }
+    if let Some(before) = run.prefix.first() {
+        return Err(before.clone());
+    }
+    let Some(args) = &run.written_args else {
+        return Err("a word the shell computes".to_string());
+    };
+    let mut words = args.iter().map(String::as_str);
+    let verb = loop {
+        match words.next() {
+            Some("-C") if words.next().is_some() => {}
+            Some("--no-pager") => {}
+            Some(verb @ ("stash" | "apply")) => break verb,
+            other => return Err(other.unwrap_or("git").to_string()),
+        }
+    };
+    let rest: Vec<&str> = words.collect();
+    match verb {
+        "stash" => stash_list(&rest),
+        _ => apply_count(&rest),
+    }
+}
+
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `git stash list` runs `git log` over the stash's own log and writes
+/// nothing under these options; `--output=<file>`, which that takes too, does.
+fn stash_list(args: &[&str]) -> Result<(), String> {
+    match args.first() {
+        Some(&"list") => {}
+        other => return Err(other.map_or_else(|| "git stash".to_string(), |w| w.to_string())),
+    }
+    let mut rest = args[1..].iter();
+    while let Some(&a) = rest.next() {
+        let known = if a == "-n" {
+            rest.next().is_some_and(|v| is_number(v))
+        } else if let Some(n) = a.strip_prefix("--max-count=").or_else(|| a.strip_prefix("-n")) {
+            is_number(n)
+        } else if let Some(f) = a.strip_prefix("--format=").or_else(|| a.strip_prefix("--pretty=")) {
+            is_plain_format(f)
+        } else {
+            a == "--oneline" || a.starts_with("--date=") || a.strip_prefix('-').is_some_and(is_number)
+        };
+        if !known {
+            return Err(a.to_string());
         }
     }
-    None
+    Ok(())
+}
+
+/// A format that starts no program: `%G…` runs the signature program, and
+/// `%+G`, `%-G` and `% G` are the same with a sign between, so no `G` at all.
+/// A name git does not bring itself can be one that its configuration defines.
+fn is_plain_format(format: &str) -> bool {
+    const BUILT_IN: &[&str] = &["oneline", "short", "medium", "full", "fuller", "reference", "email", "raw"];
+    BUILT_IN.contains(&format) || (format.contains('%') && !format.contains('G'))
+}
+
+/// `git apply --numstat` counts a patch's lines instead of applying it. Only
+/// these options stand beside it, each spelled whole: git takes a shortened
+/// one, and several others switch applying on again or take the next word.
+fn apply_count(args: &[&str]) -> Result<(), String> {
+    for a in args {
+        let known = matches!(*a, "--numstat" | "--stat" | "--summary" | "-z" | "-R" | "--reverse" | "-")
+            || a.strip_prefix("-p").is_some_and(is_number)
+            || (!a.is_empty() && !a.starts_with('-') && !super::private_path::is_private_name(a));
+        if !known {
+            return Err(a.to_string());
+        }
+    }
+    if args.contains(&"--numstat") {
+        Ok(())
+    } else {
+        Err("git apply without --numstat".to_string())
+    }
 }
 
 /// The rule a `(tool, args)` hits, looking through the wrappers the splitter
@@ -331,7 +581,7 @@ mod tests {
     /// full-noun git mutations, the verb-denied `gh` nouns, and `gh api`.
     #[test]
     fn the_claude_rendering_is_the_shipped_disallowed_list() {
-        let list = claude_disallowed_tools();
+        let list = claude_disallowed_tools(false);
         let padded = format!(" {list} ");
         for fixed in ["Edit", "Write", "NotebookEdit", "Agent", "Workflow", "Task", "Bash(git commit:*)", "Bash(git push:*)", "Bash(gh api:*)"] {
             assert!(padded.contains(&format!(" {fixed} ")), "{fixed} missing from {list}");
@@ -389,9 +639,6 @@ mod tests {
             "git tag v1",
             "git cherry-pick abc",
             "git apply p.diff",
-            // The full-noun denies take the noun's read forms with them, on
-            // claude-code (`Bash(git stash:*)`) and so here: parity, not taste.
-            "git stash list",
             "true && (git reset --hard HEAD)",
             "ls | xargs git rm",
             "$(git push)",
@@ -421,6 +668,8 @@ mod tests {
             "git -C /tmp/x status",
             "git fetch origin",
             "git rev-parse HEAD",
+            "git stash list",
+            "git apply --numstat p.diff",
             "echo 'git push' > notes.txt",
             "grep -n 'git push' src/*.rs",
             "cat git-push.log",
@@ -486,5 +735,357 @@ mod tests {
         assert!(d.rule.contains("gh pr merge"), "{}", d.rule);
         let d = command_denial("gh api -X POST x").expect("denied");
         assert!(d.rule.contains("gh api"), "{}", d.rule);
+    }
+
+    /// The kept ban that refuses `command` on Claude Code: `*` stands for any
+    /// text of the whole line, a `:*` at the end for nothing or more words.
+    fn kept_ban(command: &str) -> Option<String> {
+        fn hits(pattern: &str, text: &str) -> bool {
+            match pattern.split_once('*') {
+                None => pattern == text,
+                Some((before, after)) => text
+                    .strip_prefix(before)
+                    .is_some_and(|rest| rest.char_indices().map(|(at, _)| at).chain([rest.len()]).any(|at| hits(after, &rest[at..]))),
+            }
+        }
+        let bans = opened_bans().join(" ");
+        let mut patterns = bans.split("Bash(").filter_map(|ban| ban.trim_end().strip_suffix(')'));
+        patterns
+            .find(|pattern| match pattern.strip_suffix(":*") {
+                Some(words) => command == words || command.starts_with(&format!("{words} ")),
+                None => hits(pattern, command),
+            })
+            .map(str::to_string)
+    }
+
+    /// What was measured on Claude Code 2.1.354, and what a ban still names.
+    #[test]
+    fn the_kept_bans_name_the_forms_that_write() {
+        for (command, ban) in [
+            ("gh api -f a=b repos/o/r/pulls", "gh api -f*"),
+            ("gh api repos/o/r/pulls -f a=b", "gh api * -f*=*"),
+            ("gh api repos/o/r/pulls -F body=@x", "gh api * -F*=*"),
+            ("gh api repos/o/r/pulls --input f", "gh api * --input*"),
+            ("gh api repos/o/r/pulls -X POST", "gh api * -X P*"),
+            ("git stash drop", "git stash drop:*"),
+            ("git stash", "git stash"),
+            ("git apply --numstat --cached x.patch", "git apply * --cached*"),
+            ("git apply -3 x.patch", "git apply -3*"),
+        ] {
+            assert_eq!(kept_ban(command).as_deref(), Some(ban), "{command}");
+        }
+        // The hook alone refuses these.
+        for command in ["gh api repos/o/r/pulls -X \"POST\"", "git apply --numstat x.patch -3", "git apply x.patch"] {
+            assert_eq!(kept_ban(command), None, "{command}");
+            assert_refused(command);
+        }
+    }
+
+    /// Both enforcers give one answer: the Codex hook through
+    /// [`command_denial`], the Claude hook through [`opened_denial`]. No ban
+    /// that Claude Code keeps beside its hook refuses the command either.
+    fn assert_passes(command: &str) {
+        assert_eq!(kept_ban(command), None, "{command:?} is an open read");
+        assert_eq!(command_denial(command), None, "{command:?} is an open read");
+        assert_eq!(opened_denial(command), None, "{command:?} is an open read");
+    }
+
+    fn assert_refused(command: &str) {
+        assert!(command_denial(command).is_some(), "{command:?} must be refused");
+        let d = opened_denial(command).unwrap_or_else(|| panic!("{command:?} must be refused by the hook that decides"));
+        assert!(d.hint.is_some(), "{command:?} says what passes");
+    }
+
+    #[test]
+    fn a_read_of_one_repository_passes() {
+        for command in [
+            "gh api repos/o/r",
+            "gh api /repos/o/r",
+            "gh api \"repos/o/r\"",
+            "gh api repos/o/r/pulls/1",
+            "gh api -X GET repos/o/r/pulls",
+            "gh api --method GET repos/o/r/pulls",
+            "gh api 'repos/o/r/issues?state=open'",
+            "gh api 'repos/o/r/contents/a?ref=x..y'",
+            "gh api 'repos/{owner}/{repo}/pulls'",
+            "gh api 'repos/:owner/:repo/pulls'",
+            "gh api 'repos/{owner}/{repo}/branches/{branch}'",
+            "gh api 'repos/{owner}/{repo}/commits/{branch}/check-runs'",
+            "gh api -H 'Accept: application/vnd.github.raw' repos/o/r/contents/README.md",
+            "gh api -H 'X-GitHub-Api-Version: 2022-11-28' --paginate --slurp repos/o/r/issues",
+            "gh api repos/o/r --jq .name",
+            "gh api repos/o/r -q .name --cache 1h",
+            "gh api repos/o/r/pulls | jq '.[].number' | head -5",
+            "gh api repos/o/r/pulls | cut -f1",
+            "gh api repos/o/r/pulls | grep -F x | cut -d: -f 2",
+            "/usr/bin/gh api repos/o/r",
+            // About the repository.
+            "gh api repos/o/r/keys",
+            "gh api repos/o/r/invitations",
+            "gh api repos/o/r/collaborators",
+            "gh api repos/o/r/installation",
+            "gh api repos/o/r/traffic/clones",
+            "gh api repos/o/r/actions/runners",
+            "gh api repos/o/r/security-advisories",
+            // Names in the repository, not the places of that name.
+            "gh api repos/o/r/contents/frontend/src/hooks/useCards.ts",
+            "gh api repos/o/r/contents/secrets/README.md",
+            "gh api repos/o/r/commits/hooks",
+            "gh api repos/o/r/git/ref/heads/hooks",
+            "gh api repos/o/r/contents/.env.example",
+        ] {
+            if command.starts_with('/') && !cfg!(unix) {
+                continue;
+            }
+            assert_passes(command);
+        }
+    }
+
+    #[test]
+    fn a_gh_api_call_that_is_no_plain_read_is_refused() {
+        for command in [
+            "gh api -X POST repos/o/r/issues -f title=x",
+            "gh api repos/o/r/issues -f title=x",
+            "gh api -X GET repos/o/r/issues -f state=open",
+            "gh api repos/o/r/issues -F body=@notes.md",
+            "gh api --method DELETE repos/o/r/git/refs/heads/x",
+            "gh api -XDELETE repos/o/r",
+            "gh api --method=PATCH repos/o/r",
+            "gh api -X delete repos/o/r",
+            "gh api repos/o/r/issues --input body.json",
+            "gh api repos/o/r/issues --input -",
+            "gh api graphql -f query='{viewer{login}}'",
+            "gh api graphql",
+            "gh api /graphql",
+            "gh api GraphQL",
+            "gh api -H 'X-HTTP-Method-Override: DELETE' repos/o/r",
+            "gh api -H 'Authorization: token x' repos/o/r",
+            "gh api -iXPOST repos/o/r/issues",
+            "gh api --some-new-flag repos/o/r",
+            "gh api -i repos/o/r",
+            "gh api --include repos/o/r",
+            "gh api --verbose repos/o/r",
+            "gh api --hostname other.example repos/o/r",
+            "gh api --hostname=other.example repos/o/r",
+            "gh api repos/o/r/pulls user",
+            "gh -R o/r api repos/o/r",
+            "gh api",
+            // The line around it.
+            "gh api repos/o/r/pulls && gh api -X DELETE repos/o/r",
+            "gh api repos/o/r/pulls; rm x",
+            "gh api repos/o/r/pulls > out.json",
+            "gh api repos/o/r/pulls | tee out.json",
+            "gh api repos/o/r/pulls | sh",
+            "gh api repos/o/r/pulls | xargs gh api -X DELETE",
+            "gh api repos/o/r/pulls | jq --rawfile k f .",
+            "gh api repos/o/r/pulls | grep -f patterns.txt",
+            "gh api repos/o/r/pulls | python3 -c 'print(1)'",
+            "echo $(gh api -X POST repos/o/r/issues)",
+            "gh api repos/o/r/pulls &",
+            "cd x && gh api repos/o/r",
+            "gh api repos/o/r\ngh api user",
+            "GH_HOST=other.example gh api repos/o/r",
+            "GH_CONFIG_DIR=/tmp/x gh api repos/o/r",
+            "GH_REPO=o/other gh api 'repos/{owner}/{repo}'",
+            "HTTPS_PROXY=http://x gh api repos/o/r",
+            "env gh api repos/o/r",
+            "xargs gh api -X DELETE < list",
+            "sh -c 'gh api -X POST repos/o/r/issues'",
+            "find . -exec gh api repos/o/r \\;",
+            "./gh api repos/o/r/pulls",
+            "/tmp/bin/gh api repos/o/r/pulls",
+            // A word the shell computes.
+            "gh api \"repos/o/r/pulls/$n\"",
+            "gh api \"repos/$x\"",
+            "gh api \"repos/o/r/$(cat f)\"",
+            "gh api \"repos/o/r/`cat f`\"",
+            "gh api repos/{owner,x}/r",
+            "gh api repos/{owner}/{repo}",
+        ] {
+            assert_refused(command);
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_no_repositorys_is_refused() {
+        for path in [
+            // Other roots.
+            "user", "/user", "user/emails", "user/keys", "user/repos", "user/orgs", "user/installations", "issues",
+            "notifications", "/notifications", "notifications/threads/1", "orgs/acme", "orgs/acme/members",
+            "organizations", "teams/1", "users/someone", "search/code?q=x", "gists", "rate_limit", "meta", "events",
+            "repositories/123", "app", "installation/repositories", "enterprises/x", "/", "",
+            // Look-alikes.
+            "repos", "repos/", "repos/o", "repos/o/", "repos//r", "reposx/o/r", "Repos/o/r", "REPOS/o/r",
+            "%72epos/o/r", "repos%2Fo%2Fr", " repos/o/r", "repos\\o\\r", "//repos/o/r", "//user", "///user",
+            "repos/o/r/", "repos/o/r//user", "repos/o/r x/pulls",
+            // Dot parts, plain and encoded.
+            "repos/../user", "repos/o/r/../../../user", "repos/o/r/..", "repos/./../notifications", "repos/./r",
+            "repos/o/r/%2e%2e/%2e%2e/%2e%2e/user", "repos/o/r/.%2E/.%2e/%2E./user", "repos/o/..%2f..%2f..%2fuser",
+            "repos/o/r/..\\..\\..\\user", "/repos/o/r/%2E%2E/%2E%2E/%2E%2E/notifications",
+            // Full addresses.
+            "https://api.github.com/user", "https://api.github.com/repos/o/r", "https://other.example/repos/o/r",
+            "http://api.github.com/repos/o/r", "HTTPS://api.github.com/user",
+            "https://api.github.com@other.example/repos/o/r", "api.github.com/repos/o/r",
+            // Placeholders in another place than their own.
+            "{owner}/{repo}", "orgs/{owner}", "users/{owner}", "repos/{owner}/{repo}/../../../user",
+            "repos/{owner}/../../user", "repos/{repo}/{owner}", "repos/{branch}/r", "repos/o/{branch}",
+            "repos/o/r/{owner}", "repos/o/r/{branch}", "repos/o/r/{other}",
+            // About the account, its organisation, or with a credential in the answer.
+            "repos/o/r/notifications", "repos/o/r/notifications?all=true", "repos/o/r/notifications#x",
+            "repos/o/r/notifications/", "repos/o/r/Notifications", "repos/o/r/%6eotifications",
+            "repos/o/r/subscription", "repos/o/r/teams", "repos/o/r/codespaces", "repos/o/r/codespaces/secrets",
+            "repos/o/r/codespaces/secrets/public-key", "repos/o/r/actions/organization-secrets",
+            "repos/o/r/actions/organization-variables", "repos/o/r/actions/secrets", "repos/o/r/actions/%73ecrets",
+            "repos/o/r/actions/secrets/NAME", "repos/o/r/actions/secrets?per_page=1",
+            "repos/o/r/environments/prod/secrets", "repos/o/r/dependabot/secrets", "repos/o/r/secret-scanning/alerts",
+            "repos/o/r/SECRET-scanning/alerts", "repos/o/r/secret-scanning/alerts/1/locations", "repos/o/r/hooks",
+            "/repos/o/r/hooks", "repos/o/r/hooks/1/config", "repos/o/r/hooks/1/deliveries",
+            "repos/o/r/actions/variables", "repos/o/r/environments/prod/variables",
+            "repos/o/r/branches/main/protection/restrictions/teams",
+            // A private file by its name.
+            "repos/o/r/contents/.env", "repos/o/r/contents/config/.env.production", "repos/o/r/contents/k/id_rsa",
+            "repos/o/r/contents/certs/x.pem", "repos/o/r/contents/.env?ref=main",
+        ] {
+            assert_refused(&format!("gh api '{path}'"));
+        }
+    }
+
+    #[test]
+    fn the_two_git_reads_pass() {
+        for command in [
+            "git stash list",
+            "git stash list -5",
+            "git stash list -n 5",
+            "git stash list -n5",
+            "git stash list --max-count=5",
+            "git stash list --oneline",
+            "git stash list --format=%gd",
+            "git stash list --format='%H %gs' --date=iso",
+            "git stash list --pretty=format:%h",
+            "git stash list --pretty=medium",
+            "git -C /tmp/x stash list",
+            "git --no-pager stash list",
+            "/usr/bin/git stash list",
+            "cd /tmp/x && git stash list; git status",
+            "git stash list | wc -l",
+            "git stash list 2>/dev/null",
+            "git stash list 2>&1 | head -3",
+            "git apply --numstat x.patch",
+            "git apply x.patch --numstat",
+            "git apply --numstat --stat --summary -z -p2 -R x.patch y.patch",
+            "git apply --reverse --numstat -",
+            "git diff | git apply --numstat",
+            "git apply --numstat < x.patch",
+            "git apply --numstat x.patch | head -3",
+            "git apply --numstat x.patch | cut -f3",
+            "git -C sub apply --numstat '../a b.patch'",
+        ] {
+            assert_passes(command);
+        }
+    }
+
+    #[test]
+    fn every_other_git_stash_and_apply_is_refused() {
+        for command in [
+            "git stash", "git stash -u", "git stash -k", "git stash -p", "git stash -m x", "git stash --all",
+            "git stash --staged", "git stash push", "git stash save x", "git stash pop", "git stash apply",
+            "git stash drop", "git stash clear", "git stash branch b", "git stash create", "git stash store x",
+            "git stash export --print", "git stash import x", "git stash show", "git stash show -p",
+            "git stash list --output=/tmp/x", "git stash list --output /tmp/x", "git stash list --no-walk",
+            "git stash list --anything-new", "git stash list -Sx --pickaxe-all", "git stash list stash@{0}",
+            "git stash list 'stash@{0}'", "git stash list -- path", "git stash list -p", "git stash list -p --ext-diff",
+            "git stash list -p --textconv", "git stash list -n x", "git stash list -n", "git stash list -5x",
+            "git stash list --format=%G?", "git stash list --format=tformat:%GS", "git stash list --pretty=format:%+GK",
+            "git stash list --format='% GK'", "git stash list --format=mine", "git stash list --format=",
+            "git stash list --pretty", "git stash list --form=%h", "git stash list $x", "git stash list \"$x\"",
+            "git stash list --date=$x", "git stash -- list", "git stash --list", "git stash List",
+            "git stash list && git stash drop", "git stash list; git stash pop",
+            "git stash list | xargs -n1 git stash drop", "echo $(git stash clear)",
+            "git -C other stash drop", "git -c x=y stash list", "git -c x=y stash pop", "git --git-dir=.git stash list",
+            "git --git-dir=.git stash clear", "git --work-tree=x stash list", "git --exec-path=/tmp/x stash list",
+            "git --config-env=a=b stash list", "git -p stash list", "git -C \"$x\" stash list",
+            "GIT_EXTERNAL_DIFF=x git stash list", "GIT_DIR=x git stash list", "env git stash list",
+            "timeout 5 git stash list", "timeout 5 git stash drop", "find . -exec git stash drop \\;",
+            "./git stash list", "/tmp/bin/git stash list", "sh -c 'git stash drop'",
+            // apply
+            "git apply x.patch", "git apply --check x.patch", "git apply --stat x.patch", "git apply --summary x.patch",
+            "git apply --numstat --apply x.patch", "git apply --apply --numstat x.patch",
+            "git apply --numstat --index x.patch", "git apply --numstat --cached x.patch",
+            "git apply --numstat -3 x.patch", "git apply --numstat --3way x.patch", "git apply --numstat --check x.patch",
+            "git apply --numstat --no-numstat x.patch", "git apply --directory --numstat x.patch",
+            "git apply --exclude --numstat x.patch", "git apply --include --numstat x.patch",
+            "git apply --whitespace --numstat x.patch", "git apply --numstat --whitespace=fix x.patch",
+            "git apply --numstat --exclude=x x.patch", "git apply --numstat --include=x x.patch",
+            "git apply --numstat --directory=x x.patch", "git apply -- --numstat", "git apply x.patch -- --numstat",
+            "git apply --numstat -- x.patch", "git apply --numstat --ap x.patch", "git apply --numstat --ind x.patch",
+            "git apply --numstat --cach x.patch", "git apply --numstat --3 x.patch", "git apply --numstat --rej x.patch",
+            "git apply --num x.patch", "git apply --numstat --build-fake-ancestor=/tmp/i x.patch",
+            "git apply --numstat --reject x.patch", "git apply --numstat -N x.patch",
+            "git apply --numstat --intent-to-add x.patch", "git apply --numstat --unsafe-paths x.patch",
+            "git apply --numstat -p x.patch", "git apply --numstat \"$x\"", "git apply --numstat *.patch",
+            "git apply --numstat id_rsa", "git apply --numstat a/.env",
+            "git apply --numstat x.patch && git apply x.patch", "xargs git apply < list",
+            "find . -name '*.patch' -exec git apply {} \\;", "git -C other apply x.patch",
+            "git -c apply.whitespace=fix apply --numstat x.patch",
+        ] {
+            assert_refused(command);
+        }
+    }
+
+    /// The hook that decides on Claude says nothing about the rest of the
+    /// list: that is the ban list's, in its own words.
+    #[test]
+    fn the_opened_kinds_are_judged_apart_from_the_rest() {
+        for command in ["git push", "gh pr merge 1", "git checkout x", "echo git stash drop", "ls"] {
+            assert_eq!(opened_denial(command), None, "{command:?}");
+        }
+        let d = opened_denial("git push && git stash drop").expect("the second command is looked at too");
+        assert_eq!(d.command, "git stash drop");
+        assert!(d.hint.unwrap().contains("`drop` is not one of them"));
+        assert_eq!(command_denial("git push").unwrap().hint, None);
+    }
+
+    /// What passes writes nothing: each form runs in a repository with a
+    /// change, a stage and a stash, and all of it is as before.
+    #[cfg(unix)]
+    #[test]
+    fn the_git_reads_leave_the_repository_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = |script: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", dir.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{script}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        sh("git init -q r && cd r && git config user.name t && git config user.email t@example.com \
+            && printf 'a\\n' > f && git add f && git commit -qm one \
+            && printf 'b\\n' > f && git stash push -q \
+            && printf 'c\\n' > f && git diff > ../x.patch && git checkout -q f \
+            && printf 'n\\n' > g && git add g && printf 'd\\n' > h");
+        let state = || sh("cd r && cat f g h && git ls-files -s && git rev-parse HEAD stash@{0} && ls -A . .git && git status --porcelain");
+        let before = state();
+        for (command, says) in [
+            ("git stash list", "WIP on"),
+            ("git stash list -1 --oneline", "stash@{0}"),
+            ("git stash list -n 1 --format='%gd %s' --date=iso", "stash@{"),
+            ("git --no-pager stash list --pretty=medium", "Reflog"),
+            ("git apply --numstat ../x.patch", "1\t1\tf"),
+            ("git apply --stat --summary --numstat -z -p1 ../x.patch", "1\t1\tf"),
+            ("git apply -R --numstat ../x.patch", "1\t1\tf"),
+            ("git apply --numstat < ../x.patch", "1\t1\tf"),
+            ("cat ../x.patch | git apply --numstat -", "1\t1\tf"),
+        ] {
+            assert_passes(command);
+            let out = sh(&format!("cd r && {command}"));
+            assert!(out.contains(says), "{command}: {out}");
+            assert_eq!(state(), before, "{command} changed something");
+        }
     }
 }

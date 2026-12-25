@@ -1703,6 +1703,16 @@ pub(crate) fn live_auth_probe() -> Box<AuthProbeFn> {
     Box::new(|dir| Box::pin(async move { crate::agents::spawn::auth_status("claude", dir.as_deref()).await }))
 }
 
+/// Whether this machine's claude-code refuses a call whose hook fails
+/// (`agents::spawn::hook_failure_blocks`). The test suite never runs that
+/// program, so there the answer is the one for a version it cannot read.
+async fn claude_hook_failure_blocks() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    crate::agents::spawn::hook_failure_blocks("claude").await
+}
+
 /// A probe that cannot tell (`Unreadable`), for tests that spawn without a
 /// CLI: never a refusal, never an identity.
 #[cfg(test)]
@@ -2562,6 +2572,24 @@ async fn build_participant_spawn(
         }
         crate::agents::runtime::Runtime::ClaudeCode => system_prompt,
     };
+    // A role with the shell that may not edit has three commands of which one
+    // read passes. Codex's hook always knows them; on claude-code they wait
+    // for a version whose hooks fail closed, so the text is added here, where
+    // both the connector and its version are known.
+    let runs_read_only = capabilities.grants(crate::agents::Capability::RunBash)
+        && !capabilities.grants(crate::agents::Capability::EditFiles);
+    let opened_reads = runs_read_only
+        && match runtime {
+            crate::agents::runtime::Runtime::Codex => true,
+            crate::agents::runtime::Runtime::ClaudeCode => {
+                std::env::current_exe().is_ok() && claude_hook_failure_blocks().await
+            }
+        };
+    let system_prompt = if opened_reads {
+        format!("{system_prompt}\n\n{}", crate::policy::read_only_rules::OPENED_READS_NOTE)
+    } else {
+        system_prompt
+    };
     // Persist the COMPOSED prompt on the row (1.0.0 Batch 7 P3, dissect #27):
     // the schema promised "stored so what the agent actually ran with is
     // inspectable" since 0044 and nothing ever wrote it — 0 of 158 rows on
@@ -2720,6 +2748,7 @@ async fn build_participant_spawn(
         capabilities,
         overrides,
         blank_cli_attribution,
+        opened_reads,
         sandbox,
         // Derived from the MCP secret, so a deferred candidate's ticket
         // authorizes nothing until its install registers that secret.
@@ -5563,6 +5592,47 @@ mod tests {
             email: Some(email.into()),
             org_id: Some(account_id.into()),
             subscription_type: Some("pro".into()),
+        }
+    }
+
+    /// The three commands with a read that passes are told to a role with the
+    /// shell that may not edit, and to nobody else. On Codex whatever its
+    /// version: its hook decides, and it fails closed.
+    #[tokio::test]
+    async fn the_opened_reads_are_told_only_to_a_shell_role_that_may_not_edit() {
+        for (grants, told) in [
+            (r#"["read_channel","run_bash"]"#, true),
+            (r#"["read_channel","run_bash","edit_files"]"#, false),
+            (r#"["read_channel"]"#, false),
+            ("not a list", false),
+        ] {
+            let s = Storage::memory().await.unwrap();
+            let dir = TempDir::new().unwrap();
+            let home = dir.path().join("codex-home").to_str().unwrap().to_string();
+            s.upsert_model(&astra_row("m-astra", &home)).await.unwrap();
+            let mut p = seed_hands_on(&s, "m-astra").await;
+            p.capabilities = grants.into();
+            let cfg = resolve_participant_config(&s, &p).await;
+            let (codex_probe, _) = fixed_codex_probe(chatgpt_account("me@example.com", "acct-1"), Some((&home, dir.path(), "sha256:first")));
+            let spawn_cfg = participant_spawn_config(
+                &s,
+                &p,
+                cfg,
+                &Paths::for_data_dir(dir.path().to_path_buf()),
+                &None,
+                "prompt".into(),
+                "127.0.0.1:4242".parse().unwrap(),
+                dir.path(),
+                None,
+                &SignalingBridge::new(),
+                &*never_claude_probe(),
+                &*codex_probe,
+            )
+            .await
+            .unwrap();
+            assert_eq!(spawn_cfg.opened_reads, told, "{grants}");
+            let prompt = std::fs::read_to_string(&spawn_cfg.system_prompt_path).unwrap();
+            assert_eq!(prompt.ends_with(crate::policy::read_only_rules::OPENED_READS_NOTE), told, "{grants}: {prompt}");
         }
     }
 

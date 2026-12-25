@@ -73,6 +73,68 @@ fn the_tool_gate_hook_lints_first_and_still_passes_a_benign_command() {
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
 }
 
+/// The hook that decides on the three kinds with a read that passes, as
+/// claude-code runs it: silent on such a read and on every other command, a
+/// refusal naming what passes for the rest, whatever tool carries the command,
+/// and a refusal too when the payload cannot be read, whatever the flags.
+#[test]
+fn the_read_only_gate_passes_the_reads_and_refuses_what_it_cannot_read() {
+    for passes in ["gh api repos/o/r/pulls", "git stash list", "git apply --numstat x.patch", "git push", "ls"] {
+        let (code, out, err) = hook("read-only-gate", "/bin/zsh", passes);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "{passes}");
+    }
+    for (refused, says) in [
+        ("gh api user", "only as a read of a repository"),
+        ("cd x && git stash drop", "`drop` is not one of them"),
+        ("git apply x.patch", "`git apply --numstat <patch>`"),
+    ] {
+        let (code, out, err) = hook("read-only-gate", "/bin/zsh", refused);
+        assert_eq!((code, out.as_str()), (2, ""), "{refused}: {err}");
+        assert!(err.contains(says), "{refused}: {err}");
+    }
+    let raw = |args: &[&str], payload: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bot-hq"))
+            .args(["policy-check", "read-only-gate"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // One that ends before it reads closes the pipe; the code says so.
+        let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
+        child.wait_with_output().unwrap().status.code()
+    };
+    for unreadable in ["", "not json", "{}", r#"{"tool_name":"Bash","tool_input":{}}"#, r#"{"tool_input":{"command":3}}"#] {
+        assert_eq!(raw(&[], unreadable), Some(2), "{unreadable:?}");
+    }
+    assert_eq!(raw(&["--no-such-flag"], "not json"), Some(2));
+    let monitor = |command: &str| serde_json::json!({"tool_name": "Monitor", "tool_input": {"command": command}}).to_string();
+    assert_eq!(raw(&[], &monitor("git stash drop")), Some(2));
+    assert_eq!(raw(&[], &monitor("git stash list")), Some(0));
+    // A socket to watch is no shell command; anything beside it is.
+    let socket = |tool: &str, more: &str| format!(r#"{{"tool_name":"{tool}","tool_input":{{"ws":{{"url":"wss://example.test"}}{more}}}}}"#);
+    assert_eq!(raw(&[], &socket("Monitor", "")), Some(0));
+    assert_eq!(raw(&[], &socket("Monitor", r#","command":3"#)), Some(2));
+    assert_eq!(raw(&[], &socket("Monitor", r#","command":"git stash drop""#)), Some(2));
+    assert_eq!(raw(&[], &socket("Bash", "")), Some(2));
+    assert_eq!(raw(&[], r#"{"tool_name":"Monitor","tool_input":{}}"#), Some(2));
+}
+
+/// A program that is not there refuses as well: the line claude-code runs
+/// ends in `|| exit 2` (`agents::spawn::read_only_gate_hook`).
+#[cfg(unix)]
+#[test]
+fn a_missing_program_refuses_behind_the_read_only_gate() {
+    let status = Command::new("/bin/sh")
+        .args(["-c", "\"/nonexistent/bot-hq\" policy-check read-only-gate || exit 2"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+}
+
 /// The private-path check (#217, option B): the executor's, the reviewer's
 /// and a native task's Bash hook refuse a private file named in a shape
 /// Claude Code does not analyse or given to a measured reading command

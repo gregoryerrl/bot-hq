@@ -117,10 +117,15 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
     let Some(sub) = args.first() else {
         return Err(anyhow!(
             "usage: bot-hq policy-check \
-             {{commit-msg|pre-commit|post-commit|pre-push|tool-gate|shell-lint|codex-gate|prompt-gate|handoff-due|compact-handoff|compact-user-words|compact-gate-results|pre-compact}} \
+             {{commit-msg|pre-commit|post-commit|pre-push|tool-gate|shell-lint|read-only-gate|codex-gate|prompt-gate|handoff-due|compact-handoff|compact-user-words|compact-gate-results|pre-compact}} \
              --data-dir <P> [--project <Q>] [--session <S>] [--msg-file <F>]"
         ));
     };
+    // Before the flags are read: this one decides alone, so no error of theirs
+    // may end it with an exit code that lets the call go on.
+    if sub == "read-only-gate" {
+        return Ok(run_read_only_gate());
+    }
     let mut data_dir: Option<PathBuf> = None;
     let mut project: Option<String> = None;
     let mut session: Option<String> = None;
@@ -2231,6 +2236,10 @@ pub(crate) fn codex_gate_decision(
                 return (0, None);
             };
             if let Some(denial) = command_denial(command) {
+                // A kind with a read that passes says which one does.
+                if let Some(hint) = &denial.hint {
+                    return (2, Some(format!("bot-hq codex-gate: BLOCKED for a read-only role — `{}`. {hint}", denial.command)));
+                }
                 return (
                     2,
                     Some(format!(
@@ -2363,6 +2372,43 @@ fn run_shell_lint(data_dir: &Path, session_id: Option<&str>) -> Result<i32> {
         return Ok(2);
     }
     Ok(0)
+}
+
+/// The hook that decides, for a Claude participant that may not edit, on `gh
+/// api`, `git stash` and `git apply` (`read_only_rules::opened_denial`); every
+/// other command is the deny list's. A pass exits 0 and prints nothing, as
+/// [`run_shell_lint`] says. What it cannot read it refuses: no whole ban
+/// stands behind it (`agents::spawn::read_only_gate_hook`).
+fn run_read_only_gate() -> i32 {
+    use std::io::Read;
+    let mut payload = String::new();
+    let read = std::io::stdin().read_to_string(&mut payload).is_ok();
+    match read_only_gate_refusal(if read { &payload } else { "" }) {
+        Some(refusal) => {
+            eprintln!("{refusal}");
+            2
+        }
+        None => 0,
+    }
+}
+
+/// [`run_read_only_gate`]'s answer to a payload. The tool's name does not
+/// matter: whatever carries a shell command is judged by it. The one call that
+/// may come without is Monitor's, which can watch a socket and runs no shell.
+fn read_only_gate_refusal(payload: &str) -> Option<String> {
+    use crate::policy::read_only_rules::opened_denial;
+    let payload: Option<serde_json::Value> = serde_json::from_str(payload).ok();
+    let input = payload.as_ref().and_then(|p| p.get("tool_input")?.as_object());
+    let monitor = payload.as_ref().is_some_and(|p| p.get("tool_name").is_some_and(|name| name == "Monitor"));
+    if monitor && input.is_some_and(|input| input.contains_key("ws") && !input.contains_key("command")) {
+        return None;
+    }
+    let command = input.and_then(|input| input.get("command")?.as_str());
+    let Some(command) = command else {
+        return Some("bot-hq could not read this call's command, so it is refused. Try it once more.".to_string());
+    };
+    let denial = opened_denial(command)?;
+    Some(format!("BLOCKED: `{}`. {}", denial.command, denial.hint.unwrap_or_default()))
 }
 
 /// The zsh trap's refusal for an agent's Bash `command` — `None` unless the

@@ -460,6 +460,13 @@ fn private_name(word: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: O
     None
 }
 
+/// Whether a file's name alone marks it as private, wherever the file is: an
+/// environment file or a key file. For a name whose folder is not on this
+/// machine.
+pub(crate) fn is_private_name(name: &str) -> bool {
+    private_name(name, None, None, None, None).is_some()
+}
+
 /// Reading commands that Claude Code's own file rules let through with a
 /// private file as their argument, in any shape (the user's pick of
 /// 2026-12-16; measured that day on Claude Code 2.1.347 in bypass mode, and
