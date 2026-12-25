@@ -2292,8 +2292,14 @@ mod tests {
     #[tokio::test]
     async fn a_write_is_indexed_after_another_writer_lets_go() {
         let (bridge, storage, _tmp, mut writer) = with_a_writer_in_the_way().await;
+        // The lock goes a moment after the file is saved, which takes git some
+        // time: the index step has met it by then.
+        let saved = Arc::clone(&bridge);
         let let_go = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            while !saved.cl_write_log.lock().unwrap().contains_key("s1") {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();
         });
         let said = bridge.cl_write_file("s1".into(), "hands".into(), "bot-hq".into(), "notes.md".into(),
