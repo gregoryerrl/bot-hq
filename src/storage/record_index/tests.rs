@@ -97,6 +97,13 @@ impl Fixture {
         Indexer::open(&self.path, &self.path.with_file_name(FILE_NAME), redact).await
     }
 
+    /// Asked before the file is deleted: Windows deletes no file that is still
+    /// open. The last connection to close takes the log with it, so a log that
+    /// stands tells of an open one on every system.
+    fn nothing_holds_the_index(&self) {
+        assert!(!self.path.with_file_name(format!("{FILE_NAME}-wal")).exists(), "a connection to the index is still open");
+    }
+
     /// Everything there is, indexed; and the index open for questions.
     async fn indexed(&self) -> (Arc<RecordIndex>, Indexer) {
         let mut indexer = self.indexer().await.unwrap();
@@ -457,6 +464,7 @@ async fn content(index: &RecordIndex) -> Vec<(String, Vec<(i64, i64, i64, i64)>)
     }
     let count: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM item), (SELECT COUNT(*) FROM fts)").fetch_one(&mut connection).await.unwrap();
     out.push(("rows".into(), vec![(count.0, count.1, 0, 0)]));
+    connection.close().await.unwrap();
     out
 }
 
@@ -492,7 +500,7 @@ async fn followed_with_stops_it_equals_a_fresh_one() {
             1 => drop((indexer.sweep_documents().await.unwrap(), indexer.sweep_library().await.unwrap())),
             2 => drop(indexer.sweep_cards().await.unwrap()),
             _ => {
-                drop(indexer);
+                indexer.close().await;
                 indexer = f.indexer().await.unwrap();
             }
         }
@@ -501,7 +509,8 @@ async fn followed_with_stops_it_equals_a_fresh_one() {
     let index = f.index();
     let followed = content(&index).await;
     assert!(followed[0].1.len() > 60 && followed[2].1.len() > 5, "{followed:?}");
-    drop(indexer);
+    indexer.close().await;
+    f.nothing_holds_the_index();
     index.discard().await.unwrap();
     all(&mut f.indexer().await.unwrap()).await;
     assert_eq!(content(&index).await, followed);
@@ -557,13 +566,19 @@ async fn a_parts_number_is_not_given_twice() {
 async fn a_file_of_another_version_or_record_is_refused() {
     let f = fixture().await;
     f.row("s1", "participant", "text", "zebra").await;
-    all(&mut f.indexer().await.unwrap()).await;
+    let mut indexer = f.indexer().await.unwrap();
+    all(&mut indexer).await;
+    indexer.close().await;
     let file = f.path.with_file_name(FILE_NAME);
     let on_index = |sql: &'static str| {
         let file = file.clone();
-        async move { sqlx::query(sql).execute(&mut index_options(&file).connect().await.unwrap()).await.unwrap() }
+        async move {
+            let mut connection = index_options(&file).connect().await.unwrap();
+            sqlx::query(sql).execute(&mut connection).await.unwrap();
+            connection.close().await.unwrap();
+        }
     };
-    f.indexer().await.unwrap();
+    f.indexer().await.unwrap().close().await;
     for (change, back) in [
         ("UPDATE mark SET derivation = derivation + 1", "UPDATE mark SET derivation = derivation - 1"),
         // A migration ran on the record.
@@ -573,7 +588,7 @@ async fn a_file_of_another_version_or_record_is_refused() {
         on_index(change).await;
         assert!(f.indexer().await.err().unwrap().remake, "{change}");
         on_index(back).await;
-        f.indexer().await.unwrap();
+        f.indexer().await.unwrap().close().await;
     }
     // Another record was put in its place: the same number, another message.
     sqlx::query("UPDATE messages SET content = 'zebra of another day'").execute(f.db.pool()).await.unwrap();
@@ -581,6 +596,7 @@ async fn a_file_of_another_version_or_record_is_refused() {
     sqlx::query("DELETE FROM messages").execute(f.db.pool()).await.unwrap();
     assert!(f.indexer().await.err().unwrap().remake);
     // No database at all.
+    f.nothing_holds_the_index();
     f.index().discard().await.unwrap();
     std::fs::write(&file, "no database, and long enough to be looked at as one ".repeat(40)).unwrap();
     let trouble = f.indexer().await.err().unwrap();
