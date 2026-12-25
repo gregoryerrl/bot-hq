@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A Driver's read of what changed leaves nothing out at its edge.** `app_control since` left out a document or a finding written in the same millisecond as the mark it starts from. Such a one is told now, and told again in every read that starts from a mark of that time; a document's time in the reply is then the mark's. (#276)
+
 **A review counts only when the reviewer read it.** A command that waits for a review went on to your card when the reviewer's turn was over, also when the reviewer had passed that turn or the turn had been cut off or had failed. It goes on now only after a turn that received the whole text, ended by itself and was not a pass. Otherwise the text is shown to the reviewer again: after two passes, or three turns that broke off, it stays queued, a line in the chat says how to go on, and a question in your tray, which says that bot-hq wrote it, asks whether to show it again or to drop it. That question approves nothing: nothing runs without the read. A message from you or from a Driver into the session shows the text to its reviewer again too, unless you chose to drop it, and the reminder an idle session gets names the command that waits. A turn that met the provider's limit does not count; the text is shown again when the reviewer works again. The same rule holds where a text the reviewer already had needs no new read, and for the check before a merge or a close. After a restart of bot-hq a waiting command is shown to its reviewer once more.
 
 **A card says what the reviewer saw.** It names the time of the read and says that the whole text was received. For a merge, a close and the like, where the command itself is not shown first, the card says so.

@@ -1661,8 +1661,11 @@ cut, with `reason_bytes` and `halt_id`), `decisions [{choice_id, kind, first_lin
 (pending now, newest 10), `messages [{id, author, at, text (120 B)}]` (the
 journal's `message` rows in range, newest 20 — so a message journaled after
 the mark is in whatever its own id), `documents [{slug, bytes, by, at}]` and
-`findings {opened, changed, open}` (by `updated_at` after the mark's time:
-`documents_by: "updated_at"`), `phase {current, votes [{agent, target}]}`,
+`findings {opened, changed, open}` (by their times, from the mark's time on:
+`documents_by: "updated_at"`; no id orders them against the journal, so one
+written in the mark's own millisecond is told and can be told twice, and a
+finding filed in it and touched since counts as `opened` and as `changed`),
+`phase {current, votes [{agent, target}]}`,
 `cut`. Native: `events`, `markers` and `tasks [{task, status, run, sight,
 last_said (300 B), report {state, revision, bytes}, messages_waiting}]` — at
 most 5, the tasks the project's journal rows name (`(task id N, run R)` in their

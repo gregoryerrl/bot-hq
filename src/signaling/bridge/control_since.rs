@@ -8,8 +8,11 @@
 //! between two. Messages come from the journal's `message` rows (their
 //! `ref_id` is the message id), so a message persisted before the mark but
 //! journaled after it is in. Documents and findings have no journal identity:
-//! they are read from their tables by `updated_at` after the mark's time
+//! they are read from their tables by their times, from the mark's time on
 //! (`documents_by: "updated_at"` says so), their journal counts are exact.
+//! What was written in the mark's own millisecond may stand on either side of
+//! it, and nothing says which: it is told, so it can be told twice, and is
+//! never left out (feedback #276).
 use super::*;
 use crate::storage::ControlActor;
 use anyhow::Context;
@@ -234,7 +237,7 @@ impl SignalingBridge {
             .collect::<Vec<_>>());
         let documents: Vec<(String, i64, Option<String>, String)> = sqlx::query_as(
             "SELECT slug, length(CAST(body AS BLOB)), last_writer, updated_at FROM session_documents \
-             WHERE session_id = ? AND (? IS NULL OR updated_at > ?) ORDER BY updated_at DESC, id DESC LIMIT ?",
+             WHERE session_id = ? AND (? IS NULL OR updated_at >= ?) ORDER BY updated_at DESC, id DESC LIMIT ?",
         )
         .bind(session_id)
         .bind(mark_at)
@@ -249,14 +252,15 @@ impl SignalingBridge {
             .map(|(slug, bytes, by, at)| json!({"slug": slug, "bytes": bytes, "by": by, "at": at}))
             .collect::<Vec<_>>());
         reply["documents_by"] = json!("updated_at");
+        // One filed in the mark's millisecond counts as opened, and as changed
+        // too once anything was done to it: its filing may have been told
+        // before, and its change must not go untold for that.
         let (opened, changed, open): (i64, i64, i64) = sqlx::query_as(
-            "SELECT COALESCE(SUM(? IS NULL OR created_at > ?), 0), COALESCE(SUM(? IS NOT NULL AND created_at <= ? AND updated_at > ?), 0), \
-             COALESCE(SUM(status = 'open'), 0) FROM findings WHERE session_id = ?",
+            "SELECT COALESCE(SUM(?1 IS NULL OR created_at >= ?1), 0), \
+             COALESCE(SUM(?1 IS NOT NULL AND created_at <= ?1 AND updated_at >= ?1 \
+               AND (updated_at > created_at OR status <> 'open' OR raise_count > 1 OR reviewer_approved <> 0)), 0), \
+             COALESCE(SUM(status = 'open'), 0) FROM findings WHERE session_id = ?2",
         )
-        .bind(mark_at)
-        .bind(mark_at)
-        .bind(mark_at)
-        .bind(mark_at)
         .bind(mark_at)
         .bind(session_id)
         .fetch_one(storage.pool())
@@ -484,12 +488,6 @@ mod tests {
         let empty = since(&r, "t", SinceFrom::Default).await;
         assert_eq!((empty["mark"]["since_id"].clone(), empty["mark"]["source"].clone(), empty["next_since_id"].clone()), (json!(0), json!("last_100"), json!(0)));
         let before = journal(&r, "t", "activity", None).await;
-        // A document counts by its time, not by an id: it must be written in
-        // a later millisecond than the mark.
-        let marked = r.storage.control_event_by_id(before).await.unwrap().unwrap().at;
-        while crate::storage::now_utc() <= marked {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
         let m1 = message(&r, "t", "eyes", "First finding\nsecond line").await;
         journal(&r, "t", "message", Some(m1.to_string())).await;
         let m2 = message(&r, "t", "user", "Go").await;
@@ -536,6 +534,60 @@ mod tests {
         assert!(r.bridge.control_since(&r.storage, &r.actor, "nope", SinceFrom::Default).await.unwrap_err().to_string().contains("does not exist"));
         assert!(r.bridge.control_since(&r.storage, &r.actor, "t", SinceFrom::Id(1 << 40)).await.unwrap_err().to_string().contains("since_id must be"));
         assert!(r.bridge.control_since(&r.storage, &r.actor, "condition:x", SinceFrom::Default).await.unwrap_err().to_string().contains("read with events"));
+    }
+
+    /// Feedback #276: what was written in the mark's own millisecond is told.
+    /// A document is listed; a finding filed in it counts as opened, and as
+    /// changed only when something was done to it. A millisecond before the
+    /// mark, neither is told.
+    #[tokio::test]
+    async fn what_shares_the_marks_millisecond_is_told() {
+        use crate::storage::{FindingSeverity, FindingStatus};
+        const BEFORE: &str = "2026-01-02T03:04:05.677Z";
+        const TIE: &str = "2026-01-02T03:04:05.678Z";
+        const AFTER: &str = "2026-01-02T03:04:05.679Z";
+        let r = rig().await;
+        let mark = journal(&r, "t", "activity", None).await;
+        sqlx::query("UPDATE control_events SET at = ? WHERE id = ?").bind(TIE).bind(mark).execute(r.storage.pool()).await.unwrap();
+        for (slug, at) in [("before", BEFORE), ("tie", TIE), ("after", AFTER)] {
+            r.storage.upsert_session_document("t", slug, "b", None).await.unwrap();
+            sqlx::query("UPDATE session_documents SET updated_at = ? WHERE session_id = 't' AND slug = ?").bind(at).bind(slug).execute(r.storage.pool()).await.unwrap();
+        }
+        let slugs = |read: &Value| read["documents"].as_array().unwrap().iter().map(|d| d["slug"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let read = since(&r, "t", SinceFrom::Id(mark)).await;
+        assert_eq!(slugs(&read), ["after", "tie"]);
+        // The same for an instant.
+        assert_eq!(slugs(&since(&r, "t", SinceFrom::At(TIE.into())).await), ["after", "tie"]);
+
+        // Each finding alone: when it was filed, when last touched, whether
+        // it was settled, and what it adds to (opened, changed).
+        for (created, updated, settled, told) in [
+            (BEFORE, BEFORE, true, (0, 0)),
+            (BEFORE, TIE, true, (0, 1)),
+            (BEFORE, AFTER, true, (0, 1)),
+            (TIE, TIE, false, (1, 0)),
+            (TIE, TIE, true, (1, 1)),
+            (TIE, AFTER, true, (1, 1)),
+            (AFTER, AFTER, false, (1, 0)),
+            (AFTER, AFTER, true, (1, 0)),
+        ] {
+            r.storage.insert_finding("t", "f", "eyes", FindingSeverity::Advisory, "a nit", None).await.unwrap();
+            if settled {
+                r.storage.disposition_finding("t", "f", FindingStatus::Fixed, Some("done"), "hands").await.unwrap();
+            }
+            sqlx::query("UPDATE findings SET created_at = ?, updated_at = ? WHERE finding_uid = 'f'").bind(created).bind(updated).execute(r.storage.pool()).await.unwrap();
+            let read = since(&r, "t", SinceFrom::Id(mark)).await;
+            assert_eq!(read["findings"], json!({"opened": told.0, "changed": told.1, "open": i64::from(!settled)}), "filed {created}, touched {updated}, settled: {settled}");
+            sqlx::query("DELETE FROM findings").execute(r.storage.pool()).await.unwrap();
+        }
+        // In the mark's millisecond the other two marks of a change count too.
+        for change in ["raise_count = 2", "reviewer_approved = 1"] {
+            r.storage.insert_finding("t", "f", "eyes", FindingSeverity::Advisory, "a nit", None).await.unwrap();
+            sqlx::query(&format!("UPDATE findings SET created_at = ?1, updated_at = ?1, {change}")).bind(TIE).execute(r.storage.pool()).await.unwrap();
+            let read = since(&r, "t", SinceFrom::Id(mark)).await;
+            assert_eq!(read["findings"], json!({"opened": 1, "changed": 1, "open": 1}), "{change}");
+            sqlx::query("DELETE FROM findings").execute(r.storage.pool()).await.unwrap();
+        }
     }
 
     /// The frontier: a message persisted before the mark but journaled after
