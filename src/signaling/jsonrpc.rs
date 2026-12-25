@@ -8,7 +8,7 @@ use crate::signaling::bridge::{ApprovalContext, SignalingBridge};
 use crate::signaling::protocol::*;
 use crate::signaling::response::{internal_err_no_prefix, render_atoms, result_json};
 use crate::signaling::tool_args::{
-    arg_feedback_id, arg_opt_str, arg_required_str, arg_required_str_array,
+    arg_feedback_id, arg_opt_str, arg_required_str, arg_required_str_array, arrived, missing_field,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -869,7 +869,16 @@ async fn call_tool(
     }
     match name {
         "app_control" => {
-            let request = serde_json::from_value(args).map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e.to_string()))?;
+            let action = args.get("action").and_then(Value::as_str).map(|a| format!(" {a}")).unwrap_or_default();
+            let request = match serde_json::from_value(args) {
+                Ok(request) => request,
+                // One line that names the field, as a tool's answer: as a
+                // protocol error a client wraps it in a stack trace.
+                Err(e) => match missing_field(&e.to_string()) {
+                    Some(field) => return Ok(ToolCallResult::error(format!("app_control{action} needs {field}; nothing was done"))),
+                    None => return Err(JsonRpcError::new(JsonRpcError::INVALID_PARAMS, e.to_string())),
+                },
+            };
             match bridge.app_control(&caller.session_id, &caller.agent, request, caller.token_proof.as_ref()).await {
                 Ok(value) => Ok(ToolCallResult::text(value.to_string())),
                 Err(error) => Ok(ToolCallResult::error(format!("{error:#}"))),
@@ -1684,7 +1693,7 @@ async fn call_tool(
                 (None, None) => {
                     return Err(JsonRpcError::new(
                         JsonRpcError::INVALID_PARAMS,
-                        "missing `body` (or `content_path` to read the body from a file)",
+                        format!("missing `body` (or `content_path` to read the body from a file){}", arrived(&args)),
                     ))
                 }
                 (Some(b), None) => b.to_string(),
@@ -6277,6 +6286,21 @@ mod tests {
         assert_eq!(parsed(&tool(&bridge, caller(), "session_doc_search", json!({"query": "absent"})).await.unwrap()), json!([]));
     }
 
+    /// Feedback #230: a call of `app_control` that lacks a field is answered in
+    /// one line that names it, as a tool's refusal and not as a protocol error.
+    #[tokio::test]
+    async fn app_control_says_in_one_line_which_field_a_call_lacks() {
+        use crate::agents::{CapabilitySet, ResolvedCapabilities};
+        let (bridge, _storage) = two_role_session().await;
+        let mut driver = caller();
+        driver.capabilities = ResolvedCapabilities::Known(CapabilitySet::from_slugs(&["control_bot_hq"]));
+        let said = tool(&bridge, driver.clone(), "app_control", json!({"action": "tray"})).await.unwrap();
+        assert_eq!(said, "app_control tray needs session_id; nothing was done");
+        let said = tool(&bridge, driver.clone(), "app_control", json!({"session_id": "s1"})).await.unwrap();
+        assert_eq!(said, "app_control needs action; nothing was done");
+        assert!(tool(&bridge, driver, "app_control", json!({"action": "no_such_action"})).await.is_err());
+    }
+
     /// Without a query a library over a page answers its key files, the
     /// `_globals` files and the newest others, counts the rest by folder, and
     /// `offset` goes on where it stopped; a query answers with every match.
@@ -6465,7 +6489,7 @@ mod tests {
         std::fs::write(&too_big, "x".repeat(300_000)).unwrap();
         for (args, needle) in [
             (json!({"slug": "e", "body": "x", "content_path": log.to_str().unwrap()}), "not both"),
-            (json!({"slug": "e"}), "missing `body`"),
+            (json!({"slug": "e", "text": "x"}), "missing `body` (or `content_path` to read the body from a file); the call carried: slug, text"),
             (json!({"slug": "e", "content_path": "relative/suite.log"}), "absolute path"),
             (json!({"slug": "e", "content_path": tmp.path().join("absent.log").to_str().unwrap()}), "absent.log"),
             (json!({"slug": "e", "content_path": too_big.to_str().unwrap()}), "capped at 256 KiB"),

@@ -799,7 +799,8 @@ impl SignalingBridge {
         Some(format!(
             "{what}. Nothing was changed. Read it whole first (session_doc_read with no lines, grep or \
              heading; a too-long doc is read whole in line ranges from 1 to its end), then write again — \
-             or change only your part with session_doc_edit, or add to it with mode: \"append\".",
+             or change only your part with session_doc_edit, or add to it with mode: \"append\". This call's \
+             text was not kept: save it to a file now, and the next call takes it with content_path.",
         ))
     }
 

@@ -11,7 +11,42 @@ pub(super) fn arg_required_str(args: &Value, key: &str) -> Result<String, JsonRp
     args.get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("missing {key}")))
+        .ok_or_else(|| match args.get(key) {
+            Some(other) if !other.is_null() => JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{key} must be a string, and it came as {}", kind_of(other))),
+            _ => JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("missing {key}{}", arrived(args))),
+        })
+}
+
+fn kind_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// What a refusal for a missing argument adds: the names that did arrive, so
+/// a caller that sent the value under another key sees which (feedback #153).
+/// Names only, never a value.
+pub(super) fn arrived(args: &Value) -> String {
+    const NAMES: usize = 12;
+    let Some(object) = args.as_object() else {
+        return format!("; the arguments came as {}, not as an object", kind_of(args));
+    };
+    if object.is_empty() {
+        return "; the call carried no arguments".into();
+    }
+    let names: Vec<String> = object.keys().take(NAMES).map(|k| crate::core::session::truncate_chars(k, 40)).collect();
+    let more = object.len().saturating_sub(NAMES);
+    format!("; the call carried: {}{}", names.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
+}
+
+/// The field a serde refusal says is missing.
+pub(super) fn missing_field(error: &str) -> Option<&str> {
+    error.strip_prefix("missing field `")?.split('`').next()
 }
 
 /// Extract an optional string argument. None if absent or non-string.
@@ -52,6 +87,19 @@ pub(super) fn arg_feedback_id(args: &Value) -> Result<i64, JsonRpcError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_missing_argument_is_refused_with_the_names_that_arrived() {
+        let said = |args: Value| arg_required_str(&args, "body").unwrap_err().message;
+        let other = said(json!({"slug": "plan", "content": "a private text"}));
+        assert!(other.starts_with("missing body; the call carried: ") && other.contains("slug") && other.contains("content") && !other.contains("private"), "{other}");
+        assert_eq!(said(json!({})), "missing body; the call carried no arguments");
+        assert_eq!(said(json!({"body": null})), "missing body; the call carried: body");
+        assert_eq!(said(json!({"body": {"text": "x"}})), "body must be a string, and it came as an object");
+        assert_eq!(said(json!("text")), "missing body; the arguments came as a string, not as an object");
+        let many: serde_json::Map<String, Value> = (10..30).map(|i| (format!("k{i}"), json!(1))).collect();
+        assert!(said(Value::Object(many)).ends_with(" and 8 more"));
+    }
 
     #[test]
     fn a_feedback_id_is_a_number_or_a_copied_reference() {
