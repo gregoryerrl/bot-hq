@@ -773,6 +773,19 @@ describe("the Driver radio", () => {
     }
   });
 
+  it("stays where the last link tuned it, when a card's link before it waits for a slow read", async () => {
+    let answer = () => {};
+    halts = new Promise((done) => (answer = () => done([]))) as unknown as unknown[];
+    const router = renderRelay();
+    await waitFor(() => expect(calls("list_session_halts").length).toBeGreaterThan(0));
+    await act(() => router.navigate("/relay?open=c-s-drv"));
+    await act(() => router.navigate("/relay?radio=s-drv&pane=log"));
+    await act(async () => answer());
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    expect(await radio().findByRole("tab", { name: "Log" })).toHaveAttribute("aria-selected", "true");
+    expect(radio().queryByRole("region", { name: /^Question from/ })).toBeNull();
+  });
+
   it("gives an open card the stations' room, until it is closed or they are asked for", async () => {
     renderRelay();
     const stationsShown = () => radio().queryAllByRole("region", { name: /^Driver of/ }).length;

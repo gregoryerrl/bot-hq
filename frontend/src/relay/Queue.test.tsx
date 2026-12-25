@@ -652,7 +652,9 @@ describe("the queue's reads", () => {
     expect(run.getByText("Answered: Approve — the Driver “fix the parser #7”")).toBeInTheDocument();
     // Opened, it says all that was asked, the command with it.
     expect(run.queryByText("git push origin feature")).toBeNull();
-    fireEvent.click(run.getByRole("button", { name: "Run: git push origin feature", expanded: false }));
+    fireEvent.click(run.getByRole("button", { name: "Run: git push origin feature", expanded: false }), { detail: 1 });
+    // The second click of a double click does not fold it again.
+    fireEvent.click(run.getByRole("button", { expanded: true }), { detail: 2 });
     expect(run.getByText("git push origin feature").tagName).toBe("PRE");
     expect(run.getByRole("button", { expanded: true })).toHaveTextContent(/^Run gated command/);
     // A withdrawn row keeps no time of its own: when it was asked is said as that.
