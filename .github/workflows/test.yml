@@ -67,6 +67,10 @@ jobs:
       matrix:
         os: [ubuntu-22.04, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # No debug info: nothing here prints a backtrace (RUST_BACKTRACE is not
+      # set), and a failed assertion names its file and line without it.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Linux webkit/gtk dev packages
@@ -99,6 +103,9 @@ jobs:
       # --no-fail-fast: without it the first failing test binary stops the
       # run, and every later binary (the integration tests after `--lib`)
       # goes unrun and unreported.
+      # Compiled in a step of its own, so that a run shows what each part took.
+      - name: Backend tests (compile)
+        run: cargo test --no-fail-fast --no-run
       - name: Backend tests
         run: cargo test --no-fail-fast
       # The frontend steps run even when the backend step failed, as long as
