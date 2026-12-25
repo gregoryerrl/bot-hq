@@ -102,6 +102,13 @@ describe("relay.css", () => {
     }
   });
 
+  it("scrolls nothing sideways", () => {
+    const sideways = rules
+      .filter((r) => !r.prelude.startsWith("@") && /overflow(-x)?:[^;-]*\b(auto|scroll)\b/.test(r.body))
+      .map((r) => r.prelude);
+    expect(sideways).toEqual([]);
+  });
+
   it("keeps the outline of a card's waiting links inside the card's column, and Done to its own height", () => {
     const body = (selector: string) => rules.find((r) => selectorsOf(r.prelude).includes(selector))?.body ?? "";
     const px = (of: string, what: RegExp) => Number(what.exec(of)?.[1]);

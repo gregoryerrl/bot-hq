@@ -458,7 +458,7 @@
 .relay .rl-offered ul { margin: 2px 0 0; padding-left: 18px; color: var(--mute); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
 
 /* ---- the Driver radio ---- */
-.relay .rl-standing { flex: none; max-height: 54%; overflow: auto; padding: 19px 17px 4px; }
+.relay .rl-standing { flex: none; max-height: 54%; overflow-y: auto; overflow-x: hidden; padding: 19px 17px 4px; }
 .relay .rl-radiotitle { display: flex; align-items: center; gap: 8px; margin: 0 3px 15px; font-size: 18px; font-weight: 700; letter-spacing: -0.55px; color: var(--ink); }
 .relay .rl-radiotitle .rl-icon { color: var(--grape); width: 20px; height: 20px; }
 .relay .rl-radiotitle .rl-soft { margin-left: auto; padding: 3px 9px; font-size: 12px; letter-spacing: 0; }
@@ -469,16 +469,17 @@
 .relay .rl-tune { display: flex; align-items: center; gap: 12px; width: 100%; padding: 0; text-align: left; color: inherit; background: none; border: 0; cursor: pointer; }
 .relay .rl-tune .rl-sprite { width: 36px; height: 38px; }
 .relay .rl-tune span { min-width: 0; flex: 1; }
-.relay .rl-tune strong { display: block; font-size: 14px; font-weight: 690; letter-spacing: -0.3px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.relay .rl-tune small { display: block; margin-top: 2px; font-size: 12px; color: var(--mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.relay .rl-tune strong { display: block; font-size: 14px; font-weight: 690; letter-spacing: -0.3px; color: var(--ink); overflow-wrap: anywhere; }
+/* Two lines of what its Driver says; Standing has it whole. */
+.relay .rl-tune small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin-top: 2px; font-size: 12px; color: var(--mute); overflow-wrap: anywhere; }
 .relay .rl-st-halted .rl-tune small { color: var(--halt); }
 .relay .rl-st-paused .rl-tune small,
 .relay .rl-st-waking .rl-tune small { color: var(--warn); }
 .relay .rl-tune:hover strong,
 .relay .rl-counts button:hover { text-decoration: underline; }
-.relay .rl-tune small.rl-ringwords { color: var(--dim); font-size: 11.5px; }
+.relay .rl-tune small.rl-ringwords { display: block; color: var(--dim); font-size: 11.5px; }
 .relay .rl-tune .rl-ringwords b { color: var(--driver); font-weight: 650; }
-.relay .rl-counts { display: flex; justify-content: space-between; gap: 3px; margin: 7px 0 0 48px; }
+.relay .rl-counts { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px; margin: 7px 0 0 48px; }
 .relay .rl-counts button { padding: 0; font-size: 11.5px; color: var(--mute); background: none; border: 0; cursor: pointer; }
 .relay .rl-counts button:first-child { color: var(--owner); }
 .relay .rl-counts b { font-weight: 700; }
