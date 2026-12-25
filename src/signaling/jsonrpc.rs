@@ -798,7 +798,7 @@ fn refuse_codoc_retire(target: &DocTarget) -> Result<(), JsonRpcError> {
 fn doc_write_reply(id: i64, slug: &str, previous: Option<&str>, redacted: usize, extra: Option<&str>) -> String {
     let mut notes: Vec<String> = Vec::new();
     if redacted > 0 {
-        notes.push(format!("stored{}", crate::policy::secret_scan::redaction_note(redacted)));
+        notes.push(format!("stored{}", crate::policy::secret_scan::redaction_note(redacted, &[])));
     }
     if let Some(extra) = extra {
         notes.push(extra.to_string());
@@ -1876,7 +1876,7 @@ async fn call_tool(
             }
             let mut notes: Vec<String> = Vec::new();
             if redacted > 0 {
-                notes.push(format!("stored{}", crate::policy::secret_scan::redaction_note(redacted)));
+                notes.push(format!("stored{}", crate::policy::secret_scan::redaction_note(redacted, &[])));
             }
             if vote_withdrawn {
                 notes.push(VOTE_WITHDRAWN_NOTE.to_string());
@@ -7604,6 +7604,23 @@ mod tests {
         assert!(reply.contains("holds its `[redacted: …]` marker"), "{reply}");
         let (err, reply) = call("cl_edit_file", json!({"project": "bot-hq", "file_path": "a.md", "old_string": "key [redacted: a GitHub access token]", "new_string": "key rotated"})).await;
         assert!(!err && !reply.contains("redacted"), "matching the marker works: {reply}");
+
+        // The reply names the stored file's lines the markers stand on
+        // (feedback #251): a whole body, an append past the old text, and an
+        // edit at two places whose text grows by a line.
+        let (err, reply) = call("cl_write_file", json!({"project": "bot-hq", "file_path": "c.md", "content": format!("one\ntwo {token}\nthree\n")})).await;
+        assert!(!err && reply.contains(&format!("1 {note}, on line 2 of the stored file")), "{reply}");
+        let (err, reply) = call("cl_write_file", json!({"project": "bot-hq", "file_path": "c.md", "mode": "append", "content": format!("five\nsix {token} {token}\n")})).await;
+        assert!(!err && reply.contains(&format!("2 {note}, on line 6 of the stored file")), "{reply}");
+        let (err, reply) = call("cl_write_file", json!({"project": "bot-hq", "file_path": "d.md", "content": "HERE\nmiddle\nHERE\nend\n"})).await;
+        assert!(!err, "{reply}");
+        let (err, reply) = call("cl_edit_file", json!({"project": "bot-hq", "file_path": "d.md", "old_string": "HERE", "new_string": format!("now\nit is {token}"), "expect_occurrences": 2})).await;
+        assert!(!err && reply.contains(&format!("1 {note}, on lines 2, 5 of the stored file")), "{reply}");
+        for (file, lines) in [("c.md", vec![2, 6]), ("d.md", vec![2, 5])] {
+            let stored = std::fs::read_to_string(tmp.path().join("library/projects/bot-hq").join(file)).unwrap();
+            let held: Vec<usize> = stored.lines().enumerate().filter(|(_, l)| l.contains("[redacted: ")).map(|(i, _)| i + 1).collect();
+            assert_eq!(held, lines, "{stored}");
+        }
 
         let (err, reply) = call("session_doc_write", json!({"slug": "notes", "body": format!("got {token}")})).await;
         assert!(!err, "{reply}");

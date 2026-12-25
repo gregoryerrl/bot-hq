@@ -2081,8 +2081,9 @@ inside a string is read one escape level down.
 - **Outward publishes.** A `gh` / `curl` command whose PUBLISHED body carries a
   secret is refused before any reviewer lookup (`action_gate.rs`); headers and
   URLs are not published content.
-- A CL write or session-doc write whose text was redacted says so in its reply,
-  and a `cl_edit_file` whose `old_string` quotes a secret the file holds only as
+- A CL write or session-doc write whose text was redacted says so in its reply —
+  a CL write with the stored file's lines that hold the markers it put there
+  (twenty at most), never what stood there — and a `cl_edit_file` whose `old_string` quotes a secret the file holds only as
   its marker is told to match the marker.
 
 **Not redacted, on purpose:**

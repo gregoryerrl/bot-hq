@@ -217,10 +217,17 @@ pub fn redact_json(value: &serde_json::Value) -> std::borrow::Cow<'_, serde_json
 
 /// `text` with `spans` (sorted, disjoint) replaced by their markers.
 fn replace_spans(text: &str, spans: &[SecretSpan]) -> String {
+    replace_spans_at(text, spans).0
+}
+
+/// [`replace_spans`], and the byte each marker starts at in the result.
+fn replace_spans_at(text: &str, spans: &[SecretSpan]) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
+    let mut markers = Vec::with_capacity(spans.len());
     for span in spans {
         out.push_str(&text[at..span.start]);
+        markers.push(out.len());
         // A bare JSON value's marker is a JSON string, so the JSON stays JSON.
         let quote = match span.reason {
             r if r == super::assigned_secrets::ASSIGNED_JSON => "\"",
@@ -235,7 +242,7 @@ fn replace_spans(text: &str, spans: &[SecretSpan]) -> String {
         at = span.end;
     }
     out.push_str(&text[at..]);
-    out
+    (out, markers)
 }
 
 /// `text` with every [`find_redactable`] span replaced by `[redacted: <what>]`.
@@ -271,12 +278,37 @@ pub fn redact_counting(text: String) -> (String, usize) {
     }
 }
 
-/// What a write's reply appends when [`redact_counting`] replaced `n > 0`
-/// secrets, so the agent knows the stored text holds markers where it wrote
-/// secrets — and matches the marker, not the secret, if it edits it later.
-pub fn redaction_note(n: usize) -> String {
+/// [`redact_string`], plus the byte each marker starts at in the result — for
+/// a writer that names the lines (feedback #251).
+pub fn redact_placed(text: String) -> (String, Vec<usize>) {
+    match find_redactable(&text) {
+        spans if spans.is_empty() => (text, Vec::new()),
+        spans => replace_spans_at(&text, &spans),
+    }
+}
+
+/// How many lines a [`redaction_note`] names.
+const NOTED_LINES: usize = 20;
+
+/// What a write's reply appends when `n > 0` secrets in it were replaced, so
+/// the agent knows the stored text holds markers where it wrote secrets — and
+/// matches the marker, not the secret, if it edits it later. `lines`: the
+/// stored file's lines that hold them, empty where the writer does not know.
+pub fn redaction_note(n: usize, lines: &[usize]) -> String {
+    let on = match lines {
+        [] => String::new(),
+        [line] => format!(", on line {line} of the stored file"),
+        _ => {
+            let named: Vec<String> = lines.iter().take(NOTED_LINES).map(usize::to_string).collect();
+            let more = match lines.len().saturating_sub(NOTED_LINES) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!(", on lines {}{more} of the stored file", named.join(", "))
+        }
+    };
     format!(
-        " — {n} secret-shaped string(s) in it were stored as `[redacted: …]` markers \
+        " — {n} secret-shaped string(s) in it were stored as `[redacted: …]` markers{on} \
          (bot-hq redacts secrets in what agents write), so it holds the markers, not the secrets"
     )
 }
@@ -529,8 +561,8 @@ mod tests {
 
     /// B4 (#217): **the redaction doors, pinned.** Every production call of a
     /// redacting function — `redact`, `redact_string`, `redact_json`,
-    /// `redact_counting`, `find_redactable`, and `meeting::external::
-    /// clip_chars`, which redacts before it cuts — counted per file. Each of
+    /// `redact_counting`, `redact_placed`, `find_redactable`, and `meeting::
+    /// external::clip_chars`, which redacts before it cuts — counted per file. Each of
     /// them reaches [`find_redactable`], so each door takes assignments as
     /// well as shapes. A new door, or one that stops redacting, is then a
     /// deliberate edit of this list. The doors' own tests store
@@ -566,7 +598,7 @@ mod tests {
                     if code.starts_with("//") {
                         continue;
                     }
-                    for name in ["redact", "redact_string", "redact_json", "redact_counting", "clip_chars", "find_redactable"] {
+                    for name in ["redact", "redact_string", "redact_json", "redact_counting", "redact_placed", "clip_chars", "find_redactable"] {
                         let call = format!("{name}(");
                         let mut from = 0;
                         while let Some(at) = code[from..].find(&call) {
@@ -969,6 +1001,28 @@ mod tests {
         let (out, n) = redact_counting(format!("{gh} and {gh}"));
         assert_eq!(n, 2);
         assert_eq!(out, "[redacted: a GitHub access token] and [redacted: a GitHub access token]");
+    }
+
+    /// `redact_placed` says where each marker starts in the text it returns,
+    /// and that text is `redact`'s.
+    #[test]
+    fn redact_placed_names_where_each_marker_starts() {
+        let gh = fake("ghp_", "1234567890abcdefghijABCDEF");
+        assert_eq!(redact_placed("clean".to_string()), ("clean".to_string(), vec![]));
+        let text = format!("é {gh}\nand {gh}\n{CANARY_ASSIGNMENT}\n");
+        let (out, at) = redact_placed(text.clone());
+        assert_eq!(out, redact(&text));
+        assert_eq!(at.len(), 3);
+        assert!(at.iter().all(|&i| out[i..].starts_with("[redacted: ")), "{out} {at:?}");
+    }
+
+    #[test]
+    fn a_redaction_note_names_the_lines_it_is_given() {
+        assert!(!redaction_note(1, &[]).contains(" on line"));
+        assert!(redaction_note(2, &[7]).contains("2 secret-shaped string(s) in it were stored as `[redacted: …]` markers, on line 7 of the stored file"));
+        assert!(redaction_note(2, &[7, 9]).contains("on lines 7, 9 of the stored file"));
+        let many: Vec<usize> = (1..=23).collect();
+        assert!(redaction_note(23, &many).contains(", 19, 20 and 3 more of the stored file"));
     }
 
     // ---- #217 Part B: the assignment finder in redaction, never in refusals ----

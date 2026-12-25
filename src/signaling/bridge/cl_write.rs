@@ -84,6 +84,24 @@ struct Written {
     changed: Option<String>,
     /// The file's size after the write.
     bytes: usize,
+    /// The file's lines that hold a redaction marker this write put there.
+    masked_lines: Vec<usize>,
+}
+
+/// The lines of `body` (1-based, ascending, each once) that hold the bytes
+/// `offsets` of a text standing at every `placed`.
+fn lines_of(body: &str, placed: &[usize], offsets: &[usize]) -> Vec<usize> {
+    let mut at: Vec<usize> = placed.iter().flat_map(|base| offsets.iter().map(move |o| base + o)).collect();
+    at.sort_unstable();
+    let (mut lines, mut line, mut seen) = (Vec::new(), 1, 0);
+    for offset in at {
+        line += body.as_bytes()[seen..offset].iter().filter(|b| **b == b'\n').count();
+        seen = offset;
+        if lines.last() != Some(&line) {
+            lines.push(line);
+        }
+    }
+    lines
 }
 
 impl SignalingBridge {
@@ -128,19 +146,14 @@ impl SignalingBridge {
         // is redacted — never what the file already holds. The Context Library
         // tab saves through `tauri_cmd::cl::cl_write_file`, not here, and stays
         // as the user typed it.
-        let (content, redacted) = crate::policy::secret_scan::redact_counting(content);
+        let (content, masked) = crate::policy::secret_scan::redact_placed(content);
         let op = if append {
             WriteOp::Append(content)
         } else {
             WriteOp::Replace(content)
         };
-        let mut msg = self
-            .write_cl(session_id, agent, project, file_path, op, confirm_shrink, confirm_overwrite, None)
-            .await?;
-        if redacted > 0 {
-            msg.push_str(&crate::policy::secret_scan::redaction_note(redacted));
-        }
-        Ok(msg)
+        self.write_cl(session_id, agent, project, file_path, op, masked, confirm_shrink, confirm_overwrite, None)
+            .await
     }
 
     /// How the refusal of [`Self::cl_write_file_if_unchanged`] starts when the
@@ -179,13 +192,9 @@ impl SignalingBridge {
     ) -> Result<String> {
         // F10, as in `cl_write_file_with`: the new body is redacted; `expected`
         // must match the file as it is.
-        let (content, redacted) = crate::policy::secret_scan::redact_counting(content);
+        let (content, masked) = crate::policy::secret_scan::redact_placed(content);
         let op = WriteOp::ReplaceIf { content, expected };
-        let mut msg = self.write_cl(session_id, agent, project, file_path, op, confirm_shrink, true, None).await?;
-        if redacted > 0 {
-            msg.push_str(&crate::policy::secret_scan::redaction_note(redacted));
-        }
-        Ok(msg)
+        self.write_cl(session_id, agent, project, file_path, op, masked, confirm_shrink, true, None).await
     }
 
     /// [`Self::cl_write_file_if_unchanged`] pinned to the project folder the
@@ -204,15 +213,9 @@ impl SignalingBridge {
         content: String,
         expected: Option<String>,
     ) -> Result<String> {
-        let (content, redacted) = crate::policy::secret_scan::redact_counting(content);
+        let (content, masked) = crate::policy::secret_scan::redact_placed(content);
         let op = WriteOp::ReplaceIf { content, expected };
-        let mut msg = self
-            .write_cl(session_id, agent, project, file_path, op, false, true, Some(project_root))
-            .await?;
-        if redacted > 0 {
-            msg.push_str(&crate::policy::secret_scan::redaction_note(redacted));
-        }
-        Ok(msg)
+        self.write_cl(session_id, agent, project, file_path, op, masked, false, true, Some(project_root)).await
     }
 
     /// Replace `expect_occurrences` occurrences of `old_string` with
@@ -246,7 +249,7 @@ impl SignalingBridge {
         // file as it is, secrets included. So an edit that merely carries a
         // user-typed secret through (raw in `old_string`, repeated in
         // `new_string`) rewrites it to its `[redacted: …]` marker.
-        let (new_string, redacted) = crate::policy::secret_scan::redact_counting(new_string);
+        let (new_string, masked) = crate::policy::secret_scan::redact_placed(new_string);
         let op = WriteOp::Edit {
             old: old_string,
             new: new_string,
@@ -254,13 +257,8 @@ impl SignalingBridge {
         };
         // An edit names the text it changes, so it cannot drop a line it did
         // not name: the replace guard is not its business.
-        let mut msg = self
-            .write_cl(session_id, agent, project, file_path, op, confirm_shrink, false, None)
-            .await?;
-        if redacted > 0 {
-            msg.push_str(&crate::policy::secret_scan::redaction_note(redacted));
-        }
-        Ok(msg)
+        self.write_cl(session_id, agent, project, file_path, op, masked, confirm_shrink, false, None)
+            .await
     }
 
     /// The library's root (`<data_dir>/library`), when the bridge has a data
@@ -279,7 +277,9 @@ impl SignalingBridge {
         save_user_edit(self.cl_library_root().as_deref(), target, content)
     }
 
-    /// The one guarded write path both tools share.
+    /// The one guarded write path both tools share. `masked`: where the
+    /// redaction markers start in the text `op` brings; the reply names their
+    /// lines in the stored file.
     #[allow(clippy::too_many_arguments)]
     async fn write_cl(
         self: &Arc<Self>,
@@ -288,6 +288,7 @@ impl SignalingBridge {
         project: String,
         file_path: String,
         op: WriteOp,
+        masked: Vec<usize>,
         confirm_shrink: bool,
         confirm_overwrite: bool,
         pinned_root: Option<PathBuf>,
@@ -368,6 +369,7 @@ impl SignalingBridge {
         // blocking write and is checked once the library lock is held — a
         // write queued behind another while the user paused writes nothing.
         let fence = crate::storage::current_commit_fence();
+        let masked_count = masked.len();
         let outcome = tokio::task::spawn_blocking(move || -> Result<Written> {
             // One write at a time, process-wide, from the first read to the
             // last commit (feedback #27/#28 put the git half under this lock;
@@ -419,8 +421,12 @@ impl SignalingBridge {
             // Create-vs-existing is keyed on `exists`, never on whether the
             // body could be read: a replace over an unreadable existing file
             // must still run the shrink guard and report "replaced".
+            // `placed`: where the written text starts in the file — past the old
+            // body for an append, once per occurrence for an edit.
+            let mut placed = vec![0];
             let (done, final_content) = match (op, exists, old_body.as_deref()) {
                 (WriteOp::Append(content), true, Some(existing)) => {
+                    let added = content.len();
                     let joined = if existing.trim_end().is_empty() {
                         content
                     } else {
@@ -433,6 +439,7 @@ impl SignalingBridge {
                             joined.len()
                         );
                     }
+                    placed = vec![joined.len() - added];
                     (Done::Appended, joined)
                 }
                 (WriteOp::Append(content), false, _) | (WriteOp::Replace(content), false, _) => {
@@ -468,6 +475,11 @@ impl SignalingBridge {
                     if !confirm_shrink {
                         assert_not_suspicious_shrink(&target, &fp, &edited)?;
                     }
+                    placed = existing
+                        .match_indices(old.as_str())
+                        .enumerate()
+                        .map(|(nth, (at, _))| at + nth * new.len() - nth * old.len())
+                        .collect();
                     (
                         Done::Edited {
                             occurrences: expect,
@@ -559,6 +571,7 @@ impl SignalingBridge {
                     anyhow::bail!("{}", replace_guard_refusal(&fp, &dropped));
                 }
             }
+            let masked_lines = lines_of(&final_content, &placed, &masked);
             atomic_write(&target, &final_content)?;
             // The last step of this write that may fail: past it, nothing may, but by this task breaking
             // off. The native library takes every other failure of a write for one made before anything
@@ -583,14 +596,14 @@ impl SignalingBridge {
                 _ => None,
             };
             let bytes = final_content.len();
-            Ok(Written { done, lint, retired, pre, outside, snapshot, changed, bytes })
+            Ok(Written { done, lint, retired, pre, outside, snapshot, changed, bytes, masked_lines })
         })
         .await
         .context("CL write task panicked")??;
         // The file is saved: from here to this write's end nothing may return a failure but the word that
         // the index did not take it up (`CL_WRITTEN_NOT_INDEXED`), which the native library takes for a
         // save made (`native::library::made`; see the note at `atomic_write`).
-        let Written { done, lint, retired, pre, outside, snapshot, changed, bytes } = outcome;
+        let Written { done, lint, retired, pre, outside, snapshot, changed, bytes, masked_lines } = outcome;
         self.record_retired_terms(&session_id, &project, retired, Some(&file_path)).await;
         self.record_cl_write(&session_id, &project, &file_path).await;
         // The reviewer's turn digest lists it (feedback #76).
@@ -692,6 +705,9 @@ impl SignalingBridge {
                     msg.push('.');
                 }
             }
+        }
+        if masked_count > 0 {
+            msg.push_str(&crate::policy::secret_scan::redaction_note(masked_count, &masked_lines));
         }
         if let Some(error) = index_error {
             let error = crate::policy::secret_scan::redact_string(format!("{error:#}"));

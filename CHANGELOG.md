@@ -31,6 +31,8 @@ and in `docs/rebuild-archive/`.
 
 **A scheduled command no longer waits for another project's.** Approved commands with a run window ran one at a time in all of bot-hq, so a slow one could use up another session's window and delay a Driver's wake. Now only commands of the same working folder wait for each other, in the order of their windows, and a publication that hangs holds up none. Two sessions of one project with a worktree each no longer wait for each other. The card says so, and a scheduled run names the one in front of it. A window stays what you approved: a command whose turn comes after the end is refused.
 
+**A library write says on which lines something was masked.** When bot-hq stores a marker in place of a secret in what an agent writes to the Context Library, the reply names the stored file's lines that hold it, so the writer can look there at once. It said only how many.
+
 **A list of session documents without their text.** An agent can ask for the document list alone instead of every body, and a rewrite says under which name the earlier version was kept.
 
 **A missing Pause guard is said to last.** When bot-hq's Pause guard did not run for an agent, the line in the chat now says that this lasts until that agent is restarted, not for one turn.
