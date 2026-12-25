@@ -3103,6 +3103,14 @@ mod tests {
         assert_eq!(again["result"]["watch"]["id"], watch["id"]);
         assert_eq!(again["result"]["watch"]["cursor"], start);
         assert_eq!(again["result"]["watch"]["kinds"], json!(["decision_pending", "health"]));
+        // The rules ride the reply that makes the watch or changes what it
+        // hears, and not one that only moves its wake.
+        assert!(reply["result"]["note"].is_string() && again["result"]["note"].is_string(), "{again}");
+        for wake in [true, false] {
+            let moved = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"watch","request_id":"w1","sessions":["target"],"kinds":["decision_pending","health"],"wake":wake})).await.unwrap());
+            assert_eq!((&moved["result"]["status"], &moved["result"]["watch"]["wake"]), (&json!("watching"), &json!(wake)));
+            assert!(moved["result"].get("note").is_none(), "{moved}");
+        }
         // The same call again changes nothing and says so in one line.
         let same = parsed(&tool(&bridge, driver.clone(), "app_control", json!({"action":"watch","request_id":"w1","sessions":["target"],"kinds":["health","decision_pending"],"wake":false})).await.unwrap());
         assert_eq!(same["result"], json!({"status": "unchanged", "request_id": "w1", "cursor": start, "pending": null}));
@@ -6299,6 +6307,18 @@ mod tests {
         assert_eq!(parsed(&tool(&bridge, caller(), "session_doc_search", json!({"query": "absent"})).await.unwrap()), json!([]));
     }
 
+    /// Feedback #165: the check names an advisory by id; `details` in the call
+    /// brings its text.
+    #[tokio::test]
+    async fn check_open_findings_gives_the_advisories_text_when_the_call_asks() {
+        let (bridge, _storage) = two_role_session().await;
+        bridge.eyes_flag("s1".into(), "eyes".into(), crate::storage::FindingSeverity::Advisory, "nit: a typo".into(), None).await.unwrap();
+        let short = tool(&bridge, caller(), "check_open_findings", json!({})).await.unwrap();
+        assert!(short.starts_with("ok") && !short.contains("a typo"), "{short}");
+        let whole = tool(&bridge, caller(), "check_open_findings", json!({"details": true})).await.unwrap();
+        assert!(whole.starts_with("ok") && whole.contains("] nit: a typo"), "{whole}");
+    }
+
     /// Feedback #230: a call of `app_control` that lacks a field is answered in
     /// one line that names it, as a tool's refusal and not as a protocol error.
     #[tokio::test]
@@ -6736,6 +6756,7 @@ mod tests {
         let err = write(caller(), "1. ship it?\n2. defer?\n3. close?\n4. push?", "replace").await.unwrap_err();
         assert_eq!(err.code, JsonRpcError::INVALID_PARAMS);
         assert!(err.message.contains("`decisions-needed` was changed by the user at "), "{}", err.message);
+        assert!(err.message.contains("text was not kept") && err.message.contains("content_path"), "what became of the refused text: {}", err.message);
         assert!(err.message.contains("after the version you last saw whole") && err.message.contains("Nothing was changed"), "{}", err.message);
         let live = storage.session_document_by_slug("s1", "decisions-needed").await.unwrap().unwrap();
         assert!(live.body.contains("yes") && live.last_writer.as_deref() == Some("user"), "{live:?}");
