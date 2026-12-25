@@ -77,7 +77,14 @@ export function projectOf(payload: unknown): string | null {
 export function messageFeed(push: TickerStore["push"]) {
   let newest: AgentMessage | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  /** How long the newest line has still to stand. */
+  const left = () => Math.max(0, MESSAGE_GAP_MS - (Date.now() - (useTicker.getState().events.at(-1)?.at ?? 0)));
   const say = () => {
+    // An event came while this message waited: it stands its time too.
+    if (left() > 0) {
+      timer = setTimeout(say, left());
+      return;
+    }
     timer = null;
     if (newest) push(MESSAGES, { session_id: newest.session_id });
     newest = null;
@@ -87,8 +94,7 @@ export function messageFeed(push: TickerStore["push"]) {
       const said = batch.filter((m) => m.kind === "text").at(-1);
       if (!said) return;
       newest = said;
-      const stood = Date.now() - (useTicker.getState().events.at(-1)?.at ?? 0);
-      if (timer === null) timer = setTimeout(say, Math.max(0, MESSAGE_GAP_MS - stood));
+      if (timer === null) timer = setTimeout(say, left());
     },
     stop: () => {
       if (timer !== null) clearTimeout(timer);

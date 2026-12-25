@@ -52,12 +52,20 @@ describe("the ticker store", () => {
       expect(lines()).toEqual([["session opened", "s-a"]]);
       vi.advanceTimersByTime(1);
       expect(lines().slice(1)).toEqual([["a new message", "s-b"]]);
+      // An event that comes while a message waits stands its time too.
+      feed.take([row("s-a")]);
+      vi.advanceTimersByTime(MESSAGE_GAP_MS - 400);
+      push("session:pending_choice", { session_id: "s-b" });
+      vi.advanceTimersByTime(MESSAGE_GAP_MS - 1);
+      expect(lines().at(-1)).toEqual(["a card is waiting", "s-b"]);
+      vi.advanceTimersByTime(1);
+      expect(lines().slice(2)).toEqual([["a card is waiting", "s-b"], ["a new message", "s-a"]]);
       // Nothing more was said; and nothing is said after it stops.
       vi.advanceTimersByTime(MESSAGE_GAP_MS * 2);
       feed.take([row("s-c")]);
       feed.stop();
       vi.advanceTimersByTime(MESSAGE_GAP_MS * 2);
-      expect(lines()).toHaveLength(2);
+      expect(lines()).toHaveLength(4);
     } finally {
       vi.useRealTimers();
     }
