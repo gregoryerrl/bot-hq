@@ -261,6 +261,33 @@ mod tests {
         assert_eq!(full["participants"].as_array().unwrap().len(), 2);
     }
 
+    /// A halt's whole text is redacted in each read of it, standing and
+    /// released.
+    #[tokio::test]
+    async fn no_read_of_a_halt_carries_an_assigned_secret() {
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+        let r = rig().await;
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, "all", None, None, true).await.unwrap();
+        let reason = format!("{} {CANARY_ASSIGNMENT}", long("READY", 1_000));
+        let reads = [
+            json!({"action": "halt", "session_id": "t"}),
+            json!({"action": "since", "session_id": "t", "since_id": 0}),
+            json!({"action": "inbox"}),
+            json!({"action": "session", "session_id": "t", "brief": true}),
+        ];
+        let clean = |read: &Value| read.to_string().contains(CANARY_REDACTED) && !read.to_string().contains(CANARY_VALUE);
+        halt(&r, &reason).await;
+        for request in &reads {
+            let read = control(&r, request.clone()).await.unwrap();
+            assert!(clean(&read), "standing, {request}: {read}");
+        }
+        r.storage.clear_session_halt("t").await.unwrap();
+        for request in &reads[..3] {
+            let read = control(&r, request.clone()).await.unwrap();
+            assert!(clean(&read), "released, {request}: {read}");
+        }
+    }
+
     /// Whatever quotes a recorded address, no reply and no wake row has it.
     #[tokio::test]
     async fn no_reply_and_no_wake_row_carries_an_accounts_address() {
