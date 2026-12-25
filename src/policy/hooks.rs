@@ -1960,7 +1960,7 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
     }
     // A private path in a shape Claude Code does not analyse (#217, the
     // stopgap before the sandbox) — never parked: there is nothing to approve.
-    if let Some(refusal) = private_path_refusal_for(&buf, &command, data_dir) {
+    if let Some(refusal) = private_path_refusal_for(&buf, &command, data_dir, true) {
         eprintln!("{refusal}");
         return Ok(2);
     }
@@ -2351,7 +2351,7 @@ fn run_shell_lint(data_dir: &Path, session_id: Option<&str>) -> Result<i32> {
         eprintln!("{refusal}");
         return Ok(2);
     }
-    if let Some(refusal) = private_path_refusal_for(&buf, &command, data_dir) {
+    if let Some(refusal) = private_path_refusal_for(&buf, &command, data_dir, false) {
         eprintln!("{refusal}");
         return Ok(2);
     }
@@ -2786,14 +2786,15 @@ fn classify_park_response(status: reqwest::StatusCode, body: &str) -> Option<Par
 /// command is `command`: the current folder from the payload's `cwd`, the
 /// folder the participant was started in from Claude Code's
 /// `CLAUDE_PROJECT_DIR` (a place key files are private under, #236), the home
-/// folder, and the data folder this hook was given.
-fn private_path_refusal_for(json: &str, command: &str, data_dir: &Path) -> Option<String> {
+/// folder, and the data folder this hook was given. `edits`: whether who runs
+/// the command has an edit tool.
+fn private_path_refusal_for(json: &str, command: &str, data_dir: &Path, edits: bool) -> Option<String> {
     let cwd = serde_json::from_str::<serde_json::Value>(json)
         .ok()
         .and_then(|v| v.get("cwd").and_then(|c| c.as_str()).map(PathBuf::from));
     let home = crate::paths::home_dir().ok();
     let root = std::env::var_os("CLAUDE_PROJECT_DIR").filter(|r| !r.is_empty()).map(PathBuf::from).filter(|r| r.is_absolute());
-    crate::policy::private_path::private_path_refusal(command, cwd.as_deref(), home.as_deref(), Some(data_dir), root.as_deref())
+    crate::policy::private_path::private_path_refusal(command, cwd.as_deref(), home.as_deref(), Some(data_dir), root.as_deref(), edits)
 }
 
 /// `policy-check private-path`: read a Bash PreToolUse payload on stdin and
@@ -2807,7 +2808,7 @@ fn run_private_path(data_dir: &Path) -> i32 {
         return 0;
     }
     let Some(command) = parse_pretool_bash_command(&buf) else { return 0 };
-    match private_path_refusal_for(&buf, &command, data_dir) {
+    match private_path_refusal_for(&buf, &command, data_dir, true) {
         Some(refusal) => {
             eprintln!("{refusal}");
             2

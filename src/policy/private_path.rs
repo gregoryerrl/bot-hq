@@ -733,6 +733,10 @@ fn git_config_key(command: &SimpleCommand) -> Option<&str> {
     }
 }
 
+/// The end of the second refusal for a participant that can write files.
+const NAME_IN_WRITTEN_TEXT: &str = " If the private name only stands in text that the command writes into a file, write that file \
+                                    with your edit tool instead.";
+
 const ASK_TAIL: &str ="If the task needs the file's contents, ask the user. (This is a check on the command's text, not a file-access boundary.)";
 
 /// The refusal for a Bash `command`, or `None` when it passes. Refused when a
@@ -743,8 +747,10 @@ const ASK_TAIL: &str ="If the task needs the file's contents, ask the user. (Thi
 /// interpreter's code) names a private path. `cwd` is the command's working
 /// folder, from the hook's input; `root` the folder the participant was
 /// started in (Claude Code's `CLAUDE_PROJECT_DIR`), a place key files are
-/// private under.
-pub fn private_path_refusal(command: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: Option<&Path>, root: Option<&Path>) -> Option<String> {
+/// private under. `edits`: the participant has an edit tool, so a private name
+/// that only stands in text it writes has another way, and the second refusal
+/// names it.
+pub fn private_path_refusal(command: &str, cwd: Option<&Path>, home: Option<&Path>, data_dir: Option<&Path>, root: Option<&Path>, edits: bool) -> Option<String> {
     let name_in = |w: &str| w.split_once('=').and_then(|(_, v)| private_name(v, cwd, home, data_dir, root)).or_else(|| private_name(w, cwd, home, data_dir, root));
     let reading = read_command(command);
     for command in &reading.commands {
@@ -770,10 +776,11 @@ pub fn private_path_refusal(command: &str, cwd: Option<&Path>, home: Option<&Pat
     }
     words.extend(reading.words.iter().filter(|w| w.contains(|c: char| c.is_whitespace() || "();\"'|&<>".contains(c))).flat_map(|w| read_command(w).words));
     let name = words.iter().find_map(|w| name_in(w))?;
+    let other_way = if edits { NAME_IN_WRITTEN_TEXT } else { "" };
     Some(format!(
         "This command names a private file (`{name}`) in a form bot-hq cannot check: it holds {shape}, \
          which Claude Code's own file rules do not analyse. A plainly written command naming the file \
-         is checked in the normal way. {ASK_TAIL}"
+         is checked in the normal way. {ASK_TAIL}{other_way}"
     ))
 }
 
@@ -782,7 +789,21 @@ mod tests {
     use super::*;
 
     fn refused(command: &str) -> Option<String> {
-        private_path_refusal(command, Some(Path::new("/work/repo")), Some(Path::new("/home/u")), Some(Path::new("/home/u/.bot-hq")), Some(Path::new("/work/repo")))
+        private_path_refusal(command, Some(Path::new("/work/repo")), Some(Path::new("/home/u")), Some(Path::new("/home/u/.bot-hq")), Some(Path::new("/work/repo")), false)
+    }
+
+    /// The way out for text that only mentions a private name is told to a
+    /// participant with an edit tool, and only where the check could not tell
+    /// what the name is for. A command that reads the file gets none.
+    #[test]
+    fn a_name_in_written_text_has_another_way_for_who_can_write_files() {
+        let refusal = |command: &str, edits: bool| private_path_refusal(command, None, Some(Path::new("/home/u")), None, None, edits).unwrap();
+        let unread = "cat > notes.md <<'E'\nkeep .env out\nE";
+        assert_eq!(refusal(unread, true), format!("{}{NAME_IN_WRITTEN_TEXT}", refusal(unread, false)));
+        assert!(refusal(unread, true).contains("in a form bot-hq cannot check"));
+        for edits in [true, false] {
+            assert!(!refusal("grep = .env", edits).contains("edit tool"));
+        }
     }
 
     /// #236: a key file is private under the home folder, the data folder,
@@ -795,7 +816,7 @@ mod tests {
         // Started in a checkout outside home, data and temp; the shell has
         // since moved to /etc.
         let check = |command: &str, cwd: &str| {
-            private_path_refusal(command, Some(Path::new(cwd)), Some(Path::new("/home/u")), Some(Path::new("/srv/bot-hq")), Some(Path::new("/work/repo")))
+            private_path_refusal(command, Some(Path::new(cwd)), Some(Path::new("/home/u")), Some(Path::new("/srv/bot-hq")), Some(Path::new("/work/repo")), false)
         };
         for (command, cwd) in [
             ("grep x /etc/ssl/cert.pem", "/work/repo"),
@@ -838,7 +859,7 @@ mod tests {
             }
         }
         // A relative key file whose place cannot be told is taken as private.
-        assert!(private_path_refusal("grep x a.pem", None, Some(Path::new("/home/u")), None, None).is_some());
+        assert!(private_path_refusal("grep x a.pem", None, Some(Path::new("/home/u")), None, None, false).is_some());
     }
 
     /// #236 on Windows, with drive-rooted places: the home folder, the data
@@ -848,7 +869,7 @@ mod tests {
     #[test]
     fn on_windows_a_key_file_is_private_under_its_drive_rooted_places() {
         let check = |command: &str, cwd: &str| {
-            private_path_refusal(command, Some(Path::new(cwd)), Some(Path::new(r"C:\Users\u")), Some(Path::new(r"E:\bot-hq")), Some(Path::new(r"D:\work\repo")))
+            private_path_refusal(command, Some(Path::new(cwd)), Some(Path::new(r"C:\Users\u")), Some(Path::new(r"E:\bot-hq")), Some(Path::new(r"D:\work\repo")), false)
         };
         for (command, cwd) in [
             ("grep x C:/ProgramData/ssl/cert.pem", r"D:\work\repo"),
@@ -1037,7 +1058,7 @@ mod tests {
         // EYES 9dec9671. The working folder /home/u/w, the home /home/u: from
         // there `../../.aws/credentials` is /home/.aws/credentials, but from a
         // link in /home/u/w/sub it is /home/u/.aws/credentials.
-        let in_w = |command: &str| private_path_refusal(command, Some(Path::new("/home/u/w")), Some(Path::new("/home/u")), Some(Path::new("/home/u/.bot-hq")), Some(Path::new("/home/u/w")));
+        let in_w = |command: &str| private_path_refusal(command, Some(Path::new("/home/u/w")), Some(Path::new("/home/u")), Some(Path::new("/home/u/.bot-hq")), Some(Path::new("/home/u/w")), false);
         for (command, name) in [
             ("ln -s ../../.aws/credentials sub/x", "~/.aws/credentials"),
             ("ln -s ../../.aws/credentials sub/", "~/.aws/credentials"),
@@ -1179,10 +1200,10 @@ mod tests {
             }
         }
         // A relative credential path, from the home folder.
-        let why = private_path_refusal("cat .aws/credentials; echo $?", Some(Path::new("/home/u")), Some(Path::new("/home/u")), None, None);
+        let why = private_path_refusal("cat .aws/credentials; echo $?", Some(Path::new("/home/u")), Some(Path::new("/home/u")), None, None, false);
         assert!(why.is_some_and(|w| w.contains("~/.aws/credentials")));
         // The same relative path elsewhere is not a home credential.
-        assert_eq!(private_path_refusal("cat .aws/credentials; echo $?", Some(Path::new("/work")), Some(Path::new("/home/u")), None, None), None);
+        assert_eq!(private_path_refusal("cat .aws/credentials; echo $?", Some(Path::new("/work")), Some(Path::new("/home/u")), None, None, false), None);
     }
 
     #[test]

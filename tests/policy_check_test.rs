@@ -149,6 +149,10 @@ fn the_bash_hooks_refuse_a_private_path_only_in_an_unanalysable_shape() {
             assert_eq!(out, "", "{sub}");
             assert!(err.contains("private file (`.env`)") && err.contains("ask the user"), "{sub}: {err}");
             assert!(!err.contains("PARKED"), "{sub}: never routed to an approval: {err}");
+            // Only who has an edit tool, and only where the name may stand in
+            // text, is sent to it.
+            let sent = sub != "shell-lint" && !command.starts_with("grep");
+            assert_eq!(err.contains("write that file with your edit tool instead."), sent, "{sub}: {command}: {err}");
         }
         for plain in ["cp .env.example .env", "rm .env", "test -f .env", "echo rc=$?", "grep .env .gitignore"] {
             let (code, out, err) = hook(sub, "/bin/bash", plain);
