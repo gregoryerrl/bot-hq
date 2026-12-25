@@ -37,11 +37,11 @@
 //! Every other byte of the file stays. A revision written from an older read
 //! is refused, and nothing is tried again from a newer text: whoever wrote it
 //! has not seen what it would replace. A file that holds something of a
-//! credential's shape is not revised at all ([`holds_a_credential`]): the
-//! library takes such text out of everything written through it, and that
-//! would change a place the revision did not name. (A line for the log is
-//! still written into such a file, and the library then takes the text out:
-//! every write through the library does.)
+//! credential's shape is not revised at all ([`holds_a_credential`]): its
+//! reviser may not have been shown that text, and the file is the user's to
+//! edit. (A line for the log is still written into such a file, and the
+//! library leaves the text there: it takes one out only of a line the file
+//! does not hold yet.)
 //!
 //! One look, or one change, at a time in a project.
 
@@ -218,7 +218,7 @@ fn launch_text(number: i64, file: &taskfile::TaskFile, git_rule: Option<&str>) -
 }
 
 /// Whether a task file's text holds something the library would take out of
-/// it on the next write through it: a recognised credential's shape. The
+/// it if it were newly written: a recognised credential's shape. The
 /// scanner knows the shapes of tokens and keys, and no arbitrary password.
 pub fn holds_a_credential(text: &str) -> bool {
     crate::meeting::external::clip_chars(text, usize::MAX) != text
@@ -392,9 +392,8 @@ impl Tasks {
     /// file is revised only when a whole look made now finds the task's
     /// number carried by one file alone, at that path, holding exactly that
     /// text; and the library compares it once more with the file as it is
-    /// when the write lands. Every byte outside the named sections stays;
-    /// a file in which the library would change one on the way (it holds a
-    /// credential's shape) is refused for that.
+    /// when the write lands. Every byte outside the named sections stays. A
+    /// file that holds a credential's shape is refused, whoever asks.
     ///
     /// A refusal changes nothing, and nothing is tried again from a newer
     /// text: the reviser has not seen what it would replace. It reads the
@@ -416,8 +415,8 @@ impl Tasks {
         let read = looked.files.get(&number).with_context(|| format!("no file under `{FOLDER}/` carries task {number}"))?;
         anyhow::ensure!(read.path == seen_path, "the file of task {number} is {} now, and what was read was {seen_path}: read the task again", read.path);
         anyhow::ensure!(read.text == seen, "{} has changed since it was read for this revision: read the task again, and redo the change over what it holds now", read.path);
-        // The library would take it out on the way, in a place this revision does not name.
-        anyhow::ensure!(!holds_a_credential(seen), "{} holds something of a credential's shape, which the library takes out of whatever is written through it: a revision would change more than it names. The file is the user's to edit", read.path);
+        // Its reviser may not have been shown that text.
+        anyhow::ensure!(!holds_a_credential(seen), "{} holds something of a credential's shape, and bot-hq revises no such file. The file is the user's to edit", read.path);
         // From here on `read.file` is what `seen` parses to: the look read that very text.
         let mut revised = read.file.clone();
         if let Some(brief) = change.brief {

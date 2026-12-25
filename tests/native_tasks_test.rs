@@ -866,13 +866,11 @@ async fn a_revision_is_only_for_the_file_that_is_certainly_the_tasks() {
     assert_eq!(f.on_disk("001-export.md"), OWN_WAYS.replace("Make it download a CSV.", "Another brief."));
 }
 
-/// The library takes what has a credential's shape out of everything that is
-/// written through it. A revision of a file that holds such a text would
-/// therefore change more than the sections it names, in a place its reviser
-/// may never have been shown: it is refused, whoever asks, and the file
-/// stays as it is. (A line for the task's log is written all the same, and
-/// the library then takes the text out: that is how it stood before, and is
-/// said here so that it is known.)
+/// A revision of a file that holds something of a credential's shape is
+/// refused, whoever asks, and the file stays as it is: its reviser may never
+/// have been shown that text. A line for the task's log is written all the
+/// same, and the library leaves the text on the line it stood on (the user's
+/// pick `0237d531`); one that a new line brings is taken out, as before.
 #[tokio::test]
 async fn a_revision_is_refused_for_a_file_that_holds_a_credentials_shape() {
     let f = fixture().await;
@@ -889,9 +887,11 @@ async fn a_revision_is_refused_for_a_file_that_holds_a_credentials_shape() {
         assert!(said.contains("credential") && !said.contains(&token[..12]), "{said}");
     }
     assert_eq!((f.on_disk("001-export.md"), f.writes()), (with_token.clone(), 0));
-    // A line for the log is written, as before, and the library takes the text out of the file.
-    f.tasks.log(task, Actor::User, "noted").await.unwrap();
-    assert!(!f.on_disk("001-export.md").contains(&token) && f.on_disk("001-export.md").contains("the deploy key is [redacted: "), "{}", f.on_disk("001-export.md"));
+    // A line for the log is written, and only what that line brings is taken out.
+    f.tasks.log(task, Actor::User, &format!("noted {token}")).await.unwrap();
+    let now = f.on_disk("001-export.md");
+    assert!(now.contains(&format!("the deploy key is {token}\n")) && now.contains("noted [redacted: "), "{now}");
+    assert_eq!(now.matches(&token).count(), 1, "{now}");
 }
 
 /// A revision that names a section the file does not have adds it, and moves

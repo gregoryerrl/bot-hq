@@ -2095,7 +2095,9 @@ inside a string is read one escape level down.
   reply names the lines left, and says so when one of them stops the library's
   push (`mask_new_secrets` in `cl_write.rs`). A session document has no such
   rule: a rewrite redacts all of it. A `prod_read_configure` card is still
-  refused while the project's policy file holds one (`baseline_credential`).
+  refused while the project's policy file holds one (`baseline_credential`), and
+  a planner task's file that holds one is not revised (`holds_a_credential`); a
+  line for its log is written and leaves it there.
 
 **Not redacted, on purpose:**
 - What the user types: the composer and staged sends, a tray free-text answer,

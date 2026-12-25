@@ -1292,13 +1292,13 @@ impl TaskTools {
                     answer.insert("not_whole".into(), json!(cut));
                 }
                 // What a revision may replace is what this read showed whole and as it is; and no
-                // part of a file in which the library would take something out on the way.
+                // part of a file that holds something this read does not show.
                 let held = holds_a_credential(text);
                 let (brief_shown, decisions_shown) = (brief.itself() && !held, decisions.itself() && !held);
                 let revisable: Vec<&str> = [("brief", brief_shown), ("decisions", decisions_shown)].into_iter().filter(|(_, shown)| *shown).map(|(name, _)| name).collect();
                 if held {
                     answer.insert("taken_out".into(), json!("Something of a credential's shape is in the task's file. Where it stood in what is shown here, it stands as [redacted: …]."));
-                    answer.insert("not_revised".into(), json!("A file that holds something of a credential's shape is not revised through task_write: the library would take that text out on the way. The file is the user's to edit."));
+                    answer.insert("not_revised".into(), json!("A file that holds something of a credential's shape is not revised through task_write. The file is the user's to edit."));
                 }
                 let receipt = self.receipts().give(Of { task, brief: brief_shown, decisions: decisions_shown }, &file.path, text.clone());
                 answer.insert("receipt".into(), json!(receipt));
@@ -1408,7 +1408,7 @@ impl TaskTools {
         let receipt = self.receipt(named)?;
         let Of { task: of, brief: brief_shown, decisions: decisions_shown } = receipt.of;
         ensure!(of == task, "that receipt is of another task: read this one with task_read");
-        ensure!(!holds_a_credential(&receipt.raw), "the task's file holds something of a credential's shape, which the library takes out of whatever is written through it: a revision would change more than it names. The file is the user's to edit");
+        ensure!(!holds_a_credential(&receipt.raw), "the task's file holds something of a credential's shape, and bot-hq revises no such file. The file is the user's to edit");
         for (name, given, shown) in [("brief", brief.is_some(), brief_shown), ("decisions", decisions.is_some(), decisions_shown)] {
             ensure!(!given || shown, "that read did not show the task's {name} whole and as they are (they are too long for one answer), so nothing can replace them from it. The user can edit the file");
         }

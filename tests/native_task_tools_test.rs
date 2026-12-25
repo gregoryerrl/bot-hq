@@ -427,9 +427,8 @@ async fn a_task_is_made_read_and_revised_under_the_word_driver() {
 
 /// What a task's read shows is made safe whole and cut after, and a section
 /// that was not shown whole cannot be replaced from that read. A file that
-/// holds something of a credential's shape is not revised at all: the
-/// library would take that text out on the way, which is more than a
-/// revision names.
+/// holds something of a credential's shape is not revised at all: the read
+/// did not show that text.
 #[tokio::test]
 async fn a_section_that_was_not_shown_whole_is_not_replaced() {
     let w = world().await;
