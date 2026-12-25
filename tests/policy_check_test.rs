@@ -382,6 +382,93 @@ async fn both_native_hooks_queue_auto_publications_and_the_host_runs_them_once()
     server.shutdown();
 }
 
+/// The pre-push hook's own answer to "is this push the whole line" (#166): the
+/// word of the host for a line that bot-hq runs, else the note that the shell
+/// hook left for the participant's line, else no. Both real hooks run; the card
+/// they lead to carries a command only when a late Approve may push again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_push_hook_says_whether_its_push_is_the_whole_line() {
+    use bot_hq::{paths::Paths, policy::ViolationsLog, signaling::{SignalingBridge, start_signaling_server}, storage::Storage};
+    let data = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let paths = Paths::for_data_dir(data.path().to_path_buf());
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::create_dir_all(&paths.local_dir).unwrap();
+    std::fs::write(paths.config_dir.join("tool-gate.json"), "[]").unwrap();
+    std::fs::create_dir_all(paths.project_dir("pilot")).unwrap();
+    std::fs::write(paths.project_dir("pilot").join("policy.yaml"), "push_gate: ask\n").unwrap();
+    bot_hq::policy::hook_trust::ensure_probe(data.path()).unwrap();
+    let bridge = SignalingBridge::with_policy(ViolationsLog::new(data.path()), data.path().to_path_buf());
+    bridge.set_hook_token(&paths.write_hook_token().unwrap());
+    let storage = Storage::memory().await.unwrap();
+    storage.create_session("s-push", "fixture", Some(repo.path().to_str().unwrap())).await.unwrap();
+    storage.ensure_session_roster("s-push", bot_hq::storage::MAX_SESSION_PARTICIPANTS).await.unwrap();
+    bridge.set_storage(storage.clone()).await;
+    let server = start_signaling_server(bridge.clone()).await.unwrap();
+    paths.write_signaling_addr(server.local_addr).unwrap();
+    let run_hook = |sub: &'static str, host: Option<&'static str>, stdin: String| {
+        let (data, repo) = (data.path().to_path_buf(), repo.path().to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            let mut hook = Command::new(env!("CARGO_BIN_EXE_bot-hq"));
+            hook.current_dir(repo).args(["policy-check", sub, "--data-dir", data.to_str().unwrap(), "--project", "pilot"]);
+            if sub == "pre-push" {
+                hook.arg("origin");
+            }
+            hook.env("BOT_HQ_SESSION_ID", "s-push").env("BOT_HQ_AGENT", "hands").env("BOT_HQ_DATA_DIR", &data)
+                .env_remove("BOT_HQ_PROJECT").env_remove("BOT_HQ_PUSH_NONCE").env_remove("BOT_HQ_LINE_IS_ONE_PUSH")
+                .env("SHELL", "/bin/bash").env_remove("CLAUDE_CODE_SHELL")
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            if let Some(host) = host {
+                hook.env("BOT_HQ_LINE_IS_ONE_PUSH", host);
+            }
+            let mut child = hook.spawn().unwrap();
+            child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+            child.wait_with_output().unwrap()
+        })
+    };
+    let refs = format!("refs/heads/x {} refs/heads/x {}\n", "1".repeat(40), "0".repeat(40));
+    for (line, host, whole) in [
+        (None, None, false),
+        (None, Some("1"), true),
+        (Some("git push origin x"), None, true),
+        // That note was taken by its push.
+        (None, None, false),
+        (Some("git push origin x && echo done"), None, false),
+        // The host's word stands above a note.
+        (Some("git push origin x"), Some("0"), false),
+    ] {
+        let case = format!("{line:?} {host:?}");
+        if let Some(line) = line {
+            let payload = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": line}});
+            let out = run_hook("tool-gate", None, payload.to_string()).await.unwrap();
+            assert_eq!(out.status.code(), Some(0), "{case}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let push = run_hook("pre-push", host, refs.clone());
+        let mut card = None;
+        for _ in 0..1000 {
+            let rows = storage.tray_entries_for_session("s-push").await.unwrap();
+            card = rows.into_iter().find(|row| row.status == "pending");
+            if card.is_some() || push.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let Some(card) = card else {
+            panic!("{case}: no card: {}", String::from_utf8_lossy(&push.await.unwrap().stderr));
+        };
+        bridge.resolve_choice(&card.choice_id, "Reject".into()).await.unwrap();
+        let out = push.await.unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{case}: {said}");
+        let again = format!("git push origin {}:refs/heads/x", "1".repeat(40));
+        assert_eq!(card.command_text, whole.then_some(again), "{case}");
+        assert_eq!(card.prompt.contains("Approve pushes nothing"), !whole, "{case}: {}", card.prompt);
+        assert_eq!(said.contains("the approval still runs the push"), whole, "{case}: {said}");
+        assert_eq!(said.contains("a later approval pushes nothing"), !whole, "{case}: {said}");
+    }
+    server.shutdown();
+}
+
 /// git in `repo` apart from the user's configuration; `hooks` names the
 /// hooks folder (or `/dev/null` for none).
 #[cfg(unix)]
