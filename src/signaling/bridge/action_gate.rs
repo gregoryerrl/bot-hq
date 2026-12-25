@@ -2642,7 +2642,22 @@ impl SignalingBridge {
         if row.body_sha256.as_deref() == Some(now_sha.as_str()) && row.body_row_id.is_some() {
             return;
         }
-        let body = self.queued_body_text(session_id, command).await;
+        let mut body = self.queued_body_text(session_id, command).await;
+        // An edit's revision is shown against the live text too (#260). The
+        // gate keeps the live text it was queued against: a text that moved
+        // since is refused at approval, whatever this notice shows.
+        if let Some((section, now)) = self.live_edit_section(session_id, command).await {
+            body.push_str("\n\n");
+            body.push_str(&section);
+            if let (Some(then), Some(now)) = (&row.live_body_sha256, &now) {
+                if then != now {
+                    body.push_str(
+                        "\n\n⚠ The live body changed after this gate was queued, so an approval refuses \
+                         this edit. It has to be withdrawn and issued again.",
+                    );
+                }
+            }
+        }
         let after_review = if row.approval_required { "park for the user" } else { "run automatically under auto_allow" };
         let notice = format!(
             "📨 Revised outward publish re-queued for review (gate {gate_id}) — {agent} changed the \
@@ -7588,6 +7603,41 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         std::fs::write(&live, "not json").unwrap();
         let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
         assert!(storage.get_tray_entry(&gate).await.unwrap().unwrap().live_body_sha256.is_none());
+    }
+
+    /// A queued edit whose body is revised is shown against the live text
+    /// again (#260). The gate keeps the live text it was queued against, and
+    /// the notice says when that one no longer stands.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revised_queued_edit_shows_its_new_diff_and_keeps_the_first_live_text() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        bridge.set_gh_program(fake_gh(repo.path()));
+        let live = |text: &str| {
+            let json = serde_json::json!({"body": text, "url": "https://github.com/o/r/pull/5"}).to_string();
+            std::fs::write(repo.path().join("live.json"), json).unwrap();
+        };
+        live("Old first line.");
+        let command = format!("./gh pr edit 5 --body-file {path}");
+        let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+        let first = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+
+        let resolved = bridge.resolve_body_path("s1", &path).await;
+        for (text, now, moved) in [("A revised body.", "Old first line.", false), ("Revised twice.", "Someone else's.", true)] {
+            std::fs::write(&resolved, text).unwrap();
+            live(now);
+            let (again, existing) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+            assert!(existing && again == gate);
+            let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+            let notice = message_by_id(&storage, row.body_row_id.unwrap()).await.content;
+            assert!(notice.contains("Revised outward publish"), "{notice}");
+            assert!(notice.contains(&format!("-{now}")) && notice.contains(&format!("+{text}")), "{notice}");
+            assert_eq!(notice.contains("an approval refuses this edit"), moved, "{notice}");
+            assert_eq!(row.live_body_sha256, first.live_body_sha256);
+        }
     }
 
     /// The other half: an approved queued edit whose live body did NOT move

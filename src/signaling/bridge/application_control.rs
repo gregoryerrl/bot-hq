@@ -879,7 +879,7 @@ impl SignalingBridge {
         };
         let live_body = json!({"pinned": row.live_body_sha256.is_some(),
             "note": if row.live_body_sha256.is_some() {
-                "live_body_sha256 is the remote body this edit replaces, as it was when the reviewer saw the diff; it is re-read at approval and the edit is refused if it changed"
+                "live_body_sha256 is the remote body this edit replaces, as it was when this edit was asked for; it is re-read at approval and the edit is refused if it changed"
             } else { "not an edit of a live body, or none was recorded" }});
         // The decision's actor rides a column the row projection leaves out
         // (`decision_actor_json`, written by the delegated-answer claim). The
