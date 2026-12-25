@@ -1,4 +1,10 @@
 import "@testing-library/jest-dom/vitest";
+import { configure } from "@testing-library/react";
+
+// How long `findBy…` and `waitFor` wait before they give up: 1 s by default,
+// which a loaded machine reached with a page that was only slow. Like the
+// tests' own limit in `vite.config.ts`, it is there to end a wait for good.
+configure({ asyncUtilTimeout: 5_000 });
 
 /**
  * Web Storage for the jsdom environment, because Node 26 took the name.
