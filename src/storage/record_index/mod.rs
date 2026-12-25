@@ -19,7 +19,7 @@
 //!
 //! **This folder takes nothing from the rest of the crate** outside its tests:
 //! the program that measures it is built from these files alone. What it needs
-//! ([`Mask`], the two paths) is handed in.
+//! ([`Mask`], the two paths, how much the disk has free) is handed in.
 
 use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqliteSynchronous};
 use sqlx::{ConnectOptions, Connection};
@@ -50,6 +50,13 @@ pub const FIRST_CARD: i64 = 1 << 41;
 
 /// bot-hq's masking of credentials.
 pub type Mask = for<'a> fn(&'a str) -> Cow<'a, str>;
+
+/// The free bytes on the volume of a path; None when nobody can tell.
+type Free = Box<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+
+/// Below this much free space on its volume nothing is written to the index:
+/// the record's own writes need what is left more.
+pub const LEAST_FREE: u64 = 5 << 30;
 
 /// Who said it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +90,9 @@ pub enum State {
     /// Being made: every message up to `done` is in, of `last`. Ids, not counts.
     Building { done: i64, last: i64 },
     Complete,
+    /// It waits: its volume has `free` bytes left, and `needed` must be free
+    /// before anything is written.
+    LowDisk { free: u64, needed: u64 },
     /// It stands still; it is tried again. `code` is SQLite's, never its words,
     /// which can repeat what was searched.
     Failed { step: &'static str, code: Option<String> },
@@ -153,6 +163,7 @@ pub struct RecordIndex {
     record: PathBuf,
     file: PathBuf,
     mask: Mask,
+    free: Free,
     readers: RwLock<Option<Readers>>,
     state: StdMutex<State>,
     /// The number of the newest search, and of the one that runs.
@@ -165,11 +176,12 @@ pub struct RecordIndex {
 impl RecordIndex {
     /// `record` is the classic database; the index stands beside it. Opens
     /// nothing: [`RecordIndex::run`] does.
-    pub fn new(record: &Path, mask: Mask) -> Arc<Self> {
+    pub fn new(record: &Path, mask: Mask, free: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             file: record.with_file_name(FILE_NAME),
             record: record.to_path_buf(),
             mask,
+            free: Box::new(free),
             readers: RwLock::new(None),
             state: StdMutex::new(State::Starting),
             newest: Arc::default(),
@@ -184,6 +196,11 @@ impl RecordIndex {
 
     pub fn state(&self) -> State {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The folder the index stands in: its volume is the one that fills.
+    fn folder(&self) -> &Path {
+        self.file.parent().unwrap_or(Path::new("."))
     }
 
     fn set_state(&self, state: State) {

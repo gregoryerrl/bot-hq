@@ -640,7 +640,8 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     let paths_for_fs = paths.clone();
     // Find in record: the index over the record, in a file of its own. Only
     // this process, which holds the instance lock, makes and follows it.
-    let record_index = bot_hq::storage::record_index::RecordIndex::new(&paths.db_path, bot_hq::policy::secret_scan::redact);
+    let record_index =
+        bot_hq::storage::record_index::RecordIndex::new(&paths.db_path, bot_hq::policy::secret_scan::redact, bot_hq::paths::free_bytes);
     let record_index_for_setup = Arc::clone(&record_index);
     // A supervised restart waits for this app to say it serves.
     #[cfg(unix)]

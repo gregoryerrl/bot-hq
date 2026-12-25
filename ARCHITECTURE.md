@@ -3384,10 +3384,13 @@ most 500 rows or 1 MB and is written together with the mark that says how far
 it came; it rests after each batch for as long as the batch took. Then it looks
 every 2 s for something new. Documents and cards are compared at most once in
 100 times the duration of the last comparison. Trouble is tried again after 5 s
-up to 10 min; `find_state` says `starting`, `building`, `complete` or `failed`.
-Putting the first build together writes the index once more through its log, so
-it takes about twice the file's size for a moment. The log has
-counts and SQLite's codes, never text.
+up to 10 min; `find_state` says `starting`, `building`, `complete`,
+`low_disk` or `failed`. Putting the first build together writes the index once
+more through its write-ahead log, so it takes about twice the file's size for a
+moment. Nothing is written while the volume has less than 5 GiB free
+(`LEAST_FREE`; before that putting together, less than twice the file's size on
+top of it): the indexer looks again every 2 s, and what is indexed is searched
+meanwhile. bot-hq's own log gets counts and SQLite's codes, never text.
 
 **A question** (`find_in_record`) is never query syntax: every word is quoted;
 a word being typed also finds what begins with it, text in quotation marks is a

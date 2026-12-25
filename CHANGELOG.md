@@ -7,7 +7,7 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
-**bot-hq makes a search index over the record.** It is the ground for Find in record, one search over every session's messages, documents and cards; the page that asks it comes next. The index is made in the background after the start, in a file of its own beside the database, takes a third to a half of the size of the text it covers, and is kept up to date. An older build ignores the file, and it may be deleted while bot-hq is closed. What looks like a secret is masked before it is indexed, except in what you typed yourself, and agents are kept from the file as from the database.
+**bot-hq makes a search index over the record.** It is the ground for Find in record, one search over every session's messages, documents and cards; the page that asks it comes next. The index is made in the background after the start, in a file of its own beside the database, takes a third to a half of the size of the text it covers, and is kept up to date. While the disk has less than 5 GB free it writes nothing, says so, and goes on when there is room. An older build ignores the file, and it may be deleted while bot-hq is closed. What looks like a secret is masked before it is indexed, except in what you typed yourself, and agents are kept from the file as from the database.
 
 **The test suite spends less time on its databases.** Nearly every backend test opens an in-memory database, and each ran all migrations again. A test process now migrates one and copies it for each test. The app opens its own database as before.
 

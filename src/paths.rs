@@ -657,6 +657,41 @@ fn pid_alive(pid: i32) -> bool {
     }
 }
 
+/// What an ordinary process can still write on the volume of `path`, in bytes.
+/// None when the system does not say.
+#[cfg(unix)]
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(p.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let s = unsafe { stat.assume_init() };
+    (s.f_bavail as u64).checked_mul(s.f_frsize as u64)
+}
+
+/// The same on Windows.
+#[cfg(windows)]
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut p: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if p.contains(&0) {
+        return None;
+    }
+    p.push(0);
+    let mut bytes = 0;
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            p.as_ptr(),
+            &mut bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

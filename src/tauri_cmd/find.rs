@@ -170,6 +170,9 @@ pub enum FindState {
     /// say how far it is and count nothing.
     Building { done: i64, last: i64 },
     Complete,
+    /// It waits: the disk has `free` bytes left, and nothing is written to the
+    /// index before `needed` are free.
+    LowDisk { free: i64, needed: i64 },
     /// It stands still at `step` and is tried again.
     Failed { step: String, code: Option<String> },
 }
@@ -373,6 +376,7 @@ pub fn find_state(index: tauri::State<'_, Arc<RecordIndex>>) -> FindState {
         State::Starting => FindState::Starting,
         State::Building { done, last } => FindState::Building { done, last },
         State::Complete => FindState::Complete,
+        State::LowDisk { free, needed } => FindState::LowDisk { free: free as i64, needed: needed as i64 },
         State::Failed { step, code } => FindState::Failed { step: step.to_string(), code },
     }
 }
@@ -424,7 +428,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::query("UPDATE sessions SET closed_at = '2026-12-25T00:00:00.000Z' WHERE id = 's2'").execute(storage.pool()).await.unwrap();
-        let index = RecordIndex::new(&path, crate::policy::secret_scan::redact);
+        let index = RecordIndex::new(&path, crate::policy::secret_scan::redact, |_| None);
         assert!(matches!(asked(&storage, &index, typed("zebra"), None).await.unwrap(), FindAnswer::NotYet));
         assert!(matches!(asked(&storage, &index, typed(" ?! "), None).await.unwrap(), FindAnswer::Nothing));
         let task = tokio::spawn(Arc::clone(&index).run());

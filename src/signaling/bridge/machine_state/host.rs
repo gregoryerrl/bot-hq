@@ -1,7 +1,7 @@
 use super::*;
 use crate::core::build_info;
 use crate::native::{board::Board, handle::NotNow};
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 use tokio::time::{timeout_at, Instant};
 
 pub(super) async fn read(bridge: &SignalingBridge, storage: &Storage) -> (Value, Sample) {
@@ -51,7 +51,7 @@ pub(super) async fn read(bridge: &SignalingBridge, storage: &Storage) -> (Value,
     if let Some(r) = reason {
         build = build.flag("partial", r);
     }
-    let disk = match bridge.data_dir().and_then(|d| free_bytes(d)) {
+    let disk = match bridge.data_dir().and_then(|d| crate::paths::free_bytes(d)) {
         Some(bytes) => Sample::at("os.data_volume", at, json!(bytes)),
         None => Sample::missing("os.data_volume", at, "unreadable"),
     };
@@ -80,7 +80,7 @@ pub(super) fn app_line(bridge: &SignalingBridge) -> Value {
         "commit": build_info::build_commit().as_deref().map(label),
         "exe": exe_state(),
         "started_at": build_info::started_at().map(Time::from).map(crate::core::provider_limits::instant),
-        "free_disk_bytes": bridge.data_dir().and_then(|d| free_bytes(d)),
+        "free_disk_bytes": bridge.data_dir().and_then(|d| crate::paths::free_bytes(d)),
     })
 }
 
@@ -137,38 +137,6 @@ pub(super) async fn native_counts(bridge: &SignalingBridge) -> Value {
         lines.push(line);
     }
     json!(lines)
-}
-
-#[cfg(unix)]
-fn free_bytes(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    if unsafe { libc::statvfs(p.as_ptr(), stat.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let s = unsafe { stat.assume_init() };
-    (s.f_bavail as u64).checked_mul(s.f_frsize as u64)
-}
-
-#[cfg(windows)]
-fn free_bytes(path: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let mut p: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if p.contains(&0) {
-        return None;
-    }
-    p.push(0);
-    let mut bytes = 0;
-    let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-            p.as_ptr(),
-            &mut bytes,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0).then_some(bytes)
 }
 
 fn load(at: Time) -> Sample {

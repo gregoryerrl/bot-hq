@@ -82,7 +82,7 @@ impl Fixture {
     }
 
     fn index(&self) -> Arc<RecordIndex> {
-        RecordIndex::new(&self.path, redact)
+        RecordIndex::new(&self.path, redact, |_| None)
     }
 
     async fn indexer(&self) -> Result<Indexer, Trouble> {
@@ -515,6 +515,66 @@ async fn the_task_makes_a_damaged_file_again_and_follows() {
     f.doc("s1", "plan", "giraffe").await;
     assert!(found("lion").await && found("giraffe").await);
     assert_eq!(index.state(), State::Complete);
+    task.abort();
+}
+
+/// With little left on its disk the index is not begun, not put together and
+/// not brought up to date; it says so, answers what it holds, and goes on when
+/// there is room.
+#[tokio::test]
+async fn nothing_is_written_while_the_disk_is_short() {
+    let f = fixture().await;
+    f.row("s1", "participant", "text", "zebra").await;
+    let free = Arc::new(AtomicU64::new(LEAST_FREE - 1));
+    let read = Arc::clone(&free);
+    let index = RecordIndex::new(&f.path, redact, move |folder| {
+        assert!(folder.is_dir());
+        Some(read.load(Ordering::Relaxed))
+    });
+    let task = tokio::spawn(Arc::clone(&index).run());
+    let until = async |what: &str, is: &dyn Fn(State) -> bool| {
+        for _ in 0..400 {
+            if is(index.state()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{what}: {:?}", index.state());
+    };
+    let rows = async |typed: &str| match index.ask(&question(typed), Older::default()).await.unwrap() {
+        Asked::Found(found) => found.rows.len(),
+        other => panic!("{other:?}"),
+    };
+
+    until("not begun", &|s| s == State::LowDisk { free: LEAST_FREE - 1, needed: LEAST_FREE }).await;
+    assert!(!index.file().exists());
+    assert_eq!(index.ask(&question("zebra"), Older::default()).await.unwrap(), Asked::NotYet);
+
+    // Enough for a batch, and not for writing the whole of it once more.
+    free.store(LEAST_FREE, Ordering::Relaxed);
+    until("not put together", &|s| matches!(s, State::LowDisk { needed, .. } if needed > LEAST_FREE)).await;
+    assert_eq!(rows("zebra").await, 1);
+    let stored = f.indexer().await.unwrap();
+    assert!(!stored.complete);
+    stored.close().await;
+
+    free.store(u64::MAX, Ordering::Relaxed);
+    until("made", &|s| s == State::Complete).await;
+    free.store(0, Ordering::Relaxed);
+    f.row("s1", "participant", "text", "lion").await;
+    until("not brought up to date", &|s| matches!(s, State::LowDisk { free: 0, .. })).await;
+    assert_eq!((rows("zebra").await, rows("lion").await), (1, 0));
+    free.store(LEAST_FREE, Ordering::Relaxed);
+    until("up to date", &|s| s == State::Complete).await;
+    let mut there = 0;
+    for _ in 0..400 {
+        there = rows("lion").await;
+        if there > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(there, 1);
     task.abort();
 }
 

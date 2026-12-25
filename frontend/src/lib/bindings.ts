@@ -3044,6 +3044,11 @@ export type FindState =
  */
 { kind: "building"; done: number; last: number } | { kind: "complete" } | 
 /**
+ * It waits: the disk has `free` bytes left, and nothing is written to the
+ * index before `needed` are free.
+ */
+{ kind: "low_disk"; free: number; needed: number } | 
+/**
  * It stands still at `step` and is tried again.
  */
 { kind: "failed"; step: string; code: string | null }

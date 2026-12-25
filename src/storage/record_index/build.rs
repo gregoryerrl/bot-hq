@@ -613,6 +613,10 @@ impl RecordIndex {
 
     /// Build what is missing, then follow. Ends only with trouble.
     async fn follow(&self, pause: &mut Duration) -> Result<std::convert::Infallible, Trouble> {
+        // A file that is there is opened whatever is free, to be searched.
+        if !self.file.exists() {
+            self.room(0).await;
+        }
         let mut indexer = Indexer::open(&self.record, &self.file, self.mask).await?;
         let ended = self.follow_with(&mut indexer, pause).await;
         indexer.close().await;
@@ -629,6 +633,8 @@ impl RecordIndex {
         self.catch_up(indexer).await?;
         self.sweep(indexer).await?;
         if !indexer.complete {
+            // One statement writes the whole index anew, through its log.
+            self.room(2 * std::fs::metadata(&self.file).map_or(0, |m| m.len())).await;
             indexer.finish().await?;
             let counts = indexer.counts;
             tracing::info!(
@@ -660,17 +666,35 @@ impl RecordIndex {
             }
             if due && swept.elapsed() >= rest {
                 due = false;
-                let began = Instant::now();
-                self.sweep(indexer).await?;
-                rest = began.elapsed() * SWEEP_REST;
+                rest = self.sweep(indexer).await? * SWEEP_REST;
                 swept = Instant::now();
             }
+        }
+    }
+
+    /// Wait until the volume has [`LEAST_FREE`] left, and `more` beside it for
+    /// what is about to be written. What is indexed stays open to questions.
+    async fn room(&self, more: u64) {
+        let needed = LEAST_FREE + more;
+        let mut before = None;
+        while let Some(free) = (self.free)(self.folder()).filter(|free| *free < needed) {
+            if before.is_none() {
+                before = Some(self.state());
+                tracing::warn!(free, needed, "find in record: the index waits for free disk space");
+            }
+            self.set_state(State::LowDisk { free, needed });
+            tokio::time::sleep(LOOK_EVERY).await;
+        }
+        if let Some(state) = before {
+            tracing::info!("find in record: the disk has room again");
+            self.set_state(state);
         }
     }
 
     /// Every message there is, resting after each batch for as long as it took.
     async fn catch_up(&self, indexer: &mut Indexer) -> Result<(), Trouble> {
         loop {
+            self.room(0).await;
             let began = Instant::now();
             if !indexer.step().await? {
                 return Ok(());
@@ -682,20 +706,23 @@ impl RecordIndex {
         }
     }
 
-    async fn sweep(&self, indexer: &mut Indexer) -> Result<(), Trouble> {
-        loop {
-            let began = Instant::now();
-            if !indexer.sweep_documents().await? {
-                break;
+    /// Every document and card that changed. Says how long the work took,
+    /// without the rests.
+    async fn sweep(&self, indexer: &mut Indexer) -> Result<Duration, Trouble> {
+        let mut worked = Duration::ZERO;
+        for cards in [false, true] {
+            loop {
+                self.room(0).await;
+                let began = Instant::now();
+                let more = if cards { indexer.sweep_cards().await? } else { indexer.sweep_documents().await? };
+                let took = began.elapsed();
+                worked += took;
+                if !more {
+                    break;
+                }
+                tokio::time::sleep(took).await;
             }
-            tokio::time::sleep(began.elapsed()).await;
         }
-        loop {
-            let began = Instant::now();
-            if !indexer.sweep_cards().await? {
-                return Ok(());
-            }
-            tokio::time::sleep(began.elapsed()).await;
-        }
+        Ok(worked)
     }
 }
