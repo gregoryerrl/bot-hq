@@ -1,5 +1,5 @@
-import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
+import { create } from "zustand";
 import { cardsWords, docsWords, haltStanding } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 import { cardRow } from "./cards";
@@ -15,6 +15,15 @@ import { Vista } from "./Vista";
 const same = (a: DeskFilter, b: DeskFilter) =>
   a.kind === b.kind && (a.kind !== "project" || (b.kind === "project" && a.project === b.project));
 
+const ALL: DeskFilter = { kind: "all" };
+
+/** The Desk's filter, for as long as bot-hq runs: the user leaves the Desk for
+ *  a card or a session and comes back to what they were looking through. */
+export const useDeskFilter = create<{ kept: DeskFilter; keep: (f: DeskFilter) => void }>((set) => ({
+  kept: ALL,
+  keep: (kept) => set({ kept }),
+}));
+
 /** The Desk: the vista, and the work items under it. */
 export function Desk() {
   const desk = useDesk();
@@ -25,14 +34,16 @@ export function Desk() {
   const navigate = useNavigate();
   /** An item's first open card in queue order, if any of its sessions has one. */
   const firstCard = (sessionIds: string[]) => desk.cards.find((c) => sessionIds.includes(c.session_id));
-  const [filter, setFilter] = useState<DeskFilter>({ kind: "all" });
+  const { kept, keep } = useDeskFilter();
   // A project still being read is no filter yet.
   const shownProjects = [...new Set(desk.items.map((i) => i.project))].filter((p) => p !== undefined);
+  // One whose last item left the Desk has no button to be seen, or let go, by.
+  const filter = kept.kind === "project" && !shownProjects.some((p) => p === kept.project) ? ALL : kept;
   const tones = projectTones(desk.projects, shownProjects.filter((p) => p !== null));
   /** A project's colour here; no project is dim. */
   const toneOf = (project: string | null | undefined) => (project ? tones[project] : "var(--dim)");
   const filters: [DeskFilter, string][] = [
-    [{ kind: "all" }, "All"],
+    [ALL, "All"],
     [{ kind: "yours" }, "Your move"],
     ...shownProjects.map((p): [DeskFilter, string] => [{ kind: "project", project: p }, p ?? "No project"]),
   ];
@@ -86,7 +97,7 @@ export function Desk() {
                 key={label + (f.kind === "project" ? "|p" : "")}
                 type="button"
                 aria-pressed={same(f, filter)}
-                onClick={() => setFilter(f)}
+                onClick={() => keep(f)}
               >
                 {f.kind === "project" && <i style={{ background: toneOf(f.project) }} />}
                 {label}

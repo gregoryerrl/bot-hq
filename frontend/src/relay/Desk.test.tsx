@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
 import { useActivityStore } from "../stores/activity";
+import { useDeskFilter } from "./Desk";
 import RelayApp from "./RelayApp";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -61,6 +62,7 @@ const halt = (session_id: string, declared_by = "hands") => ({
 });
 
 beforeEach(() => {
+  useDeskFilter.getState().keep({ kind: "all" });
   handlers.clear();
   controllers = [{ session_id: "s-drv", slugs: ["driver"] }];
   trayFails = false;
@@ -186,7 +188,26 @@ describe("the Desk", () => {
     fireEvent.click(tile.getByRole("button", { name: "Document for you: deploy-command and 1 more" }));
     const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
     expect(await radio.findByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");
-    expect(radio.getByRole("button", { name: /^deploy-command/ })).toHaveAttribute("aria-expanded", "true");
+    const row = () => radio.getByRole("button", { name: /^deploy-command/ });
+    expect(row()).toHaveAttribute("aria-expanded", "true");
+    // Closed there, the same link opens it again.
+    fireEvent.click(row());
+    expect(row()).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(tile.getByRole("button", { name: "Document for you: deploy-command and 1 more" }));
+    await waitFor(() => expect(row()).toHaveAttribute("aria-expanded", "true"));
+  });
+
+  it("keeps its filter while the user is elsewhere, and lets go of a project that left it", async () => {
+    const router = renderDesk();
+    const on = (name: string) => screen.findByRole("button", { name, pressed: true });
+    await on("All");
+    fireEvent.click(screen.getByRole("button", { name: "alpha" }));
+    await act(() => router.navigate("/relay/day"));
+    expect(screen.queryByRole("button", { name: "alpha", pressed: true })).toBeNull();
+    await act(() => router.navigate("/relay"));
+    await on("alpha");
+    act(() => useDeskFilter.getState().keep({ kind: "project", project: "gone" }));
+    await on("All");
   });
 
   it("says on a paused session's tile who paused it and since when", async () => {

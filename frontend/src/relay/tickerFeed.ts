@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { AgentMessage } from "../lib/bindings";
 
 /**
  * The ticker's feed: the backend events Relay has seen since it opened, as
@@ -7,8 +8,14 @@ import { create } from "zustand";
  * while you looked, not the history (that is the Log station, a later slice).
  */
 
+/** The event that carries the chats' new rows, several a second at times. */
+export const MESSAGES = "agent:messages:batch";
+/** The least time an event's line stands before a message's takes its place. */
+export const MESSAGE_GAP_MS = 3_000;
+
 /** The events the ticker follows, and how each reads. */
 export const TICKER_EVENTS: Readonly<Record<string, string>> = {
+  [MESSAGES]: "a new message",
   "session:created": "session opened",
   "session:closed": "session closed",
   "session:pending_choice": "a card is waiting",
@@ -61,6 +68,30 @@ export function sessionOf(payload: unknown): string | null {
 export function projectOf(payload: unknown): string | null {
   const project = payload && typeof payload === "object" ? (payload as Record<string, unknown>)["project"] : null;
   return typeof project === "string" && project ? project : null;
+}
+
+/** The ticker's line for the chats' new rows: of what was written, never of a
+ *  tool's traffic, the newest, once the line before has stood long enough. */
+export function messageFeed(push: TickerStore["push"]) {
+  let newest: AgentMessage | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const say = () => {
+    timer = null;
+    if (newest) push(MESSAGES, { session_id: newest.session_id });
+    newest = null;
+  };
+  return {
+    take: (batch: AgentMessage[]) => {
+      const said = batch.filter((m) => m.kind === "text").at(-1);
+      if (!said) return;
+      newest = said;
+      const stood = Date.now() - (useTicker.getState().events.at(-1)?.at ?? 0);
+      if (timer === null) timer = setTimeout(say, Math.max(0, MESSAGE_GAP_MS - stood));
+    },
+    stop: () => {
+      if (timer !== null) clearTimeout(timer);
+    },
+  };
 }
 
 interface TickerStore {

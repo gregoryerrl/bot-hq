@@ -78,7 +78,8 @@ export function Tile({
         {line}
       </div>
       {told && (
-        <div className="rl-tilenote" title={told}>
+        // Two lines: a Driver's message often opens with who writes, and when.
+        <div className="rl-tilenote rl-clamp2" title={told}>
           Its Driver, <When at={said!.said_at!} age />: {told}
         </div>
       )}

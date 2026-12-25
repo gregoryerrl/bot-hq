@@ -70,7 +70,8 @@ export function Radio() {
   // in its place, and nothing opens but what the user picked.
   const [cardId, setCardId] = useState<string | null>(null);
   // The document a tile's link asked for, open in the Docs pane.
-  const [docId, setDocId] = useState<number | null>(null);
+  // `nth`: the same link opens it again after the user closed it.
+  const [link, setLink] = useState<{ doc: number; nth: number } | null>(null);
   // A card, or a document by its id, asked for by a link, until the station it
   // stands under is known.
   const [wanted, setWanted] = useState<string | number | null>(null);
@@ -89,8 +90,10 @@ export function Radio() {
     setTuned(id);
     setPane(to);
     setCardId(card);
-    setDocId(doc);
+    setLink((was) => (doc === null ? null : { doc, nth: (was?.nth ?? 0) + 1 }));
     setSpread(false);
+    // What a link asked for before does not take the radio back.
+    setWanted(null);
   };
   const folded = pane === "cards" && !!cardId && !!place && tuned === place.sessionId && !spread;
   const failed =
@@ -135,7 +138,7 @@ export function Radio() {
     setTuned(id);
     setPane(to && PANES.includes(to) ? to : "chat");
     setCardId(null);
-    setDocId(null);
+    setLink(null);
   }, [location.key, location.search]);
 
   const go = (step: CriticalStep) => {
@@ -254,7 +257,7 @@ export function Radio() {
             above: [failed, driverless, folded ? 0 : places.length, gone].join(" "),
           }}
           docs={docs}
-          docId={docId}
+          link={link}
           halts={desk.halts}
           driverOf={desk.driverOf}
           now={now}
@@ -326,7 +329,7 @@ function Tuned({
   onPane,
   card,
   docs,
-  docId,
+  link,
   halts,
   driverOf,
   now,
@@ -339,7 +342,7 @@ function Tuned({
   card: OpenCard;
   docs: StationDocsRead;
   /** The document a tile's link asked for. */
-  docId: number | null;
+  link: { doc: number; nth: number } | null;
   halts: OpenSessionHalt[];
   driverOf: DriverOf;
   now: number;
@@ -399,8 +402,8 @@ function Tuned({
       {pane === "cards" && <Cards cards={open} open={card} />}
       {pane === "docs" && (
         <div className="rl-rscroll">
-          {/* Afresh for another document asked for while the pane is drawn. */}
-          <StationDocs key={docId} docs={mine} read={docs} opened={docId} above={card.above} />
+          {/* Afresh for each document asked for while the pane is drawn. */}
+          <StationDocs key={link?.nth} docs={mine} read={docs} opened={link?.doc ?? null} above={card.above} />
         </div>
       )}
       {station && pane === "chat" && <RadioChat station={station} />}

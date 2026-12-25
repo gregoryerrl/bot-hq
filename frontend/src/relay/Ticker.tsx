@@ -1,9 +1,9 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useRef } from "react";
 import { useTauriQuery } from "../hooks/useInvoke";
-import type { SessionInfo } from "../lib/bindings";
+import type { AgentMessage, SessionInfo } from "../lib/bindings";
 import { clockTime } from "../lib/time";
-import { TICKER_EVENTS, useTicker } from "./tickerFeed";
+import { MESSAGES, messageFeed, TICKER_EVENTS, useTicker } from "./tickerFeed";
 
 /** Subscribes the ticker's store to the backend events it follows, for as
  *  long as Relay is mounted. */
@@ -12,15 +12,19 @@ export function useTickerFeed() {
   useEffect(() => {
     let cancelled = false;
     const offs: UnlistenFn[] = [];
+    const messages = messageFeed(push);
     for (const kind of Object.keys(TICKER_EVENTS)) {
       listen(kind, (e) => {
-        if (!cancelled) push(kind, e.payload);
+        if (cancelled) return;
+        if (kind === MESSAGES) messages.take(e.payload as AgentMessage[]);
+        else push(kind, e.payload);
       })
         .then((off) => (cancelled ? off() : offs.push(off)))
         .catch((err) => console.error(`ticker: failed to subscribe to "${kind}"`, err));
     }
     return () => {
       cancelled = true;
+      messages.stop();
       offs.forEach((off) => off());
     };
   }, [push]);
