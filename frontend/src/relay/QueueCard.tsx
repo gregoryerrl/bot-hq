@@ -386,7 +386,7 @@ export function QueueCard({
                   onClick={once(() => void (gate ? resolve(option) : pick(option)))}
                 >
                   {i < 9 && cap(i, i + 1)}
-                  {busy === option ? (working ? "Staging…" : "Sending…") : option}
+                  <span>{busy === option ? (working ? "Staging…" : "Sending…") : <InlineCode text={option} />}</span>
                 </button>
               ))}
             </div>

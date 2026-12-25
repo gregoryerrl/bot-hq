@@ -479,6 +479,19 @@ describe("a question", () => {
     for (const command of ["resolve_choice", "discard_choice", "send_user_response"]) expect(calls(command)).toHaveLength(0);
   });
 
+  it("draws what an option names between backticks as code, and sends the option as it was offered", async () => {
+    const option = "Merge `feature-x` into `main` now";
+    pending = [card({ options: [option, "No"] })];
+    renderQueue();
+    const button = (await screen.findByText(/^Merge/, { selector: ".rl-opt > span" })).parentElement!;
+    expect(button).toHaveTextContent(/^1Merge feature-x into main now$/);
+    expect(Array.from(button.querySelectorAll("code"), (c) => c.textContent)).toEqual(["feature-x", "main"]);
+    // One item of the button's row, so that its words wrap as one sentence.
+    expect(Array.from(button.children, (c) => c.tagName)).toEqual(["KBD", "SPAN"]);
+    fireEvent.click(button);
+    await waitFor(() => expect(calls("send_user_response")[0][1]).toMatchObject({ picks: [{ choice_id: "c-1", picked: option }] }));
+  });
+
   it("picks by number on the focused card", async () => {
     pending = [card({ options: ["main", "next"] })];
     renderQueue();
