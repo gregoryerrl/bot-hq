@@ -7856,6 +7856,43 @@ mod tests {
         assert!(bridge.unread_gates("s1").is_empty(), "its count starts over");
     }
 
+    /// The background pass weighs a later message against the row that was
+    /// newest before it judged a gate: one that comes while it judges shows the
+    /// gate again.
+    #[tokio::test]
+    async fn a_message_during_the_idle_judgement_shows_the_gate_again() {
+        use super::super::TurnEnd;
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let (proof, _running) = controller_beside(&bridge, &storage).await;
+        let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &format!("gh issue comment 5 --body-file {path}")).await.unwrap());
+        deal(&bridge, &storage, eyes, body_row_of(&storage, &gate).await, 1).await;
+        bridge.reviewer_turn_ended("s1", eyes, 1, TurnEnd::Passed, false).await;
+        // The second pass is on record and what follows it was never done, so
+        // it is the background pass that finds it.
+        let shown = body_row_of(&storage, &gate).await;
+        deal(&bridge, &storage, eyes, shown, 2).await;
+        bridge.review_reads_of("s1", |reads| reads.ended(eyes, 2, TurnEnd::Passed, crate::storage::now_utc()));
+        bridge.show_idle_reviews_again().await;
+        assert!(bridge.unread_gates("s1").is_empty(), "the first look only notes it");
+
+        let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        let newest = super::super::review_reads::newest_row(&storage, "s1").await;
+        let send = serde_json::json!({"action": "send", "session_id": "s1", "request_id": "during", "text": "go on"});
+        control(&bridge, &proof, send).await;
+        bridge.judge_idle_review(&storage, &row, newest).await;
+        assert_eq!(bridge.unread_gates("s1"), vec![gate.clone()], "two passes stop it");
+        assert_eq!(body_row_of(&storage, &gate).await, shown);
+
+        bridge.show_idle_reviews_again().await;
+        let again = body_row_of(&storage, &gate).await;
+        assert!(again > shown, "the message came after the judgement began");
+        let said = message_by_id(&storage, again).await.content;
+        assert!(said.contains("and a message reached this session."), "{said}");
+    }
+
     /// The way on a controller has without answering a card: a message into the
     /// session. A watch's notice and a host row are none, and a card that says
     /// what is true no longer goes.

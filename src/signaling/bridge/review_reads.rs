@@ -589,41 +589,50 @@ impl SignalingBridge {
             if !self.session_sequencer.lock().await.contains_key(session) {
                 continue;
             }
-            let Some(reviewer) = self.queued_reviewer(session, &row.agent).await else { continue };
-            let Some(body_row) = row.body_row_id else { continue };
-            let activity = self.session_activity.lock().await.get(session).and_then(std::sync::Weak::upgrade);
-            let resting = activity.is_none_or(|a| !a.holds_wakes() && !a.busy_slugs().contains(&reviewer.slug));
-            let dealt = storage.cursor_for(reviewer.id).await.is_ok_and(|cursor| body_row <= cursor);
-            let seen = self.review_reads_of(session, |reads| reads.seen(reviewer.id, body_row));
-            if dealt && !matches!(seen, Seen::Read { .. } | Seen::Open) {
-                if let Some(lead) = self.asked_to_show_again(&storage, &row, &reviewer).await {
-                    self.show_again(&storage, session, &row.choice_id, body_row, &lead, reviewer.id, true).await;
-                    continue;
-                }
-            }
-            if !resting || !dealt || matches!(seen, Seen::Read { .. }) {
-                self.review_reads_of(session, |reads| reads.not_idle(&row.choice_id));
-                continue;
-            }
-            if !self.review_reads_of(session, |reads| reads.idle_twice(&row.choice_id, body_row)) {
-                continue;
-            }
-            let Ok(findings) = storage.findings_for_session(session).await else { continue };
-            if let Some(veto) = findings.iter().find(|f| vetoes_queued_gate(f, &row)) {
-                self.withdraw_vetoed_row(&storage, session, &row, veto).await;
-                continue;
-            }
-            if findings.iter().any(|f| revises_queued_gate(f, &row)) {
-                continue;
-            }
-            let end = match seen {
-                Seen::Unread(end) => Some(end),
-                Seen::Open => Some(TurnEnd::CutOff),
-                Seen::Unknown | Seen::Read { .. } => None,
-            };
+            // Read before anything is judged: a message that comes while this
+            // gate is judged is later than what the judgement rests on.
             let newest = newest_row(&storage, session).await;
-            self.shown_and_not_read(&storage, &row, &reviewer, end, newest, true).await;
+            self.judge_idle_review(&storage, &row, newest).await;
         }
+    }
+
+    /// [`Self::show_idle_reviews_again`] for one gate. `newest`: the channel's
+    /// newest row when its judgement began.
+    pub(super) async fn judge_idle_review(&self, storage: &Storage, row: &SessionTrayEntry, newest: i64) {
+        let session = row.session_id.as_str();
+        let Some(reviewer) = self.queued_reviewer(session, &row.agent).await else { return };
+        let Some(body_row) = row.body_row_id else { return };
+        let activity = self.session_activity.lock().await.get(session).and_then(std::sync::Weak::upgrade);
+        let resting = activity.is_none_or(|a| !a.holds_wakes() && !a.busy_slugs().contains(&reviewer.slug));
+        let dealt = storage.cursor_for(reviewer.id).await.is_ok_and(|cursor| body_row <= cursor);
+        let seen = self.review_reads_of(session, |reads| reads.seen(reviewer.id, body_row));
+        if dealt && !matches!(seen, Seen::Read { .. } | Seen::Open) {
+            if let Some(lead) = self.asked_to_show_again(storage, row, &reviewer).await {
+                self.show_again(storage, session, &row.choice_id, body_row, &lead, reviewer.id, true).await;
+                return;
+            }
+        }
+        if !resting || !dealt || matches!(seen, Seen::Read { .. }) {
+            self.review_reads_of(session, |reads| reads.not_idle(&row.choice_id));
+            return;
+        }
+        if !self.review_reads_of(session, |reads| reads.idle_twice(&row.choice_id, body_row)) {
+            return;
+        }
+        let Ok(findings) = storage.findings_for_session(session).await else { return };
+        if let Some(veto) = findings.iter().find(|f| vetoes_queued_gate(f, row)) {
+            self.withdraw_vetoed_row(storage, session, row, veto).await;
+            return;
+        }
+        if findings.iter().any(|f| revises_queued_gate(f, row)) {
+            return;
+        }
+        let end = match seen {
+            Seen::Unread(end) => Some(end),
+            Seen::Open => Some(TurnEnd::CutOff),
+            Seen::Unknown | Seen::Read { .. } => None,
+        };
+        self.shown_and_not_read(storage, row, &reviewer, end, newest, true).await;
     }
 }
 
