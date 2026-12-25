@@ -350,6 +350,7 @@ impl SignalingBridge {
             row.session_id == claim.target_session && row.status == "pending",
             "choice is no longer pending in the expected session"
         );
+        super::user_only::refuse_controller(&row)?;
         let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&row)?));
         anyhow::ensure!(
             claim.expected_choice_sha.as_deref() == Some(hash.as_str()),

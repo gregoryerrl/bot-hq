@@ -892,13 +892,17 @@ impl SignalingBridge {
             // delivers the answer as a synthetic user message. That is the SAME
             // path that already handled client-side timeouts — here it's primary,
             // so there's no ~30s dead-wait and no timeout-then-poll dance.
-            return Ok(Asked::Parked(
-                serde_json::json!({
-                    "status": "parked",
-                    "choice_id": choice_id,
-                })
-                .to_string(),
-            ));
+            let mut parked = serde_json::json!({
+                "status": "parked",
+                "choice_id": choice_id,
+            });
+            // Only the user may answer it (#151): asked for, or kept from the
+            // card this one replaced.
+            let asked = super::user_only::park_user_only().is_some();
+            if let Some(note) = self.user_only_note(&choice_id, asked, superseded.is_some()).await {
+                parked["note"] = serde_json::json!(note);
+            }
+            return Ok(Asked::Parked(parked.to_string()));
         }
         // Blocking path (request_approval / pre-push gate): the caller needs a
         // synchronous decision (a git hook awaits a bool), so hold the request
@@ -970,7 +974,7 @@ impl SignalingBridge {
                 command_text,
                 exec_kind,
                 true,
-                None,
+                super::user_only::park_user_only().as_deref(),
             )
             .await
         {

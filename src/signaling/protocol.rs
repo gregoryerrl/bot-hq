@@ -249,7 +249,8 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                         "items": { "type": "string" },
                         "minItems": 1,
                         "description": "Concrete options the user can pick."
-                    }
+                    },
+                    "user_only_reason": { "type": "string", "description": "Only the user in person may answer this card: why, in one line (≤200 chars). A Driver's answer is refused; its note is not." }
                 },
                 "required": ["question", "options"]
             }),
@@ -441,14 +442,15 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     "detail": {
                         "type": "string",
                         "description": "Optional context for the violations log (e.g., 'forbidden word: bot-hq')."
-                    }
+                    },
+                    "user_only_reason": { "type": "string", "description": "Only the user in person may answer this card: why, in one line (≤200 chars). A Driver's answer is refused; its note is not." }
                 },
                 "required": ["kind", "action", "question", "options"]
             }),
         },
         ToolDescriptor {
             name: "action_gate",
-            description: gated_by("action_gate", "Route a Bash command blocked by the Tool Gate, or request prior approval with `require_approval: true` (mandatory for production reads; overrides auto_allow). Ungated commands run immediately and return output. A gh command that is not a plain read (view, list, status, checks, diff, search) is gated unless auto_allow names it. A user-required command PARKS and returns AT ONCE with gate_id; the session stops after your turn until the user answers. Approve runs it in the session's repo and delivers stdout/stderr/exit code out of band; Reject delivers the user's reason. Never re-issue or assume execution: use gate_status(gate_id). Identical pending/queued requests share one gate. An outward command (gh/curl) whose content the reviewer has not read is QUEUED: bot-hq posts its body and summons the reviewer. End your turn without a halt so review can proceed (a halt keeps the reviewer from its turn); do not post the body, and do not re-issue the command unless a row of bot-hq's asks for it. A read is a completed turn that is not a pass. After review, a gate request parks for the user; an explicit auto_allow request runs automatically in the background without a user approval card. A blocking finding withdraws it; a targeted advisory holds it for revision. A forced approval (require_approval) or a listed data read is read by the reviewer first — whatever the command's shape, scripts included — then parks for the user; an urgent one notifies the user at once, and review never extends a run window. A configured reviewer that is down cannot be silently skipped; a roster without a reviewer parks directly and the card says so. A pure gh api GET (one read, piped at most into a read-only filter, no file operands) runs unapproved regardless of keywords. A published gh issue|pr create|edit|comment is read back: the result says whether it matches. Prefer --body-file /tmp/x.md for long bodies. The execution shell is the gate's login shell, usually zsh: author POSIX and quote expansions. Read the footer's shell, exit code and output size; empty output with exit 0 is not proof of success."),
+            description: gated_by("action_gate", "Route a Bash command blocked by the Tool Gate, or request prior approval with `require_approval: true` (mandatory for production reads; overrides auto_allow). Ungated commands run immediately and return output. A gh command that is not a plain read (view, list, status, checks, diff, search) is gated unless auto_allow names it. A user-required command PARKS and returns AT ONCE with gate_id; the session stops after your turn until the user answers. Approve runs it in the session's repo and delivers stdout/stderr/exit code out of band; Reject delivers the user's reason. Never re-issue or assume execution: use gate_status(gate_id). Identical pending/queued requests share one gate. An outward command (gh/curl) whose content the reviewer has not read is QUEUED: bot-hq posts its body and summons the reviewer. End your turn without a halt so review can proceed (a halt keeps the reviewer from its turn); do not post the body, and do not re-issue the command unless a row of bot-hq's asks for it. A read is a completed turn that is not a pass. After review, a gate request parks for the user; an explicit auto_allow request runs automatically in the background without a user approval card. A blocking finding withdraws it; a targeted advisory holds it for revision. A forced approval (require_approval) or a listed data read is read by the reviewer first — whatever the command's shape, scripts included — then parks for the user; an urgent one notifies the user at once, and review never extends a run window. A configured reviewer that is down cannot be silently skipped; a roster without a reviewer parks directly and the card says so. A published gh issue|pr create|edit|comment is read back: the result says whether it matches. Prefer --body-file /tmp/x.md for long bodies. The execution shell is the gate's login shell, usually zsh: author POSIX and quote expansions. Read the footer's shell, exit code and output size; empty output with exit 0 is not proof of success."),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -475,6 +477,10 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     "urgent_reason": {
                         "type": "string",
                         "description": "Only for a live incident: why the user must see this gate NOW (one line, ≤200 chars). Parks the command like require_approval; the user is notified at once even with bot-hq focused and again every 10 min until they answer (6 at most), and the session tile turns red. The mark and your reason are on the record."
+                    },
+                    "user_only_reason": {
+                        "type": "string",
+                        "description": "Only the user in person may answer this card: why, in one line (≤200 chars). A Driver's answer is refused; its note is not."
                     },
                     "run_not_after": {
                         "type": "string",
@@ -692,7 +698,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "session_doc_write",
-            description: "Upsert a per-session scratch document (plan, findings, notes — free-form text). Isolated to THIS session; does NOT appear in cl_index_search and won't pollute the CL. **Tag with `phase` (one of `investigate`/`plan`/`apply`/`verify`) and the doc is keyed BY PHASE — exactly ONE rewritable doc per phase. Writing that phase again (even under a different slug) overwrites the single doc; if you found new info, rewrite the whole doc, never create a `-v2`.** Phase-tagged docs surface in the matching IPAV document tab and are retrievable via `session_doc_search(phase=...)`. Untagged docs are keyed by `slug` (many allowed) and are CUSTOM documents: each surfaces as its own tab beside I/P/A/V, named by its slug — for a document the IPAV set does not cover (a task checklist, an issue write-up), when the user asks or the work needs one; they stay out of phase-filtered searches. Two mechanics to know: a caller that files review findings (a reviewer) has its write redirected to the co-located `<phase>-eyes` doc whenever it carries a `phase` or its slug names a phase or that co-doc, so the executor's doc is never overwritten by a review (the reviewer's write withdraws its OWN phase vote and leaves the others standing; an executor's untagged write to a `<phase>-eyes` slug is refused); and every REPLACE — of a phase doc or an untagged one — archives the previous body as an untagged `<slug>@<n>` doc (capped: 50 per phase doc, 10 per untagged doc), which `session_doc_search` lists only with `include_archives`. Promote a doc to the CL only when the user asks, via cl_write_file — never a bare Write into the library.\n\n`mode: \"append\"` adds under a timestamped separator (nothing archived) — for a phase that ships in slices; default `replace`. A replace of a doc that the user or a peer changed since you last saw it whole is REFUSED (naming who and when) until you read it whole — session_doc_read with no part, or a search reply carrying its body — so your rewrite cannot bury what they wrote; an append or session_doc_edit is never refused for that.",
+            description: "Upsert a per-session scratch document (plan, findings, notes — free-form text). Isolated to THIS session; does NOT appear in cl_index_search and won't pollute the CL. **Tag with `phase` (one of `investigate`/`plan`/`apply`/`verify`) and the doc is keyed BY PHASE — exactly ONE rewritable doc per phase. Writing that phase again (even under a different slug) overwrites the single doc; if you found new info, rewrite the whole doc, never create a `-v2`.** Untagged docs are keyed by `slug` (many allowed) and are CUSTOM documents: each surfaces as its own tab beside I/P/A/V, named by its slug — for a document the IPAV set does not cover (a task checklist, an issue write-up), when the user asks or the work needs one; they stay out of phase-filtered searches. Two mechanics to know: a caller that files review findings (a reviewer) has its write redirected to the co-located `<phase>-eyes` doc whenever it carries a `phase` or its slug names a phase or that co-doc, so the executor's doc is never overwritten by a review (the reviewer's write withdraws its OWN phase vote and leaves the others standing; an executor's untagged write to a `<phase>-eyes` slug is refused); and every REPLACE — of a phase doc or an untagged one — archives the previous body as an untagged `<slug>@<n>` doc (capped: 50 per phase doc, 10 per untagged doc), which `session_doc_search` lists only with `include_archives`.\n\n`mode: \"append\"` adds under a timestamped separator (nothing archived) — for a phase that ships in slices; default `replace`. A replace of a doc that the user or a peer changed since you last saw it whole is REFUSED (naming who and when) until you read it whole — session_doc_read with no part, or a search reply carrying its body — so your rewrite cannot bury what they wrote; an append or session_doc_edit is never refused for that.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1436,6 +1442,11 @@ mod tests {
     /// command is issued again: 27,580 → 27,802 bytes, and 17,503 for the
     /// reviewer. Without them an agent halts "for the review" or passes over a
     /// gate it was summoned to read.
+    ///
+    /// Not raised for `user_only_reason` on `ask_user_choice` and
+    /// `action_gate` (#151, twice 179 bytes): three sentences that the general
+    /// rules carry whole left the tools' texts for it (27,841 and 17,267
+    /// bytes).
     const HANDS_ALWAYS_LOADED_BUDGET: usize = 27_850;
     const EYES_ALWAYS_LOADED_BUDGET: usize = 17_550;
 

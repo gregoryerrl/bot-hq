@@ -62,6 +62,10 @@ pub struct GateRequest {
     /// once — even while bot-hq is focused — and again every ten minutes until
     /// they answer; the session's tile turns red.
     pub urgent_reason: Option<String>,
+    /// Why only the user in person may answer the card (#151), validated by
+    /// the caller ([`validate_user_only_reason`]). `Some` parks like
+    /// `require_approval`: whatever the list says, after the reviewer's read.
+    pub user_only_reason: Option<String>,
     /// The run window (feedback #66a), validated by the caller
     /// ([`validate_run_window`]): the user approves whenever they see the card;
     /// an Approve before `not_before` schedules the run for then, unattended,
@@ -541,6 +545,8 @@ impl SignalingBridge {
         let direct = self.direct_command_context(&session_id,&agent,proof).await;
         let command = req.command.clone();
         let approve_after = req.approve_after.clone();
+        // A card for the user alone is one the asker wants approved.
+        let require_approval = req.require_approval || req.user_only_reason.is_some();
         let requested = req.run_timeout_secs.map_or(Bound::Default, Bound::Requested);
         // The zsh `$var:x` trap (feedback #96) is refused before anything is
         // parked or run (s-d43b3630 plan review, point 11): a trapped command
@@ -579,7 +585,7 @@ impl SignalingBridge {
         // user's rule is that such a request reaches them reviewed.
         let after = self.after_whom(&session_id, &agent, approve_after.as_deref()).await;
         let asked = match after {
-            _ if req.require_approval => ReviewIntent::Explicit,
+            _ if require_approval => ReviewIntent::Explicit,
             AfterWhom::Reviewer => ReviewIntent::Named,
             _ => ReviewIntent::Routine,
         };
@@ -590,16 +596,18 @@ impl SignalingBridge {
             ),
             _ => String::new(),
         };
-        if req.require_approval || listed || req.urgent_reason.is_some() || req.run_window.is_some() {
+        if require_approval || listed || req.urgent_reason.is_some() || req.run_window.is_some() {
             let intent = asked;
-            let outcome = self
-                .park_gated_command_as(&session_id, &agent, &command, approve_after.as_deref(), false, None, req.run_window.as_ref(), intent)
-                .await?;
+            let park = self.park_gated_command_as(&session_id, &agent, &command, approve_after.as_deref(), false, None, req.run_window.as_ref(), intent);
+            let outcome = super::user_only::user_only_park(req.user_only_reason.clone(), park).await?;
             let bound = self.record_run_timeout(&outcome, req.run_timeout_secs).await;
             let urgency = self.record_urgency(&session_id, &agent, &command, &outcome, req.urgent_reason.as_deref(), intent).await;
             let window = self.record_run_window(&outcome, req.run_window.as_ref()).await;
             let reply = self.park_reply(&session_id, &agent, &outcome, park_outcome_text(&outcome, &command));
-            return Ok(reply + &request_extras(&req, bound) + &urgency + &window + &nobodys_turn(&outcome));
+            let (ParkOutcome::Parked { gate_id, .. } | ParkOutcome::Queued { gate_id, .. }) = &outcome;
+            let user_only = self.user_only_note(gate_id, req.user_only_reason.is_some(), false).await;
+            let user_only = user_only.map(|note| format!("\n{note}")).unwrap_or_default();
+            return Ok(reply + &request_extras(&req, bound) + &urgency + &window + &user_only + &nobodys_turn(&outcome));
         }
         // Two-tier resolve (session snapshot → global fallback) — previously
         // this read only the global list, so a gear-tab session override was
@@ -1073,10 +1081,14 @@ impl SignalingBridge {
                 if row.status == "auto_running" {
                     anyhow::bail!("the identical automatic run was already claimed (gate_id: {}); approval cannot be added retroactively. Read gate_status; nothing new was parked or run", row.choice_id);
                 }
-                if row.status == "queued" && !row.approval_required {
-                    if storage.require_queued_gate_approval(&row.choice_id).await? != 1 {
-                        anyhow::bail!("gate {} changed while user approval was being required; inspect gate_status before retrying", row.choice_id);
-                    }
+                let automatic = row.status == "queued" && !row.approval_required;
+                if automatic && storage.require_queued_gate_approval(&row.choice_id).await? != 1 {
+                    anyhow::bail!("gate {} changed while user approval was being required; inspect gate_status before retrying", row.choice_id);
+                }
+                // The card that stands takes this request's mark (#151), also
+                // when the request itself is refused below.
+                let marked = self.mark_open_card(&storage, &row).await?;
+                if automatic {
                     upgraded = Some(row);
                 } else if row.status == "pending" && explicit {
                     // #127: a pending card that came through the queue (its
@@ -1102,7 +1114,8 @@ impl SignalingBridge {
                              WITHOUT the reviewer's read a forced approval requires (gate_id: {id}). Nothing \
                              new was parked and nothing ran. Either let that gate stand (gate_status(\"{id}\")), \
                              or withdraw it (withdraw_question(\"{id}\")) and re-issue this request so the \
-                             reviewer reads it first.",
+                             reviewer reads it first.{}",
+                            if marked { " That gate carries your user_only_reason now: only the user in person may answer it." } else { "" },
                             id = row.choice_id
                         ),
                         FreshRead::Skipped(note) => note,
@@ -1609,7 +1622,7 @@ impl SignalingBridge {
         // the right text was parked. The hash is of the WHOLE text; the echo
         // below is an excerpt when the command is long (EYES 63ec61dd).
         let footer = format!(
-            "\n(command sha256 {}{}{})",
+            "\n(command sha256 {}{}{}{})",
             sha256_hex(full_command),
             match row.run_timeout_secs {
                 Some(secs) => format!("; run bounded at {secs} s"),
@@ -1620,6 +1633,10 @@ impl SignalingBridge {
                 (Some(reason), _, _) => format!("; URGENT: {reason}"),
                 (None, Some(nb), Some(na)) => format!("; run window {} – {} UTC", window_time(nb), window_time(na)),
                 _ => String::new(),
+            },
+            match &row.user_only_reason {
+                Some(reason) => format!("; for the user alone: {reason}"),
+                None => String::new(),
             }
         );
         let command = &*super::util::command_excerpt(full_command);
@@ -1761,10 +1778,15 @@ impl SignalingBridge {
     /// claim bot-hq ran anything.
     fn approval_status_text(row: &crate::storage::SessionTrayEntry) -> String {
         match row.status.as_str() {
-            "pending" => "pending — the approval request is still awaiting the user's \
+            "pending" => format!(
+                "pending — the approval request is still awaiting the user's \
                  pick. Do not re-issue it; the outcome will arrive as an \
-                 out-of-band message."
-                .to_string(),
+                 out-of-band message.{}",
+                match &row.user_only_reason {
+                    Some(reason) => format!(" Only the user in person may answer it: {reason}"),
+                    None => String::new(),
+                }
+            ),
             "answered" => {
                 let picked = row.picked_option.as_deref().unwrap_or("");
                 format!(
@@ -2910,7 +2932,7 @@ impl SignalingBridge {
             live_sha = sha;
         }
         let after_review = if approval_required { "park for the user" } else { "run automatically under auto_allow, with no user approval card" };
-        let notice = match subject {
+        let mut notice = match subject {
             // Group K (EYES: the list both gates and limits, so the card says
             // what matched, not "a read").
             QueueSubject::Listed(read) => format!(
@@ -2965,6 +2987,13 @@ impl SignalingBridge {
              read it. {NOT_A_READ}"
         ),
         };
+        let user_only = super::user_only::park_user_only();
+        if let Some(reason) = &user_only {
+            notice.push_str(&format!(
+                "\n\n{REVIEWER} {agent} marked the card for the user alone, so a controller's answer to it is refused: {}",
+                serde_json::json!(reason)
+            ));
+        }
         let envelope = exact.into_envelope();
         // The notice is rendered BEFORE the row exists and refused when it
         // would not reach the reviewer whole (test `0929fd7e`, EYES): delivery
@@ -2990,7 +3019,7 @@ impl SignalingBridge {
             );
         }
         storage
-            .insert_queued_gate_typed(session_id, &gate_id, agent, &prompt, command, approval_required, park_kind(), None)
+            .insert_queued_gate_typed(session_id, &gate_id, agent, &prompt, command, approval_required, park_kind(), user_only.as_deref())
             .await?;
         if let Some(secs) = run_timeout_secs { storage.set_tray_run_timeout_secs(&gate_id, secs).await?; }
         self.record_body_digest(session_id, &gate_id, command).await;
@@ -4315,6 +4344,7 @@ mod tests {
                     approve_after: None,
                     run_timeout_secs: Some(300),
                     urgent_reason: None,
+                    user_only_reason: None,
                     run_window: None,
                 },
             )
@@ -9902,6 +9932,66 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         assert!(error.contains(&gate_id) && error.contains("withdraw"), "{error}");
         assert_eq!(storage.pending_gate_ids("s1").await.unwrap(), vec![gate_id]);
         assert!(storage.queued_gates_for_session("s1").await.unwrap().is_empty());
+    }
+
+    /// #151: a gate for the user alone parks whatever the list says, after
+    /// the reviewer's read, and carries why from its first row on. An
+    /// identical one that is open takes the mark, and nothing takes it off.
+    #[tokio::test]
+    async fn a_gate_for_the_user_alone_is_read_first_and_an_open_one_takes_the_mark() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, _, _) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let ask = |command: &str, reason: Option<&str>| {
+            let req = GateRequest { command: command.into(), user_only_reason: reason.map(str::to_string), ..GateRequest::default() };
+            bridge.action_gate_request("s1".into(), "hands".into(), req)
+        };
+        let reason = |id: String| {
+            let storage = &storage;
+            async move { storage.get_tray_entry(&id).await.unwrap().unwrap().user_only_reason }
+        };
+        // No keyword matches it: without the mark it would run.
+        let out = ask("printf alone", Some("it moves money")).await.unwrap();
+        assert!(out.contains("QUEUED"), "{out}");
+        assert!(out.contains("Only the user in person may answer this card (it moves money); a controller's answer is refused."), "{out}");
+        assert!(out.contains("withdraw it and ask again without user_only_reason"), "{out}");
+        let gate = gate_id_in(&out);
+        assert_eq!(reason(gate.clone()).await.as_deref(), Some("it moves money"));
+        let notice = message_by_id(&storage, body_row_of(&storage, &gate).await).await.content;
+        assert!(notice.ends_with("hands marked the card for the user alone, so a controller's answer to it is refused: \"it moves money\""), "{notice}");
+        deal(&bridge, &storage, eyes, body_row_of(&storage, &gate).await, 1).await;
+        bridge.reviewer_turn_ended("s1", eyes, 1, super::super::TurnEnd::Completed, false).await;
+        assert_eq!(status_of(&storage, &gate).await, "pending");
+        assert!(bridge.gate_status(&gate).await.unwrap().contains("; for the user alone: it moves money)"));
+        // Asked again with other words: the card and its first reason stand.
+        let again = ask("printf alone", Some("another reason")).await.unwrap();
+        assert!(gate_id_in(&again) == gate && again.contains("(it moves money)"), "{again}");
+        bridge.resolve_choice(&gate, "Reject".into()).await.unwrap();
+
+        // Waiting for its reviewer without the mark.
+        let queued = bridge.action_gate("s1".into(), "hands".into(), "printf queued".into(), true).await.unwrap();
+        assert!(!queued.contains("Only the user in person"), "{queued}");
+        let queued = gate_id_in(&queued);
+        assert_eq!(reason(queued.clone()).await, None);
+        let mut events = bridge.subscribe();
+        let marked = ask("printf queued", Some("it moves money")).await.unwrap();
+        assert!(gate_id_in(&marked) == queued && marked.contains("Only the user in person"), "{marked}");
+        assert_eq!(reason(queued).await.as_deref(), Some("it moves money"));
+        let mut told = 0;
+        while let Ok(event) = events.try_recv() {
+            told += usize::from(matches!(event, SignalingEvent::CardNoted { .. }));
+        }
+        assert_eq!(told, 1, "the window reads the card again");
+
+        // Parked without the read a forced approval needs: refused as ever,
+        // and the gate that stands has the mark.
+        let prior = bridge.park_gated_command("s1", "hands", "printf unread").await.unwrap();
+        let ParkOutcome::Parked { gate_id, .. } = prior else { panic!("ordinary gate") };
+        assert_eq!(reason(gate_id.clone()).await, None);
+        let refused = ask("printf unread", Some("it moves money")).await.unwrap_err().to_string();
+        assert!(refused.contains("That gate carries your user_only_reason now"), "{refused}");
+        assert_eq!(reason(gate_id).await.as_deref(), Some("it moves money"));
     }
 
     /// A general policy listing one production and one staging read.

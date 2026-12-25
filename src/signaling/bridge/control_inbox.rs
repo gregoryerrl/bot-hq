@@ -310,6 +310,9 @@ impl SignalingBridge {
         if let Some(urgent) = word("urgent") {
             said += &format!(", urgent: {}", json!(urgent));
         }
+        if let Some(reason) = word("user_only") {
+            said += &format!(", only the user may answer it: {}", json!(reason));
+        }
         if let Some(stands) = shown["stands"].as_bool() {
             said += if stands { ", stands" } else { ", no longer stands" };
         }
@@ -342,6 +345,9 @@ fn add_card(shown: &mut Value, card: &SessionTrayEntry) {
     shown["text"] = json!(clean_line(card.command_text.as_deref().unwrap_or(&card.prompt), TEXT_BYTES));
     if let Some(reason) = &card.urgent_reason {
         shown["urgent"] = json!(clean_line(reason, TEXT_BYTES));
+    }
+    if let Some(reason) = &card.user_only_reason {
+        shown["user_only"] = json!(clean_line(reason, TEXT_BYTES));
     }
     if let Some(ends) = &card.run_not_after {
         shown["window_ends"] = json!(ends);
@@ -516,6 +522,26 @@ mod tests {
         let read = inbox(&r, None).await;
         assert_eq!((ids(&read, "events", "id").len(), ids(&read, "cards", "choice_id")), (0, vec![json!("gate-1")]));
         assert_eq!((&read["counts"], &read["marks"]), (&json!({}), &json!({})));
+    }
+
+    /// #151: a wake and an inbox read say that an open card is the user's
+    /// alone, and why; a card that is not says nothing of it.
+    #[tokio::test]
+    async fn a_card_for_the_user_alone_says_so_where_a_driver_reads_of_it() {
+        let r = rig().await;
+        let ids = [card(&r, "t", "gate-1", "echo a").await, card(&r, "t", "gate-2", "echo b").await];
+        r.storage.mark_tray_user_only("gate-2", "it moves \"money\"").await.unwrap();
+        let mut said = Vec::new();
+        for id in ids {
+            let event = r.storage.control_event_by_id(id).await.unwrap().unwrap();
+            let open = r.storage.get_tray_entry(event.ref_id.as_deref().unwrap()).await.unwrap().unwrap();
+            let shown = r.bridge.inbox_event(&r.storage, &event, Some(&open)).await.unwrap();
+            said.push((r.bridge.wake_line(&r.storage, &event).await.unwrap(), shown["user_only"].clone()));
+        }
+        assert!(!said[0].0.contains("only the user") && said[0].1.is_null(), "{said:?}");
+        let why = json!("it moves \"money\"");
+        assert!(said[1].0.contains(&format!("reviewer's read: unrecorded, only the user may answer it: {why}")), "{said:?}");
+        assert_eq!(said[1].1, "it moves \"money\"");
     }
 
     /// The wake row's line: what the event stands on now, and text that is

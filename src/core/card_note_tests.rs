@@ -192,3 +192,42 @@ async fn a_note_is_refused_where_it_could_not_help_or_its_writer_may_not_act() {
     assert_eq!(texts, [WHY]);
     h.f.end().await;
 }
+
+/// #151: a card for the user alone. A controller reads why, its answer is
+/// refused and leaves the card open, its note stays; a card without the mark
+/// is answered as ever, and the user answers both.
+#[tokio::test]
+async fn a_card_for_the_user_alone_refuses_a_controllers_answer_and_keeps_its_note() {
+    let h = Held::new().await;
+    let s = &h.f.state.storage;
+    asked(&h, "open").await;
+    let options = ["Split it".to_string(), "Leave it".to_string()];
+    s.insert_tray_entry_replacing("s1", "alone", "hands", QuestionKind::Choice, "Which way?", Some(&options), None, None, None, false, Some("it moves money"))
+        .await
+        .unwrap();
+    let answer = |id: &'static str| {
+        let h = &h;
+        async move {
+            let read = h.rpc(json!({"action": "choice", "choice_id": id})).await.unwrap();
+            let args = json!({"action": "answer", "choice_id": id, "picked": "Leave it", "expected_choice_sha256": read["result"]["sha256"], "confirm_stale": true});
+            (read.to_string(), h.rpc(args).await)
+        }
+    };
+    let (read, refused) = answer("alone").await;
+    assert!(read.contains("user_only_reason") && read.contains("it moves money"), "{read}");
+    let refused = refused.unwrap_err().to_string();
+    assert!(
+        refused.contains("This card is the user's alone (\"it moves money\"): a controller's answer is refused. You can leave a `note` beside it."),
+        "{refused}"
+    );
+    let card = s.get_tray_entry("alone").await.unwrap().unwrap();
+    assert_eq!((card.status.as_str(), card.picked_option, card.decision_actor_json), ("pending", None, None));
+    note(&h, "alone", Some("Leave it"), WHY).await.unwrap();
+    assert_eq!(s.card_notes_on("alone").await.unwrap().len(), 1);
+
+    assert_eq!(answer("open").await.1.unwrap()["result"]["status"], "recorded");
+    h.f.state.bridge.resolve_choice("alone", "Split it".into()).await.unwrap();
+    let card = s.get_tray_entry("alone").await.unwrap().unwrap();
+    assert_eq!((card.status.as_str(), card.picked_option.as_deref(), card.decision_actor_json), ("answered", Some("Split it"), None));
+    h.f.end().await;
+}

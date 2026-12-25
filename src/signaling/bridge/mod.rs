@@ -95,6 +95,9 @@ pub(crate) use session_docs::{
 };
 mod tray;
 mod turn_digest;
+mod user_only;
+pub(crate) use user_only::user_only_park;
+pub use user_only::validate_user_only_reason;
 pub use tray::{gate_age_secs, is_scheduled, temporary_halt_is, HaltWakeOutcome, Withdrawal, STALE_GATE_MAX_AGE_SECS};
 pub(crate) use tray::StillValid;
 mod util;

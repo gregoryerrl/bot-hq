@@ -1333,6 +1333,9 @@ role/snapshot authority, verifies the choice hash and checks the authenticated
 credential plus source/target Pause generations. A Pause followed by Resume
 cannot renew a queued ticket. Migration0109 records its actor in the same update
 as the answer; target delivery is system-attributed and excluded from human words.
+A card with a `user_only_reason` refuses it in that transaction
+(`bridge/user_only.rs`, `refuse_controller`), and the card's reads, `inbox` and the
+wake row say so before a controller tries; `note` works on it as on any card.
 The production shared AppState constructor binds a weak facade reference, also
 used by HTTP integration fixtures. `send` persists a redacted, system-attributed
 message with a source-scoped retry key (0110), then queues existing ring summons.
@@ -3051,6 +3054,24 @@ the pending tray once, so a relaunch with an urgent gate still parked notifies
 again. The Settings Off toggle still silences it. The session tile turns red
 (`NeedsYou.urgent`, "URGENT approval"), the card leads with `🚨 URGENT APPROVAL`
 and the reason, and `gate_status` / `gate_history` carry the mark.
+
+**A card can be the user's alone** (0121, #151). `action_gate`,
+`ask_user_choice` and `request_approval` take `user_only_reason`, one line of at
+most 200 characters (`validate_user_only_reason`). The reason travels in the
+parking request's future (`user_only_park`, a task-local like a typed gate's
+kind) and is written by the row's INSERT, so no controller meets the card
+without it. A marked `action_gate` parks like `require_approval`, whatever the
+list says, after the reviewer's read; its notice tells the reviewer of the mark.
+An identical gate that is open takes the mark (`mark_open_card`, which tells the
+window through `session:card_noted`), a card that replaces a marked one keeps
+it, and the first reason stands: nothing takes it off. The way out is the
+asker's: withdraw the card and ask again without it. A controller's answer is
+refused; in both interfaces a marked card is answered by a real press alone
+(`Event.isTrusted`), so a `webview_click` or `webview_press_key` answers
+nothing on it. `prod_read`, `prod_read_configure`, a push gate, a close card and
+the reviewer-down override take no mark, and the card that asks about a gate
+nobody read has none: it approves nothing. What this is not: a guard against a
+process that moves the machine's own pointer.
 
 **A forced approval is read by the reviewer first** (feedback #127; the user's
 pick on tray `cc6ae784`, 2026-10-26). Three production reads wrapped in Python

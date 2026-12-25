@@ -414,6 +414,19 @@ fn parse_wake_after(args: &Value) -> Result<Option<std::time::Duration>, JsonRpc
     Ok(Some(std::time::Duration::from_secs(secs)))
 }
 
+/// `user_only_reason` on the three tools that park a card (#151): why only the
+/// user in person may answer it, as one checked line.
+fn user_only_reason(args: &Value) -> Result<Option<String>, JsonRpcError> {
+    let invalid = |m: String| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, m);
+    match args.get("user_only_reason") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let reason = v.as_str().ok_or_else(|| invalid("user_only_reason must be a string".into()))?;
+            crate::signaling::bridge::validate_user_only_reason(reason).map(Some).map_err(|e| invalid(e.to_string()))
+        }
+    }
+}
+
 /// Whether halt tool arguments declare a TEMPORARY halt — by the tools' own
 /// rule ([`parse_wake_after`]): a present, valid `wake_after_secs`. The pump
 /// reads a declaration's arguments with this (feedback #139), so a plain, a
@@ -920,13 +933,8 @@ async fn call_tool(
             // ask_user_choice is non-blocking: this returns a parked ack
             // (`{"status":"parked","choice_id"}`) immediately, NOT the pick. The
             // user's choice arrives later as an out-of-band user message.
-            let parked = bridge
-                .ask_user_choice(
-                    caller.session_id.clone(),
-                    caller.agent.clone(),
-                    question,
-                    options,
-                )
+            let ask = bridge.ask_user_choice(caller.session_id.clone(), caller.agent.clone(), question, options);
+            let parked = crate::signaling::bridge::user_only_park(user_only_reason(&args)?, ask)
                 .await
                 .map_err(internal_err_no_prefix)?;
             Ok(ToolCallResult::text(parked))
@@ -1199,14 +1207,8 @@ async fn call_tool(
             // pre-push hook, which needs a synchronous bool for its exit code.
             // An agent that blocks here times out at ~60s mid-decision and
             // can't tell queued from failed.
-            let parked = bridge
-                .request_approval_parked(
-                    caller.session_id.clone(),
-                    caller.agent.clone(),
-                    question,
-                    options,
-                    ctx,
-                )
+            let ask = bridge.request_approval_parked(caller.session_id.clone(), caller.agent.clone(), question, options, ctx);
+            let parked = crate::signaling::bridge::user_only_park(user_only_reason(&args)?, ask)
                 .await
                 .map_err(internal_err_no_prefix)?;
             Ok(ToolCallResult::text(parked))
@@ -1353,6 +1355,7 @@ async fn call_tool(
                         approve_after,
                         run_timeout_secs,
                         urgent_reason,
+                        user_only_reason: user_only_reason(&args)?,
                         run_window,
                     },
                     caller.token_proof.as_ref(),
@@ -5836,6 +5839,47 @@ mod tests {
         let text = v["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("\"status\":\"parked\""), "text: {text}");
         assert!(text.contains("choice_id"), "text: {text}");
+    }
+
+    /// #151: the three tools that park a card take why only the user may
+    /// answer it; the reply says it and the way out, and asking the same again
+    /// takes nothing off.
+    #[tokio::test]
+    async fn a_card_can_be_parked_for_the_user_alone_and_stays_so() {
+        let (bridge, storage) = two_role_session().await;
+        let ask = |name: &'static str, args: Value| {
+            let bridge = bridge.clone();
+            async move { tool(&bridge, caller(), name, args).await }
+        };
+        let row = |parked: &str| {
+            let parked: Value = serde_json::from_str(parked).unwrap();
+            let (storage, id) = (storage.clone(), parked["choice_id"].as_str().unwrap().to_string());
+            async move { (parked, storage.get_tray_entry(&id).await.unwrap().unwrap()) }
+        };
+        let question = |reason: Value| json!({"question": "Which?", "options": ["a", "b"], "user_only_reason": reason});
+        let (parked, card) = row(&ask("ask_user_choice", question(json!(" it moves\nmoney "))).await.unwrap()).await;
+        assert_eq!(card.user_only_reason.as_deref(), Some("it moves money"));
+        let note = parked["note"].as_str().unwrap();
+        assert!(note.contains("Only the user in person may answer this card (it moves money)") && note.contains("ask again without user_only_reason"), "{note}");
+        // The same question without the mark replaces that card and stays the user's.
+        let (parked, again) = row(&ask("ask_user_choice", question(Value::Null)).await.unwrap()).await;
+        assert_eq!(again.supersedes_id, Some(card.id));
+        assert!(again.user_only_reason == card.user_only_reason && parked["note"].as_str().unwrap().contains("(it moves money)"), "{parked}");
+
+        let request = json!({"kind": "per_action", "action": "x", "question": "May I?", "options": ["Approve", "Deny"], "user_only_reason": "a contract"});
+        let (parked, card) = row(&ask("request_approval", request).await.unwrap()).await;
+        assert!(card.user_only_reason.as_deref() == Some("a contract") && parked["note"].is_string(), "{parked}");
+        let status = ask("gate_status", json!({"gate_id": card.choice_id})).await.unwrap();
+        assert!(status.contains("Only the user in person may answer it: a contract"), "{status}");
+
+        // An ordinary card says nothing of it, and an unusable reason parks nothing.
+        let (parked, card) = row(&ask("ask_user_choice", json!({"question": "Other?", "options": ["a"]})).await.unwrap()).await;
+        assert!(card.user_only_reason.is_none() && parked.get("note").is_none(), "{parked}");
+        for bad in [json!(""), json!("x".repeat(201)), json!(7)] {
+            assert!(ask("ask_user_choice", json!({"question": "Bad?", "options": ["a"], "user_only_reason": bad})).await.is_err());
+            assert!(ask("action_gate", json!({"command": "true", "user_only_reason": bad})).await.is_err());
+        }
+        assert!(storage.tray_entries_for_session("s1").await.unwrap().iter().all(|r| r.prompt != "Bad?" && r.command_text.is_none()));
     }
 
     /// #216: the prompt gate answers only a participant its own MCP token
