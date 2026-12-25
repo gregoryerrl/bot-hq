@@ -373,7 +373,7 @@ action-taking tools — that role boundary is enforced server-side, not by conve
 | `list_my_pending_questions()` | List questions THIS agent has parked but haven't been answered. Used to avoid duplicate retries. |
 | `withdraw_question(choice_id)` | Withdraw a stale parked question. |
 | `supersede_question(choice_id, …)` | Replace a parked question with a rephrased one (links old→new). |
-| `cl_index_search(project, query?)` | Search the SQLite-backed Context Library index — lightweight rows, so an agent can decide what is worth opening. |
+| `cl_index_search(project, query?, offset?)` | Search the SQLite-backed Context Library index — lightweight rows, so an agent can decide what is worth opening; without a query, 40 rows a page and a count of the rest by folder. |
 | `cl_retrieve(project, query, paths?, budget_tokens?)` | Pull ranked CL CONTENT inline under a token budget, instead of the search-then-read-whole-file loop. The 95% path for getting CL knowledge on a topic. |
 | `cl_folder_search(project, query?)` | Search CL folder descriptions (folder-level parallel to `cl_index_search`). |
 | `cl_register_read(project, file_path)` | Audit insert recording which CL file the agent read. |

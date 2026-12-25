@@ -2100,6 +2100,13 @@ async fn call_tool(
                     rows.extend(globals);
                 }
             }
+            // Without a `query` a big library answers one page, the files most
+            // likely to be opened first, and counts the rest by folder.
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let left_out = match query.filter(|q| !q.trim().is_empty()) {
+                Some(_) => None,
+                None => crate::signaling::bridge::cl_index_page(&mut rows, project, offset),
+            };
             // The boot call every participant makes, so each row is kept as
             // small as it can be without losing a decision signal (F17, week
             // 35: ~490 bytes a row, 25–28 KB a call, 14 of 14 boots). Shape:
@@ -2166,6 +2173,7 @@ async fn call_tool(
                 }
                 trimmed.push(row);
             }
+            trimmed.extend(left_out);
             Ok(result_json(&trimmed, "[]"))
         }
         "cl_retrieve" => {
@@ -6267,6 +6275,42 @@ mod tests {
         assert_eq!((&hits[0]["matches"][0], &hits[0]["more_matches"]), (&json!("2: the needle of part 1"), &json!(8)));
         // Nothing found is an empty list, without a note about bodies.
         assert_eq!(parsed(&tool(&bridge, caller(), "session_doc_search", json!({"query": "absent"})).await.unwrap()), json!([]));
+    }
+
+    /// Without a query a library over a page answers its key files, the
+    /// `_globals` files and the newest others, counts the rest by folder, and
+    /// `offset` goes on where it stopped; a query answers with every match.
+    #[tokio::test]
+    async fn a_big_library_answers_a_page_and_counts_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(tmp.path().to_path_buf()));
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        storage.upsert_project("bot-hq", "bot-hq", None, None, None).await.unwrap();
+        for name in ["focus.md", "conventions.md"] {
+            storage.upsert_cl_index("bot-hq", name, name, None).await.unwrap();
+        }
+        storage.upsert_cl_index("_globals", "eod.md", "EOD", None).await.unwrap();
+        for i in 0..45 {
+            storage.upsert_cl_index("bot-hq", &format!("plans/{i:02}.md"), "a plan", None).await.unwrap();
+        }
+        bridge.set_storage(storage).await;
+        let search = |args: Value| {
+            let bridge = bridge.clone();
+            async move { parsed(&tool(&bridge, caller(), "cl_index_search", args).await.unwrap()).as_array().unwrap().clone() }
+        };
+        let first = search(json!({"project": "bot-hq"})).await;
+        assert_eq!(first.len(), 41, "a page and its last row");
+        let names: Vec<&str> = first[..3].iter().map(|r| r["file_path"].as_str().unwrap()).collect();
+        assert_eq!(names, ["conventions.md", "focus.md", "eod.md"]);
+        assert_eq!(first[40]["left_out"], json!({"bot-hq/plans": 8}));
+        assert!(first[40]["note"].as_str().unwrap().contains("`offset`: 40"), "{}", first[40]);
+        let next = search(json!({"project": "bot-hq", "offset": 40})).await;
+        assert_eq!(next.len(), 9, "the other eight and the last row");
+        let seen: std::collections::HashSet<_> = first[..40].iter().chain(&next[..8]).map(|r| r["file_path"].as_str().unwrap()).collect();
+        assert_eq!(seen.len(), 48, "every file once");
+        assert!(next[8].get("left_out").is_none(), "{}", next[8]);
+        assert_eq!(search(json!({"project": "bot-hq", "offset": 99})).await.len(), 1, "past the end: the last row alone");
+        assert_eq!(search(json!({"project": "bot-hq", "query": "plans/"})).await.len(), 45, "a query answers with every match");
     }
 
     /// Feedback #75 / #77: one section by its heading, a line range, or — for a

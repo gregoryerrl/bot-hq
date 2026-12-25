@@ -53,6 +53,45 @@ fn atoms_with_code_hash(body: &str, repo_root: Option<&Path>) -> Vec<crate::stor
     atoms
 }
 
+/// Rows one `cl_index_search` without a `query` answers with.
+const CL_INDEX_PAGE: usize = 40;
+
+/// Orders `rows` for a reader with no query and keeps the page at `offset`:
+/// the project's key files, then the `_globals` files, then the project's
+/// others, each group as it came (most recently updated first). Returns the
+/// reply's last row when files stand outside the page: how many, by folder,
+/// and how to reach them.
+pub(crate) fn cl_index_page(rows: &mut Vec<ClIndexEntry>, project: Option<&str>, offset: usize) -> Option<serde_json::Value> {
+    const KEY: [&str; 4] = ["conventions.md", "notes.md", "decisions.md", "focus.md"];
+    // Across every project there is no project whose key files come first.
+    if let Some(project) = project {
+        rows.sort_by_key(|r| {
+            let key = KEY.iter().position(|k| r.project_id == project && r.file_path == *k);
+            (key.unwrap_or(KEY.len()), r.project_id != crate::storage::Project::GLOBALS)
+        });
+    }
+    let total = rows.len();
+    let end = offset.saturating_add(CL_INDEX_PAGE).min(total);
+    if offset == 0 && end == total {
+        return None;
+    }
+    let mut by_folder = std::collections::BTreeMap::<String, usize>::new();
+    for r in &rows[end..] {
+        let folder = r.file_path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        *by_folder.entry(format!("{}/{folder}", r.project_id)).or_default() += 1;
+    }
+    *rows = rows.drain(offset.min(end)..end).collect();
+    let left = total - end;
+    Some(if left == 0 {
+        serde_json::json!({"note": format!("the last page of {total} files")})
+    } else {
+        serde_json::json!({
+            "note": format!("{left} of {total} files left out, counted by folder; `query` finds one by path, description or tag, `offset`: {end} gives the next page"),
+            "left_out": by_folder,
+        })
+    })
+}
+
 impl SignalingBridge {
     // ---- Context Library (CL) index ------------------------------------
 

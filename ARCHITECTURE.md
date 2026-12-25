@@ -318,6 +318,9 @@ nothing subtracts from a prompt now.
 
 Project conventions/notes **bodies** are deliberately NOT injected —
 agents pull those via the `cl_index_search` MCP tool + `Read` on-demand.
+That search, without a `query`, answers one page of 40 rows (`cl_index_page`:
+the project's key files, the `_globals` files, then the newest), counts the
+rest by folder and goes on with `offset`; with a `query` it answers every match.
 What *is* injected (layer 2b) is the lightweight CL **index** for the
 project: filenames + descriptions, so an agent that skips
 `cl_index_search` on a cold start still knows what context exists to
