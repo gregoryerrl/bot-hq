@@ -3236,14 +3236,24 @@ session and instruct it.
   `git worktree remove`, never `--force`); one with changed or untracked
   files is kept whole. That command deletes the files git IGNORES without a
   word, so the close reads them first (`core::worktree_close`): with nothing
-  but build output (a short list of what a tool makes again) the worktree
-  goes; with any other ignored file its build output goes and it is kept with
-  the file; a read that fails, or a lock, keeps it whole. Whoever decides the
-  close can say that those files go too: `delete_ignored_files` on
-  `app_control close`, or the dialogs' second button; the agent's close card
-  has no such choice. The card, both dialogs, the controller's answer and a
-  row in the session's chat name what stays and what goes, by name and size
-  only. The session branch always survives.
+  but build output the worktree goes; with any other ignored file its build
+  output goes and it is kept with the file; a read that fails, or a lock,
+  keeps it whole. Build output is what a tool makes again, told by name
+  (`is_build_output`): the folders `node_modules`, `dist`, `.vite`, `.next`,
+  `.turbo`, `__pycache__` and `.pytest_cache`; `target` with cargo's
+  `CACHEDIR.TAG`, `vendor` with Composer's `autoload.php`, `gen` that holds
+  only `schemas`; the files `.DS_Store` and `*.tsbuildinfo`. Such a folder
+  goes whatever else was put into it.
+  The user can say that the other files go too, with the dialogs' second
+  button. The dialog lists every one of them, and the request carries a digest
+  of that list: with another list at the close nothing is deleted and nothing
+  closed, and the dialog shows the new one. A list that changes only while the
+  agents stop keeps the worktree whole in a closed session. A controller has
+  no dialog: `delete_ignored_files` on `app_control close` deletes unseen. The
+  agent's close card has no such choice. The card, both dialogs, the
+  controller's answer (up to 200 names) and a row in the session's chat name
+  what stays and what goes, by name and size only. The session branch always
+  survives.
 
 ---
 

@@ -1,20 +1,19 @@
-import type { NamedFiles, SessionDirty } from "./bindings";
+import type { NamedFile, SessionDirty } from "./bindings";
 
 /** One line of a close dialog about the session's worktree, with its names. */
 export type WorktreeLine = { text: string; names: string[] };
 
-/** What both close dialogs read before they ask (`check_session_dirty`). */
+/** What both close dialogs read before they ask (`check_session_dirty`), and
+ *  what a close answers that deleted and closed nothing (`close_session`). */
 export type AtClose = Pick<SessionDirty, "dirty_count"> & Partial<SessionDirty>;
 
-const names = (files: NamedFiles) => [
-  ...files.shown.map((f) => `${f.name} (${f.size})`),
-  ...(files.more > 0 ? [`${files.more} more`] : []),
-];
+const names = (files: NamedFile[]) => files.map((f) => `${f.name} (${f.size})`);
 
 /**
  * What closing does with the files git ignores in the session's worktree
- * (`core::worktree_close`). Uncommitted changes have a line of their own in
- * each dialog, and keep the worktree whole.
+ * (`core::worktree_close`), with every name: the second button deletes what
+ * stands here. Uncommitted changes have a line of their own in each dialog, and
+ * keep the worktree whole.
  */
 export function worktreeLines(seen: AtClose | null): WorktreeLine[] {
   const worktree = seen?.worktree;
@@ -30,10 +29,15 @@ export function worktreeLines(seen: AtClose | null): WorktreeLine[] {
   ];
 }
 
-/** Is there a file the second button, "Close and delete these too", would delete? */
-export function canDeleteToo(seen: AtClose | null): boolean {
+/** The word of the second button, "Close and delete these too": the digest of the
+ *  list that stands in the dialog. `null` where there is no file it would delete. */
+export function deleteWord(seen: AtClose | null): string | null {
   const worktree = seen?.worktree;
-  return !!seen && !!worktree && seen.dirty_count === 0 && !worktree.kept_whole && names(worktree.files).length > 0;
+  if (!seen || !worktree || seen.dirty_count > 0 || worktree.kept_whole || worktree.files.length === 0) return null;
+  return worktree.digest;
 }
 
 export const DELETE_TOO = "Close and delete these too";
+
+export const LIST_CHANGED =
+  "The files in its worktree have changed since they were listed here. Nothing was deleted, and the session is still open.";

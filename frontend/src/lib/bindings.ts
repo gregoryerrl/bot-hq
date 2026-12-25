@@ -447,12 +447,15 @@ async getSessionPhase(sessionId: string) : Promise<Result<string | null, AppErro
  * The previous version called `storage.close_session` directly, so it set
  * `closed_at` but left the subprocesses running — a session that "closed" in
  * the DB yet kept taking turns. Routing through core fixes that.
- * `delete_ignored_files` is the dialogs' "Close and delete these too"; absent,
- * the files git ignores that are no build output stay in the kept worktree.
+ * `delete_shown` is the dialogs' "Close and delete these too": the digest of
+ * the list the dialog showed (`WorktreePreview::digest`). Absent, the files
+ * git ignores that are no build output stay in the kept worktree. An answer
+ * means that nothing was closed and nothing deleted, because another list is
+ * there by now: this one.
  */
-async closeSession(sessionId: string, archive: boolean, deleteIgnoredFiles: boolean | null) : Promise<Result<null, AppError>> {
+async closeSession(sessionId: string, archive: boolean, deleteShown: string | null) : Promise<Result<SessionDirty | null, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("close_session", { sessionId, archive, deleteIgnoredFiles }) };
+    return { status: "ok", data: await TAURI_INVOKE("close_session", { sessionId, archive, deleteShown }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -3536,10 +3539,6 @@ name: string;
  */
 size: string }
 /**
- * The first names of a list, and how many more there are.
- */
-export type NamedFiles = { shown: NamedFile[]; more: number }
-/**
  * Where the native area stands, for whoever shows that it is at work.
  */
 export type NativeHealthView = { 
@@ -5245,13 +5244,21 @@ export type WorktreePreview = {
  */
 kept_whole: string | null; 
 /**
- * Ignored files that are no build output: they stay, in the worktree.
+ * Ignored files that are no build output, all of them: they stay, in the
+ * worktree.
  */
-files: NamedFiles; 
+files: NamedFile[]; 
 /**
  * Build output, which goes.
  */
-build: NamedFiles }
+build: NamedFile[]; 
+/**
+ * Names this list: the files with their sizes, and the build output by
+ * name alone, because a build that runs changes its size all the time.
+ * The word to delete the files comes back with it. Empty when nothing
+ * is touched.
+ */
+digest: string }
 
 /** tauri-specta globals **/
 

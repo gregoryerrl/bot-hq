@@ -1561,18 +1561,23 @@ pub async fn get_session_phase(
 /// The previous version called `storage.close_session` directly, so it set
 /// `closed_at` but left the subprocesses running — a session that "closed" in
 /// the DB yet kept taking turns. Routing through core fixes that.
-/// `delete_ignored_files` is the dialogs' "Close and delete these too"; absent,
-/// the files git ignores that are no build output stay in the kept worktree.
+/// `delete_shown` is the dialogs' "Close and delete these too": the digest of
+/// the list the dialog showed (`WorktreePreview::digest`). Absent, the files
+/// git ignores that are no build output stay in the kept worktree. An answer
+/// means that nothing was closed and nothing deleted, because another list is
+/// there by now: this one.
 #[tauri::command]
 #[specta::specta]
 pub async fn close_session(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
     archive: bool,
-    delete_ignored_files: Option<bool>,
-) -> Result<(), AppError> {
-    core.close_session_by_user(&session_id, archive, delete_ignored_files.unwrap_or(false)).await?;
-    Ok(())
+    delete_shown: Option<String>,
+) -> Result<Option<SessionDirty>, AppError> {
+    match core.close_session_by_user(&session_id, archive, delete_shown).await? {
+        Some(_) => Ok(None),
+        None => session_dirty(&core.storage, &session_id).await.map(Some),
+    }
 }
 
 #[cfg(test)]
@@ -1634,7 +1639,8 @@ mod tests {
         let own = session_dirty(&s, "own").await.unwrap();
         assert_eq!((own.has_repo, own.dirty_count), (true, 0));
         let seen = own.worktree.unwrap();
-        assert_eq!((seen.files.shown[0].name.as_str(), seen.build.shown[0].name.as_str()), ("REPORT.md", "target/"));
+        assert_eq!((seen.files[0].name.as_str(), seen.build[0].name.as_str()), ("REPORT.md", "target/"));
+        assert!(!seen.digest.is_empty(), "the word to delete names this list");
         assert!(session_dirty(&s, "direct").await.unwrap().worktree.is_none());
         let bare = session_dirty(&s, "bare").await.unwrap();
         assert!(!bare.has_repo && bare.worktree.is_none());

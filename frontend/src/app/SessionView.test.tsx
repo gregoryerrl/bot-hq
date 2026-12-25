@@ -85,7 +85,7 @@ const APPROVAL_ROW = {
 };
 
 // What the close dialog reads, and what the close was asked with.
-const closing = vi.hoisted(() => ({ seen: null as unknown, asked: [] as Record<string, unknown>[] }));
+const closing = vi.hoisted(() => ({ seen: null as unknown, changed: null as unknown, asked: [] as Record<string, unknown>[] }));
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn((cmd: string, args?: Record<string, unknown>) => {
@@ -123,7 +123,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         return Promise.resolve(closing.seen);
       case "close_session":
         closing.asked.push(args ?? {});
-        return Promise.resolve(null);
+        return Promise.resolve(closing.changed);
       default:
         return Promise.resolve([]);
     }
@@ -671,11 +671,12 @@ describe("SessionView close", () => {
       dirty_count: 0,
       worktree: {
         kept_whole: null,
-        files: { shown: [{ name: "REPORT.md", size: "12 bytes" }], more: 0 },
-        build: { shown: [{ name: "target/", size: "3.0 GB" }], more: 0 },
+        files: [{ name: "REPORT.md", size: "12 bytes" }],
+        build: [{ name: "target/", size: "3.0 GB" }],
+        digest: "d1",
       },
     };
-    for (const [button, word] of [["Force-close", {}], ["Close and delete these too", { deleteIgnoredFiles: true }]] as const) {
+    for (const [button, word] of [["Force-close", {}], ["Close and delete these too", { deleteShown: "d1" }]] as const) {
       const { unmount } = renderSessionView();
       fireEvent.click(await screen.findByRole("button", { name: "Close session" }));
       expect(await screen.findByText("REPORT.md (12 bytes)")).toBeInTheDocument();
@@ -689,8 +690,28 @@ describe("SessionView close", () => {
     expect(closing.asked).toHaveLength(2);
   });
 
+  it("asks again with the new list when the files changed since they were shown", async () => {
+    const list = (name: string, digest: string) => ({
+      has_repo: true,
+      dirty_count: 0,
+      worktree: { kept_whole: null, files: [{ name, size: "12 bytes" }], build: [], digest },
+    });
+    closing.asked = [];
+    closing.seen = list("REPORT.md", "d1");
+    closing.changed = list("late.log", "d2");
+    renderSessionView();
+    fireEvent.click(await screen.findByRole("button", { name: "Close session" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Close and delete these too" }));
+    expect(await screen.findByText("late.log (12 bytes)")).toBeInTheDocument();
+    expect(screen.getByText(/have changed since they were listed here\. Nothing was deleted, and the session is still open\./)).toBeInTheDocument();
+    expect(screen.queryByText("REPORT.md (12 bytes)")).toBeNull();
+    closing.changed = null;
+    fireEvent.click(screen.getByRole("button", { name: "Close and delete these too" }));
+    await waitFor(() => expect(closing.asked.map((a) => a.deleteShown)).toEqual(["d1", "d2"]));
+  });
+
   it("keeps the old dialog where nothing is ignored", async () => {
-    closing.seen = { has_repo: true, dirty_count: 2, worktree: { kept_whole: "2 uncommitted changes", files: { shown: [], more: 0 }, build: { shown: [], more: 0 } } };
+    closing.seen = { has_repo: true, dirty_count: 2, worktree: { kept_whole: "2 uncommitted changes", files: [], build: [], digest: "" } };
     renderSessionView();
     fireEvent.click(await screen.findByRole("button", { name: "Close session" }));
     expect(await screen.findByText(/2 uncommitted changes in this session's working tree will be kept/)).toBeInTheDocument();

@@ -106,6 +106,8 @@ let stuck: unknown[];
 let stuckFail: boolean;
 let dirty = 0;
 let worktree: unknown = null;
+/** What a close answers when the files changed since they were shown. */
+let changed: unknown = null;
 /** The approved gates that wait for their window. */
 let scheduled: unknown[] = [];
 let watches: unknown[] = [];
@@ -164,6 +166,7 @@ beforeEach(() => {
   stuckFail = false;
   dirty = 0;
   worktree = null;
+  changed = null;
   scheduled = [];
   watches = [];
   watchesFail = false;
@@ -261,6 +264,8 @@ beforeEach(() => {
         return scheduled;
       case "check_session_dirty":
         return { dirty_count: dirty, worktree };
+      case "close_session":
+        return changed;
       case "list_session_watches":
         if (watchesFail) throw { kind: "DbError", message: "unreadable" };
         return a["sessionId"] === "s-drv" ? watches : [];
@@ -1575,11 +1580,13 @@ describe("the radio's Log and Control", () => {
     await waitFor(() => expect(calls("close_session")).toEqual([["close_session", { sessionId: "s-drv", archive: true }]]));
   });
 
-  it("names what a close keeps and deletes, and deletes the kept files only by the second button", async () => {
+  it("names what a close keeps and deletes, every file of it, and deletes the kept files only by the second button", async () => {
+    const logs = Array.from({ length: 30 }, (_, i) => ({ name: `run-${i}.log`, size: "1.0 KB" }));
     worktree = {
       kept_whole: null,
-      files: { shown: [{ name: "REPORT.md", size: "12 bytes" }], more: 2 },
-      build: { shown: [{ name: "target/", size: "3.0 GB" }], more: 0 },
+      files: [{ name: "REPORT.md", size: "12 bytes" }, ...logs],
+      build: [{ name: "target/", size: "3.0 GB" }],
+      digest: "d1",
     };
     renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });
@@ -1590,7 +1597,7 @@ describe("the radio's Log and Control", () => {
     expect(ask.getByText("Deleted as build output:")).toBeInTheDocument();
     expect(ask.getAllByRole("listitem").map((li) => li.textContent)).toEqual([
       "REPORT.md (12 bytes)",
-      "2 more",
+      ...logs.map((f) => `${f.name} (1.0 KB)`),
       "target/ (3.0 GB)",
     ]);
     fireEvent.click(ask.getByRole("button", { name: "Close it" }));
@@ -1600,18 +1607,38 @@ describe("the radio's Log and Control", () => {
     ask = within(await radio().findByRole("alertdialog"));
     fireEvent.click(ask.getByRole("button", { name: "Close and delete these too" }));
     await waitFor(() =>
-      expect(calls("close_session")[1]).toEqual(["close_session", { sessionId: "s-drv", archive: true, deleteIgnoredFiles: true }]),
+      expect(calls("close_session")[1]).toEqual(["close_session", { sessionId: "s-drv", archive: true, deleteShown: "d1" }]),
     );
   });
 
+  it("asks again with the new list when the files changed since they were shown", async () => {
+    const list = (name: string, digest: string) => ({ kept_whole: null, files: [{ name, size: "12 bytes" }], build: [], digest });
+    worktree = list("REPORT.md", "d1");
+    changed = { has_repo: true, dirty_count: 0, worktree: list("late.log", "d2") };
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    fireEvent.click(await radio().findByRole("button", { name: "Close…" }));
+    fireEvent.click(await radio().findByRole("button", { name: "Close and delete these too" }));
+    expect(await radio().findByText("late.log (12 bytes)")).toBeInTheDocument();
+    const ask = within(radio().getByRole("alertdialog"));
+    expect(ask.getByText(/have changed since they were listed here\. Nothing was deleted, and the session is still open\./)).toBeInTheDocument();
+    expect(ask.queryByText("REPORT.md (12 bytes)")).toBeNull();
+    changed = null;
+    await waitFor(() => expect(ask.getByRole("button", { name: "Close and delete these too" })).toBeEnabled());
+    fireEvent.click(ask.getByRole("button", { name: "Close and delete these too" }));
+    await waitFor(() => expect(calls("close_session").map(([, args]) => (args as { deleteShown: string }).deleteShown)).toEqual(["d1", "d2"]));
+    await waitFor(() => expect(radio().queryByRole("alertdialog")).toBeNull());
+  });
+
   it("offers no second button when a close has no file of somebody's to delete", async () => {
-    for (const [seen, changed, says] of [
-      [{ kept_whole: null, files: { shown: [], more: 0 }, build: { shown: [{ name: "dist/", size: "1.0 MB" }], more: 0 } }, 0, "Deleted with its worktree, as build output:"],
-      [{ kept_whole: "it is locked", files: { shown: [], more: 0 }, build: { shown: [], more: 0 } }, 0, "Its worktree is kept whole: it is locked."],
-      [{ kept_whole: "1 uncommitted change", files: { shown: [], more: 0 }, build: { shown: [], more: 0 } }, 1, "1 uncommitted file is kept in its worktree, not committed."],
+    for (const [seen, uncommitted, says] of [
+      [{ kept_whole: null, files: [], build: [{ name: "dist/", size: "1.0 MB" }], digest: "d1" }, 0, "Deleted with its worktree, as build output:"],
+      [{ kept_whole: "it is locked", files: [], build: [], digest: "" }, 0, "Its worktree is kept whole: it is locked."],
+      [{ kept_whole: "1 uncommitted change", files: [], build: [], digest: "" }, 1, "1 uncommitted file is kept in its worktree, not committed."],
     ] as const) {
       worktree = seen;
-      dirty = changed;
+      dirty = uncommitted;
       renderRelay();
       await radio().findByRole("region", { name: "Driver of alpha" });
       fireEvent.click(radio().getByRole("tab", { name: "Control" }));

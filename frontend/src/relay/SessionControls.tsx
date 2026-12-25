@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useState } from "react";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { SessionPause } from "../lib/bindings";
-import { canDeleteToo, DELETE_TOO, worktreeLines, type AtClose } from "../lib/worktreeClose";
+import { deleteWord, DELETE_TOO, LIST_CHANGED, worktreeLines, type AtClose } from "../lib/worktreeClose";
 import { pausedByLine } from "../lib/pause";
 import { cn } from "../lib/cn";
 import { formatShort } from "../lib/time";
@@ -54,15 +54,15 @@ export function useSessionControls(sessionId: string) {
   const { paused, line } = useSessionStateLine(sessionId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<{ seen: AtClose | null } | null>(null);
+  const [confirm, setConfirm] = useState<{ seen: AtClose | null; changed?: boolean } | null>(null);
 
-  const run = async (command: string, args: Record<string, unknown>) => {
+  const run = async (command: string, args: Record<string, unknown>, answered?: (answer: unknown) => boolean) => {
     if (busy) return;
     setBusy(true);
     setError(null);
     try {
-      await invoke(command, args);
-      setConfirm(null);
+      const answer = await invoke(command, args);
+      if (!answered?.(answer)) setConfirm(null);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -92,8 +92,13 @@ export function useSessionControls(sessionId: string) {
     pause: () => void run("cancel_session_turn", { sessionId }),
     resume: () => void run("resume_session", { sessionId }),
     close: () => void run("close_session", { sessionId, archive: true }),
-    /** With the word that the files git ignores go with the worktree. */
-    closeAndDelete: () => void run("close_session", { sessionId, archive: true, deleteIgnoredFiles: true }),
+    /** With the word that the files listed here go with the worktree. An answer
+     *  is another list: nothing was closed, and it is asked again. */
+    closeAndDelete: (deleteShown: string) =>
+      void run("close_session", { sessionId, archive: true, deleteShown }, (now) => {
+        if (now) setConfirm({ seen: now as AtClose, changed: true });
+        return !!now;
+      }),
   };
 }
 
@@ -130,6 +135,7 @@ export function ControlAsk({
 }) {
   const what = `Close the ${noun} “${title}”`;
   const dirty = confirm?.seen?.dirty_count ?? 0;
+  const word = deleteWord(confirm?.seen ?? null);
   return (
     <>
       {confirm && (
@@ -140,6 +146,7 @@ export function ControlAsk({
               ? ` ${dirty} uncommitted file${dirty === 1 ? " is" : "s are"} kept in its worktree, not committed.`
               : ""}
           </p>
+          {confirm.changed && <p>{LIST_CHANGED}</p>}
           {worktreeLines(confirm.seen).map((line) => (
             <div key={line.text} className="rl-atclose">
               {line.text}
@@ -155,8 +162,8 @@ export function ControlAsk({
           <button type="button" className="rl-solid" disabled={busy} onClick={close}>
             Close it
           </button>
-          {canDeleteToo(confirm.seen) && (
-            <button type="button" className="rl-soft" disabled={busy} onClick={closeAndDelete}>
+          {word && (
+            <button type="button" className="rl-soft" disabled={busy} onClick={() => closeAndDelete(word)}>
               {DELETE_TOO}
             </button>
           )}

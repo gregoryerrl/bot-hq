@@ -14,7 +14,7 @@ import { useContextStore } from "../stores/context";
 import { useDragResize } from "../hooks/useDragResize";
 import { useChatStore } from "../stores/chat";
 import { formatTimestamp } from "../lib/time";
-import { canDeleteToo, DELETE_TOO, worktreeLines, type AtClose } from "../lib/worktreeClose";
+import { deleteWord, DELETE_TOO, LIST_CHANGED, worktreeLines, type AtClose } from "../lib/worktreeClose";
 import { ChatInput } from "../components/ChatInput";
 import { useSessionComposer } from "../hooks/useSessionComposer";
 import { useSessionHalt } from "../hooks/useSessionHalts";
@@ -309,7 +309,9 @@ export function SessionView() {
   // B4: # of uncommitted entries in the session's working tree, probed when the
   // user opens the close-confirm so the dialog can warn the work will be kept.
   const [atClose, setAtClose] = useState<AtClose | null>(null);
+  const [listChanged, setListChanged] = useState(false);
   const dirtyCount = atClose?.dirty_count ?? 0;
+  const deleteShown = deleteWord(atClose);
   // B2: live agent health for this session (drives the header dots).
   const health = useHealthStore((s) => s.bySession[sessionId]);
   const attention = useHealthStore((s) => s.attentionBySession[sessionId]);
@@ -341,20 +343,26 @@ export function SessionView() {
 
   // The actual force-close, fired only after the user confirms in the dialog.
   // The backend kill is unconditional — it does not wait for an in-flight turn.
-  // `alsoIgnored`: the dialog's second button, the word that the files git
-  // ignores go with the worktree.
-  const onCloseSession = async (alsoIgnored = false) => {
+  // `word`: the dialog's second button, the word that the files it lists
+  // go with the worktree. An answer is another list: nothing was closed.
+  const onCloseSession = async (word: string | null = null) => {
     setShowCloseConfirm(false);
     setClosing(true);
     setCloseError(null);
     try {
       // On success the `session:closed` event (listener below) navigates back
       // to the dashboard, so this component unmounts — no need to reset state.
-      await invoke("close_session", {
+      const now = await invoke<AtClose | null>("close_session", {
         sessionId,
         archive: true,
-        ...(alsoIgnored ? { deleteIgnoredFiles: true } : {}),
+        ...(word ? { deleteShown: word } : {}),
       });
+      if (now) {
+        setAtClose(now);
+        setListChanged(true);
+        setClosing(false);
+        setShowCloseConfirm(true);
+      }
     } catch (e) {
       setCloseError(errorMessage(e));
       setClosing(false);
@@ -367,6 +375,7 @@ export function SessionView() {
   // dialog opens regardless if the probe fails.
   const onCloseClick = async () => {
     setAtClose(null);
+    setListChanged(false);
     try {
       setAtClose(await invoke<AtClose>("check_session_dirty", { sessionId }));
     } catch {
@@ -692,6 +701,7 @@ export function SessionView() {
                 in this session's working tree will be kept, not committed.
               </span>
             )}
+            {listChanged && <span className="mt-2 block">{LIST_CHANGED}</span>}
             {worktreeLines(atClose).map((line) => (
               <span key={line.text} className="mt-2 block">
                 {line.text}
@@ -707,7 +717,7 @@ export function SessionView() {
         confirmLabel="Force-close"
         cancelLabel="Keep open"
         confirmVariant="danger"
-        also={canDeleteToo(atClose) ? { label: DELETE_TOO, onClick: () => void onCloseSession(true) } : undefined}
+        also={deleteShown ? { label: DELETE_TOO, onClick: () => void onCloseSession(deleteShown) } : undefined}
         onConfirm={() => void onCloseSession()}
         onCancel={() => setShowCloseConfirm(false)}
       />

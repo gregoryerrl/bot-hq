@@ -6,11 +6,11 @@ use crate::core::broadcast::{broadcast_user_message, Authored};
 use crate::core::close_learnings;
 use crate::core::ipav::IpavPhase;
 use crate::core::session::{spawn_existing_session, SessionAgent, SessionHandle};
-use crate::core::worktree_close::WorktreeFate;
+use crate::core::worktree_close::{DeleteWord, WorktreeFate};
 use crate::paths::Paths;
 use crate::signaling::{SignalingBridge, SignalingEvent, SignalingServer};
 use crate::storage::{MessageKind, Session, Storage};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use tauri::Emitter;
@@ -1686,21 +1686,40 @@ impl AppState {
         archive: bool,
         path: close_learnings::ClosePath,
     ) -> Result<()> {
-        self.close_session_inner(id, archive, path, false, None).await.map(|_| ())
+        self.close_session_inner(id, archive, path, DeleteWord::None, None).await.map(|_| ())
     }
 
-    /// The user's own Close, with their word on the files git ignores in the
-    /// session's worktree: `delete_ignored` takes those that are no build
-    /// output along with it (`core::worktree_close`).
-    pub async fn close_session_by_user(self: &Arc<Self>, id: &str, archive: bool, delete_ignored: bool) -> Result<WorktreeFate> {
-        self.close_session_inner(id, archive, close_learnings::ClosePath::User, delete_ignored, None).await
+    /// The user's own Close. `shown` is their word that the files git ignores
+    /// go with the session's worktree, for the list a dialog showed
+    /// (`WorktreePreview::digest`). `None`: another list is there now, so
+    /// nothing was deleted and nothing was closed. The list is read once more
+    /// where the worktree is removed: what an agent wrote until its runtime
+    /// stopped, or in a close-out turn, is not deleted either.
+    pub async fn close_session_by_user(self: &Arc<Self>, id: &str, archive: bool, shown: Option<String>) -> Result<Option<WorktreeFate>> {
+        let word = match shown {
+            None => DeleteWord::None,
+            Some(shown) if self.lists_as_shown(id, &shown).await? => DeleteWord::Shown(shown),
+            Some(_) => return Ok(None),
+        };
+        self.close_session_inner(id, archive, close_learnings::ClosePath::User, word, None).await.map(Some)
+    }
+
+    /// Is `shown` still the list of the ignored files in the session's worktree?
+    async fn lists_as_shown(&self, id: &str, shown: &str) -> Result<bool> {
+        let row = self.storage.get_session(id).await?.filter(|row| row.base_repo_path.is_some());
+        let Some(worktree) = row.and_then(|row| row.working_repo_path) else { return Ok(false) };
+        let seen = tokio::task::spawn_blocking(move || crate::core::worktree_close::preview(std::path::Path::new(&worktree)))
+            .await
+            .context("reading the files in the session's worktree")?;
+        Ok(seen.is_some_and(|seen| seen.digest == shown))
     }
 
     pub(crate) async fn close_session_controlled(self: &Arc<Self>, id: &str, archive: bool, delete_ignored: bool, claim: &crate::signaling::ControlClaim, audit: i64) -> Result<WorktreeFate> {
-        self.close_session_inner(id, archive, close_learnings::ClosePath::User, delete_ignored, Some((claim, audit))).await
+        let word = if delete_ignored { DeleteWord::Unseen } else { DeleteWord::None };
+        self.close_session_inner(id, archive, close_learnings::ClosePath::User, word, Some((claim, audit))).await
     }
 
-    async fn close_session_inner(self: &Arc<Self>, id: &str, archive: bool, path: close_learnings::ClosePath, delete_ignored: bool, control: Option<(&crate::signaling::ControlClaim, i64)>) -> Result<WorktreeFate> {
+    async fn close_session_inner(self: &Arc<Self>, id: &str, archive: bool, path: close_learnings::ClosePath, word: DeleteWord, control: Option<(&crate::signaling::ControlClaim, i64)>) -> Result<WorktreeFate> {
         if let Some((claim, _)) = control { self.bridge.authorize_control_effect(claim).await?; }
         let decision = self.close_epilogue_decision(id, path).await;
         // One short hold decides both facts: is an epilogue ALREADY in flight
@@ -1725,7 +1744,7 @@ impl AppState {
         // has to be a compile error, not a silently inert feature.
         match close_learnings::plan(decision, claimed, in_flight) {
             close_learnings::ClosePlan::TearDownNow => {
-                self.teardown_session(id, Some(archive), delete_ignored, control).await
+                self.teardown_session(id, Some(archive), word, control).await
             }
             close_learnings::ClosePlan::JoinInFlight => {
                 if let Some((claim, audit)) = control {
@@ -1781,7 +1800,7 @@ impl AppState {
                     // `archive` is already applied — the row closed before the
                     // turn. Retain ownership through teardown: otherwise a
                     // reopen in the gap could be killed by this old close.
-                    if let Err(e) = this.teardown_session(&sid, None, delete_ignored, None).await {
+                    if let Err(e) = this.teardown_session(&sid, None, word, None).await {
                         tracing::warn!(?e, session_id = %sid, "close epilogue: teardown failed");
                     }
                     // Release on both success and failure, without stranding
@@ -2022,7 +2041,7 @@ impl AppState {
     /// and `None` when [`Self::close_session`]'s D15 epilogue arm already
     /// closed it — the row is closed once, before the epilogue, so the UI never
     /// waits on a learnings turn.
-    async fn teardown_session(&self, id: &str, archive: Option<bool>, delete_ignored: bool, control: Option<(&crate::signaling::ControlClaim, i64)>) -> Result<WorktreeFate> {
+    async fn teardown_session(&self, id: &str, archive: Option<bool>, word: DeleteWord, control: Option<(&crate::signaling::ControlClaim, i64)>) -> Result<WorktreeFate> {
         let lifecycle = self.lifecycle_lock(id);
         let _lifecycle = lifecycle.lock().await;
         let mut retired_handle = None;
@@ -2154,7 +2173,7 @@ impl AppState {
                     crate::core::worktree_close::close_worktree(
                         std::path::Path::new(&base),
                         std::path::Path::new(&wt),
-                        delete_ignored,
+                        &word,
                     )
                 })
                 .await
@@ -3988,15 +4007,40 @@ mod tests {
         sqlx::query("UPDATE sessions SET working_repo_path = ?, base_repo_path = ? WHERE id = 's1'")
             .bind(wt.to_str().unwrap()).bind(base.to_str().unwrap()).execute(storage.pool()).await.unwrap();
         state.epilogue_in_flight.lock().await.insert("s1".into());
-        let fate = state.close_session_by_user("s1", false, true).await.unwrap();
+        let shown = || crate::core::worktree_close::preview(&wt).map(|seen| seen.digest);
+        let fate = state.close_session_by_user("s1", false, shown()).await.unwrap().unwrap();
         assert_eq!(fate, WorktreeFate::Later);
         assert_eq!(fate.json()["state"], "later");
         assert!(wt.join("REPORT.md").exists() && wt.join("target").exists());
         state.epilogue_in_flight.lock().await.remove("s1");
         state.mark_closing("s1", true);
-        assert_eq!(state.close_session_by_user("s1", false, true).await.unwrap(), WorktreeFate::Later);
+        assert_eq!(state.close_session_by_user("s1", false, shown()).await.unwrap(), Some(WorktreeFate::Later));
         assert!(wt.join("REPORT.md").exists());
         state.mark_closing("s1", false);
+    }
+
+    /// "Close and delete these too" is a word on the list the dialog showed.
+    /// Another list by then: nothing is deleted, the session is not closed.
+    #[tokio::test]
+    async fn the_users_word_to_delete_closes_only_on_the_list_they_saw() {
+        let (state, storage, tmp) = state_with_stub().await;
+        let state = Arc::new(state);
+        let (base, wt) = crate::core::worktree_close::worktree_with_a_report(tmp.path(), "s1");
+        sqlx::query("UPDATE sessions SET working_repo_path = ?, base_repo_path = ? WHERE id = 's1'")
+            .bind(wt.to_str().unwrap()).bind(base.to_str().unwrap()).execute(storage.pool()).await.unwrap();
+        let shown = || Some(crate::core::worktree_close::preview(&wt).unwrap().digest);
+        let seen = shown();
+        std::fs::write(wt.join("REPORT.md"), "what I found, and more").unwrap();
+        for word in [seen, Some(String::new())] {
+            assert_eq!(state.close_session_by_user("s1", false, word).await.unwrap(), None);
+            assert!(wt.join("REPORT.md").exists() && wt.join("target").exists(), "nothing is deleted");
+            assert!(storage.get_session("s1").await.unwrap().unwrap().closed_at.is_none(), "nor closed");
+            assert!(state.sessions.lock().await.contains_key("s1"), "nor stopped");
+        }
+        let fate = state.close_session_by_user("s1", false, shown()).await.unwrap().unwrap();
+        assert!(matches!(&fate, WorktreeFate::Removed { deleted } if deleted.iter().any(|f| f.name == "REPORT.md")), "{fate:?}");
+        assert!(!wt.exists() && storage.get_session("s1").await.unwrap().unwrap().closed_at.is_some());
+        assert_eq!(state.close_session_by_user("s1", false, Some("gone".into())).await.unwrap(), None, "no worktree, no list");
     }
 
     #[tokio::test]
