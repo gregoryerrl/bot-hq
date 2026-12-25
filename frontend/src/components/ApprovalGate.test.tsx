@@ -19,6 +19,13 @@ const approval = (o: Partial<TrayRow> = {}): TrayRow => ({
 
 const resolved = () => vi.fn().mockResolvedValue({ kind: "resolved" });
 
+/** Every place that shows exactly this command: code is drawn in pieces
+ *  (`CodeText`), so its words are not one text node. */
+const commandBoxes = (command: string) =>
+  screen.getAllByText(
+    (_, el) => el?.textContent === command && ![...el.children].some((c) => c.textContent === command),
+  );
+
 describe("ApprovalGate", () => {
   it("names who is blocked and shows the command verbatim", () => {
     render(
@@ -30,7 +37,7 @@ describe("ApprovalGate", () => {
     );
     expect(screen.getByText("HANDS · Opus")).toBeInTheDocument();
     expect(screen.getByText("is blocked until you answer")).toBeInTheDocument();
-    expect(screen.getByText("gh pr create --base main")).toBeInTheDocument();
+    expect(commandBoxes("gh pr create --base main")).toHaveLength(1);
   });
 
   // Feedback #52: an URGENT gate says so in red, reason first; an ordinary
@@ -146,12 +153,12 @@ describe("ApprovalGate", () => {
     render(
       <ApprovalGate rows={[approval({ command_text: long })]} onResolve={resolved()} />,
     );
-    const box = screen.getByText(long);
+    const [box] = commandBoxes(long);
     expect(box.className).toContain("overflow-y-auto");
     expect(box.className).toContain("overflow-x-hidden");
     expect(box.className).not.toMatch(/(^|\s)overflow-auto(\s|$)/);
     expect(box.className).toContain("whitespace-pre-wrap");
-    expect(box.className).toContain("break-all");
+    expect(box.className).toContain("break-words");
   });
 
   // issues.md #1 (2026-08-17): the tray card could open the file a gated
@@ -446,7 +453,7 @@ describe("ApprovalGate", () => {
       screen.getByText("Run gated command in this session's repo?"),
     ).toBeInTheDocument();
     // Exactly one rendering of the command itself.
-    expect(screen.getAllByText("gh pr create --base main")).toHaveLength(1);
+    expect(commandBoxes("gh pr create --base main")).toHaveLength(1);
   });
 
   it("shows WHY a command was gated on the card face, not only under Details", () => {
@@ -471,7 +478,7 @@ describe("ApprovalGate", () => {
     expect(screen.getByText(/matched Tool-Gate keyword `rm -r` at col 13/)).toBeInTheDocument();
     expect(screen.getByText(/You REJECTED this identical command/)).toBeInTheDocument();
     // The command itself is still rendered exactly once.
-    expect(screen.getAllByText(cmd)).toHaveLength(1);
+    expect(commandBoxes(cmd)).toHaveLength(1);
   });
 
   it("Details surfaces absolutely everything about the gate", () => {

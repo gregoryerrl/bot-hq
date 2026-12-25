@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { forwardRef, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router-dom";
 import { errorMessage } from "../hooks/useInvoke";
+import { CodeText } from "../components/CodeText";
 import { fileArgsInCommand } from "../components/FileViewerDialog";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { noteWords } from "../lib/cardNotes";
@@ -253,7 +254,7 @@ export function QueueCard({
       </p>
       {card.command_text && (
         <pre className="rl-cmd" aria-label="The exact command">
-          {card.command_text}
+          <CodeText text={card.command_text} />
         </pre>
       )}
       <ViewFiles command={card.command_text} onViewFile={onViewFile} />
@@ -308,7 +309,9 @@ export function QueueCard({
             This request is from {stale.askedAt ? formatRelative(stale.askedAt) : "earlier"}; the repository may have
             moved since. It will run exactly:
           </p>
-          <pre className="rl-cmd">{stale.command}</pre>
+          <pre className="rl-cmd">
+            <CodeText text={stale.command} />
+          </pre>
           <ViewFiles command={stale.command} onViewFile={onViewFile} />
           <div className="rl-acts">
             <button type="button" className="rl-solid" disabled={!!busy} onClick={once(() => void resolve(stale.picked, true))}>

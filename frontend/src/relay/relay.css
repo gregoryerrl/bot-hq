@@ -382,7 +382,9 @@
   font: 13px/1.4 var(--mono);
   color: var(--code);
   white-space: pre-wrap;
-  word-break: break-all;
+  /* It breaks between its words (`CodeText`), and inside one only when that one
+     is longer than the line. */
+  overflow-wrap: anywhere;
   /* What a wrapped line goes on with is indented, as in a document's code. */
   text-indent: 2ch hanging each-line;
 }

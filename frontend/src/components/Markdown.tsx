@@ -4,6 +4,7 @@ import remarkGfm from "remark-gfm";
 import { cn } from "../lib/cn";
 import { GateChipsContext, looksLikeGateId } from "../lib/gateChips";
 import { rehypeMarkRanges, type MarkRange } from "../lib/markRanges";
+import { CodeText } from "./CodeText";
 
 interface MarkdownProps {
   /** Raw markdown source to render. */
@@ -33,7 +34,7 @@ function InlineCode({ children }: { children: React.ReactNode }) {
   return (
     <>
       <code className="rounded bg-surface-container-high px-1 py-0.5 font-code-sm text-code-sm text-on-surface">
-        {children}
+        {text === null ? children : <CodeText text={text} />}
       </code>
       {chip && (
         <span
@@ -89,7 +90,7 @@ const markdownComponents: Components = {
         // A long line wraps, and what it goes on with is indented: it is no line
         // of its own. An engine without `each-line` draws it as before.
         <pre className="my-2 whitespace-pre-wrap break-words [text-indent:2ch_hanging_each-line] rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-code-sm text-code-sm leading-relaxed text-on-surface">
-          <code className={className}>{children}</code>
+          <code className={className}>{typeof children === "string" ? <CodeText text={children} /> : children}</code>
         </pre>
       );
     }

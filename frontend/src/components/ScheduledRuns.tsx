@@ -5,6 +5,7 @@ import { authorColorClass } from "./authorColor";
 import { parseUtcMs } from "../lib/time";
 import type { TrayRow } from "./HaltBanner";
 import { errorMessage } from "../hooks/useInvoke";
+import { CodeText } from "./CodeText";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ClockIcon } from "./icons";
 
@@ -109,8 +110,8 @@ export function ScheduledRuns({
                 The approval is taken back and the command will not run. The agent is told the
                 run was cancelled.
               </p>
-              <pre className="mt-2 max-h-40 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-all rounded border border-outline-variant bg-surface-container-low px-2 py-1.5">
-                {confirming.command_text ?? ""}
+              <pre className="mt-2 max-h-40 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words rounded border border-outline-variant bg-surface-container-low px-2 py-1.5">
+                <CodeText text={confirming.command_text ?? ""} />
               </pre>
             </>
           ) : null

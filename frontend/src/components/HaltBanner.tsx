@@ -7,6 +7,7 @@ import type { HaltStanding } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 import { isApproval, isTrayItem } from "../lib/trayKinds";
 import { authorColorClass } from "./authorColor";
+import { CodeText } from "./CodeText";
 import { PauseIcon } from "./icons";
 import { Button } from "./ui/Button";
 
@@ -142,7 +143,7 @@ function withInlineCode(text: string): ReactNode[] {
   return text.split(/`([^`\n]+)`/).map((part, i) =>
     i % 2 === 1 ? (
       <code key={i} className="font-code-sm text-code-sm">
-        {part}
+        <CodeText text={part} />
       </code>
     ) : (
       part

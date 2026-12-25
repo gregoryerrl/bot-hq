@@ -20,6 +20,7 @@ import { InlineCode } from "./InlineCode";
 import { once } from "./once";
 import { CardAfter, QueueCard } from "./QueueCard";
 import { relaySessionPath } from "./shellSetting";
+import { CodeText } from "../components/CodeText";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { readState, useNeeds } from "./useRelayData";
 import { When } from "./When";
@@ -120,7 +121,9 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
       </button>
       {r.command_text &&
         (open ? (
-          <pre className="rl-cmd">{r.command_text}</pre>
+          <pre className="rl-cmd">
+            <CodeText text={r.command_text ?? ""} />
+          </pre>
         ) : (
           !line.startsWith("Run: ") && <code title={r.command_text}>{r.command_text}</code>
         ))}

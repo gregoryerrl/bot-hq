@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 import { CardNotes } from "./CardNotes";
+import { CodeText } from "./CodeText";
 import { errorMessage } from "../hooks/useInvoke";
 import { earlierReadWords } from "../lib/cardNotes";
 import { cn } from "../lib/cn";
@@ -236,11 +237,12 @@ export function ApprovalGate({
           overflow-x-hidden` — a bare `overflow-y-auto` is not enough, since CSS
           computes an unspecified `overflow-x` to `auto` when the other axis is
           non-visible — plus wrapping, so the long line goes DOWN into a box that
-          already scrolls. `break-all`, not `break-words`: a command is one
-          unbroken token far more often than prose is. */}
+          already scrolls. It breaks between the command's words (`CodeText`):
+          `break-all` parted `!=` and `&&`. A piece longer than the box still
+          breaks inside. */}
       {row.command_text && (
-        <pre className="mt-1.5 max-h-32 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-all rounded border border-outline-variant bg-surface-container px-2 py-1.5 font-code-sm text-code-sm text-on-surface">
-          {row.command_text}
+        <pre className="mt-1.5 max-h-32 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words rounded border border-outline-variant bg-surface-container px-2 py-1.5 font-code-sm text-code-sm text-on-surface">
+          <CodeText text={row.command_text} />
         </pre>
       )}
       <ViewFileButton command={row.command_text} onViewFile={onViewFile} />
@@ -448,8 +450,8 @@ function GateDetailsDialog({
           {/* Same pair as the Dialog's own body, and this one matters more:
               it is the stale-gate confirm, where the user is being asked to
               re-approve a command against a repo that may have moved. */}
-          <pre className="mt-1 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-all rounded border border-outline-variant bg-surface-container-low px-2 py-1.5 font-code-sm text-code-sm text-on-surface">
-            {row.command_text}
+          <pre className="mt-1 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words rounded border border-outline-variant bg-surface-container-low px-2 py-1.5 font-code-sm text-code-sm text-on-surface">
+            <CodeText text={row.command_text ?? ""} />
           </pre>
           <ViewFileButton command={row.command_text} onViewFile={onViewFile} />
         </>
