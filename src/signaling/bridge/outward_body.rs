@@ -868,21 +868,43 @@ fn is_fixed_path(path: &str) -> bool {
     std::path::Path::new(path).is_absolute() || path.starts_with('/') || path.starts_with("~/")
 }
 
+/// Whether `command` gives `HOME` another value anywhere, so that a `~/` path
+/// in it may name another file than under bot-hq's own home folder. Read from
+/// the text, quoted scripts included, and rather too often than too seldom.
+/// Not seen: a file it sources, an `eval` that builds the name, and the forms
+/// that name `HOME` without a `=` behind it (`for HOME in …`, `printf -v HOME`).
+fn sets_home(command: &str) -> bool {
+    let assigned = command.match_indices("HOME").any(|(at, name)| {
+        let before = command[..at].chars().next_back();
+        let rest = &command[at + name.len()..];
+        !before.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '{'))
+            && (rest.starts_with('=') || rest.starts_with("+="))
+    });
+    assigned
+        || simple_commands(command, 0)
+            .iter()
+            .any(|c| matches!(c.tool.as_str(), "unset" | "read") && c.args.iter().any(|w| w.text == "HOME"))
+}
+
 /// The body files of `command` that a relative path names after a `cd` bot-hq
-/// cannot follow. The file it would read is not surely the one that
-/// publishes, so the caller refuses the publish and names the way out.
+/// cannot follow, or a `~/` path on a line that sets `HOME`. The file bot-hq
+/// would read is not surely the one that publishes, so the caller refuses the
+/// publish and names the way out.
 pub(crate) fn body_files_out_of_reach(command: &str) -> Vec<String> {
     let leading = leading_folder(command).is_some();
+    let own_home = !sets_home(command);
     let mut standing = Standing::Known;
     let mut out: Vec<String> = Vec::new();
     for (index, c) in simple_commands(command.trim_start(), 0).iter().enumerate() {
         match c.tool.as_str() {
             "cd" | "pushd" => standing = standing.after_cd(index, leading),
-            "gh" | "curl" if standing == Standing::Unknown => {
+            "gh" | "curl" if standing == Standing::Unknown || !own_home => {
                 // A form the extractor refuses is refused by its own caller.
                 let mut bodies = OutwardBodies::default();
                 let _ = extract_one(&c.tool, &c.args, &mut bodies);
-                out.extend(bodies.files.into_iter().filter(|f| !is_fixed_path(f)));
+                out.extend(bodies.files.into_iter().filter(|f| {
+                    if f.starts_with("~/") { !own_home } else { standing == Standing::Unknown && !is_fixed_path(f) }
+                }));
             }
             _ => {}
         }
@@ -914,7 +936,8 @@ const SCRIPT_RUNNERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "
 /// approves the script as it was, not whatever the path holds later.
 ///
 /// Split into the scripts whose path bot-hq can resolve and those it cannot.
-/// It can: an absolute or `~/` path anywhere, and a relative one before any
+/// It can: an absolute path anywhere, a `~/` one on a line that does not set
+/// `HOME` ([`sets_home`]), and a relative one before any
 /// `cd` or after the line's [`leading_folder`] alone. A relative script after
 /// any other `cd` resolves against a directory only the command knows, so it
 /// is never pinned (EYES: `cd sub && ./run.sh` could otherwise pin a
@@ -926,8 +949,10 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
     let mut after_cd: Vec<String> = Vec::new();
     let command = command.trim_start();
     let leading = leading_folder(command).is_some();
+    let own_home = !sets_home(command);
     let mut note = |standing: Standing, path: &str| {
-        let sink = if standing == Standing::Known || is_fixed_path(path) { &mut out } else { &mut after_cd };
+        let known = if path.starts_with("~/") { own_home } else { standing == Standing::Known || is_fixed_path(path) };
+        let sink = if known { &mut out } else { &mut after_cd };
         if !sink.iter().any(|s| s == path) {
             sink.push(path.to_string());
         }
@@ -2730,6 +2755,34 @@ mod tests {
             "cd sub && ls",
         ] {
             assert!(body_files_out_of_reach(command).is_empty(), "{command}");
+        }
+    }
+
+    /// A line that gives `HOME` another value: a `~/` path in it may be another
+    /// file than bot-hq reads under its own home folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_path_is_unknown_where_the_line_sets_home() {
+        for set in [
+            "export HOME=/srv/other &&",
+            "HOME=/srv/other;",
+            "HOME+=/other;",
+            "env HOME=/srv/other",
+            "unset HOME;",
+            "read -r HOME <<< /srv/other;",
+            "cd /srv/app && HOME=/srv/other;",
+        ] {
+            let script = format!("{set} bash ~/bin/x.sh");
+            assert_eq!(executed_scripts_split(&script), (vec![], vec!["~/bin/x.sh".to_string()]), "{script}");
+            let body = format!("{set} gh issue comment 5 --body-file ~/note.md");
+            assert_eq!(body_files_out_of_reach(&body), ["~/note.md"], "{body}");
+            let absolute = format!("{set} gh issue comment 5 --body-file /srv/note.md");
+            assert!(body_files_out_of_reach(&absolute).is_empty(), "{absolute}");
+        }
+        assert!(sets_home("bash -c 'HOME=/srv/other; ~/bin/x.sh'"));
+        for other in ["ls $HOME &&", "GRADLE_HOME=/srv/g", "echo \"${HOME}\" &&", "MY_HOME=/x;", "cd sub &&"] {
+            let script = format!("{other} bash ~/bin/x.sh");
+            assert_eq!(executed_scripts_split(&script).0, ["~/bin/x.sh"], "{script}");
         }
     }
 

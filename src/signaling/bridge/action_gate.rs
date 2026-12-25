@@ -2313,9 +2313,17 @@ impl SignalingBridge {
         if !outward_command(command) {
             return Ok(OutwardReview::Proceed(None));
         }
-        // A relative body file after a `cd` bot-hq cannot follow: the file it
-        // would scan, show and pin may be another one than the command sends.
+        // A relative body file after a `cd` bot-hq cannot follow, or a `~/` one
+        // where the line sets `HOME`: the file it would scan, show and pin may
+        // be another one than the command sends.
         if let Some(file) = super::outward_body::body_files_out_of_reach(command).first() {
+            if file.starts_with("~/") {
+                return Ok(OutwardReview::Refuse(format!(
+                    "outward publish held: the body file `{file}` is under a home folder that the command \
+                     itself sets (HOME), so bot-hq could read another file than the command publishes. Name \
+                     the file by its absolute path."
+                )));
+            }
             return Ok(OutwardReview::Refuse(format!(
                 "outward publish held: the body file `{file}` is a relative path after a `cd` \
                  bot-hq cannot follow, so it could read another file than the command publishes. \
