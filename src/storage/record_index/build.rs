@@ -41,6 +41,8 @@ pub(super) fn millis(sql: &str) -> String {
 /// One row for the index.
 struct Entry {
     row: i64,
+    /// Its session; for a file of the Library its project. The kind of the row
+    /// says which, never this text.
     session: String,
     at: i64,
     who: Who,
@@ -150,6 +152,8 @@ pub struct Indexer {
 const SCHEMA: &[&str] = &[
     "CREATE TABLE mark (one INTEGER PRIMARY KEY CHECK (one = 1), derivation INTEGER NOT NULL, record_schema INTEGER NOT NULL, \
      message INTEGER NOT NULL, message_print TEXT, words INTEGER NOT NULL, next_part INTEGER NOT NULL, next_file_part INTEGER NOT NULL, complete INTEGER NOT NULL)",
+    // Sessions, and the projects of the Library's files: one number can stand for
+    // both, and the kind of the row that holds it says which is meant.
     "CREATE TABLE sess (n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE)",
     "CREATE TABLE item (id INTEGER PRIMARY KEY, sess INTEGER NOT NULL, at INTEGER NOT NULL, who INTEGER NOT NULL, source INTEGER, part INTEGER NOT NULL)",
     "CREATE INDEX item_source ON item(source) WHERE source IS NOT NULL",
@@ -615,7 +619,7 @@ impl Indexer {
                 let (text, cut) = parts::document(&parts::library(&sections), mask);
                 let entry = |n: usize| Entry {
                     row: 0,
-                    session: library_of(&key.0),
+                    session: key.0.clone(),
                     at,
                     who: Who::Agent,
                     source: None,

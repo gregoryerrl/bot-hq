@@ -53,12 +53,6 @@ pub const FIRST_PART: i64 = 1 << 40;
 pub const FIRST_CARD: i64 = 1 << 41;
 pub const FIRST_LIBRARY: i64 = 1 << 42;
 
-/// Where a session's id stands beside a row, a row of the Library has this and
-/// its project: it belongs to no session. No session's id has a colon.
-pub fn library_of(project: &str) -> String {
-    format!("library:{project}")
-}
-
 /// bot-hq's masking of credentials.
 pub type Mask = for<'a> fn(&'a str) -> Cow<'a, str>;
 

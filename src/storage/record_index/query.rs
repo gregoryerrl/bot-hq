@@ -189,18 +189,25 @@ pub enum Order {
     Newest,
 }
 
-/// One question. Empty `kinds` or `who`, and no `sessions`, leave that open.
-/// Among the sessions a project's Library is [`library_of`] it.
+/// One question. Empty `kinds` or `who`, and no `among`, leave that open.
 #[derive(Debug, Clone)]
 pub struct Question {
     pub words: Words,
     pub kinds: Vec<Kind>,
     pub who: Vec<Who>,
-    pub sessions: Option<Vec<String>>,
+    pub among: Option<Among>,
     /// In ms: from this moment on, and before that one.
     pub from: Option<i64>,
     pub before: Option<i64>,
     pub order: Order,
+}
+
+/// Only what stands in one of `sessions`, and the Library's files of `library`,
+/// a project. The two are asked apart: a session may be named like a project.
+#[derive(Debug, Clone, Default)]
+pub struct Among {
+    pub sessions: Vec<String>,
+    pub library: Option<String>,
 }
 
 /// Where the next page of "newest first" goes on.
@@ -265,7 +272,7 @@ pub enum Place {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub row: i64,
-    /// Its session, or [`library_of`] its project.
+    /// Its session; for a file of the Library its project.
     pub session: String,
     pub at: i64,
     pub who: Who,
@@ -470,9 +477,8 @@ impl RecordIndex {
                 let (body, cut) = &*made;
                 let Some((n, heading)) = usize::try_from(part).ok().and_then(|n| Some((n, cut.get(n)?.heading.clone()))) else { return Ok(None) };
                 let (own, text) = if all { (0, body.clone()) } else { parts::searched(&path, body, cut, n, mask) };
-                let session = library_of(&project);
-                let place = Place::Library { project, path: mask(&path).into_owned(), part, parts: cut.len() as i64, heading };
-                Ok(Some(Source { row, session, at, who, place, sections: vec![(None, own..text.len())], text }))
+                let place = Place::Library { project: project.clone(), path: mask(&path).into_owned(), part, parts: cut.len() as i64, heading };
+                Ok(Some(Source { row, session: project, at, who, place, sections: vec![(None, own..text.len())], text }))
             }
             (Kind::Card, Some(id)) => {
                 let known: Option<i64> = sqlx::query_scalar("SELECT state FROM card WHERE id = ?")
@@ -513,9 +519,11 @@ fn narrow<'q>(sql: &mut QueryBuilder<'q, Sqlite>, question: &'q Question, kinds:
         let who: Vec<String> = question.who.iter().map(|w| (*w as i64).to_string()).collect();
         sql.push(format!(" AND i.who IN ({})", who.join(",")));
     }
-    if let Some(sessions) = &question.sessions {
-        sql.push(" AND i.sess IN (SELECT n FROM sess WHERE id IN (SELECT value FROM json_each(")
+    if let Some(Among { sessions, library }) = &question.among {
+        sql.push(format!(" AND ((f.rowid < {FIRST_LIBRARY} AND i.sess IN (SELECT n FROM sess WHERE id IN (SELECT value FROM json_each("))
             .push_bind(serde_json::to_string(sessions).expect("strings"))
+            .push(format!(")))) OR (f.rowid >= {FIRST_LIBRARY} AND i.sess = (SELECT n FROM sess WHERE id = "))
+            .push_bind(library)
             .push(")))");
     }
     if let Some(from) = question.from {

@@ -8,8 +8,8 @@
 use crate::core::session::resolve_session_project;
 use crate::storage::record_index::around::{Lines, Spot};
 use crate::storage::record_index::parts::Field;
-use crate::storage::record_index::query::{Asked, Hit, Kind, Older, Order, Place, Question, Shown, Whole, Words};
-use crate::storage::record_index::{library_of, RecordIndex, State, Trouble, Who};
+use crate::storage::record_index::query::{Among, Asked, Hit, Kind, Older, Order, Place, Question, Shown, Whole, Words};
+use crate::storage::record_index::{RecordIndex, State, Trouble, Who};
 use crate::storage::{tray_decider, Storage};
 use crate::tauri_cmd::error::AppError;
 use crate::tauri_events::AgentMessage;
@@ -291,20 +291,18 @@ fn source(row: i64, session: String, at: i64, by: Who, stands: Place, facts: &Ha
 
 async fn asked(storage: &Storage, index: &RecordIndex, question: FindQuestion, older: Option<FindOlder>) -> Result<FindAnswer, AppError> {
     let Some(words) = Words::parse(&question.typed) else { return Ok(FindAnswer::Nothing) };
-    let sessions = if question.project.is_some() || question.open.is_some() {
+    let among = if question.project.is_some() || question.open.is_some() {
         let mut facts = session_facts(storage, None).await?;
         facts.retain(|id, s| {
             question.project.as_ref().is_none_or(|p| s.project.as_ref() == Some(p))
                 && question.open.is_none_or(|open| s.open == open)
                 && question.session_id.as_ref().is_none_or(|wanted| wanted == id)
         });
-        let mut among: Vec<String> = facts.into_keys().collect();
-        if question.open.is_none() && question.session_id.is_none() {
-            among.extend(question.project.as_deref().map(library_of));
-        }
-        Some(among)
+        // A file of the Library is in no session, neither an open nor a closed one.
+        let library = question.project.filter(|_| question.open.is_none() && question.session_id.is_none());
+        Some(Among { sessions: facts.into_keys().collect(), library })
     } else {
-        question.session_id.map(|id| vec![id])
+        question.session_id.map(|id| Among { sessions: vec![id], library: None })
     };
     let kind = |k: &FindKind| match k {
         FindKind::Message => Kind::Message,
@@ -322,7 +320,7 @@ async fn asked(storage: &Storage, index: &RecordIndex, question: FindQuestion, o
         words,
         kinds: question.kinds.iter().map(kind).collect(),
         who: question.who.iter().map(by).collect(),
-        sessions,
+        among,
         from: question.from,
         before: question.before,
         order: match question.order {

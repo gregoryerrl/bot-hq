@@ -119,7 +119,7 @@ fn question(typed: &str) -> Question {
         words: Words::parse(typed).unwrap(),
         kinds: Vec::new(),
         who: Vec::new(),
-        sessions: None,
+        among: None,
         from: None,
         before: None,
         order: Order::Best,
@@ -342,7 +342,7 @@ async fn a_file_of_the_library_is_found_and_followed() {
     let found = hits(&f, &index, "zebra").await;
     assert_eq!(found.len(), 1);
     let place = Place::Library { project: "alpha".into(), path: "notes/keys.md".into(), part: 0, parts: 1, heading: Some("Keys".into()) };
-    assert_eq!((&found[0].place, found[0].session.as_str(), found[0].who), (&place, "library:alpha", Who::Agent));
+    assert_eq!((&found[0].place, found[0].session.as_str(), found[0].who), (&place, "alpha", Who::Agent));
     assert_eq!((Kind::of(found[0].row), found[0].at), (Kind::Library, 1_798_160_523_457));
     for (typed, marks) in [("deep", 1), ("keys.md", 0)] {
         let by = hits(&f, &index, typed).await;
@@ -358,8 +358,9 @@ async fn a_file_of_the_library_is_found_and_followed() {
     };
     assert_eq!(ask(&index, &with(|q| q.kinds = vec![Kind::Library])).await.len(), 1);
     assert!(ask(&index, &with(|q| q.kinds = vec![Kind::Message, Kind::Document, Kind::Card])).await.is_empty());
-    assert_eq!(ask(&index, &with(|q| q.sessions = Some(vec![library_of("alpha")]))).await.len(), 1);
-    assert!(ask(&index, &with(|q| q.sessions = Some(vec!["s1".into(), library_of("beta")]))).await.is_empty());
+    let library = |project: &str| Some(Among { sessions: vec!["s1".into()], library: Some(project.into()) });
+    assert_eq!(ask(&index, &Question { among: library("alpha"), ..question("zebra") }).await, [found[0].row]);
+    assert!(ask(&index, &Question { among: library("beta"), ..question("zebra") }).await.is_empty());
     assert_eq!(ask(&index, &with(|q| q.order = Order::Newest)).await, [found[0].row]);
 
     // Written anew, as long as before: not shown before the next sweep, and then under another
@@ -375,6 +376,28 @@ async fn a_file_of_the_library_is_found_and_followed() {
     all(&mut indexer).await;
     assert!(ask(&index, &question("zebra")).await.is_empty());
     assert_eq!(hits(&f, &index, "lion").await.len(), 1);
+}
+
+/// A session that is named like a project is not taken for its Library, nor the
+/// Library for it, whatever the name.
+#[tokio::test]
+async fn a_session_named_like_a_project_is_not_its_library() {
+    let f = fixture().await;
+    for name in ["alpha", "library:alpha"] {
+        f.db.create_session(name, "a namesake", None).await.unwrap();
+        let said = f.row(name, "participant", "text", "zebra said").await;
+        f.file(2, name, "a.md", &[("A", "zebra written")]).await;
+        let (index, _) = f.indexed().await;
+        let among = |sessions: &[&str], library: Option<&str>| Question {
+            among: Some(Among { sessions: sessions.iter().map(|s| s.to_string()).collect(), library: library.map(Into::into) }),
+            ..question("zebra")
+        };
+        assert_eq!(ask(&index, &among(&[name], None)).await, [said], "{name}");
+        let files = ask(&index, &among(&[], Some(name))).await;
+        assert_eq!(files.iter().map(|r| Kind::of(*r)).collect::<Vec<_>>(), [Kind::Library], "{name}");
+        assert_eq!(ask(&index, &among(&[name], Some(name))).await.len(), 2);
+        assert!(ask(&index, &among(&[], None)).await.is_empty());
+    }
 }
 
 /// What stands in a file of the Library is masked, a value that its index holds
@@ -707,11 +730,11 @@ async fn the_filters_and_both_orders() {
 
     let mut q = question("zebra");
     assert_eq!(ask(&index, &q).await.len(), 132);
-    q.sessions = Some(vec!["s2".into()]);
+    q.among = Some(Among { sessions: vec!["s2".into()], library: None });
     assert_eq!(ask(&index, &q).await.len(), 65);
-    q.sessions = Some(Vec::new());
+    q.among = Some(Among::default());
     assert!(ask(&index, &q).await.is_empty(), "no session is none, not all");
-    q.sessions = None;
+    q.among = None;
     q.kinds = vec![Kind::Message, Kind::Card];
     assert_eq!(ask(&index, &q).await.len(), 131);
     q.kinds = vec![Kind::Document];
