@@ -348,9 +348,13 @@ async fn handle_request(
     ))
 }
 
+/// The end of a push card's question when a late Approve runs nothing.
+pub(crate) const NO_LATE_PUSH: &str = "\n\nAnswer while the push waits: if it has ended by then, Approve pushes nothing. \
+    bot-hq cannot run it again on its own, because it cannot tell that the push was the whole command, or cannot rebuild it.";
+
 /// Handle `POST /hooks/pre-push` from the git pre-push hook subprocess. Body:
 /// `{ "session_id", "agent", "branch"?, "remote"?, "updates"?: [PushRef],
-/// "nonce"? }`. Surfaces a `request_approval` (kind=push_gate) prompt and
+/// "nonce"?, "whole_line"?: bool }`. Surfaces a `request_approval` (kind=push_gate) prompt and
 /// blocks until the user picks, then replies `{ "approved": <bool> }`. The
 /// hook maps `approved` → exit 0 (push proceeds) / not-approved → exit 1
 /// (blocked). Reuses the same `PendingChoice` → `resolve_choice` → `PushGate`
@@ -362,7 +366,9 @@ async fn handle_request(
 /// `git push`); the rebuilt, sha-pinned command rides the tray row and runs
 /// through `maybe_run_gated` only when the hook's waiter is gone. A re-run the
 /// app started presents `nonce` and gets redeem-or-refuse at once, never a
-/// prompt.
+/// prompt. Feedback #166: it is rebuilt only when `whole_line` says that the
+/// push was the whole command line; otherwise the card says that a late
+/// Approve pushes nothing.
 async fn handle_pre_push(body: Incoming, bridge: Arc<SignalingBridge>) -> Response<Full<Bytes>> {
     let bytes = match body.collect().await {
         Ok(c) => c.to_bytes(),
@@ -466,10 +472,18 @@ pub(crate) async fn pre_push_reply_for(
     // The command the app runs if this hook dies before the answer —
     // sha-pinned to what git reported, over the remote name. None when the
     // push cannot be rebuilt faithfully (an old hook body forwards no remote;
-    // a delete) — then a late approve simply runs nothing, as before.
+    // a delete), or when it was not known to be the whole command line
+    // (feedback #166: what followed it on the line would be left undone) —
+    // then a late approve runs nothing, and the card says so.
+    let whole_line = v.get("whole_line").and_then(|w| w.as_bool()) == Some(true);
     let command = match &still_valid {
         Some(_) => None,
-        None => remote.and_then(|r| crate::policy::push_rerun_command(r, &updates)),
+        None => remote.filter(|_| whole_line).and_then(|r| crate::policy::push_rerun_command(r, &updates)),
+    };
+    let question = if still_valid.is_none() && command.is_none() {
+        format!("{question}{NO_LATE_PUSH}")
+    } else {
+        question
     };
     let ctx = ApprovalContext {
         kind: ViolationKind::PushGate,
@@ -1035,7 +1049,8 @@ mod tests {
         // The first-time path (no nonce) parks the prompt with the rebuilt
         // command on the durable row — sha-pinned over the remote name.
         let call = tokio::spawn(post(json!({
-            "session_id": "s1", "agent": "hands", "branch": "x", "remote": "origin", "updates": updates
+            "session_id": "s1", "agent": "hands", "branch": "x", "remote": "origin", "updates": updates,
+            "whole_line": true
         })));
         let cid = loop {
             match sub.recv().await.unwrap() {
@@ -1045,8 +1060,30 @@ mod tests {
         };
         let row = storage.get_tray_entry(&cid).await.unwrap().unwrap();
         assert_eq!(row.command_text.as_deref(), Some("git push origin 1111aaaa:refs/heads/x"));
+        assert_eq!(row.prompt, "Allow `git push` to `x` in this session's repo?");
         bridge.resolve_choice(&cid, "Reject".into()).await.unwrap();
         assert_eq!(call.await.unwrap()["approved"], json!(false));
+
+        // Feedback #166: a push that was part of a longer line, and one from a
+        // hook that does not say, carry nothing to run, and the card says so.
+        for whole_line in [json!(false), json!(null)] {
+            let call = tokio::spawn(post(json!({
+                "session_id": "s1", "agent": "hands", "branch": "x", "remote": "origin", "updates": updates,
+                "whole_line": whole_line
+            })));
+            let cid = loop {
+                match sub.recv().await.unwrap() {
+                    SignalingEvent::PendingChoice(p) => break p.choice_id,
+                    _ => continue,
+                }
+            };
+            let row = storage.get_tray_entry(&cid).await.unwrap().unwrap();
+            assert_eq!(row.command_text, None);
+            assert!(row.prompt.starts_with("Allow `git push` to `x`") && row.prompt.contains("Approve pushes nothing"), "{}", row.prompt);
+            assert_eq!(crate::storage::review_state(&row), crate::storage::ReviewState::NotApplicable);
+            bridge.resolve_choice(&cid, "Approve".into()).await.unwrap();
+            assert_eq!(call.await.unwrap()["approved"], json!(true), "the hook that waits still pushes");
+        }
     }
 
     #[tokio::test]

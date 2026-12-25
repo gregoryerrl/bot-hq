@@ -784,6 +784,35 @@ pub fn push_rerun_refspecs(command: &str) -> Option<Vec<String>> {
     Some(refspecs)
 }
 
+/// Whether `command` is one `git push` and nothing else, a leading
+/// `cd <folder> &&` and a trailing `2>&1` aside (feedback #166). Only then may
+/// a late approve re-run the push: of `git push … && gh pr create …` it would
+/// run the first half and leave the rest undone. Read narrowly: a line with
+/// any other shell syntax, a wrapper before `git`, or a push that sends nothing
+/// (`--dry-run`) is `false`, which only means that nothing is re-run.
+pub fn push_is_whole_line(command: &str) -> bool {
+    let line = command.trim();
+    let line = line.strip_suffix("2>&1").map_or(line, str::trim_end);
+    let (folder, push) = match line.strip_prefix("cd ").and_then(|rest| rest.split_once("&&")) {
+        Some((folder, push)) => (folder, push.trim_start()),
+        None => ("", line),
+    };
+    let plain = |s: &str| !s.contains(['|', '>', '<', '&', ';', '$', '`', '(', ')', '\\', '#', '\n']);
+    if !plain(folder) || !plain(push) {
+        return false;
+    }
+    let mut words = push.split_whitespace();
+    if words.next() != Some("git") {
+        return false;
+    }
+    let mut next = words.next();
+    if next == Some("-C") {
+        words.next();
+        next = words.next();
+    }
+    next == Some("push") && !words.any(|w| matches!(w, "--dry-run" | "-n"))
+}
+
 fn load_one(path: &Path) -> Result<Option<Policy>> {
     let body = match std::fs::read_to_string(path) {
         Ok(s) => s,
@@ -1447,6 +1476,41 @@ mod tests {
         let block = p.render_system_prompt_block();
         assert!(block.contains("Force-push"));
         assert!(block.contains("BLOCKED"));
+    }
+
+    /// Feedback #166: only a push that is the whole line may be run again.
+    #[test]
+    fn a_push_is_the_whole_line_only_when_nothing_else_is_on_it() {
+        for command in [
+            "git push",
+            "  git push -u origin feature/x 2>&1 ",
+            "git -C /srv/app push origin main",
+            "cd /srv/app && git push origin main",
+            "cd '/srv/my app' &&\n git push",
+        ] {
+            assert!(push_is_whole_line(command), "{command}");
+        }
+        for command in [
+            "git push origin x && gh pr create --fill",
+            "git push origin x; echo done",
+            "git push origin x\necho done",
+            "git push origin x | tail -3",
+            "git push origin x &",
+            "git commit -m x && git push",
+            "cd /srv/app; git push",
+            "cd /srv/app && git fetch && git push",
+            "cd $(cat where) && git push",
+            "git push origin \"$BRANCH\"",
+            "git push --dry-run origin x",
+            "git push -n origin x",
+            "GIT_TRACE=1 git push",
+            "./release.sh",
+            "echo git push",
+            "git stash push",
+            "",
+        ] {
+            assert!(!push_is_whole_line(command), "{command}");
+        }
     }
 
     #[test]

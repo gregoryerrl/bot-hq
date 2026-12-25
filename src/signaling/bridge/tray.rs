@@ -567,10 +567,13 @@ impl SignalingBridge {
         // the raw re-ask — a raw compare would never match a question that
         // carries a secret, and the G2 duplicates would come back (EYES E2).
         let prompt = crate::policy::secret_scan::redact(prompt);
+        // A push asked for again is the same question whether or not a late
+        // Approve would run it (#166): only that sentence can differ.
+        let asked = |p: &str| p.strip_suffix(crate::signaling::server::NO_LATE_PUSH).unwrap_or(p).to_string();
         let latest = rows.into_iter().rev().find(|q| {
             q.agent == agent
                 && q.status == "pending"
-                && crate::policy::secret_scan::redact(&q.prompt) == prompt
+                && asked(&crate::policy::secret_scan::redact(&q.prompt)) == asked(&prompt)
         })?;
         // Retired in the new row's own fenced write, and in memory — its
         // oneshot, its ring latch, the UI's state — only once that write
@@ -1765,6 +1768,16 @@ impl SignalingBridge {
                 .maybe_run_gated(&session_id, choice_id, command_text, &picked, &mut run, false)
                 .await.into_ran();
             body.push_str(&redact(&run));
+        }
+        if flipped
+            && command_text.is_none()
+            && question.ends_with(crate::signaling::server::NO_LATE_PUSH)
+            && matches!(gate_verdict(&picked), crate::policy::ViolationOutcome::Approved)
+        {
+            body.push_str(
+                "\n\nNothing was pushed: the push had ended before this answer. Run the command again \
+                 from the push on; it is asked for again.",
+            );
         }
         // The phase is read HERE, not in `CoreAppState::resolve_choice` where it
         // used to be. The envelope is part of the row, so it has to be known
@@ -4649,6 +4662,47 @@ mod tests {
                 assert_eq!(body, "NOT RUN: bot-hq had refused this gate's run already (why).");
             }
         }
+    }
+
+    /// Feedback #166: a push that was part of a longer line is not run again by
+    /// a late Approve, the answer says so, and the push asked for again
+    /// replaces its card whichever of the two the first one was.
+    #[tokio::test]
+    async fn a_late_approve_of_a_push_inside_a_longer_line_runs_nothing_and_says_so() {
+        let bridge = SignalingBridge::new();
+        let storage = crate::storage::Storage::memory().await.unwrap();
+        bridge.set_storage(storage.clone()).await;
+        storage.create_session("s1", "t", None).await.unwrap();
+        let plain = "Allow `git push` to `x` in this session's repo?".to_string();
+        let told = format!("{plain}{}", crate::signaling::server::NO_LATE_PUSH);
+        // The parked shape has no waiter: the hook has gone.
+        let park = |question: String, command: Option<&str>| {
+            let bridge = Arc::clone(&bridge);
+            let ctx = super::super::ApprovalContext {
+                kind: crate::policy::ViolationKind::PushGate,
+                action: crate::policy::push_gate_action(Some("x")),
+                detail: Some("x".into()),
+                command: command.map(str::to_string),
+            };
+            async move {
+                let ack = bridge
+                    .request_approval_inner("s1".into(), "hands".into(), question, vec!["Approve".into(), "Reject".into()], ctx, false, true)
+                    .await
+                    .unwrap();
+                let v: serde_json::Value = serde_json::from_str(&ack).unwrap();
+                v["choice_id"].as_str().unwrap().to_string()
+            }
+        };
+        let first = park(plain, Some("git push origin 1111aaaa:refs/heads/x")).await;
+        let second = park(told, None).await;
+        let first = storage.get_tray_entry(&first).await.unwrap().unwrap();
+        assert_eq!(first.status, "superseded", "one push, one card");
+        let outcome = bridge.resolve_choice(&second, "Approve".into()).await.unwrap();
+        let ResolveOutcome::DeliveredOutOfBand { body, .. } = &outcome else {
+            panic!("nobody waits for this answer: {outcome:?}");
+        };
+        assert!(body.contains("Nothing was pushed") && !body.contains("Late approval"), "{body}");
+        assert_eq!(storage.get_tray_entry(&second).await.unwrap().unwrap().run_started_at, None);
     }
 
     /// A stand-in ring for the bridge's temporary-halt tests: forwards every

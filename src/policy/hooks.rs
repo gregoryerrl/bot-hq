@@ -64,6 +64,53 @@ fn hook_push_nonce() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Whether the command line that bot-hq itself runs is one `git push` and
+/// nothing else, as the app says it to its child (`execute_gated_with`,
+/// feedback #166). `None` on a line bot-hq did not start.
+fn hook_host_line() -> Option<bool> {
+    std::env::var(HOST_LINE_ENV).ok().map(|v| v.trim() == "1")
+}
+
+/// The variable [`hook_host_line`] reads.
+pub(crate) const HOST_LINE_ENV: &str = "BOT_HQ_LINE_IS_ONE_PUSH";
+
+/// How long a noted push line stays good: git asks its hook seconds after the
+/// line starts, so an older note belongs to a push that never got that far.
+const PUSH_LINE_GOOD_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn push_line_note(data_dir: &Path, session_id: &str, agent: &str) -> PathBuf {
+    let plain = |s: &str| -> String {
+        s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect()
+    };
+    data_dir.join(".local").join("push-lines").join(format!("{}.{}", plain(session_id), plain(agent)))
+}
+
+/// Note, before a participant's shell line runs, whether it is one `git push`
+/// and nothing else (feedback #166). The pre-push hook inside that push cannot
+/// see the line it is part of. Every other line removes the note, so the note
+/// speaks of the participant's last line or of none. Best effort: a note that
+/// cannot be written means that nothing is re-run.
+fn note_push_line(data_dir: &Path, session_id: &str, agent: &str, command: &str) {
+    let note = push_line_note(data_dir, session_id, agent);
+    if !crate::policy::push_is_whole_line(command) {
+        let _ = std::fs::remove_file(note);
+        return;
+    }
+    if let Some(folder) = note.parent() {
+        let _ = std::fs::create_dir_all(folder);
+    }
+    let _ = std::fs::write(note, "");
+}
+
+/// Take the note [`note_push_line`] left: true once per noted line.
+fn take_push_line(data_dir: &Path, session_id: &str, agent: &str) -> bool {
+    let note = push_line_note(data_dir, session_id, agent);
+    let fresh = std::fs::metadata(&note)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| at.elapsed().map_or(true, |age| age < PUSH_LINE_GOOD_FOR));
+    std::fs::remove_file(&note).is_ok() && fresh
+}
+
 /// CLI entrypoint. Dispatches `bot-hq policy-check <sub> ...`.
 /// Returns the desired process exit code.
 pub fn run_cli(args: &[String]) -> Result<i32> {
@@ -153,6 +200,7 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
     // (round 12); read once, beside the session id, and passed down — the
     // hook never reads the environment below this point.
     let push_nonce = hook_push_nonce();
+    let host_line = hook_host_line();
     match sub.as_str() {
         "commit-msg" => {
             let path = msg_file
@@ -175,7 +223,7 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
         "pre-push" => {
             let remote = positional.first().map(String::as_str);
             match hook_place(&data_dir) {
-                HookPlace::Lenient => run_pre_push(&data_dir, project.as_deref(), remote, push_nonce.as_deref(), sid),
+                HookPlace::Lenient => run_pre_push(&data_dir, project.as_deref(), remote, push_nonce.as_deref(), host_line, sid),
                 HookPlace::Strict(place) => Ok(strict_pre_push(
                     &place,
                     &data_dir,
@@ -1388,6 +1436,7 @@ fn run_pre_push(
     project: Option<&str>,
     remote: Option<&str>,
     push_nonce: Option<&str>,
+    host_line: Option<bool>,
     session_id: Option<&str>,
 ) -> Result<i32> {
     audit_at_hook(data_dir, project, "pre-push");
@@ -1550,16 +1599,28 @@ fn run_pre_push(
         });
     }
 
+    // Feedback #166: what a late approve may do. The app rebuilds the push on
+    // the same two facts: it is the whole line, and it can be rebuilt.
+    let whole_line = host_line.unwrap_or_else(|| take_push_line(data_dir, &session_id, &agent));
+    let reruns = whole_line
+        && remote
+            .and_then(|r| crate::policy::push_rerun_command(r, updates.get_or_init(read_push_updates)))
+            .is_some();
+
     // One non-alarming line so the agent doesn't mistake the wait for a block and
     // try to work around it. Silent until the user answers.
     eprintln!(
         "bot-hq pre-push: awaiting user approval for `git push`{} (session {session_id})… \
-         (if this process is killed before the answer, the approval still runs the push — \
-         check `gate_status`)",
+         (if this process is killed before the answer, {} — check `gate_status`)",
         branch
             .as_deref()
             .map(|b| format!(" to `{b}`"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        if reruns {
+            "the approval still runs the push"
+        } else {
+            "a later approval pushes nothing: bot-hq cannot tell that this push was the whole command"
+        }
     );
 
     match rt.block_on(decide_push(
@@ -1569,6 +1630,7 @@ fn run_pre_push(
         branch.as_deref(),
         remote,
         updates.get_or_init(read_push_updates),
+        whole_line,
     )) {
         PushDecision::Approved => Ok(0),
         PushDecision::Rejected(rejection) => {
@@ -1589,7 +1651,7 @@ fn run_pre_push(
             );
             eprintln!(
                 "{}",
-                blocked_banner("pre-push", &push_block_text(kind, &reason, data_dir))
+                blocked_banner("pre-push", &push_block_text(kind, &reason, data_dir, reruns))
             );
             Ok(1)
         }
@@ -1601,8 +1663,9 @@ fn run_pre_push(
 /// the commonest real one was a 30-minute approval timeout whose card was
 /// still live in the user's tray, so the agent re-issued the push through
 /// another path and the late Approve ran it a second time. Each class says
-/// what the hook actually tried.
-fn push_block_text(kind: BlockKind, reason: &str, data_dir: &Path) -> String {
+/// what the hook actually tried. `reruns`: a late Approve runs this push itself
+/// (feedback #166: only when it was the whole line).
+fn push_block_text(kind: BlockKind, reason: &str, data_dir: &Path, reruns: bool) -> String {
     let addr_file = data_dir.join(".local").join("signaling-addr");
     let addr = crate::paths::read_signaling_addr(data_dir);
     let tried = format!(
@@ -1611,6 +1674,12 @@ fn push_block_text(kind: BlockKind, reason: &str, data_dir: &Path) -> String {
         addr.as_deref().unwrap_or("missing")
     );
     let advice = match kind {
+        BlockKind::Timeout if !reruns => "Nobody answered the push card within the hook's wait. The card is \
+             STILL in the user's tray, but a later Approve pushes nothing: bot-hq cannot tell that \
+             this push was the whole command, so it does not run it again. Do NOT re-issue the push \
+             by another route: wait for the user's answer, then run the command again from the push \
+             on, and the push is asked for again."
+            .to_string(),
         BlockKind::Timeout => "Nobody answered the push card within the hook's wait. The card is \
              STILL in the user's tray: a later Approve runs this exact push itself (pinned by \
              sha). Do NOT re-issue the push by another route — wait for the user, then confirm \
@@ -1707,8 +1776,9 @@ async fn decide_push(
     branch: Option<&str>,
     remote: Option<&str>,
     updates: &[PushUpdate],
+    whole_line: bool,
 ) -> PushDecision {
-    let body = pre_push_request_body(session_id, agent, branch, remote, updates, None);
+    let body = pre_push_request_body(session_id, agent, branch, remote, updates, None, whole_line);
     post_pre_push(data_dir, body, std::time::Duration::from_secs(1800)).await
 }
 
@@ -1722,14 +1792,16 @@ async fn redeem_push_nonce(
     nonce: &str,
     updates: &[PushUpdate],
 ) -> PushDecision {
-    let body = pre_push_request_body(session_id, agent, None, None, updates, Some(nonce));
+    let body = pre_push_request_body(session_id, agent, None, None, updates, Some(nonce), true);
     post_pre_push(data_dir, body, std::time::Duration::from_secs(30)).await
 }
 
 /// The JSON the hook POSTs to `/hooks/pre-push`: the session + agent + prompt
 /// label as before, plus (round 12) the remote name and the ref updates the
 /// app needs to rebuild the push for a late approve, and — on a re-run — the
-/// nonce it redeems. Pure, so the shape is unit-testable.
+/// nonce it redeems. `whole_line` says that the push is the whole command line
+/// (feedback #166): without it the app rebuilds nothing. Pure, so the shape is
+/// unit-testable.
 fn pre_push_request_body(
     session_id: &str,
     agent: &str,
@@ -1737,8 +1809,10 @@ fn pre_push_request_body(
     remote: Option<&str>,
     updates: &[PushUpdate],
     nonce: Option<&str>,
+    whole_line: bool,
 ) -> String {
     serde_json::json!({
+        "whole_line": whole_line,
         "session_id": session_id,
         "agent": agent,
         "branch": branch,
@@ -1869,6 +1943,9 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
     let Some(command) = parse_pretool_bash_command(&buf) else {
         return Ok(0); // not a Bash tool call (or empty command) → allow
     };
+    if let Some(session) = session_id {
+        note_push_line(data_dir, session, &hook_agent(), &command);
+    }
     // The zsh `$var:x` trap (feedback #96) comes FIRST — before the keyword
     // match and above all before the auto-park below, so a trapped command is
     // never parked for the user's approval and then run mangled.
@@ -2074,6 +2151,7 @@ fn run_codex_gate_phased(
     let mut needs_automatic_review = false;
     let (keywords, listed, parked) = match (posture, payload.command.as_deref()) {
         (CodexPosture::EditFiles, Some(command)) => {
+            note_push_line(data_dir, session_id, agent, command);
             let keywords = crate::policy::tool_gate::resolve_keywords(data_dir, sid);
             let listed = Policy::resolve(data_dir, project, sid)
                 .ok()
@@ -4301,7 +4379,7 @@ mod tests {
     fn run_pre_push_exits_zero_when_mode_auto() {
         let data = tempdir().unwrap();
         // No policy file → default policy → mode=auto → exit 0
-        let code = run_pre_push(data.path(), Some("nope"), None, None, None).unwrap();
+        let code = run_pre_push(data.path(), Some("nope"), None, None, None, None).unwrap();
         assert_eq!(code, 0);
     }
 
@@ -4317,7 +4395,7 @@ mod tests {
         // No session context (passed explicitly — the test process itself DOES
         // carry a real BOT_HQ_SESSION_ID whenever an agent runs the suite) →
         // blocked with guidance (exit 1) before any HTTP call.
-        let code = run_pre_push(data.path(), Some("foo"), None, None, None).unwrap();
+        let code = run_pre_push(data.path(), Some("foo"), None, None, None, None).unwrap();
         assert_eq!(code, 1);
     }
 
@@ -4349,7 +4427,7 @@ mod tests {
         let hooks = || {
             (
                 run_pre_commit(data.path(), Some("p"), repo.path(), Some("s1")).unwrap(),
-                run_pre_push(data.path(), Some("p"), None, None, Some("s1")).unwrap(),
+                run_pre_push(data.path(), Some("p"), None, None, None, Some("s1")).unwrap(),
             )
         };
         assert_eq!(hooks(), (0, 0), "no finding: both hooks let it through");
@@ -4390,7 +4468,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            run_pre_push(data.path(), Some("foo"), None, None, None).unwrap(),
+            run_pre_push(data.path(), Some("foo"), None, None, None, None).unwrap(),
             1,
             "an unreadable policy let the push through — `push_gate` and \
              `force_push` both silently stopped applying"
@@ -4403,15 +4481,42 @@ mod tests {
     #[test]
     fn a_blocked_push_gets_advice_for_its_actual_reason() {
         let data = tempdir().unwrap();
-        let timeout = push_block_text(BlockKind::Timeout, "approval timed out (no answer)", data.path());
+        let timeout = push_block_text(BlockKind::Timeout, "approval timed out (no answer)", data.path(), true);
         assert!(timeout.contains("STILL in the user's tray") && timeout.contains("Do NOT re-issue"));
         assert!(!timeout.contains("not running"), "a timeout is not an app outage: {timeout}");
-        let down = push_block_text(BlockKind::Unreachable, "bot-hq is not running (no signaling address)", data.path());
+        let partly = push_block_text(BlockKind::Timeout, "approval timed out (no answer)", data.path(), false);
+        assert!(partly.contains("a later Approve pushes nothing") && !partly.contains("runs this exact"), "{partly}");
+        let down = push_block_text(BlockKind::Unreachable, "bot-hq is not running (no signaling address)", data.path(), true);
         assert!(down.contains("needs the bot-hq app running") && down.contains("(missing)"));
-        let stale = push_block_text(BlockKind::Unauthorized, "bot-hq returned HTTP 401: stale hook", data.path());
+        let stale = push_block_text(BlockKind::Unauthorized, "bot-hq returned HTTP 401: stale hook", data.path(), true);
         assert!(stale.contains("different builds") && stale.contains("names which binary to rebuild"));
-        let odd = push_block_text(BlockKind::Other, "malformed bot-hq response: x", data.path());
+        let odd = push_block_text(BlockKind::Other, "malformed bot-hq response: x", data.path(), true);
         assert!(odd.contains("fail-closed") && odd.contains("signaling-addr"));
+    }
+
+    /// Feedback #166: the note is good for one push, belongs to the
+    /// participant's last line, and grows old.
+    #[test]
+    fn a_noted_push_line_is_taken_once_and_the_next_line_removes_it() {
+        let data = tempdir().unwrap();
+        let d = data.path();
+        assert!(!take_push_line(d, "s1", "hands"), "nothing noted");
+        note_push_line(d, "s1", "hands", "git push origin x");
+        assert!(!take_push_line(d, "s1", "eyes"), "another participant's line");
+        assert!(!take_push_line(d, "s2", "hands"), "another session's line");
+        assert!(take_push_line(d, "s1", "hands"));
+        assert!(!take_push_line(d, "s1", "hands"), "once");
+        // A longer line, or a script that pushes, removes the earlier note.
+        for next in ["git push origin x && echo done", "./release.sh"] {
+            note_push_line(d, "s1", "hands", "git push origin x");
+            note_push_line(d, "s1", "hands", next);
+            assert!(!take_push_line(d, "s1", "hands"), "{next}");
+        }
+        // An old note belongs to a push that never reached its hook.
+        note_push_line(d, "s1", "hands", "git push origin x");
+        let old = std::time::SystemTime::now() - PUSH_LINE_GOOD_FOR - std::time::Duration::from_secs(1);
+        std::fs::File::options().write(true).open(push_line_note(d, "s1", "hands")).unwrap().set_modified(old).unwrap();
+        assert!(!take_push_line(d, "s1", "hands"), "old");
     }
 
     #[tokio::test]
@@ -4419,7 +4524,7 @@ mod tests {
         // No signaling-addr file → the app isn't reachable → fail-closed Blocked,
         // with a reason naming the cause (no network call attempted).
         let data = tempdir().unwrap();
-        match decide_push(data.path(), "s1", "hands", Some("main"), Some("origin"), &[]).await {
+        match decide_push(data.path(), "s1", "hands", Some("main"), Some("origin"), &[], true).await {
             PushDecision::Blocked(kind, reason) => {
                 assert_eq!(kind, BlockKind::Unreachable);
                 assert!(reason.contains("not running"), "reason: {reason}");
@@ -4581,7 +4686,7 @@ mod tests {
             remote_ref: "refs/heads/x".into(),
             remote_oid: "0000000000000000000000000000000000000000".into(),
         };
-        let body = pre_push_request_body("s1", "hands", Some("x"), Some("origin"), std::slice::from_ref(&u), None);
+        let body = pre_push_request_body("s1", "hands", Some("x"), Some("origin"), std::slice::from_ref(&u), None, false);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["session_id"], "s1");
         assert_eq!(v["agent"], "hands");
@@ -4590,10 +4695,11 @@ mod tests {
         assert_eq!(v["updates"][0]["local_oid"], "1111aaaa");
         assert_eq!(v["updates"][0]["remote_ref"], "refs/heads/x");
         assert!(v["nonce"].is_null(), "a first-time push presents no nonce");
+        assert_eq!(v["whole_line"], false);
         // The round trip the app makes: the same struct parses back.
         let back: Vec<PushUpdate> = serde_json::from_value(v["updates"].clone()).unwrap();
         assert_eq!(back, vec![u.clone()]);
-        let body = pre_push_request_body("s1", "hands", None, None, &[u], Some("n0nce"));
+        let body = pre_push_request_body("s1", "hands", None, None, &[u], Some("n0nce"), true);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["nonce"], "n0nce");
         assert!(v["remote"].is_null() && v["branch"].is_null());

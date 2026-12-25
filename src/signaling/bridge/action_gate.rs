@@ -1776,6 +1776,10 @@ impl SignalingBridge {
         // inside a gated `git commit` / `git push` read `BOT_HQ_SESSION_ID`.
         let session = tool_gate::session_envs(session_id);
         let mut envs: Vec<(&str, &str)> = session.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        // A push inside this command asks through its hook, which cannot see
+        // the line it is part of (feedback #166).
+        let one_push = if crate::policy::push_is_whole_line(command) { "1" } else { "0" };
+        envs.push((crate::policy::hooks::HOST_LINE_ENV, one_push));
         envs.extend_from_slice(extra_envs);
         // The values known before the run as well as after it: a command can
         // print a value and then change or remove the file that held it.
@@ -8850,14 +8854,14 @@ mod tests {
         let out = bridge
             .execute_gated_with(
                 "s-env",
-                "printf 'sid=%s extra=%s' \"$BOT_HQ_SESSION_ID\" \"$EXTRA_ENV\"",
+                "printf 'sid=%s extra=%s one_push=%s' \"$BOT_HQ_SESSION_ID\" \"$EXTRA_ENV\" \"$BOT_HQ_LINE_IS_ONE_PUSH\"",
                 std::time::Duration::from_secs(5),
                 &[("EXTRA_ENV", "ride-along")],
             )
             .await
             .unwrap()
             .text;
-        assert!(out.contains("sid=s-env extra=ride-along"), "{out}");
+        assert!(out.contains("sid=s-env extra=ride-along one_push=0"), "{out}");
     }
 
     /// Batch 0 (rc3→1.0.0, dissect items 3/12): the approve path hands the
