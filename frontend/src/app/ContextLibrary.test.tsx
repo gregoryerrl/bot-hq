@@ -1,0 +1,116 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { ContextLibrary } from "./ContextLibrary";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+
+const entry = (id: number, project_id: string, file_path: string) => ({
+  id, project_id, file_path, description: "", tags: null, created_at: "", updated_at: "",
+});
+let calls: [string, unknown][];
+
+beforeEach(() => {
+  localStorage.clear();
+  calls = [];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    calls.push([command, args]);
+    if (command === "cl_index_search") {
+      const all = [entry(1, "alpha", "notes.md"), entry(2, "alpha", "ui/a & b.md"), entry(3, "beta", "notes.md")];
+      const { query } = args as { query: string | null };
+      return query ? all.filter((e) => e.file_path.includes(query)) : all;
+    }
+    if (command === "cl_read_file") {
+      const { project, filePath } = args as { project: string; filePath: string };
+      const content = `the text of ${project} ${filePath}`;
+      return { project, file_path: filePath, content, size_bytes: content.length, truncated: false, binary: false };
+    }
+    return [];
+  });
+});
+
+function draw(at: string) {
+  const router = createMemoryRouter([{ path: "/cl", element: <ContextLibrary /> }], { initialEntries: [at] });
+  const drawn = render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+  return { ...drawn, router };
+}
+const address = (project: string, file: string) => `/cl?${new URLSearchParams({ project, file })}`;
+const text = () => screen.findByLabelText<HTMLTextAreaElement>("File content editor");
+const read = () => calls.filter(([command]) => command === "cl_read_file");
+const asked = () => [...new Set(calls.map(([command]) => command))].sort();
+
+describe("the Library's page", () => {
+  it("is without an address as it was: no file opened, no line, the subtab he left", async () => {
+    const first = draw("/cl");
+    await waitFor(() => expect(calls.some(([c]) => c === "cl_folder_search")).toBe(true));
+    await screen.findAllByText("alpha");
+    expect(asked()).toEqual(["cl_folder_search", "cl_index_search", "list_projects"]);
+    expect(calls.filter(([c]) => c === "cl_index_search")).toEqual([["cl_index_search", { project: null, query: null }]]);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByLabelText("File content editor")).toBeNull();
+    first.unmount();
+
+    localStorage.setItem("bot-hq.cl.subtab", "manager");
+    draw("/cl");
+    expect(screen.getByRole("tab", { name: "Context Manager" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("half an address is none", async () => {
+    draw("/cl?file=notes.md");
+    await screen.findAllByText("alpha");
+    expect([read(), screen.queryByRole("status")]).toEqual([[], null]);
+  });
+
+  it("opens the file its address names, by the page's own reads", async () => {
+    localStorage.setItem("bot-hq.cl.subtab", "manager");
+    draw(address("alpha", "ui/a & b.md"));
+    expect(await text()).toHaveValue("the text of alpha ui/a & b.md");
+    expect(screen.getByRole("tab", { name: "Library Tree" })).toHaveAttribute("aria-selected", "true");
+    expect(read()).toEqual([["cl_read_file", { project: "alpha", filePath: "ui/a & b.md" }]]);
+    expect(calls.filter(([c]) => c === "cl_index_search")).toHaveLength(1);
+    // What he last chose here is still what the page remembers.
+    expect(localStorage.getItem("bot-hq.cl.subtab")).toBe("manager");
+  });
+
+  it("leaves a tab closed, keeps what he typed, and opens the file again when it is asked for again", async () => {
+    const { router } = draw(address("alpha", "notes.md"));
+    fireEvent.change(await text(), { target: { value: "his draft" } });
+    // A search in the tree hides the other file from the page's list.
+    fireEvent.change(screen.getByPlaceholderText(/search/i), { target: { value: "ui/" } });
+    await waitFor(() => expect(calls).toContainEqual(["cl_index_search", { project: null, query: "ui/" }]));
+    await router.navigate(address("beta", "notes.md"));
+    await waitFor(() => expect(screen.getAllByLabelText("File content editor")).toHaveLength(2));
+    await router.navigate(address("alpha", "notes.md"));
+    expect(screen.getAllByLabelText("File content editor").map((e) => (e as HTMLTextAreaElement).value)).toEqual([
+      "his draft",
+      "the text of beta notes.md",
+    ]);
+    fireEvent.click(screen.getAllByRole("button", { name: /Close notes\.md/ })[1]!);
+    await waitFor(() => expect(screen.getAllByLabelText("File content editor")).toHaveLength(1));
+    await router.navigate(address("beta", "notes.md"));
+    await waitFor(() => expect(screen.getAllByLabelText("File content editor")).toHaveLength(2));
+  });
+
+  it("says so when there is no such file, and is the page as before", async () => {
+    draw(address("alpha", "../secret.md"));
+    expect(await screen.findByRole("status")).toHaveTextContent("There is no file ../secret.md of alpha in the Library.");
+    expect(screen.getAllByText("alpha").length).toBeGreaterThan(0);
+    expect(read()).toEqual([]);
+  });
+
+  it("says so when the list of files cannot be read", async () => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "cl_index_search") throw { kind: "DbError", message: "no list" };
+      return [];
+    });
+    draw(address("alpha", "notes.md"));
+    expect(await screen.findByRole("status")).toHaveTextContent("The file notes.md of alpha could not be looked up: no list");
+  });
+});

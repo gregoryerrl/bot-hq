@@ -9,7 +9,7 @@ import { byHand } from "./byHand";
 import { cardId, countWords, KINDS, LIBRARY_ROOT, momentPath, recordPath, sessionTitle, stateWords, WHOSE, type Filters } from "./findModel";
 import { FindReader, Marked, SourceLine } from "./FindReader";
 import "./find.css";
-import { HOSTED_BASE, relayCardPath, relayDocPath } from "./shellSetting";
+import { HOSTED_BASE, libraryFilePath, relayCardPath, relayDocPath } from "./shellSetting";
 import { useFind } from "./useFind";
 
 const SEARCHED =
@@ -33,8 +33,8 @@ export function Find({ open, onClose }: { open: boolean; onClose: () => void }) 
 }
 
 /** Where the source of a hit opens, and the state that goes with it. */
-async function placeOf({ row, session, at, place }: FindSource): Promise<[path: string, state?: unknown]> {
-  // The Library's page has no address for one file.
+async function placeOf({ row, session, project, at, place }: FindSource): Promise<[path: string, state?: unknown]> {
+  if (place.kind === "library") return [libraryFilePath(project ?? LIBRARY_ROOT, place.path)];
   if (!session) return [`${HOSTED_BASE}/cl`];
   if (place.kind === "message") return [recordPath(session.id, row)];
   if (place.kind === "document") {
@@ -288,7 +288,7 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
             </span>
           )}
           <button type="button" className="rl-solid" disabled={!hit || asking !== "answered"} onClick={() => void openSource()}>
-            {hit?.source.place.kind === "library" ? "Open the Library →" : "Open source →"}
+            Open source →
           </button>
         </footer>
       </div>

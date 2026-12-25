@@ -384,8 +384,8 @@ describe("the list and the reader", () => {
     fireEvent.click(listed()[1]!);
     expect(await screen.findByText("# zebra: 1", { selector: ".rl-findtext" })).toBeInTheDocument();
     expect(screen.getByText("In the Context Library, for every project.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Open the Library →" }));
-    await waitFor(() => expect(where()).toBe("/relay/classic/cl"));
+    fireEvent.click(screen.getByRole("button", { name: "Open source →" }));
+    await waitFor(() => expect(where()).toBe("/relay/classic/cl?project=_globals&file=general-policy.yaml"));
   });
 
   it("says so when the source has changed, and when a match is not drawn", async () => {

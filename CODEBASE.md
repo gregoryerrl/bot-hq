@@ -912,7 +912,7 @@ ContextManager (measurement + rescan) and the session-side FileViewerDialog.
 
 | path | role | size |
 |---|---|---|
-| `frontend/src/app/ContextLibrary.tsx` | container: query/tab/tree state, context menu, drag-resize sidebar (no dirty-tab awareness — audit L1) | L |
+| `frontend/src/app/ContextLibrary.tsx` | container: query/tab/tree state, the file an address names (`useAddressedFile`), context menu, drag-resize sidebar (no dirty-tab awareness — audit L1) | L |
 | `frontend/src/app/ContextLibrarySidebar.tsx` | `WorkspaceSidebar` tree (Projects/Global/System) | L |
 | `frontend/src/app/ContextLibraryEditor.tsx` | `EditorArea`/`TabStrip`/`EditorPane`/policy.yaml editor; only the active tab is mounted; dirty-vs-`cl:changed` sync | L |
 | `frontend/src/app/ContextLibraryFolderView.tsx` | folder tab: description editor + project register/rename/unbind/delete (with confirms) | M |

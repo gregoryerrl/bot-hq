@@ -3368,7 +3368,8 @@ from the disk: put together again (`parts::library`; empty lines and headings
 with nothing under them are lost there), then masked and cut as a document is,
 as one text, so that a value that stands in two sections is seen. A file belongs
 to its project and to no session: a filter for open, closed or one session
-leaves it out. A file is known by its time, its size and its row numbers in
+leaves it out. Its row names the project where another names its session, and the
+row's kind says which, so a session named like a project is not mixed up. A file is known by its time, its size and its row numbers in
 `cl_atoms`, and is compared when the documents are.
 
 **Whose words.** The user's: a message `session_user_words` records with
@@ -3426,9 +3427,11 @@ that answers, sends, pauses or closes. A decided card opens the same view at
 the time it was decided (`?when=<ms>`), because its row does not name a
 message; an open card opens at its station. A document opens on the live page,
 at the heading its part stands under, or about where the part is; the part
-travels in the navigation and not in the address. A file of the Library is read
-whole in Find itself; its button opens the Library's page, which has no address
-for one file.
+travels in the navigation and not in the address. A file of the Library is
+opened on the Library's page (`app/ContextLibrary.tsx`, the classic interface's
+too) by `?project=…&file=…`, which only selects a file of the page's own list; a
+file that is not in it is named in a line, and without the address the page is as
+before.
 
 ---
 

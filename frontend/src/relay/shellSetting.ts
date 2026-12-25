@@ -31,6 +31,8 @@ export async function setUiShell(shell: UiShell): Promise<void> {
 export const RELAY_BASE = "/relay";
 /** Where the classic pages are hosted, unchanged, inside the Relay frame. */
 export const HOSTED_BASE = "/relay/classic";
+/** The Library's page with one of its files open. */
+export const libraryFilePath = (project: string, file: string) => `${HOSTED_BASE}/cl?${new URLSearchParams({ project, file })}`;
 /** Relay's own page for one session (`SessionPage.tsx`). */
 export const relaySessionPath = (id: string) => `${RELAY_BASE}/sessions/${encodeURIComponent(id)}`;
 /** That page with one of the session's custom documents open. */

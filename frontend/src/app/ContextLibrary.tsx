@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useLocation, useSearchParams } from "react-router-dom";
 import { useTauriQuery, errorMessage } from "../hooks/useInvoke";
 import { useDragResize } from "../hooks/useDragResize";
 import type {
@@ -63,7 +64,15 @@ const SIDEBAR_MIN_PX = 180;
 const SIDEBAR_MAX_PX = 480;
 const SIDEBAR_DEFAULT_PX = 240;
 
-function LibraryTree() {
+/** A file the page's address names, and which visit named it: the same address
+ *  followed again opens the file again. */
+interface Addressed {
+  project: string;
+  filePath: string;
+  visit: string;
+}
+
+function LibraryTree({ addressed }: { addressed: Addressed | null }) {
   const [query, setQuery] = useState("");
   // 300ms debounce — input value updates instantly for keystroke feedback;
   // the Tauri call uses the settled value so we don't hammer the bridge.
@@ -449,6 +458,13 @@ function LibraryTree() {
       openTab({ kind: "file", project, filePath }),
     [openTab],
   );
+  // Once for each visit: a tab he closes stays closed.
+  const openedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!addressed || openedFor.current === addressed.visit) return;
+    openedFor.current = addressed.visit;
+    openFile(addressed.project, addressed.filePath);
+  }, [addressed, openFile]);
   const openFolder = useCallback(
     (project: string, folderPath: string) =>
       openTab({ kind: "folder", project, folderPath }),
@@ -659,8 +675,42 @@ type ClSubTab = "tree" | "manager";
 
 const SUBTAB_STORAGE_KEY = "bot-hq.cl.subtab";
 
+/**
+ * The file an address names (`?project=…&file=…`, from a hit of Relay's Find in
+ * record): `null` for the page as it is without one. It is looked up in the
+ * list the tree is drawn from, so it can only select what a click there opens.
+ */
+function useAddressedFile() {
+  const [params] = useSearchParams();
+  const { key: visit } = useLocation();
+  const project = params.get("project");
+  const filePath = params.get("file");
+  const named = project !== null && filePath !== null;
+  const index = useTauriQuery<ClIndexEntryView[]>(
+    "cl_index_search",
+    { project: null, query: null },
+    { enabled: named },
+  );
+  const there =
+    named &&
+    index.data?.some((e) => e.project_id === project && e.file_path === filePath);
+  const file = useMemo(
+    () => (there ? { project: project!, filePath: filePath!, visit } : null),
+    [there, project, filePath, visit],
+  );
+  const missing =
+    !named || there || index.isPending
+      ? null
+      : index.isError
+        ? `The file ${filePath} of ${project} could not be looked up: ${errorMessage(index.error)}`
+        : `There is no file ${filePath} of ${project} in the Library. It may have been moved, renamed or deleted.`;
+  return { visit: named ? visit : null, file, missing };
+}
+
 export function ContextLibrary() {
+  const addressed = useAddressedFile();
   const [tab, setTab] = useState<ClSubTab>(() => {
+    if (addressed.visit) return "tree";
     const saved = localStorage.getItem(SUBTAB_STORAGE_KEY);
     return saved === "manager" ? "manager" : "tree";
   });
@@ -676,6 +726,12 @@ export function ContextLibrary() {
       // Storage quota or disabled — silent no-op.
     }
   };
+  // The file is in the tree. What he last chose here stays what is remembered.
+  useEffect(() => {
+    if (!addressed.visit) return;
+    setTab("tree");
+    setVisited((v) => (v.has("tree") ? v : new Set(v).add("tree")));
+  }, [addressed.visit]);
 
   return (
     <div className="flex h-full flex-col bg-background">
@@ -699,13 +755,21 @@ export function ContextLibrary() {
           Context Manager
         </SubTabButton>
       </div>
+      {addressed.missing && (
+        <p
+          role="status"
+          className="shrink-0 break-words border-b border-outline-variant px-4 py-2 font-body-md text-body-md text-on-surface-variant"
+        >
+          {addressed.missing}
+        </p>
+      )}
       <div className="min-h-0 flex-1">
         <div
           id="cl-tab-tree"
           role="tabpanel"
           className={cn("h-full", tab !== "tree" && "hidden")}
         >
-          {visited.has("tree") && <LibraryTree />}
+          {visited.has("tree") && <LibraryTree addressed={addressed.file} />}
         </div>
         <div
           id="cl-tab-manager"
