@@ -325,7 +325,32 @@ impl SignalingBridge {
         Ok(actor)
     }
 
+    /// The whole facade; the accounts' addresses are masked in what it
+    /// answers, a refusal included ([`super::account_mask`]).
     pub(crate) async fn app_control(
+        &self,
+        source_session: &str,
+        source_slug: &str,
+        request: AppControlRequest,
+        proof: Option<&McpTokenProof>,
+    ) -> Result<Value> {
+        // Read first: a read that fails must not hide what a change did.
+        let storage = self.storage_handle().await.context("storage is unavailable")?;
+        let mask = super::account_mask::AccountMask::read(&storage).await?;
+        // Boxed: a request's futures stay out of this frame.
+        let mut result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
+        match &mut result {
+            Ok(reply) => mask.value(reply),
+            Err(error) => {
+                if let Some(masked) = mask.text(&format!("{error:#}")) {
+                    *error = anyhow::Error::msg(masked);
+                }
+            }
+        }
+        result
+    }
+
+    async fn app_control_unmasked(
         &self,
         source_session: &str,
         source_slug: &str,
@@ -662,7 +687,11 @@ impl SignalingBridge {
                 if brief {
                     return self.session_brief(storage, &session, runtime).await;
                 }
-                let participants = crate::tauri_cmd::sessions::participant_views(storage, &session_id).await?;
+                let mut participants = json!(crate::tauri_cmd::sessions::participant_views(storage, &session_id).await?);
+                for participant in participants.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+                    // The account's folder says which account it is.
+                    participant.remove("account_email_at_spawn");
+                }
                 let core = self.app_state.get().and_then(Weak::upgrade);
                 let controls = crate::tauri_cmd::participant_changes::controls_with_runtime(storage, &session_id, core.as_deref()).await?;
                 let halt = storage.session_halt(&session_id).await?;

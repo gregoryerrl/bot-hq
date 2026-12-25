@@ -1701,6 +1701,12 @@ the journal goes, and a reason longer than 16 KiB says there that it was cut
 {brief: true}` is the session's state, runtime, halt with its reason, `held_by`,
 phase and number of open cards, without the roster.
 
+**No account's address reaches a controller** (`signaling::bridge::account_mask`).
+Every address recorded for a participant is masked in each `app_control` reply,
+a refusal included, and in a watch's wake row, wherever the text came from; one
+cut by the end of a page or a line as well. `session` lists an account by its
+folder alone. Nothing else is masked, and the window shows what it showed.
+
 `send_session_message` / `session_message_status` (`signaling::bridge::peer_relay`)
 are the narrow sibling of the controller's `send`: attributed PEER text into
 another open session under the opt-in `message_sessions` grant (snapshot AND

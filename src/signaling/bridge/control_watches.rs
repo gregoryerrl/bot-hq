@@ -766,6 +766,14 @@ impl WatchEngine {
                 " only; app_control inbox shows them all and the marks to acknowledge them with"
             },
         );
+        // No account's address in it, whoever quoted one.
+        let text = match super::account_mask::AccountMask::read(storage).await {
+            Ok(mask) => mask.text(&text).unwrap_or(text),
+            Err(e) => {
+                tracing::warn!(?e, watch = watch.id, "watch wake notice could not be screened");
+                return None;
+            }
+        };
         // Notice and link in one transaction: a second attempt's notice rolls
         // back when the link already exists, so no orphan is ever posted.
         let id = match storage.post_wake_notice(&watch.session_id, watch.participant_id, &format!("watch:{}:{pending}", watch.id), &text).await {

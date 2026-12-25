@@ -1736,6 +1736,15 @@ impl Storage {
 
     // ---- the persisted IPAV phase (migration 0063) -----------------------
 
+    /// Every account address recorded for any participant, of closed sessions
+    /// too: what a controller's reads mask (`bridge::account_mask`).
+    pub async fn recorded_account_emails(&self) -> Result<Vec<String>> {
+        sqlx::query_scalar("SELECT DISTINCT account_email_at_spawn FROM session_participants WHERE account_email_at_spawn IS NOT NULL")
+            .fetch_all(&self.pool)
+            .await
+            .context("reading the recorded account addresses")
+    }
+
     /// The session's last transitioned-to phase, as `IpavPhase::tag()`, or `None`
     /// for a session that has never transitioned.
     ///

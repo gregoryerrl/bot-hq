@@ -267,6 +267,8 @@ impl SignalingBridge {
         if shown["text_bytes"].is_number() {
             shown["text"] = json!(clean_line(event.detail.as_deref().unwrap_or(""), DETAIL_BYTES));
         }
+        // Its ends are where an address may stand cut in two.
+        super::account_mask::AccountMask::read(storage).await?.value(&mut shown);
         let word = |field: &str| shown[field].as_str();
         let mut said = format!("{} in {}", event.kind, event.session_id);
         // On an answer `agent` is who asked.

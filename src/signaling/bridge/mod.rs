@@ -37,6 +37,7 @@ mod action_gate;
 mod direct_commands;
 pub(crate) mod application_control;
 pub(crate) mod application_admin;
+mod account_mask;
 mod card_note;
 pub(crate) mod control_claim;
 pub(crate) mod control_events;

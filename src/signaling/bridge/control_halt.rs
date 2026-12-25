@@ -260,4 +260,56 @@ mod tests {
         let full = control(&r, json!({"action": "session", "session_id": "t"})).await.unwrap();
         assert_eq!(full["participants"].as_array().unwrap().len(), 2);
     }
+
+    /// Whatever quotes a recorded address, no reply and no wake row has it.
+    #[tokio::test]
+    async fn no_reply_and_no_wake_row_carries_an_accounts_address() {
+        let r = rig().await;
+        let address = "first.last@example.com";
+        let roster = r.storage.participants_for_session("t").await.unwrap();
+        r.storage.set_account_at_spawn(roster[0].id, "/accounts/two", Some(address), None).await.unwrap();
+        let said = format!("signed in as {address}; you@example.com is not recorded");
+        sqlx::query("INSERT INTO messages (session_id, origin, kind, content, author, created_at) VALUES ('t', 'system', 'system_notice', ?, 'user', ?)")
+            .bind(&said)
+            .bind(crate::storage::now_utc())
+            .execute(r.storage.pool())
+            .await
+            .unwrap();
+        r.storage.upsert_session_document("t", "notes", &format!("{}{said}", "x".repeat(4_975)), None).await.unwrap();
+        r.storage.insert_tray_entry("t", "q1", "hands", crate::storage::QuestionKind::Choice, &said, None, None, None).await.unwrap();
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, "all", None, None, true).await.unwrap();
+        // The caller's own halt, which the wake row quotes, has one too.
+        r.storage.declare_session_halt("c", "hands", &said).await.unwrap();
+        // One in the middle, and one across each length a halt is cut at.
+        let mut reason = format!("READY {said}");
+        for cut in [EVENT_DETAIL_BYTES, 600] {
+            reason += &format!(" {} {address}", "w".repeat(cut - 13 - reason.len()));
+        }
+        halt(&r, &reason).await;
+        for request in [
+            json!({"action": "session", "session_id": "t"}),
+            json!({"action": "session", "session_id": "t", "brief": true}),
+            json!({"action": "halt", "session_id": "t"}),
+            json!({"action": "history", "session_id": "t"}),
+            json!({"action": "document", "session_id": "t", "slug": "notes"}),
+            json!({"action": "document", "session_id": "t", "slug": "notes", "offset_bytes": 5_000}),
+            json!({"action": "tray", "session_id": "t"}),
+            json!({"action": "choice", "choice_id": "q1"}),
+            json!({"action": "events"}),
+            json!({"action": "since", "session_id": "t", "since_id": 0}),
+            json!({"action": "inbox"}),
+            json!({"action": "machine_state", "brief": true}),
+        ] {
+            let read = control(&r, request.clone()).await.unwrap().to_string();
+            assert!(!read.contains("first.last@") && !read.contains("last@example"), "{request}: {read}");
+            assert!(!read.contains("account_email_at_spawn"), "{request}");
+        }
+        let read = control(&r, json!({"action": "halt", "session_id": "t"})).await.unwrap();
+        assert!(read["body"].as_str().unwrap().contains("you@example.com"), "another's address stays: {read}");
+        let refused = control(&r, json!({"action": "session", "session_id": address})).await.unwrap_err().to_string();
+        assert!(!refused.contains(address), "{refused}");
+
+        let woke: String = sqlx::query_scalar("SELECT content FROM messages WHERE session_id = 'c' AND content LIKE '%woke hands%'").fetch_one(r.storage.pool()).await.unwrap();
+        assert!(woke.contains("READY signed in as [address]") && !woke.contains("first.last@"), "{woke}");
+    }
 }
