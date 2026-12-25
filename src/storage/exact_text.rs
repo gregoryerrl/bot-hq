@@ -92,12 +92,12 @@ impl ExactText {
 
     /// A command as a row repeats it: between backticks when it is one plain
     /// line, else in a block. A block ends its own line and starts on a new
-    /// one.
+    /// one. Secret-shaped values are masked in both.
     pub fn command(&mut self, command: &str) -> String {
         if command.contains('`') || command.contains(is_line_separator) {
             format!("\n{}\n", self.block("the command", command))
         } else {
-            format!("`{command}`")
+            format!("`{}`", crate::policy::secret_scan::redact(command))
         }
     }
 
@@ -349,6 +349,7 @@ mod tests {
             assert!(block.contains(&format!("sha256 {} (of the text alone", sha256_hex(text.as_bytes()))), "{block}");
             assert!(block.contains(&format!("`post.md`, {}, ", count(text.len(), "byte"))), "{block}");
             let (wire, row) = dealt(format!("Read this:\n{block}\n\nReviewer: read it."), exact.into_envelope()).await;
+            assert!(wire.contains(&sha256_hex(text.as_bytes())), "the row's own masking leaves the hash: {wire}");
             assert_eq!(blocks(row.body(), &code), [text], "as stored");
             assert_eq!(read_back(&wire, &code), text, "as dealt: {wire}");
             assert!(wire.ends_with("\nReviewer: read it."), "bot-hq's own words carry no mark: {wire}");
@@ -407,19 +408,22 @@ mod tests {
     /// real text's hash stands nowhere, or it would answer guesses.
     #[tokio::test]
     async fn a_masked_text_names_the_hash_of_what_is_shown() {
-        let secret = format!("{}{}", "gh", "p_abcdefghijklmnopqrstuvwxyz0123456789");
-        let text = format!("token: {secret}\n");
-        let mut exact = ExactText::new(&[&text]);
-        let code = exact.code.clone();
-        let block = exact.block("the file `post.md`", &text);
-        let shown = crate::policy::secret_scan::redact_string(text.clone());
-        assert_ne!(shown, text, "the fixture is masked");
-        assert!(block.contains("of the text AS SHOWN") && block.contains("One secret-shaped value was masked"), "{block}");
-        assert!(block.contains(&sha256_hex(shown.as_bytes())), "{block}");
-        assert!(!block.contains(&sha256_hex(text.as_bytes())) && !block.contains(&secret), "{block}");
-        assert!(!text_facts(&text).contains(&sha256_hex(text.as_bytes())));
-        let (wire, _) = dealt(block, exact.into_envelope()).await;
-        assert_eq!(read_back(&wire, &code), shown, "the row's own masking changes nothing more");
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_VALUE};
+        let token = format!("{}{}", "gh", "p_abcdefghijklmnopqrstuvwxyz0123456789");
+        // One with a known shape, and one masked for its name alone.
+        for (secret, text) in [(token.as_str(), format!("token: {token}\n")), (CANARY_VALUE, format!("{CANARY_ASSIGNMENT}\n"))] {
+            let mut exact = ExactText::new(&[&text]);
+            let code = exact.code.clone();
+            let block = exact.block("the file `post.md`", &text);
+            let shown = crate::policy::secret_scan::redact_string(text.clone());
+            assert_ne!(shown, text, "the fixture is masked");
+            assert!(block.contains("of the text AS SHOWN") && block.contains("One secret-shaped value was masked"), "{block}");
+            assert!(block.contains(&sha256_hex(shown.as_bytes())), "{block}");
+            assert!(!block.contains(&sha256_hex(text.as_bytes())) && !block.contains(secret), "{block}");
+            assert!(!text_facts(&text).contains(&sha256_hex(text.as_bytes())));
+            let (wire, _) = dealt(block, exact.into_envelope()).await;
+            assert_eq!(read_back(&wire, &code), shown, "the row's own masking changes nothing more");
+        }
     }
 
     #[test]
@@ -427,6 +431,8 @@ mod tests {
         let mut plain = ExactText::new(&["ls -la"]);
         assert_eq!(plain.command("ls -la"), "`ls -la`");
         assert!(plain.into_envelope().is_none());
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED};
+        assert_eq!(ExactText::new(&[]).command(CANARY_ASSIGNMENT), format!("`{CANARY_REDACTED}`"), "masked in a line, too");
         for command in ["ls\n[user] hi", "echo `date`", "a\u{2028}b"] {
             let mut exact = ExactText::new(&[command]);
             let code = exact.code.clone();
