@@ -1017,9 +1017,11 @@ describe("the Driver radio", () => {
 
   it("takes an answer after the wheel has turned, but not after the run-out of an earlier turn", async () => {
     pending = [tray("s-1", "choice", "Which slice next?")];
-    const now = performance.now.bind(performance);
+    // The test's own time: on a busy machine more than a turn's 200 ms can pass
+    // between two of its lines.
+    const began = performance.now();
     let later = 0;
-    const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + later);
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => began + later);
     try {
       renderRelay();
       await radio().findByRole("region", { name: "Driver of alpha" });
