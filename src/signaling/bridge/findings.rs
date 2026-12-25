@@ -292,11 +292,25 @@ impl SignalingBridge {
     /// when clear, else `blocked: <N> unresolved blocking finding(s)` + a list.
     /// Mirrors `check_commit_message`'s `ok` / `forbidden_word: …` contract.
     pub async fn check_open_findings(&self, session_id: &str) -> Result<String> {
+        self.open_findings_verdict(session_id, false).await
+    }
+
+    /// The verdict. A blocking finding always comes with its text: it is what
+    /// has to be answered before the commit. Open advisories are named by id,
+    /// or with their text when `details` asks for it (feedback #165), beside
+    /// the blocking ones too. Every call reads the findings and the reviewers'
+    /// health afresh either way.
+    pub(crate) async fn open_findings_verdict(&self, session_id: &str, details: bool) -> Result<String> {
         let storage = self.findings_storage().await?;
         let open = storage.open_blocking_findings_for_session(session_id).await?;
-        let blocking = render_open_findings(&open);
+        let mut blocking = render_open_findings(&open);
         if blocking != "ok" {
-            return Ok(blocking); // open blocking findings gate first
+            // Open blocking findings gate first.
+            let advisories = if details { open_advisories(&storage, session_id).await } else { Vec::new() };
+            if !advisories.is_empty() {
+                blocking.push_str(&format!("\nand {} advisory finding(s), none blocks:\n{}", advisories.len(), advisory_lines(&advisories)));
+            }
+            return Ok(blocking);
         }
         // Batch 7 fail-closed: a Stalled/Dead reviewer can't have reviewed this
         // change — block commit unless the executor overrode it. No-op when the
@@ -327,17 +341,9 @@ impl SignalingBridge {
         }
         // T13: advisories don't gate, but a clean "ok" that never names them
         // is how open nits vanish at close. Visibility only — the verdict is
-        // still ok and nothing blocks. Listed in full (feedback #87 b): a
-        // bare count sent the executor to a close card that showed only the
-        // start of each one, with no way to read the rest.
-        let advisories: Vec<Finding> = storage
-            .findings_for_session(session_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|f| f.severity == "advisory" && f.status == "open")
-            .collect();
-        Ok(render_open_advisories(&advisories))
+        // still ok and nothing blocks.
+        let advisories = open_advisories(&storage, session_id).await;
+        Ok(render_open_advisories(&advisories, details))
     }
 
     /// One finding of the caller's session by its id or an 8+ character prefix
@@ -380,24 +386,45 @@ impl SignalingBridge {
 /// finding is quoted with in chat.
 const FINDING_ID_PREFIX_MIN: usize = 8;
 
-/// The `ok` verdict with the open advisories listed in full, labelled, so they
-/// are handled during the work rather than at the door (feedback #87 b).
-fn render_open_advisories(advisories: &[Finding]) -> String {
+async fn open_advisories(storage: &Storage, session_id: &str) -> Vec<Finding> {
+    let all = storage.findings_for_session(session_id).await.unwrap_or_default();
+    all.into_iter().filter(|f| f.severity == "advisory" && f.status == "open").collect()
+}
+
+/// Each advisory with its id, its text and its place.
+fn advisory_lines(advisories: &[Finding]) -> String {
+    let line = |f: &Finding| {
+        let r = f.code_ref.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+        format!("- advisory [{}] {}{}", f.finding_uid, f.summary.trim(), r)
+    };
+    advisories.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// The ids a short verdict names, as `get_finding` and `disposition_finding`
+/// take them.
+fn short_ids(findings: &[Finding]) -> String {
+    findings.iter().map(|f| f.finding_uid.get(..FINDING_ID_PREFIX_MIN).unwrap_or(&f.finding_uid)).collect::<Vec<_>>().join(", ")
+}
+
+/// The `ok` verdict with the open advisories named, so they are handled during
+/// the work rather than at the door (feedback #87 b): by id, or in full.
+fn render_open_advisories(advisories: &[Finding], details: bool) -> String {
     if advisories.is_empty() {
         return "ok".to_string();
     }
-    let list = advisories
-        .iter()
-        .map(|f| {
-            let r = f.code_ref.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
-            format!("- advisory [{}] {}{}", f.finding_uid, f.summary.trim(), r)
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    if !details {
+        return format!(
+            "ok — {} advisory finding(s) open, none blocks: {}. get_finding(id) reads one, details: true lists them; \
+             disposition each before the close",
+            advisories.len(),
+            short_ids(advisories)
+        );
+    }
     format!(
         "ok — {} advisory finding(s) open (non-blocking; they archive undispositioned at close — \
-         disposition each with disposition_finding, or read one whole with get_finding):\n{list}",
-        advisories.len()
+         disposition each with disposition_finding, or read one whole with get_finding):\n{}",
+        advisories.len(),
+        advisory_lines(advisories)
     )
 }
 
@@ -713,6 +740,13 @@ mod tests {
         let blocked = bridge.check_open_findings("s1").await.unwrap();
         assert!(blocked.starts_with("blocked: 1"), "got: {blocked}");
         assert!(blocked.contains(&uid), "block message lists the uid: {blocked}");
+        assert!(blocked.contains("aliased it away (ReconcileMetaData.php:42)"), "with its text, unasked: {blocked}");
+        // Beside it an advisory is named only when the texts are asked for.
+        let advisory = bridge.eyes_flag("s1".into(), "eyes".into(), FindingSeverity::Advisory, "nit: a typo".into(), None).await.unwrap();
+        assert_eq!(bridge.check_open_findings("s1").await.unwrap(), blocked);
+        let details = bridge.open_findings_verdict("s1", true).await.unwrap();
+        assert_eq!(details, format!("{blocked}\nand 1 advisory finding(s), none blocks:\n- advisory [{advisory}] nit: a typo"));
+        bridge.disposition_finding("s1".into(), advisory, FindingStatus::Rebutted, "no typo".into(), "hands".into()).await.unwrap();
 
         let res = bridge
             .disposition_finding("s1".into(), uid, FindingStatus::Fixed, "fixed in abc123".into(), "hands".into())
@@ -744,11 +778,15 @@ mod tests {
             verdict.contains("1 advisory finding(s) open"),
             "…but they are named: {verdict}"
         );
-        // Feedback #87 b: named IN FULL, labelled, with the way to read one
-        // whole — not a count the close card then abbreviates.
+        // Feedback #165: by id, with the way to the text, and no text.
+        assert!(!verdict.contains("rename a variable") && verdict.contains("get_finding(id)"), "{verdict}");
+        // Feedback #87 b: asked for, each is there IN FULL, labelled.
+        let short = verdict;
+        let verdict = bridge.open_findings_verdict("s1", true).await.unwrap();
         assert!(verdict.contains("- advisory [") && verdict.contains("] nit: rename a variable"), "{verdict}");
         assert!(verdict.contains("get_finding"), "{verdict}");
         let uid = verdict.split("- advisory [").nth(1).and_then(|r| r.split(']').next()).unwrap().to_string();
+        assert!(short.contains(&uid[..8]), "{short}");
         let whole = bridge.get_finding("s1", &uid).await.unwrap();
         assert!(whole.starts_with(&format!("[{uid}] advisory finding by eyes, filed ")), "{whole}");
         assert!(whole.contains("status: open\nnit: rename a variable"), "{whole}");

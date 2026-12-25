@@ -1537,8 +1537,9 @@ async fn call_tool(
             Ok(ToolCallResult::text(result))
         }
         "check_open_findings" => {
+            let details = args.get("details").and_then(Value::as_bool).unwrap_or(false);
             let result = bridge
-                .check_open_findings(&caller.session_id)
+                .open_findings_verdict(&caller.session_id, details)
                 .await
                 .map_err(internal_err_no_prefix)?;
             Ok(ToolCallResult::text(result))

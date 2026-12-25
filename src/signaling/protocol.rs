@@ -597,10 +597,12 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
         },
         ToolDescriptor {
             name: "check_open_findings",
-            description: "Check whether this session is clear to commit. Returns 'ok' if clear; 'blocked: <N> unresolved blocking finding(s)' plus the list (each with its finding id) when the reviewer has filed `blocking` findings you have not dispositioned — the pre-commit / pre-push git hooks enforce THAT verdict mechanically too; or 'blocked: reviewer down — …' when the session's reviewer is Stalled/Dead and nothing has been reviewed recently — an ADVISORY verdict (the hooks cannot see liveness), lifted by a user-approved `override_reviewer_block` ('ok (reviewer-down overridden: …)'). ALWAYS call this BEFORE `git commit`: if it's not 'ok', resolve each finding via `disposition_finding` (fix or rebut) first. Checking here lets you resolve cleanly instead of hitting a blocked commit. An 'ok' also lists the open ADVISORY findings in full (they never block; `get_finding(id)` reads one whole).",
+            description: "Check whether this session is clear to commit. Returns 'ok' if clear; 'blocked: <N> unresolved blocking finding(s)' plus each one's id and text, when the reviewer has filed `blocking` findings you have not dispositioned — the pre-commit / pre-push git hooks enforce THAT verdict mechanically too; or 'blocked: reviewer down — …' when the session's reviewer is Stalled/Dead and nothing has been reviewed recently — an ADVISORY verdict (the hooks cannot see liveness), lifted by a user-approved `override_reviewer_block` ('ok (reviewer-down overridden: …)'). ALWAYS call this BEFORE `git commit`: if it's not 'ok', resolve each finding via `disposition_finding` (fix or rebut) first. An 'ok' names the open ADVISORY findings by id (they never block); `get_finding` reads one.",
             input_schema: serde_json::json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "details": { "type": "boolean", "description": "true: the advisories' text too." }
+                },
                 "required": []
             }),
         },
