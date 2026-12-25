@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**What a wrapped line of code goes on with is indented,** in documents, chats and a card's command, so that one long command does not look like two. Nothing scrolls sideways.
+
 **A card reads as it was written.** What an agent names between backticks in a question is drawn as code in Relay. A Driver's read on a card begins "Driver's read" in both interfaces and names the Driver's session after it: under the session's own title it looked like one more line of the card.
 
 **Relay: the Desk keeps your place and tells more.** The filter you picked stays while you answer a card or read a session. A tile shows two lines of what its Driver last wrote, for the first often holds only who writes. The bottom line says when a chat has a new message; other events stand there for three seconds first.

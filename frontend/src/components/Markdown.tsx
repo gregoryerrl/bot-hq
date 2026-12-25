@@ -80,7 +80,9 @@ const markdownComponents: Components = {
       : false;
     if (isBlock) {
       return (
-        <pre className="my-2 whitespace-pre-wrap break-words rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-code-sm text-code-sm leading-relaxed text-on-surface">
+        // A long line wraps, and what it goes on with is indented: it is no line
+        // of its own. An engine without `each-line` draws it as before.
+        <pre className="my-2 whitespace-pre-wrap break-words [text-indent:2ch_hanging_each-line] rounded border border-outline-variant bg-surface-container-lowest px-3 py-2 font-code-sm text-code-sm leading-relaxed text-on-surface">
           <code className={className}>{children}</code>
         </pre>
       );
