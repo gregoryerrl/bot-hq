@@ -61,7 +61,7 @@ and in `docs/rebuild-archive/`.
 
 **Sessions says how many are open.** It said "active", also of sessions at rest. In the New session dialog the effort field no longer cuts "The role's" short. In both interfaces.
 
-**A task that starts from local `main` runs nothing of your checkout.** For a project set to `bothq.taskBase=local-main`, bot-hq reads the checkout and takes its `main` with the settings of a review on call: no hook, no file monitor and no other program that the checkout's git configuration names is started. The setting itself is still read from the repository's own configuration.
+**A task that starts from local `main` runs nothing of your checkout.** For a project set to `bothq.taskBase=local-main`, bot-hq reads the checkout and takes its `main` with the settings of a review on call: no hook, no file monitor and no other program that the checkout's git configuration names is started. The setting itself is still read from the repository's own configuration. Such a start now needs git 2.29 or newer, as a review on call does.
 
 **Relay: a Driver's Chat keeps what was said while it works.** The Chat read the session's newest 200 rows, and every tool call is a row: after half an hour of a Driver's work your words and its answers were gone, and the pane said "Nothing said between you and this Driver yet." It reads the Driver's own last 200 lines now, its halts among them, however many tool calls stand between. Your own words are never left out because the Driver's lines start later; where they do, one line says so. The sentence stands only where really nothing was said.
 

@@ -4414,7 +4414,8 @@ folder; its runs are in the Context Library's notes, not here.
   configuration names runs, and the user's and the system's git configuration
   are not read. A checkout git trusts only through `safe.directory` there is
   therefore refused, and so is a partial clone that lacks an object of the
-  commit: nothing is fetched to fill it.
+  commit: nothing is fetched to fill it. The fetch needs git 2.29
+  (`--no-write-fetch-head`).
   Launch settings select Claude Code's `worktree.baseRef=head` so the task
   branches there even when origin/main is older. The native checkout keeps
   its fetch origin but gets a disabled origin push URL and a local-only
