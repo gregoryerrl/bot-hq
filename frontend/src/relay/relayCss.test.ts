@@ -111,6 +111,11 @@ describe("relay.css", () => {
     expect(sideways).toEqual([]);
   });
 
+  it("breaks a card's longest word wherever the card is drawn", () => {
+    const card = rules.filter((r) => selectorsOf(r.prelude).includes(".relay .rl-qcard")).map((r) => r.body).join(" ");
+    expect(card).toMatch(/overflow-wrap: anywhere/);
+  });
+
   it("keeps the outline of a card's waiting links inside the card's column, and Done to its own height", () => {
     const body = (selector: string) => rules.find((r) => selectorsOf(r.prelude).includes(selector))?.body ?? "";
     const px = (of: string, what: RegExp) => Number(what.exec(of)?.[1]);

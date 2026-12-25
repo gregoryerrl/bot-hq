@@ -351,6 +351,8 @@
   padding: 12px 14px 15px;
   display: grid;
   gap: 12px;
+  /* The grid's column grows to its longest word: a file's sha256 made it wider than the area. */
+  overflow-wrap: anywhere;
 }
 .relay .rl-qcard:focus-within { border-color: var(--grape); box-shadow: 0 0 0 1px var(--grape); }
 .relay .rl-unaimed button, .relay .rl-unaimed a { pointer-events: none; }
@@ -555,7 +557,7 @@
 .relay .rl-opens[aria-expanded="true"]::after { rotate: -90deg; }
 /* A card opened in place, in the radio's width. */
 .relay .rl-rcard[aria-expanded="true"] { border-bottom: 0; color: var(--grape); }
-.relay .rl-rscroll .rl-qcard { margin: 0 14px 14px; overflow-wrap: anywhere; }
+.relay .rl-rscroll .rl-qcard { margin: 0 14px 14px; }
 /* A halted session answered in place: its halt whole, and a message box. */
 .relay .rl-reply { margin: 0 14px 14px; padding: 11px 13px 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--surf); }
 .relay .rl-reply > small { color: var(--dim); font-size: 11.5px; }
