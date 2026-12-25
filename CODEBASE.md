@@ -883,6 +883,7 @@ every other FE area imports.
 | `frontend/src/lib/accounts.ts` | the Claude account a model row bills and the limit mark on it (0090/0091): `normalizeConfigDir`, `billsASubscription`, `accountLabelOf`, `marksFor`, `markIsLive`, `formatLimitMark` — one source for the Models list and the New Session dialog, which each carried a drifted copy | S |
 | `frontend/src/lib/docLinks.ts` | the session-doc slugs a tray question names in backticks → the tray card's doc links (feedback #79) | S |
 | `frontend/src/lib/gateChips.ts` | the session's gate states by 8-hex id + the context `Markdown`'s inline code reads to chip a resolving token with the gate's state (feedback #61) | S |
+| `frontend/src/lib/markRanges.ts` | ranges of a Markdown source marked in what is drawn from it, as a rehype plugin behind `Markdown`'s optional `marks` (Relay's Find in record) | S |
 | `frontend/src/lib/framing.ts` | retired-agent / pair-assumption detection for user-facing strings; `framing.test.ts` sweeps `frontend/src/` with it | S |
 | `frontend/src/index.css`, `frontend/tailwind.config.ts`, `frontend/package.json`, `frontend/vite.config.ts`, `frontend/tsconfig.json` | tokens + build config | — |
 

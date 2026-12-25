@@ -1,12 +1,22 @@
 import { Markdown } from "../components/Markdown";
 import { cn } from "../lib/cn";
+import type { MarkRange } from "../lib/markRanges";
 
 /** Text written in Markdown, drawn by the classic renderer in Relay's palette
  *  (`rl-skin`), at the size of what surrounds it. */
-export function RelayMarkdown({ text, className }: { text: string; className?: string }) {
+export function RelayMarkdown({
+  text,
+  className,
+  marks,
+}: {
+  text: string;
+  className?: string;
+  /** Ranges of `text` to mark in what is drawn. */
+  marks?: readonly MarkRange[];
+}) {
   return (
     <div className={cn("rl-skin rl-md", className)}>
-      <Markdown>{text}</Markdown>
+      <Markdown marks={marks}>{text}</Markdown>
     </div>
   );
 }

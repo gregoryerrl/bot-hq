@@ -1,14 +1,18 @@
-import { memo, useContext } from "react";
+import { memo, useContext, useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { cn } from "../lib/cn";
 import { GateChipsContext, looksLikeGateId } from "../lib/gateChips";
+import { rehypeMarkRanges, type MarkRange } from "../lib/markRanges";
 
 interface MarkdownProps {
   /** Raw markdown source to render. */
   children: string;
   /** Extra classes merged onto the wrapper. */
   className?: string;
+  /** Ranges of the source to mark in what is drawn (Relay's Find in record),
+   *  in order; none leaves everything as it is. */
+  marks?: readonly MarkRange[];
 }
 
 /**
@@ -54,10 +58,12 @@ function InlineCode({ children }: { children: React.ReactNode }) {
 export const Markdown = memo(function Markdown({
   children,
   className,
+  marks,
 }: MarkdownProps) {
+  const plugins = useMemo(() => (marks?.length ? [rehypeMarkRanges(children, marks)] : undefined), [children, marks]);
   return (
     <div className={cn("prose-tight break-words font-body-md text-body-md text-on-surface", className)}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={plugins} components={markdownComponents}>
         {children}
       </ReactMarkdown>
     </div>
