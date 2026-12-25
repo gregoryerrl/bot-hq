@@ -6,6 +6,12 @@ use crate::restart::{
 };
 use anyhow::{Context, Result};
 
+/// How often [`SignalingBridge::plain_halt`] looks for a halt's link while a
+/// wake debt of the session is in use, and the pause between two looks: about
+/// a second in all. Whoever holds a debt keeps it for one short step.
+const LINK_LOOKS: u32 = 50;
+const LINK_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// What one pass did for one recipient.
 enum Told {
     /// It received the notice, or its session is closed.
@@ -106,7 +112,10 @@ impl SignalingBridge {
     /// The release is on the asking Driver's authority, so that Driver still
     /// holds its grant, gave the session's newest instruction, and is held
     /// back by all that holds its own `deliver: "now"`. A question that stands
-    /// only in the halt's own words cannot be told from any other halt.
+    /// only in the halt's own words cannot be told from any other halt. While
+    /// a debt that may link the halt is in use it looks again, `LINK_LOOKS`
+    /// times; then it is an error, so nothing is decided and the wake stays
+    /// owed for the next pass (feedback #275).
     pub(crate) async fn plain_halt(
         &self,
         db: &Storage,
@@ -148,7 +157,21 @@ impl SignalingBridge {
             .get()
             .and_then(Weak::upgrade)
             .context("restart runtime unavailable")?;
-        if let Stands::Kept(why) = self.read_what_stands(&core, db, &to.session, &actor).await? {
+        let mut looks = 1;
+        let stands = loop {
+            match self.read_what_stands(&core, db, &to.session, &actor).await {
+                Err(e) if e.is::<wake::LinkBusy>() && looks < LINK_LOOKS => {
+                    looks += 1;
+                    tokio::time::sleep(LINK_PAUSE).await;
+                }
+                // The requester reads this, and has nothing to try again.
+                Err(e) if e.is::<wake::LinkBusy>() => {
+                    anyhow::bail!("a record of its wakes is in use; bot-hq looks again by itself")
+                }
+                read => break read?,
+            }
+        };
+        if let Stands::Kept(why) = stands {
             return kept(why);
         }
         if db.has_pending_tray(&to.session).await? {
@@ -242,7 +265,7 @@ impl SignalingBridge {
         }
         if locked.debt.notice_message_id.is_none() && !locked.debt.decided {
             // Not under this debt's own lock: a halt linked to a restart is
-            // looked for among the debts, and a locked one counts as linked.
+            // looked for among the debts, and a locked one cannot be read.
             drop(locked);
             let plain = self.plain_halt(db, request, asked_at, to).await?;
             locked = wake::LockedDebt::get(record, to).await?;

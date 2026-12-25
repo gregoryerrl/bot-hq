@@ -5,7 +5,7 @@ pub(super) async fn restart_wake_record(f: &Fixture, participant: i64) -> crate:
     restart_record(f, to, vec![])
 }
 
-fn restart_record(
+pub(super) fn restart_record(
     f: &Fixture,
     requested_by: crate::restart::record::Recipient,
     also_wake: Vec<crate::restart::record::Recipient>,
@@ -206,6 +206,118 @@ async fn a_finished_restart_wakes_a_session_that_halted_for_it_and_names_the_oth
         let status = crate::restart::status::report(&f.state.paths.local_dir, Some(&r.id), None).unwrap();
         let row = status["wake"].as_array().unwrap().iter().find(|w| w["session"] == "kept").unwrap();
         assert_eq!((row["state"].as_str(), row["no_turn"].as_str().map(|w| w.starts_with("its newest instruction"))), (Some("posted"), Some(true)));
+        f.end().await;
+    }
+}
+
+/// `s1` rests under a plain halt it declared after `asker` asked for a restart
+/// that has ended, so it is owed the wake. The asker rests as well.
+async fn owed_wake(f: &Fixture) -> (crate::restart::record::Record, crate::restart::record::Recipient) {
+    let asker = other_session(f, "asker", true).await;
+    let s1 = crate::restart::record::Recipient { session: "s1".into(), participant: f.rows[0].id, slug: f.rows[0].slug.clone() };
+    instruct(f, "asker", "brief-1", "s1").await;
+    let r = restart_record(f, asker, vec![s1.clone()]);
+    plain_halt(f, "s1", &s1.slug).await;
+    plain_halt(f, "asker", "hands").await;
+    r.mark("gave-up", "").unwrap();
+    (r, s1)
+}
+
+/// One pass of the wakes, bounded: a pass that waits for what the test holds
+/// is a failure, not a hang.
+async fn wake_pass(f: &Fixture, finished: &mut std::collections::HashSet<String>) {
+    tokio::time::timeout(Duration::from_secs(30), f.state.bridge.reconcile_restarts(finished))
+        .await
+        .expect("the pass waits for a lock the test holds")
+        .unwrap();
+}
+
+/// Nothing was decided for `to`, and the asker reads that, not a halt that
+/// waits for a restart.
+async fn still_owed(f: &Fixture, r: &crate::restart::record::Record, to: &crate::restart::record::Recipient) {
+    let owed = crate::restart::wake::LockedDebt::get(r, to).await.unwrap();
+    let debt = &owed.debt;
+    assert_eq!((debt.decided, debt.no_turn.as_deref(), debt.notice_message_id), (false, None, None), "a busy lock decided the wake");
+    let told = restart_notices(f, "asker").await;
+    let line = format!("s1 ({}): it could not be told yet (a record of its wakes is in use; bot-hq looks again by itself)", to.slug);
+    assert!(told.len() == 1 && told[0].contains(&line) && !told[0].contains("waits for a restart"), "{told:?}");
+}
+
+/// The wake of `r` comes: its notice in a turn, and the plain halt released.
+async fn wake_is_dealt(f: &mut Fixture, r: &crate::restart::record::Record, finished: &mut std::collections::HashSet<String>) {
+    for _ in 0..2 {
+        wake_pass(f, finished).await;
+    }
+    let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.expect("no turn was dealt").unwrap();
+    assert!(turn.message.content.contains(&r.id), "{}", turn.message.content);
+    assert!(f.state.storage.session_halt("s1").await.unwrap().is_none());
+}
+
+/// Feedback #275: another restart reads whether its recipients are paused, and
+/// holds the debt of each one meanwhile. A wake that is due in that moment is
+/// decided later, not for good on a lock that says nothing about the halt.
+#[tokio::test]
+async fn a_second_restarts_pause_snapshot_costs_no_session_its_wake() {
+    use crate::restart::wake::{halt_awaits_restart, HaltLink};
+    let mut f = driver_fixture(true).await;
+    let local = f.state.paths.local_dir.clone();
+    let (r, s1) = owed_wake(&f).await;
+    let second = restart_record(&f, s1.clone(), vec![]);
+    // It is under way: nothing settles it as abandoned.
+    let under_way = crate::restart::record::Owner::take(&local).unwrap();
+    let mut finished = std::collections::HashSet::new();
+
+    // The snapshot takes the debt's lock and then waits for the sessions.
+    let sessions = f.state.sessions.lock().await;
+    let snapshot = {
+        let (bridge, second) = (f.state.bridge.clone(), second.clone());
+        tokio::spawn(async move { bridge.snapshot_restart_pauses(&second).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while halt_awaits_restart(&local, "s1", "no-such-halt") == HaltLink::Free {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the snapshot took no lock");
+    wake_pass(&f, &mut finished).await;
+    still_owed(&f, &r, &s1).await;
+    drop(sessions);
+    snapshot.await.unwrap().unwrap();
+
+    wake_is_dealt(&mut f, &r, &mut finished).await;
+    under_way.release().unwrap();
+    f.end().await;
+}
+
+/// The same for a Resume, which takes the lock of every debt of its session,
+/// those of settled restarts too (`release_restart_pause`). One that lets go
+/// while the pass still looks costs no second pass.
+#[tokio::test]
+async fn a_resume_costs_no_session_its_wake() {
+    use crate::restart::wake::LockedDebt;
+    for lets_go_in_time in [false, true] {
+        let mut f = driver_fixture(true).await;
+        let s1 = crate::restart::record::Recipient { session: "s1".into(), participant: f.rows[0].id, slug: f.rows[0].slug.clone() };
+        let settled = restart_record(&f, s1.clone(), vec![]);
+        settled.mark("gave-up", "").unwrap();
+        let mut finished = std::collections::HashSet::from([settled.id.clone()]);
+        let (r, _) = owed_wake(&f).await;
+        let mut held = LockedDebt::get(&settled, &s1).await.unwrap();
+        held.debt.state = "delivered".into();
+        held.save().unwrap();
+        if lets_go_in_time {
+            tokio::join!(wake_pass(&f, &mut finished), async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(held);
+            });
+            assert!(LockedDebt::get(&r, &s1).await.unwrap().debt.decided, "one pass was enough");
+        } else {
+            wake_pass(&f, &mut finished).await;
+            still_owed(&f, &r, &s1).await;
+            drop(held);
+        }
+        wake_is_dealt(&mut f, &r, &mut finished).await;
         f.end().await;
     }
 }
@@ -1338,15 +1450,14 @@ async fn a_boot_start_owed_only_by_conditions_rechecks_what_owed_it() {
 #[tokio::test]
 async fn a_restart_link_is_checked_under_its_lock_and_survives_a_failed_replacement() {
     use crate::restart::wake::{halt_awaits_restart, HaltLink};
-    // The bridge's restart-wake worker takes a debt's lock on its own schedule, and a check
-    // made while it holds that lock answers `Held` by design. An answer expected to be other
-    // than `Held` is therefore asked again while it is `Held`, for a bounded time, and the
-    // answer that comes then is the one asserted.
+    // A check made while someone holds the debt's lock answers `Busy`. An answer expected
+    // of a debt nobody should hold is therefore asked again while it is `Busy`, for a
+    // bounded time, and the answer that comes then is the one asserted.
     async fn settled_link(local: &std::path::Path, session: &str, halt: &str) -> HaltLink {
         let until = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             let link = halt_awaits_restart(local, session, halt);
-            if link != HaltLink::Held || std::time::Instant::now() >= until {
+            if link != HaltLink::Busy || std::time::Instant::now() >= until {
                 return link;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1364,6 +1475,8 @@ async fn a_restart_link_is_checked_under_its_lock_and_survives_a_failed_replacem
     let a = storage.session_halt_id("s1").await.unwrap().expect("halt A");
     assert_eq!(halt_awaits_restart(&local, "s1", &a), HaltLink::Held);
     assert_eq!(settled_link(&local, "s1", "another-halt").await, HaltLink::Free);
+    let why = || bridge.controller_cannot_be_woken(&storage, "s1", &slug);
+    assert_eq!(why().await.as_deref(), Some("its halt waits for a restart"));
 
     // A publisher between "debt → B" and "publish B": the lock is held.
     let to = r.request().unwrap().requested_by;
@@ -1371,7 +1484,8 @@ async fn a_restart_link_is_checked_under_its_lock_and_survives_a_failed_replacem
         let mut held = crate::restart::wake::LockedDebt::get(&r, &to).await.unwrap();
         held.debt.associated_halt = Some("halt-b".into());
         held.save().unwrap();
-        assert_eq!(halt_awaits_restart(&local, "s1", &a), HaltLink::Held, "a held lock defers");
+        assert_eq!(halt_awaits_restart(&local, "s1", &a), HaltLink::Busy, "a held lock defers");
+        assert_eq!(why().await.as_deref(), Some("unknown: a restart's record is in use"));
         journal.record(&watch_target(&f, "q1").await).await;
         bridge.retry_all_watches().await;
         assert_eq!(storage.session_halt_id("s1").await.unwrap().as_deref(), Some(a.as_str()), "A was not cleared");

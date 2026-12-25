@@ -256,6 +256,27 @@ async fn a_message_does_not_release_a_halt_that_waits_for_a_restart() {
     r.h.f.end().await;
 }
 
+/// While a restart's record of the session is in use, whether the halt waits
+/// for a restart cannot be told: the message waits, and the answer says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_waits_while_a_restarts_record_is_in_use() {
+    let r = Rooms::new().await;
+    r.h.room("w").await;
+    r.storage().declare_session_halt("w", "hands", "done").await.unwrap();
+    let to = crate::restart::record::Recipient { session: "w".into(), participant: r.seat_of("w", "hands").await, slug: "hands".into() };
+    let record = super::restart_runtime_tests::restart_record(&r.h.f, to.clone(), vec![]);
+    let debt = crate::restart::wake::LockedDebt::get(&record, &to).await.unwrap();
+    let reply = r.deliver("w", "n1", "Go on.").await.unwrap();
+    let why = did(&reply).2.unwrap();
+    assert!(why.contains("is in use at this moment; try again") && !why.contains("waits for a restart"), "{reply}");
+    assert_eq!((r.started(), r.h.halt_of("w").await.unwrap().1.as_str()), (0, "done"));
+    drop(debt);
+    let reply = r.deliver("w", "n2", "Go on.").await.unwrap();
+    assert_eq!(did(&reply), (true, true, None), "{reply}");
+    r.h.f.end().await;
+}
+
 /// A running session: what the caller's own resume releases is released, and
 /// named. With nothing standing the message is all there is.
 #[tokio::test]

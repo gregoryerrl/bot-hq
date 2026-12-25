@@ -837,6 +837,7 @@ impl SignalingBridge {
             match link {
                 crate::restart::wake::HaltLink::Free => {}
                 crate::restart::wake::HaltLink::Held => return Err("restart halt"),
+                crate::restart::wake::HaltLink::Busy => return Err("a restart's record is in use"),
                 crate::restart::wake::HaltLink::Unknown(why) => {
                     tracing::warn!(watch, session = %session_id, %why, "the restart link of the controller's halt could not be checked; the wake waits");
                     return Err("restart link unreadable");

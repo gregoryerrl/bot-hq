@@ -261,6 +261,27 @@ async fn a_hold_does_not_replace_a_halt_that_waits_for_a_restart() {
     h.f.end().await;
 }
 
+/// Whether it does cannot be told while the restart's record is in use: the
+/// hold is refused with that reason, and taken when the record is free.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hold_is_refused_while_a_restarts_record_is_in_use() {
+    let h = Held::new().await;
+    h.room("w").await;
+    let storage = &h.f.state.storage;
+    storage.declare_session_halt("w", "hands", "done").await.unwrap();
+    let hands = storage.participant_by_slug("w", "hands").await.unwrap().unwrap();
+    let to = crate::restart::record::Recipient { session: "w".into(), participant: hands.id, slug: "hands".into() };
+    let record = super::restart_runtime_tests::restart_record(&h.f, to.clone(), vec![]);
+    let debt = crate::restart::wake::LockedDebt::get(&record, &to).await.unwrap();
+    let error = h.hold("w").await.unwrap_err().to_string();
+    assert!(error.contains("is in use at this moment; try again") && !error.contains("waits for a restart"), "{error}");
+    assert_eq!(h.halt_of("w").await, Some(("hands".into(), "done".into())));
+    drop(debt);
+    assert_eq!(h.hold("w").await.unwrap()["status"], "held");
+    h.f.end().await;
+}
+
 /// A live ring: the hold deals nothing, the user's answers under it deal
 /// nothing and leave it standing, and the user's message or the controller's
 /// resume releases it. No hold lands on a turn in flight.

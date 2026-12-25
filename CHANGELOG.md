@@ -41,7 +41,7 @@ and in `docs/rebuild-archive/`.
 
 **Starting a long session no longer waits on a count.** At each start bot-hq counted what you had typed in the session by reading all of its rows, which took more than a second on a long one. It reads only the rows it counts now. A participant whose role is named "user" no longer counts as you there.
 
-**A restart wakes the sessions it should.** When bot-hq started another program at the wrong moment, a session that had halted for a restart was taken for one that waits for something else: it got the notice of the restart, no turn, and the Driver was told a wrong reason. The lock behind that is let go in time now.
+**A restart wakes the sessions it should.** When bot-hq started another program at the wrong moment, a session that had halted for a restart was taken for one that waits for something else: it got the notice of the restart, no turn, and the Driver was told a wrong reason. The lock behind that is let go in time now. The same happened when the session was resumed, or another restart was prepared, in the moment the wake was decided; bot-hq looks again now before it decides. A Driver whose message or hold meets that moment is told to try again, not that the halt waits for a restart.
 
 **The test suite spends less time on its databases.** Nearly every backend test opens an in-memory database, and each ran all migrations again. A test process now migrates one and copies it for each test. The app opens its own database as before.
 

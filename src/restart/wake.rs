@@ -32,10 +32,9 @@ pub(crate) struct Debt {
 /// A debt's lock while it is held. It is released here, not by the close: a
 /// child forked meanwhile holds a copy of the descriptor until it execs, and a
 /// flock belongs to the open file description, so the close alone would leave
-/// the debt locked. A halt that waits for nothing would then read as held for
-/// a restart, and the restart decides that once and for good: the session is
-/// not woken (feedback #273). No process is ever handed this descriptor on
-/// purpose, so the release takes the lock from nobody.
+/// the debt locked, and whether it names a halt could not be told meanwhile
+/// (feedback #273). No process is ever handed this descriptor on purpose, so
+/// the release takes the lock from nobody.
 struct Held(File);
 
 impl Held {
@@ -129,19 +128,37 @@ pub(crate) enum HaltLink {
     Held,
     /// No unsettled debt names it.
     Free,
+    /// Someone holds the lock of a debt that may name it, and no other debt
+    /// does: it cannot be told at this moment (feedback #275). It is no answer
+    /// to decide on or to pass on as [`HaltLink::Held`]; look again.
+    Busy,
     /// The link could not be checked; why.
     Unknown(String),
 }
 
+/// [`HaltLink::Busy`] as the error of a caller that cannot go on without the
+/// answer.
+#[derive(Debug)]
+pub(crate) struct LinkBusy;
+
+impl std::fmt::Display for LinkBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a restart's record for this session is in use at this moment; try again")
+    }
+}
+
+impl std::error::Error for LinkBusy {}
+
 /// Is `halt_id` — the session's standing halt — the `associated_halt` of a
 /// restart wake debt that is not yet `delivered` or `dropped`? Read by a
 /// watch's admission, so it never blocks: for each recipient of each restart
-/// that is in `session`, it tries the debt's existing lock WITHOUT waiting —
-/// held by someone (a halt being linked or replaced, the receipt worker) is
-/// `Held` — and reads the debt while holding it. Never creates a lock or a
-/// debt. History it cannot attribute (a record or a request it cannot read)
-/// is skipped; a debt of a recipient in this session that cannot be read is
-/// `Unknown` — it may be the link that names this halt.
+/// that is in `session`, it tries the debt's existing lock WITHOUT waiting and
+/// reads the debt while holding it. One held by someone (a halt being linked
+/// or replaced, the receipt worker, a Resume, another restart's snapshot) is
+/// passed over, and is `Busy` when no other debt names the halt. Never creates
+/// a lock or a debt. History it cannot attribute (a record or a request it
+/// cannot read) is skipped; a debt of a recipient in this session that cannot
+/// be read is `Unknown` — it may be the link that names this halt.
 pub(crate) fn halt_awaits_restart(local: &Path, session: &str, halt_id: &str) -> HaltLink {
     let root = local.join("restarts");
     let entries = match std::fs::read_dir(&root) {
@@ -149,6 +166,7 @@ pub(crate) fn halt_awaits_restart(local: &Path, session: &str, halt_id: &str) ->
         Err(e) if e.kind() == io::ErrorKind::NotFound => return HaltLink::Free,
         Err(e) => return HaltLink::Unknown(format!("restart history unreadable: {e}")),
     };
+    let mut busy = false;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -179,7 +197,10 @@ pub(crate) fn halt_awaits_restart(local: &Path, session: &str, halt_id: &str) ->
             let lock = match lock {
                 Some(lock) => match exclusive(&lock, false) {
                     Ok(true) => Some(Held::taken(lock)),
-                    Ok(false) => return HaltLink::Held,
+                    Ok(false) => {
+                        busy = true;
+                        continue;
+                    }
                     Err(e) => return HaltLink::Unknown(format!("restart {id}: wake lock failed: {e}")),
                 },
                 None => None,
@@ -200,7 +221,11 @@ pub(crate) fn halt_awaits_restart(local: &Path, session: &str, halt_id: &str) ->
             }
         }
     }
-    HaltLink::Free
+    if busy {
+        HaltLink::Busy
+    } else {
+        HaltLink::Free
+    }
 }
 
 /// A replacement participant gets its own notice even if its starting
@@ -382,7 +407,7 @@ mod lock_tests {
 
         ask_for_a_copy();
         let debt = LockedDebt::get(&record, &to).await.unwrap();
-        assert_eq!(look(), HaltLink::Held, "the debt is locked");
+        assert_eq!(look(), HaltLink::Busy, "the debt is locked");
         drop(debt);
         let child = the_copy();
         ask_for_a_copy();
@@ -394,6 +419,32 @@ mod lock_tests {
         let next = private_file(&path, false).unwrap();
         assert!(exclusive(&next, false).unwrap(), "a copy kept the debt locked after a look at it");
         drop(child);
+    }
+
+    /// A debt in use elsewhere is not read as a link and hides none in another
+    /// debt, whichever of the two the look comes to first.
+    #[tokio::test]
+    async fn a_busy_debt_is_told_apart_from_a_linked_halt() {
+        let local = tempfile::tempdir().unwrap();
+        let owner = crate::restart::record::Owner::take(local.path()).unwrap();
+        let request = crate::restart::record::tests::request();
+        let (a, b) = (owner.schedule(&request).unwrap(), owner.schedule(&request).unwrap());
+        let to = request.requested_by;
+        let look = |halt: &str| halt_awaits_restart(local.path(), &to.session, halt);
+        for (linked, busy) in [(&a, &b), (&b, &a)] {
+            let mut debt = LockedDebt::get(linked, &to).await.unwrap();
+            debt.debt.associated_halt = Some("the-halt".into());
+            debt.save().unwrap();
+            drop(debt);
+            let mut held = LockedDebt::get(busy, &to).await.unwrap();
+            held.debt.associated_halt = None;
+            held.save().unwrap();
+            assert_eq!(look("the-halt"), HaltLink::Held, "a busy debt hid the link");
+            assert_eq!(look("another-halt"), HaltLink::Busy);
+            drop(held);
+            assert_eq!(look("the-halt"), HaltLink::Held);
+            assert_eq!(look("another-halt"), HaltLink::Free);
+        }
     }
 }
 

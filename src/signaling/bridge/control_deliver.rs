@@ -200,6 +200,7 @@ impl SignalingBridge {
             return Ok(match tokio::task::spawn_blocking(move || crate::restart::wake::halt_awaits_restart(&local, &session, &id)).await? {
                 HaltLink::Free => None,
                 HaltLink::Held => Some("the session's halt waits for a restart, which wakes it".into()),
+                HaltLink::Busy => return Err(crate::restart::wake::LinkBusy.into()),
                 HaltLink::Unknown(why) => Some(format!("whether the session's halt waits for a restart could not be read ({why})")),
             });
         }
