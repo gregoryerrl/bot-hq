@@ -2334,6 +2334,16 @@ impl SignalingBridge {
         ))
     }
 
+    /// What closing the session would do with its own worktree now; `None` when
+    /// it runs in none, or it cannot be read.
+    async fn worktree_at_close(&self, session_id: &str) -> Option<crate::core::worktree_close::WorktreePreview> {
+        let storage = self.storage.lock().await.clone()?;
+        let row = storage.get_session(session_id).await.ok()??;
+        row.base_repo_path?;
+        let worktree = std::path::PathBuf::from(row.working_repo_path?);
+        tokio::task::spawn_blocking(move || crate::core::worktree_close::preview(&worktree)).await.ok()?
+    }
+
     /// The close card's recap (0081): everything the three close nudges used
     /// to surface one refusal at a time — the staleness sweep (demoted to a
     /// report line, F5), the open advisory findings, and whether a CL learnings
@@ -2388,6 +2398,12 @@ impl SignalingBridge {
                      rebutted) before the close, or they archive as they stand:\n{list}"
                 ));
             }
+        }
+        // What the close does with the session's own worktree: the files git
+        // ignores there went with it and nobody was told.
+        if let Some(line) = self.worktree_at_close(session_id).await.and_then(|seen| seen.card_line()) {
+            detail.push(format!("{line} It is read again at the close itself."));
+            card.push(line);
         }
         // Custom documents never promoted to the Context Library (feedback
         // #73): approved content that lives only in a session doc archives

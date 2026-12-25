@@ -1,0 +1,709 @@
+//! What a close does with the session's own worktree, and what it says of it.
+//!
+//! `git worktree remove` refuses a worktree with changed or untracked files,
+//! and deletes the files git IGNORES without a word: a report, a log or an
+//! environment file went with the build output. So the close reads first what
+//! is ignored there:
+//!
+//! - only build output: the worktree goes, as before;
+//! - any other ignored file: the build output goes, the worktree stays with
+//!   the file in it;
+//! - with the word of whoever decides the close (`delete_ignored`): the files
+//!   go with the worktree;
+//! - changed or untracked files, a lock, or a read that failed: nothing is
+//!   touched.
+//!
+//! What is said is names and sizes, never contents. What counts as build
+//! output is a short list of what a tool makes again ([`is_build_output`]);
+//! everything else is somebody's file.
+//!
+//! Synchronous like `core::worktree`: call from `spawn_blocking`.
+
+use crate::core::worktree::{remove_worktree_if_clean, RemoveOutcome};
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use serde_json::{json, Value};
+use specta::Type;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How many names are shown before the rest is a count.
+const SHOWN: usize = 10;
+/// How long the sizes of one list may take to read, together.
+const SIZING: Duration = Duration::from_secs(2);
+/// The longest name that is shown whole.
+const NAME_CHARS: usize = 160;
+
+/// One ignored file or folder, as it is said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct NamedFile {
+    /// Its path in the worktree; a folder ends in `/`.
+    pub name: String,
+    /// "12.0 KB", or that it was not read.
+    pub size: String,
+}
+
+/// The first names of a list, and how many more there are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Type)]
+pub struct NamedFiles {
+    pub shown: Vec<NamedFile>,
+    pub more: u32,
+}
+
+impl NamedFiles {
+    pub fn is_empty(&self) -> bool {
+        self.shown.is_empty() && self.more == 0
+    }
+
+    fn push(&mut self, file: NamedFile) {
+        if self.shown.len() < SHOWN {
+            self.shown.push(file);
+        } else {
+            self.more = self.more.saturating_add(1);
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut names: Vec<String> = self.shown.iter().map(|f| format!("`{}` ({})", f.name, f.size)).collect();
+        if self.more > 0 {
+            names.push(format!("{} more", self.more));
+        }
+        names.join(", ")
+    }
+
+    fn json(&self) -> Value {
+        json!({"files": self.shown, "more": self.more})
+    }
+}
+
+/// What a close would do, for the card and the two dialogs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Type)]
+pub struct WorktreePreview {
+    /// The worktree stays as it is, and why.
+    pub kept_whole: Option<String>,
+    /// Ignored files that are no build output: they stay, in the worktree.
+    pub files: NamedFiles,
+    /// Build output, which goes.
+    pub build: NamedFiles,
+}
+
+impl WorktreePreview {
+    /// The close card's line; `None` when there is nothing to say.
+    pub fn card_line(&self) -> Option<String> {
+        if let Some(why) = &self.kept_whole {
+            return Some(format!("Its worktree is kept whole: {why}."));
+        }
+        match (self.files.is_empty(), self.build.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some(format!("Deleted with its worktree, as build output: {}.", self.build.text())),
+            (false, true) => Some(format!("Kept in its worktree: {}.", self.files.text())),
+            (false, false) => Some(format!(
+                "Kept in its worktree: {}. Deleted as build output: {}.",
+                self.files.text(),
+                self.build.text()
+            )),
+        }
+    }
+}
+
+/// What became of the worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeFate {
+    /// The session ran in no worktree of its own.
+    None,
+    /// It was gone already.
+    Gone,
+    Removed { deleted: NamedFiles },
+    Kept { path: PathBuf, reason: String, files: NamedFiles, deleted: NamedFiles },
+    /// Not decided by this call: the close-out turn runs first, or another
+    /// close of the session is at it. The session's chat says it then.
+    Later,
+}
+
+impl WorktreeFate {
+    /// The controller's answer.
+    pub fn json(&self) -> Value {
+        match self {
+            WorktreeFate::None => Value::Null,
+            WorktreeFate::Gone => json!({"state": "gone"}),
+            WorktreeFate::Removed { deleted } => json!({"state": "removed", "deleted": deleted.json()}),
+            WorktreeFate::Kept { reason, files, deleted, .. } => {
+                json!({"state": "kept", "reason": reason, "kept": files.json(), "deleted": deleted.json()})
+            }
+            WorktreeFate::Later => json!({
+                "state": "later",
+                "reason": "the close-out turn runs first, or another close of this session is at it; the \
+                           session's chat says then what became of the worktree",
+            }),
+        }
+    }
+
+    /// The row in the session's chat; `None` when no file was kept or deleted.
+    pub fn row(&self) -> Option<String> {
+        match self {
+            WorktreeFate::Removed { deleted } if !deleted.is_empty() => Some(format!(
+                "[System: this session's worktree was removed. Files git ignores that went with it: {}.]",
+                deleted.text()
+            )),
+            WorktreeFate::Kept { path, reason, files, deleted } => {
+                let mut text = format!("[System: this session's worktree was kept, {}: {reason}.", path.display());
+                if !files.is_empty() {
+                    text.push_str(&format!(" Kept in it: {}.", files.text()));
+                }
+                if !deleted.is_empty() {
+                    text.push_str(&format!(" Deleted from it: {}.", deleted.text()));
+                }
+                text.push(']');
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What git reports of a worktree that may be closed: its ignored entries,
+/// a folder with nothing else in it as one.
+#[derive(Debug, Default)]
+struct Ignored {
+    files: Vec<PathBuf>,
+    build: Vec<PathBuf>,
+}
+
+fn git_out(worktree: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = crate::core::git::hardened(worktree)
+        .args(args)
+        .output()
+        .with_context(|| format!("running git {args:?}"))?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout)
+}
+
+/// A path as git printed it with `-z`: its bytes, unquoted.
+fn path_of(bytes: &[u8]) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathBuf::from(std::str::from_utf8(bytes).context("a file name that is not UTF-8")?))
+    }
+}
+
+/// The ignored entries, or why the worktree is kept whole.
+fn look(worktree: &Path) -> std::result::Result<Ignored, String> {
+    let unread = |e: anyhow::Error| format!("its files could not be read ({e:#})");
+    // A main checkout is never a session's own worktree: its `.git` is a folder.
+    if !worktree.join(".git").is_file() {
+        return Err("it is not a linked worktree".into());
+    }
+    let lock = git_out(worktree, &["rev-parse", "--git-path", "locked"]).map_err(unread)?;
+    let lock = path_of(lock.strip_suffix(b"\n").unwrap_or(&lock)).map_err(unread)?;
+    if worktree.join(lock).exists() {
+        return Err("it is locked".into());
+    }
+    let listed = git_out(
+        worktree,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=traditional"],
+    )
+    .map_err(unread)?;
+    let mut changed = 0usize;
+    let mut found = Ignored::default();
+    let mut entries = listed.split(|b| *b == 0).filter(|e| !e.is_empty());
+    while let Some(entry) = entries.next() {
+        let (Some(code), Some(name)) = (entry.get(..2), entry.get(3..)) else {
+            return Err(unread(anyhow::anyhow!("git's answer was not understood")));
+        };
+        if code != b"!!" {
+            changed += 1;
+            // A rename's or a copy's other name is an entry of its own.
+            if code.iter().any(|c| matches!(c, b'R' | b'C')) {
+                entries.next();
+            }
+            continue;
+        }
+        // Without git's trailing slash: a link behind it would be followed.
+        let path = path_of(name.strip_suffix(b"/").unwrap_or(name)).map_err(unread)?;
+        if is_build_output(&worktree.join(&path)) {
+            found.build.push(path);
+        } else {
+            found.files.push(path);
+        }
+    }
+    if changed > 0 {
+        return Err(format!("{changed} uncommitted change{}", if changed == 1 { "" } else { "s" }));
+    }
+    Ok(found)
+}
+
+/// Folders that a tool fills and fills again, by name alone.
+const BUILD_FOLDERS: [&str; 7] =
+    ["node_modules", "dist", ".vite", ".next", ".turbo", "__pycache__", ".pytest_cache"];
+
+/// Does a tool make this ignored entry again? Three names need more than the
+/// name, because people use them too: `target` carries cargo's cache mark,
+/// `vendor` Composer's loader, `gen` holds only Tauri's `schemas`. A link
+/// under any of the names but `gen` is only a pointer. A log is no build
+/// output: somebody may want to read it.
+fn is_build_output(path: &Path) -> bool {
+    let (Some(name), Ok(meta)) = (path.file_name().and_then(|n| n.to_str()), std::fs::symlink_metadata(path)) else {
+        return false;
+    };
+    if meta.is_symlink() {
+        return BUILD_FOLDERS.contains(&name) || matches!(name, "target" | "vendor");
+    }
+    if !meta.is_dir() {
+        return name == ".DS_Store" || name.ends_with(".tsbuildinfo");
+    }
+    match name {
+        "target" => std::fs::read(path.join("CACHEDIR.TAG"))
+            .is_ok_and(|tag| tag.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55")),
+        "vendor" => path.join("autoload.php").is_file(),
+        "gen" => std::fs::read_dir(path).is_ok_and(|entries| {
+            let names: Vec<_> = entries.map(|e| e.map(|e| e.file_name())).collect();
+            names.len() == 1 && names.iter().all(|n| n.as_ref().is_ok_and(|n| n == "schemas"))
+        }),
+        other => BUILD_FOLDERS.contains(&other),
+    }
+}
+
+/// The size of a file, or of all in a folder; a link counts as itself. `None`
+/// past `until`, or when something in it cannot be read.
+fn size_of(path: &Path, until: Instant) -> Option<u64> {
+    let mut total = 0u64;
+    let mut open = vec![path.to_path_buf()];
+    while let Some(next) = open.pop() {
+        if Instant::now() >= until {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(&next).ok()?;
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&next).ok()? {
+                open.push(entry.ok()?.path());
+            }
+        } else {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Some(total)
+}
+
+fn size_text(bytes: Option<u64>) -> String {
+    let Some(bytes) = bytes else { return "size not read".into() };
+    let mut size = bytes as f64;
+    for unit in ["bytes", "KB", "MB"] {
+        if size < 1024.0 {
+            return if unit == "bytes" { format!("{bytes} bytes") } else { format!("{size:.1} {unit}") };
+        }
+        size /= 1024.0;
+    }
+    format!("{size:.1} GB")
+}
+
+/// A name as it can stand in a line: no control character, no backquote that
+/// would end its mark, not endless.
+fn shown_name(path: &Path, folder: bool) -> String {
+    let whole = path.to_string_lossy();
+    let mut name: String = whole
+        .chars()
+        .take(NAME_CHARS)
+        .map(|c| if c.is_control() || c == '`' { '\u{fffd}' } else { c })
+        .collect();
+    if whole.chars().nth(NAME_CHARS).is_some() {
+        name.push('…');
+    }
+    if folder {
+        name.push('/');
+    }
+    name
+}
+
+/// `paths` with their sizes, the first [`SHOWN`] of them read.
+fn named(worktree: &Path, paths: &[PathBuf], until: Instant) -> Vec<NamedFile> {
+    paths
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let at = worktree.join(path);
+            let folder = std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir());
+            let size = if i < SHOWN { size_of(&at, until) } else { None };
+            NamedFile { name: shown_name(path, folder), size: size_text(size) }
+        })
+        .collect()
+}
+
+fn listed(files: Vec<NamedFile>) -> NamedFiles {
+    let mut out = NamedFiles::default();
+    files.into_iter().for_each(|f| out.push(f));
+    out
+}
+
+/// What closing would do with this worktree now. `None` when there is none.
+pub fn preview(worktree: &Path) -> Option<WorktreePreview> {
+    if !worktree.exists() {
+        return None;
+    }
+    Some(match look(worktree) {
+        Err(why) => WorktreePreview { kept_whole: Some(why), ..Default::default() },
+        Ok(found) => {
+            let until = Instant::now() + SIZING;
+            WorktreePreview {
+                kept_whole: None,
+                files: listed(named(worktree, &found.files, until)),
+                build: listed(named(worktree, &found.build, until)),
+            }
+        }
+    })
+}
+
+/// Delete one ignored entry; a link itself, never what it points to.
+fn delete(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        // A link to a folder is a folder to Windows.
+        std::fs::remove_file(path).or_else(|e| if meta.is_symlink() { std::fs::remove_dir(path) } else { Err(e) })
+    }
+}
+
+/// Close the worktree: see the module's text. What is there is read here
+/// again, whatever a card or a dialog showed before.
+pub fn close_worktree(base_repo: &Path, worktree: &Path, delete_ignored: bool) -> WorktreeFate {
+    if !worktree.exists() {
+        remove_worktree_if_clean(base_repo, worktree); // prunes git's record of it
+        return WorktreeFate::Gone;
+    }
+    let kept = |reason: String, files: NamedFiles, deleted: NamedFiles| WorktreeFate::Kept {
+        path: worktree.to_path_buf(),
+        reason,
+        files,
+        deleted,
+    };
+    let found = match look(worktree) {
+        Ok(found) => found,
+        Err(why) => return kept(why, Default::default(), Default::default()),
+    };
+    let until = Instant::now() + SIZING;
+    let files = named(worktree, &found.files, until);
+    let build = named(worktree, &found.build, until);
+    if !files.is_empty() && !delete_ignored {
+        let mut deleted = NamedFiles::default();
+        for (path, said) in found.build.iter().zip(build) {
+            match delete(&worktree.join(path)) {
+                Ok(()) => deleted.push(said),
+                Err(e) => tracing::warn!(?e, path = %path.display(), "close: build output not deleted"),
+            }
+        }
+        return kept("it holds files git ignores that are no build output".into(), listed(files), deleted);
+    }
+    match remove_worktree_if_clean(base_repo, worktree) {
+        RemoveOutcome::Removed => WorktreeFate::Removed { deleted: listed(files.into_iter().chain(build).collect()) },
+        RemoveOutcome::Gone => WorktreeFate::Gone,
+        // git stopped, perhaps half-way: say what is gone and what is not.
+        RemoveOutcome::Kept(why) => {
+            let paths = found.files.iter().chain(&found.build);
+            let (there, gone): (Vec<_>, Vec<_>) = paths
+                .zip(files.into_iter().chain(build))
+                .partition(|(path, _)| std::fs::symlink_metadata(worktree.join(path)).is_ok());
+            let said = |list: Vec<(&PathBuf, NamedFile)>| listed(list.into_iter().map(|(_, f)| f).collect());
+            kept(format!("git did not remove it ({why})"), said(there), said(gone))
+        }
+    }
+}
+
+/// A repository and a session's worktree of it that holds an ignored report
+/// and cargo's output: the tests of the close paths outside this module.
+#[cfg(test)]
+pub(crate) fn worktree_with_a_report(at: &Path, session: &str) -> (PathBuf, PathBuf) {
+    let base = at.join("myproject");
+    if !base.exists() {
+        std::fs::create_dir_all(&base).unwrap();
+        let git = |args: &[&str]| {
+            let named = ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false"];
+            let out = std::process::Command::new("git").arg("-C").arg(&base).args(named).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(base.join(".gitignore"), "target\nREPORT.md\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+    }
+    let wt = crate::core::worktree::session_worktree_path(at, session, &base).unwrap();
+    crate::core::worktree::ensure_worktree(&base, &wt, &crate::core::worktree::branch_for_session(session)).unwrap();
+    std::fs::create_dir(wt.join("target")).unwrap();
+    std::fs::write(wt.join("target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+    std::fs::write(wt.join("REPORT.md"), "what I found").unwrap();
+    (base, wt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::worktree::{branch_for_session, ensure_worktree, session_worktree_path};
+    use tempfile::TempDir;
+
+    const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# made by cargo\n";
+
+    struct Fixture {
+        _base: TempDir,
+        _data: TempDir,
+        base: PathBuf,
+        wt: PathBuf,
+    }
+
+    impl Fixture {
+        /// A repository that ignores what this one's worktrees do, and a
+        /// session's worktree of it.
+        fn new() -> Self {
+            let dir = TempDir::new().unwrap();
+            let base = dir.path().join("myproject");
+            std::fs::create_dir(&base).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&base)
+                    .args(["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            };
+            git(&["init", "-q", "-b", "main"]);
+            std::fs::write(
+                base.join(".gitignore"),
+                "target\nnode_modules\ndist\nvendor\ngen\n*.tsbuildinfo\n.DS_Store\n.env\n*.log\nREPORT.md\nnotes/\n",
+            )
+            .unwrap();
+            std::fs::create_dir(base.join("web")).unwrap();
+            std::fs::write(base.join("web/page.ts"), "1\n").unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-qm", "init"]);
+            let data = TempDir::new().unwrap();
+            let wt = session_worktree_path(data.path(), "s-1", &base).unwrap();
+            ensure_worktree(&base, &wt, &branch_for_session("s-1")).unwrap();
+            Self { _base: dir, _data: data, base, wt }
+        }
+
+        fn put(&self, path: &str, text: &str) {
+            let at = self.wt.join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        }
+
+        fn build_output(&self) {
+            self.put("target/CACHEDIR.TAG", CARGO_TAG);
+            self.put("target/debug/app", "binary");
+            self.put("web/node_modules/a/index.js", "js");
+            self.put("web/dist/index.html", "html");
+            self.put("web/tsconfig.tsbuildinfo", "{}");
+            self.put("vendor/autoload.php", "<?php");
+            self.put("gen/schemas/desktop.json", "{}");
+            self.put(".DS_Store", "x");
+        }
+
+        fn close(&self, delete_ignored: bool) -> WorktreeFate {
+            close_worktree(&self.base, &self.wt, delete_ignored)
+        }
+    }
+
+    fn names(files: &NamedFiles) -> Vec<&str> {
+        let mut names: Vec<&str> = files.shown.iter().map(|f| f.name.as_str()).collect();
+        names.sort_unstable();
+        names
+    }
+
+    const BUILD: [&str; 7] = [
+        ".DS_Store",
+        "gen/",
+        "target/",
+        "vendor/",
+        "web/dist/",
+        "web/node_modules/",
+        "web/tsconfig.tsbuildinfo",
+    ];
+
+    /// The defect: an ignored report went with the worktree and nobody was
+    /// told. It stays now, the build output beside it goes, and both are named.
+    #[test]
+    fn an_ignored_report_keeps_the_worktree_and_the_build_output_goes() {
+        let f = Fixture::new();
+        f.build_output();
+        f.put("REPORT.md", "what I found");
+        f.put("web/run.log", "a log is somebody's file");
+        let card = preview(&f.wt).unwrap().card_line().unwrap();
+        let fate = f.close(false);
+        let WorktreeFate::Kept { files, deleted, .. } = &fate else { panic!("{fate:?}") };
+        assert_eq!(names(files), ["REPORT.md", "web/run.log"]);
+        assert_eq!(names(deleted), BUILD);
+        assert_eq!(std::fs::read_to_string(f.wt.join("REPORT.md")).unwrap(), "what I found");
+        for gone in ["target", "web/node_modules", "web/dist", "vendor", "gen", "web/tsconfig.tsbuildinfo"] {
+            assert!(!f.wt.join(gone).exists(), "{gone} is build output");
+        }
+        assert!(f.wt.join("web/page.ts").exists());
+        for said in [card, fate.row().unwrap()] {
+            assert!(said.contains("Kept in it") && said.contains("`REPORT.md` (12 bytes)") && said.contains("`target/` ("), "{said}");
+        }
+        assert_eq!(fate.json()["state"], "kept");
+        assert_eq!(fate.json()["kept"]["files"][0]["size"], "12 bytes");
+        // Closed again after a reopen: the same answer, nothing more to delete.
+        let WorktreeFate::Kept { deleted, .. } = f.close(false) else { panic!() };
+        assert!(deleted.is_empty());
+    }
+
+    /// Only build output: the worktree goes, as before, and what went is named.
+    #[test]
+    fn a_worktree_with_only_build_output_is_removed() {
+        let f = Fixture::new();
+        f.build_output();
+        let card = preview(&f.wt).unwrap().card_line().unwrap();
+        assert!(card.starts_with("Deleted with its worktree, as build output: "), "{card}");
+        let fate = f.close(false);
+        let WorktreeFate::Removed { deleted } = &fate else { panic!("{fate:?}") };
+        assert_eq!(names(deleted), BUILD);
+        assert!(!f.wt.exists());
+        assert!(fate.row().unwrap().contains("`target/`"));
+
+        let f = Fixture::new();
+        assert_eq!(preview(&f.wt).unwrap().card_line(), None, "nothing ignored: nothing to say");
+        let fate = f.close(false);
+        assert_eq!(fate, WorktreeFate::Removed { deleted: NamedFiles::default() });
+        assert_eq!(fate.row(), None);
+        assert_eq!(f.close(false), WorktreeFate::Gone);
+        assert_eq!(preview(&f.wt), None);
+    }
+
+    /// The word of whoever decides the close: the files go too, and are named.
+    #[test]
+    fn the_word_to_delete_takes_the_ignored_files_along_and_names_them() {
+        let f = Fixture::new();
+        f.put("REPORT.md", "what I found");
+        f.put(".env", "KEY=value");
+        let fate = f.close(true);
+        let WorktreeFate::Removed { deleted } = &fate else { panic!("{fate:?}") };
+        assert_eq!(names(deleted), [".env", "REPORT.md"]);
+        assert!(!f.wt.exists());
+        assert!(!format!("{fate:?}{:?}{}", fate.row(), fate.json()).contains("KEY="), "never a file's text");
+    }
+
+    /// Uncommitted work, a lock or a read that failed: nothing is touched,
+    /// also with the word to delete.
+    #[test]
+    fn a_worktree_that_is_kept_whole_loses_nothing() {
+        for case in ["changed", "untracked", "locked", "unread"] {
+            let f = Fixture::new();
+            f.build_output();
+            f.put("REPORT.md", "what I found");
+            let git = |args: &[&str]| assert!(crate::core::git::hardened(&f.base).args(args).status().unwrap().success());
+            let mut dot_git = String::new();
+            match case {
+                "changed" => f.put("web/page.ts", "2\n"),
+                "untracked" => f.put("new.rs", "fn wip() {}\n"),
+                "locked" => git(&["worktree", "lock", f.wt.to_str().unwrap()]),
+                _ => {
+                    dot_git = std::fs::read_to_string(f.wt.join(".git")).unwrap();
+                    f.put(".git", "gitdir: /nowhere/at/all\n");
+                }
+            }
+            for word in [false, true] {
+                let fate = f.close(word);
+                let WorktreeFate::Kept { reason, files, deleted, .. } = &fate else { panic!("{case}: {fate:?}") };
+                let want = match case {
+                    "changed" | "untracked" => "1 uncommitted change",
+                    "locked" => "it is locked",
+                    _ => "its files could not be read",
+                };
+                assert!(reason.starts_with(want), "{case}: {reason}");
+                assert!(files.is_empty() && deleted.is_empty(), "{case}");
+                assert!(f.wt.join("target/debug/app").exists() && f.wt.join("REPORT.md").exists(), "{case}: whole");
+                assert_eq!(preview(&f.wt).unwrap().kept_whole.as_ref(), Some(reason), "{case}: said before too");
+            }
+            if !dot_git.is_empty() {
+                f.put(".git", &dot_git);
+            }
+        }
+    }
+
+    /// The names people use too are build output only with the tool's own
+    /// mark, and a log never is.
+    #[test]
+    fn a_name_alone_does_not_make_build_output() {
+        for (path, text) in [
+            ("target/plan.md", "a folder somebody named target"),
+            ("vendor/list.txt", "of vendors"),
+            ("gen/schemas/a.json", "{}"),
+            ("notes/today.md", "n"),
+            ("build.log", "l"),
+        ] {
+            let f = Fixture::new();
+            f.put(path, text);
+            if path.starts_with("gen/") {
+                f.put("gen/mine.txt", "beside the schemas");
+            }
+            let fate = f.close(false);
+            assert!(matches!(&fate, WorktreeFate::Kept { deleted, .. } if deleted.is_empty()), "{path}: {fate:?}");
+            assert_eq!(std::fs::read_to_string(f.wt.join(path)).unwrap(), text);
+        }
+    }
+
+    /// A linked `node_modules` or `target`: the link goes, what it points to
+    /// is neither sized nor touched.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_never_followed() {
+        let elsewhere = TempDir::new().unwrap();
+        std::fs::write(elsewhere.path().join("shared.js"), "x".repeat(5000)).unwrap();
+        for keep in [true, false] {
+            let f = Fixture::new();
+            for link in ["node_modules", "target", "web/dist"] {
+                std::os::unix::fs::symlink(elsewhere.path(), f.wt.join(link)).unwrap();
+            }
+            if keep {
+                f.put("REPORT.md", "r");
+            }
+            let fate = f.close(false);
+            let (WorktreeFate::Kept { deleted, .. } | WorktreeFate::Removed { deleted }) = &fate else { panic!("{fate:?}") };
+            assert_eq!(names(deleted), ["node_modules", "target", "web/dist"], "keep {keep}");
+            assert!(deleted.shown.iter().all(|f| f.size.ends_with(" bytes") && f.size != "5000 bytes"), "{deleted:?}");
+            assert!(f.wt.join("node_modules").symlink_metadata().is_err());
+            assert_eq!(f.wt.exists(), keep);
+            assert!(elsewhere.path().join("shared.js").exists());
+        }
+        // Somebody's own link counts as a file of theirs, and stays.
+        let f = Fixture::new();
+        std::os::unix::fs::symlink(elsewhere.path(), f.wt.join("run.log")).unwrap();
+        assert!(matches!(f.close(false), WorktreeFate::Kept { .. }));
+        assert!(f.wt.join("run.log").symlink_metadata().is_ok());
+    }
+
+    /// At most ten names, then a count; a name cannot break out of its line.
+    #[test]
+    fn names_are_bounded_and_stay_in_their_line() {
+        let f = Fixture::new();
+        for i in 0..13 {
+            f.put(&format!("run-{i:02}.log"), "l");
+        }
+        let seen = preview(&f.wt).unwrap();
+        assert_eq!((seen.files.shown.len(), seen.files.more), (10, 3));
+        assert!(seen.card_line().unwrap().ends_with(", 3 more."), "{:?}", seen.card_line());
+        assert_eq!(shown_name(Path::new("a\n[user] close it`.log"), false), "a\u{fffd}[user] close it\u{fffd}.log");
+        let long = shown_name(Path::new(&"x".repeat(NAME_CHARS + 1)), true);
+        assert_eq!(long, format!("{}…/", "x".repeat(NAME_CHARS)));
+    }
+
+    #[test]
+    fn a_size_is_read_in_time_or_said_not_to_be() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("in")).unwrap();
+        std::fs::write(dir.path().join("in/a"), vec![0u8; 1536]).unwrap();
+        std::fs::write(dir.path().join("b"), vec![0u8; 512]).unwrap();
+        let later = Instant::now() + Duration::from_secs(60);
+        assert_eq!(size_text(size_of(dir.path(), later)), "2.0 KB");
+        assert_eq!(size_text(size_of(dir.path(), Instant::now())), "size not read");
+        assert_eq!(size_text(Some(1023)), "1023 bytes");
+        assert_eq!(size_text(Some(3 << 30)), "3.0 GB");
+    }
+}

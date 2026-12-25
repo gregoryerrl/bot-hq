@@ -1268,15 +1268,18 @@ pub async fn get_session_pause(
     Ok(core.storage.pause_of(&session_id).await?)
 }
 
-/// Uncommitted-work probe for the close-confirm dialog: how many entries
-/// `git status --porcelain` reports in the session's working tree. `has_repo`
-/// is false for a repo-less session (nothing to warn about). Best-effort —
-/// never an error path that could block closing. Return struct uses snake_case
-/// (mirrors `SessionInfo`); the React side reads `has_repo` / `dirty_count`.
-#[derive(Debug, Clone, Serialize, Type)]
+/// What a close would do with the session's working tree, for the close-confirm
+/// dialogs: how many entries `git status --porcelain` reports there, and — for
+/// a session in a worktree of its own — which files git ignores stay or go
+/// (`core::worktree_close::preview`). `has_repo` is false for a repo-less
+/// session. Best-effort — never an error path that could block closing. Return
+/// struct uses snake_case (mirrors `SessionInfo`).
+#[derive(Debug, Clone, Default, Serialize, Type)]
 pub struct SessionDirty {
     pub has_repo: bool,
     pub dirty_count: u32,
+    /// `None`: no worktree of its own, so a close deletes nothing.
+    pub worktree: Option<crate::core::worktree_close::WorktreePreview>,
 }
 
 #[tauri::command]
@@ -1285,27 +1288,27 @@ pub async fn check_session_dirty(
     storage: tauri::State<'_, Arc<Storage>>,
     session_id: String,
 ) -> Result<SessionDirty, AppError> {
-    let repo = storage
-        .get_session(&session_id)
-        .await
-        .map_err(|e| AppError::DbError(e.to_string()))?
-        .and_then(|s| s.working_repo_path)
-        .filter(|p| !p.is_empty());
-    Ok(match repo {
-        Some(path) => SessionDirty {
+    session_dirty(&storage, &session_id).await
+}
+
+async fn session_dirty(storage: &Storage, session_id: &str) -> Result<SessionDirty, AppError> {
+    let session = storage.get_session(session_id).await.map_err(|e| AppError::DbError(e.to_string()))?;
+    let Some((path, own)) = session
+        .and_then(|s| Some((s.working_repo_path.filter(|p| !p.is_empty())?, s.base_repo_path.is_some())))
+    else {
+        return Ok(SessionDirty::default());
+    };
+    // Sync git calls off the async executor (worktree.rs convention).
+    Ok(tokio::task::spawn_blocking(move || {
+        let path = Path::new(&path);
+        SessionDirty {
             has_repo: true,
-            // Sync git call off the async executor (worktree.rs convention).
-            dirty_count: tokio::task::spawn_blocking(move || {
-                crate::core::worktree::working_tree_dirty_count(std::path::Path::new(&path))
-            })
-            .await
-            .unwrap_or(0),
-        },
-        None => SessionDirty {
-            has_repo: false,
-            dirty_count: 0,
-        },
+            dirty_count: crate::core::worktree::working_tree_dirty_count(path),
+            worktree: if own { crate::core::worktree_close::preview(path) } else { None },
+        }
     })
+    .await
+    .unwrap_or_else(|_| SessionDirty { has_repo: true, ..Default::default() }))
 }
 
 /// C1: the kept-worktree path for a closed worktree-session, if its isolated
@@ -1558,19 +1561,17 @@ pub async fn get_session_phase(
 /// The previous version called `storage.close_session` directly, so it set
 /// `closed_at` but left the subprocesses running — a session that "closed" in
 /// the DB yet kept taking turns. Routing through core fixes that.
+/// `delete_ignored_files` is the dialogs' "Close and delete these too"; absent,
+/// the files git ignores that are no build output stay in the kept worktree.
 #[tauri::command]
 #[specta::specta]
 pub async fn close_session(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
     archive: bool,
+    delete_ignored_files: Option<bool>,
 ) -> Result<(), AppError> {
-    core.close_session(
-        &session_id,
-        archive,
-        crate::core::close_learnings::ClosePath::User,
-    )
-    .await?;
+    core.close_session_by_user(&session_id, archive, delete_ignored_files.unwrap_or(false)).await?;
     Ok(())
 }
 
@@ -1615,6 +1616,33 @@ mod tests {
         let s = Arc::new(Storage::memory().await.unwrap());
         let b = SignalingBridge::new();
         (s, b)
+    }
+
+    /// The close dialogs' read: a session in a worktree of its own names the
+    /// ignored files, one in the user's checkout names none, and changes in
+    /// the worktree keep it whole.
+    #[tokio::test]
+    async fn the_close_dialog_reads_what_stays_and_what_goes() {
+        let (s, _) = setup().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (base, wt) = crate::core::worktree_close::worktree_with_a_report(dir.path(), "own");
+        s.create_session("own", "t", Some(wt.to_str().unwrap())).await.unwrap();
+        s.set_session_base_repo("own", Some(base.to_str().unwrap())).await.unwrap();
+        s.create_session("direct", "t", Some(base.to_str().unwrap())).await.unwrap();
+        s.create_session("bare", "t", None).await.unwrap();
+
+        let own = session_dirty(&s, "own").await.unwrap();
+        assert_eq!((own.has_repo, own.dirty_count), (true, 0));
+        let seen = own.worktree.unwrap();
+        assert_eq!((seen.files.shown[0].name.as_str(), seen.build.shown[0].name.as_str()), ("REPORT.md", "target/"));
+        assert!(session_dirty(&s, "direct").await.unwrap().worktree.is_none());
+        let bare = session_dirty(&s, "bare").await.unwrap();
+        assert!(!bare.has_repo && bare.worktree.is_none());
+
+        std::fs::write(wt.join("wip.rs"), "").unwrap();
+        let own = session_dirty(&s, "own").await.unwrap();
+        assert_eq!(own.dirty_count, 1);
+        assert_eq!(own.worktree.unwrap().kept_whole.as_deref(), Some("1 uncommitted change"));
     }
 
     /// Findings `07e1353d` / `0e5b3774`: both create paths return the session

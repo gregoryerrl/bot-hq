@@ -27,6 +27,8 @@ and in `docs/rebuild-archive/`.
 
 **An agent is told who ended its turn.** When bot-hq stopped an agent in a turn, because of the agent's own halt, a Pause, a newer message or a restart, the agent saw only "interrupted by user" or a refused call, and could take it for your refusal. Its next turn now opens with one sentence that says why the last one ended.
 
+**Closing a session deletes no file without saying so.** A session's worktree was removed when nothing in it was uncommitted, and the files git ignores went with it: a report, a log, an environment file. Now only build output goes. With any other ignored file in it the worktree stays, and the close dialog, the close card, a Driver's answer and the session's chat name what stays and what goes, with sizes. "Close and delete these too" in the dialog deletes those files as well, and a Driver can say the same.
+
 **A library file is indexed also while the database is busy.** After a write or a save, and after a change made outside bot-hq, the index step is tried again for some seconds when another write is in the way. Before, the answer was "written but NOT indexed" at the first try.
 
 **A Driver's read of what changed leaves nothing out at its edge.** `app_control since` left out a document or a finding written in the same millisecond as the mark it starts from. Such a one is told now, and told again in every read that starts from a mark of that time; a document's time in the reply is then the mark's. (#276)

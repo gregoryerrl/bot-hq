@@ -1147,6 +1147,46 @@ async fn driver_lifecycle_closes_archives_and_reopens_through_native_paths() {
     f.end().await;
 }
 
+/// A controller's close answers what became of the session's worktree, says it
+/// in that session's chat, and deletes an ignored file only on the word for it.
+#[tokio::test]
+async fn driver_lifecycle_close_says_what_it_did_with_the_worktree() {
+    let f = driver_fixture(false).await;
+    let s = &f.state.storage;
+    let dir = tempfile::tempdir().unwrap();
+    for (id, word) in [("plain", false), ("word", true)] {
+        let (base, wt) = crate::core::worktree_close::worktree_with_a_report(dir.path(), id);
+        s.create_session(id, id, Some(wt.to_str().unwrap())).await.unwrap();
+        s.set_session_base_repo(id, Some(base.to_str().unwrap())).await.unwrap();
+        let card = f.state.bridge.close_recap(id).await.card;
+        assert!(card.contains("Kept in its worktree: `REPORT.md` (12 bytes). Deleted as build output: `target/` ("), "{card}");
+        let mut ask = serde_json::json!({"action":"close","session_id":id});
+        if word {
+            ask["delete_ignored_files"] = true.into();
+        }
+        let answer = driver_rpc(&f.state, ask).await.unwrap()["result"].clone();
+        assert_eq!(answer["status"], "closed");
+        let worktree = &answer["worktree"];
+        assert_eq!(worktree["state"], if word { "removed" } else { "kept" }, "{answer}");
+        let named = &worktree[if word { "deleted" } else { "kept" }]["files"][0];
+        assert_eq!((&named["name"], &named["size"]), (&"REPORT.md".into(), &"12 bytes".into()));
+        assert_eq!(wt.join("REPORT.md").exists(), !word);
+        assert!(!wt.join("target").exists());
+        let rows = s.messages_for_session(id, None).await.unwrap();
+        let said = if word { "Files git ignores that went with it: `REPORT.md` (12 bytes), `target/` (" } else { "Kept in it: `REPORT.md` (12 bytes). Deleted from it: `target/` (" };
+        assert!(rows.iter().any(|m| m.content.contains(said)), "{id}: {:?}", rows.iter().map(|m| &m.content).collect::<Vec<_>>());
+    }
+    // A session in the user's own checkout: nothing of it is a close's to delete.
+    let own = dir.path().join("myproject");
+    std::fs::write(own.join("REPORT.md"), "the user's").unwrap();
+    s.create_session("direct", "direct", Some(own.to_str().unwrap())).await.unwrap();
+    assert!(!f.state.bridge.close_recap("direct").await.card.contains("worktree"));
+    let answer = driver_rpc(&f.state, serde_json::json!({"action":"close","session_id":"direct","delete_ignored_files":true})).await.unwrap();
+    assert!(answer["result"]["worktree"].is_null(), "{answer}");
+    assert!(own.join("REPORT.md").exists());
+    f.end().await;
+}
+
 #[tokio::test]
 async fn driver_lifecycle_reopen_reports_startup_failure_without_reclosing() {
     let f = driver_fixture(false).await;

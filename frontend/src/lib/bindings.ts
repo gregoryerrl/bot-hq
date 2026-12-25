@@ -447,10 +447,12 @@ async getSessionPhase(sessionId: string) : Promise<Result<string | null, AppErro
  * The previous version called `storage.close_session` directly, so it set
  * `closed_at` but left the subprocesses running — a session that "closed" in
  * the DB yet kept taking turns. Routing through core fixes that.
+ * `delete_ignored_files` is the dialogs' "Close and delete these too"; absent,
+ * the files git ignores that are no build output stay in the kept worktree.
  */
-async closeSession(sessionId: string, archive: boolean) : Promise<Result<null, AppError>> {
+async closeSession(sessionId: string, archive: boolean, deleteIgnoredFiles: boolean | null) : Promise<Result<null, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("close_session", { sessionId, archive }) };
+    return { status: "ok", data: await TAURI_INVOKE("close_session", { sessionId, archive, deleteIgnoredFiles }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -3522,6 +3524,22 @@ claude_config_dir: string | null;
  */
 runtime: string; favorite?: boolean }
 /**
+ * One ignored file or folder, as it is said.
+ */
+export type NamedFile = { 
+/**
+ * Its path in the worktree; a folder ends in `/`.
+ */
+name: string; 
+/**
+ * "12.0 KB", or that it was not read.
+ */
+size: string }
+/**
+ * The first names of a list, and how many more there are.
+ */
+export type NamedFiles = { shown: NamedFile[]; more: number }
+/**
  * Where the native area stands, for whoever shows that it is at work.
  */
 export type NativeHealthView = { 
@@ -4509,13 +4527,18 @@ useWorktree: boolean | null;
  */
 participants: ParticipantPick[] | null }
 /**
- * Uncommitted-work probe for the close-confirm dialog: how many entries
- * `git status --porcelain` reports in the session's working tree. `has_repo`
- * is false for a repo-less session (nothing to warn about). Best-effort —
- * never an error path that could block closing. Return struct uses snake_case
- * (mirrors `SessionInfo`); the React side reads `has_repo` / `dirty_count`.
+ * What a close would do with the session's working tree, for the close-confirm
+ * dialogs: how many entries `git status --porcelain` reports there, and — for
+ * a session in a worktree of its own — which files git ignores stay or go
+ * (`core::worktree_close::preview`). `has_repo` is false for a repo-less
+ * session. Best-effort — never an error path that could block closing. Return
+ * struct uses snake_case (mirrors `SessionInfo`).
  */
-export type SessionDirty = { has_repo: boolean; dirty_count: number }
+export type SessionDirty = { has_repo: boolean; dirty_count: number; 
+/**
+ * `None`: no worktree of its own, so a close deletes nothing.
+ */
+worktree: WorktreePreview | null }
 export type SessionDocumentView = { id: number; session_id: string; slug: string; body: string; created_at: string; updated_at: string; phase: string | null; 
 /**
  * `user_action` for one of the user's action items (feedback #89): the
@@ -5213,6 +5236,22 @@ name: string;
  * Lowercased extension without the dot, so the UI can pick a renderer.
  */
 extension: string; text: string | null; base64: string | null; bytes: number }
+/**
+ * What a close would do, for the card and the two dialogs.
+ */
+export type WorktreePreview = { 
+/**
+ * The worktree stays as it is, and why.
+ */
+kept_whole: string | null; 
+/**
+ * Ignored files that are no build output: they stay, in the worktree.
+ */
+files: NamedFiles; 
+/**
+ * Build output, which goes.
+ */
+build: NamedFiles }
 
 /** tauri-specta globals **/
 

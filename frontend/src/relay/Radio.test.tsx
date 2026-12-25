@@ -105,6 +105,7 @@ let forYouFail: boolean;
 let stuck: unknown[];
 let stuckFail: boolean;
 let dirty = 0;
+let worktree: unknown = null;
 /** The approved gates that wait for their window. */
 let scheduled: unknown[] = [];
 let watches: unknown[] = [];
@@ -162,6 +163,7 @@ beforeEach(() => {
   stuck = [];
   stuckFail = false;
   dirty = 0;
+  worktree = null;
   scheduled = [];
   watches = [];
   watchesFail = false;
@@ -258,7 +260,7 @@ beforeEach(() => {
       case "list_scheduled_gates":
         return scheduled;
       case "check_session_dirty":
-        return { dirty_count: dirty };
+        return { dirty_count: dirty, worktree };
       case "list_session_watches":
         if (watchesFail) throw { kind: "DbError", message: "unreadable" };
         return a["sessionId"] === "s-drv" ? watches : [];
@@ -1571,6 +1573,55 @@ describe("the radio's Log and Control", () => {
     fireEvent.click(radio().getByRole("button", { name: "Close…" }));
     fireEvent.click(within(await radio().findByRole("alertdialog")).getByRole("button", { name: "Close it" }));
     await waitFor(() => expect(calls("close_session")).toEqual([["close_session", { sessionId: "s-drv", archive: true }]]));
+  });
+
+  it("names what a close keeps and deletes, and deletes the kept files only by the second button", async () => {
+    worktree = {
+      kept_whole: null,
+      files: { shown: [{ name: "REPORT.md", size: "12 bytes" }], more: 2 },
+      build: { shown: [{ name: "target/", size: "3.0 GB" }], more: 0 },
+    };
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    fireEvent.click(await radio().findByRole("button", { name: "Close…" }));
+    let ask = within(await radio().findByRole("alertdialog"));
+    expect(ask.getByText("Kept in its worktree:")).toBeInTheDocument();
+    expect(ask.getByText("Deleted as build output:")).toBeInTheDocument();
+    expect(ask.getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "REPORT.md (12 bytes)",
+      "2 more",
+      "target/ (3.0 GB)",
+    ]);
+    fireEvent.click(ask.getByRole("button", { name: "Close it" }));
+    await waitFor(() => expect(calls("close_session")).toEqual([["close_session", { sessionId: "s-drv", archive: true }]]));
+    await waitFor(() => expect(radio().queryByRole("alertdialog")).toBeNull());
+    fireEvent.click(radio().getByRole("button", { name: "Close…" }));
+    ask = within(await radio().findByRole("alertdialog"));
+    fireEvent.click(ask.getByRole("button", { name: "Close and delete these too" }));
+    await waitFor(() =>
+      expect(calls("close_session")[1]).toEqual(["close_session", { sessionId: "s-drv", archive: true, deleteIgnoredFiles: true }]),
+    );
+  });
+
+  it("offers no second button when a close has no file of somebody's to delete", async () => {
+    for (const [seen, changed, says] of [
+      [{ kept_whole: null, files: { shown: [], more: 0 }, build: { shown: [{ name: "dist/", size: "1.0 MB" }], more: 0 } }, 0, "Deleted with its worktree, as build output:"],
+      [{ kept_whole: "it is locked", files: { shown: [], more: 0 }, build: { shown: [], more: 0 } }, 0, "Its worktree is kept whole: it is locked."],
+      [{ kept_whole: "1 uncommitted change", files: { shown: [], more: 0 }, build: { shown: [], more: 0 } }, 1, "1 uncommitted file is kept in its worktree, not committed."],
+    ] as const) {
+      worktree = seen;
+      dirty = changed;
+      renderRelay();
+      await radio().findByRole("region", { name: "Driver of alpha" });
+      fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+      fireEvent.click(await radio().findByRole("button", { name: "Close…" }));
+      const ask = await radio().findByRole("alertdialog");
+      expect(ask).toHaveTextContent(says);
+      expect(ask.textContent?.match(/kept/g) ?? []).toHaveLength(says.includes("kept") ? 1 : 0);
+      expect(within(ask).queryByRole("button", { name: "Close and delete these too" })).toBeNull();
+      cleanup();
+    }
   });
 
   it("pauses a session under the station, one opened at a time, and never the Driver for it", async () => {

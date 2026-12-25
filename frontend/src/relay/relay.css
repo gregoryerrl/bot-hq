@@ -680,6 +680,9 @@
 .relay .rl-confirm.rl-ask { margin-top: 0; border-color: var(--accent-line); background: var(--selected); }
 .relay .rl-confirm p { margin: 0 0 8px; color: var(--ink); }
 .relay .rl-confirm button { margin-right: 8px; }
+.relay .rl-atclose { margin: 0 0 8px; color: var(--ink); }
+.relay .rl-atclose ul { list-style: none; margin: 2px 0 0; padding: 0 0 0 12px; color: var(--text); }
+.relay .rl-atclose li { overflow-wrap: anywhere; }
 .relay .rl-meter { margin: 4px 0; color: var(--text); }
 .relay .rl-newsession { margin-left: 10px; }
 

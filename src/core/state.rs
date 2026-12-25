@@ -6,6 +6,7 @@ use crate::core::broadcast::{broadcast_user_message, Authored};
 use crate::core::close_learnings;
 use crate::core::ipav::IpavPhase;
 use crate::core::session::{spawn_existing_session, SessionAgent, SessionHandle};
+use crate::core::worktree_close::WorktreeFate;
 use crate::paths::Paths;
 use crate::signaling::{SignalingBridge, SignalingEvent, SignalingServer};
 use crate::storage::{MessageKind, Session, Storage};
@@ -1685,14 +1686,21 @@ impl AppState {
         archive: bool,
         path: close_learnings::ClosePath,
     ) -> Result<()> {
-        self.close_session_inner(id, archive, path, None).await
+        self.close_session_inner(id, archive, path, false, None).await.map(|_| ())
     }
 
-    pub(crate) async fn close_session_controlled(self: &Arc<Self>, id: &str, archive: bool, claim: &crate::signaling::ControlClaim, audit: i64) -> Result<()> {
-        self.close_session_inner(id, archive, close_learnings::ClosePath::User, Some((claim, audit))).await
+    /// The user's own Close, with their word on the files git ignores in the
+    /// session's worktree: `delete_ignored` takes those that are no build
+    /// output along with it (`core::worktree_close`).
+    pub async fn close_session_by_user(self: &Arc<Self>, id: &str, archive: bool, delete_ignored: bool) -> Result<WorktreeFate> {
+        self.close_session_inner(id, archive, close_learnings::ClosePath::User, delete_ignored, None).await
     }
 
-    async fn close_session_inner(self: &Arc<Self>, id: &str, archive: bool, path: close_learnings::ClosePath, control: Option<(&crate::signaling::ControlClaim, i64)>) -> Result<()> {
+    pub(crate) async fn close_session_controlled(self: &Arc<Self>, id: &str, archive: bool, delete_ignored: bool, claim: &crate::signaling::ControlClaim, audit: i64) -> Result<WorktreeFate> {
+        self.close_session_inner(id, archive, close_learnings::ClosePath::User, delete_ignored, Some((claim, audit))).await
+    }
+
+    async fn close_session_inner(self: &Arc<Self>, id: &str, archive: bool, path: close_learnings::ClosePath, delete_ignored: bool, control: Option<(&crate::signaling::ControlClaim, i64)>) -> Result<WorktreeFate> {
         if let Some((claim, _)) = control { self.bridge.authorize_control_effect(claim).await?; }
         let decision = self.close_epilogue_decision(id, path).await;
         // One short hold decides both facts: is an epilogue ALREADY in flight
@@ -1717,7 +1725,7 @@ impl AppState {
         // has to be a compile error, not a silently inert feature.
         match close_learnings::plan(decision, claimed, in_flight) {
             close_learnings::ClosePlan::TearDownNow => {
-                self.teardown_session(id, Some(archive), control).await
+                self.teardown_session(id, Some(archive), delete_ignored, control).await
             }
             close_learnings::ClosePlan::JoinInFlight => {
                 if let Some((claim, audit)) = control {
@@ -1725,7 +1733,7 @@ impl AppState {
                     let _guard = lifecycle.lock().await;
                     self.bridge.close_controlled_session_row(claim, id, archive, audit).await?;
                     self.bridge.notify_session_closed(id.to_string());
-                    return Ok(());
+                    return Ok(WorktreeFate::Later);
                 }
                 // The other close owns the teardown; doing it here kills the
                 // learnings turn it just started (B2-5). The row is already
@@ -1750,7 +1758,7 @@ impl AppState {
                     archive,
                     "close: an epilogue is already in flight; leaving the teardown to it"
                 );
-                Ok(())
+                Ok(WorktreeFate::Later)
             }
             close_learnings::ClosePlan::RunEpilogueFirst => {
                 // Closed and off the UI's hands from here; the turn is epilogue.
@@ -1773,14 +1781,14 @@ impl AppState {
                     // `archive` is already applied — the row closed before the
                     // turn. Retain ownership through teardown: otherwise a
                     // reopen in the gap could be killed by this old close.
-                    if let Err(e) = this.teardown_session(&sid, None, None).await {
+                    if let Err(e) = this.teardown_session(&sid, None, delete_ignored, None).await {
                         tracing::warn!(?e, session_id = %sid, "close epilogue: teardown failed");
                     }
                     // Release on both success and failure, without stranding
                     // the session on an old close-out claim.
                     this.epilogue_in_flight.lock().await.remove(&sid);
                 });
-                Ok(())
+                Ok(WorktreeFate::Later)
             }
         }
     }
@@ -2014,7 +2022,7 @@ impl AppState {
     /// and `None` when [`Self::close_session`]'s D15 epilogue arm already
     /// closed it — the row is closed once, before the epilogue, so the UI never
     /// waits on a learnings turn.
-    async fn teardown_session(&self, id: &str, archive: Option<bool>, control: Option<(&crate::signaling::ControlClaim, i64)>) -> Result<()> {
+    async fn teardown_session(&self, id: &str, archive: Option<bool>, delete_ignored: bool, control: Option<(&crate::signaling::ControlClaim, i64)>) -> Result<WorktreeFate> {
         let lifecycle = self.lifecycle_lock(id);
         let _lifecycle = lifecycle.lock().await;
         let mut retired_handle = None;
@@ -2048,7 +2056,7 @@ impl AppState {
             if let Some((claim, _)) = control { self.bridge.authorize_control_effect(claim).await?; }
             if !self.mark_closing(id, true) {
                 tracing::debug!(session_id = %id, "teardown already in progress; joining it");
-                return Ok(());
+                return Ok(WorktreeFate::Later);
             }
             let handle = sessions.remove(id);
             // **Row close BEFORE the kills** (round 13). The kill reaches the
@@ -2133,28 +2141,27 @@ impl AppState {
         // then closed without a follow-up message would otherwise linger).
         self.pending_reconcile.lock().await.remove(id);
         // Worktree-isolated session: remove its worktree if (and only if) it
-        // is clean. Never forced — a dirty worktree outlives the session so
-        // uncommitted work is recoverable; the session branch always survives.
+        // is clean and holds no ignored file but build output, or the closer
+        // gave the word for those (`core::worktree_close`). Never forced — a
+        // kept worktree outlives the session so its files are recoverable; the
+        // session branch always survives. Whatever was kept or deleted is said
+        // in the session's chat.
+        let mut fate = WorktreeFate::None;
         if let Ok(Some(row)) = self.storage.get_session(id).await {
             if let (Some(base), Some(wt)) = (row.base_repo_path, row.working_repo_path) {
                 let sid = id.to_string();
-                let outcome = tokio::task::spawn_blocking(move || {
-                    crate::core::worktree::remove_worktree_if_clean(
+                match tokio::task::spawn_blocking(move || {
+                    crate::core::worktree_close::close_worktree(
                         std::path::Path::new(&base),
                         std::path::Path::new(&wt),
+                        delete_ignored,
                     )
                 })
-                .await;
-                use crate::core::worktree::RemoveOutcome;
-                match outcome {
-                    Ok(RemoveOutcome::Removed) => {
-                        tracing::info!(session_id = %sid, "session worktree removed (clean)");
-                    }
-                    Ok(RemoveOutcome::Kept(reason)) => {
-                        tracing::warn!(session_id = %sid, %reason, "session worktree KEPT (dirty) — recover or remove it manually");
-                    }
-                    Ok(RemoveOutcome::Gone) => {
-                        tracing::debug!(session_id = %sid, "session worktree already gone");
+                .await
+                {
+                    Ok(closed) => {
+                        tracing::info!(session_id = %sid, fate = ?closed, "the session's worktree at its close");
+                        fate = closed;
                     }
                     Err(e) => {
                         tracing::warn!(?e, session_id = %sid, "worktree removal task failed");
@@ -2162,13 +2169,16 @@ impl AppState {
                 }
             }
         }
+        if let Some(said) = fate.row() {
+            crate::core::post_system_notice(&self.storage, Some(&*self.bridge), id, MessageKind::SystemNotice, said, None).await;
+        }
         // Tell the UI the session is closed so it can navigate away from the
         // (now-closed) session view + refresh its session lists.
         self.bridge.notify_session_closed(id.to_string());
         // Tail done: the session may be respawned again (Archive panel,
         // "reopen for review").
         self.mark_closing(id, false);
-        Ok(())
+        Ok(fate)
     }
 
     pub async fn list_active_sessions(&self) -> Result<Vec<Session>> {
@@ -3954,6 +3964,27 @@ mod tests {
         assert!(!state.epilogue_in_flight.lock().await.contains("s1"), "a failed row close must not poison all future closes");
         assert!(storage.get_session("s1").await.unwrap().unwrap().closed_at.is_none());
         assert!(state.sessions.lock().await.contains_key("s1"));
+    }
+
+    /// A close that joins another one decides nothing about the worktree: it
+    /// says so, and its word to delete is not carried out by the other.
+    #[tokio::test]
+    async fn a_close_that_joins_another_leaves_the_worktree_to_it() {
+        let (state, storage, tmp) = state_with_stub().await;
+        let state = Arc::new(state);
+        let (base, wt) = crate::core::worktree_close::worktree_with_a_report(tmp.path(), "s1");
+        sqlx::query("UPDATE sessions SET working_repo_path = ?, base_repo_path = ? WHERE id = 's1'")
+            .bind(wt.to_str().unwrap()).bind(base.to_str().unwrap()).execute(storage.pool()).await.unwrap();
+        state.epilogue_in_flight.lock().await.insert("s1".into());
+        let fate = state.close_session_by_user("s1", false, true).await.unwrap();
+        assert_eq!(fate, WorktreeFate::Later);
+        assert_eq!(fate.json()["state"], "later");
+        assert!(wt.join("REPORT.md").exists() && wt.join("target").exists());
+        state.epilogue_in_flight.lock().await.remove("s1");
+        state.mark_closing("s1", true);
+        assert_eq!(state.close_session_by_user("s1", false, true).await.unwrap(), WorktreeFate::Later);
+        assert!(wt.join("REPORT.md").exists());
+        state.mark_closing("s1", false);
     }
 
     #[tokio::test]

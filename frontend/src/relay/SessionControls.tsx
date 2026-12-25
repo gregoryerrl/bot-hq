@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useState } from "react";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { SessionPause } from "../lib/bindings";
+import { canDeleteToo, DELETE_TOO, worktreeLines, type AtClose } from "../lib/worktreeClose";
 import { pausedByLine } from "../lib/pause";
 import { cn } from "../lib/cn";
 import { formatShort } from "../lib/time";
@@ -53,7 +54,7 @@ export function useSessionControls(sessionId: string) {
   const { paused, line } = useSessionStateLine(sessionId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<{ dirty: number | null } | null>(null);
+  const [confirm, setConfirm] = useState<{ seen: AtClose | null } | null>(null);
 
   const run = async (command: string, args: Record<string, unknown>) => {
     if (busy) return;
@@ -71,13 +72,13 @@ export function useSessionControls(sessionId: string) {
   const askClose = async () => {
     if (busy) return;
     setError(null);
-    let dirty: number | null = null;
+    let seen: AtClose | null = null;
     try {
-      dirty = (await invoke<{ dirty_count: number }>("check_session_dirty", { sessionId })).dirty_count;
+      seen = await invoke<AtClose>("check_session_dirty", { sessionId });
     } catch {
       // The classic Close opens its confirmation whether or not the probe answers.
     }
-    setConfirm({ dirty });
+    setConfirm({ seen });
   };
 
   return {
@@ -91,6 +92,8 @@ export function useSessionControls(sessionId: string) {
     pause: () => void run("cancel_session_turn", { sessionId }),
     resume: () => void run("resume_session", { sessionId }),
     close: () => void run("close_session", { sessionId, archive: true }),
+    /** With the word that the files git ignores go with the worktree. */
+    closeAndDelete: () => void run("close_session", { sessionId, archive: true, deleteIgnoredFiles: true }),
   };
 }
 
@@ -117,7 +120,7 @@ export function ControlButtons({ controls: c }: { controls: Controls }) {
 
 /** What Close asks, and what the last of the three commands answered when it failed. */
 export function ControlAsk({
-  controls: { confirm, busy, error, close, keepOpen },
+  controls: { confirm, busy, error, close, closeAndDelete, keepOpen },
   noun,
   title,
 }: {
@@ -126,19 +129,37 @@ export function ControlAsk({
   title: string;
 }) {
   const what = `Close the ${noun} “${title}”`;
+  const dirty = confirm?.seen?.dirty_count ?? 0;
   return (
     <>
       {confirm && (
         <div role="alertdialog" aria-label={what} className="rl-confirm">
           <p>
             {what}? Its runtime is stopped and the session archived.
-            {confirm.dirty !== null && confirm.dirty > 0
-              ? ` ${confirm.dirty} uncommitted file${confirm.dirty === 1 ? " is" : "s are"} kept in its worktree, not committed.`
+            {dirty > 0
+              ? ` ${dirty} uncommitted file${dirty === 1 ? " is" : "s are"} kept in its worktree, not committed.`
               : ""}
           </p>
+          {worktreeLines(confirm.seen).map((line) => (
+            <div key={line.text} className="rl-atclose">
+              {line.text}
+              {line.names.length > 0 && (
+                <ul>
+                  {line.names.map((name) => (
+                    <li key={name}>{name}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ))}
           <button type="button" className="rl-solid" disabled={busy} onClick={close}>
             Close it
           </button>
+          {canDeleteToo(confirm.seen) && (
+            <button type="button" className="rl-soft" disabled={busy} onClick={closeAndDelete}>
+              {DELETE_TOO}
+            </button>
+          )}
           <button type="button" className="rl-soft" disabled={busy} onClick={keepOpen}>
             Keep it open
           </button>

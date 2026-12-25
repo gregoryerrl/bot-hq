@@ -26,7 +26,9 @@ pub(crate) enum AppControlRequest {
     /// Keep a session the caller directs at rest under the caller's own halt
     /// (`bridge::control_hold`).
     Hold { session_id: String, reason: String },
-    Close { session_id: String, #[serde(default)] archive: bool },
+    /// `delete_ignored_files`: the controller's word that the files git ignores
+    /// go with the session's worktree (`core::worktree_close`).
+    Close { session_id: String, #[serde(default)] archive: bool, #[serde(default)] delete_ignored_files: bool },
     Reopen { session_id: String },
     Send {
         session_id: String,
@@ -565,10 +567,10 @@ impl SignalingBridge {
                 let paused = core.pause_session_controlled(&session_id, claim, audit).await?;
                 Ok(json!({"session_id":session_id, "status":if paused {"pause_requested"} else {"not_running"}}))
             }
-            AppControlRequest::Close { session_id, archive } => {
-                core.close_session_controlled(&session_id, archive, claim, audit).await?;
+            AppControlRequest::Close { session_id, archive, delete_ignored_files } => {
+                let worktree = core.close_session_controlled(&session_id, archive, delete_ignored_files, claim, audit).await?;
                 let row = storage.get_session(&session_id).await?.context("target session no longer exists")?;
-                Ok(json!({"session_id":session_id,"status":if row.closed_at.is_some() {"closed"} else {"close_requested"},"closed_at":row.closed_at,"archived":row.archived != 0}))
+                Ok(json!({"session_id":session_id,"status":if row.closed_at.is_some() {"closed"} else {"close_requested"},"closed_at":row.closed_at,"archived":row.archived != 0,"worktree":worktree.json()}))
             }
             AppControlRequest::Reopen { session_id } => {
                 let (moved, startup_error) = core.reopen_session_controlled(&session_id, claim).await?;

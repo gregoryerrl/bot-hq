@@ -32,6 +32,7 @@ pub mod webview_watchdog;
 pub mod updates;
 pub mod watchdog;
 pub mod worktree;
+pub mod worktree_close;
 
 pub use activity::{ActivityTracker, SessionActivity};
 pub use close_learnings::{decide as decide_close_epilogue, Epilogue};

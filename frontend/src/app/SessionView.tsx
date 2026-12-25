@@ -14,6 +14,7 @@ import { useContextStore } from "../stores/context";
 import { useDragResize } from "../hooks/useDragResize";
 import { useChatStore } from "../stores/chat";
 import { formatTimestamp } from "../lib/time";
+import { canDeleteToo, DELETE_TOO, worktreeLines, type AtClose } from "../lib/worktreeClose";
 import { ChatInput } from "../components/ChatInput";
 import { useSessionComposer } from "../hooks/useSessionComposer";
 import { useSessionHalt } from "../hooks/useSessionHalts";
@@ -307,7 +308,8 @@ export function SessionView() {
   const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   // B4: # of uncommitted entries in the session's working tree, probed when the
   // user opens the close-confirm so the dialog can warn the work will be kept.
-  const [dirtyCount, setDirtyCount] = useState(0);
+  const [atClose, setAtClose] = useState<AtClose | null>(null);
+  const dirtyCount = atClose?.dirty_count ?? 0;
   // B2: live agent health for this session (drives the header dots).
   const health = useHealthStore((s) => s.bySession[sessionId]);
   const attention = useHealthStore((s) => s.attentionBySession[sessionId]);
@@ -339,14 +341,20 @@ export function SessionView() {
 
   // The actual force-close, fired only after the user confirms in the dialog.
   // The backend kill is unconditional — it does not wait for an in-flight turn.
-  const onCloseSession = async () => {
+  // `alsoIgnored`: the dialog's second button, the word that the files git
+  // ignores go with the worktree.
+  const onCloseSession = async (alsoIgnored = false) => {
     setShowCloseConfirm(false);
     setClosing(true);
     setCloseError(null);
     try {
       // On success the `session:closed` event (listener below) navigates back
       // to the dashboard, so this component unmounts — no need to reset state.
-      await invoke("close_session", { sessionId, archive: true });
+      await invoke("close_session", {
+        sessionId,
+        archive: true,
+        ...(alsoIgnored ? { deleteIgnoredFiles: true } : {}),
+      });
     } catch (e) {
       setCloseError(errorMessage(e));
       setClosing(false);
@@ -354,15 +362,13 @@ export function SessionView() {
   };
 
   // B4: probe for uncommitted work before opening the close-confirm, so the
-  // dialog can warn the user it'll be kept (not committed). Best-effort — the
+  // dialog can warn the user it'll be kept (not committed), and for the files
+  // git ignores, so it can say which stay and which go. Best-effort — the
   // dialog opens regardless if the probe fails.
   const onCloseClick = async () => {
-    setDirtyCount(0);
+    setAtClose(null);
     try {
-      const d = await invoke<{ dirty_count: number }>("check_session_dirty", {
-        sessionId,
-      });
-      setDirtyCount(d.dirty_count);
+      setAtClose(await invoke<AtClose>("check_session_dirty", { sessionId }));
     } catch {
       // ignore — show the dialog without the warning
     }
@@ -686,12 +692,23 @@ export function SessionView() {
                 in this session's working tree will be kept, not committed.
               </span>
             )}
+            {worktreeLines(atClose).map((line) => (
+              <span key={line.text} className="mt-2 block">
+                {line.text}
+                {line.names.map((name) => (
+                  <span key={name} className="block break-all pl-4 font-code-sm text-code-sm text-on-surface-variant">
+                    {name}
+                  </span>
+                ))}
+              </span>
+            ))}
           </>
         }
         confirmLabel="Force-close"
         cancelLabel="Keep open"
         confirmVariant="danger"
-        onConfirm={onCloseSession}
+        also={canDeleteToo(atClose) ? { label: DELETE_TOO, onClick: () => void onCloseSession(true) } : undefined}
+        onConfirm={() => void onCloseSession()}
         onCancel={() => setShowCloseConfirm(false)}
       />
 

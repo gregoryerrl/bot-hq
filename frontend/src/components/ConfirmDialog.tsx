@@ -11,6 +11,8 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   /** `danger` for destructive/irreversible actions, `primary` otherwise. */
   confirmVariant?: "primary" | "danger";
+  /** A second way to go ahead, between the two buttons. */
+  also?: { label: string; onClick: () => void };
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -32,6 +34,7 @@ export function ConfirmDialog({
   confirmLabel = "Confirm",
   cancelLabel = "Cancel",
   confirmVariant = "primary",
+  also,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -46,6 +49,11 @@ export function ConfirmDialog({
           <Button variant="ghost" onClick={onCancel}>
             {cancelLabel}
           </Button>
+          {also && (
+            <Button variant="secondary" onClick={also.onClick}>
+              {also.label}
+            </Button>
+          )}
           <Button variant={confirmVariant} onClick={onConfirm}>
             {confirmLabel}
           </Button>

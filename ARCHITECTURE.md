@@ -3228,8 +3228,17 @@ session and instruct it.
   repo. Hook identity stays per-session via `BOT_HQ_SESSION_ID` env at
   fire time.
 - **Close:** `close_session` removes the worktree only when clean (plain
-  `git worktree remove`, never `--force`); a dirty worktree is kept and
-  logged for manual recovery. The session branch always survives.
+  `git worktree remove`, never `--force`); one with changed or untracked
+  files is kept whole. That command deletes the files git IGNORES without a
+  word, so the close reads them first (`core::worktree_close`): with nothing
+  but build output (a short list of what a tool makes again) the worktree
+  goes; with any other ignored file its build output goes and it is kept with
+  the file; a read that fails, or a lock, keeps it whole. Whoever decides the
+  close can say that those files go too: `delete_ignored_files` on
+  `app_control close`, or the dialogs' second button; the agent's close card
+  has no such choice. The card, both dialogs, the controller's answer and a
+  row in the session's chat name what stays and what goes, by name and size
+  only. The session branch always survives.
 
 ---
 
