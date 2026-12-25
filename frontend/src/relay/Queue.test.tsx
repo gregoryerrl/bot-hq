@@ -618,8 +618,8 @@ describe("the queue's reads", () => {
     ];
     renderQueue();
     fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
-    expect(await screen.findByText("Answered: Yes — you")).toBeInTheDocument();
-    expect(screen.getByText("Answered: No — Who answered is not recorded (actor unreadable)")).toBeInTheDocument();
+    expect(await screen.findByText("You answered: Yes")).toBeInTheDocument();
+    expect(screen.getByText("Answered: No — who answered is not recorded (actor unreadable)")).toBeInTheDocument();
     expect(screen.getByText("Withdrawn — nobody answered it; who withdrew it is not recorded")).toBeInTheDocument();
     expect(screen.queryByText("still running")).toBeNull();
   });
@@ -671,7 +671,7 @@ describe("the queue's reads", () => {
     fireEvent.click(screen.getByRole("button", { name: "Answered" }));
     const run = within(await screen.findByRole("article", { name: "Run: git push origin feature" }));
     expect(run.getByRole("link", { name: "fix the parser #7" })).toHaveAttribute("href", "/relay/sessions/s-1");
-    expect(run.getByText("Answered: Approve — the Driver “fix the parser #7”")).toBeInTheDocument();
+    expect(run.getByText("The Driver “fix the parser #7” answered: Approve")).toBeInTheDocument();
     // Who read it and when, and how it ended, without opening it.
     expect(run.getByText(`Reviewed by eyes · ${formatShort("2026-12-21T10:01:00Z")}`)).toBeInTheDocument();
     expect(run.getByText("It ran and ended with an error (exit 1)")).toBeInTheDocument();

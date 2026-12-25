@@ -104,36 +104,39 @@ describe("the ledger", () => {
       card({ choice_id: "e", kind: "approval", options: ["Approve", "Reject"], status: "auto_running", asked_at: "2026-12-21T12:00:00Z" }),
     ];
     expect(ledger(rows).map((c) => c.choice_id)).toEqual(["b", "a", "c"]);
-    expect(words(rows[0])).toEqual({ what: "Answered: Yes", who: "you" });
+    // Who answered stands first: an answer can run to lines.
+    expect(words(rows[0])).toBe("You answered: Yes");
     // A Driver by its session's name, its slug off the screen.
-    expect(words(rows[1]).who).toBe("the Driver “alpha driver”");
-    expect(ledgerWords(rows[1], (id) => id).who).toBe("the Driver “s-x”");
+    expect(words(rows[1])).toBe("The Driver “alpha driver” answered: No");
+    expect(ledgerWords(rows[1], (id) => id)).toBe("The Driver “s-x” answered: No");
+    expect(words({ ...rows[0], picked_option: null })).toBe("You answered");
+    expect(words({ ...rows[0], decided_by: null, decided_by_unknown: "actor unreadable" })).toBe(
+      "Answered: Yes — who answered is not recorded (actor unreadable)",
+    );
   });
 
   it("names no withdrawer the row does not record, and keeps a recorded reason", () => {
     // The asker, the user's Discard, a close and a reviewer's finding all withdraw.
-    expect(words(card({ status: "withdrawn" }))).toEqual({
-      what: "Withdrawn",
-      who: "nobody answered it; who withdrew it is not recorded",
-    });
-    const withdrawn = (why: string) => words(card({ status: "withdrawn", picked_option: why })).what;
-    expect(withdrawn("withdrawn: blocking finding")).toBe("Withdrawn: blocking finding");
-    expect(withdrawn("withdrawn")).toBe("Withdrawn");
-    expect(withdrawn("the asker took it back")).toBe("Withdrawn: the asker took it back");
-    expect(words(card({ status: "withdrawn" })).what).not.toMatch(/participant|asked/);
+    const nobody = " — nobody answered it; who withdrew it is not recorded";
+    expect(words(card({ status: "withdrawn" }))).toBe(`Withdrawn${nobody}`);
+    const withdrawn = (why: string) => words(card({ status: "withdrawn", picked_option: why }));
+    expect(withdrawn("withdrawn: blocking finding")).toBe(`Withdrawn: blocking finding${nobody}`);
+    expect(withdrawn("withdrawn")).toBe(`Withdrawn${nobody}`);
+    expect(withdrawn("the asker took it back")).toBe(`Withdrawn: the asker took it back${nobody}`);
   });
 
   it("says what an allowed run did: refused, ran with its exit, or not known", () => {
     const auto = (over: Partial<Card>) => words(card({ kind: "approval", options: ["Approve", "Reject"], status: "auto_resolved", ...over }));
-    expect(auto({ run_refusal: "the repository moved" }).what).toBe(
-      "Allowed by a rule, refused before it ran: the repository moved",
+    const nobody = " — nobody was asked";
+    expect(auto({ run_refusal: "the repository moved" })).toBe(
+      `Allowed by a rule, refused before it ran: the repository moved${nobody}`,
     );
-    expect(auto({ exit_code: 0 }).what).toBe("Ran under an allow rule, without a card (exit 0)");
-    expect(auto({}).what).toBe("Settled under an allow rule, without a card; its result is not recorded");
-    expect(auto({ run_refusal: "x" }).what).not.toMatch(/^Ran/);
+    expect(auto({ exit_code: 0 })).toBe(`Ran under an allow rule, without a card (exit 0)${nobody}`);
+    expect(auto({})).toBe(`Settled under an allow rule, without a card; its result is not recorded${nobody}`);
+    expect(auto({ run_refusal: "x" })).not.toMatch(/^Ran/);
     expect(
-      words(card({ status: "answered", picked_option: "Approve", decided_by: "the user", run_refusal: "outside its window" })).what,
-    ).toBe("Answered: Approve · not run: outside its window");
+      words(card({ status: "answered", picked_option: "Approve", decided_by: "the user", run_refusal: "outside its window" })),
+    ).toBe("You answered: Approve · not run: outside its window");
   });
 
   it("says when the reviewer read a command and how it ended, and only what the row holds", () => {
@@ -159,7 +162,8 @@ describe("the ledger", () => {
   });
 
   it("never reads an unrecorded decider as the user", () => {
-    const w = words(card({ status: "answered", decided_by: null, decided_by_unknown: "actor row unreadable" }));
-    expect(w.who).toBe("Who answered is not recorded (actor row unreadable)");
+    expect(words(card({ status: "answered", decided_by: null, decided_by_unknown: "actor row unreadable" }))).toBe(
+      "Answered — who answered is not recorded (actor row unreadable)",
+    );
   });
 });

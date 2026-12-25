@@ -114,7 +114,6 @@ function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: 
  *  whole with its command; and what became of it. */
 function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: string) => string }) {
   const [open, setOpen] = useState(false);
-  const { what, who } = ledgerWords(r, titleOf);
   const { read, ended, failed } = runFacts(r);
   const line = cardLine(r);
   return (
@@ -138,9 +137,7 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
           {titleOf(r.session_id)}
         </Link>
       </small>
-      <span>
-        {what} — {who}
-      </span>
+      <span>{ledgerWords(r, titleOf)}</span>
       {read && <p className="rl-rr">{read}</p>}
       {ended && <p className={cn("rl-rr", failed ? "rl-no" : "rl-ok")}>{ended}</p>}
     </article>

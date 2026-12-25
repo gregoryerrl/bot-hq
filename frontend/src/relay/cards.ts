@@ -142,45 +142,40 @@ export function decidedBy(c: Pick<Card, "status" | "decided_by">): "you" | "driv
   return CONTROLLER.test(c.decided_by) ? "driver" : c.decided_by === "the user" ? "you" : null;
 }
 
-/** How a settled row reads on the Answered ledger, and who decided it.
- *  `titleOf` names a session. */
-export function ledgerWords(c: Card, titleOf: (sessionId: string) => string): { what: string; who: string } {
+/** How a settled row reads on the Answered ledger: who answered it stands
+ *  first, before an answer that can run to lines. `titleOf` names a session. */
+export function ledgerWords(c: Card, titleOf: (sessionId: string) => string): string {
   switch (c.status) {
-    case "answered":
-      return {
-        what:
-          (c.picked_option ? `Answered: ${c.picked_option}` : "Answered") +
-          (c.run_refusal ? ` · not run: ${c.run_refusal}` : ""),
-        who: c.decided_by !== null
-          ? deciderWords(c.decided_by, titleOf)
-          : `Who answered is not recorded${c.decided_by_unknown ? ` (${c.decided_by_unknown})` : ""}`,
-      };
+    case "answered": {
+      const answer = (c.picked_option ? `: ${c.picked_option}` : "") + (c.run_refusal ? ` · not run: ${c.run_refusal}` : "");
+      if (c.decided_by === null) {
+        return `Answered${answer} — who answered is not recorded${c.decided_by_unknown ? ` (${c.decided_by_unknown})` : ""}`;
+      }
+      const who = deciderWords(c.decided_by, titleOf);
+      return `${who.charAt(0).toUpperCase()}${who.slice(1)} answered${answer}`;
+    }
     case "withdrawn": {
       const why = c.picked_option?.replace(/^withdrawn\b[\s:—-]*/i, "").trim();
       // The asker, the user's Discard, the session's close and a reviewer's
       // finding all withdraw a card; the row names none of them, so neither
       // does the ledger. A queued gate's withdrawal keeps its reason in
       // `picked_option` (as `gate_status` reads it).
-      return {
-        what: why ? `Withdrawn: ${why}` : "Withdrawn",
-        who: "nobody answered it; who withdrew it is not recorded",
-      };
+      return `${why ? `Withdrawn: ${why}` : "Withdrawn"} — nobody answered it; who withdrew it is not recorded`;
     }
     case "superseded":
-      return { what: "Replaced by a newer card", who: "nobody answered it" };
+      return "Replaced by a newer card — nobody answered it";
     case "auto_resolved":
       // Settled under an allow rule: refused before it ran (`run_refusal`),
       // or run with its exit code recorded — or neither known.
-      return {
-        what: c.run_refusal
+      return `${
+        c.run_refusal
           ? `Allowed by a rule, refused before it ran: ${c.run_refusal}`
           : c.exit_code !== null
             ? `Ran under an allow rule, without a card (exit ${c.exit_code})`
-            : "Settled under an allow rule, without a card; its result is not recorded",
-        who: "nobody was asked",
-      };
+            : "Settled under an allow rule, without a card; its result is not recorded"
+      } — nobody was asked`;
     default:
-      return { what: c.status, who: "" };
+      return c.status;
   }
 }
 
