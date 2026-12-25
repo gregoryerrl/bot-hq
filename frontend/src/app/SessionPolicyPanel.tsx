@@ -390,7 +390,8 @@ function SessionToolGateSection({
             inputClassName="min-w-0 flex-1 border-0 border-b border-outline-variant bg-transparent rounded-none px-0 py-1 font-code-sm text-code-sm text-on-surface placeholder:text-on-surface-variant caret-primary focus:border-primary focus:outline-none"
             emptyState={
               <p className="py-1 font-code-sm text-code-sm text-muted">
-                No keywords — every Bash command runs ungated for this session.
+                No keywords — only what always asks is gated in this session: a{" "}
+                <code>gh</code> command that is no plain read.
               </p>
             }
             footer={(addRow) => (

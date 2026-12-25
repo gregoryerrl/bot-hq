@@ -22,7 +22,12 @@
 //! rest, so on claude-code a hook decides these three ([`opened_denial`],
 //! `policy-check read-only-gate`); a participant whose Claude Code cannot be
 //! trusted to stop a call when that hook fails keeps the whole bans.
+//!
+//! Of `gh` every command is refused that is no plain read (`gh_commands`), but
+//! for `gh search`. The bans name the usual writing verbs; the rest, and what a
+//! wrapper hides from a ban, is the hooks' on both connectors.
 
+use super::gh_commands;
 use crate::signaling::{commands_run, gh_api_read, GhApiGet, RunCommand};
 
 /// Mutating `git branch` forms. Read forms (bare / `--show-current` / `-a` /
@@ -218,17 +223,27 @@ pub fn command_denial(command: &str) -> Option<Denial> {
     denials(command).into_iter().next()
 }
 
-/// [`command_denial`] for the three kinds that have a read which passes, `gh
-/// api`, `git stash` and `git apply`, and for nothing else: what the Claude
-/// hook judges, where the rest of the list is claude-code's own bans.
+/// [`command_denial`] for what a hook judges on Claude Code: the three kinds
+/// that have a read which passes, `gh api`, `git stash` and `git apply`, and
+/// every `gh` command that is no plain read. The rest of the list is
+/// claude-code's own bans.
 pub fn opened_denial(command: &str) -> Option<Denial> {
     denials(command).into_iter().find(|d| d.hint.is_some())
 }
 
+/// [`opened_denial`] without the three kinds: for a participant whose whole
+/// bans on them stand, and that has no hook to judge them.
+pub fn gh_change_denial(command: &str) -> Option<Denial> {
+    denials(command).into_iter().find(|d| d.hint.is_some() && d.rule.starts_with("gh") && d.rule != "gh api")
+}
+
 /// One denial for each command of the line that has one.
 fn denials(command: &str) -> Vec<Denial> {
+    let runs = commands_run(command);
+    let redefined = gh_commands::is_redefined(command, &runs);
     let judge = |run: RunCommand| {
-        let rule = rule_for(&run.tool, &run.args, 0)?;
+        let change = gh_commands::change(&run).filter(|c| !c.is_open_to_a_reader());
+        let rule = rule_for(&run.tool, &run.args, 0).or_else(|| change.as_ref().map(|c| c.said.clone()))?;
         let hint = match rule.as_str() {
             "gh api" => match gh_api_read(command) {
                 Some(call) if is_repository_read(&call) => return None,
@@ -238,14 +253,18 @@ fn denials(command: &str) -> Vec<Denial> {
                 Ok(()) => return None,
                 Err(word) => Some(git_hint(&word)),
             },
-            _ => None,
+            _ => change.map(|c| gh_hint(&c.said)),
         };
         let mut words = run.prefix;
         words.push(run.tool);
         words.extend(run.args);
         Some(Denial { command: words.join(" "), rule, hint })
     };
-    commands_run(command).into_iter().filter_map(judge).collect()
+    let mut found: Vec<Denial> = runs.into_iter().filter_map(judge).collect();
+    if redefined {
+        found.push(Denial { command: command.trim().to_string(), rule: "gh".to_string(), hint: Some(gh_hint("gh")) });
+    }
+    found
 }
 
 /// Added at the end of the prompt of a role these reads are open to. A role's
@@ -260,6 +279,14 @@ const GH_API_HINT: &str = "`gh api` is open to you only as a read of a repositor
     field, body, other method, other host, or header but Accept and X-GitHub-Api-Version, and no path about an \
     account, an organisation, notifications, webhooks, variables or secrets. Ask the participant that may edit for \
     anything else.";
+
+fn gh_hint(said: &str) -> String {
+    format!(
+        "`{said}` is not one of the reads your role may run ({}, search). Ask the participant that may edit: there it \
+         becomes a card.",
+        gh_commands::READ_WORDS.join(", ")
+    )
+}
 
 fn git_hint(word: &str) -> String {
     format!(
@@ -445,7 +472,7 @@ fn rule_for(tool: &str, args: &[String], depth: usize) -> Option<String> {
 }
 
 /// Tools whose arguments are text, never a command to run.
-const DATA_TOOLS: &[&str] = &[
+pub(super) const DATA_TOOLS: &[&str] = &[
     "echo", "printf", "cat", "grep", "egrep", "fgrep", "rg", "ag", "ack", "less", "more", "head",
     "tail", "awk", "sed", "sort", "uniq", "wc", "tr", "cut", "tee", "diff", "jq", "yq", "man",
     "which", "type", "whereis", "file", "stat", "ls", "basename", "dirname", "realpath", "test",
@@ -464,7 +491,7 @@ const WRAPPER_VALUE_FLAGS: &[(&str, &[&str])] = &[
 
 /// `(wrapped tool, its args)` when `tool` is a wrapper that runs its
 /// remaining words as a command.
-fn unwrap_wrapper<'a>(tool: &str, args: &'a [String]) -> Option<(String, &'a [String])> {
+pub(super) fn unwrap_wrapper<'a>(tool: &str, args: &'a [String]) -> Option<(String, &'a [String])> {
     let known = matches!(
         tool,
         "xargs" | "nohup" | "timeout" | "nice" | "time" | "command" | "exec" | "builtin" | "sudo"
@@ -1036,13 +1063,36 @@ mod tests {
     /// list: that is the ban list's, in its own words.
     #[test]
     fn the_opened_kinds_are_judged_apart_from_the_rest() {
-        for command in ["git push", "gh pr merge 1", "git checkout x", "echo git stash drop", "ls"] {
+        for command in ["git push", "git checkout x", "echo git stash drop", "echo gh pr merge", "gh pr view 1", "gh search prs x", "ls"] {
             assert_eq!(opened_denial(command), None, "{command:?}");
         }
         let d = opened_denial("git push && git stash drop").expect("the second command is looked at too");
         assert_eq!(d.command, "git stash drop");
         assert!(d.hint.unwrap().contains("`drop` is not one of them"));
         assert_eq!(command_denial("git push").unwrap().hint, None);
+    }
+
+    /// Wherever a line runs it, and with no verb list to be missing from.
+    #[test]
+    fn a_gh_command_that_is_no_read_is_refused_with_the_reads_named() {
+        for (command, said) in [
+            ("gh pr merge 1", "gh pr merge"),
+            ("sh -c 'gh pr merge 1'", "gh pr merge"),
+            ("gh workflow run x.yml", "gh workflow run"),
+            ("cd x && gh run rerun 5", "gh run rerun"),
+            ("gh auth token", "gh auth token"),
+        ] {
+            for denial in [opened_denial(command), command_denial(command), gh_change_denial(command)] {
+                let hint = denial.unwrap_or_else(|| panic!("{command}")).hint.unwrap();
+                assert!(
+                    hint.starts_with(&format!("`{said}` is not one of the reads your role may run (view, list, status, checks, diff, search).")),
+                    "{command}: {hint}"
+                );
+            }
+        }
+        for command in ["gh search issues x", "gh run list", "gh pr checks 1", "gh api user", "git stash drop"] {
+            assert_eq!(gh_change_denial(command), None, "{command}");
+        }
     }
 
     /// What passes writes nothing: each form runs in a repository with a

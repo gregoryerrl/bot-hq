@@ -19,10 +19,26 @@ fn hook(sub: &str, shell: &str, command: &str) -> (i32, String, String) {
 
 /// [`hook`] against a given data dir (one carrying a policy).
 fn hook_in(data: &std::path::Path, sub: &str, shell: &str, command: &str) -> (i32, String, String) {
-    let payload =
-        serde_json::json!({"tool_name": "Bash", "tool_input": {"command": command}}).to_string();
+    hook_with(data, sub, &[], shell, command, None)
+}
+
+/// [`hook_in`] with more flags, its command run in `folder`.
+fn hook_with(
+    data: &std::path::Path,
+    sub: &str,
+    flags: &[&str],
+    shell: &str,
+    command: &str,
+    folder: Option<&std::path::Path>,
+) -> (i32, String, String) {
+    let mut payload = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": command}});
+    if let Some(folder) = folder {
+        payload["cwd"] = folder.to_str().unwrap().into();
+    }
+    let payload = payload.to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_bot-hq"))
         .args(["policy-check", sub, "--data-dir", data.to_str().unwrap()])
+        .args(flags)
         .env("SHELL", shell)
         // The hook resolves the shell the CLI would use: an override on the
         // test runner's own environment must not decide the case.
@@ -79,7 +95,7 @@ fn the_tool_gate_hook_lints_first_and_still_passes_a_benign_command() {
 /// and a refusal too when the payload cannot be read, whatever the flags.
 #[test]
 fn the_read_only_gate_passes_the_reads_and_refuses_what_it_cannot_read() {
-    for passes in ["gh api repos/o/r/pulls", "git stash list", "git apply --numstat x.patch", "git push", "ls"] {
+    for passes in ["gh api repos/o/r/pulls", "git stash list", "git apply --numstat x.patch", "git push", "gh pr diff 1", "gh search prs x", "ls"] {
         let (code, out, err) = hook("read-only-gate", "/bin/zsh", passes);
         assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "{passes}");
     }
@@ -87,6 +103,7 @@ fn the_read_only_gate_passes_the_reads_and_refuses_what_it_cannot_read() {
         ("gh api user", "only as a read of a repository"),
         ("cd x && git stash drop", "`drop` is not one of them"),
         ("git apply x.patch", "`git apply --numstat <patch>`"),
+        ("sh -c 'gh workflow run x.yml'", "`gh workflow run` is not one of the reads your role may run"),
     ] {
         let (code, out, err) = hook("read-only-gate", "/bin/zsh", refused);
         assert_eq!((code, out.as_str()), (2, ""), "{refused}: {err}");
@@ -199,6 +216,39 @@ fn the_reviewers_hook_points_a_listed_read_at_read_gate() {
     assert!(err.contains("Use your `read_gate` tool"), "{err}");
     let (code, out, err) = hook_in(data.path(), "shell-lint", "/bin/bash", "git log -1");
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "a pass prints nothing");
+}
+
+/// A participant whose Claude Code has no read-only gate gets the same answer
+/// on its `gh` commands from the lint, under the flag it is started with.
+#[test]
+fn the_lint_judges_gh_only_when_it_is_told_to() {
+    let data = tempfile::tempdir().unwrap();
+    let lint = |flags: &[&str], command: &str| hook_with(data.path(), "shell-lint", flags, "/bin/bash", command, None);
+    let (code, out, err) = lint(&["--gh-reads"], "cd x && gh pr merge 5");
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    assert!(err.contains("`gh pr merge` is not one of the reads your role may run"), "{err}");
+    for (flags, command) in [
+        (&["--gh-reads"][..], "gh pr view 5"),
+        (&["--gh-reads"][..], "gh search prs x"),
+        // The three kinds of which it keeps the whole bans.
+        (&["--gh-reads"][..], "gh api user"),
+        (&[][..], "gh pr merge 5"),
+    ] {
+        assert_eq!(lint(flags, command), (0, String::new(), String::new()), "{flags:?} {command}");
+    }
+}
+
+/// A `gh` command that is no plain read stops with no keyword at all, and with
+/// no session to park in the refusal names the tool that asks.
+#[test]
+fn the_tool_gate_hook_stops_a_gh_change_without_a_keyword() {
+    let (code, out, err) = hook("tool-gate", "/bin/bash", "gh workflow run x.yml");
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    assert!(err.contains("`gh workflow run` is not one of the plain reads (view, list, status, checks, diff)"), "{err}");
+    assert!(err.contains("Call the `action_gate` MCP tool"), "{err}");
+    for read in ["gh pr view 5", "gh pr list --search x", "gh api repos/o/r/pulls", "gh --version"] {
+        assert_eq!(hook("tool-gate", "/bin/bash", read), (0, String::new(), String::new()), "{read}");
+    }
 }
 
 /// L (feedback #50): the built hook still stops a command that RUNS a

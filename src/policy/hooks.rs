@@ -36,6 +36,7 @@ use crate::native::checkout::added_lines;
 use crate::policy::violations::{ViolationKind, ViolationOutcome, ViolationsLog};
 use crate::policy::hook_strict::{self, StrictContext};
 use crate::policy::hook_trust::{hook_place, HookPlace};
+use crate::policy::tool_gate::GateReason;
 use crate::policy::Policy;
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
@@ -134,6 +135,9 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
     // The scrub step of a participant bot-hq started in Claude Code's sandbox
     // (`boundary::env_scrub_group`'s `sandboxed`).
     let mut sandboxed = false;
+    // The shell lint of a participant without the read-only gate judges its
+    // `gh` commands too.
+    let mut gh_reads = false;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -170,6 +174,10 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
             }
             "--sandboxed" => {
                 sandboxed = true;
+                i += 1;
+            }
+            "--gh-reads" => {
+                gh_reads = true;
                 i += 1;
             }
             "--msg-file" => {
@@ -241,7 +249,7 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
             }
         }
         "tool-gate" => run_tool_gate(&data_dir, project.as_deref(), sid),
-        "shell-lint" => run_shell_lint(&data_dir, sid),
+        "shell-lint" => run_shell_lint(&data_dir, sid, gh_reads),
         // The boundary's environment step (#217 C2a): the private variables
         // of THIS process's environment — the Bash command's shell, with what
         // its startup files exported — one shell name per line. Never fails a
@@ -1937,8 +1945,9 @@ fn classify_push_response(status: reqwest::StatusCode, body: &str) -> PushDecisi
 /// ("blocking error") IS honored under bypass because it fires before the
 /// permission layer; stderr is fed back to the agent. So this hook blocks via
 /// exit 2, NOT JSON.
-/// FAIL-OPEN (exit 0) on any parse/IO error or empty keyword list: a hook bug
-/// must never brick every Bash call; the prompt rules remain as the other layer.
+/// FAIL-OPEN (exit 0) on any parse/IO error: a hook bug must never brick every
+/// Bash call; the prompt rules remain as the other layer. Without a keyword a
+/// `gh` command that is no plain read is still held.
 fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str>) -> Result<i32> {
     use std::io::Read;
     let mut buf = String::new();
@@ -2327,16 +2336,18 @@ fn classify_posture_response(status: reqwest::StatusCode, body: &str) -> Result<
 }
 
 /// The read-only posture's PreToolUse Bash hook (feedback #96): the zsh
-/// `$var:x` lint and NOTHING else. Not `tool-gate`: a role that cannot edit
-/// is not subject to the Tool Gate's keywords, and could not route a refusal
-/// to `action_gate` anyway. The trap itself is the reviewer's most of all —
+/// `$var:x` lint, the private paths, the project's listed reads and, with
+/// `gh_reads`, the `gh` commands that are no plain read (the read-only gate
+/// refuses those for a participant that has it). Not `tool-gate`: a role that
+/// cannot edit is not subject to the Tool Gate's keywords, and could not route
+/// a refusal to `action_gate` anyway. The trap itself is the reviewer's most of all —
 /// #96 was filed by one, after a `git show "$c:path"` loop printed nothing
 /// and nearly became "the setting did not exist".
 ///
 /// **A pass exits 0 and prints NOTHING** (EYES, s-3158eb35): a printed
 /// `allow` decision would skip claude-code's permission layer, and that layer
 /// is what enforces the reviewer's deny list. Fail-open on any read error.
-fn run_shell_lint(data_dir: &Path, session_id: Option<&str>) -> Result<i32> {
+fn run_shell_lint(data_dir: &Path, session_id: Option<&str>, gh_reads: bool) -> Result<i32> {
     use std::io::Read;
     let mut buf = String::new();
     if std::io::stdin().read_to_string(&mut buf).is_err() {
@@ -2353,6 +2364,10 @@ fn run_shell_lint(data_dir: &Path, session_id: Option<&str>) -> Result<i32> {
     }
     if let Some(refusal) = private_path_refusal_for(&buf, &command, data_dir, false) {
         eprintln!("{refusal}");
+        return Ok(2);
+    }
+    if let Some(denial) = crate::policy::read_only_rules::gh_change_denial(&command).filter(|_| gh_reads) {
+        eprintln!("{}", blocked_text(denial));
         return Ok(2);
     }
     // Group K (tray `ef8fe5de`): a listed production or staging read in the
@@ -2374,9 +2389,9 @@ fn run_shell_lint(data_dir: &Path, session_id: Option<&str>) -> Result<i32> {
     Ok(0)
 }
 
-/// The hook that decides, for a Claude participant that may not edit, on `gh
-/// api`, `git stash` and `git apply` (`read_only_rules::opened_denial`); every
-/// other command is the deny list's. A pass exits 0 and prints nothing, as
+/// The hook that decides, for a Claude participant that may not edit, on `gh`,
+/// `git stash` and `git apply` (`read_only_rules::opened_denial`); every other
+/// command is the deny list's. A pass exits 0 and prints nothing, as
 /// [`run_shell_lint`] says. What it cannot read it refuses: no whole ban
 /// stands behind it (`agents::spawn::read_only_gate_hook`).
 fn run_read_only_gate() -> i32 {
@@ -2407,8 +2422,11 @@ fn read_only_gate_refusal(payload: &str) -> Option<String> {
     let Some(command) = command else {
         return Some("bot-hq could not read this call's command, so it is refused. Try it once more.".to_string());
     };
-    let denial = opened_denial(command)?;
-    Some(format!("BLOCKED: `{}`. {}", denial.command, denial.hint.unwrap_or_default()))
+    opened_denial(command).map(blocked_text)
+}
+
+fn blocked_text(denial: crate::policy::read_only_rules::Denial) -> String {
+    format!("BLOCKED: `{}`. {}", denial.command, denial.hint.unwrap_or_default())
 }
 
 /// The zsh trap's refusal for an agent's Bash `command` — `None` unless the
@@ -2423,8 +2441,8 @@ fn shell_trap_refusal(command: &str) -> Option<String> {
     Some(shell_lint::refusal(command, &trap))
 }
 
-/// Pure decision for a parsed Bash `command` against the global keyword list.
-/// `gate` blocks; outward `auto_allow` needs a host-confirmed disposition.
+/// Pure decision for a parsed Bash `command` against the global keyword list
+/// (`tool_gate::match_keyword`). `gate` blocks; outward `auto_allow` needs a host-confirmed disposition.
 /// Other auto-allowed/unmatched commands pass silently.
 /// Split from stdin handling so the gate decision is unit-testable.
 fn tool_gate_exit(
@@ -2436,7 +2454,7 @@ fn tool_gate_exit(
     match crate::policy::tool_gate::match_keyword("Bash", command, keywords) {
         Some(GateMode::AutoAllow) if crate::signaling::is_outward(command) => auto_review_exit(command, None),
         Some(GateMode::Gate) => {
-            let why = crate::policy::tool_gate::gate_match_detail("Bash", command, keywords);
+            let why = crate::policy::tool_gate::gate_reason("Bash", command, keywords);
             (2, Some(gate_refusal_text(command, parked, why.as_ref())))
         }
         // Non-outward auto_allow or no match → allow the direct Bash call.
@@ -2537,7 +2555,7 @@ fn listed_read_refusal(
 fn gate_refusal_text(
     command: &str,
     parked: Option<&ParkedGate>,
-    why: Option<&crate::policy::tool_gate::GateMatch>,
+    why: Option<&GateReason>,
 ) -> String {
     // F6 (feedback #29): say WHAT matched and WHERE, so a data-string hit —
     // a destructive literal inside a grep pattern — is recognisable at a
@@ -2591,7 +2609,7 @@ fn gate_refusal_text(
             // here because the agent's reflex was to write another joined
             // line (feedback #107, s-0a3813c2: two such parks, one of them a
             // 75-minute stall).
-            let joined_get = why.is_some_and(|w| w.keyword.eq_ignore_ascii_case("gh api"))
+            let joined_get = matches!(why, Some(GateReason::Keyword(hit)) if hit.keyword.eq_ignore_ascii_case("gh api"))
                 && command.contains("gh api")
                 && !crate::signaling::is_gh_api_read(command)
                 && (command.contains(';') || command.contains("&&") || command.contains("||"));
@@ -5139,8 +5157,11 @@ mod tests {
         assert_eq!(tool_gate_exit("git commit -m wip", &kws, None), (0, None));
         // unmatched command → allow.
         assert_eq!(tool_gate_exit("ls -la", &kws, None).0, 0);
-        // empty config → fail-open allow.
-        assert_eq!(tool_gate_exit("gh issue comment 1", &[], None).0, 0);
+        // empty config → allow, but for a `gh` command that is no plain read.
+        assert_eq!(tool_gate_exit("cargo publish", &[], None), (0, None));
+        let (code, msg) = tool_gate_exit("gh issue comment 1", &[], None);
+        assert_eq!(code, 2);
+        assert!(msg.unwrap().contains("(`gh issue comment` is not one of the plain reads (view, list, status, checks, diff), so it is held by default)"));
     }
 
     #[test]
@@ -5194,7 +5215,7 @@ mod tests {
         assert!(!msg.contains("SOLE command"), "no joined-GET hint for a write: {msg}");
         // A `gh api` GET joined with other commands: the hint says why it
         // parked; the same GET alone never reaches this text (it is ungated).
-        let why = crate::policy::tool_gate::GateMatch { keyword: "gh api".into(), col: Some(14) };
+        let why = GateReason::Keyword(crate::policy::tool_gate::GateMatch { keyword: "gh api".into(), col: Some(14) });
         let joined = gate_refusal_text("git status; gh api repos/o/r/actions/runs --jq '.x'", Some(&gate), Some(&why));
         assert!(joined.contains("SOLE command of the line"), "got: {joined}");
         let write = gate_refusal_text("gh api -X POST repos/o/r/issues -f title=x", Some(&gate), Some(&why));
@@ -5227,7 +5248,7 @@ mod tests {
             .contains("Call the `action_gate` MCP tool"));
         // F6 (feedback #29): the refusal names the keyword and where it hit,
         // so a data-string match reads as one.
-        let why = crate::policy::tool_gate::GateMatch { keyword: "bq rm".into(), col: Some(212) };
+        let why = GateReason::Keyword(crate::policy::tool_gate::GateMatch { keyword: "bq rm".into(), col: Some(212) });
         let w = gate_refusal_text("grep -cF \"bq rm -r\" tasks.md", None, Some(&why));
         assert!(w.contains("matched Tool-Gate keyword `bq rm` at col 212"), "got: {w}");
         // 0080: a QUEUED outward publish says so — no action_gate call, no body

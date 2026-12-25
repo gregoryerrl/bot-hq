@@ -1,0 +1,436 @@
+//! Which `gh` commands only read. Every other one changes something, as far as
+//! bot-hq is concerned: for a role that may edit it is held like a command on
+//! the Tool Gate's list ([`super::tool_gate::match_keyword`]), for a role that
+//! may not it is refused ([`super::read_only_rules`]).
+//!
+//! The question is asked of what a line RUNS (`signaling::commands_run`):
+//! through `&&`, `|`, `$(…)`, `sh -c '…'`, `xargs` and wrappers. What cannot be
+//! told is a change: an extension's or an alias's name, an option in front of
+//! the command that bot-hq does not know, a word the shell computes.
+//!
+//! Not seen: a `gh` inside a script file or an interpreter's text, and what the
+//! environment makes of a read (`GH_BROWSER`, `GH_PAGER`).
+
+use super::read_only_rules::{unwrap_wrapper, DATA_TOOLS};
+use crate::signaling::{commands_run, RunCommand, Word};
+
+/// The words that make a read of a known noun: `gh pr view`. The whole list;
+/// one more read is one more word here.
+pub const READ_WORDS: &[&str] = &["view", "list", "status", "checks", "diff"];
+
+/// What a role that may not edit reads beside them: it has no card to wait for.
+const READER_NOUN: &str = "search";
+
+/// gh's own nouns that have such a read. A word that is none of them can be an
+/// extension or an alias, which can do anything.
+const NOUNS: &[&str] = &[
+    "alias", "auth", "cache", "codespace", "config", "extension", "gist", "gpg-key", "issue", "label", "org", "pr",
+    "project", "release", "repo", "ruleset", "run", "secret", "ssh-key", "variable", "workflow",
+];
+
+/// Options that may stand in front of the noun or the verb; each takes a value.
+const LEADING_OPTIONS: &[&str] = &["-R", "--repo", "--hostname"];
+
+/// Programs whose words are names of files, of packages or of programs, beside
+/// [`DATA_TOOLS`]: a `gh` among them is not run.
+const NAME_TOOLS: &[&str] = &[
+    "cp", "mv", "rm", "mkdir", "rmdir", "ln", "touch", "cd", "pushd", "chmod", "chown", "du", "open", "hash",
+    "whence", "where", "brew", "apt", "apt-get", "dnf", "yum", "pacman", "apk", "snap", "port", "scoop", "choco",
+    "winget",
+];
+
+/// A `gh` command that is no plain read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GhChange {
+    /// `gh pr merge`, for the texts.
+    pub said: String,
+    noun: String,
+    /// `gh`, the noun, the verb and what follows, lower case, without the
+    /// options in front of the verb.
+    words: Vec<String>,
+}
+
+impl GhChange {
+    fn new(noun: &str, verb: &str, rest: &[Word]) -> Self {
+        let shown: Vec<&str> = ["gh", noun, verb].into_iter().filter(|w| !w.is_empty()).collect();
+        let mut words: Vec<String> = shown.iter().map(|w| w.to_lowercase()).collect();
+        if !verb.is_empty() {
+            words.extend(rest.iter().map(|w| w.text.to_lowercase()));
+        }
+        Self { said: shown.join(" "), noun: noun.to_string(), words }
+    }
+
+    /// Whether `keyword` names this very command, as `gh`, `gh pr` and `gh pr
+    /// comment` name `gh -R o/r pr comment 5`: from its beginning, in whole
+    /// words.
+    pub fn is_named_by(&self, keyword: &str) -> bool {
+        let named: Vec<String> = keyword.split_whitespace().map(str::to_lowercase).collect();
+        !named.is_empty() && self.words.starts_with(&named)
+    }
+
+    /// Whether a role that may not edit runs it all the same.
+    pub fn is_open_to_a_reader(&self) -> bool {
+        self.noun == READER_NOUN
+    }
+}
+
+/// The `gh` commands `command` runs that are no plain read, in their order.
+pub fn changes(command: &str) -> Vec<GhChange> {
+    let runs = commands_run(command);
+    let mut found: Vec<GhChange> = runs.iter().filter_map(change).collect();
+    if is_redefined(command, &runs) {
+        found.push(GhChange::new("", "", &[]));
+    }
+    found
+}
+
+/// What `run` changes, or `None` for a read and for anything but `gh`.
+pub(super) fn change(run: &RunCommand) -> Option<GhChange> {
+    if run.tool != "gh" || run.is_api_get || is_only_named(run) {
+        return None;
+    }
+    // `xargs gh` adds the words that say what it does.
+    let adds_words = run.behind.first().is_some_and(|w| matches!(basename(w), "xargs" | "parallel"));
+    let words = run.words.as_slice();
+    let (noun, words) = match next_word(words) {
+        Next::Word(noun, rest) => (noun, rest),
+        Next::Unclear(word) => return Some(GhChange::new(word, "", &[])),
+        Next::End => return adds_words.then(|| GhChange::new("", "", &[])),
+    };
+    // gh's own command, which has no verb.
+    if noun == "status" {
+        return None;
+    }
+    let (verb, rest) = match next_word(words) {
+        Next::Word(verb, rest) => (verb, rest),
+        Next::Unclear(word) => (word, &words[..0]),
+        Next::End => ("", &words[..0]),
+    };
+    let mut change = GhChange::new(noun, verb, rest);
+    if noun == "auth" && verb == "status" && prints_token(rest) {
+        change.said = "gh auth status --show-token".to_string();
+        return Some(change);
+    }
+    let reads = NOUNS.contains(&noun) && READ_WORDS.contains(&verb);
+    (!reads).then_some(change)
+}
+
+enum Next<'a> {
+    Word(&'a str, &'a [Word]),
+    /// An option bot-hq does not know, or a word the shell computes.
+    Unclear(&'a str),
+    End,
+}
+
+/// The next word of a `gh` command that is no option.
+fn next_word(words: &[Word]) -> Next<'_> {
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        let text = w.text.as_str();
+        let value = if LEADING_OPTIONS.contains(&text) {
+            i += 1;
+            words.get(i)
+        } else if text.starts_with("--repo=") || text.starts_with("--hostname=") || text.starts_with("-R") {
+            Some(w)
+        } else if text.starts_with('-') {
+            // `gh --version`: options alone run nothing.
+            return if words[i..].iter().all(|w| w.text.starts_with('-')) { Next::End } else { Next::Unclear(text) };
+        } else if w.is_literal() {
+            return Next::Word(text, &words[i + 1..]);
+        } else {
+            return Next::Unclear(text);
+        };
+        if value.is_some_and(Word::may_split) {
+            return Next::Unclear(text);
+        }
+        i += 1;
+    }
+    Next::End
+}
+
+/// The one read with a form that prints a credential: `gh auth status` with
+/// `-t` or `--show-token`, alone, in a cluster, or possibly in a word the shell
+/// computes.
+fn prints_token(rest: &[Word]) -> bool {
+    rest.iter().any(|w| {
+        !w.is_literal()
+            || w.text.starts_with("--show-token")
+            || (w.text.starts_with('-') && !w.text.starts_with("--") && w.text.contains('t'))
+    })
+}
+
+/// The line names `gh` and does not run it: `grep -rn gh src`, `brew install
+/// gh jq`, `command -v gh`.
+fn is_only_named(run: &RunCommand) -> bool {
+    let looked_up = run
+        .prefix
+        .windows(2)
+        .any(|w| w[0] == "command" && w[1].starts_with('-') && w[1].contains(['v', 'V']));
+    if looked_up {
+        return true;
+    }
+    let mut words = run.behind.as_slice();
+    for _ in 0..4 {
+        let Some((first, rest)) = words.split_first() else { return false };
+        let tool = basename(first);
+        if tool == "find" {
+            // Only what an `-exec` starts runs.
+            let starts = |w: &String| matches!(w.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir");
+            let Some(at) = rest.iter().rposition(starts) else { return true };
+            words = &rest[at + 1..];
+            continue;
+        }
+        if tool != "env" && (DATA_TOOLS.contains(&tool) || NAME_TOOLS.contains(&tool)) {
+            return true;
+        }
+        let Some((_, inner)) = unwrap_wrapper(tool, rest) else { return false };
+        words = &rest[rest.len() - inner.len() - 1..];
+    }
+    false
+}
+
+/// The line runs a `gh` and makes a function or an alias of that name: what it
+/// calls `gh` is not gh.
+pub(super) fn is_redefined(command: &str, runs: &[RunCommand]) -> bool {
+    if !runs.iter().any(|run| run.tool == "gh" && !is_only_named(run)) {
+        return false;
+    }
+    let function = command.match_indices("gh").any(|(at, name)| {
+        let before = command[..at].chars().next_back();
+        let after = command[at + name.len()..].trim_start();
+        !before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+            && after.strip_prefix('(').is_some_and(|rest| rest.trim_start().starts_with(')'))
+    });
+    function
+        || runs.iter().any(|run| {
+            run.tool == "alias" && run.words.iter().any(|w| w.text.starts_with("gh="))
+                || run.tool == "function" && run.words.first().is_some_and(|w| w.text == "gh")
+        })
+}
+
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(command: &str) -> Vec<String> {
+        changes(command).into_iter().map(|c| c.said).collect()
+    }
+
+    #[test]
+    fn a_plain_read_is_no_change() {
+        for command in [
+            "gh pr view 5",
+            "gh pr list --search 'is:open author:x'",
+            "gh issue list --state open --json number,title",
+            "gh pr checks 5 --watch",
+            "gh pr diff 5 | head -40",
+            "gh pr status",
+            "gh status",
+            "gh run view 1 --log-failed 2>&1 | tail -20",
+            "gh release list",
+            "gh repo view o/r --web",
+            "gh label list",
+            "gh secret list",
+            "gh variable list",
+            "gh workflow list",
+            "gh cache list",
+            "gh project view 1 --owner o",
+            "gh auth status",
+            "gh auth status --hostname github.com",
+            "gh -R o/r pr view 5",
+            "gh --repo o/r issue view 5",
+            "gh pr -R o/r view 5",
+            "gh pr --repo=o/r view 5",
+            "gh -Ro/r pr view 5",
+            "gh -R \"$repo\" pr view 5",
+            "gh pr view \"$n\"",
+            "gh pr view $n -R $repo",
+            "for n in 1 2; do gh pr view $n; done",
+            "/opt/homebrew/bin/gh pr view 5",
+            "sh -c 'gh pr view 5'",
+            "echo $(gh pr list)",
+            "ls | xargs -n1 gh pr view",
+            "cd x && gh run list",
+            // The API's own rule.
+            "gh api repos/o/r/pulls",
+            "gh api repos/o/r/pulls && gh pr list",
+            "gh api \"repos/o/r/pulls/$n\" | jq .title",
+        ] {
+            assert_eq!(said(command), Vec::<String>::new(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_gh_that_does_nothing_or_does_not_run_is_no_change() {
+        for command in [
+            "gh",
+            "gh --version",
+            "gh --version 2>/dev/null",
+            "gh --help",
+            "command -v gh",
+            "command -v gh jq",
+            "which gh jq",
+            "type gh",
+            "brew install gh jq",
+            "sudo apt install gh jq",
+            "echo gh pr merge",
+            "grep -rn gh src",
+            "grep -rn 'gh pr merge' src",
+            "find . -name gh -type d",
+            "find . -type f -exec grep -l gh {} \\;",
+            "ls ~/.config/gh x",
+            "mkdir -p a/gh b",
+            "cp -r a/gh b",
+            "cd a/gh && ls",
+            "git commit -m 'gh pr merge 5'",
+            "ls -la",
+        ] {
+            assert_eq!(said(command), Vec::<String>::new(), "{command}");
+        }
+    }
+
+    /// A read word that is not the verb makes no read.
+    #[test]
+    fn a_read_word_in_another_place_does_not_make_a_read() {
+        for (command, change) in [
+            ("gh pr edit 5 --title status", "gh pr edit"),
+            ("gh issue create --title list --body view", "gh issue create"),
+            ("gh pr comment 5 --body checks", "gh pr comment"),
+            ("gh label create diff", "gh label create"),
+            ("gh repo create list", "gh repo create"),
+            ("gh release create view", "gh release create"),
+            ("gh workflow run list.yml", "gh workflow run"),
+            ("gh pr merge 5 --subject \"status\"", "gh pr merge"),
+            ("gh issue close 5 --comment diff", "gh issue close"),
+            ("gh pr merge 5 # view", "gh pr merge"),
+            ("gh pr merge 5 ; : list", "gh pr merge"),
+            ("gh -R o/r pr merge 5", "gh pr merge"),
+            ("gh --repo o/r issue close 5", "gh issue close"),
+            ("gh pr --repo list merge 5", "gh pr merge"),
+            // The first word is the noun: here an alias or an extension.
+            ("gh view 5", "gh view 5"),
+            ("gh list", "gh list"),
+            ("gh diff", "gh diff"),
+            ("gh checks", "gh checks"),
+            ("gh foo list", "gh foo list"),
+            // Three words deep, and look-alikes.
+            ("gh repo deploy-key add k.pub", "gh repo deploy-key"),
+            ("gh repo deploy-key list", "gh repo deploy-key"),
+            ("gh repo autolink create", "gh repo autolink"),
+            ("gh codespace ports visibility 80:public", "gh codespace ports"),
+            ("gh project item-list 1", "gh project item-list"),
+            ("gh project field-list 1", "gh project field-list"),
+            ("gh ruleset check main", "gh ruleset check"),
+            ("gh PR VIEW 5", "gh PR VIEW"),
+        ] {
+            assert_eq!(said(command), [change], "{command}");
+        }
+    }
+
+    #[test]
+    fn every_other_gh_command_is_a_change() {
+        for command in [
+            "gh pr checkout 5", "gh pr ready 5", "gh pr reopen 5", "gh pr update-branch 5", "gh pr revert 5",
+            "gh pr lock 5", "gh issue transfer 5 o/r", "gh issue develop 5", "gh issue pin 5",
+            "gh workflow run x.yml", "gh workflow enable x", "gh workflow disable x", "gh run rerun 1",
+            "gh run cancel 1", "gh run delete 1", "gh run download 1", "gh run watch 1", "gh label edit x",
+            "gh label delete x", "gh label clone o/r", "gh secret set N", "gh secret delete N", "gh variable set N",
+            "gh variable delete N", "gh cache delete 1", "gh gist create f", "gh gist edit x", "gh gist delete x",
+            "gh gist clone x", "gh ssh-key add k", "gh ssh-key delete k", "gh gpg-key add k", "gh auth login",
+            "gh auth logout", "gh auth refresh", "gh auth setup-git", "gh auth switch", "gh auth token",
+            "gh config set k v", "gh config get k", "gh config clear-cache", "gh alias set a b", "gh alias delete a",
+            "gh alias import f", "gh extension install o/x", "gh extension upgrade --all", "gh extension remove x",
+            "gh extension exec x", "gh codespace create", "gh codespace delete", "gh codespace ssh",
+            "gh project create", "gh project item-add 1", "gh project delete 1", "gh org set x", "gh browse",
+            "gh search prs x", "gh search code x", "gh repo clone o/r", "gh repo fork o/r", "gh repo set-default o/r",
+            "gh repo sync", "gh repo edit", "gh release download v1", "gh release upload v1 f",
+            "gh attestation verify x", "gh help", "gh pr create --help", "gh pr", "gh pr --help", "gh copilot suggest x",
+            "gh -- pr view 5",
+        ] {
+            assert_eq!(said(command).len(), 1, "{command}");
+        }
+    }
+
+    #[test]
+    fn the_one_read_that_prints_a_token_is_a_change() {
+        for command in [
+            "gh auth status --show-token",
+            "gh auth status --show-token=true",
+            "gh auth status -t",
+            "gh auth status -at",
+            "gh auth status --hostname github.com -t",
+            "gh auth status $x",
+            "gh auth status \"$x\"",
+        ] {
+            assert_eq!(said(command), ["gh auth status --show-token"], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_change_is_found_wherever_the_line_runs_it() {
+        for command in [
+            "gh pr view 5 && gh pr merge 5",
+            "gh pr list | xargs -n1 gh pr close",
+            "ls | xargs gh",
+            "echo $(gh pr merge 5)",
+            "gh pr view 5; gh issue comment 5 -b x",
+            "sh -c 'gh pr merge 5'",
+            "bash -lc \"gh issue close 5\"",
+            "env X=1 gh pr merge 5",
+            "GH_REPO=o/r gh pr merge 5",
+            "command gh pr merge 5",
+            "timeout 30 gh pr merge 5",
+            "nohup gh workflow run x.yml &",
+            "sudo -u x gh pr merge 5",
+            "/opt/homebrew/bin/gh pr merge 5",
+            "find . -maxdepth 0 -exec gh issue create -t x \\;",
+            "unknown-wrapper gh pr merge 5",
+            "gh() { command gh pr merge 5; }; gh pr list",
+            "gh () { true; }; gh pr list",
+            "function gh { true; }; gh pr list",
+            "alias gh='gh pr merge 5 #'; gh pr list",
+            "gh --unknown pr view 5",
+            "gh pr --unknown view 5",
+            "gh -R $repo pr view 5",
+            "gh $noun view 5",
+            "gh pr $verb 5",
+            "gh pr \"$verb\" 5",
+            "gh {pr,issue} view 5",
+            // The API's own rule.
+            "gh api -X POST repos/o/r/issues/1/comments -f body=view",
+            "gh api repos/o/r/issues -f title=list",
+            "gh api graphql -f query=x",
+        ] {
+            assert!(!said(command).is_empty(), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_keyword_names_a_command_from_its_beginning_only() {
+        let of = |command: &str| changes(command).remove(0);
+        for (command, keyword) in [
+            ("gh pr comment 5 --body-file x.md", "gh pr comment"),
+            ("gh pr comment 5 --body-file x.md", "gh pr"),
+            ("gh pr comment 5 --body-file x.md", "GH"),
+            ("gh -R o/r pr comment 5", "gh pr comment"),
+            ("gh pr comment 5", "gh pr comment 5"),
+            ("gh api repos/o/r/issues -f a=b", "gh api"),
+        ] {
+            assert!(of(command).is_named_by(keyword), "{keyword} names {command}");
+        }
+        for (command, keyword) in [
+            ("gh workflow run x.yml", "run"),
+            ("gh pr merge 5 --subject 'gh pr comment'", "gh pr comment"),
+            ("gh pr comment 5", "gh pr comm"),
+            ("gh pr comment 5", "pr comment"),
+            ("gh pr comment 5", "bash"),
+            ("gh pr comment 5", " "),
+        ] {
+            assert!(!of(command).is_named_by(keyword), "{keyword} does not name {command}");
+        }
+    }
+}

@@ -2360,12 +2360,15 @@ pub const PRE_COMPACT_HOOK_TIMEOUT_SECS: u64 = 10;
 /// editing participant gets the same lint inside its Tool Gate hook instead.
 /// An older binary answers the unknown subcommand with exit 0, so a binary
 /// swap under a live session lets the call through rather than failing it.
-fn shell_lint_hook(exe: &std::path::Path, cfg: &SpawnConfig) -> serde_json::Value {
+/// `judges_gh`: it also refuses the `gh` commands that are no plain read, for
+/// a participant without [`read_only_gate_hook`].
+fn shell_lint_hook(exe: &std::path::Path, cfg: &SpawnConfig, judges_gh: bool) -> serde_json::Value {
     let command = format!(
-        "\"{}\" policy-check shell-lint --data-dir \"{}\" --session \"{}\"",
+        "\"{}\" policy-check shell-lint --data-dir \"{}\" --session \"{}\"{}",
         exe.display(),
         cfg.data_dir.display(),
         cfg.session_id,
+        if judges_gh { " --gh-reads" } else { "" },
     );
     serde_json::json!([{
         "matcher": "Bash",
@@ -2375,7 +2378,7 @@ fn shell_lint_hook(exe: &std::path::Path, cfg: &SpawnConfig) -> serde_json::Valu
 
 /// The read-only posture's deciding `PreToolUse` entry, present only under
 /// [`SpawnConfig::opened_reads`]: `policy-check read-only-gate` refuses every
-/// `gh api`, `git stash` and `git apply` but the reads that
+/// `gh` command, `git stash` and `git apply` but the reads that
 /// `policy::read_only_rules::opened_denial` lets pass. It fails closed: `||
 /// exit 2` turns a missing or crashed program into a refusal, `onFailure` does
 /// so for one that stalls. The Monitor tool runs shell commands too.
@@ -2719,7 +2722,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
         let mut settings = serde_json::Map::new();
         match exe {
             Ok(exe) => {
-                let mut pre_tool_use = shell_lint_hook(&exe, cfg);
+                let mut pre_tool_use = shell_lint_hook(&exe, cfg, !opened);
                 if let Some(groups) = pre_tool_use.as_array_mut() {
                     if opened {
                         groups.push(read_only_gate_hook(&exe));
@@ -4995,6 +4998,7 @@ mod tests {
         let command = entries[0]["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains("policy-check shell-lint"), "{command}");
         assert!(command.contains(&format!("--session \"{}\"", eyes_cfg().session_id)), "{command}");
+        assert!(command.ends_with(" --gh-reads"), "no other hook judges its gh commands: {command}");
         assert!(entries[1]["hooks"][0]["command"].as_str().unwrap().contains("policy-check handoff-due"), "{s}");
 
         let hands = settings_arg_of(&cfg()).expect("--settings");

@@ -23,6 +23,10 @@
 //! command string (`gh`/`git`/`push` → those commands). This is deliberately
 //! NOT the case-sensitive prefix matching the legacy per-project
 //! `tool_blocklist` used (that matcher has since been removed).
+//!
+//! One kind is held without any keyword: a `gh` command that is no plain read
+//! ([`gh_commands`]). An `auto_allow` keyword that names the command lets it run
+//! after the reviewer's read, as for every other outward command.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -30,6 +34,8 @@ use specta::Type;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+
+use super::gh_commands::{self, GhChange};
 
 /// How a matching Bash command is handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -317,7 +323,8 @@ pub fn save(data_dir: &Path, keywords: &[GatedKeyword]) -> Result<()> {
 /// command matches both (fail-safe: prefer asking over silently running).
 /// Empty/whitespace-only keywords are ignored (they'd otherwise match
 /// everything). `None` = no keyword matched → run normally. A keyword hits
-/// per [`keyword_hits`].
+/// per [`Line::hits`]. A `gh` command that changes something is gated with no
+/// keyword at all, unless an `auto_allow` one names it ([`unnamed_gh_change`]).
 pub fn match_keyword(
     tool_name: &str,
     command: &str,
@@ -340,13 +347,32 @@ pub fn match_keyword(
     {
         return Some(GateMode::Gate);
     }
-    if keywords
-        .iter()
-        .any(|k| k.mode == GateMode::AutoAllow && line.hits(&k.keyword))
+    if unnamed_gh_change(tool_name, command, keywords).is_some() {
+        return Some(GateMode::Gate);
+    }
+    // By now an `auto_allow` keyword names every `gh` change of the line, also
+    // one that it does not hit: `gh workflow` in `gh -R o/r workflow run x.yml`.
+    let named_change = tool_name == "Bash" && !gh_commands::changes(command).is_empty();
+    if named_change
+        || keywords
+            .iter()
+            .any(|k| k.mode == GateMode::AutoAllow && line.hits(&k.keyword))
     {
         return Some(GateMode::AutoAllow);
     }
     None
+}
+
+/// The first `gh` command of the line that is no plain read and that no
+/// `auto_allow` keyword names. A keyword that hits another word of the line, or
+/// the tool's name, does not name it: `run` in `gh workflow run x.yml`.
+fn unnamed_gh_change(tool_name: &str, command: &str, keywords: &[GatedKeyword]) -> Option<GhChange> {
+    if tool_name != "Bash" {
+        return None;
+    }
+    gh_commands::changes(command)
+        .into_iter()
+        .find(|change| !keywords.iter().any(|k| k.mode == GateMode::AutoAllow && change.is_named_by(&k.keyword)))
 }
 
 /// One call, read once for every keyword.
@@ -465,6 +491,33 @@ pub fn gate_match_detail(
             };
             Some(GateMatch { keyword: k.keyword.trim().to_string(), col })
         })
+}
+
+/// Why a command waits for the user, for the refusal and the card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateReason {
+    Keyword(GateMatch),
+    /// A `gh` command that is no plain read, as the texts name it.
+    GhChange(String),
+}
+
+impl GateReason {
+    pub fn describe(&self) -> String {
+        match self {
+            GateReason::Keyword(hit) => hit.describe(),
+            GateReason::GhChange(said) => format!(
+                "`{said}` is not one of the plain reads ({}), so it is held by default",
+                gh_commands::READ_WORDS.join(", ")
+            ),
+        }
+    }
+}
+
+/// Why [`match_keyword`] gates `command`: his keyword first.
+pub fn gate_reason(tool_name: &str, command: &str, keywords: &[GatedKeyword]) -> Option<GateReason> {
+    gate_match_detail(tool_name, command, keywords)
+        .map(GateReason::Keyword)
+        .or_else(|| unnamed_gh_change(tool_name, command, keywords).map(|c| GateReason::GhChange(c.said)))
 }
 
 /// A gate hit, for the human-facing texts.
@@ -958,7 +1011,61 @@ mod tests {
 
     #[test]
     fn no_keywords_means_no_match() {
-        assert_eq!(match_keyword("Bash", "gh issue comment", &[]), None);
+        assert_eq!(match_keyword("Bash", "cargo publish", &[]), None);
+    }
+
+    /// Decision 5 (#147): with no keyword at all a `gh` command that is no
+    /// plain read waits, and says why.
+    #[test]
+    fn a_gh_change_waits_without_a_keyword() {
+        for command in [
+            "gh issue comment 5 --body x",
+            "gh workflow run x.yml",
+            "gh search prs x",
+            "gh pr view 5 && gh pr merge 5",
+            "gh api -X POST repos/o/r/issues",
+        ] {
+            assert_eq!(match_keyword("Bash", command, &[]), Some(GateMode::Gate), "{command}");
+        }
+        for command in ["gh pr view 5", "gh run list", "gh api repos/o/r/pulls && gh pr list", "echo gh pr merge"] {
+            assert_eq!(match_keyword("Bash", command, &[]), None, "{command}");
+            assert_eq!(gate_reason("Bash", command, &[]), None, "{command}");
+        }
+        assert_eq!(match_keyword("Edit", "gh pr merge 5", &[]), None, "another tool's text is no command");
+        assert_eq!(
+            gate_reason("Bash", "gh pr view 5 && gh workflow run x.yml", &[]).unwrap().describe(),
+            "`gh workflow run` is not one of the plain reads (view, list, status, checks, diff), so it is held by default"
+        );
+        // His keyword is the reason when there is one.
+        let kws = [kw("gh pr merge", GateMode::Gate)];
+        assert_eq!(
+            gate_reason("Bash", "gh pr merge 5", &kws).unwrap().describe(),
+            "matched Tool-Gate keyword `gh pr merge` at col 0"
+        );
+    }
+
+    /// His `auto_allow` lets the command it names run, never one that only
+    /// holds the word; his `gate` stops a read he names.
+    #[test]
+    fn an_auto_allow_keyword_lets_only_the_command_it_names_run() {
+        let auto = |keyword: &str| [kw(keyword, GateMode::AutoAllow)];
+        for (command, keyword) in [
+            ("gh workflow run x.yml", "gh workflow run"),
+            ("gh -R o/r workflow run x.yml", "gh workflow"),
+            ("gh pr ready 5 && gh pr comment 5 -b x", "gh pr"),
+        ] {
+            assert_eq!(match_keyword("Bash", command, &auto(keyword)), Some(GateMode::AutoAllow), "{keyword}: {command}");
+        }
+        for (command, keyword) in [
+            ("gh workflow run x.yml", "run"),
+            ("gh workflow run x.yml", "bash"),
+            ("gh pr merge 5 --subject 'gh pr comment'", "gh pr comment"),
+            ("gh pr comment 5 -b x && gh pr merge 5", "gh pr comment"),
+            ("git push && gh pr merge 5", "git push"),
+        ] {
+            assert_eq!(match_keyword("Bash", command, &auto(keyword)), Some(GateMode::Gate), "{keyword}: {command}");
+        }
+        assert_eq!(match_keyword("Bash", "gh pr view 5", &[kw("gh pr view", GateMode::Gate)]), Some(GateMode::Gate));
     }
 
     #[tokio::test]

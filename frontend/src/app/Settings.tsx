@@ -655,7 +655,9 @@ function ToolGateSection({ className }: { className?: string }) {
             <span className="text-success">Auto-allow</span> lets it run with
             no approval prompt; publications still receive the session's review
             before running automatically. Case-insensitive keyword matching against the command or
-            tool name; commands with no matching keyword run normally.
+            tool name; commands with no matching keyword run normally, but
+            for a <code>gh</code> command that is no plain read: it always asks,
+            unless an Auto-allow keyword names it.
           </p>
         </div>
         {dirty && (
@@ -682,7 +684,7 @@ function ToolGateSection({ className }: { className?: string }) {
             inputClassName={cn(fieldClass, "flex-1")}
             emptyState={
               <p className="py-2 font-code-sm text-code-sm text-muted">
-                No keywords configured — every Bash command runs ungated. Add
+                No keywords configured — only what always asks is gated. Add
                 one (e.g. <code>gh</code>, <code>git push</code>,{" "}
                 <code>rm -rf</code>) to gate or auto-allow matching commands.
               </p>

@@ -2097,8 +2097,8 @@ impl SignalingBridge {
             .data_dir
             .as_ref()
             .map(|d| tool_gate::resolve_keywords(d, Some(session_id)))
-            .and_then(|kws| tool_gate::gate_match_detail("Bash", command, &kws))
-            .map(|m| format!("\n\n{}.", m.describe()))
+            .and_then(|kws| tool_gate::gate_reason("Bash", command, &kws))
+            .map(|reason| format!("\n\n{}.", reason.describe()))
             .unwrap_or_default();
         let storage = self.storage.lock().await.clone();
         let prior_rejection = match storage {
@@ -3959,6 +3959,23 @@ mod tests {
             .await
             .unwrap();
         bridge
+    }
+
+    /// A `gh` command that is no plain read parks with no keyword, and its card
+    /// says why.
+    #[tokio::test]
+    async fn a_gh_change_parks_without_a_keyword() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let reply = bridge.action_gate("s1".into(), "hands".into(), "gh workflow run x.yml".into(), false).await.unwrap();
+        assert!(reply.starts_with("action_gate: parked for the user"), "{reply}");
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let gate = storage.pending_gate_ids("s1").await.unwrap().pop().unwrap();
+        let card = storage.get_tray_entry(&gate).await.unwrap().unwrap().prompt;
+        assert!(
+            card.contains("`gh workflow run` is not one of the plain reads (view, list, status, checks, diff), so it is held by default."),
+            "{card}"
+        );
     }
 
     #[tokio::test]
