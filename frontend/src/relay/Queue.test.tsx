@@ -385,7 +385,7 @@ describe("a question", () => {
     pending = [gate({ notes: [{ ...note, pick: "Approve" }] })];
     renderQueue();
     const cardEl = await screen.findByRole("region", { name: /Approval from/ });
-    expect(within(cardEl).getByText(/^alpha driver’s read/).closest("p")).toHaveTextContent(/: would pick “Approve” — it is the smaller change$/);
+    expect(within(cardEl).getByText(/^Driver’s read, “alpha driver”/).closest("p")).toHaveTextContent(/: would pick “Approve” — it is the smaller change$/);
     expect(within(cardEl).getAllByRole("button", { name: /Approve/ })).toHaveLength(1);
     expect(within(cardEl).queryByRole("button", { pressed: true })).toBeNull();
     expect(calls("resolve_choice")).toHaveLength(0);
@@ -399,9 +399,12 @@ describe("a question", () => {
     fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
     fireEvent.mouseMove(window, { clientX: 300, clientY: 400 });
     // A Driver's note comes over the options, which move down.
-    pending = [card({ choice_id: "c-q", prompt: "Which way?", notes: [{ choice_id: "c-q", session_id: "s-drv", session_title: "alpha driver", slug: "driver", at: "2026-12-21T10:02:00Z", pick: null, text: "read the plan first", outdated: false }] })];
+    pending = [card({ choice_id: "c-q", prompt: "Which way, `main` or not?", notes: [{ choice_id: "c-q", session_id: "s-drv", session_title: "alpha driver", slug: "driver", at: "2026-12-21T10:02:00Z", pick: null, text: "read the plan first", outdated: false }] })];
     await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
-    await within(cardEl).findByText(/^alpha driver’s read/);
+    await within(cardEl).findByText(/^Driver’s read, “alpha driver”/);
+    // What an agent names in backticks is drawn as code.
+    expect(within(cardEl).getByText("main").tagName).toBe("CODE");
+    expect(within(cardEl).getByText("main").parentElement).toHaveTextContent("Which way, main or not?");
     fireEvent.click(option(), { detail: 1 });
     fireEvent.mouseMove(window, { clientX: 300, clientY: 401 });
     fireEvent.mouseMove(window, { clientX: 300, clientY: 460 });

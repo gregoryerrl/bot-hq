@@ -371,6 +371,7 @@
 .relay .rl-urgent { color: var(--bad); font-weight: 600; }
 /* Reading type, not a headline: a long question leaves its options in view. */
 .relay .rl-q { font-size: 15px; font-weight: 500; line-height: 1.5; white-space: pre-wrap; margin: 0; }
+.relay .rl-q code { padding: 1px 4px; border-radius: 4px; background: var(--surf2); font: 0.92em var(--mono); overflow-wrap: anywhere; }
 .relay .rl-cmd {
   margin: 0;
   padding: 13px 15px;

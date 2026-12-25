@@ -18,10 +18,10 @@ const words = (over?: Partial<CardNote>) => noteWords(note(over), Date.parse(at)
 
 describe("noteWords", () => {
   it("says whose read it is, the pick as a conditional, and why", () => {
-    expect(words().who).toMatch(/^alpha driver’s read, .*:$/);
+    expect(words().who).toMatch(/^Driver’s read, “alpha driver”, .*:$/);
     expect(words().says).toBe("would pick “Yes” — it is the smaller change");
     expect(words({ pick: null }).says).toBe("it is the smaller change");
-    expect(words({ session_title: null }).who).toMatch(/^A Driver’s read/);
+    expect(words({ session_title: null }).who).toMatch(/^Driver’s read, [^“]*:$/);
     expect(words().who).not.toContain("changed");
     expect(words({ outdated: true }).who).toMatch(/, before this card changed:$/);
   });

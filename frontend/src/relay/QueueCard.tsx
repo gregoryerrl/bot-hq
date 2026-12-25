@@ -21,6 +21,7 @@ import {
   type Card,
   type Outcome,
 } from "./cards";
+import { InlineCode } from "./InlineCode";
 import { inView } from "./inView";
 import { StagedNote } from "./MessageBox";
 import { once } from "./once";
@@ -247,7 +248,9 @@ export function QueueCard({
         <When at={card.asked_at} age className="rl-age" />
       </div>
       {card.urgent_reason && <p className="rl-urgent">{card.urgent_reason}</p>}
-      <p className="rl-q">{gate ? gateQuestion(card) : card.prompt}</p>
+      <p className="rl-q">
+        <InlineCode text={gate ? gateQuestion(card) : card.prompt} />
+      </p>
       {card.command_text && (
         <pre className="rl-cmd" aria-label="The exact command">
           {card.command_text}

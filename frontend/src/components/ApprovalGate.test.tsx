@@ -55,7 +55,7 @@ describe("ApprovalGate", () => {
     const controls = screen.getAllByRole("button").length;
     expect(screen.queryByTestId("card-note")).not.toBeInTheDocument();
     rerender(<ApprovalGate rows={[approval({ notes: [note] })]} onResolve={resolved()} />);
-    expect(screen.getByTestId("card-note")).toHaveTextContent(/^alpha driver’s read, .*before this card changed: would pick “Approve” — the suite is green$/);
+    expect(screen.getByTestId("card-note")).toHaveTextContent(/^Driver’s read, “alpha driver”, .*before this card changed: would pick “Approve” — the suite is green$/);
     expect(screen.getAllByRole("button")).toHaveLength(controls);
   });
 
