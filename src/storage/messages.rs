@@ -32,6 +32,29 @@ pub fn messages_tail_sql() -> String {
     )
 }
 
+/// The count of a session's user messages (`count_user_messages`). `author` is
+/// in no index, so asking for it by session alone read every row of the
+/// session, a second and more on a long one at each spawn (feedback #271). A
+/// row the user wrote has no participant: the count walks the text rows
+/// without one between the session's first and last row, keeps the session's
+/// own, both from an index alone, and reads only those rows for their author
+/// (an agent's row whose slug the roster did not know has no participant
+/// either). `CROSS JOIN` and `INDEXED BY` hold SQLite to that order: with no
+/// statistics to go by it takes the session's rows first, which was the
+/// defect. A migration that drops that index makes this statement fail: the
+/// tests below fail with it, and a spawn would warn "seeding the user-message
+/// count failed" and seed zero. A test EXPLAINs this exact string.
+fn count_user_messages_sql() -> &'static str {
+    "SELECT count(*) FROM messages AS spoken \
+     CROSS JOIN messages AS own INDEXED BY idx_messages_session_id \
+     CROSS JOIN messages AS line \
+     WHERE spoken.participant_id IS NULL AND spoken.kind = 'text' \
+     AND spoken.id BETWEEN (SELECT MIN(id) FROM messages WHERE session_id = ?1) \
+     AND (SELECT MAX(id) FROM messages WHERE session_id = ?1) \
+     AND own.session_id = ?1 AND own.id = spoken.id \
+     AND line.id = own.id AND line.author = 'user'"
+}
+
 /// The spin-detection read (`participant_text_since`): a participant's newest
 /// prose rows after a watermark, served by `idx_messages_participant_kind_id`
 /// (migration 0066). `pub` so `tests/storage_test.rs` EXPLAINs the production
@@ -170,16 +193,14 @@ impl Storage {
     /// mid-task doesn't disarm the idle-unflagged watchdog until the next
     /// typed message (found by the d61d277 live smoke). Text-only on purpose:
     /// `phase_change` / `system_notice` rows are persisted as synthetic
-    /// `author=user` and are host artifacts, not user engagement.
+    /// `author=user` and are host artifacts, not user engagement. A participant
+    /// whose role has the slug `user` is not the user, and is not counted.
     pub async fn count_user_messages(&self, session_id: &str) -> Result<u64> {
-        let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM messages \
-             WHERE session_id = ? AND author = 'user' AND kind = 'text'",
-        )
-        .bind(session_id)
-        .fetch_one(&self.pool)
-        .await
-        .with_context(|| format!("counting user messages for {session_id}"))?;
+        let n: i64 = sqlx::query_scalar(count_user_messages_sql())
+            .bind(session_id)
+            .fetch_one(&self.pool)
+            .await
+            .with_context(|| format!("counting user messages for {session_id}"))?;
         Ok(n as u64)
     }
 
@@ -544,6 +565,78 @@ mod tests {
         assert_eq!(s.count_user_messages("s-1").await.unwrap(), 2);
         assert_eq!(s.count_user_messages("s-2").await.unwrap(), 1);
         assert_eq!(s.count_user_messages("s-none").await.unwrap(), 0);
+    }
+
+    /// The count reads the rows it counts, not the session's whole history
+    /// (feedback #271). Pins the PLAN over the production string: the text
+    /// rows without a participant within the session's span, then the
+    /// session's own among them, both from an index alone, then those rows.
+    #[tokio::test]
+    async fn the_user_message_count_does_not_walk_the_session() {
+        let s = Storage::memory().await.unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", super::count_user_messages_sql());
+        let rows: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&sql).bind("s1").fetch_all(s.pool()).await.unwrap();
+        let steps: Vec<&str> = rows.iter().map(|r| r.3.as_str()).collect();
+        let at = |table: &str, how: &str| {
+            steps
+                .iter()
+                .position(|step| step.contains(table) && step.contains(how))
+                .unwrap_or_else(|| panic!("no step `{table} … {how}` in: {steps:?}"))
+        };
+        let spoken = at(
+            "spoken",
+            "COVERING INDEX idx_messages_participant_kind_id (participant_id=? AND kind=? AND id>? AND id<?)",
+        );
+        let own = at("own", "COVERING INDEX idx_messages_session_id (session_id=? AND id=?");
+        let line = at("line", "INTEGER PRIMARY KEY (rowid=?)");
+        assert!(spoken < own && own < line, "the order is the point, got: {steps:?}");
+        assert!(steps.iter().all(|step| !step.contains("SCAN")), "a whole table is read: {steps:?}");
+    }
+
+    /// It counts what the plain query counts, whatever stands between a
+    /// session's rows: other sessions, host rows, agents' lines with and
+    /// without a participant, a session whose few rows span all the others.
+    /// One difference is meant: an agent whose slug is `user` is not the user.
+    #[tokio::test]
+    async fn the_user_message_count_is_the_plain_one_in_a_mixed_channel() {
+        let s = Storage::memory().await.unwrap();
+        for id in ["wide", "a", "b", "silent"] {
+            s.create_session(id, id, None).await.unwrap();
+        }
+        s.ensure_session_roster("a", crate::storage::MAX_SESSION_PARTICIPANTS).await.unwrap();
+        s.insert_user_message("wide", MessageKind::Text, "first").await.unwrap();
+        for round in 0..5 {
+            for id in ["a", "b"] {
+                s.insert_user_message(id, MessageKind::Text, "typed").await.unwrap();
+                // Mapped to a participant in "a", to none in "b".
+                for kind in [MessageKind::Text, MessageKind::ToolUse] {
+                    s.post_to_channel(id, "participant", Some("hands"), kind.as_str(), "said", None).await.unwrap();
+                }
+                s.post_to_channel(id, "system", None, MessageKind::SystemNotice.as_str(), "nudged", None).await.unwrap();
+            }
+            if round == 2 {
+                s.insert_user_message("b", MessageKind::Text, "once more").await.unwrap();
+            }
+        }
+        s.post_to_channel("silent", "participant", Some("hands"), MessageKind::Text.as_str(), "alone", None).await.unwrap();
+        // A host row of kind text is written as the user's, and both count it.
+        s.post_to_channel("b", "system", None, MessageKind::Text.as_str(), "from the host", None).await.unwrap();
+        s.insert_user_message("wide", MessageKind::Text, "last").await.unwrap();
+        let without: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT session_id, count(*) FROM messages WHERE author = 'hands' AND participant_id IS NULL GROUP BY session_id ORDER BY session_id",
+        ).fetch_all(s.pool()).await.unwrap();
+        assert_eq!(without, [("b".to_string(), 10), ("silent".to_string(), 1)], "the mix is not what this test is about");
+
+        for (id, expected) in [("wide", 2), ("a", 5), ("b", 7), ("silent", 0), ("unknown", 0)] {
+            let plain: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE session_id = ? AND author = 'user' AND kind = 'text'")
+                .bind(id).fetch_one(s.pool()).await.unwrap();
+            assert_eq!((plain, s.count_user_messages(id).await.unwrap()), (expected, expected as u64), "session {id}");
+        }
+
+        // An agent's row under the slug `user` names its participant.
+        sqlx::query("UPDATE messages SET author = 'user' WHERE session_id = 'a' AND author = 'hands'").execute(s.pool()).await.unwrap();
+        assert_eq!(s.count_user_messages("a").await.unwrap(), 5);
     }
 
     #[tokio::test]
