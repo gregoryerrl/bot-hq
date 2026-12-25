@@ -350,8 +350,9 @@
   box-shadow: 0 3px var(--shade);
   padding: 12px 14px 15px;
   display: grid;
+  /* An automatic column grows to its widest part, a file's sha256 or name: this one keeps to the card. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  /* The grid's column grows to its longest word: a file's sha256 made it wider than the area. */
   overflow-wrap: anywhere;
 }
 .relay .rl-qcard:focus-within { border-color: var(--grape); box-shadow: 0 0 0 1px var(--grape); }
@@ -400,6 +401,7 @@
 .relay .rl-rr.rl-ok { color: var(--ok); }
 .relay .rl-rr.rl-no { color: var(--warn); }
 .relay .rl-acts { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.relay .rl-files .rl-soft { white-space: normal; }
 .relay .rl-solid:disabled,
 .relay .rl-soft:disabled,
 .relay .rl-opt:disabled { opacity: 0.55; cursor: not-allowed; }

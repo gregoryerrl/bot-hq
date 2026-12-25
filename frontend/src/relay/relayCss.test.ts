@@ -111,9 +111,11 @@ describe("relay.css", () => {
     expect(sideways).toEqual([]);
   });
 
-  it("breaks a card's longest word wherever the card is drawn", () => {
-    const card = rules.filter((r) => selectorsOf(r.prelude).includes(".relay .rl-qcard")).map((r) => r.body).join(" ");
-    expect(card).toMatch(/overflow-wrap: anywhere/);
+  it("lets neither a long word nor a long file name make a card wider than its place", () => {
+    const body = (selector: string) => rules.filter((r) => selectorsOf(r.prelude).includes(selector)).map((r) => r.body).join(" ");
+    expect(body(".relay .rl-qcard")).toMatch(/overflow-wrap: anywhere/);
+    expect(body(".relay .rl-qcard")).toMatch(/grid-template-columns: minmax\(0, 1fr\)/);
+    expect(body(".relay .rl-files .rl-soft")).toMatch(/white-space: normal/);
   });
 
   it("keeps the outline of a card's waiting links inside the card's column, and Done to its own height", () => {
