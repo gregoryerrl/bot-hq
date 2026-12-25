@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**The test suite spends less time on its databases.** Nearly every backend test opens an in-memory database, and each ran all migrations again. A test process now migrates one and copies it for each test. The app opens its own database as before.
+
 **A Driver reads a worker's halt whole.** What a worker says when it stops, often its report, reached the Driver cut at 200 bytes, so the Driver read the session's history for the rest. The Driver's read after a wake now has the words whole when they fit in it, and says how to read the rest when they do not. A halt's words can be read for 7 days after it was released. A Driver can also ask for a session's state without its roster. Day and Records show the start of a halt, as before.
 
 **An account's email address stays out of what a Driver reads.** A notice that names the account a session bills is written in that session's chat, and a Driver that read the chat read the address too. The addresses of the accounts bot-hq has started agents on are masked in everything a Driver reads through bot-hq's control tool. The account's folder still says which account it is. The window shows the addresses as before.

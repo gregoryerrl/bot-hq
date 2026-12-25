@@ -18,9 +18,13 @@ use sqlx::migrate::{Migration, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
+use tokio::sync::OnceCell;
+
+use memory_image::Image;
 
 pub mod row_types;
 
@@ -50,6 +54,7 @@ mod findings;
 mod gate_results;
 pub use gate_results::UnreadGateResult;
 mod gc;
+mod memory_image;
 mod messages;
 mod models;
 mod own_lines;
@@ -426,8 +431,36 @@ impl Storage {
     /// (executor + reviewer) session; they model a user who installed the
     /// preset, and this says so once instead of in every test. Fresh-install
     /// behavior itself is asserted against [`Self::memory_bare`].
+    ///
+    /// A copy of one such database per process ([`memory_image`]).
     pub async fn memory() -> Result<Self> {
-        let s = Self::memory_bare().await?;
+        static IMAGE: OnceCell<Image> = OnceCell::const_new();
+        Self::copied(&IMAGE, Self::migrated_memory()).await
+    }
+
+    /// A migrated in-memory DB EXACTLY as a brand-new install boots — the
+    /// neutral role, the pending preset offer, nothing else. For tests about
+    /// fresh-install semantics; everything else wants [`Self::memory`].
+    ///
+    /// A copy of one such database per process ([`memory_image`]).
+    pub async fn memory_bare() -> Result<Self> {
+        static IMAGE: OnceCell<Image> = OnceCell::const_new();
+        Self::copied(&IMAGE, Self::migrated_memory_bare()).await
+    }
+
+    /// A new in-memory database holding what `image` holds. Of several first
+    /// callers one runs `migrated` and the others wait for its image; if it
+    /// fails, or its test ends midway, the next caller runs its own.
+    async fn copied(image: &OnceCell<Image>, migrated: impl Future<Output = Result<Self>>) -> Result<Self> {
+        let image = image.get_or_try_init(|| async { Image::of(&migrated.await?.pool).await }).await?;
+        let s = Self::empty_memory().await?;
+        image.copy_into(&s.pool).await?;
+        Ok(s)
+    }
+
+    /// What [`Self::memory`] hands out copies of.
+    async fn migrated_memory() -> Result<Self> {
+        let s = Self::migrated_memory_bare().await?;
         s.install_role_preset()
             .await
             .context("installing the example pair into the test DB")?;
@@ -443,10 +476,18 @@ impl Storage {
         Ok(s)
     }
 
-    /// A migrated in-memory DB EXACTLY as a brand-new install boots — the
-    /// neutral role, the pending preset offer, nothing else. For tests about
-    /// fresh-install semantics; everything else wants [`Self::memory`].
-    pub async fn memory_bare() -> Result<Self> {
+    /// What [`Self::memory_bare`] hands out copies of.
+    async fn migrated_memory_bare() -> Result<Self> {
+        let s = Self::empty_memory().await?;
+        MIGRATOR
+            .run(&s.pool)
+            .await
+            .context("running sqlite migrations")?;
+        Ok(s)
+    }
+
+    /// An in-memory database with nothing in it, on its one connection.
+    async fn empty_memory() -> Result<Self> {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")?
             .create_if_missing(true)
             .foreign_keys(true);
@@ -454,10 +495,6 @@ impl Storage {
             .max_connections(1)
             .connect_with(opts)
             .await?;
-        MIGRATOR
-            .run(&pool)
-            .await
-            .context("running sqlite migrations")?;
         Ok(Self { pool, handoff_dir: None, gate_result_sync: Default::default() })
     }
 
