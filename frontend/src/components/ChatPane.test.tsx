@@ -541,6 +541,8 @@ describe("ChatPane", () => {
       own = 150;
       resized(pane);
       expect(pane.scrollTop).toBe(1000);
+      // The way back covers no call's "raw", which stands at the right edge.
+      expect(screen.getByRole("button", { name: "↓ Jump to latest" }).parentElement).toHaveClass("pr-12", "pointer-events-none");
     } finally {
       kept.mockRestore();
       seen.mockRestore();

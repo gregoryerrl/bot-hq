@@ -367,7 +367,9 @@ export function ChatPane({
         </>
       )}
       {!stuck && messages.length > 0 && (
-        <div className="pointer-events-none sticky bottom-0 flex justify-end pr-1 pt-2">
+        // Clear of the right edge, where a call's "raw" stands, and of the
+        // middle, where "show the whole notice" does.
+        <div className="pointer-events-none sticky bottom-0 flex justify-end pr-12 pt-2">
           <button
             type="button"
             onClick={scrollToBottom}
