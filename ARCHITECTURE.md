@@ -167,7 +167,8 @@ Per-agent model swap via env-vars: `ANTHROPIC_BASE_URL`,
 `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`. A model row may also carry
 `models.cli_settings` (0079): a JSON object merged into the `--settings` argument
 on **both** spawn postures — the read-only posture's `--settings` otherwise
-carries only the compaction hooks and the zsh-trap lint. Its first use is
+carries only the compaction hooks, the zsh-trap lint and the hook of the three
+opened reads (§Tool Gate). Its first use is
 `modelOverrides`: the CLI resolves a model's context window from its own catalog,
 so a model id newer than the installed CLI (`claude-fable-5-1` on 2.1.251) runs at
 the 200k default whatever the registry says; mapping a known id to it restores the
@@ -1894,7 +1895,17 @@ drops what its snapshot holds already, and reads the terminal anew
 reviewer sign-off gate: a `blocking` finding filed via `flag_finding` gates
 `git commit` AND `git push` (mechanically, via the pre-commit and pre-push
 hooks — `hooks.rs::check_findings_gate` runs on both) until it is resolved
-with `disposition_finding` (fixed / rebutted). The gate is fail-CLOSED when the
+with `disposition_finding` (fixed / rebutted). **A finding that names one queued
+card stops that card, not the commits** (2026-12-25): once the card is withdrawn
+the finding no longer gates commit or push, stays open, still refuses the same
+command, and is listed at the close. While the card waits, and when it is
+answered, superseded or not on record, the finding gates like any other. One
+predicate says so for the hook, the check, the count and both windows
+(`storage::findings::OPEN_BLOCKING_FOR_SESSION`), which is why the tray purge
+keeps a card that an open blocking finding names. `flag_finding` answers what
+such a finding stops; until the reviewer's turn ends, the gate's state names the
+finding that will withdraw it (#283). The same summary filed without a gate is a
+finding of its own. The gate is fail-CLOSED when the
 reviewer is down — the reviewers it watches are the participants holding
 `file_finding`, registered at spawn. `override_reviewer_block` is the explicit
 escape valve. Backed by the `findings` table.
@@ -2342,7 +2353,10 @@ around (limits below). It applies from each participant's next spawn.
   not on the list, a Codex participant, the
   `Monitor` tool, hooks and MCP servers pass it; it leans on Claude Code's own
   check for every other plain command, so a later Claude Code version that
-  analyses less reopens a gap until it is measured again.
+  analyses less reopens a gap until it is measured again. The refusal of a
+  shape it cannot read ends, for a participant with an edit tool, with the way
+  for a command that only writes the name into a text: write that file with the
+  edit tool. What is refused is the same for every role.
 
 **What a refused worker sees.** The file tool: "File is in a directory that is
 denied by your permission settings."; a checked shell command: "Permission to
@@ -2556,8 +2570,8 @@ command on approval.
 
 **Scope:** only participants granted `edit_files` — the PreToolUse hook is
 injected via `--settings` on that posture alone. The read-only posture's
-`--settings` carries the two compaction hooks, the zsh-trap lint (below)
-and a model's `cli_settings` fragment (0079), never the Tool Gate hook: a role that holds no
+`--settings` carries the two compaction hooks, the zsh-trap lint (below),
+the hook of the three opened reads (below) and a model's `cli_settings` fragment (0079), never the Tool Gate hook: a role that holds no
 `action_gate` could not answer a gate. A
 reviewer is held by `--disallowedTools` instead, which is **fail-open** for verbs
 a deny-list did not anticipate: `sed -i`, `tee` and `python3 -c` all write files
@@ -2565,6 +2579,36 @@ and none are denied. bot-hq deliberately relies on that for mutation-based
 verification (see the project CL's conventions), so treat the denial as covering
 the named tools, not as a write boundary. The inline allow-list gate that used to
 hold a reviewer more strictly belonged to the native loop and went with it (D9).
+
+**Three reads such a role may run** (`policy/read_only_rules.rs`; the user's
+picks of 2026-12-25). `gh api`, `git stash` and `git apply` were refused to it
+whole. It may run one GET of a path under `repos/<owner>/<repo>`,
+`git stash list` and `git apply --numstat <patch>`; every other form of the
+three stays refused, and so does every form the check does not know.
+- The call: one GET alone on its line, piped at most into the filters the Tool
+  Gate knows (`gh_api_read`), with no field, body, other method, other host or
+  header beyond `Accept` and `X-GitHub-Api-Version`. The path (`is_repository_path`):
+  no part that speaks of the account, an organisation, notifications, webhooks,
+  codespaces, variables or secrets; those words are names below `contents`,
+  `commits`, `compare` and `git`, where they are not looked for. `{owner}` and
+  `{repo}` stand as gh fills them in, `{branch}` only where a branch is named.
+- **What stays readable:** a private file's name is checked in
+  `contents/<file>` only. A blob by its id, an archive, a diff or a log can
+  carry such a file's text, as `git cat-file` and `git diff` do locally.
+- **On Codex** the one hook decides, as for the rest of the list.
+- **On Claude Code** a ban cannot name an exception: `--disallowedTools` beats
+  any allowance. So the three whole bans are left out (narrower ones, for the
+  forms that write, stay) and `policy-check read-only-gate` decides them, on
+  Bash and Monitor. It is a hook of its own that FAILS CLOSED: an unreadable
+  payload is refused, and `onFailure: "block"` with `|| exit 2` refuses the call
+  when the hook stalls, crashes or is missing. Only Claude Code 2.1.295 and later
+  knows that key, so the participant's own CLI is asked for its version at the
+  start (`spawn::hook_failure_blocks`); an older one, one that does not say and
+  Windows keep the three whole bans and get no hook. A managed
+  `allowManagedHooksOnly` setting would drop every hook bot-hq passes, this one,
+  the Pause guard and the Tool Gate's alike; bot-hq does not look for it.
+- A participant that has the reads is told so in one paragraph of its prompt
+  (`OPENED_READS_NOTE`); its role's own text is not edited.
 
 - **Config:** one global list at `<data_dir>/config/tool-gate.json` —
   `[{keyword, mode}]`, `mode` ∈ `gate | auto_allow`, edited in Settings
@@ -2803,7 +2847,7 @@ zsh, refuses it with the braced form, `"${R}:app/x"`, which every shell reads
 literally. The refusal opens "Not a Tool Gate stop": rewriting IS the fix. It
 runs in four places:
 - the Tool Gate hook, first, before the keyword match and the auto-park;
-- `policy-check shell-lint`, the read-only posture's only PreToolUse hook. It
+- `policy-check shell-lint`, the read-only posture's Bash hook. It
   runs the lint alone, never the keywords, and on a pass exits 0 printing
   nothing, so the permission layer that enforces a reviewer's deny list still
   decides;
@@ -3006,7 +3050,9 @@ wait (`has_pending_tray_besides`), and its nudge names the gate.
 The record is in memory: after a relaunch, and
 after a roster change, nothing is known to be read and a waiting gate is shown
 once more. A turn whose ending never comes is found by the background tick
-(`show_idle_reviews_again`) at its second sight of an idle reviewer.
+(`show_idle_reviews_again`) at its second sight of an idle reviewer; the
+channel's newest row is read before that judgement, so a message that comes
+during it is later than the stop.
 
 **A queued gate needs no halt** (#156, #179). The summons of the reviewer waits
 under any halt, temporary ones too, and is dealt as soon as the asker's turn
@@ -3020,7 +3066,10 @@ text, then an end line with the same code. The row's envelope holds that code,
 so the wire form finds the blocks, numbers their lines and puts no `> ` in them;
 outside a block the quoting is as before. Where a secret was masked the head
 says so and names only the hash of the text as shown: no digest of unmasked text
-reaches an agent. The card repeats that hash, and says when the file changed
+reaches an agent. The head also names the lines a reader could take for a
+message: a tag in brackets, a block's marker, and a line that begins like one of
+bot-hq's own rows about a queued or read card (#282; the beginnings stand in one
+table, `row_begins`, from which the writers take them). The card repeats that hash, and says when the file changed
 after the read; approval checks the real bytes as before (0084).
 
 **Where a body file is** (#213, #220). A relative path behind a leading

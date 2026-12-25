@@ -7,6 +7,16 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A reviewer can read a repository on GitHub, a patch's numbers and the stash.** A role that may not edit files was refused every `gh api` call, `git stash list` and `git apply --numstat`. It may run these reads now: one `gh api` GET of a path under `repos/<owner>/<repo>`, with none about your account, your organisations, your notifications, webhooks, variables or secrets. Everything else of the three stays refused. On Claude Code this needs version 2.1.295 or later; on Windows and with an older version nothing changes.
+
+**A finding about one card stops that card, not the commits.** When a reviewer objected to one text that was to be published, no commit was possible either until the objection was answered. Now the card is withdrawn, commits go on, the same command stays refused, and the objection stays open and is listed when the session closes. An objection to the code stops commits as before. A card that is about to be withdrawn says so.
+
+**The warning at a shown text knows bot-hq's own rows.** A text that a reviewer checks can hold a line that looks like a message. The warning named lines in brackets; it now also names lines that begin like a row of bot-hq's, such as "Reviewer:" or "Gate 1a2b3c4d".
+
+**A message counts also while bot-hq decides to give up a waiting text.** One that arrived in the short time in which bot-hq judged that nobody reads the text was taken for an earlier one, and the text was not shown again. It is shown now.
+
+**The refusal over a private file's name says what to do when the name only stands in a text.** An agent that writes a text naming such a file through a shell command is told to write it with its edit tool. What is refused has not changed.
+
 **A Driver's read of what changed leaves nothing out at its edge.** `app_control since` left out a document or a finding written in the same millisecond as the mark it starts from. Such a one is told now, and told again in every read that starts from a mark of that time; a document's time in the reply is then the mark's. (#276)
 
 **A review counts only when the reviewer read it.** A command that waits for a review went on to your card when the reviewer's turn was over, also when the reviewer had passed that turn or the turn had been cut off or had failed. It goes on now only after a turn that received the whole text, ended by itself and was not a pass. Otherwise the text is shown to the reviewer again: after two passes, or three turns that broke off, it stays queued, a line in the chat says how to go on, and a question in your tray, which says that bot-hq wrote it, asks whether to show it again or to drop it. That question approves nothing: nothing runs without the read. A message from you or from a Driver into the session shows the text to its reviewer again too, unless you chose to drop it, and the reminder an idle session gets names the command that waits. A turn that met the provider's limit does not count; the text is shown again when the reviewer works again. The same rule holds where a text the reviewer already had needs no new read, and for the check before a merge or a close. After a restart of bot-hq a waiting command is shown to its reviewer once more.
