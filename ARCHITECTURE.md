@@ -2106,7 +2106,8 @@ so it does not warn) but parses into nothing and is not enforced.
   one push takes and ten minutes end. Unknown means that nothing is run again,
   and the card, the hook's text and the late answer say so. Fail-closed (exit 1 + a `PushGate`/Denied
   violation) if the app is unreachable; a push with no session context is
-  blocked with guidance.
+  blocked with guidance. A push from a repository without this hook is held
+  before it runs (§Tool Gate, "Pushes past the hook").
 
 **Audit:** `src/policy/audit.rs` hashes each policy file at hook fire.
 A hash change between fires logs a `PolicyMutation` violation
@@ -2597,7 +2598,7 @@ command on approval.
 **Scope:** only participants granted `edit_files` — the PreToolUse hook is
 injected via `--settings` on that posture alone. The read-only posture's
 `--settings` carries the two compaction hooks, the zsh-trap lint (below),
-the hook of the three opened reads (below) and a model's `cli_settings` fragment (0079), never the Tool Gate hook: a role that holds no
+the hook of the opened reads and of `gh` (below) and a model's `cli_settings` fragment (0079), never the Tool Gate hook: a role that holds no
 `action_gate` could not answer a gate. A
 reviewer is held by `--disallowedTools` instead, which is **fail-open** for verbs
 a deny-list did not anticipate: `sed -i`, `tee` and `python3 -c` all write files
@@ -2633,6 +2634,10 @@ three stays refused, and so does every form the check does not know.
   Windows keep the three whole bans and get no hook. A managed
   `allowManagedHooksOnly` setting would drop every hook bot-hq passes, this one,
   the Pause guard and the Tool Gate's alike; bot-hq does not look for it.
+- **Every other `gh` command** that is no plain read (below) is refused to the
+  role by the same hooks, `gh search` excepted; a participant that keeps the
+  whole bans gets that check from its `shell-lint` hook (`--gh-reads`), which
+  lets the call go on when it stalls, as all of that hook does.
 - A participant that has the reads is told so in one paragraph of its prompt
   (`OPENED_READS_NOTE`); its role's own text is not edited.
 
@@ -2651,6 +2656,38 @@ three stays refused, and so does every form the check does not know.
   action, and no output redirection but `/dev/null` and fd dups. A keyword holding
   shell syntax always keeps the whole-line match. `gate` wins over `auto_allow` on
   conflict.
+- **`gh` commands are held without a keyword** (`policy/gh_commands.rs`; the
+  user's pick of 2026-12-25) unless the verb is `view`, `list`, `status`,
+  `checks` or `diff`, or the call is a `gh api` GET. That is a list of reads, not
+  of writes, so a verb nobody thought of waits. An `auto_allow` keyword lets a
+  command through only when it names it from its beginning in whole words (`gh`,
+  `gh pr`, `gh pr comment`); a line with several is held for the first that no
+  keyword names. Not seen: a `gh` inside a script file or an interpreter's text,
+  a program that gh itself starts (a pager, an extension), and a Monitor call of
+  an editing role.
+- **Pushes past the hook** (`policy/push_check.rs`; same date). The push gate is
+  a git hook, and a repository inside the session's folder has none of bot-hq's.
+  Before a line with a push runs, git is asked which hooks each push in it uses
+  (`rev-parse --git-path hooks`, with the push's own `-C`, `--git-dir`, `-c` and
+  `GIT_*`). bot-hq's is the managed, executable `pre-push` that names this data
+  folder and whose program exists, in whatever project's repository: it asks with
+  the policy of the session that pushes. For such a push nothing changes. Any
+  other is parked under `push_gate: ask`, whatever the keywords say. Refused and
+  never parked: under both settings a push that turns bot-hq's hook off
+  (`--no-verify`, another hooks folder or configuration) and, where `force_push`
+  is `blocked`, a forced or deleting push that no hook of bot-hq's would see;
+  under `ask` one whose folder the shell computes, and one whose folder depends
+  on a shell that stands elsewhere than the session's folder, where an approved
+  command runs. The hook, `action_gate` and automatic publication ask the same
+  function, the last one again right before it runs: what is refused by then is
+  withdrawn. The folder is the payload's `cwd`: Claude Code's moves with the
+  shell, Codex's is the call's own working folder since 0.166.0 (before, the
+  session's). Not seen: a push inside a script file, a function, an alias or an
+  interpreter's text, one whose word `push` the shell computes, one that
+  `--recurse-submodules` makes, a forced push that a repository's own
+  configuration or a `GIT_CONFIG_*` makes, a hooks folder that an earlier command
+  of the line moves, `git send-pack`, and a Monitor call. The Claude hook lets a
+  call go on when it stalls; the Codex hook does not.
 - **Tripwire:** the PreToolUse Bash hook (`policy-check tool-gate`, injected
   at spawn via `--settings` into every participant whose role holds
   `edit_files` — `src/policy/hooks.rs`
@@ -2661,7 +2698,7 @@ three stays refused, and so does every form the check does not know.
   (`src/policy/hook_phases.rs`, feedback #121): one record per invocation under
   `.local/hook-phases/<session>/<agent>/`, written before the payload is read,
   rewritten at each phase (read-payload, parse-payload, shell-lint,
-  start-runtime, fetch-posture, resolve-policy, review-auto-gate / park-gate,
+  start-runtime, fetch-posture, resolve-policy, push-check, review-auto-gate / park-gate,
   decide, handoff-reminder) and removed on exit, so a hook Codex killed leaves
   the phase it was in. When Codex reports a failed run the driver looks for
   records of the same turn (the one identifier both sides carry; Codex's run
@@ -2874,7 +2911,7 @@ literally. The refusal opens "Not a Tool Gate stop": rewriting IS the fix. It
 runs in four places:
 - the Tool Gate hook, first, before the keyword match and the auto-park;
 - `policy-check shell-lint`, the read-only posture's Bash hook. It
-  runs the lint alone, never the keywords, and on a pass exits 0 printing
+  never looks at the keywords, and on a pass exits 0 printing
   nothing, so the permission layer that enforces a reviewer's deny list still
   decides;
 - `action_gate`, before it parks or runs, under `gate_shell`.
