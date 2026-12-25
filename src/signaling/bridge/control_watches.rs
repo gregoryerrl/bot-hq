@@ -54,7 +54,7 @@
 //! choice the controller made.
 
 use super::*;
-use crate::storage::{condition_event_ref, condition_event_session, default_kind_matches, ControlActor, ControlEvent, ControlWatch, NewControlEvent, ANSWERED_KIND, CONDITION_EVENT_PREFIX, CONDITION_KINDS, WATCHABLE_KINDS};
+use crate::storage::{condition_event_ref, condition_event_session, default_kind_matches, ControlActor, ControlEvent, ControlWatch, NewControlEvent, ANSWERED_KIND, CONDITION_EVENT_PREFIX, CONDITION_KINDS, FOR_DRIVER_KIND, WATCHABLE_KINDS};
 use anyhow::Context;
 use serde_json::{json, Value};
 
@@ -129,8 +129,14 @@ pub fn watch_matches(watch: &ControlWatch, event: &ControlEvent, controller_sess
     if !watch_covers_session(watch, &event.session_id, controller_sessions) {
         return false;
     }
+    // A line for a Driver is that Driver's: any other's watch lets it pass,
+    // one that names the kind too. `events` and `since` show it to all.
+    if event.kind == FOR_DRIVER_KIND && event.ref_id.as_deref() != Some(watch.session_id.as_str()) {
+        return false;
+    }
     match &watch.kinds {
         Some(kinds) => kinds.iter().any(|k| *k == event.kind),
+        None if event.kind == FOR_DRIVER_KIND => true,
         // An answer in a session this controller holds: nobody there is given
         // a turn for it, so the move is the holder's. Any other controller's
         // default watch lets it pass.

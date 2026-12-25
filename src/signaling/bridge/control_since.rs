@@ -14,7 +14,7 @@
 //! it, and nothing says which: it is told, so it can be told twice, and is
 //! never left out (feedback #276).
 use super::*;
-use crate::storage::ControlActor;
+use crate::storage::{ControlActor, ControlEvent, FOR_DRIVER_KIND};
 use anyhow::Context;
 use serde_json::{json, Map, Value};
 
@@ -31,6 +31,9 @@ const DECISION_BYTES: usize = 120;
 pub(super) const HALT_REASON_BYTES: usize = 200;
 /// What a halt's whole text may push out: older messages and documents.
 const HALT_PUSHES_BYTES: usize = 2048;
+/// Lines for a Driver, and how many bytes of them are shown whole.
+const LINES: i64 = 4;
+const LINES_BYTES: usize = 1500;
 const TASKS: usize = 5;
 const LAST_SAID_BYTES: usize = 300;
 
@@ -210,6 +213,34 @@ impl SignalingBridge {
                 whole = Some(HaltText::cut_into(&mut shown, "last_halt", row.ref_id.as_deref(), row.detail.as_deref().unwrap_or("")));
                 reply["last_halt"] = shown;
             }
+        }
+        // What its participants wrote for their Driver, the newest first: whole
+        // for as long as the list stays small, then the start of each.
+        let lines: Vec<ControlEvent> = sqlx::query_as("SELECT * FROM control_events WHERE session_id = ? AND kind = ? AND id > ? AND id <= ? ORDER BY id DESC LIMIT ?")
+            .bind(session_id)
+            .bind(FOR_DRIVER_KIND)
+            .bind(mark)
+            .bind(frontier)
+            .bind(LINES)
+            .fetch_all(storage.pool())
+            .await?;
+        if !lines.is_empty() {
+            let mut whole = LINES_BYTES;
+            reply["for_driver"] = json!(lines
+                .iter()
+                .map(|said| {
+                    let text = crate::policy::secret_scan::redact(said.detail.as_deref().unwrap_or(""));
+                    let mut shown = json!({"id": said.id, "at": said.at, "by": said.agent, "for": said.ref_id});
+                    if text.len() <= whole {
+                        whole -= text.len();
+                        shown["text"] = json!(text);
+                    } else {
+                        shown["text"] = json!(line(&text, MESSAGE_BYTES));
+                        shown["text_bytes"] = json!(text.len());
+                    }
+                    shown
+                })
+                .collect::<Vec<_>>());
         }
         let decisions: Vec<(String, String, String)> =
             sqlx::query_as("SELECT choice_id, kind, prompt FROM session_tray WHERE session_id = ? AND status = 'pending' ORDER BY id DESC LIMIT ?")
@@ -416,14 +447,14 @@ pub(super) fn longest(text: &str, room: usize, cost: impl Fn(&str) -> usize) -> 
 }
 
 /// Shrink the lists, oldest entries first, until the result fits:
-/// messages, documents, decisions, then the tasks' `last_said` and the tasks
-/// themselves. `cut` says something was left out.
+/// messages, documents, the lines for a Driver, decisions, then the tasks'
+/// `last_said` and the tasks themselves. `cut` says something was left out.
 fn fit(reply: &mut Value) {
     let size = |reply: &Value| serde_json::to_vec(reply).map_or(usize::MAX, |b| b.len());
     while size(reply) > SINCE_MAX_BYTES {
         reply["cut"] = json!(true);
         let mut shrunk = false;
-        for list in ["messages", "documents", "decisions"] {
+        for list in ["messages", "documents", "for_driver", "decisions"] {
             if let Some(items) = reply.get_mut(list).and_then(Value::as_array_mut) {
                 if items.pop().is_some() {
                     shrunk = true;

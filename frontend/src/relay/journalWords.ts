@@ -27,6 +27,7 @@ const KIND_WORDS: Record<string, string> = {
   findings_changed: "review findings changed",
   phase_vote: "phase vote",
   user_action: "document for you",
+  for_driver: "line for its Driver",
   paused_usage: "usage while paused",
   provider_limit: "provider limit",
   ring_recovered: "stuck turn released",

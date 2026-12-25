@@ -51,7 +51,7 @@ pub const WATCHABLE_KINDS: &[&str] = &[
     "message", "decision_pending", "decision_resolved", "halt_declared", "halt_cleared", "session_closed", "health",
     "activity", "gate_urgent", "participant_changed", "doc_changed", "findings_changed", "phase_vote",
     "journal_restart", "journal_gap", "watch_dropped", "native_turn_end", "native_api_answers", "native_run_lost", "native_review_done", "ring_recovered", "user_action",
-    "paused_usage", "provider_limit",
+    "paused_usage", "provider_limit", super::FOR_DRIVER_KIND,
 ];
 
 /// The prefix of the pseudo-session a native project's events are journaled
@@ -902,8 +902,9 @@ impl Storage {
     pub async fn sessions_owed_a_boot_start(&self) -> Result<Vec<(String, bool)>> {
         let all: Vec<&str> = ATTENTION_KINDS.iter().chain(CONDITION_KINDS).copied().collect();
         let marks = |n: usize| (0..n).map(|_| "?").collect::<Vec<_>>().join(", ");
-        // An answer a default watch took is its holder's to act on.
-        let answer = format!("(w.kinds IS NULL AND w.pending_kind = '{ANSWERED_KIND}')");
+        // An answer a default watch took is its holder's to act on, and a line
+        // any watch took was written for its session.
+        let answer = format!("((w.kinds IS NULL AND w.pending_kind = '{ANSWERED_KIND}') OR w.pending_kind = '{}')", super::FOR_DRIVER_KIND);
         let sql = format!(
             "SELECT w.session_id, MAX(CASE WHEN w.pending_kind IN ({}) OR {answer} THEN 1 ELSE 0 END) FROM control_watches w \
              JOIN sessions s ON s.id = w.session_id \
@@ -940,7 +941,7 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::NewControlEvent;
+    use crate::storage::{NewControlEvent, FOR_DRIVER_KIND};
 
     async fn fixture() -> (Storage, i64) {
         let s = Storage::memory().await.unwrap();
@@ -1049,6 +1050,14 @@ mod tests {
             let answer = event(&s, "t", ANSWERED_KIND).await;
             assert!(s.arm_control_watch(w.id, answer, ANSWERED_KIND).await.unwrap());
             assert_eq!(s.sessions_owed_a_boot_start().await.unwrap(), if owed { vec![("c".to_string(), true)] } else { vec![] }, "{id}");
+            assert!(s.delete_control_watch(pid, id).await.unwrap());
+        }
+        // A line for the Driver starts it whichever watch took it.
+        for (id, kinds) in [("named", Some(vec![FOR_DRIVER_KIND.to_string()])), ("default", None)] {
+            let w = s.upsert_control_watch("c", pid, "hands", id, None, kinds.as_deref(), true, 0).await.unwrap();
+            let line = event(&s, "t", FOR_DRIVER_KIND).await;
+            assert!(s.arm_control_watch(w.id, line, FOR_DRIVER_KIND).await.unwrap());
+            assert_eq!(s.sessions_owed_a_boot_start().await.unwrap(), [("c".to_string(), true)], "{id}");
             assert!(s.delete_control_watch(pid, id).await.unwrap());
         }
         let w2= s.upsert_control_watch("c", pid, "hands", "w2", None, None, true, 0).await.unwrap();

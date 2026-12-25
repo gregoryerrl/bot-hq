@@ -31,7 +31,7 @@ pub mod row_types;
 mod account_marks;
 mod application_control;
 pub use application_control::{ControlActor, ControlAudit, CONTROL_GRANT, RELAY_GRANT};
-pub use control_events::{AttentionRow, ControlEvent, ControlEventPage, NewControlEvent, ReceiptDecision, Receipted, CONTROL_EVENT_MAX_ROWS, CONTROL_EVENT_PAGE_MAX, CONTROL_EVENT_RETENTION_DAYS, EVENT_DETAIL_BYTES, JOURNAL_SESSION};
+pub use control_events::{AttentionRow, ControlEvent, ControlEventPage, NewControlEvent, Told, FOR_DRIVER_BYTES, FOR_DRIVER_KIND, ReceiptDecision, Receipted, CONTROL_EVENT_MAX_ROWS, CONTROL_EVENT_PAGE_MAX, CONTROL_EVENT_RETENTION_DAYS, EVENT_DETAIL_BYTES, JOURNAL_SESSION};
 pub use control_watches::{condition_event_owner, condition_event_ref, condition_event_session, default_kind_matches, native_event_session, ControlWatch, NewConditionWatch, CONDITION_EVENT_PREFIX, CONDITION_KINDS, ANSWERED_KIND, ATTENTION_KINDS,DEFAULT_HEALTH_WAKE_DETAIL, ENDED_BY_RESTART, MAX_WATCHES_PER_CONTROLLER, NATIVE_EVENT_PREFIX, PLANNED_RESTART, WAKE_ATTEMPT_LEASE_SECS, WATCHABLE_KINDS};
 mod codex_hook_trust;
 mod commit_fence;

@@ -241,12 +241,15 @@ describe("Day", () => {
       event(150, "activity", "awaiting_user"),
       event(149, "message", "system_notice"),
       event(148, "halt_declared", "done with the slice", "s-old"),
+      event(147, "for_driver", "READY, the first part"),
     ];
     renderDay();
     await openJournal();
     const rows = within(await main().findByRole("list", { name: "Journal rows" }));
     expect(await rows.findByRole("link", { name: "the closed one" })).toHaveAttribute("href", "/relay/sessions/s-old");
-    expect(await rows.findByText("by HANDS · Test Model")).toBeInTheDocument();
+    // The halt and the line for the Driver, each by its writer.
+    expect(await rows.findAllByText("by HANDS · Test Model")).toHaveLength(2);
+    expect(rows.getByText("line for its Driver")).toBeInTheDocument();
     expect(rows.queryByText(/awaiting_user|system_notice/)).toBeNull();
     const fold = rows.getByRole("button", { name: "2 routine rows activity 1 · message 1" });
     expect(fold).toHaveAttribute("aria-expanded", "false");

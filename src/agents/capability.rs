@@ -234,7 +234,8 @@ pub fn required_for(tool: &str) -> Option<Capability> {
         "app_control" => ControlBotHq,
         "send_session_message" | "session_message_status" => MessageSessions,
         "ask_user_choice" => AskUser,
-        "mark_awaiting_user" | "halt" => Halt,
+        // A line for the Driver has less effect than the halt that wakes it.
+        "mark_awaiting_user" | "halt" | "tell_driver" => Halt,
         "request_approval" => ParkApproval,
         "action_gate" => GatedBash,
         // **NOT `withdraw_question` — the user's call, 2026-08-16.** Gating it

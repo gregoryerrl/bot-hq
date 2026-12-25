@@ -589,8 +589,8 @@ mod tests {
     /// deliberate edit of this list. The doors' own tests store
     /// [`CANARY_ASSIGNMENT`] and read it back redacted (messages, tool rows,
     /// session docs, findings, feedback, tray rows and questions, the name of
-    /// a script a waiting card has lost, the halt
-    /// reason and each read of its whole text, a hold's reason, the close card,
+    /// a script a waiting card has lost, the halt reason and each read of its
+    /// whole text, a line for a Driver, a hold's reason, the close card,
     /// CL writes, violations, retrieval queries, a
     /// plugin's text, a library push's words, a relayed peer message, a
     /// task's report, last words, messages and fields, what its session is
@@ -682,7 +682,7 @@ mod tests {
             ("signaling/bridge/control_halt.rs", 3),
             ("signaling/bridge/control_hold.rs", 1),
             ("signaling/bridge/control_inbox.rs", 3),
-            ("signaling/bridge/control_since.rs", 1),
+            ("signaling/bridge/control_since.rs", 2),
             ("signaling/bridge/direct_commands.rs", 1),
             ("signaling/bridge/feedback.rs", 2),
             ("signaling/bridge/machine_state/mod.rs", 1),
@@ -691,6 +691,7 @@ mod tests {
             ("signaling/bridge/prod_read_configure.rs", 6),
             ("signaling/bridge/review_reads.rs", 1),
             ("signaling/bridge/session_docs.rs", 3),
+            ("signaling/bridge/tell_driver.rs", 1),
             ("signaling/bridge/tray.rs", 15),
             ("signaling/bridge/turn_digest.rs", 2),
             ("signaling/bridge/util.rs", 1),

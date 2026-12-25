@@ -480,7 +480,13 @@ async fn the_reviewer_down_gate_blocks_only_a_duo_with_a_dead_reviewer() {
 // 2026-10-27) stand on the new opt-in `message_sessions` grant — the attributed
 // peer relay the user asked for in feedback #108/#114/#115; the name gate never
 // knew them and no preset holds the grant, so neither seeded role may use them.
-const SANCTIONED_DIVERGENCE: &[&str] = &["flag_finding", "close_session", "app_control", "send_session_message", "session_message_status", "cl_edit_file"];
+// tell_driver (feedback #261, 2026-12-25): a new tool on the grant a plain
+// halt needs; the name gate never knew it. The user's pick on card 8f3b78f1,
+// 2026-12-25T16:51Z: "Yes, for every participant that may halt (recommended):
+// the grant a halt needs, since a line has less effect than the halt that
+// already wakes a Driver. No role is changed. Cost: a Driver can be woken a
+// few more times an hour."
+const SANCTIONED_DIVERGENCE: &[&str] = &["flag_finding", "close_session", "app_control", "send_session_message", "tell_driver", "session_message_status", "cl_edit_file"];
 
 #[tokio::test]
 async fn the_capability_gate_reproduces_the_name_gate_for_every_tool() {

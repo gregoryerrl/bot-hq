@@ -35,8 +35,25 @@ pub struct ControlEvent {
 /// of most kinds, and a halt's whole reason (`app_control halt` reads it).
 pub const EVENT_DETAIL_BYTES: usize = 200;
 
+/// A line a participant wrote for the Driver that directs its session
+/// (`tell_driver`). `ref_id` is that Driver's session.
+pub const FOR_DRIVER_KIND: &str = "for_driver";
+/// The most such a line may have.
+pub const FOR_DRIVER_BYTES: usize = 1000;
+/// One a minute, and four in any hour, for a session with all in it.
+const FOR_DRIVER_GAP: chrono::Duration = chrono::Duration::seconds(60);
+const FOR_DRIVER_AN_HOUR: usize = 4;
+
+/// What became of a line for the Driver.
+#[derive(Debug)]
+pub enum Told {
+    Written(ControlEvent),
+    /// The session has said its share; the next is taken from this time on.
+    NotBefore(String),
+}
+
 impl ControlEvent {
-    /// The row's text for a list of events.
+    /// The row's text for a list of events: whole but for a halt's.
     pub fn detail_shown(&self) -> Option<&str> {
         let detail = self.detail.as_deref()?;
         let whole = self.kind != "halt_declared" || detail.len() <= EVENT_DETAIL_BYTES;
@@ -188,6 +205,46 @@ impl Storage {
         .await
         .context("journaling a control event")?;
         Ok(res.last_insert_rowid())
+    }
+
+    /// Journal a session's line for its Driver, unless it has said its share.
+    /// Counted from the rows, so a restart changes nothing; read and written
+    /// in one transaction, so two at once are not both the last allowed.
+    pub async fn insert_line_for_driver(&self, row: &NewControlEvent, now: chrono::DateTime<chrono::Utc>) -> Result<Told> {
+        let stamp = |at: chrono::DateTime<chrono::Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let hour = chrono::Duration::hours(1);
+        let mut tx = self.fenced_writer().await?;
+        let said: Vec<String> = sqlx::query_scalar("SELECT at FROM control_events WHERE session_id = ? AND kind = ? AND at > ? ORDER BY id DESC LIMIT ?")
+            .bind(&row.session_id)
+            .bind(FOR_DRIVER_KIND)
+            .bind(stamp(now - hour))
+            .bind(FOR_DRIVER_AN_HOUR as i64)
+            .fetch_all(&mut *tx)
+            .await
+            .context("counting the lines this session said to its Driver")?;
+        let after = |nth: usize, wait: chrono::Duration| -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+            let Some(at) = said.get(nth) else { return Ok(None) };
+            Ok(Some(chrono::DateTime::parse_from_rfc3339(at).context("a journal row's time cannot be read")?.with_timezone(&chrono::Utc) + wait))
+        };
+        let opens = after(0, FOR_DRIVER_GAP)?.max(after(FOR_DRIVER_AN_HOUR - 1, hour)?);
+        if let Some(at) = opens.filter(|at| *at > now) {
+            return Ok(Told::NotBefore(stamp(at)));
+        }
+        let written: ControlEvent = sqlx::query_as(
+            "INSERT INTO control_events (at, session_id, kind, agent, ref_id, detail) VALUES (?, ?, ?, ?, ?, ?) \
+             RETURNING id, at, session_id, kind, agent, ref_id, detail, source_session, source_slug",
+        )
+        .bind(stamp(now))
+        .bind(&row.session_id)
+        .bind(FOR_DRIVER_KIND)
+        .bind(&row.agent)
+        .bind(&row.ref_id)
+        .bind(&row.detail)
+        .fetch_one(&mut *tx)
+        .await
+        .context("journaling a line for the Driver")?;
+        tx.commit().await?;
+        Ok(Told::Written(written))
     }
 
     /// The forward page described on [`ControlEventPage`]. `sessions` / `kinds`

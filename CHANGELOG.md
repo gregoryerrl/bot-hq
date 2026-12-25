@@ -47,6 +47,8 @@ and in `docs/rebuild-archive/`.
 
 **The test suite spends less time on its databases.** Nearly every backend test opens an in-memory database, and each ran all migrations again. A test process now migrates one and copies it for each test. The app opens its own database as before.
 
+**A worker can tell its Driver something without stopping.** To say that a first part was ready, a session had to halt, and stood still until its Driver came. It can now send its Driver one line and go on working: at most one a minute and four an hour. A watch of that Driver that covers the session and may wake it does so, and the reply says whether one does; without one the Driver finds the line when it next looks. It reads it as information. Nothing is released or answered by such a line, and the user's own cards and halts are not touched by it.
+
 **A Driver can wait for the disk to run low.** `app_control watch` takes a condition `disk {path, below_gib}` and wakes the Driver when less than that is free. Two builders once filled the disk before anybody looked.
 
 **Agents read less to find the same.** A search of the session's documents lists each document's headings and the lines that match, and carries whole documents only when a phase is named or the bodies are asked for. The Context Library's index answers its 40 most useful rows and counts the rest by folder. The check before a commit names the open advisories by id instead of repeating their text; a finding that blocks the commit still comes with its text. Each of them says how to get the rest.

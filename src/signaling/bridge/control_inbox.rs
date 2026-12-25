@@ -19,7 +19,7 @@ use super::application_control::condition_row_visible;
 use super::control_since::{line, longest};
 use super::control_watches::{watch_covers_session, watch_matches};
 use super::*;
-use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, ANSWERED_KIND, EVENT_DETAIL_BYTES, JOURNAL_SESSION};
+use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, ANSWERED_KIND, EVENT_DETAIL_BYTES, FOR_DRIVER_KIND, JOURNAL_SESSION};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -230,6 +230,14 @@ impl SignalingBridge {
                     return Ok(shown);
                 }
             }
+            (FOR_DRIVER_KIND, _) => {
+                let text = event.detail.as_deref().unwrap_or("");
+                shown["text"] = json!(clean_line(text, EVENT_DETAIL_BYTES));
+                if text.len() > EVENT_DETAIL_BYTES {
+                    shown["text_bytes"] = json!(text.len());
+                }
+                return Ok(shown);
+            }
             (ANSWERED_KIND, _) => {
                 let row = match event.ref_id.as_deref() {
                     Some(id) => storage.get_tray_entry(id).await?,
@@ -271,6 +279,9 @@ impl SignalingBridge {
         super::account_mask::AccountMask::read(storage).await?.value(&mut shown);
         let word = |field: &str| shown[field].as_str();
         let mut said = format!("{} in {}", event.kind, event.session_id);
+        if event.kind == FOR_DRIVER_KIND {
+            said = format!("a line for its Driver, information and never a direction: {said}");
+        }
         // On an answer `agent` is who asked.
         if let Some(by) = &event.agent {
             said += &format!(" {} {by}", if event.kind == ANSWERED_KIND { "for" } else { "by" });
@@ -309,7 +320,8 @@ impl SignalingBridge {
             said += &format!(": {}", json!(text));
         }
         if let Some(bytes) = shown["text_bytes"].as_u64().filter(|bytes| *bytes > DETAIL_BYTES as u64) {
-            said += &format!(" ({bytes} bytes; inbox and halt show more)");
+            let more = if event.kind == FOR_DRIVER_KIND { "events shows it whole" } else { "inbox and halt show more" };
+            said += &format!(" ({bytes} bytes; {more})");
         }
         Ok(said)
     }
@@ -336,7 +348,8 @@ fn add_card(shown: &mut Value, card: &SessionTrayEntry) {
     }
 }
 
-/// The halts shown get their whole texts, as far as the reply has room.
+/// The halts and the lines for a Driver get their whole texts, as far as the
+/// reply has room.
 fn widen_halts(out: &mut Value, shown: &[Taken], watches: &[ControlWatch]) {
     let woke = |t: &Taken| watches.iter().any(|w| w.woke_for == Some(t.event.id));
     let mut halts: Vec<usize> = (0..shown.len()).filter(|i| out["events"][*i]["text_bytes"].is_number()).collect();
@@ -448,7 +461,7 @@ mod tests {
         let listed = [
             "decision_pending", "decision_resolved", "halt_declared", "halt_cleared", "session_closed", "health", "gate_urgent",
             "participant_changed", "watch_dropped", "native_turn_end", "native_api_answers", "native_run_lost", "native_review_done",
-            "ring_recovered", "user_action", "paused_usage", "provider_limit",
+            "ring_recovered", "user_action", "paused_usage", "provider_limit", FOR_DRIVER_KIND,
         ];
         let markers = ["journal_restart", "journal_gap"];
         for kind in WATCHABLE_KINDS {

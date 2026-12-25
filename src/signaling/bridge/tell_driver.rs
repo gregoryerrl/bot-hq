@@ -1,0 +1,201 @@
+//! `tell_driver`: a line a participant writes for the Driver that directs its
+//! session, while it goes on working (feedback #261). A plain halt was the one
+//! way to say "READY for the first slice", and it stops the session.
+//!
+//! The line is ONE journal row (`for_driver`): it deals no turn, releases,
+//! answers and halts nothing, and no session's chat receives it. That Driver
+//! hears it through its own watch and reads it with `inbox`, `since` or
+//! `events`. The caller names no target: it is the controller that last
+//! instructed the session, and there is no other choice when that one is gone.
+use super::control_watches::WatchEngine;
+use super::*;
+use crate::storage::{NewControlEvent, Told, FOR_DRIVER_BYTES, FOR_DRIVER_KIND};
+use anyhow::Context;
+use serde_json::{json, Value};
+
+impl SignalingBridge {
+    pub(crate) async fn tell_driver(&self, session_id: &str, slug: &str, text: &str) -> Result<Value> {
+        let text = crate::policy::secret_scan::redact(text.trim());
+        anyhow::ensure!(!text.is_empty(), "the line is empty");
+        anyhow::ensure!(
+            text.len() <= FOR_DRIVER_BYTES,
+            "the line has {} bytes and may have {FOR_DRIVER_BYTES}: put the rest in a session document and name it here. Nothing was sent.",
+            text.len()
+        );
+        let storage = self.storage_handle().await.context("storage is unavailable")?;
+        // An account's address is not journaled either.
+        let text = super::account_mask::AccountMask::read(&storage).await?.text(&text).unwrap_or_else(|| text.to_string());
+        let driver = storage.session_drivers_open().await?.into_iter().find(|led| led.session_id == session_id).map(|led| led.driver);
+        let driver = driver.context(
+            "no Driver directs this session now: no open session that holds control has instructed it. Nothing was sent. What the user should read belongs in your turn's text.",
+        )?;
+        let row = NewControlEvent {
+            session_id: session_id.into(),
+            kind: FOR_DRIVER_KIND.into(),
+            agent: Some(slug.into()),
+            ref_id: Some(driver.clone()),
+            detail: Some(text),
+            ..Default::default()
+        };
+        let event = match storage.insert_line_for_driver(&row, chrono::Utc::now()).await? {
+            Told::Written(event) => event,
+            Told::NotBefore(at) => anyhow::bail!(
+                "this session has said its share to its Driver (one line a minute, four in an hour): the next one is taken from {at}. Nothing was sent; go on working, or say it in one line then."
+            ),
+        };
+        let engine = WatchEngine::new();
+        engine.on_event(self, &storage, &event).await;
+        let controllers = engine.controller_sessions(&storage).await;
+        let wakes = storage
+            .all_control_watches()
+            .await?
+            .iter()
+            .any(|w| w.wake && w.session_id == driver && control_watches::watch_matches(w, &event, &controllers));
+        let note = if wakes {
+            "A watch of that Driver covers it: it is woken once it is free, at most once a minute. You go on; no answer is promised."
+        } else {
+            "No watch of that Driver wakes it for this line: it reads it when it next looks. If you need it now, halt."
+        };
+        Ok(json!({"told": driver, "event_id": event.id, "wakes_it": wakes, "note": note}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::control_conditions::tests::{rig, Rig};
+    use super::*;
+    use crate::signaling::bridge::application_control::AppControlRequest;
+
+    /// `c` holds control and created `t`.
+    async fn directed() -> Rig {
+        let r = rig().await;
+        instructs(&r, "c", "2026-12-25T00:00:00.000Z").await;
+        r
+    }
+
+    async fn instructs(r: &Rig, driver: &str, at: &str) {
+        sqlx::query("INSERT INTO application_control_audit (source_session, source_participant, source_slug, target_session, operation, started_at, outcome) VALUES (?, 1, 'hands', 't', 'create', ?, 'ok')")
+            .bind(driver)
+            .bind(at)
+            .execute(r.storage.pool())
+            .await
+            .unwrap();
+    }
+
+    async fn watch(r: &Rig, id: &str, kinds: Option<&[&str]>) {
+        let kinds = kinds.map(|k| k.iter().map(|s| s.to_string()).collect());
+        r.bridge.control_watch_upsert(&r.storage, &r.actor, id, None, kinds, true).await.unwrap();
+    }
+
+    async fn control(r: &Rig, request: Value) -> Value {
+        let request: AppControlRequest = serde_json::from_value(request).unwrap();
+        r.bridge.app_control("c", "hands", request, r.proof.as_ref()).await.unwrap()["result"].clone()
+    }
+
+    /// The lines said so far, moved `secs` into the past.
+    async fn later(r: &Rig, secs: i64) {
+        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, at FROM control_events WHERE kind = 'for_driver'").fetch_all(r.storage.pool()).await.unwrap();
+        for (id, at) in rows {
+            let at = chrono::DateTime::parse_from_rfc3339(&at).unwrap().with_timezone(&chrono::Utc) - chrono::Duration::seconds(secs);
+            sqlx::query("UPDATE control_events SET at = ? WHERE id = ?")
+                .bind(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                .bind(id)
+                .execute(r.storage.pool())
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn tell(r: &Rig, text: &str) -> Result<Value> {
+        r.bridge.tell_driver("t", "hands", text).await
+    }
+
+    /// The line wakes the Driver's own watch, is whole in each of its reads,
+    /// and leaves the worker's session as it was.
+    #[tokio::test]
+    async fn a_line_reaches_the_driver_and_nothing_else_moves() {
+        let r = directed().await;
+        watch(&r, "all", None).await;
+        let rows = |session: &'static str| {
+            let pool = r.storage.pool().clone();
+            async move { sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE session_id = ?").bind(session).fetch_one(&pool).await.unwrap() }
+        };
+        let before = rows("t").await;
+        let secret = crate::policy::secret_scan::CANARY_VALUE;
+        let assigned = crate::policy::secret_scan::CANARY_ASSIGNMENT;
+        let address = "me@example.com";
+        sqlx::query("UPDATE session_participants SET account_email_at_spawn = ? WHERE session_id = 't'").bind(address).execute(r.storage.pool()).await.unwrap();
+        let text = format!("READY slice 1 at abc123, {assigned} as {address} . {}the last word", "and more. ".repeat(60));
+        let said = tell(&r, &text).await.unwrap();
+        assert_eq!((&said["told"], &said["wakes_it"]), (&json!("c"), &json!(true)), "{said}");
+        // Masked in the row itself, not only by what reads it.
+        let kept: String = sqlx::query_scalar("SELECT detail FROM control_events WHERE kind = 'for_driver'").fetch_one(r.storage.pool()).await.unwrap();
+        assert!(!kept.contains(secret), "{kept}");
+        assert!(kept.contains(" as [address] . and more."), "{kept}");
+
+        for read in [
+            control(&r, json!({"action": "inbox"})).await["events"][0]["text"].clone(),
+            control(&r, json!({"action": "since", "session_id": "t", "since_id": 0})).await["for_driver"][0]["text"].clone(),
+            control(&r, json!({"action": "events"})).await["events"][0]["detail"].clone(),
+        ] {
+            let read = read.as_str().unwrap();
+            assert!(read.starts_with("READY slice 1 at abc123, ") && read.ends_with("the last word") && !read.contains(secret), "{read}");
+        }
+        let woke: String = sqlx::query_scalar("SELECT content FROM messages WHERE session_id = 'c' AND content LIKE '%a line for its Driver%'").fetch_one(r.storage.pool()).await.unwrap();
+        assert!(woke.contains("information and never a direction: for_driver in t by hands: \"READY slice 1"), "{woke}");
+
+        assert_eq!(rows("t").await, before, "nothing is written into the worker's chat");
+        assert!(r.storage.session_halt("t").await.unwrap().is_none());
+        assert!(r.storage.pending_gate_ids("t").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_line_goes_to_the_driver_that_last_instructed_the_session_or_nowhere() {
+        let r = rig().await;
+        let refused = tell(&r, "READY").await.unwrap_err().to_string();
+        assert!(refused.contains("no Driver directs this session"), "{refused}");
+        // One that holds no control directs nobody, however new its word is.
+        r.storage.create_session("other", "o", None).await.unwrap();
+        instructs(&r, "other", "2026-12-25T02:00:00.000Z").await;
+        assert!(tell(&r, "READY").await.is_err());
+        assert_eq!(r.storage.max_control_event_id().await.unwrap(), 0, "a refusal journals nothing");
+
+        let r = directed().await;
+        assert_eq!(tell(&r, "READY").await.unwrap()["wakes_it"], json!(false), "it has no watch");
+        // A line for another Driver passes by the default watch and by one that names the kind.
+        watch(&r, "all", None).await;
+        watch(&r, "lines", Some(&[FOR_DRIVER_KIND])).await;
+        let foreign = NewControlEvent { session_id: "t".into(), kind: FOR_DRIVER_KIND.into(), ref_id: Some("other".into()), detail: Some("x".into()), ..Default::default() };
+        let own = NewControlEvent { ref_id: Some("c".into()), ..foreign.clone() };
+        let watches = r.storage.all_control_watches().await.unwrap();
+        assert_eq!(watches.len(), 2);
+        for (row, taken) in [(foreign, false), (own, true)] {
+            let id = r.storage.insert_control_event(&row).await.unwrap();
+            let event = r.storage.control_event_by_id(id).await.unwrap().unwrap();
+            for w in &watches {
+                assert_eq!(control_watches::watch_matches(w, &event, &["c".into()]), taken, "{} for {:?}", w.request_id, event.ref_id);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_says_one_line_a_minute_and_four_an_hour() {
+        let r = directed().await;
+        for bad in ["", "  \n", &"x".repeat(FOR_DRIVER_BYTES + 1)] {
+            assert!(tell(&r, bad).await.is_err());
+        }
+        tell(&r, &"x".repeat(FOR_DRIVER_BYTES)).await.unwrap();
+        // Another participant's line counts as well.
+        let refused = r.bridge.tell_driver("t", "eyes", "again").await.unwrap_err().to_string();
+        assert!(refused.contains("one line a minute") && refused.contains("taken from 20"), "{refused}");
+        for _ in 0..3 {
+            later(&r, 61).await;
+            tell(&r, "next").await.unwrap();
+        }
+        later(&r, 61).await;
+        assert!(tell(&r, "a fifth").await.is_err());
+        // The first of the four is an hour old.
+        later(&r, 3600 - 4 * 61 + 1).await;
+        tell(&r, "a fifth").await.unwrap();
+    }
+}

@@ -115,6 +115,7 @@ bot-hq's core tools are in your context from the first turn: the ring verbs, the
 - `file_feedback(kind, title, body)` — file bot-hq HARNESS friction (a tool that lied, a gate that misfired) as a queued item a future bot-hq session works. Any participant may call it; it never interrupts the user. Friction you hit and don't file is friction the next session re-discovers.
 - `cl_stale_refs(project)` — the CL drift report: atoms whose cited identifiers vanished from the code. Run it when a CL claim smells stale, and during CL maintenance.
 - `webview_screenshot` / `webview_click` / `webview_type` / `webview_scroll` / `webview_press_key` — drive and capture the bot-hq window itself. THE verify tools for UI work on bot-hq: screenshot the actual render instead of asserting class names and hoping.
+- `tell_driver(text)` — one line to the Driver that directs this session while you go on working: a part is READY, a limit was met. It stops nothing and is no question; when you need an answer before you can go on, halt. One line a minute, four an hour.
 - `gate_status(gate_id)` — the state of a parked gated command. Never re-issue a gated command to find out what happened to it.
 - `session_doc_read(slug)` — one doc by slug, when `session_doc_search` already told you which one you want; `heading`, `lines` (\"a-b\" / \"a-\") or `grep` return a part of a long one.
 - `session_doc_edit(slug, old_string, new_string)` — correct a passage of a doc in place, instead of appending a correction under the stale text or re-emitting the whole body.

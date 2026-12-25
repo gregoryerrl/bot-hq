@@ -893,6 +893,13 @@ async fn call_tool(
                 Err(error) => Ok(ToolCallResult::error(format!("{error:#}"))),
             }
         }
+        "tell_driver" => {
+            let text = arg_required_str(&args, "text")?;
+            match bridge.tell_driver(&caller.session_id, &caller.agent, &text).await {
+                Ok(value) => Ok(ToolCallResult::text(value.to_string())),
+                Err(error) => Ok(ToolCallResult::error(format!("{error:#}"))),
+            }
+        }
         "session_message_status" => {
             let session_id = arg_required_str(&args, "session_id")?;
             let message_id = args.get("message_id").and_then(Value::as_i64).ok_or_else(|| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, "message_id must be an integer"))?;
@@ -3155,6 +3162,33 @@ mod tests {
         let failed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM application_control_audit WHERE operation = 'watch' AND outcome = 'failed'")
             .fetch_one(storage.pool()).await.unwrap();
         assert_eq!(failed, 4, "the three refused shapes and the ninth watch are audited as failed");
+    }
+
+    /// `tell_driver` runs on the grant of a halt and on no other (feedback
+    /// #261), for the caller's own session and under its own name.
+    #[tokio::test]
+    async fn a_line_for_the_driver_needs_the_grant_of_a_halt() {
+        use crate::agents::{CapabilitySet, ResolvedCapabilities};
+        let (bridge, storage) = two_role_session().await;
+        storage.create_session("d", "driver", None).await.unwrap();
+        storage.ensure_session_roster("d", 1).await.unwrap();
+        for table in ["roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'", "session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = 'd'"] {
+            sqlx::query(&format!("UPDATE {table}")).execute(storage.pool()).await.unwrap();
+        }
+        sqlx::query("INSERT INTO application_control_audit (source_session, source_participant, source_slug, target_session, operation, started_at, outcome) VALUES ('d', 1, 'hands', 's1', 'create', '2026-12-25T00:00:00.000Z', 'ok')")
+            .execute(storage.pool())
+            .await
+            .unwrap();
+        let with = |grants: &[&str]| CallerIdentity { capabilities: ResolvedCapabilities::Known(CapabilitySet::from_slugs(grants)), ..caller() };
+        let line = json!({"text": "READY"});
+        let all: Vec<&str> = CapabilitySet::preset_hands().to_slugs().into_iter().filter(|c| *c != "halt").collect();
+        let refused = tool(&bridge, with(&all), "tell_driver", line.clone()).await.unwrap();
+        assert!(refused.contains("needs the `halt` capability"), "{refused}");
+        assert_eq!(storage.max_control_event_id().await.unwrap(), 0);
+        let said = parsed(&tool(&bridge, with(&["halt"]), "tell_driver", line).await.unwrap());
+        assert_eq!(said["told"], json!("d"), "{said}");
+        let row = storage.control_event_by_id(said["event_id"].as_i64().unwrap()).await.unwrap().unwrap();
+        assert_eq!((row.session_id.as_str(), row.agent.as_deref(), row.detail.as_deref()), ("s1", Some("hands"), Some("READY")));
     }
 
     /// Plan Batch 6 A (#108/#114/#115): `send_session_message` is attributed

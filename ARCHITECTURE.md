@@ -1225,7 +1225,7 @@ submodule tree). Surface:
   tools.
 - **Methods:** `initialize`, `ping`, `tools/list`, `tools/call`.
 
-**Internal tools (53)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
+**Internal tools (54)** (see [README.md](README.md#internal-mcp-tools-served-to-child-agents)
 for the documented list with descriptions): `ask_user_choice`,
 `mark_awaiting_user`, `peer_ack`, `pass_turn`, `halt`, `advance_phase` (a VOTE
 since D37 — see "The phase-advance vote"),
@@ -1234,7 +1234,7 @@ since D37 — see "The phase-advance vote"),
 `disposition_finding`, `check_open_findings`, `get_finding`, `override_reviewer_block`,
 `approve_finding`, `close_session`, `list_my_pending_questions`, `withdraw_question`,
 `supersede_question`, `session_doc_write`, `session_doc_edit`, `session_doc_search`,
-`session_doc_read`, `session_history`, `app_control`, `send_session_message`, `session_message_status`, `cl_index_search`, `cl_retrieve`, `cl_stale_refs`,
+`session_doc_read`, `session_history`, `tell_driver`, `app_control`, `send_session_message`, `session_message_status`, `cl_index_search`, `cl_retrieve`, `cl_stale_refs`,
 `cl_write_file`, `cl_edit_file`, `cl_register_read`, `cl_rescan`,
 `cl_folder_search`, `cl_register_folder_description`,
 `webview_screenshot`, `webview_lease`, `webview_release`, `webview_click`, `webview_type`, `webview_scroll`,
@@ -1545,6 +1545,21 @@ start, however long that takes; the temporary halts' respawn does not wait for
 it. One wake per watch per `WAKE_MIN_GAP` (60 s) rate-limits, without ending,
 the loop two controllers can build by naming each other's sessions with
 `message`/`activity`.
+
+**A line for the Driver** (`tell_driver {text}`, feedback #261;
+`signaling::bridge::tell_driver`). A participant that may halt can say one
+line, at most 1000 bytes, to the Driver that directs its session, and goes on
+working. It is one journal row, kind `for_driver` under the worker's session,
+`ref_id` the Driver's session; secrets and the accounts' addresses are masked
+before it is written. It deals no turn, posts to no chat, and releases, answers
+and halts nothing. The caller names no target: it is the open session that
+holds control and last instructed this one (`session_drivers_open`), with no
+fallback to the project's Driver. `Storage::insert_line_for_driver` counts the
+session's lines in the same transaction that writes one (one a minute, four in
+any hour), behind the commit fence of a Pause. A watch takes the line only when
+it was written for that watch's own session, whether it names the kind or no
+kinds at all; another controller finds it with `since` or `events`. `inbox`,
+`since` and `events` show it, marked as information and never a direction.
 
 **Condition watches** (Stage B item 3; `signaling::bridge::control_conditions`,
 migration 0119). `watch` with a `condition` in place of `sessions`/`kinds` —

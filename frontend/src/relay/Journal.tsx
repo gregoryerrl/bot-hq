@@ -185,7 +185,7 @@ function KindList({ counts }: { counts: [string, number][] }) {
 
 /** The kinds whose participant did what the row says; on a settled card it is
  *  the one who asked, and on any other kind the one it happened to. */
-const DOES = new Set(["message", "decision_pending", "gate_urgent", "halt_declared", "phase_vote", "user_action"]);
+const DOES = new Set(["message", "decision_pending", "gate_urgent", "halt_declared", "phase_vote", "user_action", "for_driver"]);
 const whoLead = (kind: string) => (DOES.has(kind) ? "by " : kind === "decision_resolved" ? "asked by " : "");
 
 /** One row: when, what, where, who, and the row's own text. The raw kind and
