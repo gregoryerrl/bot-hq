@@ -1880,11 +1880,12 @@ async listSessionHalts() : Promise<Result<OpenSessionHalt[], AppError>> {
  * 2026-08-15): the message + currently staged tray picks are held by the
  * backend and delivered as one ordinary user response at the ring's next
  * turn boundary — never mid-turn, never superseding the holder. Pause
- * stays the only interrupt. Re-staging replaces the previous stage.
+ * stays the only interrupt. Re-staging replaces the previous stage; with
+ * `read`, only one that still stands as it was read.
  */
-async stageUserResponse(sessionId: string, text: string, picks: StagedPick[]) : Promise<Result<null, AppError>> {
+async stageUserResponse(sessionId: string, text: string, picks: StagedPick[], read: StagedRead | null) : Promise<Result<null, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("stage_user_response", { sessionId, text, picks }) };
+    return { status: "ok", data: await TAURI_INVOKE("stage_user_response", { sessionId, text, picks, read }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1892,11 +1893,11 @@ async stageUserResponse(sessionId: string, text: string, picks: StagedPick[]) : 
 },
 /**
  * Un-toggle Stage: the message returns to the (editable) box; nothing
- * delivers.
+ * delivers. `read` as in [`stage_user_response`].
  */
-async unstageUserResponse(sessionId: string) : Promise<Result<null, AppError>> {
+async unstageUserResponse(sessionId: string, read: StagedRead | null) : Promise<Result<null, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("unstage_user_response", { sessionId }) };
+    return { status: "ok", data: await TAURI_INVOKE("unstage_user_response", { sessionId, read }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -4572,6 +4573,11 @@ export type SkillVisibility =
  * One staged tray pick, as the composer's Send hands it over (rc3 D34).
  */
 export type StagedPick = { choice_id: string; picked: string }
+/**
+ * What a page last read from the slot, handed back with a change of it;
+ * `held: null` is an empty slot.
+ */
+export type StagedRead = { held: StagedResponseView | null }
 /**
  * The staged response, as the frontend rehydrates it after a reload.
  */

@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { draftKeyFor } from "../components/ChatInput";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { useTauriQuery } from "../hooks/useInvoke";
-import type { StagedPick, StagedResponseView } from "../lib/bindings";
+import type { StagedPick, StagedRead, StagedResponseView } from "../lib/bindings";
 import { isLocked, useActivityStore } from "../stores/activity";
 import { useTrayStaging } from "../stores/trayStaging";
 
@@ -30,6 +30,16 @@ export function useStaged(sessionId: string) {
   // Read again before each change: the session's own page can have filled the
   // slot since, or the turn's end delivered it.
   const inSlot = () => invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+  // The backend refuses the change when the slot is not as it was read any
+  // more: a delivery in between would be sent twice, or handed back as unsent.
+  const change = async (command: string, to: object, held: StagedResponseView | null) => {
+    try {
+      await invoke(command, { sessionId, ...to, read: { held } satisfies StagedRead });
+    } catch (e) {
+      void queryClient.invalidateQueries({ queryKey: key });
+      throw e;
+    }
+  };
   // The slot is shown as it stands first, and the picks that left it go once
   // every reader has seen that: the session page's composer puts back what it
   // still sees staged when the picks change, and would stage a delivered
@@ -61,7 +71,7 @@ export function useStaged(sessionId: string) {
         throw new Error(`${text ? "a message" : "an answer to this card"} is staged already`);
       }
       const slot = { text: text || (now?.text ?? ""), picks: [...(now?.picks ?? []), ...picks] };
-      await invoke("stage_user_response", { sessionId, ...slot });
+      await change("stage_user_response", { ...slot }, now);
       for (const p of picks) useTrayStaging.getState().stage(sessionId, p.choice_id, p.picked);
       queryClient.setQueryData(key, slot);
     },
@@ -77,8 +87,8 @@ export function useStaged(sessionId: string) {
       }
       const left = choiceId === null ? { ...now, text: "" } : { ...now, picks: now.picks.filter((p) => p.choice_id !== choiceId) };
       const empty = !left.text.trim() && left.picks.length === 0;
-      if (empty) await invoke("unstage_user_response", { sessionId });
-      else await invoke("stage_user_response", { sessionId, text: left.text, picks: left.picks });
+      if (empty) await change("unstage_user_response", {}, now);
+      else await change("stage_user_response", { text: left.text, picks: left.picks }, now);
       show(empty ? null : left, () => {
         if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);
       });

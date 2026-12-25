@@ -335,7 +335,7 @@ async fn restart_barrier_refuses_input_and_replays_a_parked_deal_on_abort() {
     assert!(barrier.try_close("r-fixture").unwrap());
     let error=driver_rpc(&f.state,serde_json::json!({"action":"send","session_id":"s1","request_id":"during-stop","text":"refused-marker"})).await.unwrap_err();
     assert!(error.to_string().contains("restarting"));
-    assert!(f.state.stage_user_response("s1","refused-marker",vec![]).await.is_err());
+    assert!(f.state.stage_user_response("s1","refused-marker",vec![],None).await.is_err());
     assert!(f.state.staged_response("s1").await.is_none());
     let count:i64=sqlx::query_scalar("SELECT count(*) FROM messages WHERE content LIKE '%refused-marker%'").fetch_one(f.state.storage.pool()).await.unwrap();
     assert_eq!(count,0);
@@ -706,7 +706,7 @@ async fn driver_send_preserves_pause_human_stage_and_retry_tombstones() {
     let activity = crate::core::ActivityTracker::new("target", Arc::new(std::sync::atomic::AtomicBool::new(false)), f.state.bridge.clone(), vec![]);
     activity.set_paused(true);
     f.state.bridge.register_session_activity("target".into(), Arc::downgrade(&activity)).await;
-    f.state.stage_user_response("target", "Human draft must survive", vec![]).await.unwrap();
+    f.state.stage_user_response("target", "Human draft must survive", vec![], None).await.unwrap();
     let args = serde_json::json!({"action":"send","session_id":"target","request_id":"paused-send","text":"Direction from the controller"});
     let sent = driver_rpc(&f.state, args.clone()).await.unwrap();
     let id = sent["result"]["message_id"].as_i64().unwrap();

@@ -282,7 +282,7 @@ describe("a question", () => {
     fireEvent.keyDown(cardEl, { key: "2" });
     await waitFor(() =>
       expect(calls("stage_user_response").map(([, a]) => a)).toEqual([
-        { sessionId: "s-1", text: "", picks: [{ choice_id: "c-1", picked: "next" }] },
+        { sessionId: "s-1", text: "", picks: [{ choice_id: "c-1", picked: "next" }], read: { held: null } },
       ]),
     );
     expect(await within(cardEl).findByText("Answer: “next”")).toBeInTheDocument();

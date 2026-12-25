@@ -431,7 +431,7 @@ async fn a_replacement_with_a_later_cursor_gets_its_own_restart_notice() {
 /// boundary to the app, and the release has not come back.
 async fn staged_delivery_in_flight(f: &Fixture, text: &str) -> Arc<std::sync::atomic::AtomicBool> {
     let mut events = f.state.bridge.subscribe();
-    f.state.stage_user_response("s1", text, vec![]).await.unwrap();
+    f.state.stage_user_response("s1", text, vec![], None).await.unwrap();
     next_staged_delivery(&mut events).await
 }
 
@@ -485,6 +485,35 @@ async fn a_restart_drain_counts_a_staged_delivery_in_flight() {
         .unwrap();
     assert!(turn.message.content.contains("staged words"));
     assert!(f.state.staged_response("s1").await.is_none());
+    f.end().await;
+}
+
+/// Relay adds to the stage slot by reading it and writing it back. A delivery
+/// in between would have been sent a second time, or handed back as unsent:
+/// a change that names what it read is refused when the slot moved on.
+#[tokio::test]
+async fn a_change_of_the_stage_slot_is_refused_once_it_was_delivered() {
+    let f = driver_fixture(true).await;
+    let finished = staged_delivery_in_flight(&f, "first words").await;
+    let read = f.state.staged_response("s1").await;
+    assert!(read.is_some());
+    f.state.deliver_staged("s1").await;
+    f.state.bridge.finish_staged_delivery("s1", finished).await;
+    let answer = vec![("c-1".to_string(), "Yes".to_string())];
+    let error = f.state.stage_user_response("s1", "first words", answer.clone(), Some(read.clone())).await.unwrap_err();
+    assert!(error.to_string().contains("delivered or changed"), "{error:#}");
+    assert!(f.state.unstage_user_response("s1", Some(read)).await.is_err());
+    assert!(f.state.staged_response("s1").await.is_none());
+    // Read again, it takes the change; read as empty, a filled slot does not.
+    f.state.stage_user_response("s1", "", answer.clone(), Some(None)).await.unwrap();
+    assert!(f.state.stage_user_response("s1", "more", vec![], Some(None)).await.is_err());
+    let held = f.state.staged_response("s1").await;
+    assert_eq!(held, Some((String::new(), answer)));
+    f.state.unstage_user_response("s1", Some(held)).await.unwrap();
+    // The classic composer names nothing and replaces, as before.
+    f.state.stage_user_response("s1", "one", vec![], None).await.unwrap();
+    f.state.stage_user_response("s1", "two", vec![], None).await.unwrap();
+    assert_eq!(f.state.staged_response("s1").await.unwrap().0, "two");
     f.end().await;
 }
 

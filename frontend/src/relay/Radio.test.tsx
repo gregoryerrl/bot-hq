@@ -508,7 +508,12 @@ describe("the Driver radio", () => {
       localStorage.removeItem(draft);
       fireEvent.click(radio().getByRole("button", { name: "Stage" }));
       fireEvent.click(await radio().findByRole("button", { name: "Take it back" }));
-      expect(calls("stage_user_response")[0]![1]).toEqual({ sessionId: "s-drv", text: "And the docs.", picks: [answer] });
+      expect(calls("stage_user_response")[0]![1]).toEqual({
+        sessionId: "s-drv",
+        text: "And the docs.",
+        picks: [answer],
+        read: { held: { text: "", picks: [answer] } },
+      });
       // The message comes back; the answer stays staged.
       await waitFor(() => expect(box).toHaveValue("And the docs."));
       expect(slot).toEqual({ text: "", picks: [answer] });
@@ -784,11 +789,6 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
   });
 
-  it("does not ask for the mouse at the second click of the double click that opened the card", async () => {
-    pending = [tray("s-1", "choice", "Which slice next?")];
-    renderRelay();
-    await radio().findByRole("region", { name: "Driver of alpha" });
-    fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
   // A short card's pane has nothing to scroll, so whatever comes or goes above
   // the card moves its answers under a mouse that has not.
   it("takes no answer by a still mouse once something above the open card has come or gone", async () => {
@@ -840,6 +840,11 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
   });
 
+  it("does not ask for the mouse at the second click of the double click that opened the card", async () => {
+    pending = [tray("s-1", "choice", "Which slice next?")];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
     fireEvent.click(await radio().findByRole("button", { name: /Which slice next\?/ }), { detail: 1 });
     const card = within(radio().getByRole("region", { name: /^Question from/ }));
     fireEvent.click(card.getByRole("button", { name: /Yes/ }), { detail: 2 });

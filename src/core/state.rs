@@ -203,6 +203,15 @@ type StagedPick = (String, String);
 /// names do, and `staged_responses`' type is readable in one line.
 type StagedResponse = (String, Vec<StagedPick>);
 
+/// Refuses a change of the stage slot when it no longer holds what the caller
+/// `read`; one that read nothing replaces as it always did.
+fn still_as_read(slots: &HashMap<String, StagedResponse>, session_id: &str, read: Option<&Option<StagedResponse>>) -> Result<()> {
+    if read.is_some_and(|read| read.as_ref() != slots.get(session_id)) {
+        anyhow::bail!("what is staged was delivered or changed a moment ago; look again");
+    }
+    Ok(())
+}
+
 /// Boundaries in a row a stage may fail to deliver before the ring stops being
 /// re-armed for it (see `AppState::staged_attempts`).
 pub const STAGED_DELIVERY_MAX_ATTEMPTS: u8 = 3;
@@ -2821,11 +2830,16 @@ impl AppState {
     /// message may land — delivery arrives as an ordinary user message
     /// between turns, and Pause stays the only interrupt. Re-staging
     /// replaces the previous stage (one slot, like the halt).
+    ///
+    /// `read`: what the slot held when the caller read it, for one that adds
+    /// to it. A slot that changed since, by a delivery above all, is left as it
+    /// is and the stage refused: what was delivered would be sent again.
     pub async fn stage_user_response(
         &self,
         session_id: &str,
         text: &str,
         picks: Vec<StagedPick>,
+        read: Option<Option<StagedResponse>>,
     ) -> Result<()> {
         let _admission = self.bridge.restart_barrier.admit()?;
         // The paste gate applies at STAGE time so the user hears the refusal
@@ -2836,10 +2850,11 @@ impl AppState {
         if text.trim().is_empty() && picks.is_empty() {
             anyhow::bail!("nothing to stage: empty message and no staged answers");
         }
-        self.staged_responses
-            .lock()
-            .await
-            .insert(session_id.to_string(), (text.to_string(), picks));
+        {
+            let mut slots = self.staged_responses.lock().await;
+            still_as_read(&slots, session_id, read.as_ref())?;
+            slots.insert(session_id.to_string(), (text.to_string(), picks));
+        }
         // A fresh stage is a fresh set of delivery attempts.
         if let Ok(mut a) = self.staged_attempts.lock() {
             a.remove(session_id);
@@ -2864,9 +2879,15 @@ impl AppState {
     /// The user un-toggled Stage to edit: drop the content and lower the
     /// ring's flag. A boundary that already fired finds nothing to deliver
     /// and the ring simply yields — an open box over an idle ring, which is
-    /// exactly what an editing user wants.
-    pub async fn unstage_user_response(&self, session_id: &str) {
-        self.staged_responses.lock().await.remove(session_id);
+    /// exactly what an editing user wants. `read` as in
+    /// [`Self::stage_user_response`]: a caller that hands the words back must
+    /// not do so for words just delivered.
+    pub async fn unstage_user_response(&self, session_id: &str, read: Option<Option<StagedResponse>>) -> Result<()> {
+        {
+            let mut slots = self.staged_responses.lock().await;
+            still_as_read(&slots, session_id, read.as_ref())?;
+            slots.remove(session_id);
+        }
         if let Ok(mut a) = self.staged_attempts.lock() {
             a.remove(session_id);
         }
@@ -2874,6 +2895,7 @@ impl AppState {
             tracing::warn!(?e, session_id, "the staged message was not cleared");
         }
         self.bridge.notify_ring_stage(session_id, false).await;
+        Ok(())
     }
 
     /// The staged content, if any — the frontend rehydrates its toggle from

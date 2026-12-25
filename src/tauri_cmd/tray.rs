@@ -166,11 +166,25 @@ pub struct StagedResponseView {
     pub picks: Vec<StagedPick>,
 }
 
+/// What a page last read from the slot, handed back with a change of it;
+/// `held: null` is an empty slot.
+#[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
+pub struct StagedRead {
+    pub held: Option<StagedResponseView>,
+}
+
+impl StagedRead {
+    fn held(self) -> Option<(String, Vec<(String, String)>)> {
+        self.held.map(|v| (v.text, v.picks.into_iter().map(|p| (p.choice_id, p.picked)).collect()))
+    }
+}
+
 /// **Stage a response for boundary delivery** (the Stage toggle,
 /// 2026-08-15): the message + currently staged tray picks are held by the
 /// backend and delivered as one ordinary user response at the ring's next
 /// turn boundary — never mid-turn, never superseding the holder. Pause
-/// stays the only interrupt. Re-staging replaces the previous stage.
+/// stays the only interrupt. Re-staging replaces the previous stage; with
+/// `read`, only one that still stands as it was read.
 #[tauri::command]
 #[specta::specta]
 pub async fn stage_user_response(
@@ -178,28 +192,32 @@ pub async fn stage_user_response(
     session_id: String,
     text: String,
     picks: Vec<StagedPick>,
+    read: Option<StagedRead>,
 ) -> Result<(), AppError> {
     let _admission = core.bridge.restart_barrier.admit()?;
     core.stage_user_response(
         &session_id,
         &text,
         picks.into_iter().map(|p| (p.choice_id, p.picked)).collect(),
+        read.map(StagedRead::held),
     )
     .await
     .map_err(|e| AppError::Validation(e.to_string()))
 }
 
 /// Un-toggle Stage: the message returns to the (editable) box; nothing
-/// delivers.
+/// delivers. `read` as in [`stage_user_response`].
 #[tauri::command]
 #[specta::specta]
 pub async fn unstage_user_response(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
+    read: Option<StagedRead>,
 ) -> Result<(), AppError> {
     let _admission = core.bridge.restart_barrier.admit()?;
-    core.unstage_user_response(&session_id).await;
-    Ok(())
+    core.unstage_user_response(&session_id, read.map(StagedRead::held))
+        .await
+        .map_err(|e| AppError::Validation(e.to_string()))
 }
 
 /// The currently staged response, if any — `null` when nothing is staged.
