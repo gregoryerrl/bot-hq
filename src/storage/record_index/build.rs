@@ -9,8 +9,9 @@
 //! index that is right as far as its mark, and the next start goes on there.
 
 use super::parts::{self, CardRow};
+use super::query::Kind;
 use super::*;
-use sqlx::Row;
+use sqlx::{FromRow, Row};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -18,8 +19,8 @@ const BATCH_ROWS: usize = 500;
 const BATCH_BYTES: i64 = 1_000_000;
 /// How often the record is looked at for something new.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
-/// A sweep over documents and cards waits this many times as long as the last
-/// one took: under 1 % of one core.
+/// A sweep over documents, cards and files waits this many times as long as the
+/// last one took: under 1 % of one core.
 const SWEEP_REST: u32 = 100;
 /// Between deleting the file and making it again. bot-hq waits for its own
 /// connections to close; one that failed while it was opened is closed by
@@ -43,7 +44,7 @@ struct Entry {
     session: String,
     at: i64,
     who: Who,
-    /// The document's or card's own id; none for a message.
+    /// The document's, card's or file's own id; none for a message.
     source: Option<i64>,
     part: i64,
     text: String,
@@ -55,6 +56,41 @@ struct DocState {
     slug: String,
     updated_at: String,
     bytes: i64,
+}
+
+/// A file of the Library as the index was made from it: where its sections stand
+/// in the Library's own index, and what tells another state of it. They are
+/// written in one transaction, so their numbers follow each other. A file that
+/// changed has another time; the last one's numbers can be given again.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub(super) struct FileState {
+    pub first: i64,
+    pub last: i64,
+    pub sections: i64,
+    pub bytes: i64,
+    pub changed: String,
+}
+
+/// The sections of one file, in their order. None when they are not `state` any
+/// more.
+pub(super) async fn sections_of<'e>(
+    record: impl sqlx::Executor<'e, Database = Sqlite>,
+    project: &str,
+    path: &str,
+    state: &FileState,
+) -> sqlx::Result<Option<Vec<(String, String)>>> {
+    let read: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT heading_path, body, COALESCE(mtime, '') FROM cl_atoms WHERE rowid >= ? AND rowid <= ? AND project_id = ? AND file_path = ? ORDER BY rowid",
+    )
+    .bind(state.first)
+    .bind(state.last)
+    .bind(project)
+    .bind(path)
+    .fetch_all(record)
+    .await?;
+    let bytes: usize = read.iter().map(|(_, body, _)| body.len()).sum();
+    let same = read.len() as i64 == state.sections && bytes as i64 == state.bytes && read.iter().all(|(.., changed)| *changed == state.changed);
+    Ok(same.then(|| read.into_iter().map(|(heading, body, _)| (heading, body)).collect()))
 }
 
 #[derive(sqlx::FromRow)]
@@ -74,6 +110,7 @@ pub struct Counts {
     pub documents: u64,
     pub parts: u64,
     pub cards: u64,
+    pub files: u64,
     pub text_bytes: u64,
 }
 
@@ -86,9 +123,11 @@ pub struct Indexer {
     /// applied. Stored with the rows.
     message: i64,
     words: i64,
-    /// The row number the next document part gets, stored too: none is given
-    /// twice, for the window can still hold the numbers of an earlier answer.
+    /// The row number the next part of a document gets, and of a file, stored
+    /// too: none is given twice, for the window can still hold the numbers of an
+    /// earlier answer.
     next_part: i64,
+    next_file_part: i64,
     pub complete: bool,
     /// The messages that hold exactly what the user typed, by the record of
     /// his own words; how far that record is read; its first message.
@@ -103,17 +142,21 @@ pub struct Indexer {
     sessions: HashMap<String, i64>,
     documents: HashMap<i64, DocState>,
     cards: HashMap<i64, i64>,
+    /// The Library's files by project and path, with the index's number of each.
+    files: HashMap<(String, String), (i64, FileState)>,
     pub counts: Counts,
 }
 
 const SCHEMA: &[&str] = &[
     "CREATE TABLE mark (one INTEGER PRIMARY KEY CHECK (one = 1), derivation INTEGER NOT NULL, record_schema INTEGER NOT NULL, \
-     message INTEGER NOT NULL, message_print TEXT, words INTEGER NOT NULL, next_part INTEGER NOT NULL, complete INTEGER NOT NULL)",
+     message INTEGER NOT NULL, message_print TEXT, words INTEGER NOT NULL, next_part INTEGER NOT NULL, next_file_part INTEGER NOT NULL, complete INTEGER NOT NULL)",
     "CREATE TABLE sess (n INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE)",
     "CREATE TABLE item (id INTEGER PRIMARY KEY, sess INTEGER NOT NULL, at INTEGER NOT NULL, who INTEGER NOT NULL, source INTEGER, part INTEGER NOT NULL)",
     "CREATE INDEX item_source ON item(source) WHERE source IS NOT NULL",
     "CREATE TABLE doc (id INTEGER PRIMARY KEY, slug TEXT NOT NULL, updated_at TEXT NOT NULL, bytes INTEGER NOT NULL)",
     "CREATE TABLE card (id INTEGER PRIMARY KEY, state INTEGER NOT NULL)",
+    "CREATE TABLE file (id INTEGER PRIMARY KEY, project TEXT NOT NULL, path TEXT NOT NULL, first INTEGER NOT NULL, last INTEGER NOT NULL, \
+     sections INTEGER NOT NULL, bytes INTEGER NOT NULL, changed TEXT NOT NULL, UNIQUE (project, path))",
 ];
 
 /// What identifies the message a mark names: a copy of the record put back
@@ -149,6 +192,7 @@ impl Indexer {
             message: 0,
             words: 0,
             next_part: FIRST_PART,
+            next_file_part: FIRST_LIBRARY,
             complete: false,
             typed: HashSet::new(),
             words_read: 0,
@@ -159,6 +203,7 @@ impl Indexer {
             sessions: HashMap::new(),
             documents: HashMap::new(),
             cards: HashMap::new(),
+            files: HashMap::new(),
             counts: Counts::default(),
         };
         match indexer.take_up().await {
@@ -195,10 +240,11 @@ impl Indexer {
             for sql in SCHEMA.iter().copied().chain([words.as_str()]) {
                 sqlx::query(sql).execute(&mut *tx).await.index(step)?;
             }
-            sqlx::query("INSERT INTO mark VALUES (1, ?, ?, 0, NULL, 0, ?, 0)")
+            sqlx::query("INSERT INTO mark VALUES (1, ?, ?, 0, NULL, 0, ?, ?, 0)")
                 .bind(parts::DERIVATION)
                 .bind(record_schema)
                 .bind(FIRST_PART)
+                .bind(FIRST_LIBRARY)
                 .execute(&mut *tx)
                 .await
                 .index(step)?;
@@ -207,7 +253,7 @@ impl Indexer {
         } else if format != FORMAT {
             return Err(Trouble::remake("the index is of another version"));
         }
-        let mark = sqlx::query("SELECT derivation, record_schema, message, message_print, words, next_part, complete FROM mark")
+        let mark = sqlx::query("SELECT derivation, record_schema, message, message_print, words, next_part, next_file_part, complete FROM mark")
             .fetch_optional(&mut *index)
             .await
             .index(step)?
@@ -228,13 +274,19 @@ impl Indexer {
         let documents: Vec<(i64, String, String, i64)> =
             sqlx::query_as("SELECT id, slug, updated_at, bytes FROM doc").fetch_all(&mut *index).await.index(step)?;
         let cards: Vec<(i64, i64)> = sqlx::query_as("SELECT id, state FROM card").fetch_all(&mut *index).await.index(step)?;
+        let files = sqlx::query("SELECT id, project, path, first, last, sections, bytes, changed FROM file").fetch_all(&mut *index).await.index(step)?;
         self.message = message;
         self.words = mark.get("words");
         self.next_part = mark.get("next_part");
+        self.next_file_part = mark.get("next_file_part");
         self.complete = mark.get::<i64, _>("complete") != 0;
         self.sessions = sessions.into_iter().collect();
         self.documents = documents.into_iter().map(|(id, slug, updated_at, bytes)| (id, DocState { slug, updated_at, bytes })).collect();
         self.cards = cards.into_iter().collect();
+        for file in &files {
+            let state = FileState::from_row(file).index(step)?;
+            self.files.insert((file.get("project"), file.get("path")), (file.get("id"), state));
+        }
         Ok(())
     }
 
@@ -439,16 +491,7 @@ impl Indexer {
         let step = "writing documents";
         let mut tx = self.index.begin().await.index(step)?;
         for id in gone.iter().chain(&changed) {
-            let old: Vec<i64> = sqlx::query_scalar("SELECT id FROM item WHERE source = ? AND id >= ? AND id < ?")
-                .bind(id)
-                .bind(FIRST_PART)
-                .bind(FIRST_CARD)
-                .fetch_all(&mut *tx)
-                .await
-                .index(step)?;
-            for row in old {
-                remove(&mut tx, row).await.index(step)?;
-            }
+            remove_parts(&mut tx, *id, FIRST_PART..FIRST_CARD).await.index(step)?;
             sqlx::query("DELETE FROM doc WHERE id = ?").bind(id).execute(&mut *tx).await.index(step)?;
         }
         let mut next = self.next_part;
@@ -535,6 +578,103 @@ impl Indexer {
         Ok(true)
     }
 
+    /// Bring up to date the Library's files that changed, as the Library's own
+    /// index has them: at most one batch. False when nothing is left.
+    pub async fn sweep_library(&mut self) -> Result<bool, Trouble> {
+        let step = "reading the Library";
+        let sql = "SELECT project_id, file_path, MIN(rowid) AS first, MAX(rowid) AS last, COUNT(*) AS sections, \
+                       SUM(octet_length(body)) AS bytes, COALESCE(MAX(mtime), '') AS changed FROM cl_atoms GROUP BY project_id, file_path";
+        let listed = sqlx::query(sql).fetch_all(&mut self.record).await.record(step)?;
+        let mut there = HashSet::with_capacity(listed.len());
+        let (mut changed, mut bytes) = (Vec::new(), 0);
+        for row in &listed {
+            let key: (String, String) = (row.get(0), row.get(1));
+            let state = FileState::from_row(row).record(step)?;
+            if self.files.get(&key).map(|(_, known)| known) != Some(&state) && changed.len() < 100 && (bytes == 0 || bytes + state.bytes <= BATCH_BYTES) {
+                bytes += state.bytes.max(1);
+                changed.push((key.clone(), state));
+            }
+            there.insert(key);
+        }
+        let gone: Vec<(String, String)> = self.files.keys().filter(|key| !there.contains(*key)).cloned().collect();
+        if changed.is_empty() && gone.is_empty() {
+            return Ok(false);
+        }
+        let mut read = Vec::with_capacity(changed.len());
+        for (key, state) in changed {
+            // Written again since the list: the record changed with it, and the
+            // next look finds it.
+            if let Some(sections) = sections_of(&mut self.record, &key.0, &key.1, &state).await.record(step)? {
+                let at: i64 = sqlx::query_scalar(&format!("SELECT {}", millis("?"))).bind(&state.changed).fetch_one(&mut self.record).await.record(step)?;
+                read.push((key, state, at, sections));
+            }
+        }
+        let mask = self.mask;
+        let made = off_thread(move || {
+            let file = |(key, state, at, sections): ((String, String), FileState, i64, Vec<(String, String)>)| {
+                let (text, cut) = parts::document(&parts::library(&sections), mask);
+                let entry = |n: usize| Entry {
+                    row: 0,
+                    session: library_of(&key.0),
+                    at,
+                    who: Who::Agent,
+                    source: None,
+                    part: n as i64,
+                    text: parts::searched(&key.1, &text, &cut, n, mask).1,
+                };
+                let entries: Vec<Entry> = (0..cut.len()).map(entry).collect();
+                (key, state, entries)
+            };
+            read.into_iter().map(file).collect::<Vec<_>>()
+        })
+        .await?;
+        if made.is_empty() && gone.is_empty() {
+            return Ok(false);
+        }
+        let step = "writing the Library";
+        let mut tx = self.index.begin().await.index(step)?;
+        for key in gone.iter().chain(made.iter().map(|(key, ..)| key)) {
+            if let Some((id, _)) = self.files.get(key) {
+                remove_parts(&mut tx, *id, FIRST_LIBRARY..i64::MAX).await.index(step)?;
+                sqlx::query("DELETE FROM file WHERE id = ?").bind(id).execute(&mut *tx).await.index(step)?;
+            }
+        }
+        let mut next = self.next_file_part;
+        let mut states = Vec::with_capacity(made.len());
+        for (key, state, mut entries) in made {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO file (project, path, first, last, sections, bytes, changed) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            )
+            .bind(&key.0)
+            .bind(&key.1)
+            .bind(state.first)
+            .bind(state.last)
+            .bind(state.sections)
+            .bind(state.bytes)
+            .bind(&state.changed)
+            .fetch_one(&mut *tx)
+            .await
+            .index(step)?;
+            for entry in &mut entries {
+                (entry.row, entry.source) = (next, Some(id));
+                next += 1;
+            }
+            write(&mut tx, &mut self.sessions, &entries).await.index(step)?;
+            self.counts.files += 1;
+            self.counts.parts += entries.len() as u64;
+            self.counts.text_bytes += entries.iter().map(|e| e.text.len() as u64).sum::<u64>();
+            states.push((key, (id, state)));
+        }
+        sqlx::query("UPDATE mark SET next_file_part = ?").bind(next).execute(&mut *tx).await.index(step)?;
+        tx.commit().await.index(step)?;
+        self.next_file_part = next;
+        for key in &gone {
+            self.files.remove(key);
+        }
+        self.files.extend(states);
+        Ok(true)
+    }
+
     /// The first build is done: put the index's pieces together and say so.
     pub async fn finish(&mut self) -> Result<(), Trouble> {
         let step = "finishing the index";
@@ -548,6 +688,20 @@ impl Indexer {
 /// Masking and cutting take processor time: not on an async thread.
 pub(super) async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, Trouble> {
     tokio::task::spawn_blocking(work).await.map_err(|_| Trouble { step: "masking text", code: None, remake: false })
+}
+
+/// Every part of one document or file: `rows` is the range of its kind.
+async fn remove_parts(tx: &mut SqliteConnection, source: i64, rows: std::ops::Range<i64>) -> sqlx::Result<()> {
+    let old: Vec<i64> = sqlx::query_scalar("SELECT id FROM item WHERE source = ? AND id >= ? AND id < ?")
+        .bind(source)
+        .bind(rows.start)
+        .bind(rows.end)
+        .fetch_all(&mut *tx)
+        .await?;
+    for row in old {
+        remove(tx, row).await?;
+    }
+    Ok(())
 }
 
 async fn remove(tx: &mut SqliteConnection, row: i64) -> sqlx::Result<()> {
@@ -643,6 +797,7 @@ impl RecordIndex {
                 documents = counts.documents,
                 parts = counts.parts,
                 cards = counts.cards,
+                files = counts.files,
                 text_bytes = counts.text_bytes,
                 file_bytes = std::fs::metadata(&self.file).map_or(0, |m| m.len()),
                 "find in record: the index is complete"
@@ -706,15 +861,19 @@ impl RecordIndex {
         }
     }
 
-    /// Every document and card that changed. Says how long the work took,
-    /// without the rests.
+    /// Every document, card and file of the Library that changed. Says how long
+    /// the work took, without the rests.
     async fn sweep(&self, indexer: &mut Indexer) -> Result<Duration, Trouble> {
         let mut worked = Duration::ZERO;
-        for cards in [false, true] {
+        for kind in [Kind::Document, Kind::Card, Kind::Library] {
             loop {
                 self.room(0).await;
                 let began = Instant::now();
-                let more = if cards { indexer.sweep_cards().await? } else { indexer.sweep_documents().await? };
+                let more = match kind {
+                    Kind::Card => indexer.sweep_cards().await?,
+                    Kind::Library => indexer.sweep_library().await?,
+                    _ => indexer.sweep_documents().await?,
+                };
                 let took = began.elapsed();
                 worked += took;
                 if !more {

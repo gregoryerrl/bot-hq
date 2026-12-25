@@ -3339,8 +3339,8 @@ written with `origin='user'` and read as the user's words.)
 
 ## Find in record — the index
 
-One search over every session's messages, documents and cards
-(`src/storage/record_index/`, `src/tauri_cmd/find.rs`). The window asks; no
+One search over every session's messages, documents and cards and over the
+Context Library (`src/storage/record_index/`, `src/tauri_cmd/find.rs`). The window asks; no
 MCP tool, `app_control` action or plugin capability does.
 
 **A file of its own**, `<data_dir>/.local/record-index.db`: no migration of the
@@ -3351,7 +3351,8 @@ after a migration of the main database, or when the masking or the cutting
 changed (`parts::DERIVATION`; a test holds a digest of one masked and cut sample
 and one of the masking rules' source). **A change that rewrites stored text of
 messages must reset the index** (raise `DERIVATION` with it): messages are read
-once, in the order of their ids. Documents and cards are compared again.
+once, in the order of their ids. Documents, cards and the Library's files are
+compared again.
 
 **What is in it.** An FTS5 table that holds no text (`content=''`), only which
 words stand where, and beside each row its session, time and who said it. A
@@ -3359,15 +3360,23 @@ hit's text is read from the main database, and is left out when it is no longer
 what was indexed. Searched: messages of the kinds `text`, `system_notice` and
 `system_prompt` (tool calls and results are not), session documents but their
 archived versions, cut into parts of at most 6,000 bytes at headings and blank
-lines, and tray cards with their options, command, pick and refusal, for as
-long as the cards are kept (90 days once answered).
+lines, tray cards with their options, command, pick and refusal, for as long as
+the cards are kept (90 days once answered), and the Context Library's files.
+
+**The Library's files** are taken from `cl_atoms`, the Library's own index, not
+from the disk: put together again (`parts::library`; empty lines and headings
+with nothing under them are lost there), then masked and cut as a document is,
+as one text, so that a value that stands in two sections is seen. A file belongs
+to its project and to no session: a filter for open, closed or one session
+leaves it out. A file is known by its time, its size and its row numbers in
+`cl_atoms`, and is compared when the documents are.
 
 **Whose words.** The user's: a message `session_user_words` records with
 exactly that text, a card he answered, and, from before that ledger, a row of
 origin `user`. A Driver's: a `delegated_messages` row whose request id has no
 colon (one with a colon is a watch's wake or a relayed peer message). An
-agent's: a participant's row, every document (one the user edited too), a card
-nobody decided. bot-hq's:
+agent's: a participant's row, every document and every file of the Library (one
+the user wrote too), a card nobody decided. bot-hq's:
 the rest, the channel's row of a card's answer too.
 
 **Masked twice.** Everything except what the user provably typed passes through
@@ -3383,7 +3392,8 @@ their own, so no read transaction keeps the write-ahead log back; a batch is at
 most 500 rows or 1 MB and is written together with the mark that says how far
 it came; it rests after each batch for as long as the batch took. Then it looks
 every 2 s for something new. Documents and cards are compared at most once in
-100 times the duration of the last comparison. Trouble is tried again after 5 s
+100 times the duration of the last comparison, and the Library's files with
+them. Trouble is tried again after 5 s
 up to 10 min; `find_state` says `starting`, `building`, `complete`,
 `low_disk` or `failed`. Putting the first build together writes the index once
 more through its write-ahead log, so it takes about twice the file's size for a
@@ -3416,7 +3426,9 @@ that answers, sends, pauses or closes. A decided card opens the same view at
 the time it was decided (`?when=<ms>`), because its row does not name a
 message; an open card opens at its station. A document opens on the live page,
 at the heading its part stands under, or about where the part is; the part
-travels in the navigation and not in the address.
+travels in the navigation and not in the address. A file of the Library is read
+whole in Find itself; its button opens the Library's page, which has no address
+for one file.
 
 ---
 

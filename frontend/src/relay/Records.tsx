@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ClFileContentView, ProjectView, SessionInfo, TaskView } from "../lib/bindings";
 import { sightWords } from "../lib/nativeTasks";
+import { LIBRARY_ROOT } from "./findModel";
 import { Fold } from "./Fold";
 import { JournalView, useJournal } from "./Journal";
 import { taskGroups } from "./model";
@@ -149,9 +150,6 @@ export function Records({ onFind }: { onFind?: (event: Event) => void }) {
     </div>
   );
 }
-
-/** What `list_projects` calls the files that belong to every project. */
-const LIBRARY_ROOT = "_globals";
 
 function Projects() {
   const projects = useTauriQuery<ProjectView[]>("list_projects", {});

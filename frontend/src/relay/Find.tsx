@@ -6,23 +6,20 @@ import { useEscapeKey } from "../hooks/useEscapeKey";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import type { FindSource, ProjectView, SessionTrayView } from "../lib/bindings";
 import { byHand } from "./byHand";
-import { cardId, countWords, KINDS, momentPath, recordPath, stateWords, WHOSE, type Filters } from "./findModel";
+import { cardId, countWords, KINDS, LIBRARY_ROOT, momentPath, recordPath, sessionTitle, stateWords, WHOSE, type Filters } from "./findModel";
 import { FindReader, Marked, SourceLine } from "./FindReader";
 import "./find.css";
-import { relayCardPath, relayDocPath } from "./shellSetting";
+import { HOSTED_BASE, relayCardPath, relayDocPath } from "./shellSetting";
 import { useFind } from "./useFind";
-
-/** What `list_projects` calls the files that belong to every project. */
-const LIBRARY_ROOT = "_globals";
 
 const SEARCHED =
   "Every word must stand in a hit; “words in quotation marks” stand together. Searched: what you, the Drivers and the " +
-  "other agents said, bot-hq's notices, the sessions' documents, and cards with what was decided (a settled card is " +
-  "kept for 90 days). Not searched: the agents' tool calls and what they returned.";
+  "other agents said, bot-hq's notices, the sessions' documents, cards with what was decided (a settled card is kept " +
+  "for 90 days), and the Context Library. Not searched: the agents' tool calls and what they returned.";
 
 /**
  * Find in record: one search over every session's messages, documents and
- * cards, open or closed. A dialog over the page he is on; its question, its
+ * cards, open or closed, and over the Context Library. A dialog over the page he is on; its question, its
  * list and its place stay while the shell runs.
  *
  * It reads and does nothing else. And only a hand uses it: what a script does
@@ -36,15 +33,17 @@ export function Find({ open, onClose }: { open: boolean; onClose: () => void }) 
 }
 
 /** Where the source of a hit opens, and the state that goes with it. */
-async function placeOf({ row, session_id, at, place }: FindSource): Promise<[path: string, state?: unknown]> {
-  if (place.kind === "message") return [recordPath(session_id, row)];
+async function placeOf({ row, session, at, place }: FindSource): Promise<[path: string, state?: unknown]> {
+  // The Library's page has no address for one file.
+  if (!session) return [`${HOSTED_BASE}/cl`];
+  if (place.kind === "message") return [recordPath(session.id, row)];
   if (place.kind === "document") {
     const { heading, part, parts } = place;
-    return [relayDocPath(session_id, place.slug), { docPlace: { heading, part, parts } }];
+    return [relayDocPath(session.id, place.slug), { docPlace: { heading, part, parts } }];
   }
-  const tray = await invoke<SessionTrayView[]>("list_session_tray", { sessionId: session_id });
+  const tray = await invoke<SessionTrayView[]>("list_session_tray", { sessionId: session.id });
   const card = tray.find((c) => c.id === cardId(row));
-  return [card?.status === "pending" ? relayCardPath(card.choice_id) : momentPath(session_id, at)];
+  return [card?.status === "pending" ? relayCardPath(card.choice_id) : momentPath(session.id, at)];
 }
 
 function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClose: () => void }) {
@@ -168,8 +167,8 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
                   <SourceLine source={h.source} />
                   <span className="rl-findtitle">
                     {h.source.place.kind === "document" && `${h.source.place.slug} · `}
-                    {h.source.session_title || "Untitled session"}
-                    {!h.source.session_open && <span className="rl-achip">Closed</span>}
+                    {h.source.place.kind === "library" ? h.source.place.path : sessionTitle(h.source)}
+                    {h.source.session?.open === false && <span className="rl-achip">Closed</span>}
                   </span>
                   <span className="rl-findsnippet">
                     <Marked of={h.snippet} />
@@ -190,9 +189,9 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
             typed={found.question.typed}
             source={hit.source}
             onOnlySession={
-              filters.session
+              filters.session || !hit.source.session
                 ? undefined
-                : (event) => filter(event, { session: { id: hit.source.session_id, title: hit.source.session_title || "Untitled session" } })
+                : (event) => filter(event, { session: { id: hit.source.session!.id, title: sessionTitle(hit.source) } })
             }
           />
         </section>
@@ -289,7 +288,7 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
             </span>
           )}
           <button type="button" className="rl-solid" disabled={!hit || asking !== "answered"} onClick={() => void openSource()}>
-            Open source →
+            {hit?.source.place.kind === "library" ? "Open the Library →" : "Open source →"}
           </button>
         </footer>
       </div>

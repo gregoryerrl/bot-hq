@@ -15,7 +15,7 @@ export interface Filters {
 
 export const NO_FILTERS: Filters = { kind: "", who: "", project: "", open: "", session: null, from: "", until: "" };
 
-export const KINDS: Record<FindKind, string> = { message: "Messages", document: "Documents", card: "Cards and decisions" };
+export const KINDS: Record<FindKind, string> = { message: "Messages", document: "Documents", card: "Cards and decisions", library: "Context Library" };
 export const WHOSE: Record<FindWho, string> = { user: "You", driver: "A Driver", agent: "Other agents", host: "bot-hq" };
 const SAID_BY: Record<FindWho, string> = { user: "you", driver: "a Driver", agent: "an agent", host: "bot-hq" };
 
@@ -86,11 +86,19 @@ export function stateWords(state: FindState | undefined): string | null {
 export function kindWord(place: FindPlace): string {
   if (place.kind === "message") return "Message";
   if (place.kind === "document") return "Document";
+  if (place.kind === "library") return "Library";
   return place.status === "answered" ? "Decision" : "Card";
 }
 
-/** Who said it or decided it. A document says nothing here: the record does not
- *  tell whose hand wrote it. */
+/** What `list_projects` and the index call the files that belong to every project. */
+export const LIBRARY_ROOT = "_globals";
+
+export const projectWord = (project: string | null) => (project === LIBRARY_ROOT ? "every project" : (project ?? "no project"));
+
+export const sessionTitle = (source: FindSource) => source.session?.title || "Untitled session";
+
+/** Who said it or decided it. A document or a file says nothing here: the record
+ *  does not tell whose hand wrote it. */
 export function whoWords(source: FindSource): string | null {
   if (source.place.kind === "message") return `said by ${SAID_BY[source.who]}`;
   return source.place.kind === "card" && source.place.status === "answered" ? `decided by ${SAID_BY[source.who]}` : null;

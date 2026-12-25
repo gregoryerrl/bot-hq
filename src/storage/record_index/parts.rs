@@ -221,6 +221,32 @@ pub fn card(row: &CardRow, mask: Mask) -> (String, Vec<(Field, Range<usize>)>) {
     (text, places)
 }
 
+/// A file of the Library, put together from the sections the Library's own index
+/// keeps of it (`cl_atoms`: the headings above a section, joined by ` > `, and
+/// its text). The words and their order are the file's; the empty lines, and a
+/// heading with nothing under it, are not. It is masked and cut as a document
+/// is, whole, so that a value that spans two sections is seen. Another form
+/// makes other parts: raise [`DERIVATION`] with it.
+pub fn library(sections: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut above: Vec<&str> = Vec::new();
+    for (path, body) in sections {
+        let here: Vec<&str> = if path == "(intro)" { Vec::new() } else { path.split(" > ").collect() };
+        if here != above {
+            // What it shares with the section before is written; its own
+            // heading always is.
+            let shared = here.iter().zip(&above).take_while(|(a, b)| a == b).count().min(here.len().saturating_sub(1));
+            for (level, heading) in here.iter().enumerate().skip(shared) {
+                out += &format!("{} {heading}\n\n", "#".repeat((level + 1).min(6)));
+            }
+            above = here;
+        }
+        out += body;
+        out += "\n\n";
+    }
+    out
+}
+
 /// Is `slug` an archived version of a document (`name@<n>`)? The same rule as
 /// `signaling::bridge`'s; a test compares the two.
 pub fn is_archive(slug: &str) -> bool {
@@ -269,6 +295,24 @@ mod tests {
         // characters that are longer than a byte.
         assert!(cut(&"a line\n".repeat(3_000)).iter().all(|p| p.1.ends_with('\n')));
         assert!(cut(&"é🔔".repeat(5_000)).len() > 4);
+    }
+
+    #[test]
+    fn a_file_of_the_library_is_put_together_from_its_sections() {
+        let section = |path: &str, body: &str| (path.to_string(), body.to_string());
+        let made = library(&[
+            section("(intro)", "before"),
+            section("A", "one"),
+            // A long section is kept in pieces.
+            section("A > B > C", "two"),
+            section("A > B > C", "three"),
+            section("A > D", "four"),
+            section("E", "five"),
+        ]);
+        assert_eq!(made, "before\n\n# A\n\none\n\n## B\n\n### C\n\ntwo\n\nthree\n\n## D\n\nfour\n\n# E\n\nfive\n\n");
+        // A shorter path after a longer one is a heading of its own.
+        assert_eq!(library(&[section("A > B", "x"), section("A", "y")]), "# A\n\n## B\n\nx\n\n# A\n\ny\n\n");
+        assert_eq!(library(&[]), "");
     }
 
     #[test]

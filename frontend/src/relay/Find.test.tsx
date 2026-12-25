@@ -18,12 +18,11 @@ let hands: (e: Event) => boolean;
 vi.mock("./byHand", () => ({ byHand: (e: Event) => hands(e) }));
 
 const mockInvoke = vi.mocked(invoke);
+const session = (id: string, open = true) => ({ id, title: `session ${id.slice(2)}`, open });
 const message = (row: number, over: Partial<FindHit["source"]> = {}, text = `zebra ${row}`): FindHit => ({
   source: {
     row,
-    session_id: `s-${row}`,
-    session_title: `session ${row}`,
-    session_open: true,
+    session: session(`s-${row}`),
     project: "alpha",
     at: Date.UTC(2026, 11, 20, 10, 0),
     who: "agent",
@@ -51,7 +50,7 @@ const found = (rows: number[], over: Partial<Extract<FindAnswer, { kind: "found"
 
 beforeEach(() => {
   hands = () => true;
-  hits = [message(1), message(2, { session_open: false, who: "user" }), message(3)];
+  hits = [message(1), message(2, { session: session("s-2", false), who: "user" }), message(3)];
   state = { kind: "complete" };
   answer = () => found(hits.map((h) => h.source.row));
   whole = {};
@@ -312,7 +311,7 @@ describe("the list and the reader", () => {
 
   it("shows a document's part, then all of it at the match he was at", async () => {
     const place = { kind: "document" as const, slug: "plan", part: 1, parts: 2, heading: "Two" };
-    hits = [message(2 ** 40 + 7, { session_id: "s-d", place })];
+    hits = [message(2 ** 40 + 7, { session: session("s-d"), place })];
     const row = hits[0]!.source.row;
     const [one, two] = ["# One\n\nzebra\n\n", "# Two\n\nzebra zebra"];
     whole[row] = { source: hits[0]!.source, sections: [{ field: null, body: { text: two, marks: [{ from: 7, to: 12 }, { from: 13, to: 18 }] } }] };
@@ -335,7 +334,7 @@ describe("the list and the reader", () => {
   it("shows a card by its fields, and opens it where it waits or when it was decided", async () => {
     const place = { kind: "card" as const, status: "answered", picked: "yes", decided_by: "the user", decided_by_unknown: null };
     const row = 2 ** 41 + 9;
-    hits = [message(row, { session_id: "s-c", who: "user", place })];
+    hits = [message(row, { session: session("s-c"), who: "user", place })];
     const body = (text: string) => ({ text, marks: [] });
     whole[row] = {
       source: hits[0]!.source,
@@ -359,6 +358,29 @@ describe("the list and the reader", () => {
     fireEvent.click(screen.getByRole("button", { name: "find" }));
     fireEvent.click(screen.getByRole("button", { name: "Open source →" }));
     await waitFor(() => expect(where()).toBe("/relay?open=c-9"));
+  });
+
+  it("shows a file of the Library, which stands in no session", async () => {
+    const place = { kind: "library" as const, path: "ui/keys.md", part: 1, parts: 2, heading: "Keys" };
+    hits = [
+      message(2 ** 42 + 1, { session: null, place }),
+      message(2 ** 42 + 2, { session: null, project: "_globals", place: { ...place, path: "general-policy.yaml", parts: 1 } }, "# zebra: 1"),
+    ];
+    for (const { source, snippet } of hits) whole[source.row] = { source, sections: [{ field: null, body: { ...snippet, marks: [] } }] };
+    draw();
+    await search("zebra");
+    expect(listed()[0]).toHaveTextContent(/^Library · alpha · .*ui\/keys\.md/);
+    expect(listed()[0]).not.toHaveTextContent(/session|Closed/);
+    expect(screen.getByText("In the Context Library, for alpha. Part 2 of 2, under “Keys”.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Search only this session" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show the whole file" }));
+    expect(await screen.findByText(/The whole file as its index has it/)).toBeInTheDocument();
+    // Settings are no Markdown: a comment is not a heading.
+    fireEvent.click(listed()[1]!);
+    expect(await screen.findByText("# zebra: 1", { selector: ".rl-findtext" })).toBeInTheDocument();
+    expect(screen.getByText("In the Context Library, for every project.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open the Library →" }));
+    await waitFor(() => expect(where()).toBe("/relay/classic/cl"));
   });
 
   it("says so when the source has changed, and when a match is not drawn", async () => {

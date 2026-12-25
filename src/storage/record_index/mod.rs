@@ -1,5 +1,6 @@
 //! Find in record: a full-text index over every session's messages, documents
-//! and cards, in a file of its own beside the databases.
+//! and cards and the Context Library's files, in a file of its own beside the
+//! databases.
 //!
 //! - [`parts`] masks and cuts a source's text, for the indexer and the reader.
 //! - [`build`] makes the index in the background and keeps it up to date.
@@ -43,12 +44,20 @@ mod tests;
 pub const FILE_NAME: &str = "record-index.db";
 
 /// The version of the tables in the file.
-const FORMAT: i64 = 1;
+const FORMAT: i64 = 2;
 
 /// Row numbers say what a row is: a message keeps its own id, a document's
-/// parts and the cards have a range each. So one kind is one range of rows.
+/// parts, the cards and the parts of the Library's files have a range each. So
+/// one kind is one range of rows.
 pub const FIRST_PART: i64 = 1 << 40;
 pub const FIRST_CARD: i64 = 1 << 41;
+pub const FIRST_LIBRARY: i64 = 1 << 42;
+
+/// Where a session's id stands beside a row, a row of the Library has this and
+/// its project: it belongs to no session. No session's id has a colon.
+pub fn library_of(project: &str) -> String {
+    format!("library:{project}")
+}
 
 /// bot-hq's masking of credentials.
 pub type Mask = for<'a> fn(&'a str) -> Cow<'a, str>;

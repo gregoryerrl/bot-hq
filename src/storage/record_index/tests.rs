@@ -6,7 +6,7 @@ use super::build::Indexer;
 use super::query::*;
 use super::*;
 use crate::policy::secret_scan::redact;
-use crate::storage::{QuestionKind, Storage};
+use crate::storage::{Atom, QuestionKind, Storage};
 
 /// A value of a credential's shape, made here: it was never one.
 fn made_secret() -> String {
@@ -82,6 +82,13 @@ impl Fixture {
             .unwrap();
     }
 
+    /// A file as the Library's scan writes its sections, changed at `minute`.
+    async fn file(&self, minute: usize, project: &str, path: &str, sections: &[(&str, &str)]) {
+        let atom = |(heading, body): &(&str, &str)| Atom { heading_path: heading.to_string(), body: body.to_string(), code_hash: None };
+        let sections: Vec<Atom> = sections.iter().map(atom).collect();
+        self.db.replace_atoms_for_file(project, path, &sections, &format!("2026-12-25T01:{minute:02}:03.456789+00:00")).await.unwrap();
+    }
+
     fn index(&self) -> Arc<RecordIndex> {
         RecordIndex::new(&self.path, redact, |_| None)
     }
@@ -104,6 +111,7 @@ async fn all(indexer: &mut Indexer) {
     while indexer.step().await.unwrap() {}
     while indexer.sweep_documents().await.unwrap() {}
     while indexer.sweep_cards().await.unwrap() {}
+    while indexer.sweep_library().await.unwrap() {}
 }
 
 fn question(typed: &str) -> Question {
@@ -322,6 +330,72 @@ async fn a_card_follows_its_answer_and_goes_with_it() {
     assert!(ask(&index, &question("zebra")).await.is_empty());
 }
 
+/// A file of the Library is found by its text, its headings and its path, in no
+/// session, and follows what the Library's scan makes of it.
+#[tokio::test]
+async fn a_file_of_the_library_is_found_and_followed() {
+    let f = fixture().await;
+    // Not a number of another file either: these take the first ones.
+    f.file(2, "beta", "other.md", &[("Other", "lion"), ("Other > More", "lion")]).await;
+    f.file(2, "alpha", "notes/keys.md", &[("Keys", "zebra one"), ("Keys > Deep", "two")]).await;
+    let (index, mut indexer) = f.indexed().await;
+    let found = hits(&f, &index, "zebra").await;
+    assert_eq!(found.len(), 1);
+    let place = Place::Library { project: "alpha".into(), path: "notes/keys.md".into(), part: 0, parts: 1, heading: Some("Keys".into()) };
+    assert_eq!((&found[0].place, found[0].session.as_str(), found[0].who), (&place, "library:alpha", Who::Agent));
+    assert_eq!((Kind::of(found[0].row), found[0].at), (Kind::Library, 1_798_160_523_457));
+    for (typed, marks) in [("deep", 1), ("keys.md", 0)] {
+        let by = hits(&f, &index, typed).await;
+        assert_eq!((by.len(), by[0].row, by[0].snippet.marks.len()), (1, found[0].row, marks), "{typed}");
+    }
+    let whole = index.whole(f.db.pool(), &question("zebra").words, found[0].row, true).await.unwrap().unwrap();
+    assert_eq!(whole.sections[0].1.text, "# Keys\n\nzebra one\n\n## Deep\n\ntwo\n\n");
+
+    let with = |change: fn(&mut Question)| {
+        let mut question = question("zebra");
+        change(&mut question);
+        question
+    };
+    assert_eq!(ask(&index, &with(|q| q.kinds = vec![Kind::Library])).await.len(), 1);
+    assert!(ask(&index, &with(|q| q.kinds = vec![Kind::Message, Kind::Document, Kind::Card])).await.is_empty());
+    assert_eq!(ask(&index, &with(|q| q.sessions = Some(vec![library_of("alpha")]))).await.len(), 1);
+    assert!(ask(&index, &with(|q| q.sessions = Some(vec!["s1".into(), library_of("beta")]))).await.is_empty());
+    assert_eq!(ask(&index, &with(|q| q.order = Order::Newest)).await, [found[0].row]);
+
+    // Written anew, as long as before: not shown before the next sweep, and then under another
+    // number.
+    f.file(3, "alpha", "notes/keys.md", &[("Keys", "zebra one"), ("Keys > Deep", "six")]).await;
+    assert!(hits(&f, &index, "zebra").await.is_empty());
+    all(&mut indexer).await;
+    let again = hits(&f, &index, "zebra").await;
+    assert!(again.len() == 1 && again[0].row != found[0].row, "{again:?}");
+    assert!(ask(&index, &question("two ")).await.is_empty());
+    assert!(!indexer.sweep_library().await.unwrap(), "once is enough");
+    f.db.delete_atoms_for_file("alpha", "notes/keys.md").await.unwrap();
+    all(&mut indexer).await;
+    assert!(ask(&index, &question("zebra")).await.is_empty());
+    assert_eq!(hits(&f, &index, "lion").await.len(), 1);
+}
+
+/// What stands in a file of the Library is masked, a value that its index holds
+/// in two sections too.
+#[tokio::test]
+async fn a_file_of_the_library_is_masked_whole() {
+    let f = fixture().await;
+    let secret = made_secret();
+    let word = "Q9w8E7r6T5y4U3i2O1p0".repeat(3);
+    let (begin, end) = (format!("-----BEGIN {} KEY-----", "RSA PRIVATE"), format!("-----END {} KEY-----", "RSA PRIVATE"));
+    f.file(2, "alpha", "a.md", &[("(intro)", &format!("zebra {secret}")), ("(intro)", &format!("{begin}\nProc-Type: 4")), ("(intro)", &format!("{word}\n{end}\nlion"))])
+        .await;
+    let (index, _) = f.indexed().await;
+    assert!(ask(&index, &question(&format!("{secret} "))).await.is_empty());
+    assert!(ask(&index, &question(&format!("{word} "))).await.is_empty());
+    let found = hits(&f, &index, "lion").await;
+    let whole = index.whole(f.db.pool(), &question("lion").words, found[0].row, true).await.unwrap().unwrap();
+    let text = &whole.sections[0].1.text;
+    assert!(text.contains("zebra") && !text.contains(&secret) && !text.contains(&word), "{text}");
+}
+
 /// Who decided a card is the app's one derivation.
 #[test]
 fn a_cards_decider_is_the_trays() {
@@ -349,7 +423,7 @@ async fn content(index: &RecordIndex) -> Vec<(String, Vec<(i64, i64, i64, i64)>)
     let mut out = Vec::new();
     for typed in ["zebra", "lion*", "w1", "w17 OR w23", "plan"] {
         let mut rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
-            "SELECT CASE WHEN i.source IS NULL THEN i.id ELSE -i.source END, i.part, i.who, i.at FROM fts JOIN item i ON i.id = fts.rowid WHERE fts MATCH ?",
+            "SELECT CASE WHEN i.source IS NULL THEN i.id WHEN i.id >= 1 << 42 THEN (SELECT first FROM file WHERE id = i.source) ELSE -i.source END, i.part, i.who, i.at FROM fts JOIN item i ON i.id = fts.rowid WHERE fts MATCH ?",
         )
         .bind(typed)
         .fetch_all(&mut connection)
@@ -376,6 +450,7 @@ async fn followed_with_stops_it_equals_a_fresh_one() {
             f.db.record_user_words("s1", id, &text).await.unwrap();
         }
         f.doc("s1", &format!("plan-{}", n % 5), &format!("# H{n}\n\nzebra {}\n\n# Next\n\nw{n}", "word ".repeat(40 * n))).await;
+        f.file(n, "alpha", &format!("f-{}.md", n % 6), &[("H", &format!("zebra {}", "word ".repeat(20 * n))), ("H > Next", &format!("w{n}"))]).await;
         if n % 4 == 0 {
             f.card(&format!("c-{n}"), &format!("zebra w{n}?"), &["yes", "no"]).await;
         }
@@ -385,10 +460,13 @@ async fn followed_with_stops_it_equals_a_fresh_one() {
         if n == 40 {
             sqlx::query("DELETE FROM session_documents WHERE slug = 'plan-1'").execute(f.db.pool()).await.unwrap();
         }
+        if n == 55 {
+            f.db.delete_atoms_for_file("alpha", "f-2.md").await.unwrap();
+        }
         // One step at a time, and a stop after some of them.
         match n % 4 {
             0 => drop(indexer.step().await.unwrap()),
-            1 => drop(indexer.sweep_documents().await.unwrap()),
+            1 => drop((indexer.sweep_documents().await.unwrap(), indexer.sweep_library().await.unwrap())),
             2 => drop(indexer.sweep_cards().await.unwrap()),
             _ => {
                 drop(indexer);
@@ -467,7 +545,7 @@ async fn a_file_of_another_version_or_record_is_refused() {
         ("UPDATE mark SET derivation = derivation + 1", "UPDATE mark SET derivation = derivation - 1"),
         // A migration ran on the record.
         ("UPDATE mark SET record_schema = record_schema - 1", "UPDATE mark SET record_schema = record_schema + 1"),
-        ("PRAGMA user_version = 99", "PRAGMA user_version = 1"),
+        ("PRAGMA user_version = 99", "PRAGMA user_version = 2"),
     ] {
         on_index(change).await;
         assert!(f.indexer().await.err().unwrap().remake, "{change}");

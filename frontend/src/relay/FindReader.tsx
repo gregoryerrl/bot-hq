@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { FindField, FindSource, FindText, FoundText } from "../lib/bindings";
-import { cardWords, kindWord, pieces, whoWords } from "./findModel";
+import { cardWords, kindWord, pieces, projectWord, sessionTitle, whoWords } from "./findModel";
 import { RelayMarkdown } from "./RelayMarkdown";
 import { When } from "./When";
 
@@ -31,7 +31,7 @@ export function SourceLine({ source }: { source: FindSource }) {
   const who = whoWords(source);
   return (
     <small>
-      <b>{kindWord(source.place)}</b> · {source.project ?? "no project"}
+      <b>{kindWord(source.place)}</b> · {projectWord(source.project)}
       {who && ` · ${who}`} · <When at={new Date(source.at).toISOString()} />
     </small>
   );
@@ -70,8 +70,8 @@ function matchesIn(box: HTMLElement): HTMLElement[][] {
 }
 
 /**
- * One hit whole: a message, a card by its fields, or the part of a document
- * that matched, with the way to all of it. A read: it holds no control that
+ * One hit whole: a message, a card by its fields, or the part of a document or
+ * of a file of the Library that matched, with the way to all of it. A read: it holds no control that
  * answers, sends or changes anything.
  */
 export function FindReader({
@@ -82,7 +82,8 @@ export function FindReader({
   /** The question it is a hit of, which says what is marked. */
   typed: string;
   source: FindSource;
-  /** Narrows the search to its session; absent where it already is. */
+  /** Narrows the search to its session; absent where it already is, and for a
+   *  hit in none. */
   onOnlySession?: (event: Event) => void;
 }) {
   const [all, setAll] = useState(false);
@@ -103,7 +104,7 @@ export function FindReader({
 
   const { place } = source;
   const text = read.data?.sections[0]?.body;
-  // The part he was reading, to find his place in the whole document.
+  // The part he was reading, to find his place in the whole of it.
   const part = useRef("");
   useLayoutEffect(() => {
     if (!box.current || !read.data) return;
@@ -121,28 +122,32 @@ export function FindReader({
   }, [read.data, all, text, show]);
 
   const long = (text?.text.length ?? 0) > DRAWN_MAX;
+  // A file of settings is no Markdown.
+  const asWritten = long || source.who === "host" || (place.kind === "library" && !/\.md$/i.test(place.path));
   const marked = read.data?.sections.some((s) => s.body.marks.length > 0);
-  const session = source.session_title || "Untitled session";
+  const session = sessionTitle(source);
+  const inParts = place.kind === "document" || place.kind === "library" ? place : null;
+  const whole = place.kind === "library" ? "file" : "document";
   return (
     <>
       <header className="rl-findsource">
         <SourceLine source={source} />
         <h3>
-          {place.kind === "document" ? place.slug : session}
-          {!source.session_open && <span className="rl-achip">Closed session</span>}
+          {place.kind === "document" ? place.slug : place.kind === "library" ? place.path : session}
+          {source.session?.open === false && <span className="rl-achip">Closed session</span>}
         </h3>
-        {place.kind === "document" && (
+        {inParts && (
           <p className="rl-note">
-            In the session “{session}”.
-            {all && " The whole document."}
-            {!all && place.parts > 1 && ` Part ${place.part + 1} of ${place.parts}${place.heading ? `, under “${place.heading}”` : ""}.`}
+            {source.session ? `In the session “${session}”.` : `In the Context Library, for ${projectWord(source.project)}.`}
+            {all && (source.session ? " The whole document." : " The whole file as its index has it, without empty lines and empty sections.")}
+            {!all && inParts.parts > 1 && ` Part ${inParts.part + 1} of ${inParts.parts}${inParts.heading ? `, under “${inParts.heading}”` : ""}.`}
           </p>
         )}
         {place.kind === "card" && <p className="rl-note">{cardWords(place)}</p>}
         <div className="rl-findtools">
-          {place.kind === "document" && place.parts > 1 && (
+          {inParts && inParts.parts > 1 && (
             <button type="button" className="rl-soft" onClick={() => setAll((a) => !a)}>
-              {all ? "Show only the part that matched" : "Show the whole document"}
+              {all ? "Show only the part that matched" : `Show the whole ${whole}`}
             </button>
           )}
           {onOnlySession && (
@@ -181,7 +186,7 @@ export function FindReader({
           )}
           {read.data.sections.map((s, i) => (
             <div key={i} data-section={i}>
-              <Section field={s.field} body={s.body} plain={long || source.who === "host"} />
+              <Section field={s.field} body={s.body} plain={asWritten} />
             </div>
           ))}
         </div>

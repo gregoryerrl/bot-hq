@@ -5,7 +5,7 @@
 //! Nothing typed is ever syntax: every word is handed to SQLite as a quoted
 //! string. A hit is shown only while its source still is what was indexed.
 
-use super::build::{millis, off_thread};
+use super::build::{millis, off_thread, sections_of, FileState};
 use super::parts::{self, CardRow, Field};
 use super::*;
 use sqlx::QueryBuilder;
@@ -154,16 +154,19 @@ fn forms(word: &str) -> Vec<String> {
 }
 
 /// What a hit is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Message,
     Document,
     Card,
+    /// A file of the Context Library.
+    Library,
 }
 
 impl Kind {
     pub fn of(row: i64) -> Kind {
         match row {
+            FIRST_LIBRARY.. => Kind::Library,
             FIRST_CARD.. => Kind::Card,
             FIRST_PART.. => Kind::Document,
             _ => Kind::Message,
@@ -174,7 +177,8 @@ impl Kind {
         match self {
             Kind::Message => i64::MIN..FIRST_PART,
             Kind::Document => FIRST_PART..FIRST_CARD,
-            Kind::Card => FIRST_CARD..i64::MAX,
+            Kind::Card => FIRST_CARD..FIRST_LIBRARY,
+            Kind::Library => FIRST_LIBRARY..i64::MAX,
         }
     }
 }
@@ -186,6 +190,7 @@ pub enum Order {
 }
 
 /// One question. Empty `kinds` or `who`, and no `sessions`, leave that open.
+/// Among the sessions a project's Library is [`library_of`] it.
 #[derive(Debug, Clone)]
 pub struct Question {
     pub words: Words,
@@ -201,7 +206,7 @@ pub struct Question {
 /// Where the next page of "newest first" goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Older {
-    /// The last message shown, and the last document or card with its time.
+    /// The last message shown, and the last of the other kinds with its time.
     pub message: i64,
     pub other: (i64, i64),
 }
@@ -254,11 +259,13 @@ pub enum Place {
     Message,
     Document { slug: String, part: i64, parts: i64, heading: Option<String> },
     Card { status: String, picked: Option<String>, actor: Option<String> },
+    Library { project: String, path: String, part: i64, parts: i64, heading: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub row: i64,
+    /// Its session, or [`library_of`] its project.
     pub session: String,
     pub at: i64,
     pub who: Who,
@@ -266,7 +273,8 @@ pub struct Hit {
     pub snippet: Shown,
 }
 
-/// A hit whole: a message or a card, or a document's part or all of it.
+/// A hit whole: a message or a card, or the part of a document or a file, or
+/// all of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Whole {
     pub row: i64,
@@ -290,10 +298,11 @@ struct Source {
     sections: Vec<(Option<Field>, Range<usize>)>,
 }
 
-/// What one page has read: a document once, however many of its parts are hits.
+/// What one page has read: a document or a file once, however many of its parts
+/// are hits.
 #[derive(Default)]
 struct Pile {
-    documents: HashMap<i64, Arc<(String, Vec<parts::Part>)>>,
+    documents: HashMap<(Kind, i64), Arc<(String, Vec<parts::Part>)>>,
     /// The text that was read and masked.
     bytes: usize,
 }
@@ -361,7 +370,7 @@ impl RecordIndex {
         Ok((sources.into_iter().zip(marks).filter(|(_, marks)| !marks.is_empty()).map(hit).collect(), read))
     }
 
-    /// One hit whole; for a document its part, or all of it. None when its
+    /// One hit whole; for a document or a file its part, or all of it. None when its
     /// source is not what was indexed any more.
     pub async fn whole(&self, record: &sqlx::SqlitePool, words: &Words, row: i64, all: bool) -> Result<Option<Whole>, Trouble> {
         let readers = self.readers.read().await;
@@ -408,7 +417,7 @@ impl RecordIndex {
                     .map_err(|e| self.trouble(reading, &e))?;
                 let Some((slug, updated_at, bytes)) = known else { return Ok(None) };
                 // The text itself only when this page has not read it yet.
-                let known = pile.documents.get(&id).cloned();
+                let known = pile.documents.get(&(Kind::Document, id)).cloned();
                 let sql = "SELECT session_id, CASE WHEN ? THEN '' ELSE body END FROM session_documents \
                            WHERE id = ? AND slug = ? AND updated_at = ? AND octet_length(body) = ?";
                 let read: Option<(String, String)> = sqlx::query_as(sql)
@@ -426,7 +435,7 @@ impl RecordIndex {
                     None => {
                         let made = Arc::new(off_thread(move || parts::document(&body, mask)).await?);
                         pile.bytes += made.0.len();
-                        pile.documents.insert(id, Arc::clone(&made));
+                        pile.documents.insert((Kind::Document, id), Arc::clone(&made));
                         made
                     }
                 };
@@ -434,6 +443,35 @@ impl RecordIndex {
                 let Some((n, heading)) = usize::try_from(part).ok().and_then(|n| Some((n, cut.get(n)?.heading.clone()))) else { return Ok(None) };
                 let (own, text) = if all { (0, body.clone()) } else { parts::searched(&slug, body, cut, n, mask) };
                 let place = Place::Document { slug: mask(&slug).into_owned(), part, parts: cut.len() as i64, heading };
+                Ok(Some(Source { row, session, at, who, place, sections: vec![(None, own..text.len())], text }))
+            }
+            (Kind::Library, Some(id)) => {
+                let known: Option<(String, String)> = sqlx::query_as("SELECT project, path FROM file WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&mut *index)
+                    .await
+                    .map_err(|e| self.trouble(reading, &e))?;
+                let Some((project, path)) = known else { return Ok(None) };
+                let made = match pile.documents.get(&(Kind::Library, id)).cloned() {
+                    Some(made) => made,
+                    None => {
+                        let state: FileState = sqlx::query_as("SELECT first, last, sections, bytes, changed FROM file WHERE id = ?")
+                            .bind(id)
+                            .fetch_one(&mut *index)
+                            .await
+                            .map_err(|e| self.trouble(reading, &e))?;
+                        let Some(sections) = sections_of(record, &project, &path, &state).await.record(reading)? else { return Ok(None) };
+                        let made = Arc::new(off_thread(move || parts::document(&parts::library(&sections), mask)).await?);
+                        pile.bytes += made.0.len();
+                        pile.documents.insert((Kind::Library, id), Arc::clone(&made));
+                        made
+                    }
+                };
+                let (body, cut) = &*made;
+                let Some((n, heading)) = usize::try_from(part).ok().and_then(|n| Some((n, cut.get(n)?.heading.clone()))) else { return Ok(None) };
+                let (own, text) = if all { (0, body.clone()) } else { parts::searched(&path, body, cut, n, mask) };
+                let session = library_of(&project);
+                let place = Place::Library { project, path: mask(&path).into_owned(), part, parts: cut.len() as i64, heading };
                 Ok(Some(Source { row, session, at, who, place, sections: vec![(None, own..text.len())], text }))
             }
             (Kind::Card, Some(id)) => {
@@ -520,8 +558,8 @@ async fn best(search: &mut SqliteConnection, question: &Question) -> sqlx::Resul
 }
 
 /// The newest first. Messages come in the order of their numbers, so they are
-/// read from the end and no further than a page; documents and cards are few
-/// and are sorted by their time.
+/// read from the end and no further than a page; the other kinds are few and are
+/// sorted by their time.
 async fn newest(search: &mut SqliteConnection, question: &Question, older: Older) -> sqlx::Result<Found> {
     let wanted = |kind: Kind| question.kinds.is_empty() || question.kinds.contains(&kind);
     let mut found: Vec<(i64, i64)> = Vec::new();
@@ -532,7 +570,7 @@ async fn newest(search: &mut SqliteConnection, question: &Question, older: Older
         sql.push(" AND f.rowid < ").push_bind(older.message).push(format!(" ORDER BY f.rowid DESC LIMIT {}", PAGE + 1));
         found.extend(sql.build_query_as::<(i64, i64)>().fetch_all(&mut *search).await?);
     }
-    let others: Vec<Kind> = [Kind::Document, Kind::Card].into_iter().filter(|k| wanted(*k)).collect();
+    let others: Vec<Kind> = [Kind::Document, Kind::Card, Kind::Library].into_iter().filter(|k| wanted(*k)).collect();
     if !others.is_empty() {
         let mut sql = QueryBuilder::new("SELECT i.at, f.rowid");
         sql.push(JOINED).push_bind(question.words.wide.clone());
@@ -690,7 +728,7 @@ mod tests {
     fn a_page_place_survives_the_window() {
         let Older { message, other: (at, row) } = Older::default();
         for n in [message, at, row] {
-            assert!(n > FIRST_CARD && n as f64 as i64 == n && (n + 1) as f64 as i64 == n + 1, "{n}");
+            assert!(n > FIRST_LIBRARY && n as f64 as i64 == n && (n + 1) as f64 as i64 == n + 1, "{n}");
         }
     }
 

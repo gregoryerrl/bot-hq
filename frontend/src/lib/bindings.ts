@@ -2999,7 +2999,11 @@ export type FindAnswer =
 { kind: "found"; rows: number[]; total: number | null; older: FindOlder | null }
 export type FindField = "question" | "option" | "command" | "pick" | "urgent" | "refusal"
 export type FindHit = { source: FindSource; snippet: FindText }
-export type FindKind = "message" | "document" | "card"
+export type FindKind = "message" | "document" | "card" | 
+/**
+ * A file of the Context Library.
+ */
+"library"
 /**
  * A place that matched, in UTF-16 units of the text beside it.
  */
@@ -3023,13 +3027,19 @@ export type FindPlace = { kind: "message" } |
  * `decided_by` as the tray shows it; `decided_by_unknown` says why nobody
  * can tell.
  */
-{ kind: "card"; status: string; picked: string | null; decided_by: string | null; decided_by_unknown: string | null }
+{ kind: "card"; status: string; picked: string | null; decided_by: string | null; decided_by_unknown: string | null } | 
+/**
+ * A file of the Library of the source's project; its parts are counted as
+ * a document's.
+ */
+{ kind: "library"; path: string; part: number; parts: number; heading: string | null }
 /**
  * What the page asks. An empty list and a null leave that open.
  */
 export type FindQuestion = { typed: string; kinds: FindKind[]; who: FindWho[]; project: string | null; 
 /**
- * Open sessions only, or closed ones only.
+ * Open sessions only, or closed ones only: a file of the Library is in
+ * neither, nor in the session `session_id` names.
  */
 open: boolean | null; session_id: string | null; 
 /**
@@ -3038,13 +3048,18 @@ open: boolean | null; session_id: string | null;
 from: number | null; before: number | null; order: FindOrder }
 export type FindSection = { 
 /**
- * Which field of a card; null for a message or a document.
+ * Which field of a card; null for the other kinds.
  */
 field: FindField | null; body: FindText }
+export type FindSession = { id: string; title: string; open: boolean }
 /**
  * Where a hit stands: what both the list and the reader show above it.
  */
-export type FindSource = { row: number; session_id: string; session_title: string; session_open: boolean; project: string | null; at: number; who: FindWho; place: FindPlace }
+export type FindSource = { row: number; 
+/**
+ * Null for a file of the Library.
+ */
+session: FindSession | null; project: string | null; at: number; who: FindWho; place: FindPlace }
 export type FindState = 
 /**
  * The app has just started and has not opened the index yet.
