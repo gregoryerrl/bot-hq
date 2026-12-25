@@ -497,13 +497,18 @@ impl Storage {
         Ok(s)
     }
 
-    /// An in-memory database with nothing in it, on its one connection.
+    /// An in-memory database with nothing in it, on its one connection, which
+    /// it lives and dies with. The pool hands that connection out unasked: a
+    /// caller that went away while the pool waited for its answer would take
+    /// the connection with it, and the next caller would find a new, empty
+    /// database.
     async fn empty_memory() -> Result<Self> {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")?
             .create_if_missing(true)
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .test_before_acquire(false)
             .connect_with(opts)
             .await?;
         Ok(Self { pool, handoff_dir: None, gate_result_sync: Default::default() })

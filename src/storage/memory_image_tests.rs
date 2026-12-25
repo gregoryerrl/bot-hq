@@ -149,3 +149,19 @@ async fn copies_share_nothing() {
     assert_eq!(contents(&before.pool).await, untouched);
     assert_eq!(contents(&after.pool).await, untouched);
 }
+
+/// A caller that goes away while it is being handed the one connection does
+/// not take the database with it.
+#[tokio::test]
+async fn a_caller_that_goes_away_leaves_the_database_whole() {
+    let storage = Storage::memory().await.unwrap();
+    for gone in 0..100 {
+        // Only a connection at rest can be handed out at the first poll.
+        while storage.pool.num_idle() == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(futures::poll!(Box::pin(storage.pool.acquire())));
+        let tables = column(&storage.pool, "SELECT name FROM sqlite_master WHERE name = 'messages'").await;
+        assert_eq!(tables, ["messages"], "after {gone} callers that left it whole");
+    }
+}
