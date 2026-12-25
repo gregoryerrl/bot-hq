@@ -470,7 +470,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     },
                     "approve_after": {
                         "type": "string",
-                        "description": "Optional: what must happen first; the card shows \"Approve only after: …\". When it names a reviewer of the session, the reviewer reads the command before the card reaches the user. Nobody else gets a turn while the card waits."
+                        "description": "Optional: what must happen first; the card shows \"Approve only after: …\". A reviewer named here reads it first."
                     },
                     "urgent_reason": {
                         "type": "string",
