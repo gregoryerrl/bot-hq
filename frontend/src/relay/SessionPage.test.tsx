@@ -395,6 +395,31 @@ describe("Relay's session page", () => {
     expect(within(document.querySelector<HTMLElement>(".rl-sess")!).getAllByRole("button", { name: "Pause" })).toHaveLength(1);
   });
 
+  it("pauses and closes nothing for a mouse that has not moved, as at the station", async () => {
+    renderPage();
+    const head = within(document.querySelector<HTMLElement>(".rl-sess")!);
+    const pause = await head.findByRole("button", { name: "Pause" });
+    fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
+    fireEvent.click(pause, { detail: 1 });
+    expect(screen.getByText("Move the mouse first")).toBeInTheDocument();
+    expect(calls("cancel_session_turn")).toHaveLength(0);
+    // What stands beside them does not wait.
+    fireEvent.click(head.getByRole("button", { name: "Rename" }), { detail: 1 });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Session title" }), { key: "Escape" });
+    // Moved, they act; and the question waits again after the click that asked it.
+    fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 40 });
+    fireEvent.click(head.getByRole("button", { name: "Close…" }), { detail: 1 });
+    const close = within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Close it" });
+    await act(() => new Promise((r) => setTimeout(r)));
+    fireEvent.click(close, { detail: 1 });
+    expect(calls("close_session")).toHaveLength(0);
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 40 });
+    fireEvent.mouseMove(window, { clientX: 200, clientY: 90 });
+    fireEvent.click(close, { detail: 1 });
+    await waitFor(() => expect(calls("close_session")).toHaveLength(1));
+  });
+
   it("keeps an unsent message in its box when a card is answered while a turn runs", async () => {
     rows = [tray("c-1", "choice", "Which way?")];
     localStorage.setItem("bothq:draft:s-1", "half a thought");

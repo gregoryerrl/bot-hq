@@ -776,6 +776,9 @@
    it they took a line more. */
 .relay .rl-sesstitle h2 { flex: 1 1 320px; max-width: max-content; font-size: 20px; line-height: 1.2; letter-spacing: -0.7px; margin: 0; font-weight: 700; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
 .relay .rl-sesstools { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.relay .rl-sesstools .rl-unaimed .rl-solid:enabled { padding: 2px 8px; }
+/* A box of its own size: a click on a button that waits falls to it. */
+.relay .rl-sesscontrols { display: flex; align-items: center; gap: 8px; }
 .relay .rl-sesstools .rl-solid,
 .relay .rl-sesstools .rl-soft { padding: 3px 9px; font-size: 12px; box-shadow: none; }
 /* Who is in it, what it waits on and its findings: one line under the title. */

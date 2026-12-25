@@ -21,6 +21,7 @@ import { type Phase } from "../components/PhasePill";
 import { SessionPolicyPanel } from "../app/SessionPolicyPanel";
 import { PHASE_NAMES } from "../lib/phase";
 import type { SessionInfo } from "../lib/bindings";
+import { cn } from "../lib/cn";
 import type { DocPlace } from "../lib/docPlace";
 import { driverMoves } from "../lib/heldBy";
 import { authorLabel, participantLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
@@ -41,6 +42,7 @@ import { RecordPage } from "./RecordPage";
 import { ControlAsk, ControlButtons, useSessionControls } from "./SessionControls";
 import { SessionFindings } from "./SessionFindings";
 import { HOSTED_BASE, RELAY_BASE } from "./shellSetting";
+import { useAim } from "./useAim";
 import { useSessionProjects, useStanding } from "./useRelayData";
 import { When } from "./When";
 
@@ -222,6 +224,12 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
     activity === "paused",
     ...trayRows.filter((r) => r.status === "pending" || r.scheduled).map((r) => r.choice_id),
   ].join(" ");
+  // Pause acts at one click and "Close…" asks: both wait for the mouse as they
+  // do at the station, and again when something in the head moves them.
+  const aim = useAim(
+    [session.data?.title, project, renaming !== null, phaseAsked, headError, controls.line].join(" "),
+    { afterClick: true },
+  );
   const slugOf = (key: string) => (Object.hasOwn(slugs, key) ? slugs[key]! : key);
   const busySlugs = new Set(
     Object.entries(busy ?? {})
@@ -312,7 +320,12 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
           {project !== undefined && <span className="rl-achip">{project ?? "No project"}</span>}
           {closed && <span className="rl-achip">Closed</span>}
           <span className="rl-sesstools">
-            {!closed && <ControlButtons controls={controls} />}
+            {!closed && (
+              <span className={cn("rl-sesscontrols", aim.unaimed && "rl-unaimed")} onClickCapture={aim.onClickCapture}>
+                {aim.hint}
+                <ControlButtons controls={controls} />
+              </span>
+            )}
             {!closed && renaming === null && (
               <button type="button" className="rl-soft" onClick={() => setRenaming(session.data!.title)}>
                 Rename
@@ -355,7 +368,11 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
             {headError}
           </p>
         )}
-        {!closed && <ControlAsk controls={controls} noun="session" title={title} />}
+        {!closed && (controls.confirm || controls.error) && (
+          <div className={cn(aim.unaimed && "rl-unaimed")} onClickCapture={aim.onClickCapture}>
+            <ControlAsk controls={controls} noun="session" title={title} />
+          </div>
+        )}
         <div className="rl-sessnow">
           {closed ? (
             <span className="rl-achip">{phase ? `Phase: ${phase}` : "No phase recorded"}</span>
