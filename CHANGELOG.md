@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a Driver's earlier halts stay in its Chat.** What a Driver says when it stops went out of its Chat once the halt was over, although it is often its longest answer. Its Chat now keeps those words among its lines, as far back as it reads; of several halts in a row it shows the last and says how many came before. While a Driver is halted, its station counts the halt as its last message.
+
 **Relay: one count of what waits on you.** The Desk said "No session or task waits on you" while a Driver's station said "Yours 25", because only the station counted the documents for you. The Desk's headline, Agents and each station now count the same things and name them: cards to answer, halted sessions, tasks that ask, documents for you. "Nothing waits on you" is said only when the documents are read too. "Your move" on the Desk also finds a work item with a document for you; the item keeps its own mark.
 
 **Relay: a station's Standing stays short.** It listed every document for you before what is watched and parked. One line now says how many there are and leads to Docs.

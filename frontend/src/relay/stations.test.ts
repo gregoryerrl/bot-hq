@@ -4,7 +4,7 @@ import type { ActionItemView, AgentMessage, OpenSessionHalt, UserWordsView } fro
 import { PASS_NOTICE } from "../lib/chatRows";
 import type { Card } from "./cards";
 import type { Member, WorkItem } from "./model";
-import { chatRows, countsOf, docsOf, noDriver, stationItems, stationLine, stations, stationYours, uncovered, waitingAt, type DriverOf, type Station } from "./stations";
+import { chatRows, countsOf, docsOf, noDriver, stationItems, stationLine, stations, stationYours, uncovered, waitingAt, withHalt, type DriverOf, type Station } from "./stations";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessionHalt => ({
@@ -169,7 +169,11 @@ describe("counts and coverage", () => {
         { id: "da", title: "a", last_message: "hi", last_message_at: "2026-12-21T11:40:00Z" },
       ],
       projectOf: { dn: null, db: "b", da: "a" },
-      halts: [],
+      halts: [
+        { ...halt(null), session_id: "da" },
+        { ...halt(null), session_id: "db" },
+        { ...halt(null), session_id: "dn", declared_by: "bot-hq" },
+      ],
       needs: {},
       cards: [],
       docs: [],
@@ -180,7 +184,8 @@ describe("counts and coverage", () => {
     });
     expect(list.map((s) => s.sessionId)).toEqual(["da", "db", "dn"]);
     expect(list.map((s) => s.items.length)).toEqual([2, 1, 0]);
-    expect(list.map((s) => s.saidAt)).toEqual(["2026-12-21T11:40:00Z", null, null]);
+    // Its own halt counts as said, a message after it more; another's does not.
+    expect(list.map((s) => s.saidAt)).toEqual(["2026-12-21T11:40:00Z", "2026-12-21T11:00:00Z", null]);
     expect(uncovered(items, list.slice(1), {})).toEqual(["a"]);
     expect(uncovered(items, list, {})).toEqual([]);
     // While a station's project is unread it may cover anything: say nothing.
@@ -235,5 +240,54 @@ describe("chatRows", () => {
     const other = chatRows([word(40), word(60)], 2, [row(10), row(50)], 10, ["driver"]);
     expect(other.rows.map((r) => r.id)).toEqual([40, 50, 60]);
     expect(other.cut).toBe(true);
+  });
+
+  /** A call and its result as the pump stores them. */
+  const call = (id: number, tool: string, input: unknown, author = "driver") => ({
+    ...row(id, author),
+    kind: "tool_use",
+    content: JSON.stringify({ input, name: `mcp__bot-hq-signaling__${tool}`, tool_use_id: `t${id}` }),
+  });
+  const refused = (id: number, of: number) => ({
+    ...row(id),
+    kind: "tool_result",
+    content: JSON.stringify({ content: "refused", is_error: true, tool_use_id: `t${of}` }),
+  });
+
+  it("keeps a Driver's halts by their reasons, the last of a run, and no refused one", () => {
+    const messages = [
+      row(1),
+      call(2, "mark_awaiting_user", { reason: "waiting on CI", wake_after_secs: 600 }),
+      call(3, "session_doc_read", { slug: "plan" }),
+      // One harness stores the arguments as text.
+      call(4, "halt", '{"reason":"Still waiting."}'),
+      call(5, "halt", {}),
+      call(6, "halt", { reason: "a peer's" }, "eyes"),
+      row(7),
+      call(8, "mark_awaiting_user", { reason: "waiting on EYES" }),
+      refused(9, 8),
+    ];
+    const { rows } = chatRows([word(10)], 10, messages, 20, ["driver"]);
+    expect(rows.map((r) => [r.text, r.halt?.earlier])).toEqual([
+      ["driver 1", undefined],
+      ["Still waiting.", 1],
+      ["driver 7", undefined],
+      ["you 10", undefined],
+    ]);
+    // Said again after the user's answer: another run.
+    const more = chatRows([word(10)], 10, [...messages, call(11, "halt", { reason: "Done." })], 20, ["driver"]);
+    expect(more.rows[more.rows.length - 1]).toMatchObject({ text: "Done.", halt: { earlier: 0 } });
+  });
+
+  it("puts the halt that stands in the chat once", () => {
+    const rows = chatRows([], 10, [row(1), call(2, "halt", { reason: " Which one? " }), row(3)], 10, ["driver"]).rows;
+    const halt = { declared_by: "driver", reason: "Which one?", declared_at: rows[1].at };
+    expect(withHalt(rows, null)).toEqual({ rows, standing: null });
+    expect(withHalt(rows, halt)).toEqual({ rows, standing: rows[1] });
+    // Another's is among them at its time: last here.
+    const limit = { declared_by: "bot-hq", reason: "Provider limit reached.", declared_at: "2027-01-01T00:00:00Z" };
+    const placed = withHalt(rows, limit);
+    expect(placed.rows.map((r) => r.text)).toEqual(["driver 1", "Which one?", "driver 3", "Provider limit reached."]);
+    expect(placed.standing).toBe(placed.rows[3]);
   });
 });

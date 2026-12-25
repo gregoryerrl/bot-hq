@@ -16,7 +16,7 @@ import type {
   SessionInfo,
   UserWordsView,
 } from "../lib/bindings";
-import { isPassNotice } from "../lib/chatRows";
+import { chatRows as toolRows, isPassNotice } from "../lib/chatRows";
 import { haltStanding, haltWords, openCards, waitingCount, type DocsCount, type Waiting } from "../lib/standing";
 import { formatShort, parseUtcMs } from "../lib/time";
 import type { Card } from "./cards";
@@ -39,7 +39,8 @@ export interface Station {
   state: StationState;
   /** One line: the Pause, the halt as declared, or the latest line. */
   line: string;
-  /** When its latest message was posted. */
+  /** When it last said something: its latest message, or the halt its Driver
+   *  declared after it, while that stands (a released one is no session read). */
   saidAt: string | null;
   /** The halt the backend records for it, if any. */
   halt: OpenSessionHalt | null;
@@ -84,6 +85,10 @@ export function stationLine(
 /** A station's line: its open cards first, then what else it says. */
 const withCards = (open: number, ...parts: (string | null)[]) =>
   [open > 0 ? `${open} open card${open === 1 ? "" : "s"}` : null, ...parts].filter(Boolean).join(" · ");
+
+/** The later of two times, either of which may be missing. */
+const lastSaid = (message: string | null, halted: string | null): string | null =>
+  message && halted ? (parseUtcMs(halted) > parseUtcMs(message) ? halted : message) : (message ?? halted);
 
 /** The open Driver session that last instructed each open session, by session id
  *  (`list_session_drivers`); a session no open Driver instructed is not in it. */
@@ -206,7 +211,7 @@ export function stations(input: {
           project,
           slugs: c.slugs,
           ...stationLine(halt, paused(c.session_id), s.last_message, now, yours.cards.length),
-          saidAt: s.last_message_at,
+          saidAt: lastSaid(s.last_message_at, halt && c.slugs.includes(halt.declared_by) ? halt.declared_at : null),
           halt,
           haltWords: haltWords(needs[c.session_id], true, now),
           items,
@@ -289,15 +294,49 @@ export interface ChatRow {
   /** `null` for the user; the Driver participant's slug otherwise. */
   slug: string | null;
   text: string;
+  /** The reason of a halt, a Driver's closing words: how many halts it
+   *  declared right before this one, with nothing said in between. */
+  halt?: { earlier: number };
+}
+
+/** The tools that declare a session's halt. */
+const HALT_TOOLS = new Set(["mark_awaiting_user", "halt"]);
+
+/** The halts a Driver declared, from its own calls: the words stand nowhere
+ *  else once a halt is released (the backend keeps the one that stands). A
+ *  refused call halted nothing, and one without a reason says nothing. */
+function haltRows(messages: AgentMessage[], slugs: string[]): ChatRow[] {
+  return toolRows(messages)
+    .flatMap((r) => (r.kind === "burst" && slugs.includes(r.author) ? r.calls : []))
+    .flatMap(({ tool, input, use, failed }) => {
+      if (!use || failed || !HALT_TOOLS.has(tool)) return [];
+      const text = haltReason(input);
+      return text ? [{ id: use.id, at: use.created_at, slug: use.author, text, halt: { earlier: 0 } }] : [];
+    });
+}
+
+/** The reason in a halt call's arguments, which one harness stores as text. */
+function haltReason(input: unknown): string {
+  let args = input;
+  if (typeof input === "string") {
+    try {
+      args = JSON.parse(input);
+    } catch {
+      return "";
+    }
+  }
+  const reason = (args as { reason?: unknown } | null)?.reason;
+  return typeof reason === "string" ? reason.trim() : "";
 }
 
 /**
  * The radio's chat: the user's words FROM the backend's record of them (a
  * `user`-origin channel row is not always the user — host notices, plugin
  * sends and a gate's output post as `user` too, and a gate answer's row can
- * carry the command's output under the words), and the Driver participants'
- * prose rows but for a pass, which says nothing. Everything else is the whole
- * session's, one link away.
+ * carry the command's output under the words), the Driver participants'
+ * prose rows but for a pass, which says nothing, and the reasons of their
+ * halts, the last of a run that has nothing between them. Everything else is
+ * the whole session's, one link away.
  *
  * Both reads are newest-first windows; where one was cut, rows older than
  * its oldest are dropped from the other too, so a gap in one is never shown
@@ -322,16 +361,41 @@ export function chatRows(
     ...messages
       .filter((m) => m.kind === "text" && slugs.includes(m.author) && !isPassNotice(m))
       .map((m) => ({ id: m.id, at: m.created_at, slug: m.author, text: m.content })),
+    ...haltRows(messages, slugs),
   ]
     .filter((r) => r.id >= from)
     .sort((a, b) => a.id - b.id);
-  return { rows, cut: wordsCut || messagesCut };
+  return { rows: foldHalts(rows), cut: wordsCut || messagesCut };
 }
 
-/** Where in the chat a halt was declared: how many of its rows came before.
- *  A Driver's closing words are its halt's reason, which is no channel row. */
-export function haltPlace(rows: ChatRow[], halt: Pick<OpenSessionHalt, "declared_at">): number {
+/** Of halts with nothing said between them, the last, with their number. */
+function foldHalts(rows: ChatRow[]): ChatRow[] {
+  const out: ChatRow[] = [];
+  for (const r of rows) {
+    const before = out[out.length - 1];
+    if (r.halt && before?.halt) out[out.length - 1] = { ...r, halt: { earlier: before.halt.earlier + 1 } };
+    else out.push(r);
+  }
+  return out;
+}
+
+/**
+ * The chat with the halt that stands in it, and which row that is. A halt the
+ * Driver declared is among the rows already, the last of them with its words;
+ * another's (a provider limit's, a peer's), or one whose call is not read yet,
+ * is put where it was declared.
+ */
+export function withHalt(
+  rows: ChatRow[],
+  halt: Pick<OpenSessionHalt, "declared_at" | "declared_by" | "reason"> | null,
+): { rows: ChatRow[]; standing: ChatRow | null } {
+  if (!halt) return { rows, standing: null };
+  const last = [...rows].reverse().find((r) => r.halt);
+  if (last && last.slug === halt.declared_by && last.text === halt.reason.trim()) return { rows, standing: last };
   const at = parseUtcMs(halt.declared_at);
   const later = rows.findIndex((r) => parseUtcMs(r.at) > at);
-  return later < 0 ? rows.length : later;
+  const place = later < 0 ? rows.length : later;
+  // Its number is no channel row's: none is below 1.
+  const standing: ChatRow = { id: 0, at: halt.declared_at, slug: halt.declared_by, text: halt.reason, halt: { earlier: 0 } };
+  return { rows: [...rows.slice(0, place), standing, ...rows.slice(place)], standing };
 }

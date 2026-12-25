@@ -927,7 +927,7 @@ instructed, and what stands under none has a last entry, "No Driver"; its Pause 
 recorded — a Driver whose ring stopped by itself, on consensus, a full lap of
 passes or the round cap, reads "at rest" and counts only for its cards
 (`OpenSessionHalt.at_rest`); a chat of the user's recorded words, `get_session_user_words`, and
-the Driver's prose, sending with `broadcast_message`; a worker's halt that is
+the Driver's prose with the reasons of its halts, sending with `broadcast_message`; a worker's halt that is
 the user's is answered under its row with the same box; while a turn runs the
 words, or a question's answer, are staged with `stage_user_response` instead,
 added to what the slot holds (one message, one answer a card; a change names

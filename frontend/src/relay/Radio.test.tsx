@@ -74,6 +74,12 @@ let pending: unknown[];
 let slot: unknown;
 let tasks: unknown[] = [];
 let docs: unknown[] = [];
+/** A halt as the Driver's own call of it is stored. */
+const haltCall = (id: number, reason: string, { at }: { at: string }) => ({
+  ...msg(id, "driver", "tool_use", JSON.stringify({ input: { reason }, name: "mcp__bot-hq-signaling__mark_awaiting_user", tool_use_id: `t${id}` })),
+  created_at: at,
+});
+
 /** The FOR YOU documents, as the backend holds them. */
 const forYouDoc = (id: number, session_id: string, slug: string) => ({
   id,
@@ -580,7 +586,17 @@ describe("the Driver radio", () => {
     messages = [{ ...msg(9, "driver", "text", "Reading the plan."), created_at: "2026-12-21T09:55:00Z" }];
     halts = [{ session_id: "s-drv", declared_by: "driver", reason: "Two ways: **A** or B. Which?", declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: false, driver: null }];
     renderRelay();
+    // Its call is not read yet: the halt stands where it was declared.
     expect(await radio().findByText(/halted — your move ·/)).toBeInTheDocument();
+    expect(said()).toEqual(["Reading the plan.", "Two ways: A or B. Which?"]);
+    // Read, it is the same halt, once.
+    messages = [
+      ...messages,
+      haltCall(10, "Not this one yet.", { at: "2026-12-21T09:59:00Z" }),
+      haltCall(11, "Two ways: **A** or B. Which?", { at: "2026-12-21T10:00:00Z" }),
+    ];
+    act(() => fire("agent:messages:batch", [{ session_id: "s-drv" }]));
+    expect(await radio().findByText(/· and 1 earlier halt$/)).toHaveTextContent(/halted — your move ·/);
     expect(said()).toEqual(["Reading the plan.", "Two ways: A or B. Which?"]);
     // The user answers: the halt ends, and what was answered stays readable.
     halts = [];
