@@ -2628,8 +2628,8 @@ hold a reviewer more strictly belonged to the native loop and went with it (D9).
   stored on the gate (0088), and approval refuses the edit if the live body
   changed in between, the same shape as the body-file hash check (0084).
   Since feedback #260 an edit parks on an earlier read only while the live
-  text is the one a delivered diff of the same edit was made against
-  (`Storage::edit_diff_delivered`). Otherwise, also when the live text cannot
+  text is the one a diff of the same edit was made against that the reviewer
+  read (`Storage::edit_diff_rows`). Otherwise, also when the live text cannot
   be read, it is queued for the reviewer again. Every parked edit stores the
   live hash where it could be read, so approval re-checks a re-issue too.
 
@@ -2881,7 +2881,9 @@ the card: `promote_queued_row` appends `✅ Review completed by <reviewer> at
 request that reaches them without a read says `⚠ Review SKIPPED — <why>` (no
 other reviewer, a user-approved reviewer-down override, a roster change).
 Since feedback #256 a publish says it too, and one that parks because the
-reviewer had already received its exact body says `No new read: …`; a gate
+reviewer had already read its exact body says so with the time of that read; a
+`merge`, `close`, `ready` or the like that parks because the reviewer had a turn
+since the last change says that the command itself was not shown to them. A gate
 with no read of its own names the newest read an identical earlier gate of the
 session had, and whether what it publishes changed since
 (`Storage::earlier_read`: on both cards and in `choice`; its own state stays
@@ -2908,12 +2910,51 @@ unchanged re-issue — forced or a listed read — is refused with the finding a
 gate ids, so no new row can later promote as "nothing blocking"; a rebuttal or
 fix reopens it to a fresh read. And every queue notice is rendered BEFORE its
 row exists and refused when `body_delivered_whole` says the wire would cut it
-(`WIRE_BODY_CLAMP_BYTES`, test `0929fd7e`): settlement only knows the cursor
-passed the row, so a cut script tail or body — and the reviewer's instructions
+(`WIRE_BODY_CLAMP_BYTES`, test `0929fd7e`): settlement only knows that a turn
+read the row, so a cut script tail or body — and the reviewer's instructions
 after it — would otherwise promote as reviewed; a revision the wire would cut is
 not re-posted and the channel says so. The parser boundary stands: bot-hq still
 does not read script text, and a forced approval from a roster with no other
 reviewer parks unread, labelled.
+
+**What counts as a read** (`src/signaling/bridge/review_reads.rs`; #157, #154).
+A participant's cursor moves at the deal, before its model has seen a word, so
+it does not say that anybody read a row. The ring notes which rows each turn
+received (`note_rows_dealt`, in `deliver_backlog`), the pump reports how each
+turn ended (`reviewer_turn_ended`), and a row was read when a turn that received
+it ended by itself and was not a pass. A `peer_ack` is a read; so is a turn that
+called `pass_turn` and wrote more than a pass may, because there the text wins
+(`core::sequencer::turn_ending`). Settlement, "the reviewer already read this
+exact body" and the check for a merge or close all ask this record. A gate whose
+body was dealt and not read is shown again, its notice under a new code, and the
+reviewer summoned; after two passes, or three turns that were cut off or failed,
+it stays queued, a row names the ways on, and the identical command (or
+`close_session`) shows it again. The record is in memory: after a relaunch, and
+after a roster change, nothing is known to be read and a waiting gate is shown
+once more. A turn whose ending never comes is found by the background tick
+(`show_idle_reviews_again`) at its second sight of an idle reviewer.
+
+**A queued gate needs no halt** (#156, #179). The summons of the reviewer waits
+under any halt, temporary ones too, and is dealt as soon as the asker's turn
+ends without one; the replies, the tool descriptions and the general rules say
+so.
+
+**A body is shown exactly** (`src/storage/exact_text.rs`; #247, #212, #176). What
+a gate publishes, and a command of several lines, stand in a block in the queued
+notice: a head with a random code, the line count, bytes and sha256, then the
+text, then an end line with the same code. The row's envelope holds that code,
+so the wire form finds the blocks, numbers their lines and puts no `> ` in them;
+outside a block the quoting is as before. Where a secret was masked the head
+says so and names only the hash of the text as shown: no digest of unmasked text
+reaches an agent. The card repeats that hash, and says when the file changed
+after the read; approval checks the real bytes as before (0084).
+
+**Where a body file is** (#213, #220). A relative path behind a leading
+`cd <absolute path> &&` is read in that folder, a script behind it is pinned
+there (`outward_body::leading_folder`; a folder with `..` is not followed).
+Behind any other `cd` a relative body file is refused with the way out, for
+bot-hq would read a file of the same name in another folder. `source`, a
+function, an alias and `env -C` are not seen.
 
 ---
 
@@ -2963,8 +3004,8 @@ reviewer in the session the card is QUEUED first** (feedback #73 (2), the
 user's pick): `queue_close_card` inserts a kind-`close` row with status
 `queued` (`Storage::insert_queued_close`, no command), posts the recap — card
 and detail — as the body row the reviewer must read, and summons the reviewer;
-the same `settle_queued_outward` that settles a queued publish parks it for the
-user once the reviewer's turn ends with the recap read (the promotion carries
+the same `reviewer_turn_ended` that settles a queued publish parks it for the
+user once a turn of the reviewer's has read the recap (the promotion carries
 the close card's approval context), or withdraws it when a blocking finding
 names the gate, and the session keeps working. An advisory naming a close is a
 note, not a #69 revise hold (`revises_queued_gate` skips kind `close`; no hold
