@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use anyhow::Result;
+use bot_hq::cli_args::First;
 use bot_hq::core::AppState as CoreAppState;
 use bot_hq::paths::{LockGuard, Paths};
 use bot_hq::plugins::Heartbeat;
@@ -35,8 +36,30 @@ fn main() -> Result<()> {
     #[cfg(unix)]
     bot_hq::restart::admission::mark_process_start();
     let args: Vec<String> = std::env::args().collect();
+    // Before anything is read or started: a bare word that is no command opens
+    // no window on the live data folder (feedback #196).
+    let first = bot_hq::cli_args::first(&args);
+    #[cfg(windows)]
+    if matches!(&first, First::Version | First::Help | First::Unknown(_)) || matches!(&first, First::Command(c) if c.prints) {
+        attach_parent_console_if_bare();
+    }
+    match first {
+        First::Window | First::Command(_) => {}
+        First::Version => {
+            println!("bot-hq {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        First::Help => {
+            print!("{}", bot_hq::cli_args::usage());
+            return Ok(());
+        }
+        First::Unknown(word) => {
+            eprint!("bot-hq: unknown command: {word}\n\n{}", bot_hq::cli_args::usage());
+            std::process::exit(2);
+        }
+    }
     #[cfg(unix)]
-    if !matches!(args.get(1).map(String::as_str), Some("build-info" | "policy-check" | "install-hooks" | "export-bindings" | "native-hook" | "restart-watch")) {
+    if !matches!(&first, First::Command(c) if c.short_lived) {
         bot_hq::restart::remember_launch_environment();
     }
     // Default RUST_BACKTRACE=full so a Rust panic anywhere prints a full
@@ -63,12 +86,6 @@ fn main() -> Result<()> {
     // CLI subcommand dispatch — runs BEFORE GUI init so git hooks don't
     // pay the GUI startup cost. Hooks invoke us hundreds of milliseconds
     // per commit; the GUI takes seconds.
-    #[cfg(windows)]
-    if args.len() >= 2
-        && matches!(args[1].as_str(), "policy-check" | "install-hooks" | "export-bindings" | "build-info" | "restart-supervisor" | "restart-watch" | "restart-recover")
-    {
-        attach_parent_console_if_bare();
-    }
     if matches!(args.get(1).map(String::as_str),Some("restart-supervisor" | "restart-watch" | "restart-recover")) {
         #[cfg(unix)]
         {

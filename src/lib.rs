@@ -4,6 +4,7 @@
 pub mod agents;
 pub mod appimage_env;
 pub mod claude_config;
+pub mod cli_args;
 pub mod core;
 pub mod meeting;
 pub mod native;

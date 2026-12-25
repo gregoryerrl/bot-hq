@@ -66,6 +66,7 @@ try {
     $env:CARGO_ENCODED_RUSTFLAGS = $null
     $env:CARGO_TARGET_DIR = $null
     cargo test `
+        --test cli_args_test `
         --test codebase_map_test `
         --test codex_live_test `
         --test native_border_test `
