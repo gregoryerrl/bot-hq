@@ -755,4 +755,27 @@ mod tests {
         assert!(!reads.idle_twice("g", 2), "another body row starts over");
         assert!(reads.idle_twice("g", 2));
     }
+
+    /// The card's line of the command, as the card's own function writes it:
+    /// the tray masks what it stores as well, so a parked card alone would not
+    /// show that this masks, nor that it masks before it cuts.
+    #[tokio::test]
+    async fn the_card_about_an_unread_gate_masks_an_assigned_secret() {
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
+        let storage = Storage::memory().await.unwrap();
+        storage.create_session("s1", "t", None).await.unwrap();
+        let before_value = CANARY_ASSIGNMENT.len() - CANARY_VALUE.len();
+        let padded = "x".repeat(CARD_COMMAND_BYTES - "printf  ".len() - before_value - 4);
+        for (gate, command) in [("whole", format!("printf {CANARY_ASSIGNMENT} done")), ("cut", format!("printf {padded} {CANARY_ASSIGNMENT}"))] {
+            storage.insert_queued_gate("s1", gate, "hands", "Run gated command?", &command).await.unwrap();
+            let row = storage.get_tray_entry(gate).await.unwrap().unwrap();
+            assert_eq!(row.command_text.as_deref(), Some(command.as_str()), "the row keeps the command as written");
+            let (question, _) = unread_card(&row, "eyes", true);
+            assert!(!question.contains(&CANARY_VALUE[..4]), "{question}");
+            match gate {
+                "whole" => assert!(question.ends_with(&format!("hands asked to run: printf {CANARY_REDACTED} done")), "{question}"),
+                _ => assert!(question.ends_with("CANARY_DB_PASSWORD=[red …"), "cut inside the mask: {question}"),
+            }
+        }
+    }
 }
