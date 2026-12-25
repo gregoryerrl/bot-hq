@@ -67,6 +67,7 @@ function watchState(w: WatchView): string {
   const parts = [];
   if (w.condition) {
     parts.push(w.ended ? (ENDED_WORDS[w.ended] ?? `Ended: ${w.ended}`) : "Still waiting");
+    if (!w.ended && w.blind_since) parts.push(`could not read anything since ${formatShort(w.blind_since)}`);
     if (!w.ended && w.deadline) parts.push(`gives up ${formatShort(w.deadline)}`);
   } else {
     parts.push(
@@ -152,6 +153,7 @@ function Stored({ watch: w, titleOf }: { watch: WatchView; titleOf: (id: string)
             )}
             {w.ended && ` · ended: ${w.ended}`}
             {w.probe_errors > 0 && ` · ${count(w.probe_errors, "probe error")} in a row`}
+            {w.blind_error && ` · last error: ${w.blind_error}`}
           </p>
         </>
       ) : (

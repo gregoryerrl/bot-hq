@@ -57,7 +57,9 @@ pub const MAX_EVERY_SECS: u64 = 3600;
 pub const DEFAULT_EVERY_SECS: u64 = 60;
 /// How far ahead a deadline may be.
 pub const MAX_DEADLINE_HOURS: i64 = 48;
-/// Consecutive probe errors that end a watch `failed`.
+/// Consecutive probe errors that end a watch `failed` — of the kind that does
+/// not pass by itself. One that can ([`can_heal`]) never ends a watch before its
+/// deadline (feedback #269: an outage of a few minutes ended two CI watches).
 pub const PROBE_ERRORS_TO_FAIL: i64 = 3;
 /// How much of an ending's detail is journaled.
 const DETAIL_BYTES: usize = 1000;
@@ -67,6 +69,9 @@ const START_RETRY: Duration = Duration::from_secs(60);
 const START_GIVE_UP_MINUTES: i64 = 30;
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// When to look again after the first, the second and every later error in a
+/// row that can heal; never sooner than the watch's own interval.
+const BLIND_PACE_SECS: [i64; 3] = [60, 120, 300];
 /// GitHub's reasons for an ending are read side by side within this.
 const REASON_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -169,9 +174,22 @@ pub struct Baseline {
     /// A `ci_run`'s newest look that ended nothing: what an expiry says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<LastLook>,
+    /// Set from the first probe error to the next answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blind: Option<Blind>,
     /// The exact reads, as the audit records them.
     #[serde(default)]
     pub commands: Vec<String>,
+}
+
+/// A watch whose probes fail: since when, with what, and how many errors in a
+/// row could heal (0 after one that cannot).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Blind {
+    pub since: String,
+    pub error: String,
+    #[serde(default)]
+    pub healing: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -212,6 +230,71 @@ fn annotations_path(repo: &str, job_id: &str) -> String {
     format!("repos/{repo}/check-runs/{job_id}/annotations")
 }
 
+/// GitHub could not be asked: the network, its servers or its rate limit. The
+/// same read may succeed later.
+#[derive(Debug)]
+struct Unreachable(String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+/// `gh` ended with an error: its first line, as the kind it is.
+fn gh_failure(what: &str, stderr: &str) -> anyhow::Error {
+    let line = first_line(stderr);
+    let said = format!("{what} failed: {line}");
+    if says_unreachable(&line) {
+        Unreachable(said).into()
+    } else {
+        anyhow::anyhow!(said)
+    }
+}
+
+/// Whether a line of `gh` says that GitHub was out of reach. A line it does not
+/// know is no: such a watch ends after three, aloud, instead of staying silent
+/// until its deadline.
+fn says_unreachable(line: &str) -> bool {
+    const SAYS: [&str; 21] = [
+        "error connecting to",
+        "no such host",
+        "server misbehaving",
+        "temporary failure in name resolution",
+        "connection refused",
+        "connection reset",
+        "connection timed out",
+        "operation timed out",
+        "no connection could be made",
+        "a connection attempt failed",
+        "network is unreachable",
+        "network is down",
+        "no route to host",
+        "i/o timeout",
+        "tls handshake timeout",
+        "timeout awaiting response",
+        "context deadline exceeded",
+        "client.timeout exceeded",
+        "unexpected eof",
+        "rate limit",
+        "http 429",
+    ];
+    let line = line.to_lowercase();
+    let server_error = line.split("http 5").skip(1).any(|rest| {
+        let mut after = rest.chars();
+        let digits = after.by_ref().take(2).filter(char::is_ascii_digit).count() == 2;
+        digits && !after.next().is_some_and(|c| c.is_ascii_digit())
+    });
+    server_error || line.ends_with(": eof") || SAYS.iter().any(|s| line.contains(s))
+}
+
+/// Whether the read that ended with `e` may succeed later by itself.
+fn can_heal(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Unreachable>().is_some() || e.downcast_ref::<crate::meeting::external::TimedOut>().is_some()
+}
+
 fn first_line(text: &str) -> String {
     text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
 }
@@ -238,7 +321,9 @@ impl ConditionProbe for HostProbe {
             if out.code != Some(0) && control_ci::knows_no_attempt(&out.stderr) {
                 out = view(control_ci::OLD_FIELDS).await.context("gh run view")?;
             }
-            anyhow::ensure!(out.code == Some(0), "gh run view failed: {}", first_line(&out.stderr));
+            if out.code != Some(0) {
+                return Err(gh_failure("gh run view", &out.stderr));
+            }
             CiRun::parse(&serde_json::from_slice(&out.stdout).context("gh run view answered no JSON")?)
         })
     }
@@ -337,7 +422,8 @@ enum Verdict {
     /// It can no longer be met.
     Failed(String),
     Expired,
-    ProbeError(String),
+    /// Nothing could be read. `heals`: the same read may succeed later.
+    ProbeError { line: String, heals: bool },
 }
 
 /// What a probe that answered in time saw.
@@ -591,27 +677,47 @@ impl SignalingBridge {
             Verdict::Met(detail) => self.end_condition(storage, &watch, &actor, &base, "met", &detail).await,
             Verdict::Failed(detail) => self.end_condition(storage, &watch, &actor, &base, "failed", &detail).await,
             Verdict::Expired => {
-                let detail = match &base.last {
+                let mut detail = match &base.last {
                     Some(last) => format!("the deadline {} passed without the condition; at the check of {}: {}", stamp(deadline), last.at, last.saw),
                     None => format!("the deadline {} passed without the condition (last look {})", stamp(deadline), stamp(now)),
                 };
+                if let Some(blind) = &base.blind {
+                    detail.push_str(&format!("; nothing could be read since {}, so whether it came is not known; the last error: {}", blind.since, blind.error));
+                }
                 self.end_condition(storage, &watch, &actor, &base, "expired", &detail).await
             }
             Verdict::NotMet(saw) => {
-                let seen = saw.map(|saw| Baseline { last: Some(LastLook { at: stamp(now), saw: cut(&saw) }), ..base });
+                // Written when there is something to keep, or a blind time that is over.
+                let was_blind = base.blind.is_some();
+                let seen = match saw {
+                    Some(saw) => Some(Baseline { last: Some(LastLook { at: stamp(now), saw: cut(&saw) }), blind: None, ..base }),
+                    None => was_blind.then_some(Baseline { blind: None, ..base }),
+                };
                 let seen = seen.and_then(|base| serde_json::to_string(&base).ok());
                 if let Err(e) = storage.reschedule_condition_watch(watch.id, &stamp(next), 0, seen.as_deref()).await {
                     tracing::warn!(?e, watch = watch.id, "could not reschedule a condition watch");
                 }
             }
-            Verdict::ProbeError(line) => {
-                let errors = watch.probe_errors + 1;
+            Verdict::ProbeError { line, heals } => {
+                // Each kind counts its own errors in a row; the time since the
+                // last answer runs over both.
+                let errors = if heals { 0 } else { watch.probe_errors + 1 };
+                let healing = if heals { base.blind.as_ref().map_or(0, |b| b.healing) + 1 } else { 0 };
+                let since = base.blind.as_ref().map_or_else(|| stamp(now), |b| b.since.clone());
+                let next = match usize::try_from(healing) {
+                    Ok(n) if n > 0 => {
+                        let pace = chrono::Duration::seconds(BLIND_PACE_SECS[(n - 1).min(BLIND_PACE_SECS.len() - 1)]);
+                        (now + pace.max(every)).min(deadline)
+                    }
+                    _ => next,
+                };
                 if errors >= PROBE_ERRORS_TO_FAIL {
                     let detail = format!("{errors} consecutive probe errors; last: {line}");
                     self.end_condition(storage, &watch, &actor, &base, "failed", &detail).await;
                 } else {
                     tracing::info!(watch = watch.id, errors, %line, "a condition probe failed; retried at the next check");
-                    if let Err(e) = storage.reschedule_condition_watch(watch.id, &stamp(next), errors, None).await {
+                    let kept = serde_json::to_string(&Baseline { blind: Some(Blind { since, error: cut(&line), healing }), ..base }).ok();
+                    if let Err(e) = storage.reschedule_condition_watch(watch.id, &stamp(next), errors, kept.as_deref()).await {
                         tracing::warn!(?e, watch = watch.id, "could not reschedule a condition watch");
                     }
                 }
@@ -627,7 +733,7 @@ impl SignalingBridge {
             return match parse_instant("at", at) {
                 Ok(at) if now >= at => Verdict::Met(format!("the time {} came (seen {})", stamp(at), stamp(now))),
                 Ok(_) => Verdict::NotMet(None),
-                Err(e) => Verdict::ProbeError(first_line(&format!("{e:#}"))),
+                Err(e) => Verdict::ProbeError { line: first_line(&format!("{e:#}")), heals: false },
             };
         }
         if now > deadline {
@@ -689,7 +795,7 @@ impl SignalingBridge {
             Ok(Seen::Nothing) => Verdict::NotMet(None),
             Ok(Seen::Not(saw)) => Verdict::NotMet(Some(saw)),
             Ok(Seen::Run(run)) => self.judge_run(condition, base, &run).await,
-            Err(e) => Verdict::ProbeError(first_line(&format!("{e:#}"))),
+            Err(e) => Verdict::ProbeError { heals: can_heal(&e), line: first_line(&format!("{e:#}")) },
         }
     }
 
@@ -916,6 +1022,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct FakeProbe {
         pub(crate) errors: StdMutex<VecDeque<String>>,
+        /// While set, every read fails with it, as one that can heal.
+        pub(crate) away: StdMutex<Option<String>>,
         pub(crate) ci: StdMutex<Option<CiRun>>,
         /// GitHub's reason per job id; one that is not here cannot be read.
         pub(crate) reasons: StdMutex<HashMap<u64, String>>,
@@ -935,6 +1043,9 @@ pub(crate) mod tests {
             let during = self.during.lock().unwrap().clone();
             if let Some(during) = during {
                 during().await;
+            }
+            if let Some(why) = self.away.lock().unwrap().clone() {
+                return Err(Unreachable(why).into());
             }
             match self.errors.lock().unwrap().pop_front() {
                 Some(e) => Err(anyhow::anyhow!(e)),
@@ -1490,6 +1601,152 @@ pub(crate) mod tests {
         shift(&r, 60);
         r.bridge.run_condition_pass().await;
         assert_eq!(endings(&r).await.into_iter().find(|e| e.session_id == "condition:streak").map(|e| e.kind).as_deref(), Some("condition_expired"));
+    }
+
+    /// How long until the host looks at a watch again, in seconds.
+    async fn next_look(r: &Rig, request_id: &str) -> i64 {
+        let next = watch(r, request_id).await.unwrap().next_check_at.unwrap();
+        let next = chrono::DateTime::parse_from_rfc3339(&next).unwrap().with_timezone(&chrono::Utc);
+        // The stamp was cut to the millisecond a moment ago.
+        (next - r.bridge.condition_now()).num_milliseconds().saturating_add(900) / 1000
+    }
+
+    async fn blind(r: &Rig, request_id: &str) -> Option<Blind> {
+        let base = watch(r, request_id).await.unwrap().condition_base.unwrap();
+        serde_json::from_value::<Baseline>(base).unwrap().blind
+    }
+
+    /// Feedback #269: an outage does not end a watch. It looks less often
+    /// meanwhile, says since when it reads nothing, and is met by the first
+    /// answer that shows the condition; after an answer that does not, it is
+    /// back at its own pace.
+    #[tokio::test]
+    async fn a_watch_outlives_an_outage_and_is_met_after_it() {
+        let r = rig().await;
+        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+        register(&r, "ref", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &ahead(&r, 6 * 3600), Some(30), true).await.unwrap();
+        *r.probe.away.lock().unwrap() = Some("gh run view failed: error connecting to api.github.com".into());
+        let mut since = None;
+        for (n, pace) in [60, 120, 300, 300, 300, 300, 300, 300, 300, 300].into_iter().enumerate() {
+            r.bridge.run_condition_pass().await;
+            let w = watch(&r, "ref").await.unwrap();
+            assert_eq!((w.ended.as_deref(), w.probe_errors), (None, 0), "error {}", n + 1);
+            assert_eq!(next_look(&r, "ref").await, pace, "after error {}", n + 1);
+            let now = blind(&r, "ref").await.unwrap();
+            assert_eq!((now.error.as_str(), now.healing), ("gh run view failed: error connecting to api.github.com", n as i64 + 1));
+            assert_eq!(since.get_or_insert_with(|| now.since.clone()), &now.since, "since the first of them");
+            shift(&r, pace + 1);
+        }
+        // An answer that ends nothing: its own pace again, and no longer blind.
+        *r.probe.away.lock().unwrap() = None;
+        r.bridge.run_condition_pass().await;
+        assert_eq!((next_look(&r, "ref").await, blind(&r, "ref").await), (30, None));
+        // Another outage starts at the first step; the condition came meanwhile.
+        *r.probe.away.lock().unwrap() = Some("no network".into());
+        shift(&r, 31);
+        r.bridge.run_condition_pass().await;
+        assert_eq!(next_look(&r, "ref").await, 60);
+        *r.probe.away.lock().unwrap() = None;
+        r.probe.revs.lock().unwrap().insert("main".into(), "bbb".into());
+        shift(&r, 61);
+        r.bridge.run_condition_pass().await;
+        assert_eq!(endings(&r).await.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["condition_met"]);
+    }
+
+    /// The deadline ends a blind watch, once, and its event says that nothing
+    /// is known. The watch's own interval is kept when it is the longer one.
+    #[tokio::test]
+    async fn an_outage_until_the_deadline_expires_a_watch_and_says_it_was_blind() {
+        let r = rig().await;
+        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+        register(&r, "ref", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &ahead(&r, 1500), Some(600), true).await.unwrap();
+        *r.probe.away.lock().unwrap() = Some("gh run view failed: HTTP 503: down".into());
+        r.bridge.run_condition_pass().await;
+        assert_eq!(next_look(&r, "ref").await, 600);
+        let since = blind(&r, "ref").await.unwrap().since;
+        for _ in 0..4 {
+            shift(&r, 601);
+            r.bridge.run_condition_pass().await;
+        }
+        let ended = endings(&r).await;
+        assert_eq!(ended.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["condition_expired"]);
+        let detail = ended[0].detail.as_deref().unwrap();
+        assert!(detail.ends_with(&format!("; nothing could be read since {since}, so whether it came is not known; the last error: gh run view failed: HTTP 503: down")), "{detail}");
+    }
+
+    /// Three errors in a row that cannot heal still end a watch, and one that
+    /// can between them starts their count anew.
+    #[tokio::test]
+    async fn an_error_that_can_heal_does_not_count_toward_the_three() {
+        let r = rig().await;
+        r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+        register(&r, "ref", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &ahead(&r, 3600), Some(30), true).await.unwrap();
+        let gone = |r: &Rig| r.probe.errors.lock().unwrap().push_back("HTTP 404: Not Found".into());
+        for n in 1..=2 {
+            gone(&r);
+            r.bridge.run_condition_pass().await;
+            assert_eq!((watch(&r, "ref").await.unwrap().probe_errors, next_look(&r, "ref").await), (n, 30));
+            shift(&r, 31);
+        }
+        *r.probe.away.lock().unwrap() = Some("no network".into());
+        r.bridge.run_condition_pass().await;
+        assert_eq!(watch(&r, "ref").await.unwrap().probe_errors, 0);
+        *r.probe.away.lock().unwrap() = None;
+        for n in 1..=3 {
+            shift(&r, 61);
+            gone(&r);
+            r.bridge.run_condition_pass().await;
+            assert_eq!(endings(&r).await.len(), usize::from(n == 3), "error {n} of its kind");
+        }
+        let ended = endings(&r).await;
+        assert_eq!((ended[0].kind.as_str(), ended[0].detail.as_deref()), ("condition_failed", Some("3 consecutive probe errors; last: HTTP 404: Not Found")));
+    }
+
+    #[test]
+    fn ghs_words_say_whether_github_was_out_of_reach() {
+        for line in [
+            // Read from gh with nothing to connect to, December 25, 2026.
+            r#"failed to get run: Get "https://api.github.com/repos/o/r/actions/runs/1?exclude_pull_requests=true": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused"#,
+            "error connecting to api.github.com",
+            r#"Get "https://api.github.com/repos/o/r": dial tcp: lookup api.github.com: no such host"#,
+            r#"Get "https://api.github.com/repos/o/r": dial tcp 140.82.121.6:443: i/o timeout"#,
+            r#"Get "https://api.github.com/repos/o/r": dial tcp 140.82.121.6:443: connect: network is unreachable"#,
+            r#"Get "https://api.github.com/repos/o/r": net/http: TLS handshake timeout"#,
+            r#"Get "https://api.github.com/repos/o/r": read tcp 10.0.0.2:5->140.82.121.6:443: read: connection reset by peer"#,
+            r#"Get "https://api.github.com/repos/o/r": EOF"#,
+            "failed to get run: HTTP 502: Bad Gateway (https://api.github.com/repos/o/r)",
+            "failed to get run: HTTP 503",
+            "HTTP 403: API rate limit exceeded for user ID 1. (https://api.github.com/repos/o/r)",
+            "HTTP 429: Too Many Requests",
+        ] {
+            let e = gh_failure("gh run view", &format!("{line}\nmore")).context("around it");
+            assert!(can_heal(&e), "{line}");
+            assert_eq!(format!("{e:#}"), format!("around it: gh run view failed: {line}"));
+        }
+        for line in [
+            "failed to get run: HTTP 404: Not Found (https://api.github.com/repos/o/r/actions/runs/1)",
+            "HTTP 401: Bad credentials (https://api.github.com/repos/o/r)",
+            "HTTP 403: Resource not accessible by personal access token",
+            "To get started with GitHub CLI, please run:  gh auth login",
+            "failed to get run: HTTP 404: Not Found (https://api.github.com/repos/o/http 5000)",
+            "something nobody has seen",
+            "",
+        ] {
+            assert!(!can_heal(&gh_failure("gh run view", line)), "{line}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_outlives_its_limit_can_heal() {
+        let mut slow = crate::process::tokio_command("/bin/sleep");
+        slow.arg("20");
+        let e = crate::meeting::external::run_bounded(slow, 16, Duration::from_millis(50)).await.unwrap_err().context("gh run view");
+        assert!(can_heal(&e));
+        assert_eq!(format!("{e:#}"), "gh run view: it did not finish within 0 seconds");
+        let missing = crate::process::tokio_command("/nowhere/to/be/found");
+        let e = crate::meeting::external::run_bounded(missing, 16, Duration::from_secs(5)).await.unwrap_err();
+        assert!(!can_heal(&e), "a program that is not there does not come back by itself");
     }
 
     /// One-shot: the ack that covers the ending removes the watch; unwatch

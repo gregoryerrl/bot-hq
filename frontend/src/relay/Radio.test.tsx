@@ -128,6 +128,8 @@ const watch = (over: Record<string, unknown>) => ({
   deadline: null,
   next_check_at: null,
   probe_errors: 0,
+  blind_since: null,
+  blind_error: null,
   ended: null,
   ...over,
 });
@@ -1712,6 +1714,14 @@ describe("the radio's Watches", () => {
         next_check_at: "2026-12-22T05:01:00Z",
         probe_errors: 2,
       }),
+      watch({
+        request_id: "blind",
+        condition: '{"kind":"ci_run","run_id":8}',
+        every_secs: 60,
+        deadline: "2026-12-22T06:00:00Z",
+        blind_since: "2026-12-22T04:38:00Z",
+        blind_error: "gh run view: it did not finish within 30 seconds",
+      }),
     ];
     await openWatches();
     const events = within(await radio().findByRole("region", { name: "Watch cards" }));
@@ -1730,6 +1740,12 @@ describe("the radio's Watches", () => {
     expect(ci.getByText('{"kind":"ci_run","run_id":7}')).toBeInTheDocument();
     expect(ci.getByText(/Checked every 60 s/)).toBeInTheDocument();
     expect(ci.getByText(/2 probe errors in a row/)).toBeInTheDocument();
+    expect(ci.queryByText(/could not read anything/)).toBeNull();
+    // A watch that reads nothing says since when at once, and with what as stored.
+    const blind = within(radio().getByRole("region", { name: "Watch blind" }));
+    expect(blind.getByText(/^Still waiting · could not read anything since .+ · gives up /)).toBeInTheDocument();
+    fireEvent.click(blind.getByRole("button", { name: /As stored/ }));
+    expect(blind.getByText(/last error: gh run view: it did not finish within 30 seconds/)).toBeInTheDocument();
     expect(calls("list_session_watches")[0]).toEqual(["list_session_watches", { sessionId: "s-drv" }]);
   });
 

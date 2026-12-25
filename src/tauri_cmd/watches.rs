@@ -41,12 +41,18 @@ pub struct WatchView {
     pub deadline: Option<String>,
     pub next_check_at: Option<String>,
     pub probe_errors: i64,
+    /// Since when no check of a condition could be read, and the last error;
+    /// both `None` while the checks answer.
+    pub blind_since: Option<String>,
+    pub blind_error: Option<String>,
     /// `met`, `expired` or `failed` once the condition's one event is written.
     pub ended: Option<String>,
 }
 
 impl From<ControlWatch> for WatchView {
     fn from(w: ControlWatch) -> Self {
+        let blind = |field: &str| Some(w.condition_base.as_ref()?.get("blind")?.get(field)?.as_str()?.to_string());
+        let (blind_since, blind_error) = (blind("since"), blind("error"));
         Self {
             request_id: w.request_id,
             slug: w.slug,
@@ -65,6 +71,8 @@ impl From<ControlWatch> for WatchView {
             deadline: w.deadline,
             next_check_at: w.next_check_at,
             probe_errors: w.probe_errors,
+            blind_since,
+            blind_error,
             ended: w.ended,
         }
     }
@@ -135,7 +143,7 @@ mod tests {
             slug: "hands",
             request_id: "wake-at-six",
             condition: &condition,
-            base: &serde_json::json!({}),
+            base: &serde_json::json!({"blind": {"since": "2026-12-22T04:38:00.000Z", "error": "no network", "healing": 2}}),
             every_secs: 60,
             deadline: "2026-12-22T07:00:00Z",
             next_check_at: "2026-12-22T05:01:00Z",
@@ -156,6 +164,8 @@ mod tests {
         let c: serde_json::Value = serde_json::from_str(watches[1].condition.as_deref().unwrap()).unwrap();
         assert_eq!(c, condition);
         assert_eq!(watches[1].deadline.as_deref(), Some("2026-12-22T07:00:00Z"));
+        assert_eq!((watches[1].blind_since.as_deref(), watches[1].blind_error.as_deref()), (Some("2026-12-22T04:38:00.000Z"), Some("no network")));
+        assert_eq!((&watches[0].blind_since, &watches[0].blind_error), (&None, &None));
         assert!(session_watches(&db, "s-missing").await.unwrap().is_empty());
     }
 }

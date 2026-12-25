@@ -1594,9 +1594,15 @@ fresh clock: a lost grant drops the watch; a `time` watch is met whenever
 `now ≥ at` (however late it is seen); any other kind past its deadline is
 expired without a probe; else a probe, bounded by the time left to the
 deadline, answers met, not met (next check `min(now + every_secs, deadline)`;
-a process watch's first check too) or an error — retried, `probe_errors`
-counted, `condition_failed` after three in a row ("3 consecutive probe errors;
-last: <line>"), reset by an answer. A probe still running at the deadline, or
+a process watch's first check too) or an error. One that can pass by itself (a
+timeout; `gh`'s own words for no network, a 5xx or the rate limit,
+`says_unreachable`) never ends the watch: it looks again after 60 s, 120 s,
+then every 300 s, never sooner than `every_secs`. Any other error, an unknown
+one included, is retried at `every_secs` and counted in `probe_errors`, with
+`condition_failed` after three in a row ("3 consecutive probe errors; last:
+<line>"). Each kind starts the other's count anew, an answer clears both, and
+from the first error to that answer `condition_base.blind` holds since when and
+with what, which an expiry repeats. A probe still running at the deadline, or
 any answer read after it, ends the watch `condition_expired`. The ending is ONE journal row (kinds
 `condition_met` / `condition_expired` / `condition_failed`, session id
 `condition:<request_id>`, `ref_id` `<watch id>:<owner participant id>`,

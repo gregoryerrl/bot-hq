@@ -68,6 +68,19 @@ impl Drop for Running {
     }
 }
 
+/// What [`run_bounded`] ends a command with that outlived its limit: a type,
+/// so that a caller can tell a slow answer from a wrong one.
+#[derive(Debug)]
+pub struct TimedOut(pub Duration);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it did not finish within {} seconds", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
 /// Run `cmd` with no stdin, keeping at most `max_stdout` bytes of its stdout,
 /// within `limit`. The child's whole process group is killed when it overruns
 /// the cap (after the cap is read), when the limit passes, and when this
@@ -124,7 +137,7 @@ pub async fn run_bounded(mut cmd: tokio::process::Command, max_stdout: usize, li
     };
     let done = match tokio::time::timeout(limit, run).await {
         Ok(done) => done?,
-        Err(_) => bail!("it did not finish within {} seconds", limit.as_secs()),
+        Err(_) => return Err(TimedOut(limit).into()),
     };
     let (status, stdout, truncated) = done;
     // A grandchild still holding stderr open cannot hold the answer: two

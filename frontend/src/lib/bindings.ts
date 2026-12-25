@@ -5179,6 +5179,11 @@ condition: string | null;
  */
 condition_base: string | null; every_secs: number | null; deadline: string | null; next_check_at: string | null; probe_errors: number; 
 /**
+ * Since when no check of a condition could be read, and the last error;
+ * both `None` while the checks answer.
+ */
+blind_since: string | null; blind_error: string | null; 
+/**
  * `met`, `expired` or `failed` once the condition's one event is written.
  */
 ended: string | null }
