@@ -2691,7 +2691,10 @@ three stays refused, and so does every form the check does not know.
   interpreter's text, one whose word `push` the shell computes, one that
   `--recurse-submodules` makes, a forced push that a repository's own
   configuration or a `GIT_CONFIG_*` makes, a hooks folder that an earlier command
-  of the line moves, and `git send-pack`.
+  of the line moves, and `git send-pack`. A hook written to look like bot-hq's
+  passes for it: the marker and the call are read, not what the program it names
+  is, and a hook that names a managed `pre-push.bot-hq` beside it counts whether
+  it runs it or not.
 - **Bash and Monitor** are the tools of Claude Code that run a shell command, by
   the list 2.1.354 gives (`spawn::SHELL_TOOLS`); the hooks of both postures look
   at both. A later tool of that kind is not seen until it is added there. A held

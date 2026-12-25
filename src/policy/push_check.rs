@@ -16,7 +16,11 @@
 //! the shell computes; one that `--recurse-submodules` makes in a submodule;
 //! what a repository's own configuration, or one in `GIT_CONFIG_*`, turns into a
 //! forced push; a hooks folder that an earlier command of the same line moves.
-//! `git send-pack` runs no hook in any repository and is not held.
+//! `git send-pack` runs no hook in any repository and is not held. Nor is a
+//! hook told from bot-hq's that is written to look like it: one with its marker
+//! and its call as the first line that is no comment, with any file that exists
+//! as the program; or one that only names such a file beside it
+//! (`pre-push.bot-hq`), whether it runs it or not.
 
 use std::path::{Component, Path, PathBuf};
 
