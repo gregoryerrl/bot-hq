@@ -157,14 +157,15 @@ function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) =>
  *  the sessions it directs), each opening in the Queue, and the way to its Log
  *  on the radio. Then those that stand under none. */
 function Drivers({ titleOf }: { titleOf: (id: string) => string | undefined }) {
-  const { state, list, rest } = useStations(useDesk());
+  const { state, stood, list, rest } = useStations(useDesk());
   if (state.state === "failed")
     return (
       <p className="rl-alert" role="alert">
         Could not read {state.what.join(", ")}; the Drivers' cards are not shown.
       </p>
     );
-  if (state.state === "loading") return <p className="rl-empty">Reading the Drivers…</p>;
+  // A session that opens starts a read of its own: the list stands meanwhile.
+  if (!stood) return <p className="rl-empty">Reading the Drivers…</p>;
   return (
     <>
       {list.length === 0 && <p className="rl-empty">No Driver session open.</p>}

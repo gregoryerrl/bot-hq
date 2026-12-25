@@ -79,8 +79,10 @@ const question = (session_id: string, choice_id: string, prompt: string) => ({
   review_state: "not_applicable",
 });
 let tray: unknown[];
+let opened: unknown[];
 
 beforeEach(() => {
+  opened = [];
   tray = [question("s-drv", "c-drv", "Which slice next?")];
   doneIds = [];
   doneFails = false;
@@ -93,7 +95,7 @@ beforeEach(() => {
     const a = (args ?? {}) as Record<string, unknown>;
     switch (command) {
       case "list_sessions":
-        return [session("s-drv", "alpha driver"), session("s-1", "fix the parser")];
+        return [session("s-drv", "alpha driver"), session("s-1", "fix the parser"), ...opened];
       case "list_closed_sessions":
         return [{ ...session("s-old", "the closed one"), closed_at: "2026-12-21T11:30:00Z" }];
       case "list_session_participants":
@@ -136,6 +138,7 @@ beforeEach(() => {
       case "list_controller_sessions":
         return [{ session_id: "s-drv", slugs: ["driver"] }];
       case "get_session_project_info":
+        if (a["sessionId"] === "s-new") return new Promise(() => {});
         return { project: "alpha", provenance: "explicit" };
       case "list_projects":
         return [{ name: "alpha" }];
@@ -379,6 +382,12 @@ describe("Day", () => {
     expect(driver.queryByText(/^No open cards/)).toBeNull();
     const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
     expect(radio.getByRole("tab", { name: "Cards 1" })).toBeInTheDocument();
+    // One more session opens, its project not read yet: the list stands.
+    opened = [session("s-new", "a new one")];
+    fire("session:created", { id: "s-new" });
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("get_session_project_info", { sessionId: "s-new" }));
+    expect(main().queryByText("Reading the Drivers…")).toBeNull();
+    expect(main().getByRole("listitem", { name: "Driver alpha driver" })).toBeInTheDocument();
   });
 
   it("says a Log asked for is unavailable rather than tune another Driver", async () => {

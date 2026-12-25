@@ -1220,7 +1220,9 @@ describe("the Driver radio", () => {
     fireEvent.click(await radio().findByRole("tab", { name: "Docs" }, { timeout: 4000 }));
     expect(radio().getByRole("alert")).toHaveTextContent("Could not read the FOR YOU documents.");
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
-    expect(radio().getByRole("alert")).toHaveTextContent("2 cards to answer · the documents for you could not be read");
+    const words = "2 cards to answer · the documents for you could not be read";
+    expect(radio().getByRole("alert")).toHaveTextContent(words);
+    expect(radio().getAllByRole("button", { name: /^Yours / })[0]).toHaveAttribute("title", words);
   });
 
   it("drops a station when its session leaves the Drivers, without a reload", async () => {

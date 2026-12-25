@@ -136,8 +136,9 @@ export const cardsWords = (n: number): string => `${n} card${n === 1 ? "" : "s"}
 export const docsWords = (n: number): string => `${n} document${n === 1 ? "" : "s"} for you`;
 
 /** `1 card to answer · 10 halted · 1 task asks · 9 documents for you`, or that
- *  nothing waits: said only when the documents are read too. */
-export function waitingWords(w: Waiting): string {
+ *  nothing waits: said only when the documents are read too. `here`: of one
+ *  place alone, which cannot say that nothing waits at all. */
+export function waitingWords(w: Waiting, here = false): string {
   const parts = [
     ...(w.cards > 0 ? [cardsWords(w.cards)] : []),
     ...(w.halted > 0 ? [`${w.halted} halted`] : []),
@@ -145,8 +146,9 @@ export function waitingWords(w: Waiting): string {
   ];
   if (typeof w.docs === "number") {
     if (w.docs > 0) parts.push(docsWords(w.docs));
-    return parts.join(" · ") || "Nothing waits on you";
+    return parts.join(" · ") || (here ? "Nothing here." : "Nothing waits on you");
   }
-  const unread = w.docs === "failed" ? "the documents for you could not be read" : "reading the documents for you…";
-  return [...(parts.length > 0 ? parts : ["No session or task waits on you"]), unread].join(" · ");
+  if (parts.length === 0) parts.push(here ? "No session or task here" : "No session or task waits on you");
+  parts.push(w.docs === "failed" ? "the documents for you could not be read" : "reading the documents for you…");
+  return parts.join(" · ");
 }

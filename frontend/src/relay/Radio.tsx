@@ -155,7 +155,7 @@ export function Radio() {
             </button>
           )}
         </h2>
-        {state.state === "loading" && !stood &&<p className="rl-empty">Tuning in…</p>}
+        {state.state === "loading" && !stood && <p className="rl-empty">Tuning in…</p>}
         {failed && (
           <p className="rl-alert" role="alert">
             {failed}
@@ -200,7 +200,7 @@ export function Radio() {
                 </small>
               </span>
             </button>
-            <CountButtons place={s} onPick={(p) => tune(s.sessionId, p)} />
+            <CountButtons place={s} read={docs} onPick={(p) => tune(s.sessionId, p)} />
           </section>
         ))}
         {!folded && rest && (
@@ -217,7 +217,7 @@ export function Radio() {
                 <small>{rest.line}</small>
               </span>
             </button>
-            <CountButtons place={rest} onPick={(p) => tune(NO_DRIVER, p)} />
+            <CountButtons place={rest} read={docs} onPick={(p) => tune(NO_DRIVER, p)} />
           </section>
         )}
       </div>
@@ -264,9 +264,25 @@ export function Radio() {
   );
 }
 
+/** The parts of a place's "Yours", in words. Without an answer about the
+ *  documents its number may be short of some, which they say. */
+const yoursWords = (place: Station | Undriven, docs: StationDocsRead) =>
+  waitingWords(
+    waitingAt(place.yours, docsCount(docs.items && place.yours.docs.length, docs.failed && !docs.items)),
+    true,
+  );
+
 /** A place's counts, and beside them how many of "Yours" are documents, while
  *  there is one: they are no card and hold nothing up. */
-function CountButtons({ place, onPick }: { place: Station | Undriven; onPick: (pane: Pane) => void }) {
+function CountButtons({
+  place,
+  read,
+  onPick,
+}: {
+  place: Station | Undriven;
+  read: StationDocsRead;
+  onPick: (pane: Pane) => void;
+}) {
   const docs = place.yours.docs.length;
   return (
     <div className="rl-counts">
@@ -274,7 +290,7 @@ function CountButtons({ place, onPick }: { place: Station | Undriven; onPick: (p
         <button
           key={m}
           type="button"
-          title={m === "yours" ? waitingWords(waitingAt(place.yours)) : undefined}
+          title={m === "yours" ? yoursWords(place, read) : undefined}
           onClick={once(() => onPick("standing"))}
         >
           {COUNT_LABEL[m]} <b>{place.counts[m]}</b>
@@ -473,9 +489,7 @@ function Moves({
   // station; its own cards and halt always do.
   const moves = typeof place.project === "string" || place.items.length > 0 ? MOVES : MOVES.slice(0, 1);
   const own = place.yours.docs;
-  // Without an answer "Yours" may be short of some, which its words say.
   const unread = docs.failed && !docs.items;
-  const waits = waitingAt(place.yours, docsCount(docs.items && own.length, unread));
   return (
     <>
       {moves.map((m) => (
@@ -485,7 +499,7 @@ function Moves({
           </h3>
           {m === "yours" ? (
             <p className={unread ? "rl-alert" : "rl-note"} role={unread ? "alert" : undefined}>
-              {waitingWords(waits)}
+              {yoursWords(place, docs)}
             </p>
           ) : (
             place.counts[m] === 0 && <p className="rl-empty">Nothing here.</p>

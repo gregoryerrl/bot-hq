@@ -138,6 +138,9 @@ describe("the count of what waits", () => {
     // The number of an earlier answer is not today's.
     expect(docsCount(4, true)).toBe("failed");
     expect(waitingWords({ ...none, docs: "reading" })).toBe("No session or task waits on you · reading the documents for you…");
+    // Of one place alone: another may have something.
+    expect(waitingWords({ ...none, docs: 0 }, true)).toBe("Nothing here.");
+    expect(waitingWords({ ...none, docs: "failed" }, true)).toBe("No session or task here · the documents for you could not be read");
     expect(waitingWords({ ...none, cards: 1, docs: "failed" })).toBe("1 card to answer · the documents for you could not be read");
     expect(waitingCount({ ...none, cards: 1, docs: "failed" })).toBe(1);
   });

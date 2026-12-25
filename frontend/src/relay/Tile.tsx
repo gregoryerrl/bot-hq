@@ -3,7 +3,6 @@ import { useNavigate } from "react-router-dom";
 import type { ActionItemView, SessionDriverView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { docPreview } from "../lib/plainLine";
-import { docsWords } from "../lib/standing";
 import { formatShort } from "../lib/time";
 import { cardLine, type Card } from "./cards";
 import { MOVE_LABEL, refLabel, sessionNumbers, type Member, type WorkItem } from "./model";
@@ -90,7 +89,9 @@ export function Tile({
           title={`${docPreview(doc.first_line)} — opens in the Driver radio`}
           onClick={() => navigate(relayStationDocPath(doc.id))}
         >
-          {docs.length === 1 ? "Document for you" : `${docsWords(docs.length)}, the newest`}: <b>{doc.slug}</b>
+          {/* The name first: the line is cut at its end. */}
+          Document for you: <b>{doc.slug}</b>
+          {docs.length > 1 && ` and ${docs.length - 1} more`}
         </button>
       )}
       <div className="rl-tfoot">

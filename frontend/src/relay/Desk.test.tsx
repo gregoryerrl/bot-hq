@@ -183,7 +183,7 @@ describe("the Desk", () => {
     const tile = within(await screen.findByRole("article", { name: "fix the parser #7" }));
     expect(await tile.findByTitle("Fix it first")).toHaveTextContent(/^Its Driver, .+ ago: Fix it first$/);
     expect(tile.queryByText("older")).toBeNull();
-    fireEvent.click(tile.getByRole("button", { name: "2 documents for you, the newest: deploy-command" }));
+    fireEvent.click(tile.getByRole("button", { name: "Document for you: deploy-command and 1 more" }));
     const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
     expect(await radio.findByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");
     expect(radio.getByRole("button", { name: /^deploy-command/ })).toHaveAttribute("aria-expanded", "true");
