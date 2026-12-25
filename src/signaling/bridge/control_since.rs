@@ -484,6 +484,12 @@ mod tests {
         let empty = since(&r, "t", SinceFrom::Default).await;
         assert_eq!((empty["mark"]["since_id"].clone(), empty["mark"]["source"].clone(), empty["next_since_id"].clone()), (json!(0), json!("last_100"), json!(0)));
         let before = journal(&r, "t", "activity", None).await;
+        // A document counts by its time, not by an id: it must be written in
+        // a later millisecond than the mark.
+        let marked = r.storage.control_event_by_id(before).await.unwrap().unwrap().at;
+        while crate::storage::now_utc() <= marked {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
         let m1 = message(&r, "t", "eyes", "First finding\nsecond line").await;
         journal(&r, "t", "message", Some(m1.to_string())).await;
         let m2 = message(&r, "t", "user", "Go").await;
