@@ -7506,6 +7506,81 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// The pump tells a turn that met the provider's limit from one that
+    /// failed: the limit uses up no showing of a queued gate, and the gate is
+    /// shown again at the end of the participant's next turn without one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reviewers_turn_at_the_provider_limit_uses_up_no_showing() {
+        let (storage, state) = setup().await;
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        storage.ensure_session_roster("s1", crate::storage::MAX_SESSION_PARTICIPANTS).await.unwrap();
+        bridge.register_session_reviewers("s1".to_string(), vec!["eyes".to_string()]);
+        let eyes = storage.participant_by_slug("s1", "eyes").await.unwrap().unwrap().id;
+        let (ring_tx, mut ring_rx) = mpsc::channel(64);
+        bridge.register_session_sequencer("s1".into(), ring_tx.clone()).await;
+        storage.insert_queued_gate("s1", "q-1", "hands", "Run gated command?", "printf ok").await.unwrap();
+        let body = storage.post_to_channel("s1", "system", None, "system_notice", "queued body", None).await.unwrap().message_id();
+        storage.set_tray_body_row("q-1", body).await.unwrap();
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let cfg = PumpConfig {
+            bridge: Some(Arc::clone(&bridge)),
+            participant_id: Some(eyes),
+            sequencer_tx: Some(ring_tx),
+            turn_epoch: Some(Arc::clone(&epoch)),
+            ..fast_cfg("eyes")
+        };
+        let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state));
+        // Until the ring is told of the turn's end, which is after the gate was looked at.
+        async fn turn_ends(rx: &mut mpsc::Receiver<crate::core::sequencer::SequencerCommand>) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let command = rx.recv().await.expect("the ring's wire stays open");
+                    // The bridge summons the reviewer over the same wire, with no incarnation.
+                    if matches!(command, crate::core::sequencer::SequencerCommand::Summon { .. }) {
+                        continue;
+                    }
+                    if matches!(runtime_command(command), crate::core::sequencer::SequencerCommand::TurnComplete { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the turn's end reaches the ring");
+        }
+        // Four in a row, twice as claude-code reports an API error: as failed
+        // turns they would be more than the three that end the showing.
+        for turn in 1..=4u64 {
+            epoch.store(turn, Ordering::Release);
+            bridge.note_rows_dealt("s1", eyes, turn, [body]);
+            storage.commit_delivery(eyes, &[(body, None)]).await.unwrap();
+            ev_tx.send(AgentEvent::Text("You're out of usage credits. Run /usage-credits to continue.".into())).await.unwrap();
+            let mut end = turn_end();
+            if let AgentEvent::TurnComplete { is_error, .. } = &mut end {
+                *is_error = turn % 2 == 0;
+            }
+            ev_tx.send(end).await.unwrap();
+            turn_ends(&mut ring_rx).await;
+            assert_eq!(storage.get_tray_entry("q-1").await.unwrap().unwrap().body_row_id, Some(body), "turn {turn}: not shown at the limit");
+            assert!(bridge.unread_gates("s1").is_empty(), "turn {turn}: no try is used up");
+        }
+        epoch.store(5, Ordering::Release);
+        let other = storage.post_to_channel("s1", "hands", None, "text", "go on", None).await.unwrap().message_id();
+        bridge.note_rows_dealt("s1", eyes, 5, [other]);
+        ev_tx.send(AgentEvent::Text("Back at work.".into())).await.unwrap();
+        ev_tx.send(turn_end()).await.unwrap();
+        turn_ends(&mut ring_rx).await;
+        let row = storage.get_tray_entry("q-1").await.unwrap().unwrap();
+        assert_eq!(row.status, "queued", "that turn read nothing of it");
+        let again = row.body_row_id.unwrap();
+        assert!(again > body);
+        let (said, _) = storage.row_with_envelope("s1", again).await.unwrap().unwrap();
+        assert!(said.contains("the turn that received it met the provider's limit"), "{said}");
+        drop(ev_tx);
+        task.await.unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn turn_complete_safety_clears_atomic_flag() {
         // A turn that ends with an atomic op still "in flight" (no ToolResult)

@@ -688,6 +688,7 @@ mod tests {
             ("signaling/bridge/mod.rs", 3),
             ("signaling/bridge/peer_relay.rs", 1),
             ("signaling/bridge/prod_read_configure.rs", 6),
+            ("signaling/bridge/review_reads.rs", 1),
             ("signaling/bridge/session_docs.rs", 3),
             ("signaling/bridge/tray.rs", 15),
             ("signaling/bridge/turn_digest.rs", 2),

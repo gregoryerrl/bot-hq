@@ -621,6 +621,13 @@ impl SignalingBridge {
         self.pending.lock().await.len()
     }
 
+    /// Park an ordinary question that bot-hq asks for `agent`, as `choice_id`.
+    pub(super) async fn park_question_as(&self, choice_id: String, session_id: &str, agent: &str, question: String, options: Vec<String>) -> Result<()> {
+        self.ask_user_choice_decided(session_id.into(), agent.into(), question, options, None, None, false, false, None, Some(choice_id))
+            .await
+            .map(|_| ())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn ask_user_choice_inner(
         &self,
@@ -634,7 +641,7 @@ impl SignalingBridge {
         gate: bool,
     ) -> Result<String> {
         match self
-            .ask_user_choice_decided(session_id, agent, question, options, approval, superseded, blocking, gate, None)
+            .ask_user_choice_decided(session_id, agent, question, options, approval, superseded, blocking, gate, None, None)
             .await?
         {
             Asked::Parked(ack) => Ok(ack),
@@ -658,7 +665,7 @@ impl SignalingBridge {
             .auto_supersede_prior_pending(&session_id, &agent, &question)
             .await;
         match self
-            .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true, None)
+            .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true, None, None)
             .await?
         {
             Asked::Decided(decision) => Ok(decision),
@@ -703,7 +710,7 @@ impl SignalingBridge {
                 .auto_supersede_prior_pending(&session_id, &agent, &question)
                 .await;
             match self
-                .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true, Some(still_valid))
+                .ask_user_choice_decided(session_id, agent, question, options, Some(ctx), superseded, true, true, Some(still_valid), None)
                 .await?
             {
                 Asked::Decided(decision) => Ok(decision),
@@ -737,6 +744,9 @@ impl SignalingBridge {
         // ([`Self::request_gate_decision_while`]): the card is withdrawn when
         // this fails or the wait is dropped. None for every other park.
         fence: Option<StillValid>,
+        // The card's id where its caller must find it again by that
+        // ([`crate::storage::unread_card_id`]); None makes a new one.
+        card: Option<String>,
     ) -> Result<Asked> {
         // **F10: the question and its options are redacted ONCE, here** — every
         // park goes through this function (questions, requests, gates,
@@ -750,7 +760,7 @@ impl SignalingBridge {
             .into_iter()
             .map(crate::policy::secret_scan::redact_string)
             .collect();
-        let choice_id = Uuid::new_v4().to_string();
+        let choice_id = card.unwrap_or_else(|| Uuid::new_v4().to_string());
         // A fenced park's withdrawal, armed before anything of the card
         // exists: this future dropped at any await below (the asker went
         // away) withdraws whatever of it was parked — the in-memory park, the

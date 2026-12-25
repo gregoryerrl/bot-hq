@@ -118,6 +118,23 @@ impl Storage {
         Self::newest_instruction(&mut *self.pool.acquire().await?, session_id, &typed).await
     }
 
+    /// When the newest message reached the session that the user typed or a
+    /// controller sent; no answer to a card, no watch's notice, no relay.
+    pub async fn newest_message_from_outside(&self, session_id: &str) -> Result<Option<String>> {
+        sqlx::query_scalar(&format!(
+            "SELECT MAX(at) FROM ( \
+                 SELECT created_at AS at FROM session_user_words WHERE session_id = ?1 AND NOT {} \
+                 UNION ALL \
+                 SELECT m.created_at FROM delegated_messages d JOIN messages m ON m.id = d.message_id \
+                     WHERE d.target_session = ?1 AND instr(d.request_id, ':') = 0)",
+            super::user_words::IS_CARD_ANSWER,
+        ))
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await
+        .with_context(|| format!("reading the newest message into session {session_id}"))
+    }
+
     /// The newest of the `users` rows (`at, who, session`) and the controllers'
     /// instructions. Of two with one time stamp the user's counts.
     async fn newest_instruction(conn: &mut sqlx::SqliteConnection, session_id: &str, users: &str) -> Result<DirectedBy> {

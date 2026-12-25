@@ -2543,8 +2543,8 @@ impl SignalingBridge {
              session.\n{recap_card}{detail}\n\nReviewer: read the recap on this turn — what would \
              archive, what is still open. To keep the session open, file a `blocking` finding with \
              gate_id \"{choice_id}\" saying what must happen first. To let the close card park for \
-             the user, end this turn with one line that says you read it. A pass is not a read: the \
-             gate stays queued."
+             the user, end this turn with one line that says you read it. {}",
+            action_gate::NOT_A_READ,
         );
         let Some(row) = crate::core::post_system_notice(
             &storage,

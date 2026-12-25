@@ -202,6 +202,15 @@ pub fn review_state(row: &SessionTrayEntry) -> ReviewState {
 pub const REPLACED_CARD_SETTLED: &str = "not superseded: the card this would replace was answered or \
      withdrawn first — read its answer instead of replacing it; nothing was parked";
 
+const UNREAD_CARD_PREFIX: &str = "unread-";
+
+/// The id of the card that says `gate`, shown last as message `body_row`, was
+/// not read. Made from both, so that one showing has one card, and so that the
+/// card of an earlier showing is known after a relaunch.
+pub(crate) fn unread_card_id(gate: &str, body_row: i64) -> String {
+    format!("{UNREAD_CARD_PREFIX}{gate}-{body_row}")
+}
+
 impl Storage {
     /// Insert a fresh tray-entry row in `pending` status. Returns the row id.
     /// `options` is required when kind=Choice (encoded to JSON); ignored
@@ -552,6 +561,17 @@ impl Storage {
                AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = session_tray.session_id AND s.closed_at IS NULL) \
              ORDER BY id"
         )).fetch_all(&self.pool).await.context("reading the gates that wait for a read")
+    }
+
+    /// The open cards about an unread gate ([`unread_card_id`]) that say what
+    /// is true no longer: the gate was shown again, or waits for no read.
+    pub async fn settled_unread_cards(&self) -> Result<Vec<String>> {
+        sqlx::query_scalar(&format!(
+            "SELECT c.choice_id FROM session_tray c WHERE c.status = 'pending' AND c.choice_id GLOB '{UNREAD_CARD_PREFIX}*' \
+               AND NOT EXISTS (SELECT 1 FROM session_tray g WHERE g.session_id = c.session_id AND g.status = 'queued' \
+                   AND c.choice_id = '{UNREAD_CARD_PREFIX}' || g.choice_id || '-' || g.body_row_id) \
+             ORDER BY c.id"
+        )).fetch_all(&self.pool).await.context("reading the cards about gates that were not read")
     }
 
     /// A stronger request can require user approval, never remove it. It
@@ -1254,6 +1274,21 @@ impl Storage {
         .fetch_one(&self.pool)
         .await?;
         Ok(row.0 != 0)
+    }
+
+    /// [`Self::has_pending_tray`] without the queued gates in `stopped`, which
+    /// nobody is shown any more, and without the cards that say so.
+    pub async fn has_pending_tray_besides(&self, session_id: &str, stopped: &[String]) -> Result<bool> {
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT 1 FROM session_tray t \
+             WHERE t.session_id = ?1 AND t.status IN ('pending', 'queued') \
+               AND NOT EXISTS (SELECT 1 FROM json_each(?2) g \
+                   WHERE t.choice_id = g.value OR t.choice_id GLOB '{UNREAD_CARD_PREFIX}' || g.value || '-*'))"
+        ))
+        .bind(session_id)
+        .bind(serde_json::to_string(stopped)?)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Look up a tray entry by its `choice_id`. Returns None if absent.

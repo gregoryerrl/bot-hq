@@ -101,6 +101,7 @@ pub use session_docs::{phase_doc_slug, reviewer_codoc_phase, UserActionDoc, User
 pub use session_history::{HistoryRequest, HistorySource, HistoryPage, HistoryRecord, HISTORY_REPLY_BYTES};
 #[cfg(test)]
 pub(crate) use participants::untimed_wire;
+pub(crate) use tray::unread_card_id;
 pub use tray::{
     is_gate_options, is_gate_row, review_state, tray_decider, EarlierRead, ReviewRead, ReviewState, FINDING_WITHDRAWAL_REASON, GATE_OPTIONS_JSON, REVIEW_SKIPPED_MARKER, TRAY_STATUS_QUEUED,
     REPLACED_CARD_SETTLED,

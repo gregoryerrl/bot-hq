@@ -72,9 +72,16 @@ struct Tries {
     /// The body row counted last, so that one showing counts once however
     /// often the gate is looked at.
     counted: Option<i64>,
-    stopped: bool,
+    stopped: Option<Stopped>,
     /// The body row a background pass found without a live reader.
     idle: Option<i64>,
+}
+
+/// Since when a gate is not shown any more, and after what.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stopped {
+    at: String,
+    passes: bool,
 }
 
 /// What follows for a gate that was shown and not read.
@@ -143,9 +150,17 @@ impl ReviewReads {
     /// that was cut off says nothing about it; any other ending says it works
     /// again.
     pub(super) fn at_limit(&self, participant: i64) -> bool {
+        self.at_limit_since(participant).is_some()
+    }
+
+    fn at_limit_since(&self, participant: i64) -> Option<&str> {
         let turns = self.turns.get(&participant).into_iter().flatten().rev();
-        let mut ends = turns.filter_map(|turn| turn.ended.as_ref().map(|(end, _)| *end));
-        ends.find(|end| *end != TurnEnd::CutOff) == Some(TurnEnd::AtLimit)
+        let (end, at) = turns.filter_map(|turn| turn.ended.as_ref()).find(|(end, _)| *end != TurnEnd::CutOff)?;
+        (*end == TurnEnd::AtLimit).then_some(at)
+    }
+
+    fn stopped(&self, gate: &str) -> Option<&Stopped> {
+        self.tries.get(gate)?.stopped.as_ref()
     }
 
     /// When the participant read what it opened itself at `at` (a file, a
@@ -170,9 +185,9 @@ impl ReviewReads {
 
     /// `gate`'s body row `row` was shown in a turn that ended as `end` and did
     /// not read it (`None`: nothing is known of that turn).
-    pub(super) fn not_read(&mut self, gate: &str, row: i64, end: Option<TurnEnd>) -> Next {
+    pub(super) fn not_read(&mut self, gate: &str, row: i64, end: Option<TurnEnd>, now: String) -> Next {
         let tries = self.tries.entry(gate.to_string()).or_default();
-        if tries.stopped {
+        if tries.stopped.is_some() {
             return Next::Stopped;
         }
         if tries.counted != Some(row) {
@@ -186,14 +201,15 @@ impl ReviewReads {
         if tries.passes < PASSES && tries.broken < BROKEN_TURNS {
             return Next::ShowAgain;
         }
-        tries.stopped = true;
-        Next::Stop { passes: tries.passes >= PASSES }
+        let passes = tries.passes >= PASSES;
+        tries.stopped = Some(Stopped { at: now, passes });
+        Next::Stop { passes }
     }
 
-    /// The asker issued a gate again that had stopped being shown: its count
+    /// A gate that had stopped being shown is to be shown again: its count
     /// starts over. False when it had not stopped.
     pub(super) fn start_over(&mut self, gate: &str) -> bool {
-        if !self.tries.get(gate).is_some_and(|tries| tries.stopped) {
+        if !self.tries.get(gate).is_some_and(|tries| tries.stopped.is_some()) {
             return false;
         }
         self.tries.remove(gate);
@@ -205,7 +221,7 @@ impl ReviewReads {
     /// way is not taken for one that has none.
     pub(super) fn idle_twice(&mut self, gate: &str, row: i64) -> bool {
         let tries = self.tries.entry(gate.to_string()).or_default();
-        if tries.stopped {
+        if tries.stopped.is_some() {
             return false;
         }
         tries.idle.replace(row) == Some(row)
@@ -241,6 +257,55 @@ fn shown_again_because(gate: &str, end: Option<TurnEnd>) -> String {
         Some(TurnEnd::Completed) | None => "bot-hq has no record that it was read",
     };
     format!("{SHOWN_AGAIN}{gate} is still queued, because {because}.")
+}
+
+/// Why bot-hq shows a gate no more.
+fn unread_because(reviewer: &str, passes: bool) -> String {
+    if passes {
+        format!("{reviewer} passed twice on it")
+    } else {
+        "three turns that received it were cut off or failed".to_string()
+    }
+}
+
+/// How the asker has a gate shown again that is shown no more.
+fn asked_again_by(kind: &str) -> &'static str {
+    if kind == crate::storage::QuestionKind::Close.as_str() {
+        "call close_session again"
+    } else {
+        "issue the identical command again"
+    }
+}
+
+/// The most of a command the card about an unread gate shows.
+const CARD_COMMAND_BYTES: usize = 160;
+
+/// The card about a gate that is shown no more: its question and its two
+/// answers. The row stands under the asker, who did not write it, so its first
+/// words say who did. It shows one line of the command, masked, and nothing of
+/// a body. The FIRST answer has bot-hq show the gate again; the second is the
+/// asker's to carry out. Neither approves anything.
+fn unread_card(gate: &SessionTrayEntry, reviewer: &str, passes: bool) -> (String, Vec<String>) {
+    let asker = &gate.agent;
+    let what = match gate.command_text.as_deref().filter(|_| gate.kind != crate::storage::QuestionKind::Close.as_str()) {
+        Some(command) => {
+            // Masked before the cut: a value the cut goes through would not be
+            // known as one.
+            let command = crate::policy::secret_scan::redact(command.trim());
+            let line = command.split(['\n', '\r']).next().unwrap_or_default();
+            let shown = &line[..crate::text::floor_char_boundary(line, CARD_COMMAND_BYTES)];
+            let more = if shown.len() < command.len() { " …" } else { "" };
+            format!("{asker} asked to run: {shown}{more}")
+        }
+        None => format!("{asker} asked to close the session."),
+    };
+    let question = format!(
+        "Written by bot-hq in the name of {asker}: gate {} was not read by its reviewer: {}. It stays queued and \
+         nothing runs. Your answer here approves nothing.\n\n{what}",
+        gate.choice_id,
+        unread_because(reviewer, passes),
+    );
+    (question, vec![format!("Show it to {reviewer} again"), format!("Drop it ({asker} withdraws it)")])
 }
 
 impl SignalingBridge {
@@ -283,29 +348,101 @@ impl SignalingBridge {
         if self.review_reads_of(session_id, |reads| reads.at_limit(reviewer.id)) {
             return;
         }
-        match self.review_reads_of(session_id, |reads| reads.not_read(gate, body_row, end)) {
+        match self.review_reads_of(session_id, |reads| reads.not_read(gate, body_row, end, crate::storage::now_utc())) {
             Next::ShowAgain => {
                 self.show_again(storage, session_id, gate, body_row, &shown_again_because(gate, end), reviewer.id, summon).await;
             }
             Next::Stopped => {}
             Next::Stop { passes } => {
-                let why = if passes {
-                    format!("{} passed twice on it", reviewer.slug)
-                } else {
-                    "three turns that received it were cut off or failed".to_string()
-                };
-                let again = if row.kind == crate::storage::QuestionKind::Close.as_str() {
-                    "call close_session again"
-                } else {
-                    "issue the identical command again"
-                };
+                let why = unread_because(&reviewer.slug, passes);
+                let again = asked_again_by(&row.kind);
                 let said = format!(
                     "Gate {gate} stays queued and is not shown again by itself: {why}. {}: to have it shown \
                      again, {again}; to drop it, withdraw_question(\"{gate}\").",
                     row.agent
                 );
                 let _ = crate::core::post_system_notice(storage, Some(self), session_id, MessageKind::SystemNotice, said, None).await;
+                self.park_unread_card(storage, row, &reviewer.slug, passes).await;
             }
+        }
+    }
+
+    /// Ask the user what becomes of a gate that is shown no more. An ordinary
+    /// question of its asker's: a controller's watch hears it as any other, and
+    /// no answer to it can approve the gate. One card for one showing; a card
+    /// that was withdrawn is not parked twice, and one a Pause refused is
+    /// parked by the background pass.
+    async fn park_unread_card(&self, storage: &Storage, gate: &SessionTrayEntry, reviewer: &str, passes: bool) {
+        let Some(body_row) = gate.body_row_id else { return };
+        let _one = self.showing_again.lock().await;
+        let id = crate::storage::unread_card_id(&gate.choice_id, body_row);
+        if !matches!(storage.get_tray_entry(&id).await, Ok(None)) {
+            return;
+        }
+        let (question, options) = unread_card(gate, reviewer, passes);
+        if let Err(error) = self.park_question_as(id, &gate.session_id, &gate.agent, question, options).await {
+            tracing::info!(gate = %gate.choice_id, %error, "the card about an unread gate was not parked now");
+        }
+    }
+
+    /// The queued gates of a session that bot-hq shows nobody any more.
+    pub(crate) fn unread_gates(&self, session_id: &str) -> Vec<String> {
+        let mut gates: Vec<String> = self.review_reads_of(session_id, |reads| {
+            reads.tries.iter().filter(|(_, tries)| tries.stopped.is_some()).map(|(gate, _)| gate.clone()).collect()
+        });
+        gates.sort();
+        gates
+    }
+
+    /// Whether a gate that waits is shown again now, because somebody asked for
+    /// it: the user's or a controller's answer to its card, or a message of
+    /// either into the session since it stopped, or since its reviewer met the
+    /// provider's limit. Returns the line the notice begins with.
+    async fn asked_to_show_again(&self, storage: &Storage, row: &SessionTrayEntry, reviewer: &Participant) -> Option<String> {
+        let (session, gate) = (row.session_id.as_str(), &row.choice_id);
+        let (stopped, limited) = self.review_reads_of(session, |reads| {
+            (reads.stopped(gate).cloned(), reads.at_limit_since(reviewer.id).map(str::to_string))
+        });
+        let mut lead = None;
+        if let Some(stopped) = &stopped {
+            let card = storage.get_tray_entry(&crate::storage::unread_card_id(gate, row.body_row_id?)).await.ok()?;
+            let Some(card) = card else {
+                self.park_unread_card(storage, row, &reviewer.slug, stopped.passes).await;
+                return None;
+            };
+            let options: Vec<String> = card.options_json.as_deref().and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
+            match card.picked_option.as_deref().filter(|_| card.status == "answered") {
+                Some(picked) if options.first().is_some_and(|show| show == picked) => {
+                    lead = Some("an answer to its card asked for it");
+                }
+                // The asker withdraws it.
+                Some(picked) if options.get(1).is_some_and(|drop| drop == picked) => return None,
+                _ => {}
+            }
+        }
+        if lead.is_none() {
+            // Whichever is later: at the limit, a message sent before the last
+            // turn met it changes nothing.
+            let since = stopped.map(|s| s.at).max(limited)?;
+            let newest = storage.newest_message_from_outside(session).await.ok()??;
+            lead = (newest > since).then_some("a message reached this session");
+        }
+        // Nobody asked: the stop stands, and with it what names the gate.
+        let why = lead?;
+        self.review_reads_of(session, |reads| reads.start_over(gate));
+        Some(format!("{SHOWN_AGAIN}{gate} is still queued, and {why}. One line that says you read it is enough; a pass is not a read."))
+    }
+
+    /// Withdraw the cards about gates that were shown again since, or that
+    /// wait for no read any more.
+    async fn withdraw_settled_unread_cards(&self, storage: &Storage) {
+        match storage.settled_unread_cards().await {
+            Ok(cards) => {
+                for card in cards {
+                    self.withdraw_question(&card, None).await;
+                }
+            }
+            Err(error) => tracing::warn!(%error, "the cards about unread gates could not be read"),
         }
     }
 
@@ -400,9 +537,12 @@ impl SignalingBridge {
 
     /// The background pass: a gate whose body was dealt and not read, and whose
     /// reviewer holds no turn. That is a turn whose ending never came (its
-    /// process died, the ring released it) and nobody else would notice.
+    /// process died, the ring released it) and nobody else would notice. It also
+    /// shows a gate again that somebody asked for, and clears cards that are
+    /// answered by events.
     pub(super) async fn show_idle_reviews_again(&self) {
         let Some(storage) = self.storage.lock().await.clone() else { return };
+        self.withdraw_settled_unread_cards(&storage).await;
         let waiting = match storage.gates_waiting_for_a_read().await {
             Ok(waiting) => waiting,
             Err(error) => {
@@ -427,6 +567,12 @@ impl SignalingBridge {
             let resting = activity.is_none_or(|a| !a.holds_wakes() && !a.busy_slugs().contains(&reviewer.slug));
             let dealt = storage.cursor_for(reviewer.id).await.is_ok_and(|cursor| body_row <= cursor);
             let seen = self.review_reads_of(session, |reads| reads.seen(reviewer.id, body_row));
+            if dealt && !matches!(seen, Seen::Read { .. } | Seen::Open) {
+                if let Some(lead) = self.asked_to_show_again(&storage, &row, &reviewer).await {
+                    self.show_again(&storage, session, &row.choice_id, body_row, &lead, reviewer.id, true).await;
+                    continue;
+                }
+            }
             if !resting || !dealt || matches!(seen, Seen::Read { .. }) {
                 self.review_reads_of(session, |reads| reads.not_idle(&row.choice_id));
                 continue;
@@ -564,23 +710,23 @@ mod tests {
     #[test]
     fn two_passes_or_three_broken_turns_end_the_showing() {
         let mut reads = ReviewReads::default();
-        assert_eq!(reads.not_read("g", 1, Some(TurnEnd::Passed)), Next::ShowAgain);
-        assert_eq!(reads.not_read("g", 1, Some(TurnEnd::Passed)), Next::ShowAgain, "one showing counts once");
-        assert_eq!(reads.not_read("g", 2, Some(TurnEnd::Passed)), Next::Stop { passes: true });
-        assert_eq!(reads.not_read("g", 2, Some(TurnEnd::Passed)), Next::Stopped);
+        assert_eq!(reads.not_read("g", 1, Some(TurnEnd::Passed), at(9)), Next::ShowAgain);
+        assert_eq!(reads.not_read("g", 1, Some(TurnEnd::Passed), at(9)), Next::ShowAgain, "one showing counts once");
+        assert_eq!(reads.not_read("g", 2, Some(TurnEnd::Passed), at(9)), Next::Stop { passes: true });
+        assert_eq!(reads.not_read("g", 2, Some(TurnEnd::Passed), at(9)), Next::Stopped);
         assert!(!reads.idle_twice("g", 2) && !reads.idle_twice("g", 2), "a stopped gate is left alone");
         assert!(reads.start_over("g") && !reads.start_over("g"));
 
-        assert_eq!(reads.not_read("h", 1, Some(TurnEnd::CutOff)), Next::ShowAgain);
-        assert_eq!(reads.not_read("h", 2, Some(TurnEnd::Passed)), Next::ShowAgain);
-        assert_eq!(reads.not_read("h", 3, None), Next::ShowAgain, "nothing known of the turn counts as neither");
-        assert_eq!(reads.not_read("h", 4, Some(TurnEnd::Failed)), Next::ShowAgain);
-        assert_eq!(reads.not_read("h", 5, Some(TurnEnd::CutOff)), Next::Stop { passes: false });
+        assert_eq!(reads.not_read("h", 1, Some(TurnEnd::CutOff), at(9)), Next::ShowAgain);
+        assert_eq!(reads.not_read("h", 2, Some(TurnEnd::Passed), at(9)), Next::ShowAgain);
+        assert_eq!(reads.not_read("h", 3, None, at(9)), Next::ShowAgain, "nothing known of the turn counts as neither");
+        assert_eq!(reads.not_read("h", 4, Some(TurnEnd::Failed), at(9)), Next::ShowAgain);
+        assert_eq!(reads.not_read("h", 5, Some(TurnEnd::CutOff), at(9)), Next::Stop { passes: false });
         reads.keep_gates(&Default::default());
         assert!(!reads.start_over("h"));
 
         for row in 1..=9 {
-            assert_eq!(reads.not_read("l", row, Some(TurnEnd::AtLimit)), Next::ShowAgain, "a provider's limit is no try");
+            assert_eq!(reads.not_read("l", row, Some(TurnEnd::AtLimit), at(9)), Next::ShowAgain, "a provider's limit is no try");
         }
     }
 

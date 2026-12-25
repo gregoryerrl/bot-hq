@@ -408,8 +408,12 @@ pub async fn run_stall_watchdog(
                 let broadcasts = idle_watch.user_broadcasts.load(Ordering::Acquire);
                 // Only pay the (indexed) tray query once the cheap gates pass.
                 let candidate = since.elapsed() >= IDLE_GRACE && broadcasts > 0;
+                // Gates their reviewer did not read and is not shown any more:
+                // nobody works on them, so neither they nor the cards about
+                // them are a wait. Their asker has a way on of its own.
+                let unread = if candidate { bridge.unread_gates(&session_id) } else { Vec::new() };
                 let pending_tray = if candidate {
-                    match idle_watch.storage.has_pending_tray(&session_id).await {
+                    match idle_watch.storage.has_pending_tray_besides(&session_id, &unread).await {
                         // F9: an approved gate still EXECUTING is a wait too —
                         // the 09:09:51 nudge (s-e919d08c) fired during a
                         // two-minute `secrets-run` the user had just approved.
@@ -482,7 +486,7 @@ pub async fn run_stall_watchdog(
                         && !activity.holds_wakes()
                     {
                         nudged_at = Some(broadcasts);
-                        deliver_idle_nudge(&session_id, idle_watch, &bridge).await;
+                        deliver_idle_nudge(&session_id, idle_watch, &bridge, &unread).await;
                     }
                 } else if decision.chip && nudged_at == Some(broadcasts) {
                     // The wedge outlived this window's one nudge — measured in
@@ -500,10 +504,7 @@ pub async fn run_stall_watchdog(
                             .mark_awaiting_user_for(
                                 session_id.clone(),
                                 "system".to_string(),
-                                "This session went idle with nothing declared — \
-                                 no halt, no question, no gate — and the nudge \
-                                 went unanswered. Send a message to resume."
-                                    .to_string(),
+                                idle_halt_reason(&unread),
                             )
                             .await;
                     }
@@ -518,21 +519,62 @@ pub async fn run_stall_watchdog(
     }
 }
 
-/// Persist the chat-visible notice and the declare-state nudge as host rows,
-/// then RELEASE THE RING with the executor summoned so it is dealt a real turn
-/// that reads them (rc3 D19 — no stdin write; the body says why). Best-effort on
-/// every edge: a failed insert degrades to the chip alone (already emitted by
-/// the caller).
-async fn deliver_idle_nudge(session_id: &str, idle_watch: &IdleWatch, bridge: &SignalingBridge) {
-    const NOTICE: &str =
-        "Session idled with no question or halt parked — nudged the executor to declare state.";
-    const NUDGE: &str = "This session went idle with no question parked and no \
-        halt flag — the user cannot tell settled from stalled. Declare state now, with a \
+/// The gates of an idle session that nobody reads, as the subject of a
+/// sentence: "Gate a is" or "Gates a, b are".
+fn unread_gates_are(unread: &[String]) -> String {
+    let (gates, are) = if unread.len() == 1 { ("Gate", "is") } else { ("Gates", "are") };
+    format!("{gates} {} {are}", unread.join(", "))
+}
+
+/// The reason of the halt the watchdog declares when its nudge went unanswered.
+fn idle_halt_reason(unread: &[String]) -> String {
+    if unread.is_empty() {
+        return "This session went idle with nothing declared — no halt, no question, no gate — and the nudge \
+                went unanswered. Send a message to resume."
+            .to_string();
+    }
+    format!(
+        "This session went idle and the nudge went unanswered. {} queued, not read by the reviewer and shown to \
+         nobody any more; nothing runs. Send a message to resume: it also shows a queued gate to its reviewer again, \
+         unless the gate's card was answered \"Drop it\".",
+        unread_gates_are(unread)
+    )
+}
+
+/// The nudge the executor reads.
+fn idle_nudge(unread: &[String]) -> String {
+    const DECLARE: &str = "Declare state now, with a \
         tool rather than bare prose: continue work the user already directed if any \
         remains; park a question with your recommendation (ask_user_choice); yield with \
         a reason (halt / mark_awaiting_user); or ask to close if the task is done. Never \
         invent a direction or new work to satisfy this nudge — if no user-given \
         direction exists, the right response IS the question: ask which direction.";
+    if unread.is_empty() {
+        return format!(
+            "This session went idle with no question parked and no halt flag — the user cannot tell settled from \
+             stalled. {DECLARE}"
+        );
+    }
+    format!(
+        "This session went idle. {} queued and shown to no reviewer any more, so waiting changes nothing: issue the \
+         identical command again (for a close card: call close_session again) to have it shown, or \
+         withdraw_question to drop it. bot-hq put a card about it in the user's tray, in the name of the gate's asker. \
+         {DECLARE}",
+        unread_gates_are(unread)
+    )
+}
+
+/// Persist the chat-visible notice and the declare-state nudge as host rows,
+/// then RELEASE THE RING with the executor summoned so it is dealt a real turn
+/// that reads them (rc3 D19 — no stdin write; the body says why). Best-effort on
+/// every edge: a failed insert degrades to the chip alone (already emitted by
+/// the caller).
+async fn deliver_idle_nudge(session_id: &str, idle_watch: &IdleWatch, bridge: &SignalingBridge, unread: &[String]) {
+    let notice = if unread.is_empty() {
+        "Session idled with no question or halt parked — nudged the executor to declare state.".to_string()
+    } else {
+        format!("Session idled. {} queued and shown to no reviewer any more — nudged the executor.", unread_gates_are(unread))
+    };
     // TWO rows, because this site says two different things. NOTICE is the
     // one-line summary the user reads in the chat; NUDGE is the instruction
     // the executor reads. Before B5 Task 2 only NOTICE was recorded and NUDGE
@@ -549,7 +591,7 @@ async fn deliver_idle_nudge(session_id: &str, idle_watch: &IdleWatch, bridge: &S
         Some(bridge),
         session_id,
         MessageKind::SystemNotice,
-        NOTICE,
+        notice,
         None,
     )
     .await;
@@ -561,7 +603,7 @@ async fn deliver_idle_nudge(session_id: &str, idle_watch: &IdleWatch, bridge: &S
         Some(bridge),
         session_id,
         MessageKind::SystemNotice,
-        NUDGE,
+        idle_nudge(unread),
         Some(Envelope::phase(phase.name()).with_system_prefix("[System: declare the session's state]")),
     )
     .await
@@ -741,6 +783,22 @@ mod tests {
         assert!(idle_unflagged_decision(OVER, 3, bridge.has_running_gate("s1"), None, false, false, false, GRACE).nudge);
     }
 
+    /// An idle session whose gate nobody is shown any more: the nudge and the
+    /// halt name the gate, and neither says that no gate waits.
+    #[test]
+    fn an_idle_session_is_told_of_the_gate_nobody_reads() {
+        let one = ["gate-1".to_string()];
+        let nudge = idle_nudge(&one);
+        assert!(nudge.starts_with("This session went idle. Gate gate-1 is queued and shown to no reviewer any more,"), "{nudge}");
+        assert!(nudge.contains("issue the identical command again") && nudge.contains("withdraw_question") && nudge.contains("Declare state now"), "{nudge}");
+        assert!(!nudge.contains("no question parked"), "a card about it is parked: {nudge}");
+        let halt = idle_halt_reason(&["gate-1".to_string(), "gate-2".to_string()]);
+        assert!(halt.contains("Gates gate-1, gate-2 are queued, not read") && !halt.contains("no gate"), "{halt}");
+        assert!(halt.ends_with("unless the gate's card was answered \"Drop it\"."), "{halt}");
+        assert!(idle_nudge(&[]).starts_with("This session went idle with no question parked and no halt flag"));
+        assert!(idle_halt_reason(&[]).contains("no halt, no question, no gate"));
+    }
+
     #[test]
     fn idle_decision_nudges_once_per_user_silence_window() {
         // Already nudged at broadcast #3 → chip stays, nudge doesn't repeat.
@@ -809,7 +867,7 @@ mod tests {
         bridge
             .register_session_sequencer("s1".to_string(), ring_tx)
             .await;
-        deliver_idle_nudge("s1", &idle_watch, &bridge).await;
+        deliver_idle_nudge("s1", &idle_watch, &bridge, &[]).await;
 
         let rows = storage.channel_after("s1", 0, 100).await.unwrap().rows;
         assert_eq!(rows.len(), 2, "NOTICE and NUDGE are separate messages");

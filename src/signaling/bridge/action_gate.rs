@@ -2069,9 +2069,13 @@ impl ParkOutcome {
 /// declared "for the review" is what keeps it from happening (#156, #179).
 pub(crate) const QUEUED_WHAT_NOW: &str = "Do NOT post the body yourself, and do NOT re-issue unless a row of \
      bot-hq's asks for it. End your turn now without a halt: that deals the reviewer. A halt, also a temporary \
-     one, keeps the reviewer from reading until it ends. You do not need one: while the gate is queued the idle \
-     watchdog stays quiet, and the session stops by itself when the gate parks for the user. If you want a halt, \
+     one, keeps the reviewer from reading until it ends. You do not need one: while bot-hq shows the gate to its \
+     reviewer the idle watchdog stays quiet, and the session stops by itself when the gate parks for the user. If you want a halt, \
      declare it on your next turn.";
+
+/// What every notice of a queued gate tells its reviewer.
+pub(super) const NOT_A_READ: &str =
+    "A pass is not a read, and neither is a turn you end with a halt: the gate stays queued.";
 
 /// The agent-facing text for a QUEUED outward publish. Says what happens next
 /// and — load-bearing — that ending the turn without a halt is right here and
@@ -2681,7 +2685,7 @@ impl SignalingBridge {
                  it reads, and whether its prerequisites have happened. To stop it, file a \
                  `blocking` finding with gate_id \"{gate_id}\" (say why: a step that must come \
                  first, a broader read than needed). To let it park for the user, end this turn with \
-                 one line that says you read it. A pass is not a read: the gate stays queued.",
+                 one line that says you read it. {NOT_A_READ}",
                 read.kind.label(),
                 read.entry,
                 read.kind.label(),
@@ -2699,8 +2703,7 @@ impl SignalingBridge {
                  including any script text, which bot-hq cannot parse — what it reads or changes, \
                  under whose credentials, and whether its prerequisites have happened. To stop it, \
                  file a `blocking` finding with gate_id \"{gate_id}\" (say why). To let it park for the \
-                 user, end this turn with one line that says you read it. A pass is not a read: the \
-                 gate stays queued."
+                 user, end this turn with one line that says you read it. {NOT_A_READ}"
             ),
             QueueSubject::PolicyWrite => format!(
                 "🛠 Local policy write queued for review (gate {gate_id}) — {agent} proposes the project's \
@@ -2709,7 +2712,7 @@ impl SignalingBridge {
                  nothing connects to the database now, but every later prod_read uses this target, \
                  login and password source. Read them. To stop it, file a `blocking` finding with \
                  gate_id \"{gate_id}\" (say why). To let it park for the user, end this turn with one line that \
-                 says you read it. A pass is not a read: the gate stays queued."
+                 says you read it. {NOT_A_READ}"
             ),
             QueueSubject::Publish => format!(
             "📨 Outward publish queued for review (gate {gate_id}) — {agent} wants to run:\n\
@@ -2719,7 +2722,7 @@ impl SignalingBridge {
              gate_id \"{gate_id}\". A `blocking` finding with NO gate_id withdraws EVERY \
              queued publish, so a blocking finding about something else should pass \
              gate_id \"none\". To let it {after_review}, end this turn with one line that says you \
-             read it. A pass is not a read: the gate stays queued."
+             read it. {NOT_A_READ}"
         ),
         };
         let envelope = exact.into_envelope();
@@ -2831,7 +2834,7 @@ impl SignalingBridge {
              gate was revised; read this one on this turn. To stop THIS publish, file a `blocking` \
              finding with gate_id \"{gate_id}\"; to ask for another revision, an `advisory` one with \
              that gate_id. To let it {after_review}, end this turn with one line that says you read it. \
-             A pass is not a read: the gate stays queued."
+             {NOT_A_READ}"
         );
         let envelope = exact.into_envelope();
         // A revision the wire would cut is not re-posted (test `0929fd7e`): the
@@ -7085,7 +7088,7 @@ mod tests {
             let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
             let first = body_row_of(&storage, &gate).await;
             let told = message_by_id(&storage, first).await;
-            assert!(told.content.contains("end this turn with one line that says you read it. A pass is not a read: the gate stays queued."), "{}", told.content);
+            assert!(told.content.contains("end this turn with one line that says you read it. A pass is not a read, and neither is a turn you end with a halt: the gate stays queued."), "{}", told.content);
             deal(&bridge, &storage, eyes, first, 1).await;
             drain(&mut ring);
             bridge.reviewer_turn_ended("s1", eyes, 1, end, false).await;
@@ -7215,6 +7218,276 @@ mod tests {
         deal(&bridge, &storage, eyes, body_row_of(&storage, &gate).await, 90).await;
         bridge.reviewer_turn_ended("s1", eyes, 90, TurnEnd::Completed, false).await;
         assert_eq!(status_of(&storage, &gate).await, "pending");
+    }
+
+    /// A controller's running session beside `s1`: its credential, and what
+    /// says that it runs, for as long as the test holds it.
+    async fn controller_beside(
+        bridge: &Arc<SignalingBridge>,
+        storage: &crate::storage::Storage,
+    ) -> (Option<super::super::McpTokenProof>, Arc<crate::core::ActivityTracker>) {
+        storage.create_session("c", "controller", None).await.unwrap();
+        storage.ensure_session_roster("c", 2).await.unwrap();
+        for sql in [
+            "UPDATE roles SET capabilities = '[\"control_bot_hq\"]' WHERE slug = 'hands'",
+            "UPDATE session_participants SET capabilities = '[\"control_bot_hq\"]' WHERE session_id = 'c' AND slug = 'hands'",
+        ] {
+            sqlx::query(sql).execute(storage.pool()).await.unwrap();
+        }
+        let running = crate::core::ActivityTracker::new(
+            "c",
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::clone(bridge),
+            vec!["hands".into(), "eyes".into()],
+        );
+        bridge.register_session_activity("c".into(), Arc::downgrade(&running)).await;
+        bridge.register_mcp_token("c", "hands", "fixture-token");
+        (bridge.mcp_token_proof("c", "hands", Some("fixture-token")), running)
+    }
+
+    async fn control(bridge: &Arc<SignalingBridge>, proof: &Option<super::super::McpTokenProof>, request: serde_json::Value) -> serde_json::Value {
+        let request = serde_json::from_value(request).unwrap();
+        bridge.app_control("c", "hands", request, proof.as_ref()).await.unwrap()["result"].clone()
+    }
+
+    /// A gate for `cmd`, passed twice by its reviewer.
+    async fn passed_twice(bridge: &Arc<SignalingBridge>, storage: &crate::storage::Storage, eyes: i64, cmd: &str, epoch: u64) -> String {
+        let (gate, _) = queued(bridge.park_gated_command("s1", "hands", cmd).await.unwrap());
+        for epoch in [epoch, epoch + 1] {
+            deal(bridge, storage, eyes, body_row_of(storage, &gate).await, epoch).await;
+            bridge.reviewer_turn_ended("s1", eyes, epoch, super::super::TurnEnd::Passed, false).await;
+        }
+        gate
+    }
+
+    async fn unread_card_of(storage: &crate::storage::Storage, gate: &str) -> crate::storage::SessionTrayEntry {
+        let id = crate::storage::unread_card_id(gate, body_row_of(storage, gate).await);
+        storage.get_tray_entry(&id).await.unwrap().expect("a card about the unread gate")
+    }
+
+    /// A gate that is shown no more does not rest on a row of the channel: an
+    /// ordinary question says so, which the journal records as a decision that
+    /// waits. It names the gate, one masked line of the command, nothing of the
+    /// body, and it opens no gate of its own.
+    #[tokio::test]
+    async fn a_gate_nobody_reads_is_put_before_the_user_as_a_question() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, body) = outward_fixture(&data, &repo).await;
+        let mut ring = ring_for(&bridge).await;
+        let mut events = bridge.subscribe();
+        let cmd = format!("gh issue comment 5 --body-file {path} # ghp_abcdefghijklmnopqrstuvwxyz0123456789\n# a second line");
+        let gate = passed_twice(&bridge, &storage, eyes, &cmd, 1).await;
+        let card = unread_card_of(&storage, &gate).await;
+        assert_eq!((card.kind.as_str(), card.status.as_str(), card.agent.as_str()), ("choice", "pending", "hands"));
+        assert!(!crate::storage::is_gate_row(&card.kind, card.options_json.as_deref()) && card.command_text.is_none());
+        assert!(gate_opened_in(&drain(&mut ring)).is_empty(), "it halts nothing");
+        assert!(
+            card.prompt.starts_with(&format!(
+                "Written by bot-hq in the name of hands: gate {gate} was not read by its reviewer: eyes passed twice on it. It \
+                 stays queued and nothing runs. Your answer here approves nothing.\n\nhands asked to run: gh issue comment 5 --body-file "
+            )),
+            "{}",
+            card.prompt
+        );
+        assert!(!card.prompt.contains("ghp_abcdef") && !card.prompt.contains("a second line") && card.prompt.ends_with(" …"), "{}", card.prompt);
+        assert!(body.lines().all(|line| !card.prompt.contains(line)), "{}", card.prompt);
+        assert_eq!(card.options_json.as_deref(), Some(r#"["Show it to eyes again","Drop it (hands withdraws it)"]"#));
+        let journal = bridge.control_event_journal_for_tests();
+        while let Ok(event) = events.try_recv() {
+            journal.record(&event).await;
+        }
+        let kinds = [crate::storage::ATTENTION_KINDS[0].to_string()];
+        let page = storage.control_events_page(0, Some(&["s1".to_string()]), Some(&kinds), 10).await.unwrap();
+        let waits: Vec<_> = page.events.iter().map(|e| (e.kind.as_str(), e.ref_id.as_deref())).collect();
+        assert_eq!(waits, vec![("decision_pending", Some(card.choice_id.as_str()))], "a kind every default watch takes");
+
+        // Said once, also by the passes that follow; and none of them waits.
+        for _ in 0..3 {
+            bridge.show_idle_reviews_again().await;
+        }
+        let cards = |rows: Vec<crate::storage::SessionTrayEntry>| rows.iter().filter(|r| r.choice_id.starts_with("unread-")).count();
+        assert_eq!(cards(storage.tray_entries_for_session("s1").await.unwrap()), 1);
+        assert_eq!(status_of(&storage, &gate).await, "queued");
+        assert_eq!(bridge.unread_gates("s1"), vec![gate.clone()]);
+        assert!(storage.has_pending_tray("s1").await.unwrap());
+        assert!(!storage.has_pending_tray_besides("s1", &bridge.unread_gates("s1")).await.unwrap(), "the idle nudge is not silenced");
+        // A card whose write was refused (a Pause) is parked by the next pass;
+        // one its asker withdrew is not.
+        sqlx::query("DELETE FROM session_tray WHERE choice_id = ?").bind(&card.choice_id).execute(storage.pool()).await.unwrap();
+        bridge.show_idle_reviews_again().await;
+        assert_eq!(status_of(&storage, &card.choice_id).await, "pending");
+        // The asker takes the gate back: its card goes with it.
+        assert!(bridge.withdraw_question(&gate, Some("hands")).await);
+        bridge.show_idle_reviews_again().await;
+        assert_eq!(status_of(&storage, &card.choice_id).await, "withdrawn");
+    }
+
+    /// Neither answer approves the gate: the first shows it to its reviewer
+    /// again, the second leaves it to its asker. A controller's answer is on
+    /// record as that controller's.
+    #[tokio::test]
+    async fn no_answer_to_the_card_about_an_unread_gate_approves_the_gate() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let mut ring = ring_for(&bridge).await;
+        let (proof, _running) = controller_beside(&bridge, &storage).await;
+        let gate = passed_twice(&bridge, &storage, eyes, &format!("gh issue comment 5 --body-file {path}"), 1).await;
+        let card = unread_card_of(&storage, &gate).await;
+        let before = body_row_of(&storage, &gate).await;
+        drain(&mut ring);
+
+        bridge.resolve_choice(&card.choice_id, "Drop it (hands withdraws it)".into()).await.unwrap();
+        for _ in 0..3 {
+            bridge.show_idle_reviews_again().await;
+        }
+        let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.body_row_id, row.reviewed_at.is_some()), ("queued", Some(before), false), "its asker withdraws it");
+        assert!(summons_in(&drain(&mut ring)).is_empty());
+        // Nor does a message show it once it is to be dropped; the watchdog
+        // still names it.
+        let send = serde_json::json!({"action": "send", "session_id": "s1", "request_id": "later", "text": "go on"});
+        control(&bridge, &proof, send).await;
+        bridge.show_idle_reviews_again().await;
+        assert_eq!(body_row_of(&storage, &gate).await, before);
+        assert_eq!(bridge.unread_gates("s1"), vec![gate.clone()]);
+
+        // The asker has it shown again after all, and it is passed again.
+        let _ = queued(bridge.park_gated_command("s1", "hands", &format!("gh issue comment 5 --body-file {path}")).await.unwrap());
+        for epoch in [10, 11] {
+            deal(&bridge, &storage, eyes, body_row_of(&storage, &gate).await, epoch).await;
+            bridge.reviewer_turn_ended("s1", eyes, epoch, super::super::TurnEnd::Passed, false).await;
+        }
+        let second = unread_card_of(&storage, &gate).await;
+        assert_ne!(second.choice_id, card.choice_id, "one card for each showing");
+        let before = body_row_of(&storage, &gate).await;
+        drain(&mut ring);
+        // The call `app_control`'s `answer` ends in, with the claim it is made under.
+        let actor = crate::storage::ControlActor {
+            session_id: "c".into(),
+            participant_id: storage.participant_by_slug("c", "hands").await.unwrap().unwrap().id,
+            slug: "hands".into(),
+        };
+        let sha = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&second).unwrap()))
+        };
+        let claim = bridge.control_claim(actor, proof.as_ref(), "s1".into(), sha).await.unwrap();
+        bridge.resolve_choice_attributed(&second.choice_id, "Show it to eyes again".into(), false, Some(&claim)).await.unwrap();
+        let answered = storage.get_tray_entry(&second.choice_id).await.unwrap().unwrap();
+        let actor: serde_json::Value = serde_json::from_str(answered.decision_actor_json.as_deref().expect("the controller's, by name")).unwrap();
+        assert_eq!((actor["session_id"].as_str(), actor["slug"].as_str()), (Some("c"), Some("hands")));
+        assert_eq!(storage.user_words("s1", 10_000).await.unwrap().len(), 1, "the user's own answer above, and no other");
+        assert_eq!(status_of(&storage, &gate).await, "queued", "an answer approves nothing");
+
+        bridge.show_idle_reviews_again().await;
+        let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.reviewed_at.is_some()), ("queued", false));
+        let again = row.body_row_id.unwrap();
+        assert!(again > before && summons_in(&drain(&mut ring)).contains(&eyes));
+        let shown = message_by_id(&storage, again).await.content;
+        assert!(shown.starts_with(&format!("Shown again: gate {gate} is still queued, and an answer to its card asked for it.")), "{shown}");
+        assert!(bridge.unread_gates("s1").is_empty(), "its count starts over");
+    }
+
+    /// The way on a controller has without answering a card: a message into the
+    /// session. A watch's notice and a host row are none, and a card that says
+    /// what is true no longer goes.
+    #[tokio::test]
+    async fn a_controllers_message_shows_an_unread_gate_again() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let mut ring = ring_for(&bridge).await;
+        let (proof, _running) = controller_beside(&bridge, &storage).await;
+        let send = |request: &str| serde_json::json!({"action": "send", "session_id": "s1", "request_id": request, "text": "go on"});
+        control(&bridge, &proof, send("before")).await;
+        let gate = passed_twice(&bridge, &storage, eyes, &format!("gh issue comment 5 --body-file {path}"), 1).await;
+        let card = unread_card_of(&storage, &gate).await;
+        let before = body_row_of(&storage, &gate).await;
+        let notice = storage.post_to_channel("s1", "system", None, "system_notice", "a watch's notice", None).await.unwrap().message_id();
+        sqlx::query(
+            "INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id) \
+             SELECT 'c', id, 'watch:w1', 's1', 'x', ? FROM session_participants WHERE session_id = 'c' AND slug = 'hands'",
+        )
+        .bind(notice)
+        .execute(storage.pool())
+        .await
+        .unwrap();
+        bridge.show_idle_reviews_again().await;
+        assert_eq!(body_row_of(&storage, &gate).await, before, "neither an earlier message nor a watch's notice");
+        drain(&mut ring);
+
+        control(&bridge, &proof, send("after")).await;
+        bridge.show_idle_reviews_again().await;
+        let again = body_row_of(&storage, &gate).await;
+        assert!(again > before && summons_in(&drain(&mut ring)).contains(&eyes));
+        let shown = message_by_id(&storage, again).await.content;
+        assert!(shown.starts_with(&format!("Shown again: gate {gate} is still queued, and a message reached this session.")), "{shown}");
+        assert_eq!(status_of(&storage, &gate).await, "queued");
+        bridge.show_idle_reviews_again().await;
+        assert_eq!(status_of(&storage, &card.choice_id).await, "withdrawn", "it was shown again");
+        assert_eq!(body_row_of(&storage, &gate).await, again, "one message, one showing");
+
+        // The same at the provider's limit, where no reset is known: bot-hq
+        // waits for a message, and it shows the gate.
+        deal(&bridge, &storage, eyes, again, 20).await;
+        bridge.reviewer_turn_ended("s1", eyes, 20, super::super::TurnEnd::AtLimit, false).await;
+        bridge.show_idle_reviews_again().await;
+        assert_eq!(body_row_of(&storage, &gate).await, again);
+        control(&bridge, &proof, send("resumed")).await;
+        bridge.show_idle_reviews_again().await;
+        let last = body_row_of(&storage, &gate).await;
+        assert!(last > again);
+        deal(&bridge, &storage, eyes, last, 21).await;
+        bridge.reviewer_turn_ended("s1", eyes, 21, super::super::TurnEnd::Completed, false).await;
+        assert_eq!(status_of(&storage, &gate).await, "pending", "read, so it goes on to the user");
+    }
+
+    /// A message from before the stop asks for nothing: however often the
+    /// background pass looks, the stop stands, the gate stays among those the
+    /// watchdog names, and nobody is summoned.
+    #[tokio::test]
+    async fn an_earlier_message_leaves_an_unread_gate_stopped() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let mut ring = ring_for(&bridge).await;
+        let (proof, _running) = controller_beside(&bridge, &storage).await;
+        let send = serde_json::json!({"action": "send", "session_id": "s1", "request_id": "before", "text": "go on"});
+        control(&bridge, &proof, send).await;
+        assert!(storage.newest_message_from_outside("s1").await.unwrap().is_some());
+        let gate = passed_twice(&bridge, &storage, eyes, &format!("gh issue comment 5 --body-file {path}"), 1).await;
+        let before = body_row_of(&storage, &gate).await;
+        drain(&mut ring);
+        for pass in 1..=3 {
+            bridge.show_idle_reviews_again().await;
+            assert_eq!(bridge.unread_gates("s1"), vec![gate.clone()], "pass {pass}");
+            assert_eq!(body_row_of(&storage, &gate).await, before, "pass {pass}");
+        }
+        assert!(summons_in(&drain(&mut ring)).is_empty());
+        assert_eq!(status_of(&storage, &unread_card_of(&storage, &gate).await.choice_id).await, "pending", "its card waits on");
+    }
+
+    /// A card that outlived a relaunch: the new ring shows the gate again, and
+    /// the card, which speaks of the earlier showing, goes.
+    #[tokio::test]
+    async fn a_card_about_an_unread_gate_does_not_outlive_the_next_showing() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _old = ring_for(&bridge).await;
+        let gate = passed_twice(&bridge, &storage, eyes, &format!("gh issue comment 5 --body-file {path}"), 1).await;
+        let card = unread_card_of(&storage, &gate).await;
+        let before = body_row_of(&storage, &gate).await;
+        // What is known of reads and showings lives in memory only.
+        bridge.review_reads.lock().unwrap().clear();
+        let _new = ring_for(&bridge).await;
+        assert!(body_row_of(&storage, &gate).await > before);
+        bridge.show_idle_reviews_again().await;
+        assert_eq!(status_of(&storage, &card.choice_id).await, "withdrawn");
+        assert_eq!(status_of(&storage, &gate).await, "queued");
     }
 
     /// A blocking finding filed in a turn that was then cut off still withdraws
@@ -7396,6 +7669,13 @@ mod tests {
             bridge.reviewer_turn_ended("s1", eyes, epoch, TurnEnd::Passed, false).await;
         }
         let last = body_row_of(&storage, &gate).await;
+        assert_eq!(
+            unread_card_of(&storage, &gate).await.prompt,
+            format!(
+                "Written by bot-hq in the name of hands: gate {gate} was not read by its reviewer: eyes passed twice on it. It \
+                 stays queued and nothing runs. Your answer here approves nothing.\n\nhands asked to close the session."
+            )
+        );
         let rows = storage.messages_for_session("s1", None).await.unwrap();
         assert!(rows.iter().any(|m| m.content.contains("eyes passed twice on it. hands: to have it shown again, call close_session again;")), "{:?}", rows.last().map(|m| &m.content));
         bridge.close_requested_again("s1", "hands").await;
