@@ -563,7 +563,8 @@ impl Library {
     /// whose task broke off: what became of the file is not known ([`made`]).
     ///
     /// What lands can differ from `content`: secret-shaped text is redacted on
-    /// the way. Read the file again before writing it again.
+    /// the way, except on lines the file already holds. Read the file again
+    /// before writing it again.
     ///
     /// The planner writes on the user's own click, so it may shrink a file;
     /// a `Writer::Driver` keeps the bridge's guard against a replace that

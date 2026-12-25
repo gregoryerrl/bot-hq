@@ -217,11 +217,13 @@ pub fn redact_json(value: &serde_json::Value) -> std::borrow::Cow<'_, serde_json
 
 /// `text` with `spans` (sorted, disjoint) replaced by their markers.
 fn replace_spans(text: &str, spans: &[SecretSpan]) -> String {
-    replace_spans_at(text, spans).0
+    mask_spans(text, spans).0
 }
 
-/// [`replace_spans`], and the byte each marker starts at in the result.
-fn replace_spans_at(text: &str, spans: &[SecretSpan]) -> (String, Vec<usize>) {
+/// [`replace_spans`], and the byte each marker starts at in the result — for
+/// the writer that chooses which of [`find_redactable`]'s spans it masks and
+/// names their lines (`cl_write`, feedback #251).
+pub fn mask_spans(text: &str, spans: &[SecretSpan]) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
     let mut markers = Vec::with_capacity(spans.len());
@@ -278,24 +280,12 @@ pub fn redact_counting(text: String) -> (String, usize) {
     }
 }
 
-/// [`redact_string`], plus the byte each marker starts at in the result — for
-/// a writer that names the lines (feedback #251).
-pub fn redact_placed(text: String) -> (String, Vec<usize>) {
-    match find_redactable(&text) {
-        spans if spans.is_empty() => (text, Vec::new()),
-        spans => replace_spans_at(&text, &spans),
-    }
-}
-
-/// How many lines a [`redaction_note`] names.
+/// How many lines a [`redaction_note`] or a [`left_note`] names.
 const NOTED_LINES: usize = 20;
 
-/// What a write's reply appends when `n > 0` secrets in it were replaced, so
-/// the agent knows the stored text holds markers where it wrote secrets — and
-/// matches the marker, not the secret, if it edits it later. `lines`: the
-/// stored file's lines that hold them, empty where the writer does not know.
-pub fn redaction_note(n: usize, lines: &[usize]) -> String {
-    let on = match lines {
+/// ", on lines 7, 9 of the stored file"; empty for no lines.
+fn on_lines(lines: &[usize]) -> String {
+    match lines {
         [] => String::new(),
         [line] => format!(", on line {line} of the stored file"),
         _ => {
@@ -306,11 +296,42 @@ pub fn redaction_note(n: usize, lines: &[usize]) -> String {
             };
             format!(", on lines {}{more} of the stored file", named.join(", "))
         }
-    };
+    }
+}
+
+/// What a write's reply appends when `n > 0` secrets in it were replaced, so
+/// the agent knows the stored text holds markers where it wrote secrets — and
+/// matches the marker, not the secret, if it edits it later. `lines`: the
+/// stored file's lines that hold them, empty where the writer does not know.
+pub fn redaction_note(n: usize, lines: &[usize]) -> String {
+    let on = on_lines(lines);
     format!(
         " — {n} secret-shaped string(s) in it were stored as `[redacted: …]` markers{on} \
          (bot-hq redacts secrets in what agents write), so it holds the markers, not the secrets"
     )
+}
+
+/// What a library write's reply appends when `n > 0` secrets in it stand on
+/// lines the file already held and were left raw. `stops_push`: one of them is
+/// of a shape the scan before the library's push refuses ([`stops_push`]).
+pub fn left_note(n: usize, lines: &[usize], stops_push: bool) -> String {
+    let on = on_lines(lines);
+    let push = if stops_push {
+        "; the library's push is refused while a secret of a known format stands there"
+    } else {
+        ""
+    };
+    format!(
+        " — {n} secret-shaped string(s) in it were left as they are{on}, because the file \
+         already held those lines{push}"
+    )
+}
+
+/// Whether any of `spans` in `text` holds what a push refusal looks for: a
+/// secret of a known format, not one that only its key marks.
+pub fn stops_push(text: &str, spans: &[SecretSpan]) -> bool {
+    !spans.is_empty()
+        && find_secrets(text).iter().any(|s| spans.iter().any(|w| s.start < w.end && w.start < s.end))
 }
 
 /// The first secret in `body`, if any — what a push refusal names.
@@ -561,7 +582,7 @@ mod tests {
 
     /// B4 (#217): **the redaction doors, pinned.** Every production call of a
     /// redacting function — `redact`, `redact_string`, `redact_json`,
-    /// `redact_counting`, `redact_placed`, `find_redactable`, and `meeting::
+    /// `redact_counting`, `mask_spans`, `find_redactable`, and `meeting::
     /// external::clip_chars`, which redacts before it cuts — counted per file. Each of
     /// them reaches [`find_redactable`], so each door takes assignments as
     /// well as shapes. A new door, or one that stops redacting, is then a
@@ -598,7 +619,7 @@ mod tests {
                     if code.starts_with("//") {
                         continue;
                     }
-                    for name in ["redact", "redact_string", "redact_json", "redact_counting", "redact_placed", "clip_chars", "find_redactable"] {
+                    for name in ["redact", "redact_string", "redact_json", "redact_counting", "mask_spans", "clip_chars", "find_redactable"] {
                         let call = format!("{name}(");
                         let mut from = 0;
                         while let Some(at) = code[from..].find(&call) {
@@ -650,7 +671,7 @@ mod tests {
             ("signaling/bridge/application_control.rs", 1),
             ("signaling/bridge/card_note.rs", 1),
             ("signaling/bridge/cl_push.rs", 1),
-            ("signaling/bridge/cl_write.rs", 5),
+            ("signaling/bridge/cl_write.rs", 3),
             ("signaling/bridge/control_ci.rs", 1),
             ("signaling/bridge/control_claim.rs", 1),
             ("signaling/bridge/control_conditions.rs", 1),
@@ -685,7 +706,9 @@ mod tests {
     /// B2 (#217, EYES): the REFUSALS stay shape-only — `scan_file` (the
     /// library push), the publish refusal and the restart repository check
     /// read [`find_secrets`] and never the assignment finder, so prose that
-    /// names a password never blocks a push. Pinned by their callers.
+    /// names a password never blocks a push. Pinned by their callers; the
+    /// three in this file are redaction, `scan_file`'s own reason and
+    /// [`stops_push`](super::stops_push), which says what that refusal will do.
     #[test]
     fn the_refusals_read_the_shape_finder_alone() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -702,7 +725,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(callers, ["restart/repository.rs", "signaling/bridge/action_gate.rs", "policy/secret_scan.rs", "policy/secret_scan.rs"]);
+        let own = "policy/secret_scan.rs";
+        assert_eq!(callers, ["restart/repository.rs", "signaling/bridge/action_gate.rs", own, own, own]);
         // `scan_file` itself reads shapes only.
         let src = std::fs::read_to_string(root.join("policy/secret_scan.rs")).unwrap();
         let body = &src[src.find("pub fn scan_file(").unwrap()..];
@@ -1003,14 +1027,14 @@ mod tests {
         assert_eq!(out, "[redacted: a GitHub access token] and [redacted: a GitHub access token]");
     }
 
-    /// `redact_placed` says where each marker starts in the text it returns,
-    /// and that text is `redact`'s.
+    /// `mask_spans` says where each marker starts in the text it returns, and
+    /// over every span that text is `redact`'s.
     #[test]
-    fn redact_placed_names_where_each_marker_starts() {
+    fn mask_spans_names_where_each_marker_starts() {
         let gh = fake("ghp_", "1234567890abcdefghijABCDEF");
-        assert_eq!(redact_placed("clean".to_string()), ("clean".to_string(), vec![]));
+        assert_eq!(mask_spans("clean", &[]), ("clean".to_string(), vec![]));
         let text = format!("é {gh}\nand {gh}\n{CANARY_ASSIGNMENT}\n");
-        let (out, at) = redact_placed(text.clone());
+        let (out, at) = mask_spans(&text, &find_redactable(&text));
         assert_eq!(out, redact(&text));
         assert_eq!(at.len(), 3);
         assert!(at.iter().all(|&i| out[i..].starts_with("[redacted: ")), "{out} {at:?}");
@@ -1023,6 +1047,20 @@ mod tests {
         assert!(redaction_note(2, &[7, 9]).contains("on lines 7, 9 of the stored file"));
         let many: Vec<usize> = (1..=23).collect();
         assert!(redaction_note(23, &many).contains(", 19, 20 and 3 more of the stored file"));
+        assert!(left_note(23, &many, false).contains(", 19, 20 and 3 more of the stored file"));
+    }
+
+    /// A push is stopped by a shape, never by an assignment alone, and only
+    /// by one that stands in the spans asked about.
+    #[test]
+    fn stops_push_reads_the_shapes_in_the_given_spans() {
+        let gh = fake("ghp_", "1234567890abcdefghijABCDEF");
+        let text = format!("{CANARY_ASSIGNMENT}\nAPI_TOKEN={gh}\n");
+        let spans = find_redactable(&text);
+        assert_eq!(spans.len(), 2);
+        assert!(!stops_push(&text, &spans[..1]));
+        assert!(stops_push(&text, &spans[1..]));
+        assert!(!stops_push(&text, &[]));
     }
 
     // ---- #217 Part B: the assignment finder in redaction, never in refusals ----

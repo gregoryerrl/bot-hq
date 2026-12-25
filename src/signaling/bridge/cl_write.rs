@@ -7,6 +7,7 @@
 
 use super::util::{normalize_cl_path_input, rel_key, replace_exactly};
 use super::*;
+use crate::policy::secret_scan::{self, SecretSpan};
 use crate::storage::Project;
 use anyhow::Context;
 
@@ -84,17 +85,64 @@ struct Written {
     changed: Option<String>,
     /// The file's size after the write.
     bytes: usize,
-    /// The file's lines that hold a redaction marker this write put there.
-    masked_lines: Vec<usize>,
+    /// What the reply says of the secrets in the text that was sent.
+    secrets: String,
 }
 
-/// The lines of `body` (1-based, ascending, each once) that hold the bytes
-/// `offsets` of a text standing at every `placed`.
-fn lines_of(body: &str, placed: &[usize], offsets: &[usize]) -> Vec<usize> {
-    let mut at: Vec<usize> = placed.iter().flat_map(|base| offsets.iter().map(move |o| base + o)).collect();
-    at.sort_unstable();
+/// The file as a write would leave it, with the secrets in what the write
+/// brings (`spans`, sorted and disjoint in `composed`) replaced by markers —
+/// except one whose every line already stands in `old`, the file as it is now,
+/// byte for byte (several lines: next to each other and in that order). Those
+/// are left (the user's pick `0237d531`, feedback #251). Without an `old`
+/// everything is replaced. Also returns what the reply says of both.
+fn mask_new_secrets(composed: String, old: Option<&str>, spans: Vec<SecretSpan>) -> (String, String) {
+    if spans.is_empty() {
+        return (composed, String::new());
+    }
+    let held: std::collections::HashSet<&str> = old.map(|old| old.split('\n').collect()).unwrap_or_default();
+    let framed = old.map(|old| format!("\n{old}\n"));
+    let stands = |span: &SecretSpan| {
+        let from = composed[..span.start].rfind('\n').map_or(0, |at| at + 1);
+        // A span may end with its last line's break: the line it ends is meant.
+        let last = span.end - 1;
+        let to = composed.as_bytes()[last..].iter().position(|b| *b == b'\n').map_or(composed.len(), |at| last + at);
+        let lines = &composed[from..to];
+        if lines.contains('\n') {
+            framed.as_ref().is_some_and(|old| old.contains(&format!("\n{lines}\n")))
+        } else {
+            held.contains(lines)
+        }
+    };
+    let (left, masked): (Vec<_>, Vec<_>) = spans.into_iter().partition(stands);
+    let (body, markers) = secret_scan::mask_spans(&composed, &masked);
+    let mut note = String::new();
+    if !masked.is_empty() {
+        note.push_str(&secret_scan::redaction_note(masked.len(), &lines_of(&body, &markers)));
+    }
+    if !left.is_empty() {
+        // Where a left string stands in `body`: as far before the next marker,
+        // or before the end, as it stood before that span in `composed`.
+        let offsets: Vec<usize> = left
+            .iter()
+            .map(|span| {
+                let next = masked.partition_point(|m| m.start < span.start);
+                match masked.get(next) {
+                    Some(m) => markers[next] - (m.start - span.start),
+                    None => body.len() - (composed.len() - span.start),
+                }
+            })
+            .collect();
+        let stops = secret_scan::stops_push(&composed, &left);
+        note.push_str(&secret_scan::left_note(left.len(), &lines_of(&body, &offsets), stops));
+    }
+    (body, note)
+}
+
+/// The lines of `body` (1-based, ascending, each once) that hold the bytes at
+/// `offsets` (ascending).
+fn lines_of(body: &str, offsets: &[usize]) -> Vec<usize> {
     let (mut lines, mut line, mut seen) = (Vec::new(), 1, 0);
-    for offset in at {
+    for &offset in offsets {
         line += body.as_bytes()[seen..offset].iter().filter(|b| **b == b'\n').count();
         seen = offset;
         if lines.last() != Some(&line) {
@@ -142,17 +190,17 @@ impl SignalingBridge {
     ) -> Result<String> {
         // **F10: what an AGENT writes to the CL is redacted** (the user's pick
         // `c2ca371d`), so a secret an agent writes never reaches the file, the
-        // library's git history or its remote. On an append only the new text
-        // is redacted — never what the file already holds. The Context Library
-        // tab saves through `tauri_cmd::cl::cl_write_file`, not here, and stays
-        // as the user typed it.
-        let (content, masked) = crate::policy::secret_scan::redact_placed(content);
+        // library's git history or its remote. `write_cl` does it, for all
+        // four callers: only in the text sent, and not on a line the file
+        // already holds ([`mask_new_secrets`]). The Context Library tab saves
+        // through `tauri_cmd::cl::cl_write_file`, not here, and stays as the
+        // user typed it.
         let op = if append {
             WriteOp::Append(content)
         } else {
             WriteOp::Replace(content)
         };
-        self.write_cl(session_id, agent, project, file_path, op, masked, confirm_shrink, confirm_overwrite, None)
+        self.write_cl(session_id, agent, project, file_path, op, confirm_shrink, confirm_overwrite, None)
             .await
     }
 
@@ -192,9 +240,8 @@ impl SignalingBridge {
     ) -> Result<String> {
         // F10, as in `cl_write_file_with`: the new body is redacted; `expected`
         // must match the file as it is.
-        let (content, masked) = crate::policy::secret_scan::redact_placed(content);
         let op = WriteOp::ReplaceIf { content, expected };
-        self.write_cl(session_id, agent, project, file_path, op, masked, confirm_shrink, true, None).await
+        self.write_cl(session_id, agent, project, file_path, op, confirm_shrink, true, None).await
     }
 
     /// [`Self::cl_write_file_if_unchanged`] pinned to the project folder the
@@ -213,9 +260,8 @@ impl SignalingBridge {
         content: String,
         expected: Option<String>,
     ) -> Result<String> {
-        let (content, masked) = crate::policy::secret_scan::redact_placed(content);
         let op = WriteOp::ReplaceIf { content, expected };
-        self.write_cl(session_id, agent, project, file_path, op, masked, false, true, Some(project_root)).await
+        self.write_cl(session_id, agent, project, file_path, op, false, true, Some(project_root)).await
     }
 
     /// Replace `expect_occurrences` occurrences of `old_string` with
@@ -246,10 +292,10 @@ impl SignalingBridge {
             anyhow::bail!("expect_occurrences must be at least 1");
         }
         // F10: only the REPLACEMENT is redacted — `old_string` must match the
-        // file as it is, secrets included. So an edit that merely carries a
-        // user-typed secret through (raw in `old_string`, repeated in
-        // `new_string`) rewrites it to its `[redacted: …]` marker.
-        let (new_string, masked) = crate::policy::secret_scan::redact_placed(new_string);
+        // file as it is, secrets included. So an edit that carries a user-typed
+        // secret (raw in `old_string`, repeated in `new_string`) into a line it
+        // changes rewrites it to its `[redacted: …]` marker; on a line that
+        // comes out as the file held it, it stays.
         let op = WriteOp::Edit {
             old: old_string,
             new: new_string,
@@ -257,7 +303,7 @@ impl SignalingBridge {
         };
         // An edit names the text it changes, so it cannot drop a line it did
         // not name: the replace guard is not its business.
-        self.write_cl(session_id, agent, project, file_path, op, masked, confirm_shrink, false, None)
+        self.write_cl(session_id, agent, project, file_path, op, confirm_shrink, false, None)
             .await
     }
 
@@ -277,9 +323,10 @@ impl SignalingBridge {
         save_user_edit(self.cl_library_root().as_deref(), target, content)
     }
 
-    /// The one guarded write path both tools share. `masked`: where the
-    /// redaction markers start in the text `op` brings; the reply names their
-    /// lines in the stored file.
+    /// The one guarded write path both tools share. `op` brings the text as it
+    /// was sent; its secrets are looked for here, once, before the lock, and
+    /// replaced under it ([`mask_new_secrets`]) before any guard on the result
+    /// reads it. The reply names their lines in the stored file.
     #[allow(clippy::too_many_arguments)]
     async fn write_cl(
         self: &Arc<Self>,
@@ -288,7 +335,6 @@ impl SignalingBridge {
         project: String,
         file_path: String,
         op: WriteOp,
-        masked: Vec<usize>,
         confirm_shrink: bool,
         confirm_overwrite: bool,
         pinned_root: Option<PathBuf>,
@@ -302,16 +348,18 @@ impl SignalingBridge {
         // The cap is re-checked on the RESULT inside the closure (an append or
         // an edit grows a file it never re-emits); this is the cheap early
         // refusal for a body that is over it on its own.
-        let incoming = match &op {
-            WriteOp::Replace(c) | WriteOp::Append(c) | WriteOp::ReplaceIf { content: c, .. } => c.len(),
-            WriteOp::Edit { new, .. } => new.len(),
+        let sent = match &op {
+            WriteOp::Replace(c) | WriteOp::Append(c) | WriteOp::ReplaceIf { content: c, .. } => c,
+            WriteOp::Edit { new, .. } => new,
         };
+        let incoming = sent.len();
         if incoming > MAX_WRITE_BYTES {
             anyhow::bail!(
                 "content is {incoming} bytes — the CL write cap is 1 MiB. CL files are \
                  high-signal study notes; trim or split instead"
             );
         }
+        let found = secret_scan::find_redactable(sent);
         // Normalize the caller's separators to the stored `/` key form BEFORE
         // the guard below. Without this, an agent writing the natural
         // `agents/rain/notes.md` missed a row keyed `agents\rain\notes.md`,
@@ -369,7 +417,6 @@ impl SignalingBridge {
         // blocking write and is checked once the library lock is held — a
         // write queued behind another while the user paused writes nothing.
         let fence = crate::storage::current_commit_fence();
-        let masked_count = masked.len();
         let outcome = tokio::task::spawn_blocking(move || -> Result<Written> {
             // One write at a time, process-wide, from the first read to the
             // last commit (feedback #27/#28 put the git half under this lock;
@@ -422,9 +469,10 @@ impl SignalingBridge {
             // body could be read: a replace over an unreadable existing file
             // must still run the shrink guard and report "replaced".
             // `placed`: where the written text starts in the file — past the old
-            // body for an append, once per occurrence for an edit.
+            // body for an append, once per occurrence for an edit. `composed`
+            // still holds what was sent as it was sent.
             let mut placed = vec![0];
-            let (done, final_content) = match (op, exists, old_body.as_deref()) {
+            let (mut done, composed) = match (op, exists, old_body.as_deref()) {
                 (WriteOp::Append(content), true, Some(existing)) => {
                     let added = content.len();
                     let joined = if existing.trim_end().is_empty() {
@@ -432,25 +480,13 @@ impl SignalingBridge {
                     } else {
                         format!("{}\n\n{content}", existing.trim_end())
                     };
-                    if joined.len() > MAX_WRITE_BYTES {
-                        anyhow::bail!(
-                            "appending would grow '{fp}' to {} bytes — the CL write cap \
-                             is 1 MiB. CL files are high-signal study notes; prune first",
-                            joined.len()
-                        );
-                    }
                     placed = vec![joined.len() - added];
                     (Done::Appended, joined)
                 }
                 (WriteOp::Append(content), false, _) | (WriteOp::Replace(content), false, _) => {
                     (Done::Created, content)
                 }
-                (WriteOp::Replace(content), true, _) => {
-                    if !confirm_shrink {
-                        assert_not_suspicious_shrink(&target, &fp, &content)?;
-                    }
-                    (Done::Replaced, content)
-                }
+                (WriteOp::Replace(content), true, _) => (Done::Replaced, content),
                 (WriteOp::Edit { old, new, expect }, true, Some(existing)) => {
                     // The exact-replace core is shared with `session_doc_edit`
                     // (`util::replace_exactly`), hint text included.
@@ -462,19 +498,6 @@ impl SignalingBridge {
                                 m.hint
                             )
                         })?;
-                    if edited.len() > MAX_WRITE_BYTES {
-                        anyhow::bail!(
-                            "the edit would grow '{fp}' to {} bytes — the CL write cap \
-                             is 1 MiB. CL files are high-signal study notes; prune first",
-                            edited.len()
-                        );
-                    }
-                    // An edit that deletes more than half the file is the same
-                    // accident shape as a partial replace, and takes the same
-                    // flag to confirm.
-                    if !confirm_shrink {
-                        assert_not_suspicious_shrink(&target, &fp, &edited)?;
-                    }
                     placed = existing
                         .match_indices(old.as_str())
                         .enumerate()
@@ -510,9 +533,6 @@ impl SignalingBridge {
                             Self::CL_WRITE_CONFLICT
                         );
                     }
-                    if !confirm_shrink {
-                        assert_not_suspicious_shrink(&target, &fp, &content)?;
-                    }
                     (Done::Replaced, content)
                 }
                 // An edit on a missing file was refused above, and an existing
@@ -523,6 +543,39 @@ impl SignalingBridge {
                     unreachable!("an edit, an append or a conditional replace reaches here only with a body")
                 }
             };
+            // The secrets found in the text sent, at each place it stands. From
+            // here on everything reads the file as it will be stored.
+            let spans = placed
+                .iter()
+                .flat_map(|at| {
+                    found.iter().map(move |s| SecretSpan {
+                        start: at + s.start,
+                        end: at + s.end,
+                        reason: s.reason,
+                    })
+                })
+                .collect();
+            let (final_content, secrets) = mask_new_secrets(composed, old_body.as_deref(), spans);
+            let bytes = final_content.len();
+            if let Done::Edited { new_len, .. } = &mut done {
+                *new_len = bytes;
+            }
+            if bytes > MAX_WRITE_BYTES {
+                let grown = match done {
+                    Done::Appended => format!("appending would grow '{fp}' to {bytes} bytes"),
+                    Done::Edited { .. } => format!("the edit would grow '{fp}' to {bytes} bytes"),
+                    Done::Created | Done::Replaced => format!("'{fp}' would be {bytes} bytes"),
+                };
+                anyhow::bail!(
+                    "{grown} — the CL write cap is 1 MiB. CL files are high-signal study \
+                     notes; prune first"
+                );
+            }
+            // An edit that deletes more than half the file is the same accident
+            // shape as a partial replace, and takes the same flag to confirm.
+            if !confirm_shrink && matches!(done, Done::Replaced | Done::Edited { .. }) {
+                assert_not_suspicious_shrink(&target, &fp, &final_content)?;
+            }
             // Both advisories compare against the pre-write body; neither ever
             // blocks the write.
             // Advisory status-flip lint (issues.md #19).
@@ -571,7 +624,6 @@ impl SignalingBridge {
                     anyhow::bail!("{}", replace_guard_refusal(&fp, &dropped));
                 }
             }
-            let masked_lines = lines_of(&final_content, &placed, &masked);
             atomic_write(&target, &final_content)?;
             // The last step of this write that may fail: past it, nothing may, but by this task breaking
             // off. The native library takes every other failure of a write for one made before anything
@@ -595,15 +647,14 @@ impl SignalingBridge {
                 (Snapshot::NothingToCommit, _) => Some("no change".to_string()),
                 _ => None,
             };
-            let bytes = final_content.len();
-            Ok(Written { done, lint, retired, pre, outside, snapshot, changed, bytes, masked_lines })
+            Ok(Written { done, lint, retired, pre, outside, snapshot, changed, bytes, secrets })
         })
         .await
         .context("CL write task panicked")??;
         // The file is saved: from here to this write's end nothing may return a failure but the word that
         // the index did not take it up (`CL_WRITTEN_NOT_INDEXED`), which the native library takes for a
         // save made (`native::library::made`; see the note at `atomic_write`).
-        let Written { done, lint, retired, pre, outside, snapshot, changed, bytes, masked_lines } = outcome;
+        let Written { done, lint, retired, pre, outside, snapshot, changed, bytes, secrets } = outcome;
         self.record_retired_terms(&session_id, &project, retired, Some(&file_path)).await;
         self.record_cl_write(&session_id, &project, &file_path).await;
         // The reviewer's turn digest lists it (feedback #76).
@@ -706,9 +757,7 @@ impl SignalingBridge {
                 }
             }
         }
-        if masked_count > 0 {
-            msg.push_str(&crate::policy::secret_scan::redaction_note(masked_count, &masked_lines));
-        }
+        msg.push_str(&secrets);
         if let Some(error) = index_error {
             let error = crate::policy::secret_scan::redact_string(format!("{error:#}"));
             anyhow::bail!("{}: {msg}. Indexing failed: {error}. The saved bytes are retained; snapshot status is shown above. Run cl_rescan for project {project:?}; do NOT repeat the write or append.", Self::CL_WRITTEN_NOT_INDEXED);
@@ -3727,5 +3776,190 @@ mod tests {
         let shrunk = write("gone\n", Some(long)).await.expect_err("most of the file was dropped");
         assert!(!shrunk.to_string().starts_with(SignalingBridge::CL_WRITE_CONFLICT), "{shrunk}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), long);
+    }
+
+    // ---- #251: a secret on a line the file already holds is left ----
+
+    use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED};
+    const TOKEN_MARK: &str = "[redacted: a GitHub access token]";
+    const PUSH_REFUSED: &str = "the library's push is refused while a secret of a known format stands there";
+
+    fn token() -> String {
+        format!("{}{}", "ghp_", "1234567890abcdefghijABCDEF")
+    }
+
+    fn key_block(lines: &[&str]) -> String {
+        format!("-----BEGIN {kind}-----\n{}\n-----END {kind}-----", lines.join("\n"), kind = "RSA PRIVATE KEY")
+    }
+
+    /// `stored` typed into notes.md by hand, then `op` by an agent: the file
+    /// after it, and the reply.
+    async fn over(stored: &str, op: WriteOp) -> (String, String) {
+        let (bridge, _storage, tmp) = bridge_with_data_dir().await;
+        let path = tmp.path().join("library/projects/bot-hq/notes.md");
+        std::fs::write(&path, stored).unwrap();
+        let (s, a, p, f) = ("s1".to_string(), "hands".to_string(), "bot-hq".to_string(), "notes.md".to_string());
+        let reply = match op {
+            WriteOp::Replace(body) => bridge.cl_write_file_with(s, a, p, f, body, false, true, true).await,
+            WriteOp::Append(body) => bridge.cl_write_file(s, a, p, f, body, true, true).await,
+            WriteOp::Edit { old, new, expect } => bridge.cl_edit_file(s, a, p, f, old, new, expect, true).await,
+            WriteOp::ReplaceIf { content, expected } => {
+                bridge.cl_write_file_if_unchanged(s, a, p, f, content, expected, true).await
+            }
+        };
+        (std::fs::read_to_string(&path).unwrap(), reply.unwrap())
+    }
+
+    /// The case #251 was filed for: a rewrite that keeps two lines the user
+    /// typed keeps them as they are, and says which. What stands on them stops
+    /// the library's push only where the scan before it can see it.
+    #[tokio::test]
+    async fn a_rewrite_leaves_the_secrets_on_lines_the_file_already_holds() {
+        let token = token();
+        let stored = format!("# a\n{CANARY_ASSIGNMENT}\nuser token: {token}\nold\n");
+        let body = format!("# a\nnew\n{CANARY_ASSIGNMENT}\nuser token: {token}\n");
+        for op in [
+            WriteOp::Replace(body.clone()),
+            WriteOp::ReplaceIf { content: body.clone(), expected: Some(stored.clone()) },
+        ] {
+            let (file, reply) = over(&stored, op).await;
+            assert_eq!(file, body);
+            assert!(!reply.contains("[redacted: "), "{reply}");
+            assert!(reply.contains("2 secret-shaped string(s) in it were left as they are, on lines 3, 4 of the stored file"), "{reply}");
+            assert!(reply.contains(PUSH_REFUSED) && !reply.contains(&token), "{reply}");
+        }
+        let (file, reply) = over(&stored, WriteOp::Replace(format!("# a\n{CANARY_ASSIGNMENT}\n"))).await;
+        assert_eq!(file, format!("# a\n{CANARY_ASSIGNMENT}\n"));
+        assert!(reply.contains("1 secret-shaped string(s) in it were left as they are, on line 2 of"), "{reply}");
+        assert!(!reply.contains("push is refused"), "only its key marks it, the scan does not see it: {reply}");
+    }
+
+    /// Byte for byte: one changed character, a space added at the end or
+    /// another line ending makes a line the agent wrote.
+    #[tokio::test]
+    async fn a_line_that_differs_in_one_byte_is_masked() {
+        let token = token();
+        let stored = format!("user token: {token}\nend\n");
+        for (line, masked) in [
+            (format!("User token: {token}"), format!("User token: {TOKEN_MARK}")),
+            (format!("user token: {token} "), format!("user token: {TOKEN_MARK} ")),
+            (format!("user token: {token}\r"), format!("user token: {TOKEN_MARK}\r")),
+        ] {
+            let (file, reply) = over(&stored, WriteOp::Replace(format!("{line}\nend\n"))).await;
+            assert_eq!(file, format!("{masked}\nend\n"));
+            assert!(reply.contains("on line 1 of the stored file") && !reply.contains("left as they are"), "{reply}");
+        }
+    }
+
+    /// A secret of several lines is left only if they stand together, in that
+    /// order, in the file; otherwise all of it is masked.
+    #[tokio::test]
+    async fn a_key_block_is_left_whole_or_masked_whole() {
+        let (one, two, three) = ("MIIEowIBAAKCAQEA1", "bbbbbbbbbbbbbbbbb2", "ccccccccccccccccc3");
+        let block = key_block(&[one, two]);
+        let mark = "[redacted: a PEM private key block]";
+        let (file, reply) = over(&format!("a\n{block}\nb\n"), WriteOp::Replace(format!("new\n{block}\nb\n"))).await;
+        assert_eq!(file, format!("new\n{block}\nb\n"));
+        assert!(reply.contains("left as they are, on line 2 of") && reply.contains(PUSH_REFUSED), "{reply}");
+
+        let grown = key_block(&[one, two, three]);
+        let (file, _) = over(&format!("a\n{block}\nb\n"), WriteOp::Replace(format!("a\n{grown}\nb\n"))).await;
+        assert_eq!(file, format!("a\n{mark}\nb\n"));
+
+        // Every line of it is in the file, but not next to each other.
+        let apart = format!("a\n{}\nb\n", block.replace('\n', "\n-\n"));
+        let (file, _) = over(&apart, WriteOp::Replace(format!("a\n{block}\nb\n"))).await;
+        assert_eq!(file, format!("a\n{mark}\nb\n"));
+    }
+
+    /// An edit is judged by the whole lines it makes, place by place.
+    #[tokio::test]
+    async fn an_edit_is_judged_by_the_whole_line_it_makes() {
+        let token = token();
+        let edit = |old: &str, new: String, expect| WriteOp::Edit { old: old.into(), new, expect };
+
+        // Half a line sent: the line it makes is in the file already.
+        let stored = format!("user token: {token}\nuser HERE\n");
+        let (file, reply) = over(&stored, edit("HERE", format!("token: {token}"), 1)).await;
+        assert_eq!(file, format!("user token: {token}\nuser token: {token}\n"));
+        assert!(reply.contains("left as they are, on line 2 of"), "{reply}");
+        // …and here it is not.
+        let stored = format!("user token: {token}\nour HERE\n");
+        let (file, _) = over(&stored, edit("HERE", format!("token: {token}"), 1)).await;
+        assert_eq!(file, format!("user token: {token}\nour token: {TOKEN_MARK}\n"));
+
+        // Two places: one left, one masked, each named.
+        let stored = format!("user token: {token}\nour HERE\nuser HERE\n");
+        let (file, reply) = over(&stored, edit("HERE", format!("token: {token}"), 2)).await;
+        assert_eq!(file, format!("user token: {token}\nour token: {TOKEN_MARK}\nuser token: {token}\n"));
+        assert!(reply.contains("1 secret-shaped string(s) in it were stored as") && reply.contains("on line 2 of"), "{reply}");
+        assert!(reply.contains("1 secret-shaped string(s) in it were left as they are, on line 3 of"), "{reply}");
+        assert!(reply.contains(&format!("→ {} bytes", file.len())), "the size is the stored file's: {reply}");
+
+        // The secret's line comes along unchanged; the change is beside it.
+        let stored = format!("user token: {token}\nstate: open\n");
+        let (file, _) = over(&stored, edit(&stored, format!("user token: {token}\nstate: done\n"), 1)).await;
+        assert_eq!(file, format!("user token: {token}\nstate: done\n"));
+    }
+
+    #[tokio::test]
+    async fn an_append_leaves_a_line_the_file_holds_and_masks_a_new_one() {
+        let token = token();
+        let stored = format!("user token: {token}\n");
+        let (file, reply) = over(&stored, WriteOp::Append(format!("user token: {token}\nour token: {token}\n"))).await;
+        assert_eq!(file, format!("user token: {token}\n\nuser token: {token}\nour token: {TOKEN_MARK}\n"));
+        assert!(reply.contains("left as they are, on line 3 of") && reply.contains("markers, on line 4 of"), "{reply}");
+    }
+
+    /// Only the same file counts: a new file, and a line another file holds,
+    /// are masked. So is everything where the file cannot be read as text.
+    #[tokio::test]
+    async fn a_line_from_another_file_or_an_unreadable_one_is_masked() {
+        let (bridge, _storage, tmp) = bridge_with_data_dir().await;
+        let root = tmp.path().join("library/projects/bot-hq");
+        let line = format!("user token: {}\n", token());
+        std::fs::write(root.join("other.md"), &line).unwrap();
+        std::fs::write(root.join("bad.md"), [line.as_bytes(), &[0xff, b'\n']].concat()).unwrap();
+        for file in ["new.md", "bad.md"] {
+            put(&bridge, "s1", file, &line, false).await.unwrap();
+            assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), format!("user token: {TOKEN_MARK}\n"), "{file}");
+        }
+    }
+
+    /// The file a write is judged by is the one it finds once it holds the
+    /// library lock, not the one that stood there when it was called.
+    #[tokio::test]
+    async fn a_write_that_waited_is_judged_by_the_file_it_finds() {
+        let line = format!("user token: {}\n", token());
+        let masked = format!("user token: {TOKEN_MARK}\n");
+        for (before, meanwhile, after) in [("x\n", line.as_str(), &line), (line.as_str(), "x\n", &masked)] {
+            let (bridge, _storage, tmp) = bridge_with_data_dir().await;
+            let path = tmp.path().join("library/projects/bot-hq/notes.md");
+            std::fs::write(&path, before).unwrap();
+            let lock = LIBRARY_GIT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let write = tokio::spawn({
+                let (bridge, body) = (bridge.clone(), line.clone());
+                async move { bridge.cl_write_file_with("s1".into(), "hands".into(), "bot-hq".into(), "notes.md".into(), body, false, true, true).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(!write.is_finished(), "it waits for the library lock");
+            std::fs::write(&path, meanwhile).unwrap();
+            drop(lock);
+            write.await.unwrap().unwrap();
+            assert_eq!(&std::fs::read_to_string(&path).unwrap(), after);
+        }
+    }
+
+    /// Line numbers are those of the stored file, also when a block masked to
+    /// one line stands above a string that is left.
+    #[tokio::test]
+    async fn the_reply_names_the_stored_files_lines_when_some_are_masked_and_some_left() {
+        let block = key_block(&["MIIEowIBAAKCAQEA1", "bbbbbbbbbbbbbbbbb2"]);
+        let stored = format!("é {CANARY_ASSIGNMENT}\nend\n");
+        let line = stored.lines().next().unwrap();
+        let (file, reply) = over(&stored, WriteOp::Replace(format!("top\n{block}\n{line}\nmid\nnew {CANARY_ASSIGNMENT}\n{line}\n"))).await;
+        assert_eq!(file, format!("top\n[redacted: a PEM private key block]\n{line}\nmid\nnew {CANARY_REDACTED}\n{line}\n"));
+        assert!(reply.contains("2 secret-shaped string(s) in it were stored as `[redacted: …]` markers, on lines 2, 5 of"), "{reply}");
+        assert!(reply.contains("2 secret-shaped string(s) in it were left as they are, on lines 3, 6 of"), "{reply}");
     }
 }

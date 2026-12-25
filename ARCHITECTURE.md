@@ -2087,11 +2087,22 @@ inside a string is read one escape level down.
   a CL write with the stored file's lines that hold the markers it put there
   (twenty at most), never what stood there — and a `cl_edit_file` whose `old_string` quotes a secret the file holds only as
   its marker is told to match the marker.
+- **Lines a library file already holds** (#251, the user's pick `0237d531`): a
+  secret in a CL write is left as it is when every line it stands on in the
+  file as it would be written is already in the stored file, byte for byte
+  (several lines: together and in that order). The file read under the library
+  lock counts, no other one; a new or unreadable file has no such lines. The
+  reply names the lines left, and says so when one of them stops the library's
+  push (`mask_new_secrets` in `cl_write.rs`). A session document has no such
+  rule: a rewrite redacts all of it.
 
 **Not redacted, on purpose:**
 - What the user types: the composer and staged sends, a tray free-text answer,
   a custom session doc saved in the UI, Context Library tab edits and folder
-  descriptions, and a follow-up the user writes to a planner task.
+  descriptions, and a follow-up the user writes to a planner task. A secret
+  typed into a library file stays through agents' later writes as long as its
+  line does; a push of the library is refused while one of a known format
+  stands there.
 - A gated command's text (`session_tray.command_text`): it runs exactly as
   written, the approval card and the stale-gate confirm show exactly what runs,
   and five queries match it exactly. The user's recorded exception (tray

@@ -7615,7 +7615,7 @@ mod tests {
         let (err, reply) = call("cl_write_file", json!({"project": "bot-hq", "file_path": "d.md", "content": "HERE\nmiddle\nHERE\nend\n"})).await;
         assert!(!err, "{reply}");
         let (err, reply) = call("cl_edit_file", json!({"project": "bot-hq", "file_path": "d.md", "old_string": "HERE", "new_string": format!("now\nit is {token}"), "expect_occurrences": 2})).await;
-        assert!(!err && reply.contains(&format!("1 {note}, on lines 2, 5 of the stored file")), "{reply}");
+        assert!(!err && reply.contains(&format!("2 {note}, on lines 2, 5 of the stored file")), "{reply}");
         for (file, lines) in [("c.md", vec![2, 6]), ("d.md", vec![2, 5])] {
             let stored = std::fs::read_to_string(tmp.path().join("library/projects/bot-hq").join(file)).unwrap();
             let held: Vec<usize> = stored.lines().enumerate().filter(|(_, l)| l.contains("[redacted: ")).map(|(i, _)| i + 1).collect();
