@@ -49,6 +49,9 @@ struct Turn {
     rows: Vec<i64>,
     dealt_at: String,
     ended: Option<(TurnEnd, String)>,
+    /// For a turn that met the provider's limit: the newest row the channel
+    /// held just before that was recorded.
+    limit_after: Option<i64>,
 }
 
 /// What is known about one row and one participant.
@@ -77,10 +80,13 @@ struct Tries {
     idle: Option<i64>,
 }
 
-/// Since when a gate is not shown any more, and after what.
+/// Since when a gate is not shown any more, and after what. `after`: the newest
+/// row the channel held just before. What came later is told by its row id, not
+/// by its time: two stamps can fall into one millisecond, two rows cannot share
+/// an id (#277).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stopped {
-    at: String,
+    after: i64,
     passes: bool,
 }
 
@@ -108,7 +114,7 @@ impl ReviewReads {
     pub(super) fn dealt(&mut self, participant: i64, epoch: u64, rows: impl IntoIterator<Item = i64>, now: String) {
         let turns = self.turns.entry(participant).or_default();
         if turns.back().is_none_or(|turn| turn.epoch != epoch || turn.ended.is_some()) {
-            turns.push_back(Turn { epoch, rows: Vec::new(), dealt_at: now, ended: None });
+            turns.push_back(Turn { epoch, rows: Vec::new(), dealt_at: now, ended: None, limit_after: None });
             while turns.len() > KEPT_TURNS {
                 turns.pop_front();
             }
@@ -125,6 +131,15 @@ impl ReviewReads {
         let turn = self.turns.get_mut(&participant).and_then(|turns| turns.iter_mut().rev().find(|t| t.epoch == epoch));
         if let Some(turn) = turn.filter(|turn| turn.ended.is_none()) {
             turn.ended = Some((end, now));
+        }
+    }
+
+    /// The turn numbered `epoch` met the provider's limit after the channel's
+    /// row `newest`. Like its ending, it is taken once.
+    pub(super) fn limit_met_after(&mut self, participant: i64, epoch: u64, newest: i64) {
+        let turn = self.turns.get_mut(&participant).and_then(|turns| turns.iter_mut().rev().find(|t| t.epoch == epoch));
+        if let Some(turn) = turn.filter(|turn| matches!(turn.ended, Some((TurnEnd::AtLimit, _)))) {
+            turn.limit_after.get_or_insert(newest);
         }
     }
 
@@ -150,13 +165,15 @@ impl ReviewReads {
     /// that was cut off says nothing about it; any other ending says it works
     /// again.
     pub(super) fn at_limit(&self, participant: i64) -> bool {
-        self.at_limit_since(participant).is_some()
+        self.at_limit_after(participant).is_some()
     }
 
-    fn at_limit_since(&self, participant: i64) -> Option<&str> {
+    /// The channel's newest row when the participant met the limit it is at
+    /// now. `0` where that is not known: every message counts as later then.
+    fn at_limit_after(&self, participant: i64) -> Option<i64> {
         let turns = self.turns.get(&participant).into_iter().flatten().rev();
-        let (end, at) = turns.filter_map(|turn| turn.ended.as_ref()).find(|(end, _)| *end != TurnEnd::CutOff)?;
-        (*end == TurnEnd::AtLimit).then_some(at)
+        let (turn, end) = turns.filter_map(|turn| Some((turn, turn.ended.as_ref()?.0))).find(|(_, end)| *end != TurnEnd::CutOff)?;
+        (end == TurnEnd::AtLimit).then_some(turn.limit_after.unwrap_or(0))
     }
 
     fn stopped(&self, gate: &str) -> Option<&Stopped> {
@@ -184,8 +201,10 @@ impl ReviewReads {
     }
 
     /// `gate`'s body row `row` was shown in a turn that ended as `end` and did
-    /// not read it (`None`: nothing is known of that turn).
-    pub(super) fn not_read(&mut self, gate: &str, row: i64, end: Option<TurnEnd>, now: String) -> Next {
+    /// not read it (`None`: nothing is known of that turn). `newest`: the
+    /// channel's newest row now, which a message must come after to have the
+    /// gate shown again once it is stopped.
+    pub(super) fn not_read(&mut self, gate: &str, row: i64, end: Option<TurnEnd>, newest: i64) -> Next {
         let tries = self.tries.entry(gate.to_string()).or_default();
         if tries.stopped.is_some() {
             return Next::Stopped;
@@ -202,7 +221,7 @@ impl ReviewReads {
             return Next::ShowAgain;
         }
         let passes = tries.passes >= PASSES;
-        tries.stopped = Some(Stopped { at: now, passes });
+        tries.stopped = Some(Stopped { after: newest, passes });
         Next::Stop { passes }
     }
 
@@ -308,6 +327,15 @@ fn unread_card(gate: &SessionTrayEntry, reviewer: &str, passes: bool) -> (String
     (question, vec![format!("Show it to {reviewer} again"), format!("Drop it ({asker} withdraws it)")])
 }
 
+/// The channel's newest row. Where it cannot be read, `0`: a message from
+/// before then shows a gate once more, and none from after is missed.
+pub(super) async fn newest_row(storage: &Storage, session_id: &str) -> i64 {
+    storage.latest_message_id(session_id).await.unwrap_or_else(|error| {
+        tracing::warn!(session_id, %error, "the channel's newest row could not be read; every message counts as later");
+        0
+    })
+}
+
 impl SignalingBridge {
     pub(super) fn review_reads_of<R>(&self, session_id: &str, of: impl FnOnce(&mut ReviewReads) -> R) -> R {
         let mut sessions = self.review_reads.lock().unwrap_or_else(|p| p.into_inner());
@@ -348,7 +376,8 @@ impl SignalingBridge {
         if self.review_reads_of(session_id, |reads| reads.at_limit(reviewer.id)) {
             return;
         }
-        match self.review_reads_of(session_id, |reads| reads.not_read(gate, body_row, end, crate::storage::now_utc())) {
+        let newest = newest_row(storage, session_id).await;
+        match self.review_reads_of(session_id, |reads| reads.not_read(gate, body_row, end, newest)) {
             Next::ShowAgain => {
                 self.show_again(storage, session_id, gate, body_row, &shown_again_because(gate, end), reviewer.id, summon).await;
             }
@@ -401,7 +430,7 @@ impl SignalingBridge {
     async fn asked_to_show_again(&self, storage: &Storage, row: &SessionTrayEntry, reviewer: &Participant) -> Option<String> {
         let (session, gate) = (row.session_id.as_str(), &row.choice_id);
         let (stopped, limited) = self.review_reads_of(session, |reads| {
-            (reads.stopped(gate).cloned(), reads.at_limit_since(reviewer.id).map(str::to_string))
+            (reads.stopped(gate).cloned(), reads.at_limit_after(reviewer.id))
         });
         let mut lead = None;
         if let Some(stopped) = &stopped {
@@ -423,9 +452,9 @@ impl SignalingBridge {
         if lead.is_none() {
             // Whichever is later: at the limit, a message sent before the last
             // turn met it changes nothing.
-            let since = stopped.map(|s| s.at).max(limited)?;
+            let after = stopped.map(|s| s.after).max(limited)?;
             let newest = storage.newest_message_from_outside(session).await.ok()??;
-            lead = (newest > since).then_some("a message reached this session");
+            lead = (newest > after).then_some("a message reached this session");
         }
         // Nobody asked: the stop stands, and with it what names the gate.
         let why = lead?;
@@ -623,12 +652,21 @@ impl SignalingBridge {
         epoch
     }
 
-    /// What a message must be later than to have this gate shown again, and the
+    /// When the participant's newest turn ended: no later than the stop or the
+    /// limit that ending led to.
+    pub(crate) fn last_ending(&self, session_id: &str, participant: i64) -> String {
+        self.review_reads_of(session_id, |reads| {
+            let mut turns = reads.turns.get(&participant).into_iter().flatten().rev();
+            turns.find_map(|turn| Some(turn.ended.as_ref()?.1.clone())).expect("an ended turn")
+        })
+    }
+
+    /// The row a message must come after to have this gate shown again, and the
     /// newest one there is: for the message of an assertion that fails.
     pub(crate) async fn weighed_for_a_showing(&self, session_id: &str, gate: &str, reviewer: i64) -> String {
         let storage = self.storage.lock().await.clone().expect("a storage");
         let (stopped, limited) = self.review_reads_of(session_id, |reads| {
-            (reads.stopped(gate).cloned(), reads.at_limit_since(reviewer).map(str::to_string))
+            (reads.stopped(gate).cloned(), reads.at_limit_after(reviewer))
         });
         let newest = storage.newest_message_from_outside(session_id).await;
         format!("stopped {stopped:?}, limited {limited:?}, newest {newest:?}")
@@ -721,23 +759,23 @@ mod tests {
     #[test]
     fn two_passes_or_three_broken_turns_end_the_showing() {
         let mut reads = ReviewReads::default();
-        assert_eq!(reads.not_read("g", 1, Some(TurnEnd::Passed), at(9)), Next::ShowAgain);
-        assert_eq!(reads.not_read("g", 1, Some(TurnEnd::Passed), at(9)), Next::ShowAgain, "one showing counts once");
-        assert_eq!(reads.not_read("g", 2, Some(TurnEnd::Passed), at(9)), Next::Stop { passes: true });
-        assert_eq!(reads.not_read("g", 2, Some(TurnEnd::Passed), at(9)), Next::Stopped);
+        assert_eq!(reads.not_read("g", 1, Some(TurnEnd::Passed), 9), Next::ShowAgain);
+        assert_eq!(reads.not_read("g", 1, Some(TurnEnd::Passed), 9), Next::ShowAgain, "one showing counts once");
+        assert_eq!(reads.not_read("g", 2, Some(TurnEnd::Passed), 9), Next::Stop { passes: true });
+        assert_eq!(reads.not_read("g", 2, Some(TurnEnd::Passed), 9), Next::Stopped);
         assert!(!reads.idle_twice("g", 2) && !reads.idle_twice("g", 2), "a stopped gate is left alone");
         assert!(reads.start_over("g") && !reads.start_over("g"));
 
-        assert_eq!(reads.not_read("h", 1, Some(TurnEnd::CutOff), at(9)), Next::ShowAgain);
-        assert_eq!(reads.not_read("h", 2, Some(TurnEnd::Passed), at(9)), Next::ShowAgain);
-        assert_eq!(reads.not_read("h", 3, None, at(9)), Next::ShowAgain, "nothing known of the turn counts as neither");
-        assert_eq!(reads.not_read("h", 4, Some(TurnEnd::Failed), at(9)), Next::ShowAgain);
-        assert_eq!(reads.not_read("h", 5, Some(TurnEnd::CutOff), at(9)), Next::Stop { passes: false });
+        assert_eq!(reads.not_read("h", 1, Some(TurnEnd::CutOff), 9), Next::ShowAgain);
+        assert_eq!(reads.not_read("h", 2, Some(TurnEnd::Passed), 9), Next::ShowAgain);
+        assert_eq!(reads.not_read("h", 3, None, 9), Next::ShowAgain, "nothing known of the turn counts as neither");
+        assert_eq!(reads.not_read("h", 4, Some(TurnEnd::Failed), 9), Next::ShowAgain);
+        assert_eq!(reads.not_read("h", 5, Some(TurnEnd::CutOff), 9), Next::Stop { passes: false });
         reads.keep_gates(&Default::default());
         assert!(!reads.start_over("h"));
 
         for row in 1..=9 {
-            assert_eq!(reads.not_read("l", row, Some(TurnEnd::AtLimit), at(9)), Next::ShowAgain, "a provider's limit is no try");
+            assert_eq!(reads.not_read("l", row, Some(TurnEnd::AtLimit), 9), Next::ShowAgain, "a provider's limit is no try");
         }
     }
 
@@ -748,10 +786,16 @@ mod tests {
         reads.dealt(1, 1, [10], at(0));
         reads.ended(1, 1, TurnEnd::AtLimit, at(1));
         assert!(reads.at_limit(1) && !reads.at_limit(2));
+        assert_eq!(reads.at_limit_after(1), Some(0), "not known: every message is later");
+        reads.limit_met_after(1, 1, 40);
+        reads.limit_met_after(1, 1, 50);
+        assert_eq!(reads.at_limit_after(1), Some(40), "taken once");
         reads.dealt(1, 2, [11], at(2));
         assert!(reads.at_limit(1), "a turn under way proves nothing yet");
         reads.ended(1, 2, TurnEnd::CutOff, at(3));
+        reads.limit_met_after(1, 2, 60);
         assert!(reads.at_limit(1), "nor does one that was cut off");
+        assert_eq!(reads.at_limit_after(1), Some(40), "and it moves nothing");
         reads.dealt(1, 3, [12], at(4));
         reads.ended(1, 3, TurnEnd::Passed, at(5));
         assert!(!reads.at_limit(1));

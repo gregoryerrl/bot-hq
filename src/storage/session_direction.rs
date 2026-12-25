@@ -118,15 +118,16 @@ impl Storage {
         Self::newest_instruction(&mut *self.pool.acquire().await?, session_id, &typed).await
     }
 
-    /// When the newest message reached the session that the user typed or a
-    /// controller sent; no answer to a card, no watch's notice, no relay.
-    pub async fn newest_message_from_outside(&self, session_id: &str) -> Result<Option<String>> {
+    /// The channel row of the newest message that the user typed into the
+    /// session or a controller sent it; no answer to a card, no watch's notice,
+    /// no relay.
+    pub async fn newest_message_from_outside(&self, session_id: &str) -> Result<Option<i64>> {
         sqlx::query_scalar(&format!(
-            "SELECT MAX(at) FROM ( \
-                 SELECT created_at AS at FROM session_user_words WHERE session_id = ?1 AND NOT {} \
+            "SELECT MAX(message_id) FROM ( \
+                 SELECT message_id FROM session_user_words WHERE session_id = ?1 AND NOT {} \
                  UNION ALL \
-                 SELECT m.created_at FROM delegated_messages d JOIN messages m ON m.id = d.message_id \
-                     WHERE d.target_session = ?1 AND instr(d.request_id, ':') = 0)",
+                 SELECT message_id FROM delegated_messages \
+                     WHERE target_session = ?1 AND instr(request_id, ':') = 0)",
             super::user_words::IS_CARD_ANSWER,
         ))
         .bind(session_id)
@@ -409,6 +410,40 @@ mod tests {
         assert_eq!(read().await, [row("gone", false, "2"), row("driver", true, "1")]);
         write(AUDIT_LOOKED_THROUGH + 1, "driver", "c", "ok", None).await;
         assert_eq!(read().await, [row("gone", false, "2")]);
+    }
+
+    /// What counts as a message from outside, by its channel row: what the user
+    /// typed and what a controller sent, whatever their stamps say. No answer
+    /// to a card, no watch's notice and no other session's message does.
+    #[tokio::test]
+    async fn the_newest_message_from_outside_is_a_row_and_no_card_answer() {
+        let s = Storage::memory().await.unwrap();
+        for id in ["driver", "w"] {
+            s.create_session(id, "t", None).await.unwrap();
+        }
+        let newest = || async { s.newest_message_from_outside("w").await.unwrap() };
+        assert_eq!(newest().await, None);
+        delegated(&s, "driver", "brief", "w", &at(9)).await;
+        let sent = s.latest_message_id("w").await.unwrap();
+        assert_eq!(newest().await, Some(sent));
+        // An earlier stamp and a later row: the row decides.
+        delegated(&s, "driver", "more", "w", &at(1)).await;
+        let sent = s.latest_message_id("w").await.unwrap();
+        assert_eq!(newest().await, Some(sent));
+        delegated(&s, "driver", "watch:1", "w", &at(10)).await;
+        delegated(&s, "w", "to-the-driver", "driver", &at(10)).await;
+        let words = |text: &'static str| {
+            let s = &s;
+            async move {
+                let row = s.post_to_channel("w", "user", None, "text", text, None).await.unwrap().message_id();
+                s.record_user_words("w", row, text).await.unwrap();
+                row
+            }
+        };
+        words("Q: which? → Picked: a").await;
+        assert_eq!(newest().await, Some(sent), "neither a notice, nor another session's, nor an answer");
+        let typed = words("go on").await;
+        assert_eq!(newest().await, Some(typed));
     }
 
     /// The line beside a session on the Desk is what its Driver last wrote to

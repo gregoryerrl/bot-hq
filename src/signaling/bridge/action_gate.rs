@@ -3142,8 +3142,20 @@ impl SignalingBridge {
         end: super::TurnEnd,
         retry_follows: bool,
     ) {
-        self.review_reads_of(session_id, |reads| reads.ended(participant_id, epoch, end, crate::storage::now_utc()));
-        let Some(storage) = self.storage.lock().await.clone() else { return };
+        let storage = self.storage.lock().await.clone();
+        // Read before the ending is recorded: a message in between counts as
+        // later than the limit, and none is missed.
+        let limit_after = match &storage {
+            Some(storage) if end == super::TurnEnd::AtLimit => Some(super::review_reads::newest_row(storage, session_id).await),
+            _ => None,
+        };
+        self.review_reads_of(session_id, |reads| {
+            reads.ended(participant_id, epoch, end, crate::storage::now_utc());
+            if let Some(newest) = limit_after {
+                reads.limit_met_after(participant_id, epoch, newest);
+            }
+        });
+        let Some(storage) = storage else { return };
         let Ok(queued) = storage.queued_gates_for_session(session_id).await else { return };
         if queued.is_empty() {
             return;
@@ -7540,13 +7552,15 @@ mod tests {
         bridge.app_control("c", "hands", request, proof.as_ref()).await.unwrap()["result"].clone()
     }
 
-    /// A message asks for a showing when it is LATER than the stop or the limit,
-    /// in milliseconds. Wait until the clock is past every stamp written so far.
-    async fn a_later_millisecond() {
-        let now = crate::storage::now_utc();
-        while crate::storage::now_utc() <= now {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
+    /// Every message a controller sent into `s1` gets the stamp of the
+    /// reviewer's last ending, as if all had happened in one millisecond: what
+    /// came first is then told by the rows alone.
+    async fn in_one_millisecond(bridge: &SignalingBridge, storage: &crate::storage::Storage, eyes: i64) {
+        sqlx::query("UPDATE messages SET created_at = ? WHERE id IN (SELECT message_id FROM delegated_messages WHERE target_session = 's1')")
+            .bind(bridge.last_ending("s1", eyes))
+            .execute(storage.pool())
+            .await
+            .unwrap();
     }
 
     /// A gate for `cmd`, passed twice by its reviewer.
@@ -7647,7 +7661,6 @@ mod tests {
         // Nor does a message show it once it is to be dropped; the watchdog
         // still names it.
         let send = serde_json::json!({"action": "send", "session_id": "s1", "request_id": "later", "text": "go on"});
-        a_later_millisecond().await;
         control(&bridge, &proof, send).await;
         bridge.show_idle_reviews_again().await;
         assert_eq!(body_row_of(&storage, &gate).await, before);
@@ -7719,8 +7732,8 @@ mod tests {
         assert_eq!(body_row_of(&storage, &gate).await, before, "neither an earlier message nor a watch's notice");
         drain(&mut ring);
 
-        a_later_millisecond().await;
         control(&bridge, &proof, send("after")).await;
+        in_one_millisecond(&bridge, &storage, eyes).await;
         let weighed = bridge.weighed_for_a_showing("s1", &gate, eyes).await;
         bridge.show_idle_reviews_again().await;
         let again = body_row_of(&storage, &gate).await;
@@ -7737,9 +7750,11 @@ mod tests {
         deal(&bridge, &storage, eyes, again, 20).await;
         bridge.reviewer_turn_ended("s1", eyes, 20, super::super::TurnEnd::AtLimit, false).await;
         bridge.show_idle_reviews_again().await;
-        assert_eq!(body_row_of(&storage, &gate).await, again);
-        a_later_millisecond().await;
+        in_one_millisecond(&bridge, &storage, eyes).await;
+        bridge.show_idle_reviews_again().await;
+        assert_eq!(body_row_of(&storage, &gate).await, again, "no message since the limit");
         control(&bridge, &proof, send("resumed")).await;
+        in_one_millisecond(&bridge, &storage, eyes).await;
         let weighed = bridge.weighed_for_a_showing("s1", &gate, eyes).await;
         bridge.show_idle_reviews_again().await;
         let last = body_row_of(&storage, &gate).await;
@@ -7765,6 +7780,11 @@ mod tests {
         let gate = passed_twice(&bridge, &storage, eyes, &format!("gh issue comment 5 --body-file {path}"), 1).await;
         let before = body_row_of(&storage, &gate).await;
         drain(&mut ring);
+        // Whatever its stamp says: it came before the stop.
+        sqlx::query("UPDATE messages SET created_at = '2999-01-01T00:00:00.000Z' WHERE id IN (SELECT message_id FROM delegated_messages)")
+            .execute(storage.pool())
+            .await
+            .unwrap();
         for pass in 1..=3 {
             bridge.show_idle_reviews_again().await;
             assert_eq!(bridge.unread_gates("s1"), vec![gate.clone()], "pass {pass}");
