@@ -103,9 +103,11 @@ describe("relay.css", () => {
   });
 
   it("scrolls nothing sideways", () => {
-    const sideways = rules
-      .filter((r) => !r.prelude.startsWith("@") && /overflow(-x)?:[^;-]*\b(auto|scroll)\b/.test(r.body))
-      .map((r) => r.prelude);
+    // `overflow-y: auto` alone makes the other direction `auto` too.
+    const scrolls = (body: string) =>
+      /overflow(-x)?:[^;-]*\b(auto|scroll)\b/.test(body) ||
+      (/overflow-y: (auto|scroll)/.test(body) && !/overflow-x: hidden/.test(body));
+    const sideways = rules.filter((r) => !r.prelude.startsWith("@") && scrolls(r.body)).map((r) => r.prelude);
     expect(sideways).toEqual([]);
   });
 

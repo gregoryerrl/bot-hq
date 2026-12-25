@@ -518,7 +518,7 @@
 .relay .rl-msg.rl-mine .rl-bubble { background: var(--owner-dim); border-radius: 12px 3px 12px 12px; }
 .relay .rl-outbox { flex: none; padding: 10px 17px 14px; box-shadow: 0 -4px 13px var(--shadow); }
 .relay .rl-compose { display: flex; align-items: flex-end; gap: 8px; }
-.relay .rl-compose textarea.rl-input { flex: 1; resize: none; overflow-y: auto; line-height: 1.45; }
+.relay .rl-compose textarea.rl-input { flex: 1; resize: none; overflow-y: auto; overflow-x: hidden; line-height: 1.45; }
 .relay .rl-compose .rl-solid { flex: none; }
 .relay .rl-outbox small { display: block; margin-top: 9px; color: var(--dim); font-size: 11.5px; }
 .relay .rl-outbox small.rl-help { margin: 0 0 9px; }
@@ -530,7 +530,7 @@
 /* What waits in a session's one slot for its turn to end. */
 .relay .rl-staged { display: grid; justify-items: start; gap: 6px; margin-bottom: 9px; padding: 9px 12px; border-radius: 9px; border: 1px dashed var(--line2); font-size: 13px; }
 .relay .rl-staged small { margin: 0; color: var(--driver); font-size: 12px; }
-.relay .rl-staged p { margin: 0; max-height: 9em; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.relay .rl-staged p { margin: 0; max-height: 9em; overflow-y: auto; overflow-x: hidden; white-space: pre-wrap; overflow-wrap: anywhere; }
 .relay .rl-staged .rl-soft { padding: 3px 9px; font-size: 12px; box-shadow: none; }
 .relay .rl-outbox .rl-alert,
 .relay .rl-outbox .rl-claim { margin: 8px 0 0; }
@@ -717,7 +717,7 @@
 .relay .rl-crithead span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .relay .rl-counted .rl-crithead { border-left-color: var(--bad); }
 .relay .rl-counted .rl-crithead b, .relay .rl-critline.rl-counted b { color: var(--bad); }
-.relay .rl-critlist { position: absolute; top: 100%; left: 0; right: 0; z-index: 3; max-height: 60vh; overflow-y: auto; padding: 12px 14px; background: var(--surf2); border-bottom: 1px solid var(--line2); box-shadow: 0 12px 24px var(--bg); }
+.relay .rl-critlist { position: absolute; top: 100%; left: 0; right: 0; z-index: 3; max-height: 60vh; overflow-y: auto; overflow-x: hidden; padding: 12px 14px; background: var(--surf2); border-bottom: 1px solid var(--line2); box-shadow: 0 12px 24px var(--bg); }
 .relay .rl-critical ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .relay .rl-critical li { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12.5px; }
 .relay .rl-critical li span { min-width: 0; overflow-wrap: anywhere; }
@@ -834,7 +834,7 @@
 .relay .rl-sessfoot .turn-line { flex-wrap: nowrap; white-space: nowrap; }
 .relay .rl-sessfoot .turn-worker > * { flex: none; }
 .relay .rl-sessfoot .turn-worker > [data-testid="running-tool"] { flex: 0 1 auto; }
-.relay .rl-sessfoot > .rl-sesswaits { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
+.relay .rl-sessfoot > .rl-sesswaits { flex: 0 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; }
 .relay .rl-sesswaits:empty { display: none; }
 .relay .rl-sesscards { margin-bottom: 8px; }
 .relay .rl-sessdocs { flex: 2 1 0; min-width: 0; min-height: 0; border-left: 1px solid var(--line); }
