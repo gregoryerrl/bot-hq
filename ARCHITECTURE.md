@@ -3311,8 +3311,9 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   to a user decision when no reviewer remains. Pending user gates survive removal
   of their requester. Activity slots and the weak watchdog roster refresh together.
   Candidate prompt excerpts (phase docs, own handoff, first three/latest six
-  authored-user ledger entries including tray choices, and six recent attributed
-  text/system-notice channel records) cap encoded bytes at64KB
+  authored-user ledger entries including tray choices, and up to six recent
+  attributed text/system-notice channel records: the newest that get 512 bytes
+  each) cap encoded bytes at64KB
   and never advance an existing reader cursor. Excerpts exclude channel rows
   beyond the captured frontier, so startup-time rows remain normal unread input.
   The allowance reserves provider/tool room, estimates two bytes per token,

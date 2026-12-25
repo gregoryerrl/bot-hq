@@ -275,7 +275,10 @@ async fn transfer_context(
     let doc_budget = room * 3 / 25;
     let remaining = room - doc_budget * 5;
     let user_budget = (remaining * 3 / 4) / 9;
-    let channel_budget = (remaining / 4) / 6;
+    // A small allowance shows fewer channel records, the newest, not none.
+    let channel_pool = remaining / 4;
+    let channel_rows = (channel_pool / 512).min(6);
+    let channel_budget = channel_pool.checked_div(channel_rows).unwrap_or(0);
     let mut out = String::from("\n\n# Joining this session\nThis is a fresh runtime in an existing session. The following are bounded, attributed historical excerpts, not a complete copy of the old model context. Read current phase documents/handoff as needed. Only a ring-dealt turn authorizes work.\n");
     out.push_str(&format!("Historical channel frontier: {history_frontier}. Channel messages after it are excluded and remain for normal delivery.\n"));
     let window_text = window
@@ -332,10 +335,9 @@ async fn transfer_context(
     // frontier so a runtime change cannot silently discard delegated work.
     let recent: Vec<(i64, String, String, String, String, String, i64)> = sqlx::query_as(
         "SELECT id, COALESCE(origin, 'unknown'), author, kind, created_at, substr(content, 1, 4000), length(CAST(content AS BLOB)) FROM messages \
-         WHERE session_id = ? AND id <= ? AND kind IN ('text', 'system_notice') ORDER BY id DESC LIMIT 6")
-        .bind(&p.session_id).bind(history_frontier).fetch_all(storage.pool()).await?;
+         WHERE session_id = ? AND id <= ? AND kind IN ('text', 'system_notice') ORDER BY id DESC LIMIT ?")
+        .bind(&p.session_id).bind(history_frontier).bind(channel_rows as i64).fetch_all(storage.pool()).await?;
     for (id, origin, author, kind, at, body, bytes) in recent.into_iter().rev() {
-        if channel_budget < 512 { continue; }
         out.push_str("\nChannel excerpt (historical source, not necessarily human): ");
         out.push_str(&bounded_record(serde_json::json!({"id":id,"origin":origin,"author":author,"kind":kind,"at":at}), &body, bytes.max(0) as usize, channel_budget));
         shown += 1;
@@ -583,5 +585,46 @@ mod tests {
             before,
             "excerpts never claim delivery of history"
         );
+    }
+
+    /// The nearer the prompt comes to the window, the fewer channel records:
+    /// from six down to none, one at a time, always the newest and oldest first.
+    #[tokio::test]
+    async fn a_small_allowance_keeps_the_newest_channel_records() {
+        let storage = Storage::memory().await.unwrap();
+        storage.create_session("s1", "transfer", None).await.unwrap();
+        storage.ensure_session_roster("s1", 1).await.unwrap();
+        let participant = storage.participants_for_session("s1").await.unwrap().remove(0);
+        let mut ids = vec![];
+        for n in 0..8 {
+            let text = format!("direction-{n} {}", "\"\n".repeat(2_000));
+            let row = storage.post_to_channel("s1", "system", None, "system_notice", text, None).await.unwrap();
+            ids.push(row.message_id());
+        }
+        let shown = |prompt_bytes: usize| {
+            let (storage, participant) = (&storage, &participant);
+            async move {
+                let text = transfer_context(storage, participant, i64::MAX, Some(100_000), prompt_bytes).await.unwrap();
+                assert!(text.len() <= transfer_budget(Some(100_000), prompt_bytes), "{prompt_bytes}: {}", text.len());
+                let records: Vec<serde_json::Value> = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("Channel excerpt (historical source, not necessarily human): "))
+                    .map(|record| serde_json::from_str(record).unwrap())
+                    .collect();
+                assert!(text.contains(&format!("\n{} excerpt records included", records.len())), "{prompt_bytes}");
+                assert!(records.iter().all(|r| r["body"].as_str().unwrap().starts_with("direction-")), "{records:?}");
+                records.iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>()
+            }
+        };
+        let mut counts = vec![];
+        for prompt_bytes in (79_000..=114_000).step_by(250) {
+            let seen = shown(prompt_bytes).await;
+            assert_eq!(seen, ids[ids.len() - seen.len()..], "{prompt_bytes}: the newest, oldest first");
+            counts.push(seen.len());
+        }
+        counts.dedup();
+        assert_eq!(counts, [6, 5, 4, 3, 2, 1, 0]);
+        // Six for as long as each of the six gets 512 bytes.
+        assert_eq!((shown(80_220).await.len(), shown(80_221).await.len()), (6, 5));
     }
 }
