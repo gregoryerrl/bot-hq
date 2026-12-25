@@ -149,6 +149,9 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
   const location = useLocation();
   const queryClient = useQueryClient();
   const session = useTauriQuery<SessionInfo | null>("get_session", { sessionId }, { enabled: !!sessionId });
+  // Only the list carries the time of a session's last message.
+  const listed = useTauriQuery<SessionInfo[]>("list_sessions");
+  const lastSaidAt = listed.data?.find((s) => s.id === sessionId)?.last_message_at ?? null;
   const { participants, labels, hues, slugs } = useParticipantLabels(sessionId);
   const tray = useTauriQuery<TrayRow[]>("list_session_tray", { sessionId });
   const trayRows = useMemo(() => tray.data ?? [], [tray.data]);
@@ -502,6 +505,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
             openDocAt={location.key}
             documents="menu"
             openNewest
+            lastSaidAt={lastSaidAt}
           />
         </section>
       </div>

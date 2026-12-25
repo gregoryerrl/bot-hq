@@ -172,6 +172,43 @@ describe("opening on the newest document (openNewest)", () => {
     expect(screen.getByText("body of plan")).toBeInTheDocument();
   });
 
+  it("opens on the part appended last, leads there again, and says that the session has gone on", async () => {
+    // The appended part stands 700 px down its pane, whose own top is at 40.
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const pane = this.closest(".overflow-y-auto")!;
+      const top = this === pane ? 0 : this.tagName === "DIV" ? 700 : 100;
+      return { top: 40 + top - (this === pane ? 0 : pane.scrollTop) } as DOMRect;
+    });
+    try {
+      const long = { ...doc("apply", "apply", 9), body: "Not ready.\n\n---\n_appended 2026-07-09T00:00:00Z_\n\nReady now." };
+      const pane = open([doc("plan", "plan", 3), long], [], { lastSaidAt: "2026-07-20T00:00:00Z" });
+      const scroller = (await screen.findByText("Ready now.")).closest(".overflow-y-auto")!;
+      expect(scroller.scrollTop).toBe(700);
+      expect(screen.getByText(/^The newest document here was written .+; the session has gone on since\.$/)).toBeInTheDocument();
+      // More is appended while it is read: nothing moves by itself.
+      scroller.scrollTop = 20;
+      const more = { ...long, body: `${long.body}\n\n---\n_appended 2026-07-10T00:00:00Z_\n\nAnd more.` };
+      pane.qc.setQueryData(["session_doc_search", { sessionId: "s1" }], [doc("plan", "plan", 3), more]);
+      await screen.findByText("And more.");
+      expect(scroller.scrollTop).toBe(20);
+      fireEvent.click(screen.getByRole("button", { name: "Newest part" }));
+      expect(scroller.scrollTop).toBe(700);
+      // One the user picks opens from its top, and is not called the newest.
+      fireEvent.click(screen.getByRole("tab", { name: "P" }));
+      expect((await screen.findByText("body of plan")).closest(".overflow-y-auto")!.scrollTop).toBe(0);
+      expect(screen.queryByText(/the session has gone on/)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Newest part" })).toBeNull();
+    } finally {
+      box.mockRestore();
+    }
+    // The classic pane draws the document as one.
+    cleanup();
+    open([{ ...doc("apply", "apply", 9), body: "A.\n\n---\n_appended 2026-07-09T00:00:00Z_\n\nB." }], [], { openNewest: false, sessionPhase: "apply", lastSaidAt: "2026-07-20T00:00:00Z" });
+    expect(await screen.findByText("B.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Newest part" })).toBeNull();
+    expect(screen.queryByText(/the session has gone on/)).toBeNull();
+  });
+
   it("does not open on the Tray for a card, which the page draws itself", async () => {
     open(DOCS, [trayRow()]);
     expect(await screen.findByText("body of plan")).toBeInTheDocument();

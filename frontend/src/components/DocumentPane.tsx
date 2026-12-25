@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery, errorMessage } from "../hooks/useInvoke";
@@ -15,7 +15,8 @@ import { FileViewerDialog, fileArgsInCommand } from "./FileViewerDialog";
 import { CheckIcon, PlusIcon, TrashIcon, WarnIcon } from "./icons";
 import { Button } from "./ui/Button";
 import { cn } from "../lib/cn";
-import { formatRelative, formatShort, formatTimestamp } from "../lib/time";
+import { appendedPart } from "../lib/appendedPart";
+import { formatRelative, formatShort, formatTimestamp, parseUtcMs } from "../lib/time";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { Skeleton } from "./ui/Skeleton";
 import type {
@@ -61,11 +62,19 @@ interface DocumentPaneProps {
    *  documents took seven rows of tabs). */
   documents?: "tabs" | "menu";
   /** Open once, after the first read, on the newest document, whatever its
-   *  phase (Relay's session page, which draws the open cards itself). A document or the Tray asked for by the parent, or a tab the user picked
-   *  meanwhile, keeps first place, and nothing that arrives later moves the
-   *  user. */
+   *  phase (Relay's session page, which draws the open cards itself), and on
+   *  the part of it appended last; every document that was appended to leads
+   *  there with a button. A document or the Tray asked for by the parent, or a
+   *  tab the user picked meanwhile, keeps first place, and nothing that arrives
+   *  later moves the user. */
   openNewest?: boolean;
+  /** When the session last said something. With `openNewest`: one that went on
+   *  long after its newest document says so over it. */
+  lastSaidAt?: string | null;
 }
+
+/** How long a session goes on past its newest document before that is said. */
+const GONE_ON_MS = 60 * 60_000;
 
 export const DocumentPane = memo(function DocumentPane({
   sessionId,
@@ -75,6 +84,7 @@ export const DocumentPane = memo(function DocumentPane({
   openDocAt,
   documents = "tabs",
   openNewest = false,
+  lastSaidAt = null,
 }: DocumentPaneProps) {
   const menu = documents === "menu";
   // `openNewest`: something on this pane was asked for by name, by the parent
@@ -220,6 +230,7 @@ export const DocumentPane = memo(function DocumentPane({
 
   // `openNewest`: the one choice, when the read has answered.
   const placed = useRef(false);
+  const [landed, setLanded] = useState<number | null>(null);
   useEffect(() => {
     if (!openNewest || placed.current || docsFetching) return;
     placed.current = true;
@@ -230,9 +241,20 @@ export const DocumentPane = memo(function DocumentPane({
       .reduce<SessionDocumentView | null>((a, d) => (a && a.updated_at >= d.updated_at ? a : d), null);
     if (!newest) return;
     chosen.current = true;
+    setLanded(newest.id);
     if (newest.phase) setActivePhase(newest.phase as Phase);
     else setCustomSlug(newest.slug);
   }, [openNewest, docsFetching, allDocs]);
+  /** What an article gets under `openNewest`. */
+  const newestOf = (doc: SessionDocumentView) => (openNewest ? { land: doc.id === landed } : undefined);
+  // The document it opened on, while it is in view and the session has gone on
+  // since it was written.
+  const left =
+    !showTray && lastSaidAt
+      ? (customDoc ? [customDoc] : activeDocs).find(
+          (d) => d.id === landed && parseUtcMs(lastSaidAt) - parseUtcMs(d.updated_at) > GONE_ON_MS,
+        )
+      : undefined;
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-surface-container-lowest/50">
@@ -360,10 +382,21 @@ export const DocumentPane = memo(function DocumentPane({
           />
         </div>
       )}
+      {left && (
+        <p className="border-b border-outline-variant px-4 py-2 font-code-sm text-code-sm text-on-surface-variant">
+          The newest document here was written {formatRelative(left.updated_at)}; the session has gone on since.
+        </p>
+      )}
       {/* min-w-0: without it a flex item's `min-width:auto` refuses to shrink
           below its content, so a long gated command pushes the pane wider than
-          its parent and overflow-x-hidden clips it out of reach. */}
-      <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3">
+          its parent and overflow-x-hidden clips it out of reach.
+          key: another tab starts at its own top, not as far down as the one
+          left was read. */}
+      <div
+        key={showTray ? "tray" : customDoc ? `doc:${customDoc.slug}` : activePhase}
+        data-doc-scroller
+        className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3"
+      >
         {showTray ? (
           <TrayList
             sessionId={sessionId}
@@ -389,6 +422,7 @@ export const DocumentPane = memo(function DocumentPane({
           <DocArticle
             key={customDoc.slug}
             doc={customDoc}
+            newest={newestOf(customDoc)}
             onSave={(body) => saveDoc(customDoc.slug, body)}
             onDelete={() => setDeleteTarget(customDoc.slug)}
           />
@@ -411,7 +445,7 @@ export const DocumentPane = memo(function DocumentPane({
               )
             ) : (
               activeDocs.map((doc) => (
-                <DocArticle key={doc.id} doc={doc} />
+                <DocArticle key={doc.id} doc={doc} newest={newestOf(doc)} />
               ))
             )}
           </>
@@ -444,14 +478,25 @@ function isArchivedVersion(slug: string): boolean {
   return /@\d+$/.test(slug);
 }
 
+/** Scrolls the pane so that `el` stands at its top. */
+function toTop(el: HTMLElement | null) {
+  const pane = el?.closest("[data-doc-scroller]");
+  if (el && pane) pane.scrollTop += el.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+}
+
 /** One document — a phase doc under its phase, or a custom doc under its own
  *  tab — with its last-write time. */
 function DocArticle({
   doc,
+  newest,
   onSave,
   onDelete,
 }: {
   doc: SessionDocumentView;
+  /** Under `openNewest` alone: the part appended last is drawn apart, with a
+   *  button that leads to it. `land`: the pane opened on this document, and
+   *  shows that part, or else the document, from its top. */
+  newest?: { land: boolean };
   /** Present for a CUSTOM document only (round 12): the user may edit it. */
   onSave?: (body: string) => Promise<boolean>;
   /** Present for a CUSTOM document only (round 12): the user may delete it. */
@@ -461,13 +506,31 @@ function DocArticle({
   const [draft, setDraft] = useState(doc.body);
   const [saving, setSaving] = useState(false);
   const editable = !!onSave;
+  const apart = newest ? appendedPart(doc.body) : null;
+  const article = useRef<HTMLElement>(null);
+  const part = useRef<HTMLDivElement>(null);
+  const land = !!newest?.land;
+  // As it comes to view: what is appended while it is read moves nobody.
+  useLayoutEffect(() => {
+    if (land) toTop(part.current ?? article.current);
+  }, [land]);
   return (
-    <article className="mb-6">
+    <article className="mb-6" ref={article}>
       <header className="mb-2 flex items-center justify-between gap-2">
         <h4 className="min-w-0 truncate font-label-caps text-label-caps text-on-surface">
           {doc.slug}
         </h4>
         <div className="flex shrink-0 items-center gap-2">
+          {apart && !editing && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => toTop(part.current)}
+              title={`Go to the part appended last, ${formatTimestamp(apart.at)}`}
+            >
+              Newest part
+            </Button>
+          )}
           {editable && !editing && (
             <Button
               variant="secondary"
@@ -539,6 +602,13 @@ function DocArticle({
             </Button>
           </div>
         </div>
+      ) : apart ? (
+        <>
+          <Markdown>{apart.before}</Markdown>
+          <div ref={part}>
+            <Markdown>{apart.part}</Markdown>
+          </div>
+        </>
       ) : (
         <Markdown>{doc.body}</Markdown>
       )}
