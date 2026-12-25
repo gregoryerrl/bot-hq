@@ -1,9 +1,10 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useRef } from "react";
 import { useTauriQuery } from "../hooks/useInvoke";
-import type { AgentMessage, SessionInfo, SessionTrayView } from "../lib/bindings";
+import type { AgentMessage, Board, SessionInfo, SessionTrayView } from "../lib/bindings";
 import { clockTime } from "../lib/time";
-import { MESSAGES, messageFeed, TICKER_EVENTS, useTicker } from "./tickerFeed";
+import { changedTasks, MESSAGES, messageFeed, TICKER_EVENTS, useTicker } from "./tickerFeed";
+import { useNativeBoards } from "./useRelayData";
 
 /** Subscribes the ticker's store to the backend events it follows, for as
  *  long as Relay is mounted. */
@@ -33,6 +34,15 @@ export function useTickerFeed() {
 /** The line under the Desk: the latest event since Relay opened. */
 export function Ticker() {
   const events = useTicker((s) => s.events);
+  // The planner's event names no task: the boards read after it show which.
+  const { boards } = useNativeBoards();
+  const nameTasks = useTicker((s) => s.nameTasks);
+  const before = useRef<Board[]>([]);
+  useEffect(() => {
+    const changed = changedTasks(before.current, boards);
+    before.current = boards;
+    if (changed.length > 0) nameTasks(changed);
+  }, [boards, nameTasks]);
   const { data: sessions } = useTauriQuery<SessionInfo[]>("list_sessions");
   const last = events[events.length - 1];
   // Titles seen while Relay is open, kept: `list_sessions` lists only open
@@ -45,7 +55,7 @@ export function Ticker() {
   const askers = useRef(new Map<string, string>());
   for (const c of tray ?? []) askers.current.set(c.choice_id, c.session_id);
   const sessionId = last?.sessionId ?? (last?.card ? askers.current.get(last.card) : undefined);
-  const title = sessionId ? (titles.current.get(sessionId) ?? sessionId) : last?.project;
+  const title = sessionId ? (titles.current.get(sessionId) ?? sessionId) : (last?.task ?? last?.project);
   return (
     <div className="rl-ticker" aria-label="Latest event">
       {last ? (

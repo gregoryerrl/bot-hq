@@ -118,6 +118,29 @@ describe("the frame", () => {
     expect(screen.getByLabelText("Latest event").textContent).toMatch(/^\d\d:\d\dsession closed · fix the parser$/);
   });
 
+  it("names the planner task that changed, by the boards read after the event", async () => {
+    let status = "agreed";
+    const plain = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation(async (command, args) => {
+      if (command === "native_projects") return [{ project: "sample" }];
+      if (command === "native_tasks")
+        return { project: { project: "sample" }, tasks: [{ id: 31, number: 7, title: "write the export", status, hold: false, archived_at: null, run: null, start_request: null }] };
+      return plain(command, args);
+    });
+    renderRelay();
+    await waitFor(() => expect(handlers.has("native:changed")).toBe(true));
+    await waitFor(() => expect(mockInvoke.mock.calls.some(([c]) => c === "native_tasks")).toBe(true));
+    await screen.findByRole("heading", { name: "Nothing waits on you" });
+    const reread = () => act(() => queryClient.invalidateQueries({ queryKey: ["native_tasks"] }));
+    act(() => handlers.get("native:changed")!({ project: "sample" }));
+    await reread();
+    expect(screen.getByText("something in the planner changed · sample")).toBeInTheDocument();
+    status = "done";
+    act(() => handlers.get("native:changed")!({ project: "sample" }));
+    await reread();
+    expect(await screen.findByText("planner task 7 changed · write the export")).toBeInTheDocument();
+  });
+
   it("leads back from a session to the page it was opened from, and marks Settings", async () => {
     const router = renderRelay("/relay/agents");
     await screen.findByRole("navigation", { name: "Relay pages" });

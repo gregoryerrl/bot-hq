@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentMessage } from "../lib/bindings";
-import { MESSAGE_GAP_MS, TICKER_KEEP, messageFeed, sessionOf, useTicker } from "./tickerFeed";
+import type { AgentMessage, Board } from "../lib/bindings";
+import { MESSAGE_GAP_MS, NAMED_WITHIN_MS, TICKER_KEEP, changedTasks, messageFeed, sessionOf, useTicker } from "./tickerFeed";
 
 beforeEach(() => useTicker.getState().reset());
 
@@ -13,6 +13,26 @@ describe("sessionOf", () => {
     expect(sessionOf({})).toBeNull();
     expect(sessionOf("not a session")).toBeNull();
     expect(sessionOf({ session_id: 7 })).toBeNull();
+  });
+});
+
+describe("changedTasks", () => {
+  const task = (id: number, over: object = {}) => ({ id, number: id, title: `t${id}`, status: "running", run: { sight: "idle", last_seen_at: "a" }, ...over });
+  const board = (project: string, ...tasks: object[]) => ({ project: { project }, tasks }) as unknown as Board;
+  const ids = (before: Board[], now: Board[]) => changedTasks(before, now).map((t) => t.id);
+
+  it("finds the tasks whose own record differs, and a new one", () => {
+    const before = [board("alpha", task(1), task(2), task(3))];
+    expect(ids(before, before)).toEqual([]);
+    expect(ids(before, [board("alpha", task(1), task(2), task(3))])).toEqual([]);
+    const now = [board("alpha", task(1), task(2, { status: "done" }), task(3, { run: { sight: "working", last_seen_at: "b" } }), task(4))];
+    expect(ids(before, now)).toEqual([2, 3, 4]);
+  });
+
+  it("takes no look at a run for a change, nor a project's first read", () => {
+    const before = [board("alpha", task(1))];
+    const looked = task(1, { run: { sight: "idle", last_seen_at: "b", last_alive_at: "b", last_alive_sight: "idle", model_seen_at: "b" } });
+    expect(ids(before, [board("alpha", looked), board("beta", task(5))])).toEqual([]);
   });
 });
 
@@ -44,9 +64,24 @@ describe("the ticker store", () => {
     push("native:changed", { project: "alpha" });
     push("native:changed", { project: null });
     expect(useTicker.getState().events.map((e) => [e.label, e.project])).toEqual([
-      ["a planner task changed", "alpha"],
-      ["a planner task changed", null],
+      ["something in the planner changed", "alpha"],
+      ["something in the planner changed", null],
     ]);
+  });
+
+  it("names the planner's tasks on its last event alone, once, and not long after it", () => {
+    const { push, nameTasks } = useTicker.getState();
+    const lines = () => useTicker.getState().events.map((e) => [e.label, e.task]);
+    const plain = ["something in the planner changed", null];
+    push("native:changed", { project: "alpha" }, 1000);
+    push("native:changed", { project: "alpha" }, 2000);
+    push("session:closed", { session_id: "s-a" }, 3000);
+    nameTasks([], 3000);
+    nameTasks([{ number: 7, title: "late" }], 2001 + NAMED_WITHIN_MS);
+    expect(lines()).toEqual([plain, plain, ["session closed", null]]);
+    nameTasks([{ number: 7, title: "the export" }, { number: 9, title: "b" }, { number: 4, title: "c" }], 3000);
+    nameTasks([{ number: 9, title: "b" }], 3000);
+    expect(lines()).toEqual([plain, ["planner task 7 and 2 more changed", "the export"], ["session closed", null]]);
   });
 
   it("follows what is written in the chats, the newest, once the line before has stood", () => {

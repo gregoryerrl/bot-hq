@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { AgentMessage } from "../lib/bindings";
+import type { AgentMessage, Board, TaskView } from "../lib/bindings";
 import { stoppedWord } from "../lib/standing";
 
 /**
@@ -11,6 +11,10 @@ import { stoppedWord } from "../lib/standing";
 
 /** The event that carries the chats' new rows, several a second at times. */
 export const MESSAGES = "agent:messages:batch";
+/** The event that something of the planner is to be read again. */
+export const PLANNER = "native:changed";
+/** How long after it a difference in the tasks is still told as its own. */
+export const NAMED_WITHIN_MS = 10_000;
 /** The least time an event's line stands before a message's takes its place. */
 export const MESSAGE_GAP_MS = 3_000;
 
@@ -30,7 +34,9 @@ export const TICKER_EVENTS: Readonly<Record<string, string>> = {
   "session:findings_changed": "a review finding was filed or settled",
   "session:doc_changed": "a document was written",
   "session:participant_changed": "participants changed",
-  "native:changed": "a planner task changed",
+  // It comes for more than tasks. One whose record differs after it is named
+  // by the read that follows it (`nameTasks`).
+  [PLANNER]: "something in the planner changed",
   "project:changed": "a project changed",
   "configuration:changed": "the settings changed",
 };
@@ -48,6 +54,8 @@ export interface TickerEvent {
   /** The project a planner event names, when it names one; the event says
    *  nothing of the task. */
   project: string | null;
+  /** The title of the planner task it turned out to be about. */
+  task: string | null;
   /** The card it is about. The event of one that left names nothing else. */
   card: string | null;
 }
@@ -112,9 +120,30 @@ export function messageFeed(push: TickerStore["push"]) {
   };
 }
 
+/** When a run was looked at: every look writes them, whatever it saw. */
+const LOOKS = new Set(["last_seen_at", "last_alive_at", "last_alive_sight", "model_seen_at"]);
+const record = (t: TaskView) => JSON.stringify(t, (key, value: unknown) => (LOOKS.has(key) ? undefined : value));
+
+/** The tasks of `now` whose record is not as `before` had it. A project that
+ *  was not read before tells nothing; a task that is new in one is named. */
+export function changedTasks(before: readonly Board[], now: readonly Board[]): TaskView[] {
+  return now.flatMap((board) => {
+    const was = before.find((b) => b.project.project === board.project.project);
+    if (!was || was === board) return [];
+    const old = new Map(was.tasks.map((t) => [t.id, t]));
+    return board.tasks.filter((t) => {
+      const o = old.get(t.id);
+      return !o || (o !== t && record(o) !== record(t));
+    });
+  });
+}
+
 interface TickerStore {
   events: TickerEvent[];
   push: (kind: string, payload: unknown, at?: number) => void;
+  /** Names the tasks whose records differ since the planner's last event, on
+   *  that event's line. */
+  nameTasks: (changed: Pick<TaskView, "number" | "title">[], now?: number) => void;
   reset: () => void;
 }
 
@@ -132,9 +161,17 @@ export const useTicker = create<TickerStore>((set) => ({
       label,
       sessionId: sessionOf(payload),
       project: projectOf(payload),
+      task: null,
       card: named(payload, "choice_id"),
     };
     set((s) => ({ events: [...s.events, e].slice(-TICKER_KEEP) }));
   },
+  nameTasks: ([first, ...more], now = Date.now()) =>
+    set(({ events }) => {
+      const last = events.filter((e) => e.kind === PLANNER).at(-1);
+      if (!first || !last || last.task !== null || now - last.at > NAMED_WITHIN_MS) return {};
+      const label = `planner task ${first.number}${more.length > 0 ? ` and ${more.length} more` : ""} changed`;
+      return { events: events.map((e) => (e === last ? { ...e, label, task: first.title } : e)) };
+    }),
   reset: () => set({ events: [] }),
 }));
