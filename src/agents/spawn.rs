@@ -4795,11 +4795,7 @@ mod tests {
         let asked = |bin: std::path::PathBuf| async move {
             hook_failure_blocks_within(bin.to_str().unwrap(), Duration::from_secs(600)).await
         };
-        for (name, body, blocks) in [
-            ("new", "echo '2.1.354 (Claude Code)'", true),
-            ("old", "echo '2.1.200 (Claude Code)'", false),
-            ("broken", "echo '2.1.354 (Claude Code)'; exit 1", false),
-        ] {
+        let program = |name: &str, body: &str| {
             let bin = dir.path().join(name);
             let text = bin.with_extension("txt");
             std::fs::write(&text, format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 9\n{body}\n")).unwrap();
@@ -4812,12 +4808,21 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(made.success());
-            assert_eq!(asked(bin).await, blocks, "{name}");
+            bin
+        };
+        for (name, body, blocks) in [
+            ("new", "echo '2.1.354 (Claude Code)'", true),
+            ("old", "echo '2.1.200 (Claude Code)'", false),
+            ("broken", "echo '2.1.354 (Claude Code)'; exit 1", false),
+        ] {
+            assert_eq!(asked(program(name, body)).await, blocks, "{name}");
         }
         assert!(!asked(dir.path().join("missing")).await);
-        // One that does not answer in time is not known.
-        let slow = dir.path().join("new");
-        assert!(!hook_failure_blocks_within(slow.to_str().unwrap(), Duration::ZERO).await);
+        // One that does not answer in time is not known. It sleeps long past
+        // the moment the limit is looked at, and with no limit its answer would
+        // fail this. Its `sleep` outlives it and ends by itself.
+        let late = program("late", "sleep 30; echo '2.1.354 (Claude Code)'");
+        assert!(!hook_failure_blocks_within(late.to_str().unwrap(), Duration::from_millis(200)).await);
     }
 
     #[test]
