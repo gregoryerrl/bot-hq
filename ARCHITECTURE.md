@@ -2634,10 +2634,16 @@ three stays refused, and so does every form the check does not know.
   Windows keep the three whole bans and get no hook. A managed
   `allowManagedHooksOnly` setting would drop every hook bot-hq passes, this one,
   the Pause guard and the Tool Gate's alike; bot-hq does not look for it.
-- **Every other `gh` command** that is no plain read (below) is refused to the
-  role by the same hooks, `gh search` excepted; a participant that keeps the
-  whole bans gets that check from its `shell-lint` hook (`--gh-reads`), which
-  lets the call go on when it stalls, as all of that hook does.
+- **The rest of the list on Claude Code.** Its bans read a command from its
+  beginning, so `git -C x push` or `sh -c 'git commit …'` is nothing to them. The
+  same hook refuses every form of the list by the matcher the Codex hook uses
+  (`read_only_rules::claude_denial`), and with it every other `gh` command that
+  is no plain read (below), `gh search` excepted. One thing it lets go on that
+  Codex refuses: a `git tag` that only lists (`--contains`, `--points-at`, `-l`
+  and the like), a read reviewers use behind `-C`.
+- A participant that keeps the whole bans gets this check from its `shell-lint`
+  hook (`--read-only`), which lets the call go on when it stalls, as all of that
+  hook does.
 - A participant that has the reads is told so in one paragraph of its prompt
   (`OPENED_READS_NOTE`); its role's own text is not edited.
 

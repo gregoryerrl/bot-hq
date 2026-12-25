@@ -136,9 +136,9 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
     // The scrub step of a participant bot-hq started in Claude Code's sandbox
     // (`boundary::env_scrub_group`'s `sandboxed`).
     let mut sandboxed = false;
-    // The shell lint of a participant without the read-only gate judges its
-    // `gh` commands too.
-    let mut gh_reads = false;
+    // The shell lint of a participant without the read-only gate judges the
+    // list of a role that may not edit too.
+    let mut read_only = false;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 1;
     while i < args.len() {
@@ -177,8 +177,8 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
                 sandboxed = true;
                 i += 1;
             }
-            "--gh-reads" => {
-                gh_reads = true;
+            "--read-only" => {
+                read_only = true;
                 i += 1;
             }
             "--msg-file" => {
@@ -250,7 +250,7 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
             }
         }
         "tool-gate" => run_tool_gate(&data_dir, project.as_deref(), sid),
-        "shell-lint" => run_shell_lint(&data_dir, sid, gh_reads),
+        "shell-lint" => run_shell_lint(&data_dir, sid, read_only),
         // The boundary's environment step (#217 C2a): the private variables
         // of THIS process's environment — the Bash command's shell, with what
         // its startup files exported — one shell name per line. Never fails a
@@ -2406,17 +2406,18 @@ fn classify_posture_response(status: reqwest::StatusCode, body: &str) -> Result<
 
 /// The read-only posture's PreToolUse Bash hook (feedback #96): the zsh
 /// `$var:x` lint, the private paths, the project's listed reads and, with
-/// `gh_reads`, the `gh` commands that are no plain read (the read-only gate
-/// refuses those for a participant that has it). Not `tool-gate`: a role that
-/// cannot edit is not subject to the Tool Gate's keywords, and could not route
-/// a refusal to `action_gate` anyway. The trap itself is the reviewer's most of all —
+/// `read_only`, the git and `gh` changes of `read_only_rules::claude_denial`
+/// (the read-only gate refuses those for a participant that has it). Not
+/// `tool-gate`: a role that cannot edit is not subject to the Tool Gate's
+/// keywords, and could not route a refusal to `action_gate` anyway. The trap
+/// itself is the reviewer's most of all —
 /// #96 was filed by one, after a `git show "$c:path"` loop printed nothing
 /// and nearly became "the setting did not exist".
 ///
 /// **A pass exits 0 and prints NOTHING** (EYES, s-3158eb35): a printed
 /// `allow` decision would skip claude-code's permission layer, and that layer
 /// is what enforces the reviewer's deny list. Fail-open on any read error.
-fn run_shell_lint(data_dir: &Path, session_id: Option<&str>, gh_reads: bool) -> Result<i32> {
+fn run_shell_lint(data_dir: &Path, session_id: Option<&str>, read_only: bool) -> Result<i32> {
     use std::io::Read;
     let mut buf = String::new();
     if std::io::stdin().read_to_string(&mut buf).is_err() {
@@ -2435,7 +2436,7 @@ fn run_shell_lint(data_dir: &Path, session_id: Option<&str>, gh_reads: bool) -> 
         eprintln!("{refusal}");
         return Ok(2);
     }
-    if let Some(denial) = crate::policy::read_only_rules::gh_change_denial(&command).filter(|_| gh_reads) {
+    if let Some(denial) = crate::policy::read_only_rules::claude_denial(&command, false).filter(|_| read_only) {
         eprintln!("{}", blocked_text(denial));
         return Ok(2);
     }
@@ -2459,8 +2460,9 @@ fn run_shell_lint(data_dir: &Path, session_id: Option<&str>, gh_reads: bool) -> 
 }
 
 /// The hook that decides, for a Claude participant that may not edit, on `gh`,
-/// `git stash` and `git apply` (`read_only_rules::opened_denial`); every other
-/// command is the deny list's. A pass exits 0 and prints nothing, as
+/// `git stash` and `git apply`, and that refuses the rest of the deny list in
+/// the spellings claude-code's bans do not see
+/// (`read_only_rules::claude_denial`). A pass exits 0 and prints nothing, as
 /// [`run_shell_lint`] says. What it cannot read it refuses: no whole ban
 /// stands behind it (`agents::spawn::read_only_gate_hook`).
 fn run_read_only_gate() -> i32 {
@@ -2480,7 +2482,6 @@ fn run_read_only_gate() -> i32 {
 /// matter: whatever carries a shell command is judged by it. The one call that
 /// may come without is Monitor's, which can watch a socket and runs no shell.
 fn read_only_gate_refusal(payload: &str) -> Option<String> {
-    use crate::policy::read_only_rules::opened_denial;
     let payload: Option<serde_json::Value> = serde_json::from_str(payload).ok();
     let input = payload.as_ref().and_then(|p| p.get("tool_input")?.as_object());
     let monitor = payload.as_ref().is_some_and(|p| p.get("tool_name").is_some_and(|name| name == "Monitor"));
@@ -2491,11 +2492,14 @@ fn read_only_gate_refusal(payload: &str) -> Option<String> {
     let Some(command) = command else {
         return Some(UNREADABLE_CALL.to_string());
     };
-    opened_denial(command).map(blocked_text)
+    crate::policy::read_only_rules::claude_denial(command, true).map(blocked_text)
 }
 
 fn blocked_text(denial: crate::policy::read_only_rules::Denial) -> String {
-    format!("BLOCKED: `{}`. {}", denial.command, denial.hint.unwrap_or_default())
+    let says = denial.hint.unwrap_or_else(|| {
+        format!("A role that may not edit runs no `{}`, however it is written. Ask the participant that may edit.", denial.rule)
+    });
+    format!("BLOCKED: `{}`. {says}", denial.command)
 }
 
 /// The zsh trap's refusal for an agent's Bash `command` — `None` unless the

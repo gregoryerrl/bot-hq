@@ -93,13 +93,13 @@ fn the_tool_gate_hook_lints_first_and_still_passes_a_benign_command() {
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
 }
 
-/// The hook that decides on the three kinds with a read that passes, as
-/// claude-code runs it: silent on such a read and on every other command, a
-/// refusal naming what passes for the rest, whatever tool carries the command,
-/// and a refusal too when the payload cannot be read, whatever the flags.
+/// The hook that decides for a role that may not edit, as claude-code runs it:
+/// silent on a read, a refusal for a change in whatever spelling and whatever
+/// tool carries the command, and a refusal too when the payload cannot be
+/// read, whatever the flags.
 #[test]
 fn the_read_only_gate_passes_the_reads_and_refuses_what_it_cannot_read() {
-    for passes in ["gh api repos/o/r/pulls", "git stash list", "git apply --numstat x.patch", "git push", "gh pr diff 1", "gh search prs x", "ls"] {
+    for passes in ["gh api repos/o/r/pulls", "git stash list", "git apply --numstat x.patch", "git -C x log -1", "git -C x tag --contains abc", "gh pr diff 1", "gh search prs x", "ls"] {
         let (code, out, err) = hook("read-only-gate", "/bin/zsh", passes);
         assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "{passes}");
     }
@@ -108,6 +108,11 @@ fn the_read_only_gate_passes_the_reads_and_refuses_what_it_cannot_read() {
         ("cd x && git stash drop", "`drop` is not one of them"),
         ("git apply x.patch", "`git apply --numstat <patch>`"),
         ("sh -c 'gh workflow run x.yml'", "`gh workflow run` is not one of the reads your role may run"),
+        ("git -C x push", "BLOCKED: `git -C x push`. A role that may not edit runs no `git push`, however it is written. Ask the participant that may edit."),
+        ("sh -c 'git commit -m x'", "runs no `git commit`, however it is written"),
+        ("ls | xargs git rm", "runs no `git rm`, however it is written"),
+        ("git -C x branch -D old", "runs no `git branch -D`, however it is written"),
+        ("git -C x tag v1", "runs no `git tag`, however it is written"),
     ] {
         let (code, out, err) = hook("read-only-gate", "/bin/zsh", refused);
         assert_eq!((code, out.as_str()), (2, ""), "{refused}: {err}");
@@ -280,21 +285,28 @@ fn the_reviewers_hook_points_a_listed_read_at_read_gate() {
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "a pass prints nothing");
 }
 
-/// A participant whose Claude Code has no read-only gate gets the same answer
-/// on its `gh` commands from the lint, under the flag it is started with.
+/// A participant whose Claude Code has no read-only gate gets the same answers
+/// from the lint, under the flag it is started with. The three reads it does
+/// not have are not named to it.
 #[test]
-fn the_lint_judges_gh_only_when_it_is_told_to() {
+fn the_lint_judges_the_deny_list_only_when_it_is_told_to() {
     let data = tempfile::tempdir().unwrap();
     let lint = |flags: &[&str], command: &str| hook_with(data.path(), "shell-lint", flags, "/bin/bash", command, None);
-    let (code, out, err) = lint(&["--gh-reads"], "cd x && gh pr merge 5");
+    let (code, out, err) = lint(&["--read-only"], "cd x && gh pr merge 5");
     assert_eq!((code, out.as_str()), (2, ""), "{err}");
     assert!(err.contains("`gh pr merge` is not one of the reads your role may run"), "{err}");
+    for (command, rule) in [("git -C x push", "git push"), ("gh api user", "gh api"), ("git -C x stash drop", "git stash")] {
+        let (code, out, err) = lint(&["--read-only"], command);
+        assert_eq!((code, out.as_str()), (2, ""), "{command}: {err}");
+        let said = format!("BLOCKED: `{command}`. A role that may not edit runs no `{rule}`, however it is written. Ask the participant that may edit.");
+        assert_eq!(err.trim_end(), said);
+    }
     for (flags, command) in [
-        (&["--gh-reads"][..], "gh pr view 5"),
-        (&["--gh-reads"][..], "gh search prs x"),
-        // The three kinds of which it keeps the whole bans.
-        (&["--gh-reads"][..], "gh api user"),
+        (&["--read-only"][..], "gh pr view 5"),
+        (&["--read-only"][..], "gh search prs x"),
+        (&["--read-only"][..], "git -C x tag --contains abc"),
         (&[][..], "gh pr merge 5"),
+        (&[][..], "git -C x push"),
     ] {
         assert_eq!(lint(flags, command), (0, String::new(), String::new()), "{flags:?} {command}");
     }

@@ -17,11 +17,15 @@
 //! global options (`git -C . push`, `git -c k=v push`), because a reviewer
 //! that can type `cd x && git push` has every chance to.
 //!
+//! claude-code's own patterns read a command from its beginning, so there a
+//! hook judges the list a second time, by the same matcher
+//! ([`claude_denial`]).
+//!
 //! Three kinds have a read that passes: `gh api` for one repository, `git
 //! stash list` and `git apply --numstat`. A ban cannot tell them from the
-//! rest, so on claude-code a hook decides these three ([`opened_denial`],
-//! `policy-check read-only-gate`); a participant whose Claude Code cannot be
-//! trusted to stop a call when that hook fails keeps the whole bans.
+//! rest, so on claude-code that hook alone decides these three (`policy-check
+//! read-only-gate`); a participant whose Claude Code cannot be trusted to stop
+//! a call when that hook fails keeps the whole bans.
 //!
 //! Of `gh` every command is refused that is no plain read (`gh_commands`), but
 //! for `gh search`. The bans name the usual writing verbs; the rest, and what a
@@ -164,7 +168,7 @@ fn opened_bans() -> Vec<String> {
 /// the allowed `Bash` (deny wins over allow).
 ///
 /// `opened`: the participant's hook judges `gh api`, `git stash` and `git
-/// apply` ([`opened_denial`]), so their whole bans give way to narrower ones.
+/// apply` ([`claude_denial`]), so their whole bans give way to narrower ones.
 /// Without that hook the three stay banned whole.
 pub fn claude_disallowed_tools(opened: bool) -> String {
     let mut parts: Vec<String> = ["Edit", "Write", "NotebookEdit"]
@@ -203,7 +207,7 @@ pub struct Denial {
     pub command: String,
     /// The rule it hit, as the deny list spells it (`git push`, `gh pr merge`).
     pub rule: String,
-    /// For a kind with reads that pass ([`opened_denial`]): which do.
+    /// For a kind with reads that pass: which do.
     pub hint: Option<String>,
 }
 
@@ -220,25 +224,25 @@ pub fn tool_denial(tool_name: &str) -> Option<Denial> {
 /// and past git's and gh's global options — or `None` when every command the
 /// line runs is a read.
 pub fn command_denial(command: &str) -> Option<Denial> {
-    denials(command).into_iter().next()
+    denials(command, false).into_iter().next()
 }
 
-/// [`command_denial`] for what a hook judges on Claude Code: the three kinds
-/// that have a read which passes, `gh api`, `git stash` and `git apply`, and
-/// every `gh` command that is no plain read. The rest of the list is
-/// claude-code's own bans.
-pub fn opened_denial(command: &str) -> Option<Denial> {
-    denials(command).into_iter().find(|d| d.hint.is_some())
-}
-
-/// [`opened_denial`] without the three kinds: for a participant whose whole
-/// bans on them stand, and that has no hook to judge them.
-pub fn gh_change_denial(command: &str) -> Option<Denial> {
-    denials(command).into_iter().find(|d| d.hint.is_some() && d.rule.starts_with("gh") && d.rule != "gh api")
+/// [`command_denial`] as a hook judges it on Claude Code, whose own bans see
+/// `git push` and not `git -C x push`. A `git tag` that only lists passes the
+/// hook; the ban goes on refusing it where the line begins with it.
+///
+/// `opened`: whether the reads of the three kinds are open to this participant
+/// ([`claude_disallowed_tools`]). Where they are not, no refusal names them.
+pub fn claude_denial(command: &str, opened: bool) -> Option<Denial> {
+    let mut denial = denials(command, true).into_iter().next()?;
+    if !opened && matches!(denial.rule.as_str(), "gh api" | "git stash" | "git apply") {
+        denial.hint = None;
+    }
+    Some(denial)
 }
 
 /// One denial for each command of the line that has one.
-fn denials(command: &str) -> Vec<Denial> {
+fn denials(command: &str, for_claude: bool) -> Vec<Denial> {
     let runs = commands_run(command);
     let redefined = gh_commands::is_redefined(command, &runs);
     let judge = |run: RunCommand| {
@@ -253,6 +257,9 @@ fn denials(command: &str) -> Vec<Denial> {
                 Ok(()) => return None,
                 Err(word) => Some(git_hint(&word)),
             },
+            "git tag" if for_claude && only_lists_tags(&run) => return None,
+            // The line only names gh: `echo gh pr merge`.
+            _ if for_claude && run.tool == "gh" && change.is_none() => return None,
             _ => change.map(|c| gh_hint(&c.said)),
         };
         let mut words = run.prefix;
@@ -383,6 +390,36 @@ fn git_read(run: &RunCommand) -> Result<(), String> {
         "stash" => stash_list(&rest),
         _ => apply_count(&rest),
     }
+}
+
+/// The options that make a `git tag` a list. git refuses one that creates,
+/// moves or deletes a tag beside any of them.
+const GIT_TAG_LIST_OPTIONS: &[&str] =
+    &["-l", "--list", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged"];
+
+/// Whether this run is a `git tag` that lists: one of those options, and
+/// beside them only options that shape a list. `--sort` and `--format` count
+/// with their `=` alone: `git tag --sort --list v1` creates a tag.
+fn only_lists_tags(run: &RunCommand) -> bool {
+    let mut words = run.words.iter().map(|w| w.text.as_str());
+    loop {
+        match words.next() {
+            Some(global) if GIT_GLOBAL_WITH_VALUE.contains(&global) => {
+                words.next();
+            }
+            Some(global) if global.starts_with('-') => {}
+            Some("tag") if run.tool == "git" => break,
+            _ => return false,
+        }
+    }
+    let options: Vec<&str> = words.filter(|w| w.starts_with('-')).collect();
+    let lists = |option: &str| GIT_TAG_LIST_OPTIONS.contains(&option.split('=').next().unwrap_or(option));
+    let shapes = |option: &str| {
+        matches!(option, "-i" | "-n" | "--column")
+            || option.strip_prefix("-n").is_some_and(is_number)
+            || ["--sort=", "--format=", "--column="].iter().any(|shape| option.starts_with(shape))
+    };
+    options.iter().any(|o| lists(o)) && options.iter().all(|o| lists(o) || shapes(o))
 }
 
 fn is_number(s: &str) -> bool {
@@ -540,6 +577,8 @@ const GIT_GLOBAL_WITH_VALUE: &[&str] = &[
     "--super-prefix",
     "--config-env",
     "--list-cmds",
+    "--attr-source",
+    "--shallow-file",
 ];
 
 fn git_rule(args: &[String]) -> Option<String> {
@@ -809,17 +848,17 @@ mod tests {
     }
 
     /// Both enforcers give one answer: the Codex hook through
-    /// [`command_denial`], the Claude hook through [`opened_denial`]. No ban
+    /// [`command_denial`], the Claude hook through [`claude_denial`]. No ban
     /// that Claude Code keeps beside its hook refuses the command either.
     fn assert_passes(command: &str) {
         assert_eq!(kept_ban(command), None, "{command:?} is an open read");
         assert_eq!(command_denial(command), None, "{command:?} is an open read");
-        assert_eq!(opened_denial(command), None, "{command:?} is an open read");
+        assert_eq!(claude_denial(command, true), None, "{command:?} is an open read");
     }
 
     fn assert_refused(command: &str) {
         assert!(command_denial(command).is_some(), "{command:?} must be refused");
-        let d = opened_denial(command).unwrap_or_else(|| panic!("{command:?} must be refused by the hook that decides"));
+        let d = claude_denial(command, true).unwrap_or_else(|| panic!("{command:?} must be refused by the hook that decides"));
         assert!(d.hint.is_some(), "{command:?} says what passes");
     }
 
@@ -1059,17 +1098,80 @@ mod tests {
         }
     }
 
-    /// The hook that decides on Claude says nothing about the rest of the
-    /// list: that is the ban list's, in its own words.
+    /// Only the three opened kinds say which of their reads pass, and only to
+    /// a participant they are open to.
     #[test]
-    fn the_opened_kinds_are_judged_apart_from_the_rest() {
-        for command in ["git push", "git checkout x", "echo git stash drop", "echo gh pr merge", "gh pr view 1", "gh search prs x", "ls"] {
-            assert_eq!(opened_denial(command), None, "{command:?}");
+    fn a_refusal_names_the_reads_only_where_they_are_open() {
+        for command in ["echo git stash drop", "echo gh pr merge", "gh pr view 1", "gh search prs x", "ls"] {
+            assert_eq!(claude_denial(command, true), None, "{command:?}");
         }
-        let d = opened_denial("git push && git stash drop").expect("the second command is looked at too");
+        let d = claude_denial("git log -1 && git stash drop", true).expect("the second command is looked at too");
         assert_eq!(d.command, "git stash drop");
         assert!(d.hint.unwrap().contains("`drop` is not one of them"));
+        for command in ["git stash drop", "git apply x.patch", "gh api user"] {
+            assert!(claude_denial(command, true).unwrap().hint.is_some(), "{command}");
+            assert_eq!(claude_denial(command, false).expect(command).hint, None, "{command}");
+        }
+        assert_eq!(claude_denial("git push", true).unwrap().hint, None);
         assert_eq!(command_denial("git push").unwrap().hint, None);
+    }
+
+    /// Every git form the bans are made from is refused by the hook as well,
+    /// in the spellings no ban sees.
+    #[test]
+    fn a_banned_git_form_is_refused_to_claude_in_every_spelling() {
+        let nouns = GIT_DENIED_NOUNS.iter().map(|n| n.to_string());
+        let forms: Vec<String> = nouns.chain(GIT_BRANCH_WRITE_VERBS.iter().map(|v| format!("branch {v}"))).collect();
+        assert!(forms.len() > 25, "{forms:?}");
+        for form in forms {
+            for command in [
+                format!("git {form} x"),
+                format!("git -C other {form} x"),
+                format!("git --git-dir=other/.git {form} x"),
+                format!("git --attr-source HEAD {form} x"),
+                format!("git --shallow-file tag {form} x"),
+                format!("GIT_DIR=other git {form} x"),
+                format!("env git {form} x"),
+                format!("sh -c 'git {form} x'"),
+                format!("ls | xargs git {form}"),
+                format!("timeout 5 git {form} x"),
+                format!("cd other; git {form} x"),
+            ] {
+                for opened in [true, false] {
+                    let d = claude_denial(&command, opened).unwrap_or_else(|| panic!("{command:?} must be refused"));
+                    assert_eq!(d.rule, format!("git {form}"), "{command:?}");
+                }
+            }
+        }
+        for read in ["git -C x log -1", "git -C x branch --list 'a*'", "sh -c 'git status'", "ls | xargs git show", "git -C x show tag"] {
+            assert_eq!(claude_denial(read, true), None, "{read:?}");
+            assert_eq!(claude_denial(read, false), None, "{read:?}");
+        }
+    }
+
+    /// The hook lets a `git tag` that lists go on, and none that could write.
+    /// Codex keeps refusing every one.
+    #[test]
+    fn a_git_tag_that_only_lists_passes_the_claude_hook() {
+        for command in [
+            "git -C x tag --contains abc", "git -C x tag --points-at HEAD", "git -C x tag -l", "git -C x tag --list 'v1*'",
+            "git -C x tag -l -n3 --sort=-creatordate --format='%(refname)' --column=never -i", "git --no-pager tag --merged",
+            "git -C x tag --no-merged=main --no-contains=abc", "git -C x tag --contains \"$c\" | head -3",
+        ] {
+            assert_eq!(claude_denial(command, true), None, "{command:?}");
+            assert_eq!(claude_denial(command, false), None, "{command:?}");
+            assert!(command_denial(command).is_some(), "{command:?} on Codex");
+        }
+        for command in [
+            "git -C x tag", "git -C x tag v1", "git -C x tag -d v1", "git -C x tag -a v1 -m x", "git -C x tag -f v1",
+            "git -C x tag --sort=refname v1", "git -C x tag -i v1", "git -C x tag -n v1", "git -C x tag --column v1",
+            "git -C x tag --sort --list v1", "git -C x tag --format --list v1", "git -C x tag -l -d v1",
+            "git -C x tag --contains abc --force v1", "git -C x tag -F file -l", "git -C x tag -nx -l", "git -C x tag -- -l",
+            "git -C x tag -l && git -C x tag v1", "git --shallow-file tag tag v1", "find . -exec git tag -d v1 \\;",
+        ] {
+            let d = claude_denial(command, true).unwrap_or_else(|| panic!("{command:?} must be refused"));
+            assert_eq!(d.rule, "git tag", "{command:?}");
+        }
     }
 
     /// Wherever a line runs it, and with no verb list to be missing from.
@@ -1082,7 +1184,7 @@ mod tests {
             ("cd x && gh run rerun 5", "gh run rerun"),
             ("gh auth token", "gh auth token"),
         ] {
-            for denial in [opened_denial(command), command_denial(command), gh_change_denial(command)] {
+            for denial in [claude_denial(command, true), command_denial(command), claude_denial(command, false)] {
                 let hint = denial.unwrap_or_else(|| panic!("{command}")).hint.unwrap();
                 assert!(
                     hint.starts_with(&format!("`{said}` is not one of the reads your role may run (view, list, status, checks, diff, search).")),
@@ -1090,8 +1192,8 @@ mod tests {
                 );
             }
         }
-        for command in ["gh search issues x", "gh run list", "gh pr checks 1", "gh api user", "git stash drop"] {
-            assert_eq!(gh_change_denial(command), None, "{command}");
+        for command in ["gh search issues x", "gh run list", "gh pr checks 1"] {
+            assert_eq!(claude_denial(command, false), None, "{command}");
         }
     }
 
