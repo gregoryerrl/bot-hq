@@ -17,6 +17,8 @@ and in `docs/rebuild-archive/`.
 
 **The refusal over a private file's name says what to do when the name only stands in a text.** An agent that writes a text naming such a file through a shell command is told to write it with its edit tool. What is refused has not changed.
 
+**A screenshot by an agent shows bot-hq and nothing else.** On macOS the picture is now drawn from bot-hq's own page. Before, it was a piece of the screen, so another app's window or a dialog that stood over bot-hq was in it. The window is no longer brought to the front for it, it works while bot-hq is covered or minimised, and it needs no Screen Recording permission. The title bar and native menus are not in the picture. On Linux with X11 and ImageMagick the picture is of bot-hq's own window; with other programs it is still a piece of the screen.
+
 **A slow machine no longer fails the frontend tests.** A test may run 20 seconds and a wait inside it 5 seconds before it counts as hung. Before, it was 5 seconds and 1 second, and a loaded machine reached both.
 
 **A Driver's read of what changed leaves nothing out at its edge.** `app_control since` left out a document or a finding written in the same millisecond as the mark it starts from. Such a one is told now, and told again in every read that starts from a mark of that time; a document's time in the reply is then the mark's. (#276)

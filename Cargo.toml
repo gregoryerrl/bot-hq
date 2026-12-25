@@ -74,6 +74,19 @@ base64 = "0.22"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The window's own picture (`tauri_cmd::screenshot`): WebKit draws it, AppKit
+# writes the PNG. The versions tauri itself is built with.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSBitmapImageRep", "NSImage", "NSImageRep", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKSnapshotConfiguration", "WKWebView", "block2", "objc2-app-kit"] }
+
+# The X11 id of bot-hq's own window, for the same picture.
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+
 [target.'cfg(windows)'.dependencies]
 # Win32_System_Console + Win32_Storage_FileSystem: a CLI subcommand of the
 # GUI-subsystem release exe attaches to its parent's console (main.rs).

@@ -11,24 +11,34 @@
 //! their OS. Found on Fedora 2026-08-25 by an agent trying to screenshot a
 //! rendering bug on the user's own machine.
 //!
-//! Now: macOS keeps `screencapture`; Linux picks the first available of
-//! Spectacle / grim / ImageMagick `import` / gnome-screenshot; Windows says so
-//! plainly instead of pretending.
+//! Now: macOS asks WebKit for the picture; Linux runs the first available of
+//! ImageMagick `import` on the window's own X11 id / Spectacle / grim /
+//! `import` on the root window / gnome-screenshot; Windows says so plainly
+//! instead of pretending.
 //!
-//! # What the result guard does and does not cover
+//! # What a picture can hold
 //!
-//! Every region-based backend — including macOS `screencapture -R`, so this
-//! predates the Linux work — captures whatever pixels are AT the coordinates,
-//! not the window that owns them. If another window overlaps bot-hq and the
-//! best-effort raise below did not take, the capture is of that window, at
-//! exactly the right size. [`plausible_capture`] therefore catches wrong
-//! GEOMETRY and never wrong CONTENT; occlusion is mitigated solely by the
-//! raise. The durable fix is to target the window directly (`import -window
-//! <id>`), tracked on the changelog's deferred list rather than half-done here.
+//! **macOS: the page and nothing else** (feedback #178). WebKit's
+//! `takeSnapshot` draws the webview itself, after the page's pending changes,
+//! so no other program's window can be in the file, the window is not raised,
+//! and macOS asks for no Screen Recording permission. It is current while the
+//! window is covered, hidden or minimised too (measured December 25, 2026,
+//! each state for a few seconds). What it does NOT hold is what WebKit does
+//! not draw: the title bar, native menus, dialogs and pop-up lists. And a page
+//! that is not in view gets no animation frames and no resize notices, so a
+//! part laid out by those can stand as it last did: the answer says how the
+//! window stood ([`Seen`]).
 //!
-//! The window geometry is Tauri's (physical pixels ÷ scale factor —
-//! Retina-safe). The PNG lands under `<data_dir>/.local/screenshots/<ts>.png`;
-//! the caller reads the file back as an image.
+//! **Linux: what is on the screen, except on X11 with ImageMagick**, where
+//! `import -window <id>` names the window. Without a compositor X11 keeps no
+//! copy of a covered window, so even that can show what covers it. Every other
+//! backend captures whatever pixels are AT the coordinates, or the active
+//! window: if another window overlaps bot-hq and the best-effort raise did not
+//! take, the capture is of that window, at exactly the right size.
+//! [`plausible_capture`] catches wrong GEOMETRY there and never wrong CONTENT.
+//!
+//! The PNG lands under `<data_dir>/.local/screenshots/<ts>.png`; the caller
+//! reads the file back as an image.
 
 use anyhow::Context;
 use chrono::Utc;
@@ -37,6 +47,7 @@ use tauri::Manager;
 
 /// The window rectangle in LOGICAL screen coordinates, which is what every
 /// capture backend here takes.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Region {
     pub x: i64,
@@ -74,26 +85,195 @@ impl Capture {
     }
 }
 
+/// How bot-hq's window stood when its picture was taken.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seen {
+    InView,
+    /// Nothing of it is on the screen, though it is neither minimised nor
+    /// hidden: another window covers it, or it is on another Space.
+    Covered,
+    Minimised,
+    Hidden,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Seen {
+    /// AppKit's three answers. A minimised window is not visible either, and
+    /// neither has any part on the screen, so the narrower word comes first.
+    fn of(minimised: bool, visible: bool, any_on_screen: bool) -> Self {
+        match (minimised, visible, any_on_screen) {
+            (true, _, _) => Seen::Minimised,
+            (_, false, _) => Seen::Hidden,
+            (_, _, false) => Seen::Covered,
+            _ => Seen::InView,
+        }
+    }
+
+    /// The `window` field of the tool's answer.
+    pub(crate) fn told(self) -> &'static str {
+        match self {
+            Seen::InView => "in view",
+            Seen::Covered => "covered or on another Space: the page is current, but a part of it that lays itself out on animation frames or on a resize can stand as it last did in view",
+            Seen::Minimised => "minimised: the page is current, but a part of it that lays itself out on animation frames or on a resize can stand as it last did in view",
+            Seen::Hidden => "hidden: the page is current, but a part of it that lays itself out on animation frames or on a resize can stand as it last did in view",
+        }
+    }
+}
+
+/// A picture of the main window, and how the window stood where that is known.
+pub(crate) struct Captured {
+    pub path: PathBuf,
+    pub seen: Option<Seen>,
+}
+
 /// Capture the main bot-hq window to a PNG under `<data_dir>/.local/screenshots/`.
 /// Used by the `webview_screenshot` MCP tool (agent-triggered) — returns the
-/// path; the agent reads the PNG back as an image.
+/// path; the agent reads the PNG back as an image. Blocks: not for the main
+/// thread, which has to answer it.
 pub(crate) fn capture_main_window(
     app_handle: &tauri::AppHandle,
     data_dir: &Path,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<Captured> {
     let window = app_handle
         .get_webview_window("main")
         .context("main window not found")?;
 
-    // Every backend here captures whatever pixels are at the given screen
-    // coordinates (or whatever window is ACTIVE, for Spectacle) — including
-    // anything stacked on top of bot-hq. Raise it first so we capture its
-    // actual contents instead of whatever overlay (terminal, devtools, another
-    // app) happens to be covering it. Brief sleep lets the compositor redraw.
-    // The focus RESULT is kept, not discarded: on Linux the Spectacle backend
-    // captures the ACTIVE window, so a refused focus request is the leading
-    // explanation when the capture turns out not to be ours. Compositors
-    // routinely refuse focus-stealing — native Wayland almost always.
+    let dir = crate::paths::Paths::for_data_dir(data_dir.to_path_buf()).screenshots_dir;
+    std::fs::create_dir_all(&dir).context("mkdir screenshots dir")?;
+
+    let ts = Utc::now().format("%Y%m%dT%H%M%S%3f").to_string();
+    let path = dir.join(format!("{ts}.png"));
+    let seen = capture_window(&window, &path)?;
+    Ok(Captured { path, seen })
+}
+
+// ---------------------------------------------------------------- macOS ----
+
+/// How long WebKit has to answer. It took 0 to 3 ms when measured.
+#[cfg(target_os = "macos")]
+const SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// WebKit's picture as it arrives on the main thread.
+#[cfg(target_os = "macos")]
+struct Drawn {
+    tiff: Vec<u8>,
+    /// The webview's size in device pixels.
+    expected: (u32, u32),
+    seen: Seen,
+}
+
+#[cfg(target_os = "macos")]
+fn capture_window(window: &tauri::WebviewWindow, path: &Path) -> anyhow::Result<Option<Seen>> {
+    let (tx, rx) = std::sync::mpsc::channel::<anyhow::Result<Drawn>>();
+    window
+        .with_webview(move |webview| {
+            // SAFETY: tauri runs this on the main thread, with the live
+            // WKWebView of this window.
+            unsafe { ask_webkit(webview.inner().cast(), tx) }
+        })
+        .context("asking the main thread for the picture")?;
+    let drawn = match rx.recv_timeout(SNAPSHOT_WAIT) {
+        Ok(drawn) => drawn?,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            anyhow::bail!("WebKit did not draw the page within {} s: no picture was taken", SNAPSHOT_WAIT.as_secs())
+        }
+        Err(_) => anyhow::bail!("WebKit let go of the request without an answer: no picture was taken"),
+    };
+    let png = png_of(&drawn.tiff)?;
+    whole_page(&png, drawn.expected)?;
+    std::fs::write(path, &png).with_context(|| format!("writing {}", path.display()))?;
+    Ok(Some(drawn.seen))
+}
+
+/// Ask for the page as it stands after its pending changes; the answer comes
+/// on the main thread, through `tx`.
+///
+/// # Safety
+/// `webview` is null or a live `WKWebView`.
+#[cfg(target_os = "macos")]
+unsafe fn ask_webkit(
+    webview: *mut objc2_web_kit::WKWebView,
+    tx: std::sync::mpsc::Sender<anyhow::Result<Drawn>>,
+) {
+    use objc2_app_kit::{NSImage, NSWindowOcclusionState};
+    use objc2_foundation::NSError;
+    use objc2_web_kit::WKSnapshotConfiguration;
+
+    let (Some(mtm), Some(view)) = (objc2::MainThreadMarker::new(), webview.as_ref()) else {
+        let _ = tx.send(Err(anyhow::anyhow!("the webview is not there to draw")));
+        return;
+    };
+    let Some(window) = view.window() else {
+        let _ = tx.send(Err(anyhow::anyhow!("the webview has no window")));
+        return;
+    };
+    let seen = Seen::of(
+        window.isMiniaturized(),
+        window.isVisible(),
+        window.occlusionState().contains(NSWindowOcclusionState::Visible),
+    );
+    let (size, scale) = (view.bounds().size, window.backingScaleFactor());
+    let expected = ((size.width * scale).round() as u32, (size.height * scale).round() as u32);
+
+    let config = WKSnapshotConfiguration::new(mtm);
+    // WebKit's default, said because the picture's truth rests on it.
+    config.setAfterScreenUpdates(true);
+    let answer = block2::RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
+        let drawn = match (image.as_ref().and_then(|i| i.TIFFRepresentation()), error.as_ref()) {
+            (Some(tiff), None) => Ok(Drawn { tiff: tiff.to_vec(), expected, seen }),
+            (_, Some(e)) => Err(anyhow::anyhow!("WebKit could not draw the page: {}", e.localizedDescription())),
+            (None, None) => Err(anyhow::anyhow!("WebKit answered with no picture")),
+        };
+        let _ = tx.send(drawn);
+    });
+    view.takeSnapshotWithConfiguration_completionHandler(Some(&config), &answer);
+}
+
+#[cfg(target_os = "macos")]
+fn png_of(tiff: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    use objc2_foundation::{NSData, NSDictionary};
+    objc2::rc::autoreleasepool(|_| {
+        let bitmap = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(tiff))
+            .context("WebKit's picture could not be read")?;
+        // SAFETY: the dictionary is empty, so no property has a wrong type.
+        let png = unsafe {
+            bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+        };
+        Ok(png.context("the picture could not be written as a PNG")?.to_vec())
+    })
+}
+
+/// The picture is the whole page or it is refused: its size is the webview's
+/// own in device pixels, exactly.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn whole_page(png: &[u8], expected: (u32, u32)) -> anyhow::Result<()> {
+    let got = png_dimensions(png).context("the picture is not a PNG")?;
+    anyhow::ensure!(
+        got == expected && got.0 > 0 && got.1 > 0,
+        "WebKit's picture is {}x{} pixels and bot-hq's page {}x{}: it is not the whole page, so it was not kept",
+        got.0,
+        got.1,
+        expected.0,
+        expected.1
+    );
+    Ok(())
+}
+
+// ------------------------------------------------------ Linux and Windows ----
+
+#[cfg(not(target_os = "macos"))]
+fn capture_window(window: &tauri::WebviewWindow, path: &Path) -> anyhow::Result<Option<Seen>> {
+    // Every backend but `import` on the window's id captures whatever pixels
+    // are at the given screen coordinates (or whatever window is ACTIVE, for
+    // Spectacle), and without a compositor that one does too. Raise the window
+    // first so we capture its actual contents instead of whatever covers it.
+    // Brief sleep lets the compositor redraw. The focus RESULT is kept, not
+    // discarded: the Spectacle backend captures the ACTIVE window, so a
+    // refused focus request is the leading explanation when the capture turns
+    // out not to be ours. Compositors routinely refuse focus-stealing — native
+    // Wayland almost always.
     let focus = window.set_focus();
     std::thread::sleep(std::time::Duration::from_millis(150));
 
@@ -107,53 +287,26 @@ pub(crate) fn capture_main_window(
         w: (size.width as f64 / scale).round() as u64,
         h: (size.height as f64 / scale).round() as u64,
     };
-
-    let dir = crate::paths::Paths::for_data_dir(data_dir.to_path_buf()).screenshots_dir;
-    std::fs::create_dir_all(&dir).context("mkdir screenshots dir")?;
-
-    let ts = Utc::now().format("%Y%m%dT%H%M%S%3f").to_string();
-    let path = dir.join(format!("{ts}.png"));
-
     // Physical size too: a capture is in device pixels, `region` is logical.
     let physical = (size.width, size.height);
-    run_capture(region, physical, focus.is_ok(), &path)?;
-    Ok(path)
+    run_capture(region, physical, focus.is_ok(), x11_id(window), path)?;
+    Ok(None)
 }
 
-// ---------------------------------------------------------------- macOS ----
-
-#[cfg(target_os = "macos")]
-fn run_capture(
-    region: Region,
-    _physical: (u32, u32),
-    _focused: bool,
-    path: &Path,
-) -> anyhow::Result<()> {
-    let rect = format!("{},{},{},{}", region.x, region.y, region.w, region.h);
-    let output = crate::process::command("/usr/sbin/screencapture")
-        .args(["-R", &rect, "-x", "-t", "png"])
-        .arg(path)
-        .output()
-        .context("screencapture spawn")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Screen Recording permission missing → "could not create image from
-        // display/rect". Translate into something actionable. This text is
-        // macOS-only BY CONSTRUCTION now — it used to reach Linux and Windows
-        // users, telling them to open a Settings pane their OS does not have.
-        if stderr.contains("could not create image") {
-            anyhow::bail!(
-                "Screen Recording permission required. Open System Settings → \
-                 Privacy & Security → Screen Recording, enable the entry for \
-                 bot-hq (or your terminal if launched via `cargo run`), then \
-                 try again. Raw output: {}",
-                stderr.trim()
-            );
-        }
-        anyhow::bail!("screencapture failed: {}", stderr.trim());
+/// The window's own X11 id; `None` under Wayland, which gives none.
+#[cfg(target_os = "linux")]
+fn x11_id(window: &tauri::WebviewWindow) -> Option<u64> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => Some(handle.window),
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get().into()),
+        _ => None,
     }
-    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn x11_id(_window: &tauri::WebviewWindow) -> Option<u64> {
+    None
 }
 
 // ---------------------------------------------------------------- Linux ----
@@ -163,10 +316,14 @@ fn run_capture(
 /// Spectacle first: it is KDE's own and works on both X11 and Wayland, where
 /// `import` is X11-only and `grim` is wlroots-only. `gnome-screenshot` last —
 /// it is deprecated upstream but still present on older GNOME installs.
-#[cfg(target_os = "linux")]
+///
+/// Before all of them, on X11, ImageMagick on the window's own id: the one
+/// form that names bot-hq's window (feedback #178).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn linux_captures(
     available: impl Fn(&str) -> bool,
     region: Region,
+    window: Option<u64>,
     path: &Path,
 ) -> Vec<Capture> {
     // Cloned per candidate: every backend now lands in the list rather than
@@ -175,6 +332,10 @@ pub(crate) fn linux_captures(
     let Region { x, y, w, h } = region;
     let mut all = Vec::new();
 
+    if let (Some(id), true) = (window, available("import")) {
+        // Held to the window's size like a rectangle: never larger than it.
+        all.push(Capture::new("import", &["-window".into(), format!("{id:#x}"), out.clone()], true));
+    }
     if available("spectacle") {
         // -b background (no GUI), -n no notification, -a active window.
         all.push(Capture::new(
@@ -206,8 +367,8 @@ pub(crate) fn linux_captures(
         //
         // Kept because the root grab is correct on a real X11 session, ordered
         // after Spectacle, and the fall-through means its failure no longer
-        // ends the attempt. The window-id form needs an XID the code does not
-        // have; the changelog's deferred list tracks that, and it would fix occlusion too.
+        // ends the attempt. The window-id form above comes first where there
+        // is an id.
         all.push(Capture::new(
             "import",
             &[
@@ -250,9 +411,10 @@ fn run_capture(
     region: Region,
     physical: (u32, u32),
     focused: bool,
+    window: Option<u64>,
     path: &Path,
 ) -> anyhow::Result<()> {
-    let candidates = linux_captures(on_path, region, path);
+    let candidates = linux_captures(on_path, region, window, path);
     if candidates.is_empty() {
         anyhow::bail!(
             "no screenshot backend found. Install one of: spectacle (KDE), grim \
@@ -445,6 +607,7 @@ fn run_capture(
     _region: Region,
     _physical: (u32, u32),
     _focused: bool,
+    _window: Option<u64>,
     _path: &Path,
 ) -> anyhow::Result<()> {
     anyhow::bail!(
@@ -477,21 +640,21 @@ mod tests {
 
     #[test]
     fn prefers_spectacle_when_present() {
-        let c = only(linux_captures(|p| p == "spectacle", R, Path::new("/tmp/s.png")));
+        let c = only(linux_captures(|p| p == "spectacle", R, None, Path::new("/tmp/s.png")));
         assert_eq!(c.program, "spectacle");
         assert_eq!(args_of(&c), ["-b", "-n", "-a", "-o", "/tmp/s.png"]);
     }
 
     #[test]
     fn grim_gets_the_wayland_geometry_string() {
-        let c = only(linux_captures(|p| p == "grim", R, Path::new("/tmp/s.png")));
+        let c = only(linux_captures(|p| p == "grim", R, None, Path::new("/tmp/s.png")));
         assert_eq!(c.program, "grim");
         assert_eq!(args_of(&c), ["-g", "100,50 1280x800", "/tmp/s.png"]);
     }
 
     #[test]
     fn import_crops_the_root_window_to_ours() {
-        let c = only(linux_captures(|p| p == "import", R, Path::new("/tmp/s.png")));
+        let c = only(linux_captures(|p| p == "import", R, None, Path::new("/tmp/s.png")));
         assert_eq!(c.program, "import");
         assert_eq!(
             args_of(&c),
@@ -501,21 +664,21 @@ mod tests {
 
     #[test]
     fn falls_through_to_gnome_screenshot_last() {
-        let c = only(linux_captures(|p| p == "gnome-screenshot", R, Path::new("/tmp/s.png")));
+        let c = only(linux_captures(|p| p == "gnome-screenshot", R, None, Path::new("/tmp/s.png")));
         assert_eq!(c.program, "gnome-screenshot");
         assert_eq!(args_of(&c), ["-w", "-f", "/tmp/s.png"]);
     }
 
     #[test]
     fn preference_order_holds_when_several_are_present() {
-        let names: Vec<String> = linux_captures(|_| true, R, Path::new("/tmp/s.png"))
+        let names: Vec<String> = linux_captures(|_| true, R, None, Path::new("/tmp/s.png"))
             .into_iter()
             .map(|c| c.program)
             .collect();
         // All four are offered, in order — the runner falls through to the
         // next when one fails, so the list matters, not just its head.
         assert_eq!(names, ["spectacle", "grim", "import", "gnome-screenshot"]);
-        let no_spectacle: Vec<String> = linux_captures(|p| p != "spectacle", R, Path::new("/tmp/s.png"))
+        let no_spectacle: Vec<String> = linux_captures(|p| p != "spectacle", R, None, Path::new("/tmp/s.png"))
             .into_iter()
             .map(|c| c.program)
             .collect();
@@ -632,6 +795,89 @@ mod tests {
 
     #[test]
     fn none_available_yields_an_empty_list_not_a_panic() {
-        assert!(linux_captures(|_| false, R, Path::new("/tmp/s.png")).is_empty());
+        assert!(linux_captures(|_| false, R, None, Path::new("/tmp/s.png")).is_empty());
+    }
+}
+
+/// What needs no Linux to be checked.
+#[cfg(test)]
+mod own_window_tests {
+    use super::*;
+
+    const R: Region = Region { x: 100, y: 50, w: 1280, h: 800 };
+
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        v.extend(w.to_be_bytes());
+        v.extend(h.to_be_bytes());
+        v
+    }
+
+    #[test]
+    fn on_x11_the_window_is_named_before_any_rectangle() {
+        let all = linux_captures(|_| true, R, Some(0x4a0_0007), Path::new("/tmp/s.png"));
+        assert_eq!(all[0].program, "import");
+        assert_eq!(all[0].args, ["-window", "0x4a00007", "/tmp/s.png"]);
+        let rest: Vec<&str> = all[1..].iter().map(|c| c.program.as_str()).collect();
+        assert_eq!(rest, ["spectacle", "grim", "import", "gnome-screenshot"], "and the others stay behind it");
+        let wayland: Vec<String> = linux_captures(|_| true, R, None, Path::new("/tmp/s.png")).into_iter().map(|c| c.program).collect();
+        assert_eq!(wayland, rest, "without an id nothing changes");
+    }
+
+    #[test]
+    fn a_picture_that_is_not_the_whole_page_is_refused() {
+        assert!(whole_page(&png(2560, 1600), (2560, 1600)).is_ok());
+        for got in [(2559, 1600), (2560, 1599), (1280, 800), (0, 0)] {
+            let said = whole_page(&png(got.0, got.1), (2560, 1600)).unwrap_err().to_string();
+            assert!(said.contains(&format!("{}x{}", got.0, got.1)) && said.contains("2560x1600"), "{said}");
+        }
+        assert!(whole_page(&png(0, 0), (0, 0)).is_err(), "a page of no size is no picture");
+        assert!(whole_page(b"nothing", (1, 1)).is_err());
+    }
+
+    #[test]
+    fn the_answer_says_how_the_window_stood() {
+        for (minimised, visible, on_screen, seen, word) in [
+            (false, true, true, Seen::InView, "in view"),
+            (false, true, false, Seen::Covered, "covered or on another Space:"),
+            (true, false, false, Seen::Minimised, "minimised:"),
+            (true, true, false, Seen::Minimised, "minimised:"),
+            (false, false, false, Seen::Hidden, "hidden:"),
+        ] {
+            let got = Seen::of(minimised, visible, on_screen);
+            assert_eq!(got, seen);
+            assert!(got.told().starts_with(word), "{}", got.told());
+        }
+    }
+
+    /// Feedback #178: the picture on macOS was a piece of the screen, taken
+    /// after bot-hq had been brought to the front.
+    #[test]
+    fn on_macos_no_piece_of_the_screen_is_taken_and_no_window_is_raised() {
+        let source = include_str!("screenshot.rs");
+        let from = source.find("-- macOS ----").unwrap();
+        let macos = &source[from..from + source[from..].find("\n// -----").unwrap()];
+        let code: String = macos.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        for gone in ["process::command", "screencapture", "set_focus", "orderFront", "activate"] {
+            assert!(!code.contains(gone), "{gone}");
+        }
+        assert!(code.contains("setAfterScreenUpdates(true)"), "drawn after the page's pending changes");
+    }
+
+    /// One pixel each of red and blue, as AppKit writes a TIFF, comes back as a
+    /// PNG of the same size.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn webkits_tiff_becomes_a_png_of_its_size() {
+        use objc2_app_kit::NSBitmapImageRep;
+        use objc2_foundation::NSData;
+        // A 2x1 BMP: AppKit reads it, and writes the TIFF WebKit would hand over.
+        let mut bmp = b"BM".to_vec();
+        bmp.extend([62u8, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 24, 0]);
+        bmp.extend([0u8; 24]);
+        bmp.extend([0, 0, 255, 255, 0, 0, 0, 0]);
+        let tiff = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&bmp)).unwrap().TIFFRepresentation().unwrap().to_vec();
+        assert_eq!(png_dimensions(&png_of(&tiff).unwrap()), Some((2, 1)));
+        assert!(png_of(b"no picture").is_err());
     }
 }

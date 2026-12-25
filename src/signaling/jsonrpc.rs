@@ -2477,11 +2477,12 @@ async fn call_tool(
                     "bridge data_dir not configured (test bridge?)".to_string(),
                 )
             })?;
-            // `capture_main_window` sleeps 150 ms and waits on a `screencapture`
-            // child — blocking work, on a 2-worker runtime; off the reactor.
+            // `capture_main_window` waits for the main thread's answer or for a
+            // capture program — blocking work, on a 2-worker runtime; off the
+            // reactor.
             let handle = handle.clone();
             let data_dir = data_dir.to_path_buf();
-            let path = tokio::task::spawn_blocking(move || {
+            let taken = tokio::task::spawn_blocking(move || {
                 crate::tauri_cmd::screenshot::capture_main_window(&handle, &data_dir)
             })
             .await
@@ -2496,7 +2497,11 @@ async fn call_tool(
             // evaluation before the capture: metadata, not the frame's atomic
             // context (eyes-2, Batch 6 B).
             Ok(result_json(
-                &json!({ "path": path.display().to_string(), "context": context }),
+                &json!({
+                    "path": taken.path.display().to_string(),
+                    "window": taken.seen.map(|seen| seen.told()),
+                    "context": context,
+                }),
                 "{}",
             ))
         }

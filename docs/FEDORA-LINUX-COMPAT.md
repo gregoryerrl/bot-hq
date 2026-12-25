@@ -370,7 +370,7 @@ draft of this section had it backwards:
 | --- | --- |
 | `spectacle -b -n -a -o <out>` — the shipped argv, and the one selected here | **works**: exit 0, a 395,522-byte 2050x1164 PNG |
 | `import -window root -crop … +repage <out>` — the shipped argv | **fails**: `import: missing an image filename`, no file written — with a real filename supplied. Also fails as `-window root <out>`, with `-display :0`, and under `env -i`. **Not name resolution**: the numeric root id from `xdpyinfo` (`0x400`) fails identically. So ROOT capture specifically does not work here, the error text is misleading, and the cause is **not established** — an earlier draft blamed XWayland, which is a mechanism read off an error message that does not mention one |
-| `import -window <id> <out>` | works (343,622 bytes) — the window-id form, which the code cannot use because it has no XID |
+| `import -window <id> <out>` | works (343,622 bytes) — the window-id form, which the code uses first since December 2026 where the window has an X11 id |
 | `grim`, `gnome-screenshot` | not installed here; unit tests only |
 
 So `import`'s branch is **unreachable on this host at runtime** — Spectacle is
