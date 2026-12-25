@@ -514,7 +514,7 @@ impl SignalingBridge {
         let approved = match &publish.body {
             PublishedBody::Inline(text) => text.clone(),
             PublishedBody::File(path) => {
-                let resolved = self.resolve_body_path(session_id, path).await;
+                let resolved = self.resolve_body_path(session_id, command, path).await;
                 std::fs::read_to_string(&resolved).ok()?
             }
         };

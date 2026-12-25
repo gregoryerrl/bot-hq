@@ -54,6 +54,18 @@ struct Segment {
     words: Vec<Word>,
     heredocs: Vec<String>,
     piped_from_prev: bool,
+    end: SegmentEnd,
+}
+
+/// What ended a segment, as far as a caller needs to know: `&&`, a single `&`
+/// (the list before it runs in the background, in a shell of its own), or
+/// anything else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SegmentEnd {
+    And,
+    Background,
+    #[default]
+    Other,
 }
 
 /// Split `command` into simple-command segments the way a POSIX shell would:
@@ -209,6 +221,14 @@ fn segments(command: &str) -> Vec<Segment> {
                 // A single `|` (or `|&`) pipes into the next segment; `||`,
                 // `&&`, `;`, `&` and parens do not.
                 let pipe = c == '|' && chars.get(i + 1) != Some(&'|');
+                if c == '&' {
+                    // `&>` is a redirection, not the end of a background list.
+                    seg.end = match chars.get(i + 1) {
+                        Some('&') => SegmentEnd::And,
+                        Some('>') => SegmentEnd::Other,
+                        _ => SegmentEnd::Background,
+                    };
+                }
                 end_segment(&mut seg, &mut segs, pipe, &mut next_piped);
                 i += 1;
                 if c == '&' || c == '|' {
@@ -795,6 +815,85 @@ fn quoted_endpoint_shape(w: &Word) -> bool {
         && !"graphql".starts_with(&prefix.to_ascii_lowercase())
 }
 
+/// The folder a command line starts in when its FIRST command is a literal
+/// `cd <absolute path> &&` (#213, #220): relative paths after it resolve
+/// there. `None` for every other form: a relative or computed folder, `;` or
+/// `||` instead of `&&`, a `cd` inside parentheses, or a line with a part in
+/// the background (`cd /x && a & b` runs `b` in the folder the line began in).
+///
+/// What follows a later `;` or `||` runs even when the `cd` failed, and then
+/// in the session's folder. It cannot fail for a file bot-hq resolved there:
+/// every caller reads the file through this folder, at the park and again at
+/// the approval, and refuses or leaves it unpinned when it is not readable.
+pub(crate) fn leading_folder(command: &str) -> Option<String> {
+    let segs = segments(command.trim_start());
+    let first = segs.first()?;
+    let [cd, folder] = first.words.as_slice() else { return None };
+    let literal = |w: &Word| !w.op && !w.dynamic && !w.unquoted_pattern;
+    (literal(cd)
+        && cd.text == "cd"
+        && literal(folder)
+        && std::path::Path::new(&folder.text).is_absolute()
+        && first.end == SegmentEnd::And
+        && !segs.iter().any(|s| s.end == SegmentEnd::Background))
+    .then(|| folder.text.clone())
+}
+
+/// Where the shell stands, as far as bot-hq can follow it, while it walks a
+/// line's commands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// In the session's folder, or in the line's [`leading_folder`].
+    Known,
+    /// After any other `cd` or `pushd`.
+    Unknown,
+}
+
+impl Standing {
+    /// The step over command `index`, a `cd` or `pushd`: the line's leading
+    /// `cd` leaves the folder known, any other one does not.
+    fn after_cd(self, index: usize, leading: bool) -> Self {
+        if leading && index == 0 { self } else { Self::Unknown }
+    }
+}
+
+/// A path no `cd` changes: absolute, or under the home folder.
+fn is_fixed_path(path: &str) -> bool {
+    std::path::Path::new(path).is_absolute() || path.starts_with('/') || path.starts_with("~/")
+}
+
+/// The body files of `command` that a relative path names after a `cd` bot-hq
+/// cannot follow. The file it would read is not surely the one that
+/// publishes, so the caller refuses the publish and names the way out.
+pub(crate) fn body_files_out_of_reach(command: &str) -> Vec<String> {
+    let leading = leading_folder(command).is_some();
+    let mut standing = Standing::Known;
+    let mut out: Vec<String> = Vec::new();
+    for (index, c) in simple_commands(command.trim_start(), 0).iter().enumerate() {
+        match c.tool.as_str() {
+            "cd" | "pushd" => standing = standing.after_cd(index, leading),
+            "gh" | "curl" if standing == Standing::Unknown => {
+                // A form the extractor refuses is refused by its own caller.
+                let mut bodies = OutwardBodies::default();
+                let _ = extract_one(&c.tool, &c.args, &mut bodies);
+                out.extend(bodies.files.into_iter().filter(|f| !is_fixed_path(f)));
+            }
+            _ => {}
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// A program of the operating system, named by its full path: not a script
+/// whose text the approver needs to be told about.
+pub(crate) fn is_system_program(path: &str) -> bool {
+    cfg!(unix)
+        && ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"]
+            .iter()
+            .any(|dir| path.strip_prefix(dir).is_some_and(|name| !name.is_empty() && !name.contains('/')))
+}
+
 /// Interpreters whose first positional argument is a script FILE to run.
 const SCRIPT_RUNNERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "php", "deno", "bun"];
 
@@ -808,22 +907,31 @@ const SCRIPT_RUNNERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "
 /// parks and re-hashed at approval, like a publish's body files, so the user
 /// approves the script as it was, not whatever the path holds later.
 ///
-/// Split into the scripts whose path bot-hq can resolve (before any `cd` on
-/// the line) and those it cannot: a script named AFTER a literal `cd`
-/// resolves against a directory only the command knows, so it is never
-/// pinned (EYES, s-42bf34b3: `cd sub && ./run.sh` could otherwise pin a
-/// root-level `run.sh` and miss an edit to `sub/run.sh`).
+/// Split into the scripts whose path bot-hq can resolve and those it cannot.
+/// It can: an absolute or `~/` path anywhere, and a relative one before any
+/// `cd` or after the line's [`leading_folder`] alone. A relative script after
+/// any other `cd` resolves against a directory only the command knows, so it
+/// is never pinned (EYES: `cd sub && ./run.sh` could otherwise pin a
+/// root-level `run.sh` and miss an edit to `sub/run.sh`). A path named on both
+/// sides of such a `cd` stands in both lists: they are two files.
 pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>) {
     let looks_like_file = |w: &str| w.contains('/') || w.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()));
     let mut out: Vec<String> = Vec::new();
     let mut after_cd: Vec<String> = Vec::new();
-    let mut seen_cd = false;
-    for c in simple_commands(command, 0) {
+    let command = command.trim_start();
+    let leading = leading_folder(command).is_some();
+    let mut note = |standing: Standing, path: &str| {
+        let sink = if standing == Standing::Known || is_fixed_path(path) { &mut out } else { &mut after_cd };
+        if !sink.iter().any(|s| s == path) {
+            sink.push(path.to_string());
+        }
+    };
+    let mut standing = Standing::Known;
+    for (index, c) in simple_commands(command, 0).into_iter().enumerate() {
         if c.tool == "cd" || c.tool == "pushd" {
-            seen_cd = true;
+            standing = standing.after_cd(index, leading);
             continue;
         }
-        let sink = if seen_cd { &mut after_cd } else { &mut out };
         let args: Vec<&Word> = c.args.iter().filter(|w| !w.op).collect();
         let tool = c.tool.as_str();
         if SHELLS.contains(&tool) || SCRIPT_RUNNERS.contains(&tool) {
@@ -854,25 +962,25 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
             }
             if let Some(w) = file {
                 if !w.dynamic && looks_like_file(&w.text) {
-                    sink.push(w.text.clone());
+                    note(standing, &w.text);
                 }
             }
         } else if tool == "source" || tool == "." {
             if let Some(w) = args.first() {
                 if !w.dynamic && looks_like_file(&w.text) {
-                    sink.push(w.text.clone());
+                    note(standing, &w.text);
                 }
             }
         }
     }
     // Directly executed paths: a command word with a slash (`./x.sh`,
     // `/tmp/x.sh`, `~/bin/x`) at the start of a segment or after `&&`/`;`/`|`.
-    // A `cd` earlier on the line puts the ones after it out of reach.
-    let mut seen_cd = false;
-    for seg in segments(command) {
+    // A `cd` bot-hq cannot follow puts the relative ones after it out of reach.
+    let mut standing = Standing::Known;
+    for (index, seg) in segments(command).into_iter().enumerate() {
         let Some(head) = seg.words.iter().find(|w| !w.op && !w.text.contains('=')) else { continue };
         if head.text == "cd" || head.text == "pushd" {
-            seen_cd = true;
+            standing = standing.after_cd(index, leading);
             continue;
         }
         if head.dynamic {
@@ -880,15 +988,9 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
         }
         let t = head.text.as_str();
         if t.starts_with("./") || t.starts_with('/') || t.starts_with("~/") || t.starts_with("../") {
-            let sink = if seen_cd { &mut after_cd } else { &mut out };
-            if !sink.contains(&head.text) {
-                sink.push(head.text.clone());
-            }
+            note(standing, t);
         }
     }
-    out.dedup();
-    after_cd.retain(|s| !out.contains(s));
-    after_cd.dedup();
     (out, after_cd)
 }
 
@@ -2523,6 +2625,123 @@ mod tests {
             "ls -la",
         ] {
             assert!(scripts(none).is_empty(), "{none}: {:?}", scripts(none));
+        }
+    }
+
+    /// #213, #220: the one `cd` bot-hq follows, and the forms it does not.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_leading_literal_cd_joined_by_and_names_the_folder() {
+        for (command, folder) in [
+            ("cd /srv/app && bash scripts/x.sh", "/srv/app"),
+            ("  cd '/srv/my app' && ./x.sh", "/srv/my app"),
+            ("cd /srv/app &&\n./x.sh | tee out.txt", "/srv/app"),
+            ("cd /srv/app && ./x.sh; echo done", "/srv/app"),
+            ("cd /srv/app && ./x.sh || echo failed", "/srv/app"),
+            ("cd /srv/app && ./x.sh &> out.txt", "/srv/app"),
+            ("cd /srv/app && ./x.sh 2>&1", "/srv/app"),
+        ] {
+            assert_eq!(leading_folder(command).as_deref(), Some(folder), "{command}");
+        }
+        for command in [
+            "bash scripts/x.sh",
+            "cd app && ./x.sh",
+            "cd ~/app && ./x.sh",
+            "cd \"$DIR\" && ./x.sh",
+            "cd /srv/$APP && ./x.sh",
+            "cd /srv/* && ./x.sh",
+            "cd /srv/app; ./x.sh",
+            "cd /srv/app || ./x.sh",
+            "cd /srv/app\n./x.sh",
+            "cd /srv/app & ./x.sh",
+            "cd /srv/app && true & ./x.sh",
+            "cd -P /srv/app && ./x.sh",
+            "cd /srv/app > /dev/null && ./x.sh",
+            "(cd /srv/app && ./x.sh)",
+            "{ cd /srv/app && ./x.sh; }",
+            "true && cd /srv/app && ./x.sh",
+            "X=1 cd /srv/app && ./x.sh",
+            "sh -c 'cd /srv/app && ./x.sh'",
+            "pushd /srv/app && ./x.sh",
+            "cd",
+            "",
+        ] {
+            assert_eq!(leading_folder(command), None, "{command}");
+        }
+    }
+
+    /// #213, #220: a relative script behind the leading `cd`, and an absolute
+    /// or `~/` one behind any `cd`, can be resolved; the rest as before.
+    #[cfg(unix)]
+    #[test]
+    fn scripts_behind_a_cd_are_split_by_whether_their_folder_is_known() {
+        for (command, known, unknown) in [
+            ("cd /srv/app && bash scripts/x.sh", "scripts/x.sh", ""),
+            ("cd /srv/app && ./x.sh --all", "./x.sh", ""),
+            ("cd /srv/app && /bin/bash x.sh", "x.sh /bin/bash", ""),
+            ("cd app && bash /srv/x.sh && ~/bin/y && ./z.sh", "/srv/x.sh ~/bin/y", "./z.sh"),
+            ("cd /srv/app; ./x.sh", "", "./x.sh"),
+            ("cd /srv/app && ./x.sh && cd sub && ./y.sh", "./x.sh", "./y.sh"),
+            // One name on both sides of a `cd` is two files, and both are said.
+            ("bash ./x.sh && cd sub && bash ./x.sh", "./x.sh", "./x.sh"),
+            ("sh -c 'cd /srv/app && bash x.sh'", "", "x.sh"),
+        ] {
+            let split = executed_scripts_split(command);
+            assert_eq!((split.0.join(" ").as_str(), split.1.join(" ").as_str()), (known, unknown), "{command}");
+        }
+    }
+
+    /// A relative body file after a `cd` bot-hq does not follow is out of
+    /// reach; an absolute one, and one before that `cd`, is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_body_file_behind_another_cd_is_out_of_reach() {
+        for command in [
+            "cd sub && gh issue comment 5 --body-file note.md",
+            "cd /srv/app; gh issue comment 5 --body-file note.md",
+            "cd /srv/app || gh issue comment 5 --body-file note.md",
+            "cd /srv && cd app && gh issue comment 5 --body-file note.md",
+            "(cd /srv/app && gh issue comment 5 --body-file note.md)",
+            "sh -c 'cd /srv/app && gh issue comment 5 --body-file note.md'",
+            "cd \"$DIR\" && gh issue comment 5 --body-file note.md",
+            "cd ~/app && gh issue comment 5 --body-file note.md",
+            "pushd /srv/app && gh issue comment 5 --body-file note.md",
+            "cd /srv/app && true & gh issue comment 5 --body-file note.md",
+            "cd sub && curl -d @note.md https://example.test/",
+            "cd sub && gh gist create note.md",
+        ] {
+            assert_eq!(body_files_out_of_reach(command), ["note.md"], "{command}");
+        }
+        for command in [
+            "gh issue comment 5 --body-file note.md",
+            "cd /srv/app && gh issue comment 5 --body-file note.md",
+            "cd /srv/app && gh issue comment 5 --body-file note.md && cd /srv",
+            "cd sub && gh issue comment 5 --body-file /srv/note.md",
+            "cd sub && gh issue comment 5 --body-file ~/note.md",
+            "gh issue comment 5 --body-file note.md && cd sub",
+            "cd sub && gh issue comment 5 --body 'cd x'",
+            "cd sub && ls",
+        ] {
+            assert!(body_files_out_of_reach(command).is_empty(), "{command}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_program_in_a_system_folder_is_one() {
+        for yes in ["/bin/bash", "/usr/bin/shasum", "/sbin/md5", "/usr/sbin/lsof"] {
+            assert!(is_system_program(yes), "{yes}");
+        }
+        for no in [
+            "/opt/homebrew/bin/gh",
+            "/usr/local/bin/x",
+            "/usr/bin/../../tmp/x.sh",
+            "/bin/",
+            "bash",
+            "./bin/x",
+            "/tmp/bin/x",
+        ] {
+            assert!(!is_system_program(no), "{no}");
         }
     }
 

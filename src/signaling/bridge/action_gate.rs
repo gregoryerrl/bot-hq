@@ -1756,7 +1756,7 @@ impl SignalingBridge {
         let mut hasher = Sha256::new();
         let mut read = Vec::with_capacity(files.len());
         for p in &files {
-            let resolved = self.resolve_body_path(session_id, p).await;
+            let resolved = self.resolve_body_path(session_id, command, p).await;
             match std::fs::read(&resolved) {
                 Ok(bytes) => {
                     hasher.update(p.as_bytes());
@@ -1794,12 +1794,12 @@ impl SignalingBridge {
     ) -> (std::collections::BTreeMap<String, String>, Vec<String>) {
         use sha2::{Digest, Sha256};
         let mut pinned = std::collections::BTreeMap::new();
-        // A script named after a `cd` on the line resolves against a directory
-        // only the command knows: never pinned, even if a same-named file sits
-        // where bot-hq would look.
+        // A relative script after a `cd` bot-hq cannot follow resolves against
+        // a directory only the command knows: never pinned, even if a
+        // same-named file sits where bot-hq would look.
         let (resolvable, mut unpinned) = super::outward_body::executed_scripts_split(command);
         for script in resolvable {
-            let resolved = self.resolve_body_path(session_id, &script).await;
+            let resolved = self.resolve_body_path(session_id, command, &script).await;
             match std::fs::read(&resolved) {
                 Ok(bytes) => {
                     pinned.insert(script, format!("{:x}", Sha256::digest(&bytes)));
@@ -1840,7 +1840,7 @@ impl SignalingBridge {
             .and_then(|j| serde_json::from_str(j).ok())
             .unwrap_or_default();
         for (script, then) in &pinned {
-            let resolved = self.resolve_body_path(session_id, script).await;
+            let resolved = self.resolve_body_path(session_id, command, script).await;
             match std::fs::read(&resolved) {
                 Err(_) => {
                     return Err((
@@ -1868,8 +1868,9 @@ impl SignalingBridge {
         let (resolvable, after_cd) = super::outward_body::executed_scripts_split(command);
         let notes = resolvable
             .into_iter()
-            .chain(after_cd)
             .filter(|s| !pinned.contains_key(s))
+            .chain(after_cd)
+            .filter(|s| !super::outward_body::is_system_program(s))
             .map(|s| {
                 format!(
                     "Note: the script `{s}` could not be read when this parked (not yet created, or a \
@@ -1913,9 +1914,10 @@ impl SignalingBridge {
         format!("Run gated command in this session's repo?\n\n`{command}`{why}{extra}{rejected}")
     }
 
-    /// A body path as the command will read it: relative paths resolve
-    /// against the session's working repo — where `execute_gated` runs it.
-    pub(super) async fn resolve_body_path(&self, session_id: &str, p: &str) -> PathBuf {
+    /// A path as `command` will read it: a relative one resolves against the
+    /// line's leading `cd <absolute path> &&` when it has one (#213), else
+    /// against the session's working repo, where `execute_gated` runs it.
+    pub(super) async fn resolve_body_path(&self, session_id: &str, command: &str, p: &str) -> PathBuf {
         // `~/x` is the user's home (EYES d8c8c3a4: it used to resolve to
         // `<repo>/~/x`, which no file ever matched). `paths::home_dir` — the
         // one resolver — because `HOME` is unset in a native Windows app.
@@ -1926,6 +1928,9 @@ impl SignalingBridge {
         }
         let path = std::path::Path::new(p);
         if path.is_relative() {
+            if let Some(folder) = super::outward_body::leading_folder(command) {
+                return PathBuf::from(folder).join(path);
+            }
             if let Some(repo) = self.session_working_repo(session_id).await {
                 return repo.join(path);
             }
@@ -2129,7 +2134,11 @@ fn card_extra(
     // read (pinned: a change before the Approve is refused at run time), or
     // whatever the path holds at run time when it could not (a script the
     // command creates).
-    let (pinned, unpinned) = scripts;
+    // A program of the system named by its path (`/bin/bash`) is no script the
+    // approver has to weigh; it is still pinned and checked.
+    let (mut pinned, mut unpinned) = scripts;
+    pinned.retain(|path, _| !super::outward_body::is_system_program(path));
+    unpinned.retain(|path| !super::outward_body::is_system_program(path));
     if !pinned.is_empty() {
         out.push_str(&format!(
             "\n\nRuns the script{} {} as {} now — pinned by hash when this parked; a change before \
@@ -2192,7 +2201,7 @@ impl SignalingBridge {
         let extracted = super::outward_body::extract(command).ok()?;
         let mut bodies = extracted.inline;
         for p in extracted.files {
-            let resolved = self.resolve_body_path(session_id, &p).await;
+            let resolved = self.resolve_body_path(session_id, command, &p).await;
             let small = std::fs::metadata(&resolved).is_ok_and(|m| m.len() <= 8 * 1024 * 1024);
             if small {
                 if let Ok(body) = std::fs::read_to_string(&resolved) {
@@ -2224,6 +2233,16 @@ impl SignalingBridge {
     ) -> Result<OutwardReview> {
         if !outward_command(command) {
             return Ok(OutwardReview::Proceed(None));
+        }
+        // A relative body file after a `cd` bot-hq cannot follow: the file it
+        // would scan, show and pin may be another one than the command sends.
+        if let Some(file) = super::outward_body::body_files_out_of_reach(command).first() {
+            return Ok(OutwardReview::Refuse(format!(
+                "outward publish held: the body file `{file}` is a relative path after a `cd` \
+                 bot-hq cannot follow, so it could read another file than the command publishes. \
+                 Name the file by its absolute path, or begin the command with \
+                 `cd <absolute path> &&` and no other `cd`."
+            )));
         }
         // F10 (EYES; cbbcab04): a secret in PUBLISHED content refuses the
         // publish in EVERY roster — scanned before any reviewer lookup, so a
@@ -2287,7 +2306,7 @@ impl SignalingBridge {
         };
         let mut bodies = extracted.inline;
         for p in extracted.files {
-            let resolved = self.resolve_body_path(session_id, &p).await;
+            let resolved = self.resolve_body_path(session_id, command, &p).await;
             match std::fs::read_to_string(&resolved) {
                 Ok(s) if s.len() <= 256 * 1024 => bodies.push(s),
                 Ok(_) => {
@@ -2455,7 +2474,7 @@ impl SignalingBridge {
             super::outward_body::extract(command).unwrap_or_default();
         let mut parts: Vec<String> = Vec::new();
         for p in files {
-            let resolved = self.resolve_body_path(session_id, &p).await;
+            let resolved = self.resolve_body_path(session_id, command, &p).await;
             match std::fs::read_to_string(&resolved) {
                 Ok(s) => parts.push(format!("--- {p} ---\n{}", s.trim_end())),
                 Err(e) => parts.push(format!("--- {p} --- (unreadable at queue time: {e})")),
@@ -3984,6 +4003,96 @@ mod tests {
         assert_eq!(expand_home("~", home), Some(home.to_path_buf()));
         assert_eq!(expand_home("~other/x", home), None);
         assert_eq!(expand_home("./x", home), None);
+    }
+
+    /// #213, #220: behind a leading `cd <absolute path> &&` a relative script
+    /// is the folder's own, not a same-named one in the session's repo: the
+    /// card says it is pinned, a change before the Approve is refused, and a
+    /// program of the system is not called a script.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_script_behind_a_leading_cd_is_pinned_in_its_folder() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let elsewhere = tempdir().unwrap();
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        bridge.register_session_sequencer("s1".into(), tx).await;
+        std::fs::write(repo.path().join("check.sh"), "echo decoy\n").unwrap();
+        std::fs::write(elsewhere.path().join("check.sh"), "touch ran.txt\n").unwrap();
+        let command = format!("cd {} && /bin/bash check.sh", elsewhere.path().display());
+        for changed in [true, false] {
+            let reply = bridge.action_gate("s1".into(), "hands".into(), command.clone(), true).await.unwrap();
+            let gate = reply.split("gate_id: ").nth(1).and_then(|r| r.split(')').next()).unwrap().to_string();
+            let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+            assert!(row.prompt.contains("Runs the script `check.sh` (sha256 "), "{}", row.prompt);
+            assert!(!row.prompt.contains("NOT pinned"), "{}", row.prompt);
+            assert!(!row.prompt.contains("`/bin/bash`"), "a system program is no script: {}", row.prompt);
+            let pins: std::collections::BTreeMap<String, String> =
+                serde_json::from_str(row.pinned_scripts.as_deref().unwrap()).unwrap();
+            assert!(pins.contains_key("/bin/bash"), "it stays pinned: {pins:?}");
+            if changed {
+                std::fs::write(elsewhere.path().join("check.sh"), "touch ran.txt # v2\n").unwrap();
+            }
+            let out = approve_oob(&bridge, &gate).await;
+            assert_eq!(out.contains("NOT RUN: the script `check.sh` changed after it was parked"), changed, "{out}");
+            assert_eq!(elsewhere.path().join("ran.txt").exists(), !changed);
+        }
+    }
+
+    /// #213: a body file behind a leading `cd` is that folder's file for the
+    /// reviewer's copy and for the hash.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_body_file_behind_a_leading_cd_is_read_in_its_folder() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let elsewhere = tempdir().unwrap();
+        let (bridge, storage, _eyes, _path, _body) = outward_fixture(&data, &repo).await;
+        std::fs::write(repo.path().join("note.md"), "The decoy in the session's repo.").unwrap();
+        std::fs::write(elsewhere.path().join("note.md"), "The text that publishes.").unwrap();
+        let command = format!("cd {} && gh issue comment 5 --body-file note.md", elsewhere.path().display());
+        let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+        let rows = storage.recent_row_bodies_upto("s1", i64::MAX, 10).await.unwrap();
+        assert!(rows.iter().any(|r| r.contains("The text that publishes.")), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("The decoy")), "{rows:?}");
+        let recorded = storage.get_tray_entry(&gate).await.unwrap().unwrap().body_sha256;
+        let now = bridge.body_files_digest("s1", &command).await.unwrap().unwrap();
+        assert_eq!(recorded, Some(now.clone()));
+        std::fs::write(elsewhere.path().join("note.md"), "Edited after the read.").unwrap();
+        assert_ne!(bridge.body_files_digest("s1", &command).await.unwrap().unwrap(), now);
+    }
+
+    /// Behind any other `cd` a relative body file is refused with the way out,
+    /// with a reviewer and without one, also when a same-named file stands in
+    /// the session's repo.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relative_body_file_behind_another_cd_is_refused() {
+        for reviewer in [true, false] {
+            let data = tempdir().unwrap();
+            let repo = tempdir().unwrap();
+            let bridge = if reviewer {
+                outward_fixture(&data, &repo).await.0
+            } else {
+                bridge_with(data.path(), &[], "s1", repo.path()).await
+            };
+            let storage = bridge.storage.lock().await.clone().unwrap();
+            std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+            std::fs::write(repo.path().join("note.md"), "The decoy.").unwrap();
+            std::fs::write(repo.path().join("sub/note.md"), "The text that publishes.").unwrap();
+            let outcome = bridge
+                .park_gated_command("s1", "hands", "cd sub && gh issue comment 5 --body-file note.md")
+                .await;
+            let said = match outcome {
+                Err(e) => e.to_string(),
+                Ok(other) => panic!("reviewer {reviewer}: {other:?}"),
+            };
+            assert!(said.contains("the body file `note.md` is a relative path after a `cd`"), "{said}");
+            assert!(said.contains("absolute path"), "the way out: {said}");
+            assert!(storage.tray_entries_for_session("s1").await.unwrap().is_empty(), "nothing parked");
+        }
     }
 
     /// Feedback #88: the ledger lists the session's gates newest first with
@@ -7670,7 +7779,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
         let first = storage.get_tray_entry(&gate).await.unwrap().unwrap();
 
-        let resolved = bridge.resolve_body_path("s1", &path).await;
+        let resolved = bridge.resolve_body_path("s1", "", &path).await;
         for (text, now, moved) in [("A revised body.", "Old first line.", false), ("Revised twice.", "Someone else's.", true)] {
             std::fs::write(&resolved, text).unwrap();
             live(now);
