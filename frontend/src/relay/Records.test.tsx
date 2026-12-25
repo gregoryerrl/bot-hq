@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
-import { CLOSED_STEP, focusOutline } from "./Records";
+import { CLOSED_STEP, DATED_SHOWN, focusOutline } from "./Records";
 import RelayApp from "./RelayApp";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -37,10 +37,12 @@ const closed = (i: number) => ({
 });
 
 let closedCount: number;
+let focusOfAlpha: string;
 let journalCalls: Record<string, unknown>[];
 
 beforeEach(() => {
   closedCount = 2;
+  focusOfAlpha = FOCUS;
   journalCalls = [];
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
@@ -56,7 +58,7 @@ beforeEach(() => {
         ];
       case "cl_read_file":
         if (a["project"] === "alpha")
-          return { project: "alpha", file_path: "focus.md", content: FOCUS, size_bytes: FOCUS.length, truncated: false, binary: false };
+          return { project: "alpha", file_path: "focus.md", content: focusOfAlpha, size_bytes: focusOfAlpha.length, truncated: false, binary: false };
         if (a["project"] === "beta") throw { kind: "NotFound", message: "file 'focus.md' not found" };
         throw { kind: "Internal", message: "unreadable" };
       case "list_closed_sessions":
@@ -123,7 +125,7 @@ describe("focusOutline", () => {
         { heading: "Build the parser", bounds: ["**⛔ Not this scope.** No schema change; nothing in client projects."] },
         { heading: "Watch the month end", bounds: [] },
       ],
-      dated: 0,
+      dated: [],
     });
     expect(focusOutline("⛔ before any scope\n## A").scopes).toEqual([
       { heading: null, bounds: ["⛔ before any scope"] },
@@ -131,7 +133,7 @@ describe("focusOutline", () => {
     ]);
   });
 
-  it("counts dated entries instead of listing them, and reads no heading inside a fence", () => {
+  it("keeps dated entries apart, each with its own bounds, and reads no heading inside a fence", () => {
     const file = [
       "## Build the parser",
       "```",
@@ -147,7 +149,10 @@ describe("focusOutline", () => {
         { heading: "Build the parser", bounds: [] },
         { heading: "Marching orders 7", bounds: [] },
       ],
-      dated: 2,
+      dated: [
+        { heading: "Slice 1 done (2026-12-03)", bounds: ["⛔ said on that day"] },
+        { heading: "Update, December 4: tests", bounds: [] },
+      ],
     });
   });
 
@@ -177,6 +182,20 @@ describe("Records", () => {
     expect(await main().findByText("No focus.md, so no open scope on record: beta.")).toBeInTheDocument();
     expect(await main().findByRole("alert", {}, { timeout: 4000 })).toHaveTextContent("Could not read the focus.md of gamma");
     expect(main().getByRole("link", { name: "Context Library" })).toHaveAttribute("href", "/relay/classic/cl");
+  });
+
+  it("lists the dated entries under the scopes they can replace, the last of the file first", async () => {
+    focusOfAlpha = [FOCUS, ...Array.from({ length: DATED_SHOWN + 2 }, (_, i) => `## Entry ${i} (2026-12-${10 + i})\n⛔ bound ${i}`)].join("\n");
+    renderRecords();
+    const alpha = within(await main().findByRole("region", { name: "Project alpha" }));
+    fireEvent.click(alpha.getByRole("button", { name: `alpha 2 scopes · ${DATED_SHOWN + 2} dated entries` }));
+    expect(alpha.getByText(`${DATED_SHOWN + 2} dated entries below can replace what is said here.`)).toBeInTheDocument();
+    const rows = () => alpha.getAllByRole("listitem").map((r) => r.textContent);
+    expect(rows().slice(1, 4)).toEqual(["Watch the month end", "Entry 11 (2026-12-21)⛔ bound 11", "Entry 10 (2026-12-20)⛔ bound 10"]);
+    expect(rows()).toHaveLength(2 + DATED_SHOWN);
+    fireEvent.click(alpha.getByRole("button", { name: "2 earlier" }));
+    expect(rows().at(-1)).toBe("Entry 0 (2026-12-10)⛔ bound 0");
+    expect(alpha.queryByRole("button", { name: /earlier/ })).toBeNull();
   });
 
   it("lists closed sessions with the archived marked, a step at a time", async () => {

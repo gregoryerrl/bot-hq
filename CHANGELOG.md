@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: Records shows what was added to a project's focus last.** Entries with a date in their heading were only counted, although they often replace what the scopes above them say. They are listed now under the scopes, the file's last one first, and the page says that they can replace what stands above.
+
 **Relay: a session's documents open on their newest part.** Agents add to a document at its end, and the page showed its oldest lines first. It opens now on the part added last, and each document that was added to has a "Newest part" button. When the session has gone on for more than an hour since its newest document, a line over it says how old that document is.
 
 **Another tab of a session's documents starts at its top.** It stood as far down as the document you had just left, in both interfaces.
