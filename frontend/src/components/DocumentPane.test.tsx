@@ -133,6 +133,82 @@ describe("a document asked for by its slug (Relay's FOR YOU links)", () => {
   });
 });
 
+describe("a document opened at the part that matched (openDocPlace)", () => {
+  const doc = (slug: string, phase: string | null, body: string, day = 1) => ({
+    id: day,
+    session_id: "s1",
+    slug,
+    body,
+    phase,
+    created_at: "2026-07-01T00:00:00Z",
+    updated_at: `2026-07-${String(day).padStart(2, "0")}T00:00:00Z`,
+  });
+  type Props = Partial<Parameters<typeof DocumentPane>[0]>;
+  const DOCS = [
+    doc("apply", "apply", "# Changes\n\none\n\n## The `gate`\n\ntwo", 9),
+    doc("plan", "plan", "the plan", 3),
+    doc("notes", null, "# Notes\n\nthree\n\n## Last\n\nfour", 5),
+  ];
+  const open = (props: Props, docs: unknown[] = DOCS) => {
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation((cmd: string) => Promise.resolve(cmd === "session_doc_search" ? docs : []));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const ui = (p: Props) => (
+      <QueryClientProvider client={qc}>
+        <DocumentPane sessionId="s1" openNewest {...p} />
+      </QueryClientProvider>
+    );
+    const view = render(ui(props));
+    return { qc, set: (p: Props) => view.rerender(ui(p)) };
+  };
+  const paneOf = (el: HTMLElement) => el.closest<HTMLElement>("[data-doc-scroller]")!;
+  // The pane's top is at 40. In it an article is 1000 px high and starts 10
+  // down; the title of a document stands 20 down, a second heading 600.
+  beforeEach(() => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const pane = this.closest<HTMLElement>("[data-doc-scroller]");
+      if (!pane || this === pane) return { top: 40, height: 500 } as DOMRect;
+      const down = this.tagName === "ARTICLE" ? 10 : this.tagName === "H1" ? 20 : 600;
+      return { top: 40 + down - pane.scrollTop, height: this.tagName === "ARTICLE" ? 1000 : 20 } as DOMRect;
+    });
+    return () => vi.restoreAllMocks();
+  });
+
+  it("opens a phase's document at the heading the part stands under", async () => {
+    // Beside `openNewest`, which would show the newest from its top.
+    open({ openDoc: "apply", openDocAt: "a", openDocPlace: { heading: "The `gate`", part: 1, parts: 2 } }, [...DOCS, doc("newer", null, "newer", 20)]);
+    const two = await screen.findByText("two");
+    expect(paneOf(two).scrollTop).toBe(600);
+  });
+
+  it("opens a custom document, and stands about where a part without a heading is", async () => {
+    open({ openDoc: "notes", openDocAt: "a", openDocPlace: { heading: null, part: 1, parts: 4 } });
+    expect(paneOf(await screen.findByText("four")).scrollTop).toBe(260);
+  });
+
+  it("does so once for a request, and leaves him where he goes from there", async () => {
+    const at = (key: string): Props => ({ openDoc: "notes", openDocAt: key, openDocPlace: { heading: "Last", part: 1, parts: 2 } });
+    const pane = open(at("a"));
+    const scroller = paneOf(await screen.findByText("four"));
+    expect(scroller.scrollTop).toBe(600);
+    scroller.scrollTop = 5;
+    pane.qc.setQueryData(["session_doc_search", { sessionId: "s1" }], [...DOCS, doc("later", null, "later", 12)]);
+    await screen.findByRole("tab", { name: "later" });
+    pane.set(at("a"));
+    expect(paneOf(screen.getByText("four")).scrollTop).toBe(5);
+    fireEvent.click(screen.getByRole("tab", { name: "P" }));
+    expect(await screen.findByText("the plan")).toBeInTheDocument();
+    // Another request for the same part goes there again.
+    pane.set(at("b"));
+    expect(paneOf(await screen.findByText("four")).scrollTop).toBe(600);
+  });
+
+  it("follows the phase as before when the document is gone", async () => {
+    open({ openNewest: false, sessionPhase: "apply", openDoc: "gone", openDocAt: "a", openDocPlace: { heading: "Last", part: 1, parts: 2 } });
+    expect(paneOf(await screen.findByText("two")).scrollTop).toBe(0);
+  });
+});
+
 describe("opening on the newest document (openNewest)", () => {
   const doc = (slug: string, phase: string | null, day: number) => ({
     id: day,

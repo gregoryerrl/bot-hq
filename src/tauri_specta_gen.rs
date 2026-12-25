@@ -224,6 +224,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         find::find_in_record,
         find::find_page,
         find::read_found,
+        find::read_record_around,
         find::find_state,
         // Findings (EYES-sign-off gate)
         findings::list_session_findings,

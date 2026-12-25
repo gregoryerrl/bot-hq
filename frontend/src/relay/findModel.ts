@@ -1,5 +1,5 @@
 /** Find in record: what the dialog asks and what it says, without the window. */
-import type { FindKind, FindOrder, FindPlace, FindQuestion, FindSource, FindState, FindText, FindWho } from "../lib/bindings";
+import type { FindKind, FindOrder, FindPlace, FindQuestion, FindSource, FindState, FindText, FindWho, RecordSpot } from "../lib/bindings";
 import { relaySessionPath } from "./shellSetting";
 
 export interface Filters {
@@ -117,3 +117,10 @@ export const cardId = (row: number) => row - CARDS_FROM;
 export const recordPath = (session: string, message: number) => `${relaySessionPath(session)}?at=${message}`;
 /** The same around a moment, in ms: a card has no line of its own. */
 export const momentPath = (session: string, ms: number) => `${relaySessionPath(session)}?when=${ms}`;
+/** What such an address names; null for the session's live page. */
+export function recordSpot(search: URLSearchParams): RecordSpot | null {
+  const number = (name: string) => (/^\d{1,15}$/.test(search.get(name) ?? "") ? Number(search.get(name)) : null);
+  const [id, at] = [number("at"), number("when")];
+  if (id !== null) return { kind: "message", id };
+  return at !== null ? { kind: "moment", at } : null;
+}

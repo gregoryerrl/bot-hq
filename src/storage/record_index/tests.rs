@@ -1,6 +1,7 @@
 //! The index against the app's own record: a file database in a folder of its
 //! own, written through `Storage` where it has the door.
 
+use super::around::{Spot, SIDE};
 use super::build::Indexer;
 use super::query::*;
 use super::*;
@@ -781,4 +782,56 @@ async fn a_page_reads_a_document_once() {
         let Place::Document { part, heading, .. } = &hit.place else { unreachable!() };
         assert!(heading.as_deref() == Some(format!("Part {part}").as_str()) && hit.snippet.text.contains(&format!("zebra {part} ")), "{hit:?}");
     }
+}
+
+/// The chat around a hit: its order, its ends, whose rows are masked, and a
+/// bound on the text of one read.
+#[tokio::test]
+async fn the_chat_is_read_around_a_place() {
+    let f = fixture().await;
+    let index = f.index();
+    let mut ids = Vec::new();
+    for n in 0..SIDE as i64 * 3 {
+        ids.push(f.row("s1", "participant", "text", &format!("line {n}")).await);
+        f.row("s2", "participant", "text", "of another session").await;
+    }
+    let shown = |lines: &around::Lines| lines.lines.iter().map(|l| l.id).collect::<Vec<_>>();
+    let at = async |spot| index.around(f.db.pool(), "s1", spot).await.unwrap();
+
+    let middle = at(Spot::Message(ids[75])).await;
+    assert_eq!((shown(&middle), middle.older, middle.newer), (ids[26..126].to_vec(), true, true));
+    let before = at(Spot::Before(ids[26])).await;
+    assert_eq!((shown(&before), before.older, before.newer), (ids[..26].to_vec(), false, false));
+    let after = at(Spot::After(ids[125])).await;
+    assert_eq!((shown(&after), after.older, after.newer), (ids[126..].to_vec(), false, false));
+    // Exactly one side full: none is left to be promised.
+    let first = at(Spot::Before(ids[SIDE])).await;
+    assert_eq!((shown(&first), first.older), (ids[..SIDE].to_vec(), false));
+    // A message that is gone, or of another session, still gives its place.
+    assert_eq!(shown(&at(Spot::Message(ids[75] + 1)).await), ids[26..126].to_vec());
+
+    sqlx::query("UPDATE messages SET created_at = printf('2026-12-25T00:%02d:%02d.000Z', id / 60, id % 60)").execute(f.db.pool()).await.unwrap();
+    let moment: String = sqlx::query_scalar("SELECT created_at FROM messages WHERE id = ?").bind(ids[75]).fetch_one(f.db.pool()).await.unwrap();
+    assert_eq!(shown(&at(Spot::Moment(moment)).await), ids[26..126].to_vec());
+    let end = at(Spot::Moment("2027-01-01T00:00:00.000Z".into())).await;
+    assert_eq!((shown(&end), end.newer), (ids[100..].to_vec(), false));
+
+    // His own words stand as he typed them; the same from anyone else do not.
+    let secret = made_secret();
+    let his = f.row("s1", "user", "text", &secret).await;
+    f.db.record_user_words("s1", his, &secret).await.unwrap();
+    let not_his = f.row("s1", "user", "text", &secret).await;
+    let agents = f.row("s1", "participant", "tool_result", &secret).await;
+    let last = at(Spot::Message(agents)).await;
+    let text = |id| last.lines.iter().find(|l| l.id == id).unwrap().content.clone();
+    assert_eq!(text(his), secret);
+    assert!(!text(not_his).contains(&secret) && !text(agents).contains(&secret));
+
+    // Large rows end a read early, and the nearest is read whatever its size.
+    let large = "word ".repeat(300_000);
+    let one = f.row("s1", "participant", "text", &large).await;
+    let two = f.row("s1", "participant", "text", &large).await;
+    let near = at(Spot::Before(two + 1)).await;
+    assert_eq!((shown(&near), near.older), (vec![two], true));
+    assert_eq!(shown(&at(Spot::Before(two)).await), vec![one]);
 }

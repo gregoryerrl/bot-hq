@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useTauriQuery, errorMessage } from "../hooks/useInvoke";
 import { PhasePillRow, type Phase } from "./PhasePill";
 import { docSlugsIn, docTabTarget } from "../lib/docLinks";
+import { downOf, headingOf, type DocPlace } from "../lib/docPlace";
 import { CardNotes } from "./CardNotes";
 import { isTrayItem } from "./HaltBanner";
 import { useTrayStaging, stagedFor } from "../stores/trayStaging";
@@ -57,6 +58,10 @@ interface DocumentPaneProps {
   /** Which request `openDoc` is: another value shows the document again, also
    *  when it names the same one and the user has gone to another tab. */
   openDocAt?: string;
+  /** The part of `openDoc` to show, a phase's document included (Relay's Find
+   *  in record). Without it `openDoc` names a custom document and shows it from
+   *  its top. */
+  openDocPlace?: DocPlace | null;
   /** How the custom documents are offered: a tab each (the classic pane), or
    *  one menu beside phases named in full (Relay's session page, where a dozen
    *  documents took seven rows of tabs). */
@@ -82,6 +87,7 @@ export const DocumentPane = memo(function DocumentPane({
   openTraySignal,
   openDoc = null,
   openDocAt,
+  openDocPlace = null,
   documents = "tabs",
   openNewest = false,
   lastSaidAt = null,
@@ -242,6 +248,28 @@ export const DocumentPane = memo(function DocumentPane({
     if (newest.phase) setActivePhase(newest.phase as Phase);
     else setCustomSlug(newest.slug);
   }, [openNewest, docsFetching, allDocs]);
+  // `openDocPlace`: once for each request, when the document is there. First
+  // its tab, then, drawn, its part.
+  const scroller = useRef<HTMLDivElement>(null);
+  const soughtAt = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const request = openDocAt ?? "";
+    if (!openDoc || !openDocPlace || soughtAt.current === request) return;
+    const target = docTabTarget(openDoc, allDocs);
+    if (!target) return;
+    const phase = "phase" in target ? (target.phase as Phase) : null;
+    const slug = "custom" in target ? target.custom : null;
+    if (showTray || customSlug !== slug || (phase && activePhase !== phase)) {
+      setShowTray(false);
+      setCustomSlug(slug);
+      if (phase) setActivePhase(phase);
+      return;
+    }
+    soughtAt.current = request;
+    const shown = phase ? activeDocs.findIndex((d) => d.slug === openDoc) : 0;
+    toPlace(scroller.current?.querySelectorAll<HTMLElement>("article")[shown], openDocPlace);
+  }, [openDoc, openDocAt, openDocPlace, allDocs, activeDocs, showTray, customSlug, activePhase]);
+
   /** What an article gets under `openNewest`. */
   const newestOf = (doc: SessionDocumentView) => (openNewest ? { land: doc.id === landed } : undefined);
   // The document it opened on, while that is in view and the newest still, and
@@ -392,6 +420,7 @@ export const DocumentPane = memo(function DocumentPane({
           left was read. */}
       <div
         key={showTray ? "tray" : customDoc ? `doc:${customDoc.slug}` : activePhase}
+        ref={scroller}
         data-doc-scroller
         className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3"
       >
@@ -488,6 +517,20 @@ function newestDoc(docs: SessionDocumentView[]): SessionDocumentView | null {
 function toTop(el: HTMLElement | null) {
   const pane = el?.closest("[data-doc-scroller]");
   if (el && pane) pane.scrollTop += el.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+}
+
+/** Scrolls the pane to a place in the document drawn in `article`. */
+function toPlace(article: HTMLElement | undefined, place: DocPlace) {
+  if (!article) return;
+  const { top, height } = article.getBoundingClientRect();
+  const headings = [...article.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")].filter((h) => !h.closest("header"));
+  const found = headingOf(
+    place,
+    headings.map((h) => ({ text: h.textContent ?? "", down: (h.getBoundingClientRect().top - top) / Math.max(1, height) })),
+  );
+  toTop(found === null ? article : headings[found]!);
+  const pane = article.closest("[data-doc-scroller]");
+  if (found === null && pane) pane.scrollTop += downOf(place) * height;
 }
 
 /** One document — a phase doc under its phase, or a custom doc under its own

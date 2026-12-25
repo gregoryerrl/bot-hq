@@ -3401,6 +3401,22 @@ the counted total; "newest first" goes on page by page. A new question stops
 the one that runs. `find_page` reads rows back with the matching places in
 UTF-16 units, 50 or about 2 MB at a time; `read_found` reads one whole.
 
+**The page** (`frontend/src/relay/Find.tsx`) is part of Relay alone. It becomes
+a question only through an event the browser marks as made by a hand
+(`byHand.ts`): the window tools act by script, so text or a filter they set is
+not asked. Nothing in the running window turns this off. It is not a wall
+around what is already on the screen: an agent with those tools can photograph
+the results of the user's own question, and click in them.
+
+**A hit's source.** A message opens its session's page as a view of the record
+(`RecordPage.tsx`, `?at=<message>`): 50 rows or about 1 MB on each side
+(`read_record_around`), more on a click, masked like a hit, with nothing on it
+that answers, sends, pauses or closes. A decided card opens the same view at
+the time it was decided (`?when=<ms>`), because its row does not name a
+message; an open card opens at its station. A document opens on the live page,
+at the heading its part stands under, or about where the part is; the part
+travels in the navigation and not in the address.
+
 ---
 
 ## IPAV state

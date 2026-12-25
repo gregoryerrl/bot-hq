@@ -6,11 +6,13 @@
 //! sends or changes anything, and no error repeats what was typed.
 
 use crate::core::session::resolve_session_project;
+use crate::storage::record_index::around::{Lines, Spot};
 use crate::storage::record_index::parts::Field;
 use crate::storage::record_index::query::{Asked, Hit, Kind, Older, Order, Place, Question, Shown, Whole, Words};
 use crate::storage::record_index::{RecordIndex, State, Trouble, Who};
 use crate::storage::{tray_decider, Storage};
 use crate::tauri_cmd::error::AppError;
+use crate::tauri_events::AgentMessage;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
@@ -177,6 +179,28 @@ pub enum FindState {
     Failed { step: String, code: Option<String> },
 }
 
+/// Where a session's chat is read, as a view of the record.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Type, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecordSpot {
+    /// Around a message, with it.
+    Message { id: i64 },
+    /// Around a moment, in ms.
+    Moment { at: i64 },
+    /// The rows before a message, or after it.
+    Before { id: i64 },
+    After { id: i64 },
+}
+
+/// Rows in the order of the chat, and whether more stand on each side that was
+/// read.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct RecordLines {
+    pub lines: Vec<AgentMessage>,
+    pub older: bool,
+    pub newer: bool,
+}
+
 fn who(who: Who) -> FindWho {
     match who {
         Who::User => FindWho::User,
@@ -328,6 +352,24 @@ async fn whole(storage: &Storage, index: &RecordIndex, typed: &str, row: i64, al
     Ok(source(row, session, at, who, place, &facts).map(|source| FoundText { source, sections }))
 }
 
+async fn around(storage: &Storage, index: &RecordIndex, session_id: String, spot: RecordSpot) -> Result<RecordLines, AppError> {
+    let spot = match spot {
+        RecordSpot::Message { id } => Spot::Message(id),
+        RecordSpot::Before { id } => Spot::Before(id),
+        RecordSpot::After { id } => Spot::After(id),
+        RecordSpot::Moment { at } => {
+            let at = chrono::DateTime::from_timestamp_millis(at).ok_or_else(|| AppError::Validation("no such moment".into()))?;
+            Spot::Moment(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        }
+    };
+    let Lines { lines, older, newer } = index.around(storage.pool(), &session_id, spot).await?;
+    let lines = lines
+        .into_iter()
+        .map(|l| AgentMessage { id: l.id, session_id: session_id.clone(), author: l.author, kind: l.kind, content: l.content, created_at: l.created_at })
+        .collect();
+    Ok(RecordLines { lines, older, newer })
+}
+
 /// Ask the index. A question asked while another one runs takes its place.
 #[tauri::command]
 #[specta::specta]
@@ -366,6 +408,19 @@ pub async fn read_found(
     all: bool,
 ) -> Result<Option<FoundText>, AppError> {
     whole(&storage, &index, &typed, row, all).await
+}
+
+/// A session's chat at the place of a hit: a view of the record, masked as a
+/// hit is, for the page that shows it and does nothing else.
+#[tauri::command]
+#[specta::specta]
+pub async fn read_record_around(
+    storage: tauri::State<'_, Arc<Storage>>,
+    index: tauri::State<'_, Arc<RecordIndex>>,
+    session_id: String,
+    spot: RecordSpot,
+) -> Result<RecordLines, AppError> {
+    around(&storage, &index, session_id, spot).await
 }
 
 /// How far the index is.
@@ -468,13 +523,19 @@ mod tests {
         assert_eq!(rows(&storage, &index, only(|q| q.kinds = vec![FindKind::Card])).await, [card.source.row]);
         assert_eq!(rows(&storage, &index, only(|q| q.who = vec![FindWho::Agent])).await, [message.row]);
         task.abort();
+
+        let RecordLines { lines, older, newer } = around(&storage, &index, "s2".into(), RecordSpot::Message { id: message.row }).await.unwrap();
+        assert_eq!((lines.iter().map(|l| l.content.as_str()).collect::<Vec<_>>(), older, newer), (vec!["a zebra in two"], false, false));
+        let then = around(&storage, &index, "s2".into(), RecordSpot::Moment { at: message.at }).await.unwrap();
+        assert_eq!(then.lines[0].id, message.row);
+        assert!(around(&storage, &index, "s2".into(), RecordSpot::Moment { at: i64::MAX }).await.is_err());
     }
 
     /// Neither an agent nor a plugin reaches the search: the commands are named
     /// in the window's own list and nowhere else in what ships.
     #[test]
     fn only_the_window_can_search() {
-        let commands = ["find_in_record", "find_page", "read_found", "find_state"];
+        let commands = ["find_in_record", "find_page", "read_found", "read_record_around", "find_state"];
         let mut named = Vec::new();
         let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         while let Some(folder) = folders.pop() {
@@ -499,6 +560,7 @@ mod tests {
                 "src/policy/boundary.rs",
                 "src/policy/private_path.rs",
                 "src/policy/sandbox_settings.rs",
+                "src/storage/record_index/around.rs",
                 "src/storage/record_index/build.rs",
                 "src/storage/record_index/mod.rs",
                 "src/storage/record_index/query.rs",

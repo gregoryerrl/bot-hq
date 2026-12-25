@@ -4,6 +4,7 @@
 //! - [`parts`] masks and cuts a source's text, for the indexer and the reader.
 //! - [`build`] makes the index in the background and keeps it up to date.
 //! - [`query`] searches it and reads the hits back from the record.
+//! - [`around`] reads a session's chat where a hit stands in it.
 //!
 //! **The index can always be made again.** Nothing is kept here that the
 //! classic database does not hold, so a file that is missing, damaged, of
@@ -30,6 +31,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 
+pub mod around;
 pub mod build;
 pub mod parts;
 pub mod query;

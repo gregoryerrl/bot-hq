@@ -2084,6 +2084,18 @@ async readFound(typed: string, row: number, all: boolean) : Promise<Result<Found
 }
 },
 /**
+ * A session's chat at the place of a hit: a view of the record, masked as a
+ * hit is, for the page that shows it and does nothing else.
+ */
+async readRecordAround(sessionId: string, spot: RecordSpot) : Promise<Result<RecordLines, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_record_around", { sessionId, spot }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * How far the index is.
  */
 async findState() : Promise<FindState> {
@@ -4099,6 +4111,27 @@ export type PushGateMode =
  * unreachable). The user may also flip the session toggle to `auto`.
  */
 "ask"
+/**
+ * Rows in the order of the chat, and whether more stand on each side that was
+ * read.
+ */
+export type RecordLines = { lines: AgentMessage[]; older: boolean; newer: boolean }
+/**
+ * Where a session's chat is read, as a view of the record.
+ */
+export type RecordSpot = 
+/**
+ * Around a message, with it.
+ */
+{ kind: "message"; id: number } | 
+/**
+ * Around a moment, in ms.
+ */
+{ kind: "moment"; at: number } | 
+/**
+ * The rows before a message, or after it.
+ */
+{ kind: "before"; id: number } | { kind: "after"; id: number }
 /**
  * What an operation did.
  */
