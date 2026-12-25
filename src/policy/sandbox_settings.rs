@@ -1291,7 +1291,7 @@ mod tests {
     fn the_records_index_is_denied_beside_the_database() {
         let data = tempfile::tempdir().unwrap();
         let database = crate::paths::Paths::for_data_dir(data.path().to_path_buf()).db_path;
-        let index = crate::storage::record_index::RecordIndex::new(&database, crate::policy::secret_scan::redact);
+        let index = crate::storage::record_index::RecordIndex::new(&database, crate::policy::secret_scan::redact, |_| None);
         let w = deny_writes(&inputs(data.path(), None, None)).unwrap();
         for file in [&database, index.file()] {
             for end in ["", "-wal", "-shm"] {

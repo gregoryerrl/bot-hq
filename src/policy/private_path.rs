@@ -1133,7 +1133,7 @@ mod tests {
     #[test]
     fn the_records_index_is_found_as_the_database_is() {
         let database = crate::paths::Paths::for_data_dir(Path::new("/home/u/.bot-hq").to_path_buf()).db_path;
-        let index = crate::storage::record_index::RecordIndex::new(&database, crate::policy::secret_scan::redact);
+        let index = crate::storage::record_index::RecordIndex::new(&database, crate::policy::secret_scan::redact, |_| None);
         for file in [&database, index.file()] {
             let name = file.file_name().unwrap().to_str().unwrap();
             for end in ["", "-wal", "-shm"] {

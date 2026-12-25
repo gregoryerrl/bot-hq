@@ -941,7 +941,7 @@ mod tests {
         let home = "/Users/u";
         let data = Path::new("/srv/bot-hq");
         let database = crate::paths::Paths::for_data_dir(data.to_path_buf()).db_path;
-        let index = crate::storage::record_index::RecordIndex::new(&database, crate::policy::secret_scan::redact);
+        let index = crate::storage::record_index::RecordIndex::new(&database, crate::policy::secret_scan::redact, |_| None);
         let rules = read_deny_rules_in(Some(data), None, Some(Path::new(home)));
         for file in [&database, index.file()] {
             for end in ["", "-wal", "-shm"] {
