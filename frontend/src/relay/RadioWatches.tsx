@@ -38,6 +38,10 @@ function conditionWords(c: ReturnType<typeof parseCondition>): string {
       return "when a process ends";
     case "time":
       return typeof c.at === "string" ? `at ${formatShort(c.at)}` : "at a set time";
+    case "disk": {
+      const less = typeof c.below_gib === "number" ? `less than ${c.below_gib} GiB` : "too little";
+      return `when the disk that holds ${typeof c.path === "string" ? c.path : "a folder"} has ${less} free`;
+    }
     default:
       return "on a condition this page cannot read";
   }

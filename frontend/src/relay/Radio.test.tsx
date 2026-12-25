@@ -1866,6 +1866,9 @@ describe("the radio's Watches", () => {
     expect(on({ kind: "path", until: "gone" })).toBe("Wakes this Driver when a file is gone");
     expect(on({ kind: "process", pid: 7 })).toBe("Wakes this Driver when a process ends");
     expect(on({ kind: "time", at: "2026-12-21T10:00:00Z" })).toMatch(/^Wakes this Driver at \S/);
+    expect(on({ kind: "disk", path: "/Volumes/work", below_gib: 30 })).toBe(
+      "Wakes this Driver when the disk that holds /Volumes/work has less than 30 GiB free",
+    );
     expect(say({ condition: "not json" })).toBe("Wakes this Driver on a condition this page cannot read");
   });
 });
