@@ -7170,6 +7170,45 @@ mod tests {
         }
     }
 
+    /// A turn that met the provider's limit uses up no showing, however often
+    /// it happens. The gate waits while its reviewer is at the limit, also for
+    /// the background pass, and is shown again when a turn of that reviewer ends
+    /// without one; what the reviewer then reads lets it go on.
+    #[tokio::test]
+    async fn a_gate_waits_out_its_reviewers_provider_limit() {
+        use super::super::TurnEnd;
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let mut ring = ring_for(&bridge).await;
+        let cmd = format!("gh issue comment 5 --body-file {path}");
+        let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+        for round in 0..4u64 {
+            let shown = body_row_of(&storage, &gate).await;
+            deal(&bridge, &storage, eyes, shown, round * 10 + 1).await;
+            drain(&mut ring);
+            bridge.reviewer_turn_ended("s1", eyes, round * 10 + 1, TurnEnd::AtLimit, false).await;
+            for _ in 0..3 {
+                bridge.show_idle_reviews_again().await;
+            }
+            assert_eq!(body_row_of(&storage, &gate).await, shown, "round {round}: not shown at the limit");
+            assert!(summons_in(&drain(&mut ring)).is_empty(), "round {round}");
+            // It works again: a turn that did not hold the gate's text.
+            let m = storage.post_to_channel("s1", "system", None, "text", "go on", None).await.unwrap().message_id();
+            deal(&bridge, &storage, eyes, m, round * 10 + 2).await;
+            bridge.reviewer_turn_ended("s1", eyes, round * 10 + 2, TurnEnd::Completed, false).await;
+            let again = body_row_of(&storage, &gate).await;
+            assert!(again > shown, "round {round}: shown again");
+            assert_eq!(summons_in(&drain(&mut ring)), vec![eyes], "round {round}");
+            let said = message_by_id(&storage, again).await.content;
+            assert!(said.contains("because the turn that received it met the provider's limit."), "{said}");
+            assert_eq!(status_of(&storage, &gate).await, "queued", "round {round}: another turn read nothing of it");
+        }
+        deal(&bridge, &storage, eyes, body_row_of(&storage, &gate).await, 90).await;
+        bridge.reviewer_turn_ended("s1", eyes, 90, TurnEnd::Completed, false).await;
+        assert_eq!(status_of(&storage, &gate).await, "pending");
+    }
+
     /// A blocking finding filed in a turn that was then cut off still withdraws
     /// the gate, and a failed turn whose retry is on its way posts the text
     /// without a summons, so that the retry's own wait stands.

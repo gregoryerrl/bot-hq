@@ -37,8 +37,11 @@ pub enum TurnEnd {
     Passed,
     /// The host stopped it: a Pause, a message, the participant's own halt.
     CutOff,
-    /// It ended in an error, or at the provider's limit.
+    /// It ended in an error.
     Failed,
+    /// It ended at the provider's limit: the participant read nothing, and
+    /// reads nothing until the limit is over.
+    AtLimit,
 }
 
 struct Turn {
@@ -136,6 +139,15 @@ impl ReviewReads {
         last
     }
 
+    /// Whether the participant's newest ending met the provider's limit. A turn
+    /// that was cut off says nothing about it; any other ending says it works
+    /// again.
+    pub(super) fn at_limit(&self, participant: i64) -> bool {
+        let turns = self.turns.get(&participant).into_iter().flatten().rev();
+        let mut ends = turns.filter_map(|turn| turn.ended.as_ref().map(|(end, _)| *end));
+        ends.find(|end| *end != TurnEnd::CutOff) == Some(TurnEnd::AtLimit)
+    }
+
     /// When the participant read what it opened itself at `at` (a file, a
     /// document): the end of the read turn that instant falls in.
     pub(super) fn read_turn_at(&self, participant: i64, at: &str) -> Option<String> {
@@ -168,7 +180,7 @@ impl ReviewReads {
             match end {
                 Some(TurnEnd::Passed) => tries.passes += 1,
                 Some(TurnEnd::CutOff | TurnEnd::Failed) => tries.broken += 1,
-                Some(TurnEnd::Completed) | None => {}
+                Some(TurnEnd::Completed | TurnEnd::AtLimit) | None => {}
             }
         }
         if tries.passes < PASSES && tries.broken < BROKEN_TURNS {
@@ -225,6 +237,7 @@ fn shown_again_because(gate: &str, end: Option<TurnEnd>) -> String {
         }
         Some(TurnEnd::CutOff) => "the turn that received it was cut off",
         Some(TurnEnd::Failed) => "the turn that received it failed",
+        Some(TurnEnd::AtLimit) => "the turn that received it met the provider's limit",
         Some(TurnEnd::Completed) | None => "bot-hq has no record that it was read",
     };
     format!("{SHOWN_AGAIN}{gate} is still queued, because {because}.")
@@ -254,7 +267,8 @@ impl SignalingBridge {
 
     /// `row`'s body was dealt to its reviewer in a turn that ended as `end`
     /// (`None`: nothing is known of it) and did not read it. Shown again, or,
-    /// at the bound, said once that it is not.
+    /// at the bound, said once that it is not. Neither while the reviewer is at
+    /// its provider's limit: the next turn it ends without one looks again.
     pub(super) async fn shown_and_not_read(
         &self,
         storage: &Storage,
@@ -266,6 +280,9 @@ impl SignalingBridge {
     ) {
         let Some(body_row) = row.body_row_id else { return };
         let gate = &row.choice_id;
+        if self.review_reads_of(session_id, |reads| reads.at_limit(reviewer.id)) {
+            return;
+        }
         match self.review_reads_of(session_id, |reads| reads.not_read(gate, body_row, end)) {
             Next::ShowAgain => {
                 self.show_again(storage, session_id, gate, body_row, &shown_again_because(gate, end), reviewer.id, summon).await;
@@ -561,6 +578,26 @@ mod tests {
         assert_eq!(reads.not_read("h", 5, Some(TurnEnd::CutOff)), Next::Stop { passes: false });
         reads.keep_gates(&Default::default());
         assert!(!reads.start_over("h"));
+
+        for row in 1..=9 {
+            assert_eq!(reads.not_read("l", row, Some(TurnEnd::AtLimit)), Next::ShowAgain, "a provider's limit is no try");
+        }
+    }
+
+    #[test]
+    fn a_participant_is_at_its_limit_until_a_turn_ends_without_one() {
+        let mut reads = ReviewReads::default();
+        assert!(!reads.at_limit(1));
+        reads.dealt(1, 1, [10], at(0));
+        reads.ended(1, 1, TurnEnd::AtLimit, at(1));
+        assert!(reads.at_limit(1) && !reads.at_limit(2));
+        reads.dealt(1, 2, [11], at(2));
+        assert!(reads.at_limit(1), "a turn under way proves nothing yet");
+        reads.ended(1, 2, TurnEnd::CutOff, at(3));
+        assert!(reads.at_limit(1), "nor does one that was cut off");
+        reads.dealt(1, 3, [12], at(4));
+        reads.ended(1, 3, TurnEnd::Passed, at(5));
+        assert!(!reads.at_limit(1));
     }
 
     #[test]

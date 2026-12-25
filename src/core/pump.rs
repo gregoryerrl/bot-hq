@@ -3054,7 +3054,9 @@ pub async fn pump_agent(
                         use crate::signaling::TurnEnd;
                         let end = if !current_completion || interrupted_completion {
                             TurnEnd::CutOff
-                        } else if is_error || limit_halted {
+                        } else if limit_halted {
+                            TurnEnd::AtLimit
+                        } else if is_error {
                             TurnEnd::Failed
                         } else if ending == crate::core::sequencer::TurnEnding::Passed {
                             TurnEnd::Passed
