@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 pub enum TurnCut {
     /// The participant declared a halt, plain or temporary.
     OwnHalt,
+    /// bot-hq declared a halt under the participant's name.
+    HostHalt,
     /// The session was paused.
     Pause,
     /// A typed message was handed over at once.
@@ -33,8 +35,9 @@ pub enum TurnCut {
 }
 
 impl TurnCut {
-    const ALL: [TurnCut; 6] = [
+    const ALL: [TurnCut; 7] = [
         TurnCut::OwnHalt,
+        TurnCut::HostHalt,
         TurnCut::Pause,
         TurnCut::NewerMessage,
         TurnCut::Stray,
@@ -46,6 +49,7 @@ impl TurnCut {
     fn code(self) -> &'static str {
         match self {
             TurnCut::OwnHalt => "own-halt",
+            TurnCut::HostHalt => "host-halt",
             TurnCut::Pause => "pause",
             TurnCut::NewerMessage => "newer-message",
             TurnCut::Stray => "stray",
@@ -57,6 +61,7 @@ impl TurnCut {
     fn sentence(self) -> &'static str {
         match self {
             TurnCut::OwnHalt => "bot-hq ended your last turn because you declared a halt.",
+            TurnCut::HostHalt => "bot-hq ended your last turn because it halted the session itself.",
             TurnCut::Pause => "bot-hq ended your last turn because the session was paused.",
             TurnCut::NewerMessage => "bot-hq ended your last turn to hand you a newer message.",
             TurnCut::Stray => {
@@ -178,6 +183,7 @@ mod tests {
     fn every_cut_says_who_ended_the_turn_and_ends_right() {
         for (cut, reason, end) in [
             (TurnCut::OwnHalt, "bot-hq ended your last turn because you declared a halt.", REFUSED_NOTHING),
+            (TurnCut::HostHalt, "bot-hq ended your last turn because it halted the session itself.", REFUSED_NOTHING),
             (TurnCut::Pause, "bot-hq ended your last turn because the session was paused.", SOMEONES_ACT),
             (TurnCut::NewerMessage, "bot-hq ended your last turn to hand you a newer message.", SOMEONES_ACT),
             (
@@ -218,7 +224,7 @@ mod tests {
         settle(&file, &told);
         assert_eq!(
             peek(&file),
-            vec![TurnCut::NewerMessage, TurnCut::Stray, TurnCut::PausedStray, TurnCut::HostStopped]
+            vec![TurnCut::HostHalt, TurnCut::NewerMessage, TurnCut::Stray, TurnCut::PausedStray, TurnCut::HostStopped]
         );
         clear(&file);
         assert!(!file.exists());

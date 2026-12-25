@@ -3455,8 +3455,9 @@ impl AppState {
     /// `own`: the participant declared the halt itself. Its next page then says
     /// that this ended its turn, when it was still in one. A halt that bot-hq
     /// declares under its name (a provider limit, errored turns, a repeat)
-    /// follows a turn that has ended, so the page says nothing of it. When a
-    /// generation is still in flight then, it is cut without a word.
+    /// follows a dealt turn that has ended, though the busy mark can outlast
+    /// that turn by a moment. What such a halt can still cut is a turn the
+    /// runtime started by itself since: that one the page explains.
     pub async fn halt_declared(&self, session_id: &str, agent_slug: &str,
         incarnation: Option<Arc<crate::agents::incarnation::Incarnation>>, own: bool, temporary: bool) {
         let _lease = match incarnation.as_ref() {
@@ -3473,7 +3474,11 @@ impl AppState {
                     // commands the declarer left running — the external job
                     // its halt waits on — for this reason only.
                     let reason = if temporary { crate::agents::protocol::TEMPORARY_HALT_INTERRUPT } else { "halt-self-declared" };
-                    let cut = if own { turn_cut_by(handle, agent_slug, TurnCut::OwnHalt) } else { None };
+                    let cut = if own {
+                        turn_cut_by(handle, agent_slug, TurnCut::OwnHalt)
+                    } else {
+                        handle.activity.stray_in_flight(agent_slug).map(|_| TurnCut::HostHalt)
+                    };
                     if agent.interrupt(reason) {
                         self.note_cut(session_id, agent_slug, cut);
                     }
@@ -5231,6 +5236,8 @@ mod tests {
             ("halt", false, false, true, None),
             ("bot-hq's halt", true, false, true, None),
             ("bot-hq's halt", false, false, true, None),
+            ("bot-hq's halt", false, true, true, Some(HostHalt)),
+            ("bot-hq's halt", false, true, false, None),
             ("pause", true, false, true, Some(Pause)),
             ("pause", true, false, false, Some(Pause)),
             ("pause", false, true, true, Some(PausedStray)),

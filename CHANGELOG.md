@@ -25,7 +25,7 @@ and in `docs/rebuild-archive/`.
 
 **A watch survives a short outage.** When GitHub or the network does not answer, a Driver's watch keeps trying until its deadline, less often after a few tries. Before, three failed looks in a row ended it. The watch says since when it could not read anything, and so does its last word if the deadline comes first. An error that does not pass by itself still ends it after three.
 
-**An agent is told who ended its turn.** When bot-hq stopped an agent in a turn, because of the agent's own halt, a Pause, a newer message or a restart, the agent saw only "interrupted by user" or a refused call, and could take it for your refusal. Its next turn now opens with one sentence that says why the last one ended.
+**An agent is told who ended its turn.** When bot-hq stopped an agent in a turn, because of the agent's own halt, a halt of bot-hq's, a Pause, a newer message or a stop of bot-hq, the agent saw only "interrupted by user" or a refused call, and could take it for your refusal. Its next turn now opens with one sentence that says why the last one ended.
 
 **Closing a session deletes no file without saying so.** A session's worktree was removed when nothing in it was uncommitted, and the files git ignores went with it: a report, a log, an environment file. Now only build output goes. With any other ignored file in it the worktree stays, and the close dialog, the close card, a Driver's answer and the session's chat name what stays and what goes, with sizes. "Close and delete these too" in the dialog deletes those files as well, and a Driver can say the same.
 
