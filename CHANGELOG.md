@@ -13,7 +13,7 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a card's key answers only what you can see.** A card at a station takes the keyboard when it opens, also when its command or question is so long that its answers stand below the pane, and A, X or a number answered it all the same. Such a press now brings the answers into view and the button asks for the key again; the next press answers. A key held down counts as one press.
 
-**Relay: a button that waits for the mouse looks as if it waits.** It is drawn as a dashed outline until the mouse has moved: the answers of a card, Pause and "Close…" in Control, Done of a document. A card shows its keys (A, X, 1 to 9) only while they act on it, so of one card open in two places you see which one they answer.
+**Relay: a button that waits for the mouse looks as if it waits.** It is drawn as a dashed outline until the mouse has moved: the answers of a card, Pause and "Close…" in Control, Done of a document. Only the card that has the focus shows its keys (A, X, 1 to 9), so of one card open in two places you see which one they answer.
 
 **Relay: you see whose session Pause and "Close…" act on.** A session opened in a station's Control goes to the top of the pane, its name over its buttons, and the question that "Close…" asks names the session. Done, Pause and "Close…" also wait for the mouse again when something above the pane comes or goes.
 

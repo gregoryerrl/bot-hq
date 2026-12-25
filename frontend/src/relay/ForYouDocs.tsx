@@ -45,7 +45,7 @@ export function DocRows({
   const marked = mark.isSuccess && mark.variables.done ? mark.variables.doc : null;
   // Done acts at one click, and what opens, closes, comes or goes here moves
   // the rows: it waits for the mouse as an open card does.
-  const aim = useAim([above, mark.isError,...items.map((d) => d.id)].join(" "), { afterClick: true });
+  const aim = useAim([above, mark.isError, ...items.map((d) => d.id)].join(" "), { afterClick: true });
   const waits = cn("rl-soft", aim.unaimed && "rl-unaimed");
   return (
     <>

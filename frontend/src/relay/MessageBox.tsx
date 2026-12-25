@@ -80,7 +80,8 @@ export function MessageBox({
   /** What sending does to the session as it stands, said before the click. */
   effect: string | null;
   /** Told once a message was sent; not when it was staged. */
-  onSent?: () => void;}) {
+  onSent?: () => void;
+}) {
   const queryClient = useQueryClient();
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
