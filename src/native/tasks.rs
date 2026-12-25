@@ -198,7 +198,9 @@ impl Looked {
 
 /// What a task's session is started with: the task's number and title, where
 /// it came from, its brief, the decisions made so far, and the project's
-/// rule for git when it has one.
+/// rule for git when it has one. What of the file has a credential's shape is
+/// taken out: the file itself keeps it, and a session, its command line and
+/// its transcript are not given it.
 fn launch_text(number: i64, file: &taskfile::TaskFile, git_rule: Option<&str>) -> String {
     let mut text = match file.title() {
         "" => format!("Task {number}"),
@@ -211,6 +213,7 @@ fn launch_text(number: i64, file: &taskfile::TaskFile, git_rule: Option<&str>) -
     if !file.decisions().is_empty() {
         text.push_str(&format!("\n\nDecisions so far:\n{}", file.decisions()));
     }
+    let mut text = crate::meeting::external::clip_chars(&text, usize::MAX);
     if let Some(rule) = git_rule.map(str::trim).filter(|rule| !rule.is_empty()) {
         text.push_str(&format!("\n\nGit rule for this project: {rule}"));
     }

@@ -591,7 +591,8 @@ mod tests {
     /// session docs, findings, feedback, tray rows and questions, the halt
     /// reason, a hold's reason, the close card, CL writes, violations, retrieval queries, a
     /// plugin's text, a library push's words, a relayed peer message, a
-    /// task's report, last words, messages and fields, review on call).
+    /// task's report, last words, messages and fields, what its session is
+    /// started with, review on call).
     /// Kept verbatim on purpose: what the user types (`post_to_channel_
     /// verbatim`) and a follow-up the user typed for a task (a controller's
     /// or a review's is stored and handed over redacted: `native::
@@ -659,7 +660,7 @@ mod tests {
             ("native/report.rs", 2),
             ("native/review.rs", 3),
             ("native/runner/review.rs", 1),
-            ("native/tasks.rs", 1),
+            ("native/tasks.rs", 2),
             ("native/tools.rs", 3),
             ("native/transcript.rs", 1),
             ("policy/hooks.rs", 1),

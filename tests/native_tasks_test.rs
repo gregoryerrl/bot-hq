@@ -894,6 +894,26 @@ async fn a_revision_is_refused_for_a_file_that_holds_a_credentials_shape() {
     assert_eq!(now.matches(&token).count(), 1, "{now}");
 }
 
+/// A session is started without what has a credential's shape in its task's
+/// file, although the file keeps it: no status or log line takes it out
+/// there. A value that only its key marks is one too.
+#[tokio::test]
+async fn a_session_is_not_started_with_a_credential_from_its_tasks_file() {
+    let f = fixture().await;
+    let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    let typed = OWN_WAYS
+        .replace("Make it download a CSV.", &format!("Make it download a CSV with {token} from the store."))
+        .replace("- CSV, not XLSX.", "- CSV, not XLSX.\n- DB_PASSWORD=correct-horse-battery-staple");
+    f.put("001-export.md", &typed);
+    f.look().await;
+    let task = f.id(1).await;
+    f.tasks.set_status(task, "agreed", Actor::User).await.unwrap();
+    assert!(f.on_disk("001-export.md").contains(&token), "the file keeps what the user typed");
+    let AtLaunch::Brief(text) = f.at_launch(1).await else { panic!("the task is not started") };
+    assert!(text.contains("Make it download a CSV with [redacted: ") && text.contains(" from the store.") && text.contains("- CSV, not XLSX."), "{text}");
+    assert!(!text.contains(&token) && !text.contains("correct-horse"), "a session is started with a credential");
+}
+
 /// A revision that names a section the file does not have adds it, and moves
 /// nothing that is there (EYES-2's `61ce0ee5`): the brief it did not name
 /// keeps the blanks at its line's end and its blank lines.

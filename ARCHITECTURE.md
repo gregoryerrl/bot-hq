@@ -2079,7 +2079,8 @@ inside a string is read one escape level down.
   Stop hook, Deliver now, a Codex turn), which also covers one queued raw by an
   earlier build. Reports, last words, messages and fields are made safe whole
   before they are cut; review on call redacts the reviewer's answer before it
-  is checked and stored.
+  is checked and stored. What a session is started with from its task's file is
+  redacted (`tasks::launch_text`), although the file may keep it (below).
 - **Outward publishes.** A `gh` / `curl` command whose PUBLISHED body carries a
   secret is refused before any reviewer lookup (`action_gate.rs`); headers and
   URLs are not published content.
