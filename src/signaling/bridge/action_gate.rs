@@ -8496,6 +8496,12 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         std::fs::write(&path, format!("{clean}extra: {{\"a\": 1, \"db_PASSWORD\": hunter2}}\n")).unwrap();
         let err = bridge.prod_read_configure("s1".into(), "hands".into(), proposal("fourth")).await.unwrap_err().to_string();
         assert!(err.contains("a key named like a password or token") && !err.contains("hunter2") && !err.contains("PASSWORD"), "{err}");
+        // A shape alone, in a comment. The library's write would leave that
+        // line (`0237d531`); the card is refused all the same.
+        let token = format!("{}{}", "ghp_", "1234567890abcdefghijABCDEF");
+        std::fs::write(&path, format!("# {token}\n{clean}")).unwrap();
+        let err = bridge.prod_read_configure("s1".into(), "hands".into(), proposal("shape")).await.unwrap_err().to_string();
+        assert!(err.contains("text the secret scan recognizes") && !err.contains(&token), "{err}");
         std::fs::write(&path, &clean).unwrap();
         for (field, value) in [("host", "postgres://u:hunter2@db.example"), ("psql", "https://u:hunter2@example/psql")] {
             let mut p = proposal("fifth");

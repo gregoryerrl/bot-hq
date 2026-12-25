@@ -866,9 +866,11 @@ impl SignalingBridge {
         if new_policy.prod_read.as_ref() != Some(&cfg) || without_prod_read(&new_policy) != without_prod_read(&old_policy) {
             return Err(refuse("the splice would change more than the prod_read block.".into()));
         }
+        // `prepare` refused a file that held one before; this reads the spliced
+        // text. The write itself would leave a line the file already holds.
         if crate::policy::secret_scan::redact_counting(new_text.clone()).1 > 0 {
             return Err(refuse(format!(
-                "`{}` holds text the library's write would redact, so writing it would change more than the block.",
+                "`{}` with this block in it holds text the secret scan recognizes, and no card writes into such a file.",
                 path.display()
             )));
         }
