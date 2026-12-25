@@ -3656,7 +3656,7 @@ impl SignalingBridge {
     ) -> Option<String> {
         if !incarnation.is_active() { return None; }
         let id = self.declare_temporary_halt_at(session_id.clone(), agent.clone(), reason, wake_at).await;
-        self.notify_incarnation_halt_acked(&session_id, &agent, incarnation, false);
+        self.notify_incarnation_halt_acked(&session_id, &agent, incarnation, false, false);
         id
     }
 
@@ -3669,7 +3669,7 @@ impl SignalingBridge {
     ) -> Option<String> {
         if !incarnation.is_active() { return None; }
         let prior = self.mark_awaiting_user(session_id.clone(), agent.clone(), reason).await;
-        self.notify_incarnation_halt_acked(&session_id, &agent, incarnation, false);
+        self.notify_incarnation_halt_acked(&session_id, &agent, incarnation, false, false);
         prior
     }
 

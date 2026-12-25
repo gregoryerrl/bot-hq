@@ -2273,7 +2273,7 @@ pub async fn pump_agent(
                 if let Some((_, temporary)) = halt_tool.take_if(|(id, _)| *id == tool_use_id) {
                     if !is_error {
                         if let Some(bridge) = &cfg.bridge {
-                            bridge.notify_incarnation_halt_acked(&cfg.session_id, &cfg.slug, &cfg.incarnation, temporary);
+                            bridge.notify_incarnation_halt_acked(&cfg.session_id, &cfg.slug, &cfg.incarnation, true, temporary);
                         }
                     }
                 }
@@ -7329,7 +7329,8 @@ mod tests {
         let acks = |events: &mut tokio::sync::broadcast::Receiver<SignalingEvent>| {
             let mut out = Vec::new();
             while let Ok(ev) = events.try_recv() {
-                if let SignalingEvent::HaltAcked { temporary, .. } = ev {
+                if let SignalingEvent::HaltAcked { own, temporary, .. } = ev {
+                    assert!(own, "the halt tool's own result");
                     out.push(temporary);
                 }
             }

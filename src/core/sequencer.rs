@@ -14052,7 +14052,7 @@ mod tests {
         while let Ok(ev) = events.try_recv() {
             if matches!(
                 ev,
-                crate::signaling::SignalingEvent::HaltAcked { ref agent, .. } if agent == "a"
+                crate::signaling::SignalingEvent::HaltAcked { ref agent, own: false, .. } if agent == "a"
             ) {
                 acked = true;
             }

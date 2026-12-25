@@ -3451,8 +3451,13 @@ impl AppState {
     /// this tool use…"). By the time the result is in the stream there is
     /// nothing left to race; a halt whose result is an error took no effect
     /// and does not interrupt. `main.rs` pins the routing.
+    ///
+    /// `own`: the participant declared the halt itself. Its next page then says
+    /// that this ended its turn, when it was still in one. A halt that bot-hq
+    /// declares under its name (a provider limit, errored turns, a repeat)
+    /// follows a turn that ended by itself, so the page says nothing of it.
     pub async fn halt_declared(&self, session_id: &str, agent_slug: &str,
-        incarnation: Option<Arc<crate::agents::incarnation::Incarnation>>, temporary: bool) {
+        incarnation: Option<Arc<crate::agents::incarnation::Incarnation>>, own: bool, temporary: bool) {
         let _lease = match incarnation.as_ref() {
             Some(i) => match i.enter().await { Some(lease) => Some(lease), None => return },
             None => None,
@@ -3467,8 +3472,9 @@ impl AppState {
                     // commands the declarer left running — the external job
                     // its halt waits on — for this reason only.
                     let reason = if temporary { crate::agents::protocol::TEMPORARY_HALT_INTERRUPT } else { "halt-self-declared" };
+                    let cut = if own { turn_cut_by(handle, agent_slug, TurnCut::OwnHalt) } else { None };
                     if agent.interrupt(reason) {
-                        self.note_cut(session_id, agent_slug, Some(TurnCut::OwnHalt));
+                        self.note_cut(session_id, agent_slug, cut);
                     }
                 }
             }
@@ -4428,8 +4434,8 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(calls.len(), 1, "halt_declared has exactly one caller in main.rs");
-        assert!(main[calls[0]..].starts_with("halt_declared(&session_id, &agent, incarnation, temporary).await"),
-            "the control worker must preserve the queued incarnation, not pass None, and the halt's kind");
+        assert!(main[calls[0]..].starts_with("halt_declared(&session_id, &agent, incarnation, own, temporary).await"),
+            "the control worker must preserve the queued incarnation, not pass None, whose halt it is, and its kind");
         let arm_start = main[..calls[0]]
             .rfind("SignalingEvent::")
             .expect("the call sits inside a match arm");
@@ -5176,14 +5182,14 @@ mod tests {
             if retired { old.retire().await; }
             // Even an active but different incarnation must not target the
             // installed handle just because its slug and epoch match.
-            state.halt_declared("s1", "hands", Some(old.clone()), false).await;
+            state.halt_declared("s1", "hands", Some(old.clone()), true, false).await;
             state.sessions.lock().await.get("s1").unwrap().in_atomic_tool.store(true, Ordering::Release);
             tokio::time::timeout(std::time::Duration::from_millis(100), state.stray_turn("s1", "hands", 15, Some(old)))
                 .await.expect("a stale callback must not wait on the replacement's atomic tool");
             assert_eq!(stamp.load(Ordering::Acquire), crate::agents::NO_INTERRUPT_EPOCH);
             assert!(!said_stopped(&storage).await);
             let current = state.sessions.lock().await.get("s1").unwrap().participants[0].handle.incarnation();
-            state.halt_declared("s1", "hands", Some(current), false).await;
+            state.halt_declared("s1", "hands", Some(current), true, false).await;
             assert_eq!(stamp.load(Ordering::Acquire), 15, "a matching live incarnation still interrupts");
         }
     }
@@ -5204,9 +5210,9 @@ mod tests {
             let (kill_tx, _kill_rx) = tokio::sync::oneshot::channel();
             handle.participants[0].handle = crate::agents::AgentHandle::from_parts("hands".into(), "s1", event_rx, input_tx, control_tx, kill_tx);
         }
-        state.halt_declared("s1", "hands", None, true).await;
+        state.halt_declared("s1", "hands", None, true, true).await;
         assert_eq!(control_rx.try_recv().unwrap().request_id, crate::agents::protocol::TEMPORARY_HALT_INTERRUPT);
-        state.halt_declared("s1", "hands", None, false).await;
+        state.halt_declared("s1", "hands", None, true, false).await;
         assert_eq!(control_rx.try_recv().unwrap().request_id, "halt-self-declared");
     }
 
@@ -5219,6 +5225,11 @@ mod tests {
         for (case, busy, stray, sent, want) in [
             ("halt", true, false, true, Some(OwnHalt)),
             ("temporary halt", true, false, true, Some(OwnHalt)),
+            ("halt", false, true, true, Some(OwnHalt)),
+            ("halt", true, false, false, None),
+            ("halt", false, false, true, None),
+            ("bot-hq's halt", true, false, true, None),
+            ("bot-hq's halt", false, false, true, None),
             ("pause", true, false, true, Some(Pause)),
             ("pause", true, false, false, Some(Pause)),
             ("pause", false, true, true, Some(PausedStray)),
@@ -5265,8 +5276,9 @@ mod tests {
                 }
             });
             match case {
-                "halt" => state.halt_declared("s1", "hands", None, false).await,
-                "temporary halt" => state.halt_declared("s1", "hands", None, true).await,
+                "halt" => state.halt_declared("s1", "hands", None, true, false).await,
+                "bot-hq's halt" => state.halt_declared("s1", "hands", None, false, false).await,
+                "temporary halt" => state.halt_declared("s1", "hands", None, true, true).await,
                 "pause" => {
                     activity.set_paused(true);
                     let t = ticket(&state, "s1").await;
@@ -5305,12 +5317,15 @@ mod tests {
         old.retire().await;
         let scope = loop {
             match tokio::time::timeout(std::time::Duration::from_secs(2), events.recv()).await.unwrap().unwrap() {
-                SignalingEvent::HaltAcked { incarnation, .. } => break incarnation,
+                SignalingEvent::HaltAcked { incarnation, own, .. } => {
+                    assert!(!own, "a halt that bot-hq declared");
+                    break incarnation;
+                }
                 _ => {}
             }
         };
         assert_eq!(scope.as_ref().map(|i| i.id()), Some(old.id()));
-        state.halt_declared("s1", "hands", scope, false).await;
+        state.halt_declared("s1", "hands", scope, false, false).await;
         assert_eq!(stamp.load(Ordering::Acquire), crate::agents::NO_INTERRUPT_EPOCH);
         assert!(storage.session_halt("s1").await.unwrap().unwrap().1.contains("recorded limit halt"));
         assert!(matches!(ring_rx.try_recv(), Ok(crate::core::sequencer::SequencerCommand::HaltDeclared { .. })),

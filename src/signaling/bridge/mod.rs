@@ -340,6 +340,10 @@ pub enum SignalingEvent {
         session_id: String,
         agent: String,
         incarnation: Option<Arc<crate::agents::incarnation::Incarnation>>,
+        /// The participant declared it, through its own halt tool. A halt that
+        /// bot-hq declares under the participant's name is not its own, and it
+        /// is never told that it was (`agents::turn_cut`).
+        own: bool,
         /// The declaration was a TEMPORARY halt (a valid `wake_after_secs`,
         /// feedback #139): the self-interrupt then keeps a Codex declarer's
         /// running commands — the external job its halt waits on.
@@ -1538,27 +1542,30 @@ impl SignalingBridge {
         }
     }
 
-    /// The declarer's `halt` / `mark_awaiting_user` tool RESULT landed in its
-    /// own stream — the moment its residual generation can be interrupted
-    /// without turning the tool ack into a rejection (round 8, A1b). Emitted
-    /// by the pump; main.rs routes it to `AppState::halt_declared`.
+    /// A halt that bot-hq declared under a participant's name: there is no tool
+    /// result to wait for. main.rs routes it to `AppState::halt_declared`.
     pub fn notify_halt_acked(&self, session_id: &str, agent: &str) {
         let _ = self.event_tx.send(SignalingEvent::HaltAcked {
             session_id: session_id.to_string(),
             agent: agent.to_string(),
             incarnation: None,
+            own: false,
             temporary: false,
         });
     }
 
+    /// `own`: the declarer's `halt` / `mark_awaiting_user` tool RESULT landed
+    /// in its own stream — the moment its residual generation can be
+    /// interrupted without turning the tool ack into a rejection (round 8,
+    /// A1b). Only the pump, which matched the result, says so.
     /// `temporary`: the halt was a TEMPORARY one by the halt tools' own rule
     /// (feedback #139) — only the pump, reading the declaration's own
     /// arguments, may say so; a host-declared halt is never one.
     pub fn notify_incarnation_halt_acked(&self, session_id: &str, agent: &str,
-        incarnation: &Arc<crate::agents::incarnation::Incarnation>, temporary: bool) {
+        incarnation: &Arc<crate::agents::incarnation::Incarnation>, own: bool, temporary: bool) {
         let _ = self.event_tx.send(SignalingEvent::HaltAcked {
             session_id: session_id.to_string(), agent: agent.to_string(),
-            incarnation: Some(Arc::clone(incarnation)), temporary,
+            incarnation: Some(Arc::clone(incarnation)), own, temporary,
         });
     }
 

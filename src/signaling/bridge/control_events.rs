@@ -1080,7 +1080,7 @@ mod tests {
             SignalingEvent::PauseStored { session_id: "t".into() },
             SignalingEvent::CardNoted { session_id: "t".into() },
             SignalingEvent::StagedDeliveryDue { session_id: "t".into(), finished: Default::default() },
-            SignalingEvent::HaltAcked { session_id: "t".into(), agent: "hands".into(), incarnation: None, temporary: false },
+            SignalingEvent::HaltAcked { session_id: "t".into(), agent: "hands".into(), incarnation: None, own: true, temporary: false },
             SignalingEvent::SessionCloseRequest { session_id: "t".into(), agent: "hands".into(), archive: false },
         ] {
             journal.record(&quiet).await;
