@@ -274,8 +274,14 @@ async fn transfer_context(
     let room = budget.saturating_sub(TRANSFER_FRAME_BYTES);
     let doc_budget = room * 3 / 25;
     let remaining = room - doc_budget * 5;
-    let user_budget = (remaining * 3 / 4) / 9;
-    // A small allowance shows fewer channel records, the newest, not none.
+    // A small allowance shows fewer of the user's words and of the channel's
+    // records, not none. Of the words the middle ones go first, then the
+    // session's first, often its task, and the newest last.
+    let user_pool = remaining * 3 / 4;
+    let user_rows = (user_pool / 512).min(9);
+    let user_budget = user_pool.checked_div(user_rows).unwrap_or(0);
+    let first_words = if user_rows < 2 { 0 } else { user_rows.saturating_sub(6).max(1) };
+    let latest_words = user_rows - first_words;
     let channel_pool = remaining / 4;
     let channel_rows = (channel_pool / 512).min(6);
     let channel_budget = channel_pool.checked_div(channel_rows).unwrap_or(0);
@@ -310,15 +316,12 @@ async fn transfer_context(
     let users: Vec<(i64, String, String, i64)> = sqlx::query_as(
         "SELECT message_id AS id, created_at, substr(text, 1, 4000), length(CAST(text AS BLOB)) FROM session_user_words WHERE session_id = ?1 \
          AND message_id <= ?2 AND session_user_words.id IN \
-           (SELECT id FROM session_user_words WHERE session_id = ?1 AND message_id <= ?2 ORDER BY id LIMIT 3) \
+           (SELECT id FROM session_user_words WHERE session_id = ?1 AND message_id <= ?2 ORDER BY id LIMIT ?3) \
          UNION SELECT message_id AS id, created_at, substr(text, 1, 4000), length(CAST(text AS BLOB)) FROM session_user_words WHERE session_id = ?1 \
          AND message_id <= ?2 AND session_user_words.id IN \
-           (SELECT id FROM session_user_words WHERE session_id = ?1 AND message_id <= ?2 ORDER BY id DESC LIMIT 6) ORDER BY id")
-        .bind(&p.session_id).bind(history_frontier).fetch_all(storage.pool()).await?;
+           (SELECT id FROM session_user_words WHERE session_id = ?1 AND message_id <= ?2 ORDER BY id DESC LIMIT ?4) ORDER BY id")
+        .bind(&p.session_id).bind(history_frontier).bind(first_words as i64).bind(latest_words as i64).fetch_all(storage.pool()).await?;
     for (id, at, body, source_bytes) in users {
-        if user_budget < 512 {
-            continue;
-        }
         // Every selected directive gets a record, including the latest ones.
         // The budget measures encoded JSON bytes, not unescaped characters.
         out.push_str("\nUser message excerpt: ");
@@ -626,5 +629,64 @@ mod tests {
         assert_eq!(counts, [6, 5, 4, 3, 2, 1, 0]);
         // Six for as long as each of the six gets 512 bytes.
         assert_eq!((shown(80_220).await.len(), shown(80_221).await.len()), (6, 5));
+    }
+
+    /// The user's words thin out one at a time as the prompt comes near the
+    /// window: the middle ones first, then the session's first, the newest
+    /// last. The first and the newest outlast every channel record.
+    #[tokio::test]
+    async fn a_small_allowance_keeps_the_users_first_and_newest_words_longest() {
+        // Which of the twelve words are kept, by how many are.
+        const KEPT: [&[usize]; 10] = [
+            &[],
+            &[11],
+            &[0, 11],
+            &[0, 10, 11],
+            &[0, 9, 10, 11],
+            &[0, 8, 9, 10, 11],
+            &[0, 7, 8, 9, 10, 11],
+            &[0, 6, 7, 8, 9, 10, 11],
+            &[0, 1, 6, 7, 8, 9, 10, 11],
+            &[0, 1, 2, 6, 7, 8, 9, 10, 11],
+        ];
+        let storage = Storage::memory().await.unwrap();
+        storage.create_session("s1", "transfer", None).await.unwrap();
+        storage.ensure_session_roster("s1", 1).await.unwrap();
+        let participant = storage.participants_for_session("s1").await.unwrap().remove(0);
+        let mut ids = vec![];
+        for n in 0..12 {
+            let text = format!("word-{n} {}", "\"\n".repeat(2_000));
+            let row = storage.post_to_channel("s1", "user", None, "text", text.clone(), None).await.unwrap().message_id();
+            storage.record_user_words("s1", row, &text).await.unwrap();
+            ids.push(row);
+        }
+        let shown = |prompt_bytes: usize| {
+            let (storage, participant) = (&storage, &participant);
+            async move {
+                let text = transfer_context(storage, participant, i64::MAX, Some(100_000), prompt_bytes).await.unwrap();
+                assert!(text.len() <= transfer_budget(Some(100_000), prompt_bytes), "{prompt_bytes}: {}", text.len());
+                let words: Vec<serde_json::Value> = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("User message excerpt: "))
+                    .map(|record| serde_json::from_str(record).unwrap())
+                    .collect();
+                let channel = text.lines().filter(|line| line.starts_with("Channel excerpt ")).count();
+                assert!(text.contains(&format!("\n{} excerpt records included", words.len() + channel)), "{prompt_bytes}");
+                assert!(words.iter().all(|r| r["body"].as_str().unwrap().starts_with("word-")), "{words:?}");
+                (words.iter().map(|r| r["id"].as_i64().unwrap()).collect::<Vec<_>>(), channel)
+            }
+        };
+        let mut counts = vec![];
+        for prompt_bytes in (94_000..=114_000).step_by(250) {
+            let (seen, channel) = shown(prompt_bytes).await;
+            let kept: Vec<i64> = KEPT[seen.len()].iter().map(|n| ids[*n]).collect();
+            assert_eq!(seen, kept, "{prompt_bytes}");
+            assert!(channel == 0 || seen.len() >= 2, "{prompt_bytes}: the first and the newest word go last");
+            counts.push(seen.len());
+        }
+        counts.dedup();
+        assert_eq!(counts, [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+        // Nine for as long as each of the nine gets 512 bytes.
+        assert_eq!((shown(95_579).await.0.len(), shown(95_580).await.0.len()), (9, 8));
     }
 }

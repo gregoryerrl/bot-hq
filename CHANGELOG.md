@@ -23,7 +23,7 @@ and in `docs/rebuild-archive/`.
 
 **A message in the very moment a waiting text was given up still counts.** A text its reviewer had not read, and that bot-hq showed nobody any more, is shown again when you or a Driver send a message. A message that arrived in the same millisecond as the last pass, or as the reviewer's provider limit, was taken for an earlier one and left the text where it was. What came first is now told by the order of the messages, not by the clock.
 
-**A participant that joins on a small context window still reads the latest messages.** One that is added or changes its model starts with excerpts of the session's record. On a window of about 100,000 tokens the six latest channel messages, a Driver's directions among them, were all left out as soon as six no longer fitted. As many of the newest as fit are shown now.
+**A participant that joins on a small context window still reads the latest messages.** One that is added or changes its model starts with excerpts of the session's record. On a window of about 100,000 tokens the six latest channel messages, a Driver's directions among them, were all left out as soon as six no longer fitted, and on a slightly longer prompt your own words were too, all nine at once. As many of the newest as fit are shown now, and of your own words the session's first message and your newest stay longest.
 
 **A card says what the reviewer saw.** It names the time of the read and says that the whole text was received. For a merge, a close and the like, where the command itself is not shown first, the card says so.
 
