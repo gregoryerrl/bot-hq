@@ -114,13 +114,14 @@ export interface Critical {
   pending: boolean;
 }
 
-/** Its one line: how many, or why there is no number, and the first row. */
+/** Its one line: how many, or why there is no number, and the first row — what
+ *  is wrong before the title, since a line that is too long ends in "…". */
 export function criticalHead({ rows, unread, pending }: Critical): { words: string; first: string | null } {
   const missing = unread.length > 0 ? "not everything could be read" : null;
   const said = [criticalWords(rows), missing].filter(Boolean).join(" · ");
   const words = said || (pending ? "Reading what is critical…" : "Nothing critical");
   const r = rows[0];
-  return { words: words.charAt(0).toUpperCase() + words.slice(1), first: r ? [r.title, r.what].filter(Boolean).join(": ") : null };
+  return { words: words.charAt(0).toUpperCase() + words.slice(1), first: r ? [r.what, r.title].filter(Boolean).join(" — ") : null };
 }
 
 /** `2 critical`, `1 to look at`; `null` when there is no row. */

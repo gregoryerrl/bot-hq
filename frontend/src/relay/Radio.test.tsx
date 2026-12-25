@@ -1406,18 +1406,18 @@ describe("the Driver radio", () => {
     runtime = [{ session_id: "s-b", activity: "idle", slot0_busy: false, slot1_busy: false, busy_slots: [], pause_detail: null, slot0_health: "dead", slot1_health: null, attention: null }];
     renderRelay();
     const strip = within(await radio().findByRole("region", { name: "Critical" }));
-    const limit = "alpha driver: at its provider's limit, and bot-hq no longer resumes it by itself";
-    const head = await strip.findByRole("button", { name: `3 critical ${limit}` });
+    const limit = "at its provider's limit, and bot-hq no longer resumes it by itself";
+    const head = await strip.findByRole("button", { name: `3 critical ${limit} — alpha driver` });
     // The list opens on the user's click only, and a step out of it closes it.
     expect(strip.queryByRole("listitem")).toBeNull();
     fireEvent.click(head);
     expect(strip.getAllByRole("listitem").map((li) => li.textContent)).toEqual([
-      `${limit}Open its chat`,
+      `alpha driver: ${limit}Open its chat`,
       "fix the parser #7: urgent approval: it overrunsOpen the card",
       "beta chore: a participant stopped after errorsOpen the session",
     ]);
     expect(strip.getByRole("link", { name: "Open the session" })).toHaveAttribute("href", "/relay/sessions/s-b");
-    expect(within(screen.getByRole("main")).getByRole("status")).toHaveTextContent(`3 critical — ${limit}`);
+    expect(within(screen.getByRole("main")).getByRole("status")).toHaveTextContent(`3 critical — ${limit} — alpha driver`);
     fireEvent.click(strip.getByRole("button", { name: "Open the card" }));
     expect(strip.queryByRole("listitem")).toBeNull();
     expect(await radio().findByRole("region", { name: /approval from/i })).toBeInTheDocument();

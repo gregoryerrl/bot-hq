@@ -85,7 +85,7 @@ describe("what is critical", () => {
     const rows = read({ runtime: [run("w", { slot0_health: "dead" })] });
     expect(criticalHead({ rows, unread: [], pending: false })).toEqual({
       words: "1 critical",
-      first: "a worker: a participant stopped after errors",
+      first: "a participant stopped after errors — a worker",
     });
     expect(criticalHead({ rows, unread: ["the tray"], pending: true }).words).toBe("1 critical · not everything could be read");
     expect(criticalHead({ rows: [], unread: ["the tray"], pending: true }).words).toBe("Not everything could be read");
