@@ -764,6 +764,21 @@ impl Storage {
         .with_context(|| format!("reading what was read before gate {choice_id}"))
     }
 
+    /// Whether a tray row was asked before bot-hq recorded reviewers' reads at
+    /// all, by the day this database got the column (0104). `None` when either
+    /// time is not known (feedback #256).
+    pub async fn asked_before_reviews_were_recorded(&self, choice_id: &str) -> Result<Option<bool>> {
+        sqlx::query_scalar(
+            "SELECT julianday(t.asked_at) < julianday(m.installed_on) FROM session_tray t, _sqlx_migrations m \
+             WHERE t.choice_id = ? AND m.version = 104",
+        )
+        .bind(choice_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map(Option::flatten)
+        .with_context(|| format!("reading whether gate {choice_id} is older than the record of reviews"))
+    }
+
     /// Mark how an approved gate runs (0089): `prod_read` is the one value,
     /// set by the prod_read handler alone — the mark that lets approval hand
     /// the project's database password to psql through its environment.

@@ -890,6 +890,21 @@ impl SignalingBridge {
             ReviewState::Unrecorded => ("unrecorded", "no structured review provenance on this row (a card older than the column, or one that never went through the review queue); this is not evidence that it was unreviewed — read the prompt"),
         };
         let mut review = json!({"status": status, "by": row.reviewed_by, "at": row.reviewed_at, "note": note});
+        if state == ReviewState::Unrecorded {
+            // Which of the two it is, by the row's date.
+            let old = match self.storage_handle().await {
+                Some(storage) => storage.asked_before_reviews_were_recorded(&row.choice_id).await.unwrap_or_else(|e| {
+                    tracing::warn!(?e, "a card's age could not be read");
+                    None
+                }),
+                None => None,
+            };
+            match old {
+                Some(true) => review["note"] = json!("this card is older than bot-hq's record of reviewers' reads, so whether it was read is not known; read the prompt"),
+                Some(false) => review["note"] = json!("this card was parked without going through the review queue, so no reviewer was asked to read it as queued; read the prompt and the session's chat"),
+                None => {}
+            }
+        }
         // Feedback #256: this command as an earlier gate, and that gate's read.
         if state == ReviewState::Unrecorded {
             if let Some(storage) = self.storage_handle().await {

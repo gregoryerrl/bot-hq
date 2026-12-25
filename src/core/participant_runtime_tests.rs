@@ -517,6 +517,12 @@ async fn driver_choice_read_explains_review_state_body_pin_and_decision() {
         Some(&["Approve".into(), "Reject".into()]), None, Some("gh issue comment 2 --body y")).await.unwrap();
     let read = driver_rpc(&f.state, serde_json::json!({"action":"choice","choice_id":"old"})).await.unwrap();
     assert_eq!(read["result"]["explained"]["review"]["status"], "unrecorded");
+    // Which of the two it is comes from the row's date (feedback #256).
+    let note = |read: &serde_json::Value| read["result"]["explained"]["review"]["note"].as_str().unwrap().to_string();
+    assert!(note(&read).contains("without going through the review queue"), "{}", note(&read));
+    sqlx::query("UPDATE session_tray SET asked_at = '2026-01-01T00:00:00.000Z' WHERE choice_id = 'old'").execute(s.pool()).await.unwrap();
+    let read = driver_rpc(&f.state, serde_json::json!({"action":"choice","choice_id":"old"})).await.unwrap();
+    assert!(note(&read).contains("older than bot-hq's record"), "{}", note(&read));
     f.end().await;
 }
 

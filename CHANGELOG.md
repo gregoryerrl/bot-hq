@@ -23,6 +23,8 @@ and in `docs/rebuild-archive/`.
 
 **Refusals that say what to do.** A call that lacks a field names the fields that did arrive. `app_control` says in one line which field an action needs. A refused rewrite of a document says that its text was not kept and how to hand it over from a file.
 
+**A card without a recorded read says which kind it is:** older than the record of reviewers' reads, or parked without a reviewer being asked.
+
 **A Driver reads a worker's halt whole.** What a worker says when it stops, often its report, reached the Driver cut at 200 bytes, so the Driver read the session's history for the rest. The Driver's read after a wake now has the words whole when they fit in it, and says how to read the rest when they do not. A halt's words can be read for 7 days after it was released. A Driver can also ask for a session's state without its roster. Day and Records show the start of a halt, as before.
 
 **An account's email address stays out of what a Driver reads.** A notice that names the account a session bills is written in that session's chat, and a Driver that read the chat read the address too. The addresses of the accounts bot-hq has started agents on are masked in everything a Driver reads through bot-hq's control tool. The account's folder still says which account it is. The window shows the addresses as before.
