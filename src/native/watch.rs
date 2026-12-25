@@ -5121,11 +5121,13 @@ mod tests {
         let w = World::new().await;
         w.list.shows(vec![alive(SESSIONS[0], "idle", CHECKOUT)]);
         let (watcher, told) = telling(&w, AT_ONCE);
-        let short = w.follow_ups.clone().holding_for(Duration::from_millis(60));
-        short.hold_turn_end(1, 1).await.unwrap();
+        w.follow_ups.hold_turn_end(1, 1).await.unwrap();
         watcher.tick().await.unwrap();
         assert_eq!((w.follow_ups.held_runs(), told.lock().unwrap().clone()), (vec![1], vec![]));
-        tokio::time::sleep(Duration::from_millis(90)).await;
+        // Run out by the test's own hand, not by a clock that a busy machine can outrun: released,
+        // and the same turn end, still untold, held anew for no time at all.
+        w.follow_ups.release_hold(1);
+        w.follow_ups.clone().holding_for(Duration::ZERO).hold_turn_end(1, 1).await.unwrap();
         watcher.tick().await.unwrap();
         watcher.tick().await.unwrap();
         assert_eq!((w.follow_ups.held_runs(), told.lock().unwrap().clone()), (vec![], vec![1]), "its running out was not said, or said twice");
