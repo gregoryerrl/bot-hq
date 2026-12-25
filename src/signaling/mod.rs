@@ -37,7 +37,7 @@ pub use bridge::TurnEnd;
 pub(crate) use bridge::restart_worker::QuietWait;
 #[cfg(test)]
 pub(crate) use bridge::ApprovalContext;
-pub(crate) use bridge::{commands_run, gate_surface, gh_api_read, is_gh_api_read, is_outward, GateSurface, GhApiGet, RunCommand};
+pub(crate) use bridge::{commands_run, gate_surface, gh_api_read, is_gh_api_read, is_outward, GateSurface, GhApiGet, RunCommand, Word};
 mod jsonrpc;
 pub use jsonrpc::PROMPT_GATE_METHOD;
 pub(crate) use jsonrpc::requests_temporary_halt;

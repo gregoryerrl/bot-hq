@@ -31,20 +31,32 @@
 /// `<<<`, …), kept as its own word so a caller can tell `> file` from an
 /// argument.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Word {
-    text: String,
-    dynamic: bool,
+pub(crate) struct Word {
+    pub text: String,
+    pub dynamic: bool,
     op: bool,
     /// Some expansion sat OUTSIDE double quotes, so the shell may word-split
     /// or glob the result (`$x` can become `-X POST`). False for a word whose
     /// every expansion was inside `"…"`, which stays one argument.
-    unquoted_dynamic: bool,
+    pub unquoted_dynamic: bool,
     /// Unquoted glob/brace syntax can expand into extra option words. Keep
     /// this separate from value substitutions for read/publish classification.
-    unquoted_pattern: bool,
+    pub unquoted_pattern: bool,
     /// The literal text before the first expansion (`repos/o/r/pulls/` for
     /// `"repos/o/r/pulls/$n"`); the whole text when the word is not dynamic.
     literal_prefix: String,
+}
+
+impl Word {
+    /// The shell passes it exactly as written.
+    pub(crate) fn is_literal(&self) -> bool {
+        !self.dynamic && !self.unquoted_pattern
+    }
+
+    /// The shell can make more than one argument of it, or none.
+    pub(crate) fn may_split(&self) -> bool {
+        self.unquoted_dynamic || self.unquoted_pattern
+    }
 }
 
 /// One simple command's words, the heredoc BODIES it declared (in order), and
@@ -495,6 +507,12 @@ struct Cmd {
     /// The segment's words before this command's own (assignments like
     /// `PGHOST=…`, wrappers) — where a data-read entry's host may sit.
     prefix: Vec<String>,
+    /// See [`RunCommand::words`].
+    words: Vec<Word>,
+    /// See [`RunCommand::behind`].
+    behind: Vec<String>,
+    /// See [`RunCommand::chain`].
+    chain: usize,
 }
 
 /// Every simple command `command` runs, as `(tool, args)`, looking through:
@@ -506,10 +524,25 @@ struct Cmd {
 /// `ssh host '…'` strings; and a shell's stdin script — its own heredoc or
 /// herestring, or a literal `cat <<EOF` / `echo` / `printf` piped into it.
 fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
+    chained_commands(command, depth, &mut 0)
+}
+
+/// [`simple_commands`], numbering the `&&` chains from `last` on.
+fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
+    fn next(last: &mut usize) -> usize {
+        *last += 1;
+        *last
+    }
     let segs = segments(command);
     let mut out = Vec::new();
+    let mut chain = next(last);
     for (idx, seg) in segs.iter().enumerate() {
         let words = &seg.words;
+        // A part of a pipe can run in a shell of its own.
+        let own_chain = chain;
+        if seg.end != SegmentEnd::And || seg.piped_from_prev {
+            chain = next(last);
+        }
         if words.is_empty() {
             continue;
         }
@@ -517,7 +550,7 @@ fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
         if depth < MAX_NESTING {
             for w in words.iter().filter(|w| w.dynamic) {
                 for inner in substitution_bodies(&w.text) {
-                    out.extend(simple_commands(&inner, depth + 1));
+                    out.extend(chained_commands(&inner, depth + 1, last));
                 }
             }
         }
@@ -550,7 +583,7 @@ fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
                 match tool.as_str() {
                     t if SHELLS.contains(&t) => {
                         match shell_script(&args, seg, idx, &segs) {
-                            ShellScript::Text(script) => out.extend(simple_commands(&script, depth + 1)),
+                            ShellScript::Text(script) => out.extend(chained_commands(&script, depth + 1, last)),
                             ShellScript::Opaque => opaque = true,
                             ShellScript::None => {}
                         }
@@ -560,7 +593,7 @@ fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
                             opaque = true;
                         } else {
                             let s = args.iter().filter(|w| !w.op).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                            out.extend(simple_commands(&s, depth + 1));
+                            out.extend(chained_commands(&s, depth + 1, last));
                         }
                     }
                     "ssh" => {
@@ -570,14 +603,23 @@ fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
                             opaque = true;
                         } else if !rest.is_empty() {
                             let s = rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                            out.extend(simple_commands(&s, depth + 1));
+                            out.extend(chained_commands(&s, depth + 1, last));
                         }
                     }
                     _ => {}
                 }
             }
-            let prefix = words[..k].iter().filter(|w| !w.op).map(|w| w.text.clone()).collect();
-            out.push(Cmd { tool, program: words[k].text.clone(), args, opaque, prefix });
+            let texts = |words: &[Word]| -> Vec<String> { words.iter().filter(|w| !w.op).map(|w| w.text.clone()).collect() };
+            out.push(Cmd {
+                tool,
+                program: words[k].text.clone(),
+                args,
+                opaque,
+                prefix: texts(&words[..k]),
+                words: own_words(&words[k + 1..]),
+                behind: texts(&words[primary.min(k)..k]),
+                chain: own_chain,
+            });
         }
     }
     out
@@ -1690,30 +1732,45 @@ pub(crate) struct RunCommand {
     /// when the shell computes one of them (a value, a glob, a brace, `~`).
     pub written_args: Option<Vec<String>>,
     pub prefix: Vec<String>,
+    /// Every word behind the program to the end of its simple command,
+    /// redirections left out. `args` ends at the next word that names a shell
+    /// or an outward tool, so `cd x/gh` has no `args`.
+    pub words: Vec<Word>,
+    /// The words from the simple command's own program up to this one, empty
+    /// when this IS that program: `xargs -n1` before the `gh` it starts, and
+    /// `grep` before a `gh` that is only text.
+    pub behind: Vec<String>,
+    /// Commands of one number are joined by `&&` alone, in one shell: each of
+    /// them runs only when all before it succeeded.
+    pub chain: usize,
+    /// A `gh api` call that is a recognised GET.
+    pub is_api_get: bool,
+}
+
+/// `words` without the redirections and their targets.
+fn own_words(words: &[Word]) -> Vec<Word> {
+    let mut out: Vec<Word> = Vec::new();
+    let mut i = 0;
+    while let Some(w) = words.get(i) {
+        i += 1;
+        if !w.op {
+            out.push(w.clone());
+            continue;
+        }
+        // `2>` is the word `2` and the operator; `>&1` has no target.
+        if out.last().is_some_and(|last| last.text.len() == 1 && last.text.as_bytes()[0].is_ascii_digit()) {
+            out.pop();
+        }
+        if !w.text.contains('&') || w.text.ends_with('&') {
+            i += 1;
+        }
+    }
+    out
 }
 
 /// [`RunCommand::written_args`] of a command's words.
 fn written_args(args: &[Word]) -> Option<Vec<String>> {
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while let Some(w) = args.get(i) {
-        i += 1;
-        if w.op {
-            // `2>` is the word `2` and the operator; `>&1` has no target.
-            if out.last().is_some_and(|last| last.len() == 1 && last.as_bytes()[0].is_ascii_digit()) {
-                out.pop();
-            }
-            if !w.text.contains('&') || w.text.ends_with('&') {
-                i += 1;
-            }
-            continue;
-        }
-        if w.dynamic || w.unquoted_pattern {
-            return None;
-        }
-        out.push(w.text.clone());
-    }
-    Some(out)
+    own_words(args).into_iter().map(|w| w.is_literal().then_some(w.text)).collect()
 }
 
 /// Every command `command` runs — through quotes, wrappers, `sh -c` and
@@ -1724,6 +1781,10 @@ pub(crate) fn commands_run(command: &str) -> Vec<RunCommand> {
     simple_commands(command, 0)
         .into_iter()
         .map(|c| RunCommand {
+            is_api_get: is_gh_api_get(&c),
+            words: c.words,
+            behind: c.behind,
+            chain: c.chain,
             tool: c.tool,
             program: c.program,
             written_args: written_args(&c.args),
