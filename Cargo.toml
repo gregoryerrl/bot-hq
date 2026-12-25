@@ -90,6 +90,15 @@ tokio = { version = "1", features = ["full", "test-util"] }
 # every derive macro in the tree depends on it.
 proc-macro2 = "1"
 
+# Two dependencies the tests lean on hard, optimised in dev and test builds too:
+# SQLite under every storage test, and the hash of whole executables in the
+# restart tests. The release profile below does not read this.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
