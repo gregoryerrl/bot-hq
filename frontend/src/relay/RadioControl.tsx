@@ -50,7 +50,8 @@ export function DocBody({ doc, sessionId }: { doc: SessionDocumentView; sessionI
 
 /** The tuned Driver's log: its `driver-log` document, as it stands, opened
  *  at its newest end — Drivers write newest last, and a log runs to megabytes.
- *  Only the opening is placed: a later refresh leaves the user's scroll be. */
+ *  Only the opening is placed: a later refresh leaves the user's scroll be.
+ *  How old it is stands over the pane, in view at either end. */
 export function RadioLog({ station }: { station: Station }) {
   const docs = useDocs(station.sessionId);
   const log = docs.data?.find((d) => d.slug === DRIVER_LOG_SLUG);
@@ -64,23 +65,30 @@ export function RadioLog({ station }: { station: Station }) {
     el.scrollTop = el.scrollHeight;
   }, [hasLog, station.sessionId]);
   return (
-    <div className="rl-rscroll" ref={pane} data-testid="radio-log">
-      {docs.isError && (
-        <p role="alert" className="rl-alert">
-          Could not read this Driver's documents.
+    <>
+      {log && (
+        <p className="rl-logage">
+          Last written <When at={log.updated_at} age />
         </p>
       )}
-      {docs.isPending && <p className="rl-empty">Reading its documents…</p>}
-      {docs.isSuccess &&
-        (log ? (
-          <DocBody doc={log} sessionId={station.sessionId} />
-        ) : (
-          <p className="rl-empty">
-            This Driver keeps no <code>{DRIVER_LOG_SLUG}</code> document.{" "}
-            <Link to={sessionPath(station.sessionId)}>Open the session</Link>
+      <div className="rl-rscroll" ref={pane} data-testid="radio-log">
+        {docs.isError && (
+          <p role="alert" className="rl-alert">
+            Could not read this Driver's documents.
           </p>
-        ))}
-    </div>
+        )}
+        {docs.isPending && <p className="rl-empty">Reading its documents…</p>}
+        {docs.isSuccess &&
+          (log ? (
+            <DocBody doc={log} sessionId={station.sessionId} />
+          ) : (
+            <p className="rl-empty">
+              This Driver keeps no <code>{DRIVER_LOG_SLUG}</code> document.{" "}
+              <Link to={sessionPath(station.sessionId)}>Open the session</Link>
+            </p>
+          ))}
+      </div>
+    </>
   );
 }
 
@@ -145,6 +153,7 @@ function SessionsUnder({ place, own, above }: { place: Pick<Station, "items">; o
   const sessions = place.items.flatMap((i) => i.members).filter((m) => m.kind === "session");
   // Standing counts work items, and several sessions can share one.
   const items = place.items.filter((i) => i.members.some((m) => m.kind === "session")).length;
+  const tasks = place.items.flatMap((i) => i.members).filter((m) => m.kind === "task").length;
   return (
     <section aria-label="Sessions here" ref={list}>
       {gates.isError && (
@@ -157,6 +166,12 @@ function SessionsUnder({ place, own, above }: { place: Pick<Station, "items">; o
         Sessions here · {sessions.length}
         {items < sessions.length && ` in ${items} work item${items === 1 ? "" : "s"}`}
       </h3>
+      {tasks > 0 && (
+        <p className="rl-note">
+          {tasks === 1 ? "1 planner task stands here too, not counted: it is controlled on its" : `${tasks} planner tasks stand here too, not counted: each is controlled on its`}{" "}
+          own page.
+        </p>
+      )}
       {sessions.length === 0 && <p className="rl-empty">No session stands here.</p>}
       {sessions.map((s, i) => (
         <Fragment key={s.id}>

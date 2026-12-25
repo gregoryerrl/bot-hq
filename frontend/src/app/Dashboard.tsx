@@ -684,7 +684,7 @@ export function Dashboard({
           <p className="mt-1 font-code-sm text-code-sm text-muted">
             {filter.trim()
               ? `${filteredSessions.length} of ${sessions.length} match`
-              : `${sessions.length} active`}
+              : `${sessions.length} open`}
           </p>
         </div>
         <Button variant="primary" onClick={() => setCreating(true)}>
@@ -1091,7 +1091,7 @@ export function Dashboard({
                         >
                           <option value="">
                             {row.roleId === null
-                              ? "Default (the role's)"
+                              ? "The role's"
                               : `Default (${defaultEffortFor(row.roleId)})`}
                           </option>
                           {EFFORT_LEVELS.map((v) => (

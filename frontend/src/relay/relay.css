@@ -258,7 +258,6 @@
   text-align: left;
   font-size: 16px;
   line-height: 1.28;
-  min-height: 41px;
   font-weight: 660;
   letter-spacing: -0.28px;
   margin: 11px 0 4px;
@@ -360,6 +359,8 @@
 .relay .rl-unaimed .rl-opt:enabled,
 .relay .rl-soft.rl-unaimed:enabled { background: none; box-shadow: none; border: 1px dashed var(--mute); color: var(--mute); }
 .relay .rl-unaimed .rl-solid:enabled { padding: 8px 12px; }
+.relay .rl-unaimed .rl-ctx a,
+.relay .rl-unaimed .rl-ctx button:enabled { color: var(--mute); border-radius: 4px; outline: 1px dashed var(--mute); outline-offset: 3px; }
 .relay .rl-missed { position: fixed; z-index: 6; transform: translate(-50%, calc(-100% - 12px)); padding: 4px 9px; border-radius: 5px; white-space: nowrap; pointer-events: none; font-size: 12px; font-weight: 600; color: var(--inverse); background: var(--halt); }
 .relay .rl-qcard.rl-stops { border-left: 3px solid var(--bad); }
 .relay .rl-qhd { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -401,6 +402,8 @@
 .relay .rl-qcard kbd { font: 11px var(--mono); padding: 0 5px; border-radius: 4px; border: 1px solid currentColor; opacity: 0.7; }
 /* The keys act on the one card that holds the focus: only it shows them. */
 .relay .rl-qcard:not(:focus) kbd { visibility: hidden; }
+/* At an option's end, where its place says nothing while it is empty. */
+.relay .rl-opt kbd { order: 1; flex: none; margin-left: auto; }
 .relay .rl-input {
   width: 100%;
   min-width: 0;
@@ -487,6 +490,10 @@
 .relay .rl-rscroll > .rl-soft { margin: 14px 19px; }
 .relay .rl-airchat { padding: 4px 18px 8px; }
 .relay .rl-earlier { margin: 8px 0; font-size: 12px; color: var(--dim); }
+.relay .rl-earlier button { padding: 0; font: inherit; color: var(--info); background: none; border: 0; cursor: pointer; }
+.relay .rl-earlier button:hover:enabled { text-decoration: underline; }
+.relay .rl-earlier button:disabled { color: var(--dim); cursor: default; }
+.relay .rl-logage { flex: none; margin: 0; padding: 8px 18px; font-size: 12px; color: var(--dim); border-bottom: 1px solid var(--line); }
 .relay .rl-earlier a,
 .relay .rl-outbox a,
 .relay .rl-alert a { color: var(--info); }
@@ -761,7 +768,9 @@
 .relay .rl-sessmsg { padding: 22px 26px; }
 .relay .rl-sesshead { padding: 10px 22px; border-bottom: 1px solid var(--line); display: grid; gap: 7px; }
 .relay .rl-sesstitle { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; }
-.relay .rl-sesstitle h2 { font-size: 20px; letter-spacing: -0.7px; margin: 0; font-weight: 700; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
+/* A long title wraps beside the tools while there is room for it there: under
+   it they took a line more. */
+.relay .rl-sesstitle h2 { flex: 1 1 320px; max-width: max-content; font-size: 20px; line-height: 1.2; letter-spacing: -0.7px; margin: 0; font-weight: 700; color: var(--ink); min-width: 0; overflow-wrap: anywhere; }
 .relay .rl-sesstools { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .relay .rl-sesstools .rl-solid,
 .relay .rl-sesstools .rl-soft { padding: 3px 9px; font-size: 12px; box-shadow: none; }

@@ -56,6 +56,25 @@ describe("Dialog", () => {
     expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
   });
 
+  it("gives the focus back without scrolling the page to it", () => {
+    const dialog = (open: boolean) => (
+      <>
+        <button type="button">trigger</button>
+        <Dialog open={open} onClose={() => {}} title="Asked">
+          <button type="button">inside</button>
+        </Dialog>
+      </>
+    );
+    const { rerender } = render(dialog(false));
+    const trigger = screen.getByRole("button", { name: "trigger" });
+    trigger.focus();
+    rerender(dialog(true));
+    const focus = vi.spyOn(trigger, "focus");
+    rerender(dialog(false));
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(trigger).toHaveFocus();
+  });
+
   it("renders nothing while closed", () => {
     render(
       <Dialog open={false} onClose={() => {}} title="Hidden">

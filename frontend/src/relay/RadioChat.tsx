@@ -1,4 +1,6 @@
-import { Fragment, useCallback, useLayoutEffect, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { invoke } from "@tauri-apps/api/core";
+import { Fragment, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { useResized } from "../hooks/useResized";
@@ -17,6 +19,8 @@ import { When } from "./When";
  *  newest lines of the Driver itself, however many tool rows stand between. */
 export const CHAT_WORDS = 100;
 export const CHAT_LINES = 200;
+/** The most either read gives, for the user who asks for the earlier ones. */
+export const CHAT_MOST = 1000;
 
 /** How near its end the chat counts as at its end (the classic ChatPane's). */
 const AT_END_PX = 80;
@@ -31,8 +35,12 @@ const AT_END_PX = 80;
 export function RadioChat({ station }: { station: Station }) {
   const sessionId = station.sessionId;
   const { labels } = useParticipantLabels(sessionId);
-  const words = useTauriQuery<UserWordsView[]>("get_session_user_words", { sessionId, limit: CHAT_WORDS });
-  const lines = useTauriQuery<DriverLinesView>("get_driver_lines", { sessionId, limit: CHAT_LINES });
+  const client = useQueryClient();
+  // The earlier lines too, once the user asked for them.
+  const [most, setMost] = useState(false);
+  const wordsLimit = most ? CHAT_MOST : CHAT_WORDS;
+  const words = useTauriQuery<UserWordsView[]>("get_session_user_words", { sessionId, limit: wordsLimit });
+  const lines = useTauriQuery<DriverLinesView>("get_driver_lines", { sessionId, limit: most ? CHAT_MOST : CHAT_LINES });
   const { refetch: rereadWords } = words;
   const { refetch: rereadLines } = lines;
   const refetch = useCallback(() => Promise.all([rereadWords(), rereadLines()]), [rereadWords, rereadLines]);
@@ -46,7 +54,7 @@ export function RadioChat({ station }: { station: Station }) {
     ["the user's words", words],
     ["the Driver's lines", lines],
   ]);
-  const chat = words.data && lines.data && reads.state === "ready" ? chatRows(words.data, CHAT_WORDS, lines.data, station.slugs) : null;
+  const chat = words.data && lines.data && reads.state === "ready" ? chatRows(words.data, wordsLimit, lines.data, station.slugs) : null;
   // The halt that stands is one of the rows; a ring that stopped by itself said
   // nothing. One that is released keeps its words, from the Driver's own call.
   const halt = station.halt && !station.halt.at_rest ? station.halt : null;
@@ -69,7 +77,49 @@ export function RadioChat({ station }: { station: Station }) {
     const el = pane.current;
     if (el) atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < AT_END_PX;
   };
+  // Both longer reads are there before either is drawn, and the line the user
+  // reads stays where it stands while the earlier ones come in above it.
+  const [asking, setAsking] = useState<"reading" | "failed" | null>(null);
+  const kept = useRef<{ row: Element; top: number } | null>(null);
+  const showEarlier = async () => {
+    setAsking("reading");
+    const args = { sessionId, limit: CHAT_MOST };
+    try {
+      await Promise.all(
+        ["get_session_user_words", "get_driver_lines"].map((command) =>
+          client.fetchQuery({ queryKey: [command, args], queryFn: () => invoke(command, args), retry: false }),
+        ),
+      );
+    } catch {
+      setAsking("failed");
+      return;
+    }
+    const top = pane.current?.getBoundingClientRect().top ?? 0;
+    const row = [...(pane.current?.querySelectorAll(".rl-msg") ?? [])].find((r) => r.getBoundingClientRect().bottom > top);
+    kept.current = row ? { row, top: row.getBoundingClientRect().top } : null;
+    atEnd.current = false;
+    setAsking(null);
+    setMost(true);
+  };
+  useLayoutEffect(() => {
+    if (pane.current && kept.current) pane.current.scrollTop += kept.current.row.getBoundingClientRect().top - kept.current.top;
+    kept.current = null;
+  }, [most]);
   const sessionPath = relaySessionPath(sessionId);
+  /** The way to lines that are not here: read in place, as far as it goes. */
+  const earlier = (what: string) =>
+    most ? (
+      <p className="rl-earlier">
+        {what} are in <Link to={sessionPath}>the whole session</Link>.
+      </p>
+    ) : (
+      <p className="rl-earlier" role={asking === "failed" ? "alert" : undefined}>
+        {asking === "failed" && "They could not be read. "}
+        <button type="button" disabled={asking === "reading"} onClick={() => void showEarlier()}>
+          {asking === "reading" ? "Reading them…" : `Show ${what.charAt(0).toLowerCase()}${what.slice(1)}`}
+        </button>
+      </p>
+    );
   const effect =
     station.state === "paused"
       ? "This Driver is paused: a message releases the Pause."
@@ -82,11 +132,7 @@ export function RadioChat({ station }: { station: Station }) {
   return (
     <>
       <div className="rl-rscroll rl-airchat" aria-label="Chat with this Driver" ref={pane} onScroll={onScroll}>
-        {chat?.cut && (
-          <p className="rl-earlier">
-            Earlier lines are in <Link to={sessionPath}>the whole session</Link>.
-          </p>
-        )}
+        {chat?.cut && earlier("Earlier lines")}
         {reads.state === "loading" && <p className="rl-empty">Reading the chat…</p>}
         {reads.state === "failed" && (
           <p className="rl-alert" role="alert">
@@ -96,11 +142,7 @@ export function RadioChat({ station }: { station: Station }) {
         {chat && !chat.cut && rows.length === 0 && <p className="rl-empty">Nothing said between you and this Driver yet.</p>}
         {rows.map((r) => (
           <Fragment key={r.id}>
-            {r === chat?.gap && (
-              <p className="rl-earlier">
-                The Driver's lines before this are in <Link to={sessionPath}>the whole session</Link>.
-              </p>
-            )}
+            {r === chat?.gap && earlier("The Driver's lines before this")}
             <div className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
               <small>
                 <b>{r.slug === null ? "You" : r.halt ? by(r.slug) : authorLabel(r.slug, labels)}</b>

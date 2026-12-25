@@ -65,6 +65,9 @@ let words: unknown[];
 /** The Driver's own lines, as the backend picks them, and whether older ones were left out. */
 let messages: unknown[];
 let older: boolean;
+/** Those older ones, which only the longest read gives. */
+let earlier: unknown[];
+let earlierFail: boolean;
 let controllersFail = false;
 let noProject = false;
 let cardless = false;
@@ -140,6 +143,8 @@ beforeEach(() => {
   words = [];
   messages = [];
   older = false;
+  earlier = [];
+  earlierFail = false;
   controllersFail = false;
   noProject = false;
   cardless = false;
@@ -213,7 +218,9 @@ beforeEach(() => {
       case "get_session_user_words":
         return words;
       case "get_driver_lines":
-        return { rows: messages, more: older };
+        if (a["limit"] !== 1000) return { rows: messages, more: older };
+        if (earlierFail) throw { kind: "DbError", message: "unreadable" };
+        return { rows: [...earlier, ...messages], more: false };
       case "native_projects":
         return tasks.length > 0 ? [{ project: "alpha" }] : [];
       case "native_tasks":
@@ -445,16 +452,16 @@ describe("the Driver radio", () => {
     older = true;
     renderRelay();
     const chat = within(await radio().findByLabelText("Chat with this Driver"));
-    expect(await chat.findByText(/^Earlier lines are in/)).toBeInTheDocument();
+    expect(await chat.findByRole("button", { name: "Show earlier lines" })).toBeInTheDocument();
     expect(chat.queryByText(/^Nothing said/)).toBeNull();
     // The user's words from before the Driver's window stand above it, and
     // where that starts is said there.
     words = [{ message_id: 5, created_at: "2026-12-21T07:47:00Z", text: "Yes, delete it." }];
     messages = [msg(900, "driver", "text", "Installed.")];
     act(() => fire("session:resync", {}));
-    const gap = await chat.findByText(/^The Driver's lines before this are in/);
-    expect(chat.queryByText(/^Earlier lines are in/)).toBeNull();
-    const text = gap.parentElement!.textContent!;
+    const gap = await chat.findByRole("button", { name: "Show the Driver's lines before this" });
+    expect(chat.queryByRole("button", { name: "Show earlier lines" })).toBeNull();
+    const text = gap.closest(".rl-airchat")!.textContent!;
     const at = ["Yes, delete it.", "lines before this", "Installed."].map((t) => text.indexOf(t));
     expect(at).toEqual([...at].sort((a, b) => a - b));
     expect(at[0]).toBeGreaterThan(-1);
@@ -462,6 +469,42 @@ describe("the Driver radio", () => {
     [words, messages, older] = [[], [], false];
     act(() => fire("session:resync", {}));
     expect(await chat.findByText("Nothing said between you and this Driver yet.")).toBeInTheDocument();
+  });
+
+  it("reads earlier lines in place, and leaves the line the user reads where it stands", async () => {
+    older = true;
+    messages = [msg(900, "driver", "text", "Installed."), msg(901, "driver", "text", "Checked.")];
+    earlier = [msg(8, "driver", "text", "The plan."), msg(9, "driver", "text", "The build.")];
+    earlierFail = true;
+    renderRelay();
+    const pane = await radio().findByLabelText("Chat with this Driver");
+    const chat = within(pane);
+    // Each line 100 high, one under the other.
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const top = this === pane ? 0 : [...pane.querySelectorAll(".rl-msg")].indexOf(this) * 100 - pane.scrollTop;
+      return { top, bottom: top + 100, height: 100 } as DOMRect;
+    });
+    try {
+      const show = await chat.findByRole("button", { name: "Show earlier lines" });
+      pane.scrollTop = 40;
+      fireEvent.click(show);
+      // One that fails takes nothing of the chat, and can be asked again.
+      expect(await chat.findByRole("alert")).toHaveTextContent("They could not be read. Show earlier lines");
+      expect(chat.getByText("Installed.")).toBeInTheDocument();
+      earlierFail = false;
+      fireEvent.click(chat.getByRole("button", { name: "Show earlier lines" }));
+      expect(await chat.findByText("The plan.")).toBeInTheDocument();
+      const said = [...pane.querySelectorAll(".rl-bubble")].map((b) => b.textContent);
+      expect(said).toEqual(["The plan.", "The build.", "Installed.", "Checked."]);
+      expect(pane.scrollTop).toBe(240);
+      expect(chat.queryByText(/arlier lines/)).toBeNull();
+    } finally {
+      box.mockRestore();
+    }
+    // What even the longest read leaves out is the whole session's.
+    words = Array.from({ length: 1000 }, (_, i) => ({ message_id: i + 10, created_at: "2026-12-21T07:47:00Z", text: "yes" }));
+    act(() => fire("session:resync", {}));
+    expect(await chat.findByText(/^Earlier lines are in/)).toHaveTextContent("Earlier lines are in the whole session.");
   });
 
   it("lets go of a halt when its refusal comes", async () => {
@@ -1460,6 +1503,10 @@ describe("the radio's Log and Control", () => {
     expect(within(log).getByRole("heading", { name: "Day 2" })).toBeInTheDocument();
     expect(within(log).getAllByRole("listitem")[0]).toHaveTextContent(/^02:10 started slice 2$/);
     expect(radio().queryByText("not the log")).not.toBeInTheDocument();
+    // How old it is stands outside of what scrolls.
+    const age = radio().getByText(/^Last written/);
+    expect(age).toHaveTextContent(/^Last written .*ago$/);
+    expect(age.closest(".rl-rscroll")).toBeNull();
   });
 
   it("draws only the newest part of a very long log, with the way to all of it", async () => {
@@ -1536,11 +1583,13 @@ describe("the radio's Log and Control", () => {
   it("says in how many work items its sessions stand and what Close does, and colours only what is worked", async () => {
     created = [session("s-new", "review the parser #7", "reading")];
     projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
+    tasks = [{ id: 30, number: 3, title: "sort the shelf", status: "running", hold: false, archived_at: null, run: { sight: "working", asking: null, last_line: "sorting" } }];
     renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });
     fireEvent.click(radio().getByRole("tab", { name: "Control" }));
     const under = within(await radio().findByRole("region", { name: "Sessions here" }));
     expect(await under.findByRole("heading", { name: "Sessions here · 2 in 1 work item" })).toBeInTheDocument();
+    expect(await under.findByText("1 planner task stands here too, not counted: it is controlled on its own page.")).toBeInTheDocument();
     expect(radio().getByText(/^Close… asks first\. It stops the runtime and archives the session;/)).toBeInTheDocument();
     const reason = (title: RegExp) => under.getByRole("button", { name: title }).querySelector("span");
     expect(reason(/review the parser/)).toHaveClass("rl-live", "rl-clamp2");

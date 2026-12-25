@@ -45,6 +45,12 @@ and in `docs/rebuild-archive/`.
 
 **A planner task says what ends the run of a session that is gone.** The page said that "Back to an idea" comes back once the session is over, which a gone session never is. It names the button now: "Remove its session…" ends the run. What that button asks first is said of the session at hand: the worktree of a gone session stays, that of any other goes with it, and a Codex run keeps its branch. For a Codex run the page no longer says "not yet" under what it ran on: bot-hq does not record that. In both interfaces.
 
+**Relay: earlier lines are read in the Chat.** Where a Driver's Chat began, a link led to the whole session for the rest. "Show earlier lines" reads them in place now, up to 1,000 of your words and 1,000 of the Driver's, and the line you were at stays where it is.
+
+**Relay: more that was unclear or moved.** Closing a dialog no longer scrolls the page behind it, in both interfaces. On a card that waits for the mouse, Discard and "Open the session" are drawn as waiting too. The keys 1 to 9 stand at the end of an option, so there is no gap before the words of a card that does not have the focus. A station's Log says over it when it was last written. Its Control says how many planner tasks are not in its count of sessions. The bottom line names the session whose card left the queue. The Desk's last line counts what the filter shows, out of all. A long session title wraps beside the buttons where there is room, and a tile's short title leaves no empty line.
+
+**Sessions says how many are open.** It said "active", also of sessions at rest. In the New session dialog the effort field no longer cuts "The role's" short. In both interfaces.
+
 **Relay: a Driver's Chat keeps what was said while it works.** The Chat read the session's newest 200 rows, and every tool call is a row: after half an hour of a Driver's work your words and its answers were gone, and the pane said "Nothing said between you and this Driver yet." It reads the Driver's own last 200 lines now, its halts among them, however many tool calls stand between. Your own words are never left out because the Driver's lines start later; where they do, one line says so. The sentence stands only where really nothing was said.
 
 **Relay: a station's line is the Driver's own.** It showed the session's last message, so your answer to a card stood there as if the Driver had said it. It shows the Driver's last words now, a halt's reason included, and when it said them.

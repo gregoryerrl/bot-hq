@@ -51,8 +51,9 @@ export function useFocusTrap<T extends HTMLElement>(active = true) {
     container.addEventListener("keydown", onKey);
     return () => {
       container.removeEventListener("keydown", onKey);
-      // Restore focus to the trigger so keyboard users land where they were.
-      prevFocused?.focus?.();
+      // Restore focus to the trigger so keyboard users land where they were,
+      // with what they were looking at where it was.
+      prevFocused?.focus?.({ preventScroll: true });
     };
   }, [active]);
 

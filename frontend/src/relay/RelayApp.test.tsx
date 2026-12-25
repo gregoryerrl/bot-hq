@@ -142,6 +142,16 @@ describe("the frame", () => {
     expect(screen.queryByText(/answered/)).toBeNull();
   });
 
+  it("names whose card left, when the window had it", async () => {
+    pending = [{ ...tray("s-one", "choice"), choice_id: "c-9" }];
+    renderRelay();
+    await screen.findByRole("heading", { name: "1 card to answer" });
+    pending = [];
+    await act(() => queryClient.invalidateQueries({ queryKey: ["list_pending_tray"] }));
+    act(() => handlers.get("session:choice_resolved")!({ choice_id: "c-9", picked: "" }));
+    expect(await screen.findByText("a card left the queue · fix the parser")).toBeInTheDocument();
+  });
+
   it("calms the motion on request", async () => {
     renderRelay();
     const toggle = await screen.findByRole("button", { name: "Calm motion" });

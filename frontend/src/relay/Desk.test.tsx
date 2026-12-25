@@ -240,6 +240,15 @@ describe("the Desk", () => {
     expect(screen.getByText("2 sessions + 1 Driver · 1 task started or held")).toBeInTheDocument();
   });
 
+  it("counts under a filter what the filter shows, out of all", async () => {
+    cards = [];
+    renderDesk();
+    fireEvent.click(await screen.findByRole("button", { name: "alpha" }));
+    expect(screen.getByText("Under this filter: 2 of 2 sessions · 1 of 1 task started or held")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
+    expect(screen.getByText("Under this filter: 0 of 2 sessions · 0 of 1 task started or held")).toBeInTheDocument();
+  });
+
   const driver = (over = {}) => ({ session_id: "s-drv", held: false, cannot_be_woken: null, ...over });
 
   it("leaves a halted session with no card to the Driver that directs it, out of the count", async () => {

@@ -18,6 +18,8 @@ const same = (a: DeskFilter, b: DeskFilter) =>
 
 const ALL: DeskFilter = { kind: "all" };
 
+const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
 /** The Desk's filter, for as long as bot-hq runs: the user leaves the Desk for
  *  a card or a session and comes back to what they were looking through. */
 export const useDeskFilter = create<{ kept: DeskFilter; keep: (f: DeskFilter) => void }>((set) => ({
@@ -79,8 +81,9 @@ export function Desk() {
     ];
   });
   const owed = filter.kind === "yours" ? ofDrivers : [];
-  const tasks = desk.items.flatMap((i) => i.members).filter((m) => m.kind === "task").length;
-  const sessions = desk.items.flatMap((i) => i.members).length - tasks;
+  const count = (of: WorkItem[], kind: "session" | "task") => of.flatMap((i) => i.members).filter((m) => m.kind === kind).length;
+  const tasks = count(desk.items, "task");
+  const sessions = count(desk.items, "session");
   return (
     <div className="rl-desk">
       <Vista waiting={desk.waiting} reads={desk.reads}>
@@ -163,8 +166,9 @@ export function Desk() {
           )}
           <div className="rl-deskbase">
             <span>
-              {sessions} session{sessions === 1 ? "" : "s"} + {desk.controllers.length} Driver
-              {desk.controllers.length === 1 ? "" : "s"} · {tasks} task{tasks === 1 ? "" : "s"} started or held
+              {filter.kind === "all"
+                ? `${plural(sessions, "session")} + ${plural(desk.controllers.length, "Driver")} · ${plural(tasks, "task")} started or held`
+                : `Under this filter: ${count(items, "session")} of ${plural(sessions, "session")} · ${count(items, "task")} of ${plural(tasks, "task")} started or held`}
             </span>
           </div>
         </>

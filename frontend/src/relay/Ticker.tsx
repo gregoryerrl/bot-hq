@@ -1,7 +1,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useRef } from "react";
 import { useTauriQuery } from "../hooks/useInvoke";
-import type { AgentMessage, SessionInfo } from "../lib/bindings";
+import type { AgentMessage, SessionInfo, SessionTrayView } from "../lib/bindings";
 import { clockTime } from "../lib/time";
 import { MESSAGES, messageFeed, TICKER_EVENTS, useTicker } from "./tickerFeed";
 
@@ -40,7 +40,12 @@ export function Ticker() {
   // the moment the list refreshes after `session:closed`.
   const titles = useRef(new Map<string, string>());
   for (const s of sessions ?? []) titles.current.set(s.id, s.title);
-  const title = last?.sessionId ? (titles.current.get(last.sessionId) ?? last.sessionId) : last?.project;
+  // The same for whose card it was: one that left is in no list any more.
+  const { data: tray } = useTauriQuery<SessionTrayView[]>("list_pending_tray", {});
+  const askers = useRef(new Map<string, string>());
+  for (const c of tray ?? []) askers.current.set(c.choice_id, c.session_id);
+  const sessionId = last?.sessionId ?? (last?.card ? askers.current.get(last.card) : undefined);
+  const title = sessionId ? (titles.current.get(sessionId) ?? sessionId) : last?.project;
   return (
     <div className="rl-ticker" aria-label="Latest event">
       {last ? (

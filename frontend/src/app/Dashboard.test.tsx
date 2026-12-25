@@ -761,7 +761,7 @@ describe("New session dialog — role-default effort", () => {
     await waitFor(() => expect(roleSelect(1)).toHaveValue(""));
 
     // No role picked yet → no level is claimed.
-    expect(defaultOption(1)).toBe("Default (the role's)");
+    expect(defaultOption(1)).toBe("The role's");
 
     fireEvent.change(roleSelect(1), { target: { value: "2" } });
     expect(defaultOption(1)).toBe("Default (max)");
