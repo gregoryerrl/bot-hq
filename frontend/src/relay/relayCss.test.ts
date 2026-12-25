@@ -39,6 +39,17 @@ describe("relay.css", () => {
     expect(bare).toEqual([]);
   });
 
+  it("lays out no list or heading of a document drawn in place", () => {
+    // Where a document is drawn, a rule for a bare element is for the rows
+    // around it: a child's rule, or one that leaves the document out.
+    const reaching = rules
+      .filter((r) => !r.prelude.startsWith("@"))
+      .flatMap((r) => selectorsOf(r.prelude))
+      .filter((s) => /\.rl-(foryou|agents|day|stationdocs|doc)\b/.test(s))
+      .filter((s) => /[^>+~\s]\s+(ul|ol|li|h[1-6]|p|b|code|pre|table)\b/.test(s) && !s.includes(":not(:where(.rl-md *))"));
+    expect(reaching).toEqual([]);
+  });
+
   it("spells colour values only as the palette's custom properties", () => {
     const palette = rules[0];
     expect(palette.prelude).toBe(".relay");

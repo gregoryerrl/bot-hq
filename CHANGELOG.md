@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a document for you can be read whole where it opens.** At a station and on Day, a list in a document was drawn as columns side by side, which ran out of view and took Done with them. Lists, headings and code now stand as they do on the document's own page.
+
 **Relay: a card at a station waits for the mouse when anything above it changes.** An approval that arrived above an open question moved the question's answers under a mouse that had not moved, and the next click could give another answer. The card takes no click now until the mouse has moved, as it already did when it opened.
 
 **Relay: a card says why it did not take a click.** A click made before the mouse had moved did nothing, without a word. "Move the mouse first" now stands at the pointer.
