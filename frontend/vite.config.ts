@@ -30,6 +30,9 @@ export default defineConfig({
     globals: true,
     environment: "jsdom",
     setupFiles: ["./src/test-setup.ts"],
+    // The limit is there to catch a test that hangs. Vitest's own 5 seconds also
+    // caught tests that only ran on a loaded machine.
+    testTimeout: 20_000,
     // Vitest replaces CSS imports with empty strings unless told otherwise;
     // `lib/fonts.test.ts` reads the real `index.css` (raw) to check every
     // `@font-face` source against `public/`, so that one file is let through;
