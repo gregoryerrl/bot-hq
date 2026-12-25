@@ -789,6 +789,57 @@ describe("the Driver radio", () => {
     renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });
     fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
+  // A short card's pane has nothing to scroll, so whatever comes or goes above
+  // the card moves its answers under a mouse that has not.
+  it("takes no answer by a still mouse once something above the open card has come or gone", async () => {
+    const question = tray("s-1", "choice", "Which slice next?");
+    const approval = tray("s-drv", "approval", "Push the branch?");
+    pending = [question];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
+    fireEvent.click(await radio().findByRole("button", { name: /Which slice next\?/ }), { detail: 1 });
+    const card = () => within(radio().getByRole("region", { name: /^Question from/ }));
+    let y = 100;
+    const move = () => {
+      fireEvent.mouseMove(window, { clientX: 300, clientY: (y += 50) });
+      fireEvent.mouseMove(window, { clientX: 300, clientY: (y += 50) });
+    };
+    const refused = () => {
+      fireEvent.click(card().getByRole("button", { name: /Yes/ }), { detail: 1, clientX: 300, clientY: y });
+      expect(calls("send_user_response")).toHaveLength(0);
+      // It says why, and stops saying so once the mouse has moved.
+      expect(card().getByText("Move the mouse first")).toHaveStyle({ left: "300px", top: `${y}px` });
+      move();
+      expect(card().queryByText("Move the mouse first")).toBeNull();
+    };
+    move();
+    // An approval stands above a question.
+    pending = [question, approval];
+    act(() => fire("session:pending_choice", { session_id: "s-drv" }));
+    await radio().findByRole("tab", { name: "Cards 2" });
+    refused();
+    pending = [question];
+    act(() => fire("session:pending_choice", { session_id: "s-drv" }));
+    await radio().findByRole("tab", { name: "Cards 1" });
+    refused();
+    // The stations' read gives no answer, and says so above the panes.
+    controllersFail = true;
+    act(() => fire("session:created", { session_id: "s-1" }));
+    await radio().findByText(/shown as they last stood/, undefined, { timeout: 4000 });
+    refused();
+    controllersFail = false;
+    act(() => fire("session:created", { session_id: "s-1" }));
+    await waitFor(() => expect(radio().queryByText(/shown as they last stood/)).toBeNull());
+    refused();
+    // What comes below the card moves nothing: the click is taken.
+    pending = [question, { ...tray("s-drv", "choice", "And after that?"), asked_at: "2026-12-21T11:00:00Z" }];
+    act(() => fire("session:pending_choice", { session_id: "s-drv" }));
+    await radio().findByRole("tab", { name: "Cards 2" });
+    fireEvent.click(card().getByRole("button", { name: /Yes/ }), { detail: 1 });
+    await waitFor(() => expect(calls("send_user_response")).toHaveLength(1));
+  });
+
     fireEvent.click(await radio().findByRole("button", { name: /Which slice next\?/ }), { detail: 1 });
     const card = within(radio().getByRole("region", { name: /^Question from/ }));
     fireEvent.click(card.getByRole("button", { name: /Yes/ }), { detail: 2 });

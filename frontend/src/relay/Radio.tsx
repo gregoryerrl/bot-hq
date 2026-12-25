@@ -131,6 +131,11 @@ export function Radio() {
     setSpread(false);
   };
   const folded = pane === "cards" && !!cardId && !!place && tuned === place.sessionId && !spread;
+  const failed =
+    state.state === "failed"
+      ? `No answer from ${state.what.join(", ")}: the stations are ${stood.current ? "shown as they last stood" : "not shown"}.`
+      : null;
+  const driverless = state.state === "ready" && list.length === 0;
   useEffect(() => {
     if (wanted === null || state.state !== "ready") return;
     if (typeof wanted === "number") {
@@ -189,13 +194,12 @@ export function Radio() {
           )}
         </h2>
         {state.state === "loading" && !stood.current && <p className="rl-empty">Tuning in…</p>}
-        {state.state === "failed" && (
+        {failed && (
           <p className="rl-alert" role="alert">
-            No answer from {state.what.join(", ")}: the stations are{" "}
-            {stood.current ? "shown as they last stood" : "not shown"}.
+            {failed}
           </p>
         )}
-        {state.state === "ready" && list.length === 0 && <p className="rl-empty">No Driver session open.</p>}
+        {driverless && <p className="rl-empty">No Driver session open.</p>}
         {!folded && list.map((s, i) => (
           <section
             key={s.sessionId}
@@ -284,6 +288,8 @@ export function Radio() {
               tune(place.sessionId, "cards", id);
             },
             picked,
+            // Each of these adds or takes height above the panes.
+            above: [failed, driverless, folded ? 0 : places.length, gone].join(" "),
           }}
           docs={docs}
           doc={{ id: docId, onOpen: (id) => tune(place.sessionId, "docs", null, id) }}
@@ -325,6 +331,8 @@ interface OpenCard {
   onOpen: (choiceId: string | null) => void;
   /** The card the user picked and whose focus is still owed. */
   picked: MutableRefObject<string | null>;
+  /** What the radio draws above its panes, which moves a card when it changes. */
+  above: string;
 }
 
 function Tuned({
@@ -673,7 +681,8 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
   // A card that opens is shown from its row on, at the top of the pane, not
   // where the last one was scrolled to. After that a row that comes or goes
   // above it must not move the card's buttons under the pointer (WebKit does
-  // not anchor a scroll by itself).
+  // not anchor a scroll by itself). A pane with nothing to scroll cannot make
+  // up for it, so the card also waits for the mouse (`beside`).
   const stood = useRef<{ id: string; top: number } | null>(null);
   useLayoutEffect(() => {
     const row = pane.current?.querySelector<HTMLElement>('.rl-rcard[aria-expanded="true"]');
@@ -689,7 +698,7 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
     <div className="rl-rscroll" ref={pane}>
       {open.id && !opened && <CardAfter ref={after} outcome={outcome} />}
       {rows.length === 0 && !open.id && <p className="rl-empty">No open cards.</p>}
-      {rows.map((c) => (
+      {rows.map((c, i) => (
         <Fragment key={c.choice_id}>
           <CardRow
             card={c}
@@ -702,6 +711,7 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
               sessionTitle={open.titleOf(c.session_id)}
               onAnswered={(id, how) => setSettled((s) => ({ ...s, [id]: how }))}
               onViewFile={(path) => setViewFile({ sessionId: c.session_id, path })}
+              beside={[open.above, ...rows.slice(0, i).map((r) => r.choice_id)].join(" ")}
             />
           )}
         </Fragment>

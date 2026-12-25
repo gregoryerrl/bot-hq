@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a card at a station waits for the mouse when anything above it changes.** An approval that arrived above an open question moved the question's answers under a mouse that had not moved, and the next click could give another answer. The card takes no click now until the mouse has moved, as it already did when it opened.
+
 **Relay: a card says why it did not take a click.** A click made before the mouse had moved did nothing, without a word. "Move the mouse first" now stands at the pointer.
 
 **Relay: the message box stands still when a turn ends.** Its field and button moved, and the button changed its width. What the button does now is said in one place, of one height. A Driver without a project goes by its own name in the radio instead of "No project", which stood right above "No Driver".
