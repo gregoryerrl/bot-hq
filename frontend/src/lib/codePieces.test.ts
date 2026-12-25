@@ -64,4 +64,28 @@ describe("holds", () => {
         .join(""),
     ).toBe(want),
   );
+
+  // What is held cannot wrap at all, nor where two such parts touch: a long one
+  // would leave its box.
+  it.each([
+    ["-", 3],
+    ["|", 3],
+    ["/", 3],
+    ["!", 3],
+    ["?", 3],
+    ["}", 3],
+    ["|-----", 3],
+    ["-a", 8],
+    ["--a", 12],
+  ])("holds little of a long run of %s", (of, most) => {
+    const run = of.repeat(200);
+    for (const text of [run, `${run}a`, `a${run} b`]) {
+      let [longest, here] = [0, 0];
+      for (const p of codePieces(text).flatMap((piece) => holds(piece.text))) {
+        here = p.hold ? here + p.text.length : 0;
+        longest = Math.max(longest, here);
+      }
+      expect(longest).toBe(most);
+    }
+  });
 });

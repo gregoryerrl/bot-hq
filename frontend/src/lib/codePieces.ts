@@ -28,8 +28,11 @@ function withJoints(run: string): string {
  *  of ASCII characters). */
 const MARK = String.raw`[-!?|}/](?=\S)|["#%)*+.>\\\]~](?=[(<[{])`;
 const BREAKS_BY_ITSELF = new RegExp(MARK);
-/** Each run of such marks, with the character after it. */
-const HOLD = new RegExp(String.raw`(?:${MARK})+\S`, "gu");
+/** The last two of a run of such marks, with the character after them: enough
+ *  for `--repo` and `!=`. A rule of dashes held whole would leave its line. */
+const HOLD = new RegExp(String.raw`(?:${MARK}){1,2}(?!${MARK})\S`, "gu");
+/** Held parts that touch (`-a-b-c`) are one to a browser: no more than this many. */
+const MOST_TOUCHING = 4;
 
 export interface CodePiece {
   text: string;
@@ -65,7 +68,11 @@ export function codePieces(text: string): CodePiece[] {
 export function holds(text: string): { at: number; text: string; hold: boolean }[] {
   const out: { at: number; text: string; hold: boolean }[] = [];
   let from = 0;
+  let touching = 0;
   for (const m of text.matchAll(HOLD)) {
+    touching = m.index === from ? touching + 1 : 1;
+    // Left as it is, the next one touches none: the line may break here.
+    if (touching > MOST_TOUCHING) continue;
     if (m.index > from) out.push({ at: from, text: text.slice(from, m.index), hold: false });
     out.push({ at: m.index, text: m[0], hold: true });
     from = m.index + m[0].length;
