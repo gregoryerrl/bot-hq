@@ -436,7 +436,8 @@
 .relay .rl-opt:hover:enabled { background: var(--selected); border-color: var(--accent-line); }
 .relay .rl-claim { font-size: 12.5px; color: var(--driver); margin: 0; }
 .relay .rl-stale { display: grid; gap: 10px; padding: 12px; border-radius: 9px; background: var(--bad-dim); }
-.relay .rl-ctx { display: flex; justify-content: space-between; gap: 12px; font-size: 12.5px; margin: 0; }
+/* Its padding is the room of the outline its links have while they wait. */
+.relay .rl-ctx { display: flex; justify-content: space-between; gap: 12px; padding: 0 4px; font-size: 12.5px; margin: 0; }
 .relay .rl-ctx a { color: var(--info); }
 .relay .rl-ctx button { margin-left: auto; padding: 0; font: inherit; color: var(--mute); background: none; border: 0; cursor: pointer; }
 .relay .rl-ctx button:hover { color: var(--ink); text-decoration: underline; }
@@ -733,7 +734,7 @@
 .relay .rl-foryou .rl-atitle, .relay .rl-foryou .rl-preview { overflow-wrap: anywhere; }
 .relay .rl-foryou .rl-preview:empty { display: none; }
 .relay .rl-foryou small { color: var(--dim); }
-.relay .rl-foryou .rl-soft { flex: none; padding: 4px 12px; font-size: 12.5px; }
+.relay .rl-foryou .rl-soft { flex: none; align-self: center; padding: 4px 12px; font-size: 12.5px; }
 .relay .rl-span { display: flex; gap: 6px; flex-wrap: wrap; }
 .relay .rl-span button { font: 600 12.5px var(--mono); padding: 5px 10px; border-radius: 7px; background: var(--surf2); color: var(--mute); border: 1px solid var(--line2); }
 .relay .rl-span button[aria-pressed="true"] { background: var(--selected); color: var(--ink); border-color: var(--accent-line); }

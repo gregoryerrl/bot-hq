@@ -102,6 +102,15 @@ describe("relay.css", () => {
     }
   });
 
+  it("keeps the outline of a card's waiting links inside the card's column, and Done to its own height", () => {
+    const body = (selector: string) => rules.find((r) => selectorsOf(r.prelude).includes(selector))?.body ?? "";
+    const px = (of: string, what: RegExp) => Number(what.exec(of)?.[1]);
+    const outline = body(".relay .rl-unaimed .rl-ctx a");
+    const out = px(outline, /outline: (\d+)px/) + px(outline, /outline-offset: (\d+)px/);
+    expect(px(body(".relay .rl-ctx"), /padding: 0 (\d+)px/)).toBeGreaterThanOrEqual(out);
+    expect(body(".relay .rl-foryou .rl-soft")).toMatch(/align-self: center/);
+  });
+
   it("maps every colour and type utility a classic body can use in rl-skin", () => {
     // Relay draws classic pages, panels and dialogs inside `rl-skin`. A utility
     // added to any of them without a mapping would draw in the classic palette
