@@ -5153,7 +5153,9 @@ worker); no Claude reviewer and no desktop command.
   A branch, a tag or a short id is refused when the two places disagree
   (`review_ambiguous_rev`, both ids named); `HEAD` is the clone's. Refused
   as well: a commit in neither place (`review_unknown_rev`, both named), one
-  no branch reaches or a shallow checkout holds (`review_not_brought_in`).
+  no branch reaches or a shallow checkout holds (`review_not_brought_in`),
+  and a recorded folder that is not the top of its own repository
+  (`review_checkout_unread`).
   A run's commits are the clone's own.
 - **Pinned, then copied.** The target (`range {base, head}`, `run {task,
   run}`: the run's branch against `runs.base_commit` — a Codex run's

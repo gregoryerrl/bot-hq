@@ -445,7 +445,7 @@ const FETCH: Duration = Duration::from_secs(180);
 const CLONE: Duration = Duration::from_secs(900);
 
 /// Whether two existing folders are one.
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,

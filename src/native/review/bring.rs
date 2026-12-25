@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use super::{git_command, path_ok, refuse, Refusal, Target};
 use crate::meeting::external::{run_bounded, Output};
-use crate::native::checkout::Checkouts;
+use crate::native::checkout::{same_dir, Checkouts};
 
 /// Time limits: for a question git answers from the disk, for bringing a commit in.
 const LOOK: Duration = Duration::from_secs(30);
@@ -104,7 +104,14 @@ impl Places<'_> {
         let out = git(user, &["rev-parse", "--is-shallow-repository", "--show-toplevel"].map(OsStr::new), LOOK).await.map_err(|e| unread(format!("{e:#}")))?;
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         match (out.code, said.split_once('\n')) {
-            (Some(0), Some((shallow, top))) => Ok(Some((PathBuf::from(top.trim_end_matches(['\n', '\r'])), shallow.trim() != "false"))),
+            (Some(0), Some((shallow, top))) => {
+                let top = PathBuf::from(top.trim_end_matches(['\n', '\r']));
+                // git answers from a repository around the folder too, which is not the project's.
+                if !same_dir(&top, user) {
+                    return Err(unread(format!("it is not the top of a repository; git finds one at {}", top.display())));
+                }
+                Ok(Some((top, shallow.trim() != "false")))
+            }
             _ => Err(unread(out.reason())),
         }
     }
@@ -393,6 +400,12 @@ mod tests {
         assert_eq!(pair.settle_from(&pair.head, Some(&gone)).await.unwrap(), pair.head);
         assert_eq!(pair.settle_from("HEAD", Some(&gone)).await.unwrap(), pair.head);
         assert_eq!(pair.settle_from("main", Some(&gone)).await.unwrap_err().0, "review_checkout_unread");
+        // A folder inside another repository is not that repository.
+        let inside = pair.dir.path().join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let (code, why) = pair.settle_from("next", Some(&inside)).await.unwrap_err();
+        assert!(code == "review_checkout_unread" && why.contains("not the top"), "{code}: {why}");
+        assert!(!pair.clone_has(&pair.only));
         // A project with no checkout on record is read as the clone alone.
         assert_eq!(pair.settle_from("main", None).await.unwrap(), pair.head);
         assert_eq!(pair.settle_from("next", None).await.unwrap_err().0, "review_unknown_rev");
