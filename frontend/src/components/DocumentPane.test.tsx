@@ -182,18 +182,25 @@ describe("opening on the newest document (openNewest)", () => {
     try {
       const long = { ...doc("apply", "apply", 9), body: "Not ready.\n\n---\n_appended 2026-07-09T00:00:00Z_\n\nReady now." };
       const pane = open([doc("plan", "plan", 3), long], [], { lastSaidAt: "2026-07-20T00:00:00Z" });
-      const scroller = (await screen.findByText("Ready now.")).closest(".overflow-y-auto")!;
+      const readyNow = await screen.findByText("Ready now.");
+      const scroller = readyNow.closest(".overflow-y-auto")!;
       expect(scroller.scrollTop).toBe(700);
       expect(screen.getByText(/^The newest document here was written .+; the session has gone on since\.$/)).toBeInTheDocument();
       // More is appended while it is read: nothing moves by itself.
       scroller.scrollTop = 20;
       const more = { ...long, body: `${long.body}\n\n---\n_appended 2026-07-10T00:00:00Z_\n\nAnd more.` };
       pane.qc.setQueryData(["session_doc_search", { sessionId: "s1" }], [doc("plan", "plan", 3), more]);
-      await screen.findByText("And more.");
+      const appended = await screen.findByText("And more.");
       expect(scroller.scrollTop).toBe(20);
+      // Nor does a browser that keeps its place by the nodes: these are new.
+      expect(appended).not.toBe(readyNow);
       fireEvent.click(screen.getByRole("button", { name: "Newest part" }));
       expect(scroller.scrollTop).toBe(700);
-      // One the user picks opens from its top, and is not called the newest.
+      // A newer document comes: this one is not called the newest any longer.
+      pane.qc.setQueryData(["session_doc_search", { sessionId: "s1" }], [doc("plan", "plan", 3), more, doc("newer", null, 12)]);
+      await waitFor(() => expect(screen.queryByText(/the session has gone on/)).toBeNull());
+      expect(screen.getByText("And more.")).toBeInTheDocument();
+      // One the user picks opens from its top.
       fireEvent.click(screen.getByRole("tab", { name: "P" }));
       expect((await screen.findByText("body of plan")).closest(".overflow-y-auto")!.scrollTop).toBe(0);
       expect(screen.queryByText(/the session has gone on/)).toBeNull();

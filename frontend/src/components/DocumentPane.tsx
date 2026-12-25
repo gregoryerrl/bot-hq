@@ -235,10 +235,7 @@ export const DocumentPane = memo(function DocumentPane({
     if (!openNewest || placed.current || docsFetching) return;
     placed.current = true;
     if (chosen.current) return;
-    // A participant's handoff is its note to itself, and often the newest.
-    const newest = allDocs
-      .filter((d) => !isArchivedVersion(d.slug) && !d.slug.startsWith("handoff-"))
-      .reduce<SessionDocumentView | null>((a, d) => (a && a.updated_at >= d.updated_at ? a : d), null);
+    const newest = newestDoc(allDocs);
     if (!newest) return;
     chosen.current = true;
     setLanded(newest.id);
@@ -247,10 +244,11 @@ export const DocumentPane = memo(function DocumentPane({
   }, [openNewest, docsFetching, allDocs]);
   /** What an article gets under `openNewest`. */
   const newestOf = (doc: SessionDocumentView) => (openNewest ? { land: doc.id === landed } : undefined);
-  // The document it opened on, while it is in view and the session has gone on
-  // since it was written.
+  // The document it opened on, while that is in view and the newest still, and
+  // the session has gone on since it was written.
+  const newest = landed === null ? null : newestDoc(allDocs);
   const left =
-    !showTray && lastSaidAt
+    newest?.id === landed && !showTray && lastSaidAt
       ? (customDoc ? [customDoc] : activeDocs).find(
           (d) => d.id === landed && parseUtcMs(lastSaidAt) - parseUtcMs(d.updated_at) > GONE_ON_MS,
         )
@@ -478,6 +476,14 @@ function isArchivedVersion(slug: string): boolean {
   return /@\d+$/.test(slug);
 }
 
+/** The document written last. A participant's handoff is its note to itself, and
+ *  often the newest: it is passed over. */
+function newestDoc(docs: SessionDocumentView[]): SessionDocumentView | null {
+  return docs
+    .filter((d) => !isArchivedVersion(d.slug) && !d.slug.startsWith("handoff-"))
+    .reduce<SessionDocumentView | null>((a, d) => (a && a.updated_at >= d.updated_at ? a : d), null);
+}
+
 /** Scrolls the pane so that `el` stands at its top. */
 function toTop(el: HTMLElement | null) {
   const pane = el?.closest("[data-doc-scroller]");
@@ -605,7 +611,9 @@ function DocArticle({
       ) : apart ? (
         <>
           <Markdown>{apart.before}</Markdown>
-          <div ref={part}>
+          {/* key: with the nodes of the part before reused for a new one,
+              Chromium's scroll anchoring follows them to the end. */}
+          <div key={apart.at} ref={part}>
             <Markdown>{apart.part}</Markdown>
           </div>
         </>
