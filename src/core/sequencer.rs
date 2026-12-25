@@ -1580,6 +1580,9 @@ struct RingState {
     /// Distinguishes the holder still working from its completed turn while a
     /// handover is being decided. Busy UI state is not the scheduling authority.
     completed_turn: Option<(i64, u64)>,
+    /// The busy mark an answer kept for the live holder set again
+    /// (participant, slug, epoch): that turn's completion clears it.
+    remarked: Option<(i64, String, u64)>,
     /// The Stage toggle's flag (2026-08-15): a user response is staged in
     /// AppState and delivery is owed at the next turn boundary. The boundary
     /// PARKS instead of dealing and emits `StagedDeliveryDue`; the delivery
@@ -1880,6 +1883,15 @@ impl RingState {
             // now, so a release held back for it can be dealt. Replayed AFTER
             // this completion is handled (below), by the caller — see
             // `take_stashed_release`.
+            // Its pump cleared the turn's busy mark before sending this. An
+            // answer kept for the live holder may have been read here after
+            // that clear and marked the ended turn again, with nobody left to
+            // clear it: the session read a turn in flight at rest (#239).
+            if let (Some(activity), Some((_, slug, epoch))) =
+                (&deps.activity, self.remarked.take_if(|(id, _, epoch)| *id == participant_id && *epoch == completed))
+            {
+                activity.clear_busy_for_epoch(&slug, Some(epoch));
+            }
             if self.winding_down == Some(participant_id) {
                 debug!(
                     session = %deps.session_id,
@@ -2608,6 +2620,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                     // never let that stale mark license a second live deal.
                     if let (Some(activity), Some(holder)) = (&deps.activity, &state.holder) {
                         activity.mark_busy_for_epoch(&holder.slug, state.epoch);
+                        state.remarked = Some((holder.id, holder.slug.clone(), state.epoch));
                     }
                     debug!(session = %deps.session_id, epoch = state.epoch,
                         "sequencer: tray answer retained for the live holder's completion");
@@ -12259,6 +12272,46 @@ mod tests {
         assert!(!awaiting.load(std::sync::atomic::Ordering::Acquire), "the session no longer awaits the user");
         drop(tx);
         assert!(exited(task).await);
+    }
+
+    /// #239: a resume (an answer for nobody) kept for the holder's
+    /// completion, then the holder's own halt. Whether the ring reads the
+    /// resume while the turn still runs or only after the turn's pump cleared
+    /// its busy mark, the halted session has no turn in flight — and neither
+    /// has a participant no turn was dealt to since the start.
+    #[tokio::test]
+    async fn a_resume_kept_for_a_holder_that_halts_leaves_no_turn_in_flight() {
+        for read_late in [false, true] {
+            let (mut deps, storage, mut seats, awaiting) = ring_awaiting(&[("a", "active"), ("b", "active")]).await;
+            let a = seats[0].id;
+            let activity = crate::core::ActivityTracker::new("s1", Arc::clone(&awaiting), SignalingBridge::new(), vec!["a".into(), "b".into()]);
+            deps.activity = Some(Arc::clone(&activity));
+            let (tx, rx) = mpsc::channel(8);
+            let task = tokio::spawn(run_sequencer(deps, rx));
+            post(&storage, "user", None, "go").await;
+            send(&tx, user_message()).await;
+            seats[0].expect(1).await;
+            assert!(activity.turn_in_flight());
+            let resume = SequencerCommand::UserMessage { mentions: vec![], restarts_rotation: false, answers_for: vec![] };
+            if !read_late {
+                send(&tx, resume).await;
+                seats[0].quiet().await;
+                assert!(activity.clear_busy_for_epoch("a", Some(1)), "the pump, at the turn's end");
+            } else {
+                assert!(activity.clear_busy_for_epoch("a", Some(1)), "the pump, at the turn's end");
+                send(&tx, resume).await;
+            }
+            storage.declare_session_halt("s1", "a", "READY").await.unwrap();
+            awaiting.store(true, std::sync::atomic::Ordering::Release);
+            send(&tx, halt_by(a)).await;
+            send(&tx, SequencerCommand::TurnComplete { participant_id: a, epoch: 1, ending: SPOKE }).await;
+            seats[0].quiet().await;
+            seats[1].quiet().await;
+            assert!(!activity.turn_in_flight(), "read_late={read_late}: {:?}", activity.busy_turns());
+            assert_eq!(activity.current(), crate::core::SessionActivity::AwaitingUser);
+            drop(tx);
+            assert!(exited(task).await);
+        }
     }
 
     /// Asker A, holder B: A's answer is held while B works, then B halts on

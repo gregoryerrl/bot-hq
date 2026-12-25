@@ -7,7 +7,7 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
-**A session says what it is at.** After an agent took back its own approval card, its session went on reading as waiting for you while it worked.
+**A session says what it is at.** After an agent took back its own approval card, its session went on reading as waiting for you while it worked. And a session that had stopped could go on reading as if a turn were still running, when an answer reached it just as its last turn ended; a restart then waited for a turn that was over.
 
 **A review on call finds the commits it is asked about.** A review of a range or a file was refused, or read an older commit, when the project's native clone stood behind the project's own checkout. bot-hq now looks in both, and brings a commit that only the checkout has into the clone. The checkout is only read and nothing is pushed. A branch or a short id that means different commits in the two is refused with both ids, and a refusal says where bot-hq looked. For every project with the planner on, a review that a controller asks for can therefore read commits that are not on the project's remote.
 

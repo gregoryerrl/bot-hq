@@ -504,6 +504,10 @@ a participant begins and no model call is made, whatever started the turn.
   `started_at`) carries it on the same event and snapshot, and a new turn of a
   participant still marked busy sends the event too. The composer's age and tool
   count start there; without a start it shows neither.
+- *A turn kept past its end.* A turn's pump clears its busy mark before the ring
+  hears of the completion. An answer or a resume kept for the live holder that
+  the ring reads in between marks the turn again (`RingState::remarked`); that
+  turn's completion clears the mark, so a session at rest has no turn in flight.
 - *When the wait is over.* An answer clears the awaiting flag. A gate that goes
   without one — withdrawn, or replaced — clears it when no gate is pending and
   no halt stands (`settle_awaiting`, over the reads `prepare_gate_release`
