@@ -230,6 +230,31 @@ pub(crate) enum ReviewIntent {
     /// standing rule is that a forced approval is reviewed before it is theirs
     /// to answer. Prior coverage of the same text is not a substitute.
     Explicit,
+    /// The card says "approve only after" a reviewer of the session (#162):
+    /// that reviewer reads it first, as under `Explicit`. The pending card
+    /// would have halted the session before it got a turn.
+    Named,
+}
+
+/// What `approve_after` says about the people of the session (#162).
+#[derive(Debug, PartialEq, Eq)]
+enum AfterWhom {
+    /// It names no participant.
+    Nobody,
+    /// It names a reviewer who can read the command first.
+    Reviewer,
+    /// It names a participant who gets no turn while the card waits.
+    Participant(String),
+}
+
+/// Whether `text` names `name` as words of their own, in any case.
+fn names(text: &str, name: &str) -> bool {
+    let (text, name) = (text.to_lowercase(), name.trim().to_lowercase());
+    let part_of_a_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
+    !name.is_empty()
+        && text.match_indices(&name).any(|(at, _)| {
+            !part_of_a_word(text[..at].chars().next_back()) && !part_of_a_word(text[at + name.len()..].chars().next())
+        })
 }
 
 /// What a queued row's channel notice asks the reviewer to read.
@@ -239,9 +264,10 @@ enum QueueSubject<'a> {
     Publish,
     /// A command that runs one of the project's listed data reads (group K).
     Listed(&'a crate::policy::data_reads::DataRead),
-    /// A forced approval that is neither (#127): the command text is the
-    /// whole content, including script text bot-hq cannot parse.
-    Explicit,
+    /// A forced approval that is neither (#127), or one whose card names the
+    /// reviewer first (#162): the command text is the whole content, including
+    /// script text bot-hq cannot parse.
+    Explicit(ReviewIntent),
     /// A `prod_read_configure` card: a local write of the project's
     /// `prod_read:` block, nothing run against a database.
     PolicyWrite,
@@ -535,8 +561,21 @@ impl SignalingBridge {
         // reviewer first, whatever the command's shape — the flag is the
         // agent's own statement that this must not run unapproved, and the
         // user's rule is that such a request reaches them reviewed.
+        let after = self.after_whom(&session_id, &agent, approve_after.as_deref()).await;
+        let asked = match after {
+            _ if req.require_approval => ReviewIntent::Explicit,
+            AfterWhom::Reviewer => ReviewIntent::Named,
+            _ => ReviewIntent::Routine,
+        };
+        let nobodys_turn = |outcome: &ParkOutcome| match (&after, outcome) {
+            (AfterWhom::Participant(name), ParkOutcome::Parked { .. }) => format!(
+                "\n⚠ approve_after names {name}, but while this card waits for the user nobody in the session gets \
+                 a turn, {name} included. If {name} has to act first, withdraw the gate and issue it again after that."
+            ),
+            _ => String::new(),
+        };
         if req.require_approval || listed || req.urgent_reason.is_some() || req.run_window.is_some() {
-            let intent = if req.require_approval { ReviewIntent::Explicit } else { ReviewIntent::Routine };
+            let intent = asked;
             let outcome = self
                 .park_gated_command_as(&session_id, &agent, &command, approve_after.as_deref(), false, None, req.run_window.as_ref(), intent)
                 .await?;
@@ -544,7 +583,7 @@ impl SignalingBridge {
             let urgency = self.record_urgency(&session_id, &agent, &command, &outcome, req.urgent_reason.as_deref(), intent).await;
             let window = self.record_run_window(&outcome, req.run_window.as_ref()).await;
             let reply = self.park_reply(&session_id, &agent, &outcome, park_outcome_text(&outcome, &command));
-            return Ok(reply + &request_extras(&req, bound) + &urgency + &window);
+            return Ok(reply + &request_extras(&req, bound) + &urgency + &window + &nobodys_turn(&outcome));
         }
         // Two-tier resolve (session snapshot → global fallback) — previously
         // this read only the global list, so a gear-tab session override was
@@ -575,14 +614,32 @@ impl SignalingBridge {
                 .map(|run| run.text + &request_extras(&req, requested)),
             Some(GateMode::Gate) => {
                 let outcome = self
-                    .park_gated_command_with(&session_id, &agent, &command, approve_after.as_deref(), None)
+                    .park_gated_command_as(&session_id, &agent, &command, approve_after.as_deref(), false, None, None, asked)
                     .await?;
                 let bound = self.record_run_timeout(&outcome, req.run_timeout_secs).await;
-                let urgency = self.record_urgency(&session_id, &agent, &command, &outcome, req.urgent_reason.as_deref(), ReviewIntent::Routine).await;
+                let urgency = self.record_urgency(&session_id, &agent, &command, &outcome, req.urgent_reason.as_deref(), asked).await;
                 let reply = self.park_reply(&session_id, &agent, &outcome, park_outcome_text(&outcome, &command));
-                Ok(reply + &request_extras(&req, bound) + &urgency)
+                Ok(reply + &request_extras(&req, bound) + &urgency + &nobodys_turn(&outcome))
             }
         }
+    }
+
+    /// Whom `approve_after` names, by slug or by the user's label (#162). A
+    /// reviewer comes before anybody else it names.
+    async fn after_whom(&self, session_id: &str, agent: &str, approve_after: Option<&str>) -> AfterWhom {
+        let Some(text) = approve_after else { return AfterWhom::Nobody };
+        let Some(storage) = self.storage.lock().await.clone() else { return AfterWhom::Nobody };
+        let roster = storage.participants_for_session(session_id).await.unwrap_or_default();
+        let named: Vec<String> = roster
+            .into_iter()
+            .filter(|p| p.enabled && (names(text, &p.slug) || p.label.as_deref().is_some_and(|label| names(text, label))))
+            .map(|p| p.slug)
+            .collect();
+        let reviewers = self.session_reviewers(session_id);
+        if named.iter().any(|slug| slug != agent && reviewers.contains(slug)) {
+            return AfterWhom::Reviewer;
+        }
+        named.into_iter().next().map_or(AfterWhom::Nobody, AfterWhom::Participant)
     }
 
     /// Record the agent's bound on the gate the park produced (0093), so the
@@ -698,7 +755,7 @@ impl SignalingBridge {
                 URGENT_RENOTIFY_MINUTES, URGENT_RENOTIFY_MAX
             )
         }
-        if intent == ReviewIntent::Explicit {
+        if intent != ReviewIntent::Routine {
             self.fire_gate_urgent(&storage, session_id, agent, gate_id, reason, command, true).await;
             return format!(
                 "\nURGENT ({reason}): the user is notified now, even with bot-hq focused, while the \
@@ -976,7 +1033,7 @@ impl SignalingBridge {
         reviewer_read: bool, prod_read_card: Option<&str>, window: Option<&RunWindow>, intent: ReviewIntent,
     ) -> Result<ParkOutcome> {
         self.refuse_without_repo(session_id, command).await?;
-        let explicit = intent == ReviewIntent::Explicit;
+        let explicit = intent != ReviewIntent::Routine;
         let mut upgraded = None;
         // Bound first: the `if let` scrutinee's guard would otherwise live
         // across the awaits below, and the explicit branch locks storage again.
@@ -1046,10 +1103,13 @@ impl SignalingBridge {
             card_extra = format!("\n\n{card}{card_extra}");
         }
         if explicit {
-            card_extra.push_str(
+            card_extra.push_str(if intent == ReviewIntent::Named {
+                "\n\nThe line above names the reviewer, so the reviewer reads this command before it reaches you — \
+                 this card says below whether that read happened."
+            } else {
                 "\n\nThe executor asked for your approval (require_approval); the reviewer reads such a \
-                 request before it reaches you — this card says below whether that read happened.",
-            );
+                 request before it reaches you — this card says below whether that read happened."
+            });
             if window.is_some() {
                 card_extra.push_str(
                     " Review time does not extend the run window: if it closes before your Approve, the \
@@ -1177,7 +1237,7 @@ impl SignalingBridge {
                     _ if park_kind() == Some(super::prod_read_configure::EXEC_KIND) => QueueSubject::PolicyWrite,
                     Some(read) => QueueSubject::Listed(read),
                     None if outward => QueueSubject::Publish,
-                    None => QueueSubject::Explicit,
+                    None => QueueSubject::Explicit(intent),
                 };
                 let (gate_id, existing) = self
                     .queue_outward_park(session_id, agent, command, reviewer_id, subject, &card_extra, true, None)
@@ -2804,16 +2864,21 @@ impl SignalingBridge {
             // an outward publish, so the reviewer's read is the only one it
             // gets — and the command text (a script, often) is the whole
             // content, which bot-hq does not parse.
-            QueueSubject::Explicit => format!(
+            QueueSubject::Explicit(intent) => format!(
                 "🔐 Approval request queued for review (gate {gate_id}) — {agent} asked for the \
-                 user's approval (require_approval) before running:\n{shown}{card_extra}\n\n\
-                 Reviewer: the user's rule is that a forced approval is read by you before it \
-                 reaches their tray. This one matched no listed data read and is not an outward \
+                 user's approval{} before running:\n{shown}{card_extra}\n\n\
+                 Reviewer: {} This one matched no listed data read and is not an outward \
                  publish, so your read is the only one it gets. Read what the command does — \
                  including any script text, which bot-hq cannot parse — what it reads or changes, \
                  under whose credentials, and whether its prerequisites have happened. To stop it, \
                  file a `blocking` finding with gate_id \"{gate_id}\" (say why). To let it park for the \
-                 user, end this turn with one line that says you read it. {NOT_A_READ}"
+                 user, end this turn with one line that says you read it. {NOT_A_READ}",
+                if intent == ReviewIntent::Named { "" } else { " (require_approval)" },
+                if intent == ReviewIntent::Named {
+                    "its card is to say \"approve only after\" you, so you read it before it reaches the user's tray."
+                } else {
+                    "the user's rule is that a forced approval is read by you before it reaches their tray."
+                },
             ),
             QueueSubject::PolicyWrite => format!(
                 "🛠 Local policy write queued for review (gate {gate_id}) — {agent} proposes the project's \
@@ -2852,7 +2917,7 @@ impl SignalingBridge {
                 match subject {
                     QueueSubject::Publish => "outward publish",
                     QueueSubject::Listed(_) => "listed data read",
-                    QueueSubject::Explicit => "forced approval request",
+                    QueueSubject::Explicit(_) => "forced approval request",
                     QueueSubject::PolicyWrite => "local policy write",
                 },
                 stored.len(),
@@ -4260,6 +4325,42 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #162: a card that is to wait for the reviewer goes to the reviewer
+    /// first; one that is to wait for somebody else says that nobody gets a
+    /// turn while it waits.
+    #[tokio::test]
+    async fn approve_after_a_participant_does_what_it_says() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, _path, _body) = outward_fixture(&data, &repo).await;
+        tool_gate::save(data.path(), &[gk("printf", GateMode::Gate)]).unwrap();
+        let mut ring = ring_for(&bridge).await;
+        let ask = |cmd: &str, after: &str| {
+            let req = GateRequest { command: cmd.into(), approve_after: Some(after.into()), ..GateRequest::default() };
+            bridge.action_gate_request("s1".into(), "hands".into(), req)
+        };
+        let reply = ask("printf one", "EYES has read the numbers").await.unwrap();
+        assert!(reply.contains("QUEUED"), "{reply}");
+        let gate = storage.queued_gate_for_command("s1", "printf one").await.unwrap().expect("the reviewer reads it first");
+        assert_eq!(summons_in(&drain(&mut ring)), vec![eyes]);
+        let notice = message_by_id(&storage, body_row_of(&storage, &gate).await).await.content;
+        assert!(notice.contains("its card is to say \"approve only after\" you") && !notice.contains("(require_approval)"), "{notice}");
+        let card = storage.get_tray_entry(&gate).await.unwrap().unwrap().prompt;
+        assert!(card.contains("⚠ Approve only after: EYES has read the numbers"), "{card}");
+        assert!(card.contains("names the reviewer, so the reviewer reads this command before it reaches you"), "{card}");
+        deal(&bridge, &storage, eyes, body_row_of(&storage, &gate).await, 1).await;
+        bridge.reviewer_turn_ended("s1", eyes, 1, super::super::TurnEnd::Completed, false).await;
+        assert_eq!(status_of(&storage, &gate).await, "pending");
+        bridge.resolve_choice(&gate, "Reject".into()).await.unwrap();
+
+        // The asker itself, and nobody at all.
+        let reply = ask("printf two", "hands has pushed the branch").await.unwrap();
+        assert!(reply.contains("approve_after names hands, but while this card waits for the user nobody in the session gets a turn"), "{reply}");
+        let reply = ask("printf three", "the eyesight test and the CI run").await.unwrap();
+        assert!(!reply.contains("QUEUED") && !reply.contains("nobody in the session"), "{reply}");
+        assert_eq!(storage.pending_gate_ids("s1").await.unwrap().len(), 2);
     }
 
     /// #180: a card that waits says that its script is gone, once, with the
