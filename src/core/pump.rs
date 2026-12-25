@@ -3466,6 +3466,23 @@ mod tests {
         }
     }
 
+    /// Wait until the pump has handled every event sent so far. It takes one
+    /// event at a time and handles it whole before the next, so once it has
+    /// TAKEN one more, whatever came before has had its effect, or has shown
+    /// that it has none: a fixed wait can say neither on a busy machine. The
+    /// one more is a prompt's echo, which a pump without an activity record,
+    /// as [`fast_cfg`] makes it, takes and does nothing with.
+    async fn handled(events: &mpsc::Sender<AgentEvent>) {
+        events.send(AgentEvent::PromptEchoed("no page".into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while events.capacity() < events.max_capacity() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the pump did not take the events it was sent");
+    }
+
     /// A pump wired to the ring. `participant_id` is required: the pump only
     /// reports a turn end when it knows which participant ended it.
     ///
@@ -7264,16 +7281,16 @@ mod tests {
         //    and only at the id match (not the position).
         ev_tx.send(tool_use("tu_halt", "mcp__bot-hq-signaling__halt")).await.unwrap();
         ev_tx.send(result("tu_other", false)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        handled(&ev_tx).await;
         assert_eq!(drain_acks(&mut events), 0, "an unrelated result must not fire the interrupt");
         ev_tx.send(result("tu_halt", false)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        handled(&ev_tx).await;
         assert_eq!(drain_acks(&mut events), 1, "the halt's own result fires exactly one HaltAcked");
 
         // 2. An ERROR result for a halt call → nothing (the halt took no effect).
         ev_tx.send(tool_use("tu_halt2", "mcp__bot-hq-signaling__mark_awaiting_user")).await.unwrap();
         ev_tx.send(result("tu_halt2", true)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        handled(&ev_tx).await;
         assert_eq!(drain_acks(&mut events), 0, "a failed halt must not interrupt the declarer");
 
         // 3. A stranded halt call (turn ends without its result) → cleared; the
@@ -7281,13 +7298,13 @@ mod tests {
         ev_tx.send(tool_use("tu_halt3", "halt")).await.unwrap();
         ev_tx.send(complete()).await.unwrap();
         ev_tx.send(result("tu_halt3", false)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        handled(&ev_tx).await;
         assert_eq!(drain_acks(&mut events), 0, "a stranded halt id must be cleared at turn end");
 
         // 4. A plain tool → nothing.
         ev_tx.send(tool_use("tu_read", "Read")).await.unwrap();
         ev_tx.send(result("tu_read", false)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        handled(&ev_tx).await;
         assert_eq!(drain_acks(&mut events), 0, "a plain tool result is not a halt ack");
 
         drop(ev_tx);
@@ -7329,7 +7346,7 @@ mod tests {
         for (id, input, is_error, expected) in cases {
             ev_tx.send(AgentEvent::ToolUse { id: id.into(), name: "mcp__bot-hq-signaling__mark_awaiting_user".into(), input }).await.unwrap();
             ev_tx.send(AgentEvent::ToolResult { tool_use_id: id.into(), content: "ok".into(), is_error }).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            handled(&ev_tx).await;
             assert_eq!(acks(&mut events), expected, "{id}");
         }
         drop(ev_tx);
@@ -7372,7 +7389,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        handled(&ev_tx).await;
         assert!(flag.load(Ordering::Acquire), "atomic ToolUse sets the flag");
 
         ev_tx
@@ -7383,7 +7400,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        handled(&ev_tx).await;
         assert!(
             flag.load(Ordering::Acquire),
             "a non-matching ToolResult must NOT clear the flag"
@@ -7397,7 +7414,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        handled(&ev_tx).await;
         assert!(
             !flag.load(Ordering::Acquire),
             "the id-matching ToolResult clears the flag"
@@ -7490,7 +7507,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        handled(&ev_tx).await;
         let row = storage.get_tray_entry("q-1").await.unwrap().unwrap();
         assert_eq!(row.status, "pending", "the reviewer's completed turn promotes the queued row");
         // The latch opened BEFORE the ring learned the turn was over.
@@ -7602,7 +7619,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        handled(&ev_tx).await;
         assert!(flag.load(Ordering::Acquire));
 
         ev_tx
@@ -7615,7 +7632,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        handled(&ev_tx).await;
         assert!(
             !flag.load(Ordering::Acquire),
             "TurnComplete safety-clears a stranded atomic flag"
