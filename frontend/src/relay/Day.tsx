@@ -3,11 +3,12 @@ import { Link, useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { LastUserActivityView, SessionInfo } from "../lib/bindings";
 import { formatShort } from "../lib/time";
-import { cardRow } from "./cards";
+import { cardRow, type Card } from "./cards";
 import { DocRows } from "./ForYouDocs";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
 import { RELAY_BASE } from "./shellSetting";
-import { useControllers, useDocPages, useNeeds, useOpenDocs } from "./useRelayData";
+import { useDesk, useDocPages, useOpenDocs } from "./useRelayData";
+import { useStations } from "./useStations";
 
 /** The spans Day offers beside "since your last words", in hours. */
 export const DAY_SPANS = [1, 4, 12, 24] as const;
@@ -152,53 +153,69 @@ function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) =>
   );
 }
 
-/** Each open Driver: the cards parked in its own session, each opening in
- *  the Queue, and the way to its Log on the radio. */
+/** Each open Driver, with the cards its station counts (its own and those of
+ *  the sessions it directs), each opening in the Queue, and the way to its Log
+ *  on the radio. Then those that stand under none. */
 function Drivers({ titleOf }: { titleOf: (id: string) => string | undefined }) {
-  const navigate = useNavigate();
-  const { controllers, read } = useControllers();
-  const needs = useNeeds();
-  const failed = [read.isError && "the Driver sessions", ...needs.reads.filter(([, q]) => q.isError).map(([n]) => n)].filter(
-    Boolean,
-  );
-  if (failed.length)
+  const { state, list, rest } = useStations(useDesk());
+  if (state.state === "failed")
     return (
       <p className="rl-alert" role="alert">
-        Could not read {failed.join(", ")}; the Drivers' cards are not shown.
+        Could not read {state.what.join(", ")}; the Drivers' cards are not shown.
       </p>
     );
-  if (read.isPending || needs.reads.some(([, q]) => q.isPending)) return <p className="rl-empty">Reading the Drivers…</p>;
-  if (controllers.length === 0) return <p className="rl-empty">No Driver session open.</p>;
+  if (state.state === "loading") return <p className="rl-empty">Reading the Drivers…</p>;
   return (
-    <ul className="rl-drivers">
-      {controllers.map((c) => {
-        const cards = needs.pending.filter((p) => p.session_id === c.session_id);
-        const title = titleOf(c.session_id) ?? c.session_id;
-        return (
-          <li key={c.session_id} aria-label={`Driver ${title}`}>
-            <b>{title}</b>{" "}
-            <Link to={`${RELAY_BASE}?radio=${encodeURIComponent(c.session_id)}&pane=log`}>Open its Log</Link>
-            {cards.length === 0 ? (
-              <p className="rl-empty">No open cards in its session.</p>
-            ) : (
-              cards.map((card) => {
-                const { what, line } = cardRow(card);
-                return (
-                  <button
-                    key={card.choice_id}
-                    type="button"
-                    className="rl-rcard rl-opens"
-                    onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(card.choice_id)}`)}
-                  >
-                    <small>{what}</small>
-                    {line}
-                  </button>
-                );
-              })
+    <>
+      {list.length === 0 && <p className="rl-empty">No Driver session open.</p>}
+      <ul className="rl-drivers">
+        {list.map((s) => (
+          <li key={s.sessionId} aria-label={`Driver ${s.title}`}>
+            <b>{s.title}</b>{" "}
+            <Link to={`${RELAY_BASE}?radio=${encodeURIComponent(s.sessionId)}&pane=log`}>Open its Log</Link>
+            {s.yours.cards.length === 0 && (
+              <p className="rl-empty">No open cards in its session or in those it directs.</p>
             )}
+            <DriverCards cards={s.yours.cards} own={s.sessionId} titleOf={titleOf} />
           </li>
-        );
-      })}
-    </ul>
+        ))}
+        {rest && rest.yours.cards.length > 0 && (
+          <li aria-label="No Driver">
+            <b>No Driver</b>
+            <DriverCards cards={rest.yours.cards} titleOf={titleOf} />
+          </li>
+        )}
+      </ul>
+    </>
   );
+}
+
+/** Cards as rows into the Queue; one of another session than `own` names it. */
+function DriverCards({
+  cards,
+  own,
+  titleOf,
+}: {
+  cards: Card[];
+  own?: string;
+  titleOf: (id: string) => string | undefined;
+}) {
+  const navigate = useNavigate();
+  return cards.map((card) => {
+    const { what, line } = cardRow(card);
+    return (
+      <button
+        key={card.choice_id}
+        type="button"
+        className="rl-rcard rl-opens"
+        onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(card.choice_id)}`)}
+      >
+        <small>
+          {what}
+          {card.session_id !== own && ` · ${titleOf(card.session_id) ?? card.session_id}`}
+        </small>
+        {line}
+      </button>
+    );
+  });
 }

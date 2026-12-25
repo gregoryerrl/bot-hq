@@ -17,6 +17,7 @@ import {
   useControllers,
   useNativeBoards,
   useNeeds,
+  useOpenDocs,
   useRuntimes,
   useSessionProjects,
 } from "./useRelayData";
@@ -75,6 +76,7 @@ export function Agents() {
   const needs = useNeeds();
   const { controllers, read: controllerRead } = useControllers();
   const native = useNativeBoards();
+  const docs = useOpenDocs();
   useBatchRefresh(sessionRead.refetch);
 
   const drivers = new Set(controllers.map((c) => c.session_id));
@@ -108,6 +110,7 @@ export function Agents() {
     drivers,
     queueOrder(needs.pending).length,
     askingIn(taskMembers(native.boards)),
+    docs.said,
   );
 
   return (

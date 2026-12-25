@@ -235,8 +235,12 @@ describe("work items", () => {
       m({ title: "z", project: null, move: "yours" }),
     ]);
     expect(items.map((i) => i.title)).toEqual(["z", "y", "x"]);
-    expect(filterItems(items, { kind: "yours" }).map((i) => i.title)).toEqual(["z"]);
-    expect(filterItems(items, { kind: "project", project: null })).toHaveLength(3);
-    expect(filterItems(items, { kind: "project", project: "a" })).toHaveLength(0);
+    const none = () => false;
+    expect(filterItems(items, { kind: "yours" }, none).map((i) => i.title)).toEqual(["z"]);
+    expect(filterItems(items, { kind: "project", project: null }, none)).toHaveLength(3);
+    expect(filterItems(items, { kind: "project", project: "a" }, none)).toHaveLength(0);
+    // One with a document for the user is found under their move, and keeps its own.
+    const found = filterItems(items, { kind: "yours" }, (i) => i.title === "x");
+    expect(found.map((i) => [i.title, i.move])).toEqual([["z", "yours"], ["x", "parked"]]);
   });
 });

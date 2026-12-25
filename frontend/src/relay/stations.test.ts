@@ -3,8 +3,8 @@ import type { NeedsYou } from "../lib/attention";
 import type { ActionItemView, AgentMessage, OpenSessionHalt, UserWordsView } from "../lib/bindings";
 import { PASS_NOTICE } from "../lib/chatRows";
 import type { Card } from "./cards";
-import type { WorkItem } from "./model";
-import { chatRows, countsOf, docsOf, noDriver, stationItems, stationLine, stations, stationYours, uncovered, type DriverOf, type Station } from "./stations";
+import type { Member, WorkItem } from "./model";
+import { chatRows, countsOf, docsOf, noDriver, stationItems, stationLine, stations, stationYours, uncovered, waitingAt, type DriverOf, type Station } from "./stations";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessionHalt => ({
@@ -142,6 +142,10 @@ describe("counts and coverage", () => {
     expect(docsOf({ sessionId: "d", items }, docs)).toEqual(docs.slice(0, 2));
     const yours = stationYours({ sessionId: "d", needs: undefined, cards: [], docs, items });
     expect(countsOf(yours, items)).toEqual({ yours: 2, watching: 1, parked: 0 });
+    // The parts, as the headline names them, and what "Yours" adds up to.
+    const all = { ...yours, cards: [card("s1")], members: [...items[0].members, { kind: "task" } as Member], ownHalt: true };
+    expect(waitingAt(all)).toEqual({ cards: 1, halted: 2, asking: 1, docs: 2 });
+    expect(countsOf(all, []).yours).toBe(6);
   });
 
   it("counts the Driver's own halt when it is the user's move, not one at rest or beside its card", () => {

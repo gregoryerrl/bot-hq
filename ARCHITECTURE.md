@@ -912,7 +912,8 @@ in session and task titles; whose move each is comes from the same tray and halt
 reads as the classic bell through one rule every Relay surface shares,
 `frontend/src/lib/standing.ts`: an open card is the user's wherever it is, a
 plain halt in a session a Driver directs is that Driver's move while it can be
-woken, parked and out of the count; a planner task whose session is not running
+woken, parked and out of the count, and the open documents for the user are in
+it wherever a count is said; a planner task whose session is not running
 is parked; a tile also says since when, the last line its Driver wrote and the
 newest document for the user), a Queue (one card at a time, answered with the
 classic answer paths: `resolve_choice` for gates and close cards,
@@ -949,7 +950,7 @@ busy, its Driver's move, dormant when `get_session_runtime` does not list it,
 idle — and the planner's tasks by status with their run), "+ Session" (the hosted
 Dashboard's own new-session dialog), since slice 3 a Day page (the FOR YOU documents,
 `list_action_items`, each opened in place through `read_action_item`, as in the
-radio's Docs pane at the station its session stands under; each Driver's open cards and a link that tunes the radio
+radio's Docs pane at the station its session stands under; the open cards of each station and a link that tunes the radio
 to its Log with `?radio=<session>&pane=log`; after them, read once opened, the
 control-events journal since the user's last recorded words or a fixed span,
 `list_control_events` with `since_at`) and a Records page (each project

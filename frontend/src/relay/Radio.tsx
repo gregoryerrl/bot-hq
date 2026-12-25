@@ -1,7 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { FileViewerDialog } from "../components/FileViewerDialog";
-import { useNow } from "../hooks/useNow";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { wakesLabel } from "../lib/attention";
 import type { OpenSessionHalt, SessionPause } from "../lib/bindings";
@@ -9,10 +8,8 @@ import { cn } from "../lib/cn";
 import { haltAuthor } from "../lib/heldBy";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { pausedByLine } from "../lib/pause";
-import { docPreview } from "../lib/plainLine";
+import { docsCount, docsWords, waitingWords } from "../lib/standing";
 import { formatShort } from "../lib/time";
-import { useActivityStore } from "../stores/activity";
-import { docsWords } from "../lib/standing";
 import { CardRow, focusOf } from "./CardRow";
 import type { Card, Outcome } from "./cards";
 import { CriticalStrip } from "./CriticalStrip";
@@ -27,19 +24,10 @@ import { RadioChat } from "./RadioChat";
 import { RadioControl, RadioLog, UndrivenControl } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
 import { RELAY_BASE } from "./shellSetting";
-import {
-  NO_DRIVER,
-  docsOf,
-  noDriver,
-  stations,
-  wakesLater,
-  type Counts,
-  type DriverOf,
-  type Station,
-  type Undriven,
-} from "./stations";
+import { NO_DRIVER, docsOf, waitingAt, wakesLater, type DriverOf, type Station, type Undriven } from "./stations";
 import { memberPath } from "./Tile";
-import { readState, useCritical, useDesk, useSessionProjects, useStationDocs, type StationDocsRead } from "./useRelayData";
+import { STATION_DOCS_MAX, useCritical, useDesk, type StationDocsRead } from "./useRelayData";
+import { useStations } from "./useStations";
 import { When } from "./When";
 
 type Pane = "chat" | "standing" | "cards" | "docs" | "log" | "watches" | "control";
@@ -72,10 +60,7 @@ const stationName = (s: Station) => (s.project === null ? s.title : projectName(
 export function Radio() {
   const desk = useDesk();
   const critical = useCritical(desk);
-  const docs = useStationDocs();
-  const { projectOf, reads: projectReads } = useSessionProjects(desk.controllers.map((c) => c.session_id));
-  const activity = useActivityStore((s) => s.bySession);
-  const now = useNow(30_000);
+  const { state, stood, list, rest, docs, activity, now } = useStations(desk);
   const [tuned, setTuned] = useState<string | null>(null);
   const [pane, setPane] = useState<Pane>("chat");
   // A station asked for by a link: while it is set, the radio shows that
@@ -84,7 +69,7 @@ export function Radio() {
   // The card open in the Cards pane, by its id: a refetch never puts another
   // in its place, and nothing opens but what the user picked.
   const [cardId, setCardId] = useState<string | null>(null);
-  // The document picked in Standing, open in the Docs pane.
+  // The document a tile's link asked for, open in the Docs pane.
   const [docId, setDocId] = useState<number | null>(null);
   // A card, or a document by its id, asked for by a link, until the station it
   // stands under is known.
@@ -96,29 +81,6 @@ export function Radio() {
   // The card the user picked a moment ago: opened, it takes the focus, once.
   const picked = useRef<string | null>(null);
 
-  // Nothing is drawn from partial reads: a station's counts rest on the
-  // Desk's reads, its name on its project's. A read that starts later (a new
-  // session's project) leaves the stations as they last stood, so what is open
-  // and typed in the tuned one stays.
-  const state = desk.reads.state !== "ready" ? desk.reads : readState(projectReads);
-  const stood = useRef<{ list: Station[]; rest: Undriven | null } | null>(null);
-  if (state.state === "ready") {
-    const list = stations({
-      controllers: desk.controllers,
-      sessions: desk.sessions,
-      projectOf,
-      halts: desk.halts,
-      needs: desk.needs,
-      cards: desk.cards,
-      docs: docs.items ?? [],
-      paused: (id) => activity[id] === "paused",
-      items: desk.items,
-      driverOf: desk.driverOf,
-      now,
-    });
-    stood.current = { list, rest: noDriver(desk.items, list, desk.driverOf, desk.cards, docs.items ?? []) };
-  }
-  const { list, rest } = stood.current ?? { list: [], rest: null };
   const places: (Station | Undriven)[] = rest ? [...list, rest] : list;
   const place = places.find((p) => p.sessionId === tuned) ?? (requested ? undefined : places[0]);
   const tune = (id: string, to: Pane, card: string | null = null, doc: number | null = null) => {
@@ -133,7 +95,7 @@ export function Radio() {
   const folded = pane === "cards" && !!cardId && !!place && tuned === place.sessionId && !spread;
   const failed =
     state.state === "failed"
-      ? `No answer from ${state.what.join(", ")}: the stations are ${stood.current ? "shown as they last stood" : "not shown"}.`
+      ? `No answer from ${state.what.join(", ")}: the stations are ${stood ? "shown as they last stood" : "not shown"}.`
       : null;
   const driverless = state.state === "ready" && list.length === 0;
   useEffect(() => {
@@ -193,7 +155,7 @@ export function Radio() {
             </button>
           )}
         </h2>
-        {state.state === "loading" && !stood.current && <p className="rl-empty">Tuning in…</p>}
+        {state.state === "loading" && !stood &&<p className="rl-empty">Tuning in…</p>}
         {failed && (
           <p className="rl-alert" role="alert">
             {failed}
@@ -238,7 +200,7 @@ export function Radio() {
                 </small>
               </span>
             </button>
-            <CountButtons counts={s.counts} docs={s.yours.docs.length} onPick={(p) => tune(s.sessionId, p)} />
+            <CountButtons place={s} onPick={(p) => tune(s.sessionId, p)} />
           </section>
         ))}
         {!folded && rest && (
@@ -255,7 +217,7 @@ export function Radio() {
                 <small>{rest.line}</small>
               </span>
             </button>
-            <CountButtons counts={rest.counts} docs={rest.yours.docs.length} onPick={(p) => tune(NO_DRIVER, p)} />
+            <CountButtons place={rest} onPick={(p) => tune(NO_DRIVER, p)} />
           </section>
         )}
       </div>
@@ -292,7 +254,7 @@ export function Radio() {
             above: [failed, driverless, folded ? 0 : places.length, gone].join(" "),
           }}
           docs={docs}
-          doc={{ id: docId, onOpen: (id) => tune(place.sessionId, "docs", null, id) }}
+          docId={docId}
           halts={desk.halts}
           driverOf={desk.driverOf}
           now={now}
@@ -304,12 +266,18 @@ export function Radio() {
 
 /** A place's counts, and beside them how many of "Yours" are documents, while
  *  there is one: they are no card and hold nothing up. */
-function CountButtons({ counts, docs, onPick }: { counts: Counts; docs: number; onPick: (pane: Pane) => void }) {
+function CountButtons({ place, onPick }: { place: Station | Undriven; onPick: (pane: Pane) => void }) {
+  const docs = place.yours.docs.length;
   return (
     <div className="rl-counts">
       {MOVES.map((m) => (
-        <button key={m} type="button" onClick={once(() => onPick("standing"))}>
-          {COUNT_LABEL[m]} <b>{counts[m]}</b>
+        <button
+          key={m}
+          type="button"
+          title={m === "yours" ? waitingWords(waitingAt(place.yours)) : undefined}
+          onClick={once(() => onPick("standing"))}
+        >
+          {COUNT_LABEL[m]} <b>{place.counts[m]}</b>
         </button>
       ))}
       {docs > 0 && (
@@ -342,7 +310,7 @@ function Tuned({
   onPane,
   card,
   docs,
-  doc,
+  docId,
   halts,
   driverOf,
   now,
@@ -354,8 +322,8 @@ function Tuned({
   onPane: (p: Pane) => void;
   card: OpenCard;
   docs: StationDocsRead;
-  /** The document picked in Standing, and how one is. */
-  doc: { id: number | null; onOpen: (id: number) => void };
+  /** The document a tile's link asked for. */
+  docId: number | null;
   halts: OpenSessionHalt[];
   driverOf: DriverOf;
   now: number;
@@ -399,8 +367,8 @@ function Tuned({
             halts={halts}
             driverOf={driverOf}
             onCard={card.onOpen}
-            onDoc={doc.onOpen}
-            docsUnread={docs.failed && !docs.items}
+            docs={docs}
+            onDocs={() => onPane("docs")}
             onChat={() => onPane("chat")}
           />
         </div>
@@ -408,8 +376,8 @@ function Tuned({
       {pane === "cards" && <Cards cards={open} open={card} />}
       {pane === "docs" && (
         <div className="rl-rscroll">
-          {/* Afresh for another document picked while the pane is drawn. */}
-          <StationDocs key={doc.id} docs={mine} read={docs} opened={doc.id} above={card.above} />
+          {/* Afresh for another document asked for while the pane is drawn. */}
+          <StationDocs key={docId} docs={mine} read={docs} opened={docId} above={card.above} />
         </div>
       )}
       {station && pane === "chat" && <RadioChat station={station} />}
@@ -466,16 +434,17 @@ function DriverRecord({ station, now }: { station: Station; now: number }) {
   );
 }
 
-/** What the counts stand for: the open cards, the documents for the user, then
- *  the items by move. One of another project than its Driver's says which. */
+/** What the counts stand for: what waits on the user by its parts, the cards
+ *  first and the documents as one row that leads to Docs, then the items by
+ *  move. One of another project than its Driver's says which. */
 function Moves({
   place,
   station,
   halts,
   driverOf,
   onCard,
-  onDoc,
-  docsUnread,
+  docs,
+  onDocs,
   onChat,
 }: {
   place: Station | Undriven;
@@ -483,9 +452,8 @@ function Moves({
   halts: OpenSessionHalt[];
   driverOf: DriverOf;
   onCard: (choiceId: string) => void;
-  onDoc: (id: number) => void;
-  /** The documents gave no answer: "Yours" may be short of some. */
-  docsUnread: boolean;
+  docs: StationDocsRead;
+  onDocs: () => void;
   onChat: () => void;
 }) {
   const navigate = useNavigate();
@@ -504,6 +472,10 @@ function Moves({
   // Without a named project only what its Driver instructed stands under the
   // station; its own cards and halt always do.
   const moves = typeof place.project === "string" || place.items.length > 0 ? MOVES : MOVES.slice(0, 1);
+  const own = place.yours.docs;
+  // Without an answer "Yours" may be short of some, which its words say.
+  const unread = docs.failed && !docs.items;
+  const waits = waitingAt(place.yours, docsCount(docs.items && own.length, unread));
   return (
     <>
       {moves.map((m) => (
@@ -511,7 +483,13 @@ function Moves({
           <h3 className="rl-sect">
             {MOVE_LABEL[m]} · {place.counts[m]}
           </h3>
-          {place.counts[m] === 0 && <p className="rl-empty">Nothing here.</p>}
+          {m === "yours" ? (
+            <p className={unread ? "rl-alert" : "rl-note"} role={unread ? "alert" : undefined}>
+              {waitingWords(waits)}
+            </p>
+          ) : (
+            place.counts[m] === 0 && <p className="rl-empty">Nothing here.</p>
+          )}
           {m === "yours" && station?.yours.ownHalt && (
             // Its reason stands whole above; the chat is where it is answered.
             <button type="button" className="rl-rcard" onClick={onChat}>
@@ -521,19 +499,6 @@ function Moves({
           )}
           {m === "yours" &&
             place.yours.cards.map((c) => <CardRow key={c.choice_id} card={c} onClick={() => onCard(c.choice_id)} />)}
-          {m === "yours" &&
-            place.yours.docs.map((d) => (
-              <button key={d.id} type="button" className="rl-rcard rl-opens" onClick={once(() => onDoc(d.id))}>
-                <small>Document for you</small>
-                {d.slug}
-                <span>{docPreview(d.first_line)}</span>
-              </button>
-            ))}
-          {m === "yours" && docsUnread && (
-            <p className="rl-alert" role="alert">
-              The documents for you could not be read.
-            </p>
-          )}
           {m === "yours" && replied && (
             <p className="rl-note" role="status">
               Sent to “{replied}”.
@@ -589,6 +554,17 @@ function Moves({
                   )}
                 </button>
               ))}
+          {m === "yours" && own.length > 0 && (
+            // One row for them all: each stands in Docs, and listed here they
+            // pushed what is watched and parked out of view.
+            <button type="button" className="rl-rcard" onClick={once(onDocs)}>
+              {docsWords(own.length)}
+              <span>
+                Listed in Docs; the newest is {own[0].slug}.
+                {docs.cut && ` Only the ${STATION_DOCS_MAX} written last are looked through; Day lists every one.`}
+              </span>
+            </button>
+          )}
           {rowsOf(m).map((i) => (
             <button key={i.key} type="button" className="rl-rcard" onClick={() => open(i)}>
               {elsewhere(i.project)}

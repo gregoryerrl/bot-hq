@@ -17,7 +17,7 @@ import type {
   UserWordsView,
 } from "../lib/bindings";
 import { isPassNotice } from "../lib/chatRows";
-import { haltStanding, haltWords, openCards } from "../lib/standing";
+import { haltStanding, haltWords, openCards, waitingCount, type DocsCount, type Waiting } from "../lib/standing";
 import { formatShort, parseUtcMs } from "../lib/time";
 import type { Card } from "./cards";
 import { workItems, type Member, type Move, type WorkItem } from "./model";
@@ -121,10 +121,9 @@ export function docsOf<D extends { session_id: string }>(place: Pick<Station, "s
 
 /** What a station's "Yours" stands for, counted as the headline counts it: its
  *  open cards, the sessions and tasks under it on the user's move that carry
- *  no card (each one, also beside another with a card in the same item), and
- *  the Driver's own halt when that is the user's move and has no card. And
- *  beyond the headline, which names them apart, the open documents for the
- *  user. */
+ *  no card (each one, also beside another with a card in the same item), the
+ *  Driver's own halt when that is the user's move and has no card, and the
+ *  open documents for the user. */
 export interface StationYours {
   cards: Card[];
   docs: ActionItemView[];
@@ -153,13 +152,18 @@ export function stationYours(input: {
   };
 }
 
+/** A station's {@link stationYours} by its parts, to be counted and said as the
+ *  headline is. `docs`: what the read of the documents says of their number. */
+export const waitingAt = (yours: StationYours, docs: DocsCount = yours.docs.length): Waiting => ({
+  cards: yours.cards.length,
+  halted: yours.members.filter((m) => m.kind === "session").length + (yours.ownHalt ? 1 : 0),
+  asking: yours.members.filter((m) => m.kind === "task").length,
+  docs,
+});
+
 /** A station's counts: its {@link stationYours}, and the other items under it. */
 export function countsOf(yours: StationYours, items: WorkItem[]): Counts {
-  const counts: Counts = {
-    yours: yours.cards.length + yours.docs.length + yours.members.length + (yours.ownHalt ? 1 : 0),
-    watching: 0,
-    parked: 0,
-  };
+  const counts: Counts = { yours: waitingCount(waitingAt(yours)), watching: 0, parked: 0 };
   for (const i of items) if (i.move !== "yours") counts[i.move] += 1;
   return counts;
 }

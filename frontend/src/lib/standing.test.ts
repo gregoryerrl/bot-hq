@@ -3,12 +3,14 @@ import { needsYouBySession, type NeedsYou } from "./attention";
 import type { HaltDriver } from "./bindings";
 import {
   cardsWords,
+  docsCount,
   docsWords,
   haltStanding,
   haltWords,
   hostedTile,
   standingWords,
   usersMove,
+  waitingCount,
   waitingOf,
   waitingWords,
 } from "./standing";
@@ -116,16 +118,27 @@ describe("the count of what waits", () => {
       ],
       NOW,
     );
-    const w = waitingOf(bySession, new Set(["d"]), 1, 2);
-    expect(w).toEqual({ cards: 1, halted: 1, asking: 2 });
-    expect(waitingWords(w)).toBe("1 card to answer · 1 halted · 2 tasks ask");
+    const w = waitingOf(bySession, new Set(["d"]), 1, 2, 9);
+    expect(w).toEqual({ cards: 1, halted: 1, asking: 2, docs: 9 });
+    expect(waitingWords(w)).toBe("1 card to answer · 1 halted · 2 tasks ask · 9 documents for you");
+    expect(waitingCount(w)).toBe(13);
   });
 
   it("says each count's own noun, and that nothing waits", () => {
     expect(cardsWords(1)).toBe("1 card to answer");
     expect(cardsWords(3)).toBe("3 cards to answer");
-    expect(waitingWords({ cards: 0, halted: 10, asking: 1 })).toBe("10 halted · 1 task asks");
-    expect(waitingWords({ cards: 0, halted: 0, asking: 0 })).toBe("No session or task waits on you");
+    expect(waitingWords({ cards: 0, halted: 10, asking: 1, docs: 0 })).toBe("10 halted · 1 task asks");
+    expect(waitingWords({ cards: 0, halted: 0, asking: 0, docs: 0 })).toBe("Nothing waits on you");
     expect([docsWords(1), docsWords(9)]).toEqual(["1 document for you", "9 documents for you"]);
+  });
+
+  it("never says that nothing waits while the documents are not read", () => {
+    const none = { cards: 0, halted: 0, asking: 0 };
+    expect(docsCount(undefined, false)).toBe("reading");
+    // The number of an earlier answer is not today's.
+    expect(docsCount(4, true)).toBe("failed");
+    expect(waitingWords({ ...none, docs: "reading" })).toBe("No session or task waits on you · reading the documents for you…");
+    expect(waitingWords({ ...none, cards: 1, docs: "failed" })).toBe("1 card to answer · the documents for you could not be read");
+    expect(waitingCount({ ...none, cards: 1, docs: "failed" })).toBe(1);
   });
 });

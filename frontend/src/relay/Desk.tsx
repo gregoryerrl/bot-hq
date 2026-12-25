@@ -4,12 +4,12 @@ import { cardsWords, docsWords, haltStanding } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 import { cardRow } from "./cards";
 import { CriticalLine } from "./CriticalStrip";
-import { filterItems, type DeskFilter } from "./model";
+import { filterItems, type DeskFilter, type WorkItem } from "./model";
 import { projectTones } from "./pixelArt";
-import { RELAY_BASE, relayCardPath, relayChatPath } from "./shellSetting";
+import { RELAY_BASE, relayCardPath, relayChatPath, relayStationDocPath } from "./shellSetting";
 import { Icon } from "./Pixels";
 import { Tile } from "./Tile";
-import { useCritical, useDesk, useOpenDocs, useStationDocs } from "./useRelayData";
+import { STATION_DOCS_MAX, useCritical, useDesk, useOpenDocs, useStationDocs } from "./useRelayData";
 import { Vista } from "./Vista";
 
 const same = (a: DeskFilter, b: DeskFilter) =>
@@ -36,15 +36,28 @@ export function Desk() {
     [{ kind: "yours" }, "Your move"],
     ...shownProjects.map((p): [DeskFilter, string] => [{ kind: "project", project: p }, p ?? "No project"]),
   ];
-  const items = filterItems(desk.items, filter);
+  const idsOf = (item: WorkItem) => item.members.flatMap((m) => (m.kind === "session" ? [m.id] : []));
+  /** The open documents for the user of these sessions, the newest first. */
+  const docsIn = (ids: string[]) => (forYou.items ?? []).filter((d) => ids.includes(d.session_id));
+  const items = filterItems(desk.items, filter, (i) => docsIn(idsOf(i)).length > 0);
   // A Driver is a station, not a tile: what itself waits on the user is counted
-  // in the headline and named here, by its cards or else its halt.
-  const ofDrivers = desk.controllers.flatMap(({ session_id: id }) => {
-    const title = desk.sessions.find((s) => s.id === id)?.title ?? id;
+  // in the headline and named here, by its cards or else its halt, and then by
+  // its documents.
+  const asked = (id: string, title: string) => {
     const own = desk.cards.filter((c) => c.session_id === id);
     if (own.length > 0) return own.map((c) => ({ key: c.choice_id, title, ...cardRow(c), to: relayCardPath(c.choice_id) }));
     if (haltStanding(desk.needs[id], true) !== "yours") return [];
     return [{ key: id, title, what: "Halted", line: "Your move, in its chat", to: relayChatPath(id) }];
+  };
+  const ofDrivers = desk.controllers.flatMap(({ session_id: id }) => {
+    const title = desk.sessions.find((s) => s.id === id)?.title ?? id;
+    const own = docsIn([id]);
+    return [
+      ...asked(id, title),
+      ...(own.length > 0
+        ? [{ key: `${id} docs`, title, what: docsWords(own.length), line: own[0].slug, to: relayStationDocPath(own[0].id) }]
+        : []),
+    ];
   });
   const owed = filter.kind === "yours" ? ofDrivers : [];
   const tasks = desk.items.flatMap((i) => i.members).filter((m) => m.kind === "task").length;
@@ -97,15 +110,15 @@ export function Desk() {
           {items.length > 0 ? (
             <div className="rl-tiles">
               {items.map((item) => {
-                const ids = item.members.flatMap((m) => (m.kind === "session" ? [m.id] : []));
+                const ids = idsOf(item);
                 return (
                   <Tile
                     key={item.key}
                     item={item}
                     tone={toneOf(item.project)}
                     firstCard={firstCard(ids)}
-                    // Both lists: the newest first.
-                    doc={forYou.items?.find((d) => ids.includes(d.session_id))}
+                    docs={docsIn(ids)}
+                    // The newest first.
                     said={said.find((d) => ids.includes(d.session_id))}
                   />
                 );
@@ -114,6 +127,16 @@ export function Desk() {
           ) : owed.length > 0 ? null : (
             <p className="rl-empty">
               {desk.items.length === 0 ? "No open sessions or running tasks." : "Nothing here under this filter."}
+            </p>
+          )}
+          {filter.kind === "yours" && (!forYou.items || forYou.cut) && (
+            // The headline counts every document; this filter looks for whose.
+            <p className="rl-note">
+              {forYou.cut
+                ? `Only the ${STATION_DOCS_MAX} documents written last are looked through here; Day lists every one.`
+                : forYou.failed
+                  ? "The documents for you could not be read: what has one may be missing here."
+                  : "Reading the documents for you…"}
             </p>
           )}
           <div className="rl-deskbase">

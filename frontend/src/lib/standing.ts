@@ -92,12 +92,23 @@ export function hostedTile(
   return { needs, quiet: standing === "none" && activity === "busy" ? "working" : null };
 }
 
+/** How many documents wait on the user, or that no read of them has answered
+ *  yet or at all: neither is none. */
+export type DocsCount = number | "reading" | "failed";
+
+/** A count of documents as a read gives it: `undefined` before its answer, and
+ *  an earlier answer's is no count of today's once the read failed. */
+export const docsCount = (count: number | undefined, failed: boolean): DocsCount =>
+  failed ? "failed" : (count ?? "reading");
+
 /** What waits on the user, counted by what it takes: cards to answer, sessions
- *  whose halt alone is theirs, planner tasks that ask. */
+ *  whose halt alone is theirs, planner tasks that ask, documents for them. The
+ *  Desk, Agents and a Driver's station all count and say it from here. */
 export interface Waiting {
   cards: number;
   halted: number;
   asking: number;
+  docs: DocsCount;
 }
 
 /** Every open session's part of the count. `cards` is the queue's own number. */
@@ -106,12 +117,17 @@ export function waitingOf(
   drivers: ReadonlySet<string>,
   cards: number,
   asking: number,
+  docs: DocsCount,
 ): Waiting {
   const halted = Object.entries(bySession).filter(
     ([id, n]) => openCards(n) === 0 && haltStanding(n, drivers.has(id)) === "yours",
   ).length;
-  return { cards, halted, asking };
+  return { cards, halted, asking, docs };
 }
+
+/** All of it in one number; documents that are not read are not in it. */
+export const waitingCount = (w: Waiting): number =>
+  w.cards + w.halted + w.asking + (typeof w.docs === "number" ? w.docs : 0);
 
 /** `1 card to answer`: the one way the queue's number is said. */
 export const cardsWords = (n: number): string => `${n} card${n === 1 ? "" : "s"} to answer`;
@@ -119,13 +135,18 @@ export const cardsWords = (n: number): string => `${n} card${n === 1 ? "" : "s"}
 /** `9 documents for you`: the one way the count of open FOR YOU documents is said. */
 export const docsWords = (n: number): string => `${n} document${n === 1 ? "" : "s"} for you`;
 
-/** `1 card to answer · 10 halted · 1 task asks`, or that no session or task
- *  waits. Documents are no part of it: they are counted apart (`docsWords`). */
+/** `1 card to answer · 10 halted · 1 task asks · 9 documents for you`, or that
+ *  nothing waits: said only when the documents are read too. */
 export function waitingWords(w: Waiting): string {
   const parts = [
     ...(w.cards > 0 ? [cardsWords(w.cards)] : []),
     ...(w.halted > 0 ? [`${w.halted} halted`] : []),
     ...(w.asking > 0 ? [w.asking === 1 ? "1 task asks" : `${w.asking} tasks ask`] : []),
   ];
-  return parts.length > 0 ? parts.join(" · ") : "No session or task waits on you";
+  if (typeof w.docs === "number") {
+    if (w.docs > 0) parts.push(docsWords(w.docs));
+    return parts.join(" · ") || "Nothing waits on you";
+  }
+  const unread = w.docs === "failed" ? "the documents for you could not be read" : "reading the documents for you…";
+  return [...(parts.length > 0 ? parts : ["No session or task waits on you"]), unread].join(" · ");
 }

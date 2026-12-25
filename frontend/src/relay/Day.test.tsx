@@ -66,8 +66,22 @@ let itemCalls: Record<string, unknown>[];
 const itemNames: Record<number, string> = { 3: "settled-doc", 9: "deploy-command" };
 let doneIds: number[];
 let doneFails: boolean;
+const question = (session_id: string, choice_id: string, prompt: string) => ({
+  id: 1,
+  session_id,
+  choice_id,
+  agent: "driver",
+  kind: "choice",
+  prompt,
+  options: ["A", "B"],
+  status: "pending",
+  asked_at: "2026-12-21T10:00:00Z",
+  review_state: "not_applicable",
+});
+let tray: unknown[];
 
 beforeEach(() => {
+  tray = [question("s-drv", "c-drv", "Which slice next?")];
   doneIds = [];
   doneFails = false;
   last = { session_id: "s-1", at: "2026-12-21T10:30:00Z" };
@@ -126,20 +140,7 @@ beforeEach(() => {
       case "list_projects":
         return [{ name: "alpha" }];
       case "list_pending_tray":
-        return [
-          {
-            id: 1,
-            session_id: "s-drv",
-            choice_id: "c-drv",
-            agent: "driver",
-            kind: "choice",
-            prompt: "Which slice next?",
-            options: ["A", "B"],
-            status: "pending",
-            asked_at: "2026-12-21T10:00:00Z",
-            review_state: "not_applicable",
-          },
-        ];
+        return tray;
       case "native_projects":
         return [];
       case "session_doc_search":
@@ -368,6 +369,16 @@ describe("Day", () => {
     const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
     await waitFor(() => expect(radio.getByRole("tab", { name: "Log" })).toHaveAttribute("aria-selected", "true"));
     expect(router.state.location.search).toBe("?radio=s-drv&pane=log");
+  });
+
+  it("counts the card of a session under a Driver as its station does, and names that session", async () => {
+    tray = [question("s-1", "c-1", "Which slice next?")];
+    renderDay();
+    const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
+    expect(driver.getByRole("button", { name: /^Question · 2 options · fix the parser\s*Which slice next\?$/ })).toBeInTheDocument();
+    expect(driver.queryByText(/^No open cards/)).toBeNull();
+    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
+    expect(radio.getByRole("tab", { name: "Cards 1" })).toBeInTheDocument();
   });
 
   it("says a Log asked for is unavailable rather than tune another Driver", async () => {

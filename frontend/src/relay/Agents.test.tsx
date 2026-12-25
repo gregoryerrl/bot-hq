@@ -41,8 +41,10 @@ let runtimeFails = false;
 let busyDone = false;
 let cards: unknown[];
 let haltDriver: unknown = null;
+let openDocs = 0;
 
 beforeEach(() => {
+  openDocs = 0;
   cards = [];
   haltDriver = null;
   runtimeFails = false;
@@ -94,6 +96,7 @@ beforeEach(() => {
             }
           : null;
     }
+    if (command === "list_action_items") return { items: [], next: null, open_count: openDocs, done_count: 0 };
     if (command.startsWith("list_")) return [];
     return null;
   });
@@ -137,12 +140,13 @@ describe("Agents", () => {
     const held = within(await main().findByRole("region", { name: "Its Driver's move" }));
     expect(held.getByText("review the cache")).toBeInTheDocument();
     expect(held.getByText("halted · its Driver's move")).toBeInTheDocument();
-    expect(await main().findByText("No session or task waits on you")).toBeInTheDocument();
+    expect(await main().findByText("Nothing waits on you")).toBeInTheDocument();
     expect(main().queryByRole("region", { name: "Your move" })).toBeNull();
   });
 
   it("keeps a halted session with an open card under the user's move", async () => {
     haltDriver = driver;
+    openDocs = 2;
     cards = [
       { id: 1, session_id: "s-halt", choice_id: "c", agent: "hands", kind: "choice", prompt: "p", options: ["A"], status: "pending", asked_at: "2026-12-21T10:00:00Z" },
     ];
@@ -150,7 +154,7 @@ describe("Agents", () => {
     const mine = within(await main().findByRole("region", { name: "Your move" }));
     expect(mine.getByText("1 question · halted")).toBeInTheDocument();
     // The Desk's and the Queue's words.
-    expect(await main().findByText("1 card to answer")).toBeInTheDocument();
+    expect(await main().findByText("1 card to answer · 2 documents for you")).toBeInTheDocument();
   });
 
   it("lists every open session under its state, the Driver marked", async () => {

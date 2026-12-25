@@ -239,8 +239,10 @@ export function sessionNumbers(members: Member[]): Map<string, number> {
 /** The Desk's filter: everything, the user's move, or one project. */
 export type DeskFilter = { kind: "all" } | { kind: "yours" } | { kind: "project"; project: string | null | undefined };
 
-export function filterItems(items: WorkItem[], f: DeskFilter): WorkItem[] {
+/** `forYou`: has it an open document for the user? It keeps its own move, and
+ *  is found under theirs, after what is. */
+export function filterItems(items: WorkItem[], f: DeskFilter, forYou: (i: WorkItem) => boolean): WorkItem[] {
   if (f.kind === "all") return items;
-  if (f.kind === "yours") return items.filter((i) => i.move === "yours");
+  if (f.kind === "yours") return items.filter((i) => i.move === "yours" || forYou(i));
   return items.filter((i) => i.project === f.project);
 }

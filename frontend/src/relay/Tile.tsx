@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import type { ActionItemView, SessionDriverView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { docPreview } from "../lib/plainLine";
+import { docsWords } from "../lib/standing";
 import { formatShort } from "../lib/time";
 import { cardLine, type Card } from "./cards";
 import { MOVE_LABEL, refLabel, sessionNumbers, type Member, type WorkItem } from "./model";
@@ -25,22 +26,24 @@ const memberHint = (m: Member, n?: number) =>
   `${m.title} — ${m.reason}${m.kind === "session" && n ? ` (opened ${formatShort(m.openedAt)})` : ""}`;
 
 /** One work item on the Desk. `tone` is its project's colour; `firstCard` the
- *  first card it has in the queue; `doc` the newest open document for the user
- *  of its sessions; `said` the last message a Driver wrote into one. */
+ *  first card it has in the queue; `docs` the open documents for the user of
+ *  its sessions, the newest first; `said` the last message a Driver wrote into
+ *  one. */
 export function Tile({
   item,
   tone,
   firstCard,
-  doc,
+  docs,
   said,
 }: {
   item: WorkItem;
   tone: string;
   firstCard?: Card;
-  doc?: ActionItemView;
+  docs: ActionItemView[];
   said?: SessionDriverView;
 }) {
   const navigate = useNavigate();
+  const doc = docs[0];
   // What is needed: the card's question before the count of cards.
   const line = firstCard ? cardLine(firstCard) : item.reason;
   const told = docPreview(said?.said ?? "");
@@ -87,7 +90,7 @@ export function Tile({
           title={`${docPreview(doc.first_line)} — opens in the Driver radio`}
           onClick={() => navigate(relayStationDocPath(doc.id))}
         >
-          Document for you: <b>{doc.slug}</b>
+          {docs.length === 1 ? "Document for you" : `${docsWords(docs.length)}, the newest`}: <b>{doc.slug}</b>
         </button>
       )}
       <div className="rl-tfoot">

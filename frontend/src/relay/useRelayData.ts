@@ -6,7 +6,7 @@ import { useNow } from "../hooks/useNow";
 import { HALT_REFRESH_MS, useSessionHalts } from "../hooks/useSessionHalts";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { needsYouBySession, type NeedsYou } from "../lib/attention";
-import { haltStanding, haltWords, openCards, waitingOf, type Waiting } from "../lib/standing";
+import { docsCount, haltStanding, haltWords, openCards, waitingOf, type DocsCount, type Waiting } from "../lib/standing";
 import type {
   ActionItemView,
   ActionItemsCursor,
@@ -143,11 +143,12 @@ export function useDocPages(done: boolean) {
 }
 
 /** How many of them wait on the user, on any page: the one number the Day
- *  tab, Day's heading and the Desk show. A closed session's documents are not
- *  in it. */
-export function useOpenDocs(): { count: number | undefined; failed: boolean } {
+ *  tab, Day's heading and the Desk show; `said` as the headline takes it. A
+ *  closed session's documents are not in it. */
+export function useOpenDocs(): { count: number | undefined; failed: boolean; said: DocsCount } {
   const read = useDocPages(false);
-  return { count: read.data?.pages[0]?.open_count, failed: read.isError };
+  const count = read.data?.pages[0]?.open_count;
+  return { count, failed: read.isError, said: docsCount(count, read.isError) };
 }
 
 /** How many open documents the stations look through; the backend's most. */
@@ -325,6 +326,7 @@ export function useDesk(): Desk {
   const { bySession, now } = needs;
   const activity = useActivityStore((s) => s.bySession);
   const native = useNativeBoards();
+  const docs = useOpenDocs();
   const { driverOf, said, read: directionRead } = useSessionDrivers();
   const { refetch: readSessions } = sessionRead;
   const { refetch: readDrivers } = directionRead;
@@ -353,7 +355,7 @@ export function useDesk(): Desk {
   return {
     items: workItems(members),
     projects: (projectRows ?? []).map((p) => p.name),
-    waiting: waitingOf(bySession, drivers, cards.length, askingIn(tasks)),
+    waiting: waitingOf(bySession, drivers, cards.length, askingIn(tasks), docs.said),
     needs: bySession,
     sessions,
     controllers,

@@ -970,10 +970,15 @@ describe("the Driver radio", () => {
     expect(alpha.getByRole("button", { name: "Yours 4" })).toBeInTheDocument();
     expect(radio().getByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");
     expect(radio().queryByText("a-note")).toBeNull();
-    // Its row in Standing opens it there.
+    // Standing says the parts of its count, and has one row that leads here.
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
-    fireEvent.click(radio().getByRole("button", { name: /^Document for you\s*deploy-command/ }));
+    const mine = within(radio().getByRole("region", { name: "Your move" }));
+    expect(mine.getByRole("heading", { name: "Your move · 4" })).toBeInTheDocument();
+    expect(mine.getByText("2 cards to answer · 2 documents for you")).toBeInTheDocument();
+    expect(mine.queryByRole("button", { name: /a-draft/ })).toBeNull();
+    fireEvent.click(mine.getByRole("button", { name: /^2 documents for you\s*Listed in Docs; the newest is deploy-command\.$/ }));
     expect(radio().getByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(await radio().findByRole("button", { name: /^deploy-command/ }));
     const open = () => within(radio().getByRole("region", { name: "deploy-command" }));
     expect(await open().findByText("the whole of deploy-command")).toBeInTheDocument();
     // Written again while it is read: said, and put in its place on a click.
@@ -1124,9 +1129,8 @@ describe("the Driver radio", () => {
     try {
       renderRelay();
       const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
-      await alpha.findByRole("button", { name: "Docs 2" });
-      fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
-      fireEvent.click(radio().getByRole("button", { name: /^Document for you\s*a-draft/ }));
+      fireEvent.click(await alpha.findByRole("button", { name: "Docs 2" }));
+      fireEvent.click(await radio().findByRole("button", { name: /^a-draft/ }));
       const text = await radio().findByText("the whole of a-draft");
       expect(text.closest(".rl-rscroll")!.scrollTop).toBe(900);
     } finally {
@@ -1199,6 +1203,8 @@ describe("the Driver radio", () => {
     renderRelay();
     fireEvent.click(await radio().findByRole("tab", { name: "Docs" }, { timeout: 4000 }));
     expect(radio().getByRole("alert")).toHaveTextContent("Could not read the FOR YOU documents.");
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    expect(radio().getByRole("alert")).toHaveTextContent("2 cards to answer · the documents for you could not be read");
   });
 
   it("drops a station when its session leaves the Drivers, without a reload", async () => {

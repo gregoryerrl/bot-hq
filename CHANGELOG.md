@@ -7,6 +7,12 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: one count of what waits on you.** The Desk said "No session or task waits on you" while a Driver's station said "Yours 25", because only the station counted the documents for you. The Desk's headline, Agents and each station now count the same things and name them: cards to answer, halted sessions, tasks that ask, documents for you. "Nothing waits on you" is said only when the documents are read too. "Your move" on the Desk also finds a work item with a document for you; the item keeps its own mark.
+
+**Relay: a station's Standing stays short.** It listed every document for you before what is watched and parked. One line now says how many there are and leads to Docs.
+
+**Relay: Day shows the cards a Driver's sessions wait on.** Under "Drivers" it said "No open cards" while a session that Driver directs waited on your answer. It lists the same cards as the Driver's station now, and names the session each comes from.
+
 **The chat stays at its newest line when a card comes.** A card, a halt or a growing message box under a session's chat made the chat lower and left its newest lines below the edge, without "Jump to latest". A chat that stood at its end stays there now, in both interfaces; one you scrolled up stays where you read.
 
 **Code is shown as it is typed.** `->`, `!=` or `>=` in a command or a code block was drawn as one sign, which misleads who types it again. Each character stands for itself now, in both interfaces.

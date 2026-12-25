@@ -16,8 +16,8 @@ function dayLabel(ms: number) {
  * The landscape at the top of the Desk, with the real count of what needs
  * the user over it, in the words the Queue and Agents count in
  * (`waitingWords`): cards to answer, sessions halted, tasks that ask, Driver
- * sessions included. `children` are the vista's actions, and the link to the
- * documents for the user, which the headline does not count.
+ * sessions included, and the documents for the user. `children` are the
+ * vista's actions, and the link to those documents.
  */
 export function Vista({
   waiting,
