@@ -5,6 +5,7 @@ import { HostedInRelay } from "../hooks/useHostedInRelay";
 import { cn } from "../lib/cn";
 import { DESK, OriginContext, originOf } from "./BackLink";
 import { Desk } from "./Desk";
+import { byHand } from "./byHand";
 import { Find } from "./Find";
 import { KeyHelp } from "./KeyHelp";
 import { keyAction, step } from "./keys";
@@ -50,7 +51,12 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   const closeCreating = useCallback(() => setCreating(false), []);
   // Find in record, over the page he is on.
   const [finding, setFinding] = useState(false);
-  const openFind = useCallback(() => setFinding(true), []);
+  // It keeps his question for him: a script that opens it gets a new one, empty.
+  const [findOf, setFindOf] = useState(0);
+  const openFind = useCallback((event: Event) => {
+    if (!byHand(event)) setFindOf((n) => n + 1);
+    setFinding(true);
+  }, []);
   const closeFind = useCallback(() => setFinding(false), []);
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
@@ -99,7 +105,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
       else if (action === "records") navigate(`${RELAY_BASE}/records`);
       else if (action === "find") {
         setHelp(false);
-        openFind();
+        openFind(e);
       } else if (action === "help") setHelp((h) => !h);
       else {
         const items = [...document.querySelectorAll<HTMLElement>(".relay [data-rl-item]")];
@@ -156,7 +162,7 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
           />
         </div>
       )}
-      <Find open={finding} onClose={closeFind} />
+      <Find key={findOf} open={finding} onClose={closeFind} />
       {help && <KeyHelp onClose={() => setHelp(false)} />}
     </div>
   );

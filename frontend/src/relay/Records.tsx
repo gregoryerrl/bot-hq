@@ -102,7 +102,7 @@ const isNotFound = (e: unknown) => typeof e === "object" && e !== null && (e as 
  * Projects are drawn collapsed.
  * Each record opens on its own page; nothing is excerpted into a summary.
  */
-export function Records({ onFind }: { onFind?: () => void }) {
+export function Records({ onFind }: { onFind?: (event: Event) => void }) {
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title || undefined;
   const journal = useJournal(WHOLE_JOURNAL);
@@ -133,7 +133,7 @@ export function Records({ onFind }: { onFind?: () => void }) {
           ))}
         </nav>
         {onFind && (
-          <button type="button" className="rl-soft" onClick={onFind}>
+          <button type="button" className="rl-soft" onClick={(e) => onFind(e.nativeEvent)}>
             Find in record <kbd>/</kbd>
           </button>
         )}

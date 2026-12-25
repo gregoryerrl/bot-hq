@@ -3404,9 +3404,10 @@ UTF-16 units, 50 or about 2 MB at a time; `read_found` reads one whole.
 **The page** (`frontend/src/relay/Find.tsx`) is part of Relay alone. It becomes
 a question only through an event the browser marks as made by a hand
 (`byHand.ts`): the window tools act by script, so text or a filter they set is
-not asked. Nothing in the running window turns this off. It is not a wall
-around what is already on the screen: an agent with those tools can photograph
-the results of the user's own question, and click in them.
+not asked. Nothing in the running window turns this off. The list is held to a
+hand as well: a script's click or key picks no hit, reads no further page and
+opens no source, and a script that opens the dialog finds it empty. What stands
+on the screen while the user has the dialog open can still be photographed.
 
 **A hit's source.** A message opens its session's page as a view of the record
 (`RecordPage.tsx`, `?at=<message>`): 50 rows or about 1 MB on each side

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import { useEscapeKey } from "../hooks/useEscapeKey";
@@ -25,9 +25,10 @@ const SEARCHED =
  * cards, open or closed. A dialog over the page he is on; its question, its
  * list and its place stay while the shell runs.
  *
- * It reads and does nothing else. And only a hand asks: a change that a script
- * made (`byHand`) is refused, so an agent that can drive the window cannot
- * search the record through it.
+ * It reads and does nothing else. And only a hand uses it: what a script does
+ * (`byHand`) is refused, a question, a hit and the next page alike, so an agent
+ * that can drive the window cannot search the record through it. Closing it is
+ * free to all, and a script that opens it finds it empty (`RelayApp`).
  */
 export function Find({ open, onClose }: { open: boolean; onClose: () => void }) {
   const find = useFind(open);
@@ -61,6 +62,15 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
     const hand = byHand(event);
     setRefused(!hand);
     if (hand) change();
+  };
+  /** On what holds the dialog's controls: a script's click stops before them. */
+  const handOnly = {
+    onClickCapture: (e: MouseEvent) => {
+      if (byHand(e.nativeEvent)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setRefused(true);
+    },
   };
   const filter = (event: Event, change: Partial<Filters>) => taking(event, () => find.setFilters((f) => ({ ...f, ...change })));
 
@@ -108,7 +118,9 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
     if (from !== field.current && !list.current?.contains(from)) return;
     // A word being composed takes its own keys.
     if (e.nativeEvent.isComposing) return;
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") move(e.key === "ArrowDown" ? 1 : -1);
+    const does = ["ArrowDown", "ArrowUp", "Enter"].includes(e.key);
+    if (does && !byHand(e.nativeEvent)) setRefused(true);
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") move(e.key === "ArrowDown" ? 1 : -1);
     else if (e.key === "Enter") void openSource();
     else return;
     e.preventDefault();
@@ -209,7 +221,7 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
             Close <kbd>Esc</kbd>
           </button>
         </header>
-        <div className="rl-findfilters">
+        <div className="rl-findfilters" {...handOnly}>
           {select("Project", filters.project, (e, project) => filter(e, { project }), [
             ["", "All projects"],
             ...(projects.data ?? []).filter((p) => p.name !== LIBRARY_ROOT).map((p): [string, string] => [p.name, p.display_name || p.name]),
@@ -247,7 +259,7 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
         </div>
         {refused && (
           <p role="alert" className="rl-alert rl-findline">
-            That was not done by hand, so nothing was asked. Find in record takes only what you type and pick yourself.
+            That was not done by hand, so nothing came of it. Find in record takes only what you type and pick yourself.
           </p>
         )}
         {find.stateFailed && (
@@ -257,15 +269,17 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
         )}
         {lacks && <p className="rl-findline">{lacks}</p>}
         {!lacks && asking === "answered" && found?.partial && find.state?.kind === "complete" && (
-          <p className="rl-findline">
+          <p className="rl-findline" {...handOnly}>
             This list was made before the index was complete.{" "}
             <button type="button" className="rl-soft" onClick={find.again}>
               Search again
             </button>
           </p>
         )}
-        <div className="rl-findbox">{body}</div>
-        <footer>
+        <div className="rl-findbox" {...handOnly}>
+          {body}
+        </div>
+        <footer {...handOnly}>
           <span>
             <kbd>↑</kbd> <kbd>↓</kbd> Next hit · <kbd>Enter</kbd> Open its source
           </span>

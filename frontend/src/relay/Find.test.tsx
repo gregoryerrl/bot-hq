@@ -7,9 +7,11 @@ import { invoke } from "@tauri-apps/api/core";
 import type { FindAnswer, FindHit, FindQuestion, FindState } from "../lib/bindings";
 import { composeSnippet, type SnippetName } from "../lib/webviewSnippets";
 import { Find } from "./Find";
+import RelayApp from "./RelayApp";
 import { AGAIN_MS, ASK_AFTER_MS } from "./useFind";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 // The one way round the check: no event made in a test is trusted. `hands` says
 // for each test which events count as made by a hand.
 let hands: (e: Event) => boolean;
@@ -425,6 +427,69 @@ describe("only a hand asks", () => {
     expect(el).toHaveValue("ab");
     await settle();
     expect(typed()).toEqual(["ab"]);
+  });
+
+  it("lets a script use nothing of his list, and close it", async () => {
+    answer = () => found([1, 2], { older: { message: 1, other_at: 0, other: 0 } });
+    whole[1] = { source: hits[0]!.source, sections: [{ field: null, body: { text: "zebra zebra", marks: [{ from: 0, to: 5 }, { from: 6, to: 11 }] } }] };
+    draw();
+    await search("zebra");
+    await screen.findByText("Match 1 of 2");
+    const before = commands.length;
+    hands = real;
+    const press = (key: string) => act(() => void run("press_key", { selector: ".rl-find input[role=searchbox]", key }));
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    fireEvent.click(listed()[1]!);
+    expect(screen.getByRole("alert")).toHaveTextContent("not done by hand");
+    press("ArrowDown");
+    press("Enter");
+    click("More hits");
+    click("Next match");
+    click("Search only this session");
+    click("Open source →");
+    await settle();
+    expect(commands.slice(before)).toEqual([]);
+    expect(listed()[0]).toHaveAttribute("aria-current", "true");
+    expect(screen.getByText("Match 1 of 2")).toBeInTheDocument();
+    expect(where()).toBe("/relay");
+    // The same by hand.
+    hands = () => true;
+    click("Next match");
+    expect(screen.getByText("Match 2 of 2")).toBeInTheDocument();
+    press("ArrowDown");
+    expect(listed()[1]).toHaveAttribute("aria-current", "true");
+    hands = real;
+    click("Close Esc");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps his question for him, and shows a script that opens it none", async () => {
+    const router = createMemoryRouter([{ path: "relay/*", element: <RelayApp classicPages={[]} /> }], { initialEntries: ["/relay/records"] });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+    const slash = () => fireEvent.keyDown(window, { key: "/" });
+    await screen.findByRole("button", { name: /^Find in record/ });
+    slash();
+    await search("zebra");
+    fireEvent.keyDown(field(), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    slash();
+    expect(field()).toHaveValue("zebra");
+    expect(listed()).toHaveLength(3);
+    fireEvent.keyDown(field(), { key: "Escape" });
+    hands = real;
+    for (const open of [slash, () => fireEvent.click(screen.getByRole("button", { name: /^Find in record/ }))]) {
+      open();
+      expect(field()).toHaveValue("");
+      expect(screen.queryByRole("list", { name: "Hits" })).toBeNull();
+      fireEvent.keyDown(field(), { key: "Escape" });
+    }
+    hands = () => true;
+    slash();
+    expect(field()).toHaveValue("");
   });
 
   it("takes no question from the address or from storage, and keeps none there", async () => {
