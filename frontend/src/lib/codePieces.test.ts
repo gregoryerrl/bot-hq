@@ -57,6 +57,8 @@ describe("holds", () => {
     ["two calls", "a)(b", "a[)(]b"],
     ["a mark at the end holds nothing", "a-b?", "a[-b]?"],
     ["a character of two halves stays whole", "a-👩b", "a[-👩]b"],
+    ["an accent stays with its letter", "a-e\u0301t --e\u0301", "a-e\u0301t --e\u0301"],
+    ["a flag stays one", "a-\u{1F1F5}\u{1F1ED} -b", "a-\u{1F1F5}\u{1F1ED} [-b]"],
   ])("%s", (_what, text, want) =>
     expect(
       holds(text)

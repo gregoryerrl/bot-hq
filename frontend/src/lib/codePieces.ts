@@ -29,8 +29,10 @@ function withJoints(run: string): string {
 const MARK = String.raw`[-!?|}/](?=\S)|["#%)*+.>\\\]~](?=[(<[{])`;
 const BREAKS_BY_ITSELF = new RegExp(MARK);
 /** The last two of a run of such marks, with the character after them: enough
- *  for `--repo` and `!=`. A rule of dashes held whole would leave its line. */
-const HOLD = new RegExp(String.raw`(?:${MARK}){1,2}(?!${MARK})\S`, "gu");
+ *  for `--repo` and `!=`. A rule of dashes held whole would leave its line. Not
+ *  before anything beyond ASCII: it can be the rest of the same character (an
+ *  accent, the second half of a flag), which WebKit then draws as two. */
+const HOLD = new RegExp(String.raw`(?:${MARK}){1,2}(?!${MARK})\S(?![^\s!-~])`, "gu");
 /** Held parts that touch (`-a-b-c`) are one to a browser: no more than this many. */
 const MOST_TOUCHING = 4;
 
