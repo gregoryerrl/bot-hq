@@ -1946,18 +1946,23 @@ fn classify_push_response(status: reqwest::StatusCode, body: &str) -> PushDecisi
 /// ("blocking error") IS honored under bypass because it fires before the
 /// permission layer; stderr is fed back to the agent. So this hook blocks via
 /// exit 2, NOT JSON.
-/// FAIL-OPEN (exit 0) on any parse/IO error: a hook bug must never brick every
-/// Bash call; the prompt rules remain as the other layer. Without a keyword
+/// A call it cannot read is refused, and the spawn has claude-code refuse one
+/// whose hook stalls or dies (`agents::spawn::tool_gate_hook`). What it looks
+/// up still fails open: a keyword list that cannot be read counts as empty, and
+/// a policy that cannot be read holds no listed data read. Without a keyword
 /// two things are still held: a `gh` command that is no plain read, and a push
 /// whose own hook would not ask (`policy::push_check`).
 fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str>) -> Result<i32> {
     use std::io::Read;
     let mut buf = String::new();
-    if std::io::stdin().read_to_string(&mut buf).is_err() {
-        return Ok(0); // fail-open: couldn't read the payload
-    }
-    let Some(ShellCall { command, monitor }) = pretool_shell_call(&buf) else {
-        return Ok(0); // no shell call (or an empty command) → allow
+    let read = std::io::stdin().read_to_string(&mut buf).is_ok();
+    let ShellCall { command, monitor } = match pretool_shell_call(if read { &buf } else { "" }) {
+        Ok(Some(call)) => call,
+        Ok(None) => return Ok(0), // no shell call (or an empty command) → allow
+        Err(UnreadableCall) => {
+            eprintln!("{UNREADABLE_CALL}");
+            return Ok(2);
+        }
     };
     if let Some(session) = session_id {
         note_push_line(data_dir, session, &hook_agent(), &command);
@@ -2484,7 +2489,7 @@ fn read_only_gate_refusal(payload: &str) -> Option<String> {
     }
     let command = input.and_then(|input| input.get("command")?.as_str());
     let Some(command) = command else {
-        return Some("bot-hq could not read this call's command, so it is refused. Try it once more.".to_string());
+        return Some(UNREADABLE_CALL.to_string());
     };
     opened_denial(command).map(blocked_text)
 }
@@ -2904,22 +2909,33 @@ struct ShellCall {
     monitor: bool,
 }
 
+/// A payload that is no PreToolUse call, or a shell call without its command.
+struct UnreadableCall;
+
+const UNREADABLE_CALL: &str = "bot-hq could not read this call's command, so it is refused. Try it once more.";
+
 /// The shell call of a claude-code PreToolUse payload. `None` for a tool that
-/// runs no shell (a Monitor call that watches a socket is one) and for a
-/// missing or empty command.
-fn pretool_shell_call(json: &str) -> Option<ShellCall> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    let monitor = match v.get("tool_name")?.as_str()? {
-        "Bash" => false,
-        "Monitor" => true,
-        _ => return None,
+/// runs no shell (a Monitor call that watches a socket is one) and for an
+/// empty command.
+fn pretool_shell_call(json: &str) -> Result<Option<ShellCall>, UnreadableCall> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|_| UnreadableCall)?;
+    let monitor = match v.get("tool_name").and_then(|name| name.as_str()) {
+        Some("Bash") => false,
+        Some("Monitor") => true,
+        Some(_) => return Ok(None),
+        None => return Err(UnreadableCall),
     };
-    let command = v.get("tool_input")?.get("command")?.as_str()?.trim();
-    (!command.is_empty()).then(|| ShellCall { command: command.to_string(), monitor })
+    let input = v.get("tool_input").ok_or(UnreadableCall)?;
+    if monitor && input.get("ws").is_some() && input.get("command").is_none() {
+        return Ok(None);
+    }
+    let command = input.get("command").and_then(|command| command.as_str()).ok_or(UnreadableCall)?.trim();
+    Ok((!command.is_empty()).then(|| ShellCall { command: command.to_string(), monitor }))
 }
 
+/// Its command, for a hook that lets pass what it cannot read.
 fn parse_pretool_command(json: &str) -> Option<String> {
-    pretool_shell_call(json).map(|call| call.command)
+    pretool_shell_call(json).ok().flatten().map(|call| call.command)
 }
 
 /// `message` for a call that waits, with what becomes of a Monitor call: its
@@ -4992,10 +5008,11 @@ mod tests {
 
     #[test]
     fn a_monitor_call_is_a_shell_call_and_one_that_waits_is_told_how_it_runs() {
-        let call = pretool_shell_call(r#"{"tool_name":"Monitor","tool_input":{"command":"tail -f x","description":"d"}}"#).unwrap();
+        let read = |json| pretool_shell_call(json).ok().expect("readable");
+        let call = read(r#"{"tool_name":"Monitor","tool_input":{"command":"tail -f x","description":"d"}}"#).unwrap();
         assert_eq!((call.command.as_str(), call.monitor), ("tail -f x", true));
-        assert!(pretool_shell_call(r#"{"tool_name":"Monitor","tool_input":{"ws":{"url":"wss://example.test"}}}"#).is_none());
-        assert!(!pretool_shell_call(r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#).unwrap().monitor);
+        assert!(read(r#"{"tool_name":"Monitor","tool_input":{"ws":{"url":"wss://example.test"}}}"#).is_none());
+        assert!(!read(r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#).unwrap().monitor);
         assert_eq!(waiting_text("PARKED".into(), false), "PARKED");
         assert!(waiting_text("PARKED".into(), true).ends_with("once as an ordinary command, for at most 120 s, and returns its output at the end."));
     }

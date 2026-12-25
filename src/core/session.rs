@@ -2576,15 +2576,14 @@ async fn build_participant_spawn(
     // read passes. Codex's hook always knows them; on claude-code they wait
     // for a version whose hooks fail closed, so the text is added here, where
     // both the connector and its version are known.
-    let runs_read_only = capabilities.grants(crate::agents::Capability::RunBash)
-        && !capabilities.grants(crate::agents::Capability::EditFiles);
-    let opened_reads = runs_read_only
-        && match runtime {
-            crate::agents::runtime::Runtime::Codex => true,
-            crate::agents::runtime::Runtime::ClaudeCode => {
-                std::env::current_exe().is_ok() && claude_hook_failure_blocks().await
-            }
-        };
+    let edits = capabilities.grants(crate::agents::Capability::EditFiles);
+    let runs_read_only = capabilities.grants(crate::agents::Capability::RunBash) && !edits;
+    let on_codex = runtime == crate::agents::runtime::Runtime::Codex;
+    let hook_failure_blocks = !on_codex
+        && (edits || runs_read_only)
+        && std::env::current_exe().is_ok()
+        && claude_hook_failure_blocks().await;
+    let opened_reads = runs_read_only && (on_codex || hook_failure_blocks);
     let system_prompt = if opened_reads {
         format!("{system_prompt}\n\n{}", crate::policy::read_only_rules::OPENED_READS_NOTE)
     } else {
@@ -2749,6 +2748,7 @@ async fn build_participant_spawn(
         overrides,
         blank_cli_attribution,
         opened_reads,
+        hook_failure_blocks,
         sandbox,
         // Derived from the MCP secret, so a deferred candidate's ticket
         // authorizes nothing until its install registers that secret.

@@ -112,6 +112,7 @@ async fn a_codex_participant_runs_one_gated_turn_for_real() {
         capabilities: ResolvedCapabilities::Known(CapabilitySet::preset_hands()),
         overrides: Default::default(),
         blank_cli_attribution: true, opened_reads: false,
+        hook_failure_blocks: false,
         sandbox: None,
         hook_ticket: None,
         account_dir: Some(home.clone()),
@@ -229,7 +230,7 @@ async fn a_temporary_halt_keeps_the_running_job_and_an_idle_pause_stops_it() {
         },
         system_prompt_path: prompt_path, mcp_config_path: None, working_dir: Some(PathBuf::from("/tmp")), claude_bin: None,
         session_id: "s-live".into(), resume_session_id: None, project: None, data_dir: data_dir.clone(),
-        capabilities: ResolvedCapabilities::Known(CapabilitySet::preset_hands()), overrides: Default::default(), blank_cli_attribution: true, opened_reads: false, sandbox: None, hook_ticket: None,
+        capabilities: ResolvedCapabilities::Known(CapabilitySet::preset_hands()), overrides: Default::default(), blank_cli_attribution: true, opened_reads: false, hook_failure_blocks: false, sandbox: None, hook_ticket: None,
         account_dir: Some(home.clone()), account_email: None, account_org: None,
         codex: Some(CodexSpawn {
             bin: None, mcp_url: format!("http://{}/sessions/s-live/hands/mcp", server.local_addr), mcp_token: "live-mcp-secret".into(),

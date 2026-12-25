@@ -2685,13 +2685,23 @@ three stays refused, and so does every form the check does not know.
   interpreter's text, one whose word `push` the shell computes, one that
   `--recurse-submodules` makes, a forced push that a repository's own
   configuration or a `GIT_CONFIG_*` makes, a hooks folder that an earlier command
-  of the line moves, and `git send-pack`. The Claude hook lets a
-  call go on when it stalls; the Codex hook does not.
+  of the line moves, and `git send-pack`.
 - **Bash and Monitor** are the tools of Claude Code that run a shell command, by
   the list 2.1.354 gives (`spawn::SHELL_TOOLS`); the hooks of both postures look
   at both. A later tool of that kind is not seen until it is added there. A held
   Monitor call is parked like any other, and approved it runs once as an ordinary
   command within the usual bound: its lines start no turns, and the refusal says so.
+- **A check that fails refuses the call.** The Codex hook always did. The Claude
+  hook does on Claude Code 2.1.295 and later, not on Windows
+  (`spawn::tool_gate_hook`: `onFailure: "block"`, 30 s, `|| exit 2` for a program
+  that is missing or crashes); elsewhere a hook that stalls or dies lets the call
+  go on. On every version a payload or an invocation it cannot read is refused.
+  Two lookups inside it still fail open: a keyword list that cannot be read
+  counts as empty, and a policy that cannot be read holds no listed data read.
+  The hook reads files and asks the app only to park, so without the app a
+  command that nothing holds runs, and a held one is refused and not parked.
+  A build whose hook cannot run leaves an editing participant without a shell;
+  the ways back need none: the restart tool through `app_control`, and the user.
 - **Tripwire:** the PreToolUse hook (`policy-check tool-gate`, injected
   at spawn via `--settings` into every participant whose role holds
   `edit_files` — `src/policy/hooks.rs`
@@ -2717,7 +2727,7 @@ three stays refused, and so does every form the check does not know.
   started in the window, or wrote nothing, or already cleaned up). Records
   are never deleted by the reader — a live hook removes its own, a leftover is
   swept after 15 minutes. An invocation the hook cannot parse exits 2 (fail
-  closed), unlike the other hooks' soft exit 0.
+  closed), as the Tool Gate's does, unlike the git hooks' soft exit 0.
   An outward `auto_allow` command also asks the host: unread content queues
   for review and automatic execution, while already-covered content or a
   roster without a reviewer may proceed. The route rechecks policy and the

@@ -881,6 +881,9 @@ pub struct SpawnConfig {
     /// ([`hook_failure_blocks`]). No effect on an editing participant, nor on
     /// Codex, whose own hook decides.
     pub opened_reads: bool,
+    /// The participant's claude-code refuses a call whose hook stalls or dies
+    /// ([`hook_failure_blocks`]); then the Tool Gate's hook asks for that.
+    pub hook_failure_blocks: bool,
     /// Claude Code's sandbox for this participant (#217 C2b-3), prepared by
     /// the caller when the session's policy says `on`
     /// (`policy::sandbox_settings::prepare`, which refuses the spawn when it
@@ -2403,6 +2406,26 @@ fn read_only_gate_hook(exe: &std::path::Path) -> serde_json::Value {
 /// the call.
 const READ_ONLY_GATE_TIMEOUT_SECS: u64 = 10;
 
+/// The editing posture's deciding `PreToolUse` entry: `command` is this
+/// program's `policy-check tool-gate`. With `fails_closed` a program that is
+/// missing, crashes or stalls refuses the call, as in [`read_only_gate_hook`];
+/// a claude-code that does not know how lets the call go on.
+fn tool_gate_hook(mut command: String, fails_closed: bool) -> serde_json::Value {
+    let mut hook = serde_json::json!({ "type": "command" });
+    if fails_closed {
+        command.push_str(" || exit 2");
+        hook["timeout"] = TOOL_GATE_TIMEOUT_SECS.into();
+        hook["onFailure"] = "block".into();
+    }
+    hook["command"] = command.into();
+    serde_json::json!({ "matcher": SHELL_TOOLS, "hooks": [hook] })
+}
+
+/// How long claude-code waits for the Tool Gate's hook, in seconds. The hook
+/// itself takes a tenth of a second on a busy machine and gives the app ten
+/// seconds to park a command; the Codex hook has the same thirty.
+const TOOL_GATE_TIMEOUT_SECS: u64 = 30;
+
 /// The first Claude Code whose hooks know `onFailure: "block"` (its hooks
 /// page). An older one lets the call go on when a hook stalls or dies.
 const HOOK_FAILURE_BLOCKS_SINCE: (u32, u32, u32) = (2, 1, 295);
@@ -2793,10 +2816,7 @@ fn build_command(cfg: &SpawnConfig) -> Command {
                 let mut settings = serde_json::json!({
                     "hooks": {
                         "PreToolUse": [
-                            {
-                                "matcher": SHELL_TOOLS,
-                                "hooks": [{ "type": "command", "command": hook_cmd }],
-                            },
+                            tool_gate_hook(hook_cmd, cfg.hook_failure_blocks),
                             handoff_due_hook(&exe, cfg),
                         ],
                         "SessionStart": compact_handoff_hook(&exe, cfg),
@@ -3122,6 +3142,7 @@ mod tests {
             overrides: crate::claude_config::AgentOverride::default(),
             blank_cli_attribution: false,
             opened_reads: false,
+            hook_failure_blocks: false,
             sandbox: None,
             hook_ticket: None,
             account_dir: None,
@@ -4782,6 +4803,27 @@ mod tests {
         let mut hands = cfg();
         hands.opened_reads = true;
         assert!(of(&hands).1.is_empty(), "an editing participant has the Tool Gate");
+    }
+
+    /// The Tool Gate's hook fails closed where claude-code knows how, and is
+    /// as it was where it does not.
+    #[test]
+    fn the_tool_gate_hook_fails_closed_where_the_version_can() {
+        let entry = |c: &SpawnConfig| {
+            let hooks = settings_arg_of(c).unwrap()["hooks"]["PreToolUse"].as_array().unwrap().clone();
+            let gates: Vec<_> = hooks.into_iter().filter(|h| h.to_string().contains("policy-check tool-gate")).collect();
+            let [gate] = gates.as_slice() else { panic!("one Tool Gate hook: {gates:?}") };
+            gate["hooks"][0].clone()
+        };
+        let mut c = cfg();
+        let open = entry(&c);
+        assert!(!open["command"].as_str().unwrap().contains("||"), "{open}");
+        assert!(open.get("timeout").is_none() && open.get("onFailure").is_none(), "{open}");
+
+        c.hook_failure_blocks = true;
+        let closed = entry(&c);
+        assert_eq!(closed["command"], format!("{} || exit 2", open["command"].as_str().unwrap()), "{closed}");
+        assert_eq!((closed["timeout"].as_u64(), closed["onFailure"].as_str()), (Some(30), Some("block")), "{closed}");
     }
 
     #[test]

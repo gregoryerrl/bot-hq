@@ -143,7 +143,8 @@ fn the_read_only_gate_passes_the_reads_and_refuses_what_it_cannot_read() {
 }
 
 /// A program that is not there refuses as well: the line claude-code runs
-/// ends in `|| exit 2` (`agents::spawn::read_only_gate_hook`).
+/// ends in `|| exit 2` (`agents::spawn::read_only_gate_hook`, and
+/// `tool_gate_hook` in the same words).
 #[cfg(unix)]
 #[test]
 fn a_missing_program_refuses_behind_the_read_only_gate() {
@@ -154,6 +155,29 @@ fn a_missing_program_refuses_behind_the_read_only_gate() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(2));
+}
+
+/// The executor's hook refuses a call it cannot read and an invocation it
+/// cannot parse. The reviewer's lint and a git hook let such a one pass, as
+/// they did.
+#[test]
+fn the_tool_gate_hook_refuses_what_it_cannot_read() {
+    let data = tempfile::tempdir().unwrap();
+    let run = |sub: &str, flags: &[&str], payload: &str| hook_on(data.path(), sub, flags, "/bin/bash", payload);
+    for unreadable in ["", "not json", "{}", r#"{"tool_name":"Bash","tool_input":{}}"#, r#"{"tool_name":"Monitor","tool_input":{"command":3}}"#] {
+        let (code, out, err) = run("tool-gate", &[], unreadable);
+        assert_eq!((code, out.as_str()), (2, ""), "{unreadable:?}: {err}");
+        assert!(err.contains("could not read this call's command"), "{unreadable:?}: {err}");
+        assert_eq!(run("shell-lint", &[], unreadable), (0, String::new(), String::new()), "{unreadable:?}");
+    }
+    for no_command in [r#"{"tool_name":"Bash","tool_input":{"command":" "}}"#, r#"{"tool_name":"Write","tool_input":{"file_path":"x"}}"#] {
+        assert_eq!(run("tool-gate", &[], no_command), (0, String::new(), String::new()), "{no_command}");
+    }
+    let (code, _, err) = run("tool-gate", &["--no-such-flag"], "{}");
+    assert!(code == 2 && err.contains("bot-hq tool-gate: BLOCKED"), "{code}: {err}");
+    for soft in ["shell-lint", "pre-commit"] {
+        assert_eq!(run(soft, &["--no-such-flag"], "{}").0, 0, "{soft}");
+    }
 }
 
 /// A Monitor call runs a shell command too: both postures' hooks judge it as

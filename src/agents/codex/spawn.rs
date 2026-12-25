@@ -1417,7 +1417,7 @@ mod tests {
             data_dir: PathBuf::from("/data"),
             capabilities: crate::agents::ResolvedCapabilities::Known(crate::agents::CapabilitySet::preset_eyes()),
             overrides: crate::claude_config::AgentOverride::default(),
-            blank_cli_attribution: true, opened_reads: false,
+            blank_cli_attribution: true, opened_reads: false, hook_failure_blocks: false,
             sandbox: None,
             hook_ticket: None,
             account_dir: Some("/h".into()),
