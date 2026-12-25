@@ -4035,7 +4035,13 @@ mod tests {
         let text = queued["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("then call") && !text.contains("the close will proceed either way"), "{text}");
         assert!(text.contains("close-advisory"));
-        assert_eq!(close_result(&bridge, 3).await["structuredContent"]["choice_id"], id);
+        let again = close_result(&bridge, 3).await;
+        assert_eq!(again["structuredContent"]["choice_id"], id);
+        // #156: a halt would keep the reviewer from the recap.
+        for reply in [text, again["content"][0]["text"].as_str().unwrap()] {
+            assert!(reply.to_lowercase().contains("end your turn without a halt"), "{reply}");
+            assert!(reply.contains("unless a row of bot-hq's asks for it"), "{reply}");
+        }
         let row = storage.get_tray_entry(id).await.unwrap().unwrap();
         storage.commit_delivery(reviewer, &[(row.body_row_id.unwrap(), None)]).await.unwrap();
         bridge.settle_after_a_read("s1", reviewer).await;
