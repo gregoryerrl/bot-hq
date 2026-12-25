@@ -2048,6 +2048,48 @@ async savePastedFile(sessionId: string, bytes: number[], ext: string) : Promise<
 }
 },
 /**
+ * Ask the index. A question asked while another one runs takes its place.
+ */
+async findInRecord(question: FindQuestion, older: FindOlder | null) : Promise<Result<FindAnswer, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("find_in_record", { question, older }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The hits of `rows`, in their order: at most fifty, and fewer when their
+ * texts are large. A row whose source changed since it was indexed is left
+ * out.
+ */
+async findPage(typed: string, rows: number[]) : Promise<Result<FindPage, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("find_page", { typed, rows }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * One hit whole: a message, a card by its fields, or a document's part (`all`
+ * for the document). Null when its source changed since it was indexed.
+ */
+async readFound(typed: string, row: number, all: boolean) : Promise<Result<FoundText | null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("read_found", { typed, row, all }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * How far the index is.
+ */
+async findState() : Promise<FindState> {
+    return await TAURI_INVOKE("find_state");
+},
+/**
  * All findings for a session, oldest-first. The banner computes the open-
  * blocking count + escalation state; a future detail view can show the rest.
  */
@@ -2924,6 +2966,88 @@ export type FileProblemView = { path: string; why: string }
  * Stat for a single config file (present / path / size).
  */
 export type FileStat = { present: boolean; path: string; bytes: number }
+export type FindAnswer = 
+/**
+ * Nothing that can be searched was typed.
+ */
+{ kind: "nothing" } | 
+/**
+ * The index is not open yet, or it is made again.
+ */
+{ kind: "not_yet" } | 
+/**
+ * A newer question took this one's place.
+ */
+{ kind: "replaced" } | 
+/**
+ * The numbers of the rows that match, in order: up to a thousand of
+ * `total` for "best first", a page for "newest first". `find_page` reads
+ * them.
+ */
+{ kind: "found"; rows: number[]; total: number | null; older: FindOlder | null }
+export type FindField = "question" | "option" | "command" | "pick" | "urgent" | "refusal"
+export type FindHit = { source: FindSource; snippet: FindText }
+export type FindKind = "message" | "document" | "card"
+/**
+ * A place that matched, in UTF-16 units of the text beside it.
+ */
+export type FindMark = { from: number; to: number }
+/**
+ * Where the next page of "newest first" goes on; handed back as it came.
+ */
+export type FindOlder = { message: number; other_at: number; other: number }
+export type FindOrder = "best" | "newest"
+export type FindPage = { hits: FindHit[]; 
+/**
+ * How many of the rows asked for were read; the next page starts there.
+ */
+read: number }
+export type FindPlace = { kind: "message" } | 
+/**
+ * Part `part` of `parts`, counted from 0, and the heading it stands under.
+ */
+{ kind: "document"; slug: string; part: number; parts: number; heading: string | null } | 
+/**
+ * `decided_by` as the tray shows it; `decided_by_unknown` says why nobody
+ * can tell.
+ */
+{ kind: "card"; status: string; picked: string | null; decided_by: string | null; decided_by_unknown: string | null }
+/**
+ * What the page asks. An empty list and a null leave that open.
+ */
+export type FindQuestion = { typed: string; kinds: FindKind[]; who: FindWho[]; project: string | null; 
+/**
+ * Open sessions only, or closed ones only.
+ */
+open: boolean | null; session_id: string | null; 
+/**
+ * In ms: from this moment on, and before that one.
+ */
+from: number | null; before: number | null; order: FindOrder }
+export type FindSection = { 
+/**
+ * Which field of a card; null for a message or a document.
+ */
+field: FindField | null; body: FindText }
+/**
+ * Where a hit stands: what both the list and the reader show above it.
+ */
+export type FindSource = { row: number; session_id: string; session_title: string; session_open: boolean; project: string | null; at: number; who: FindWho; place: FindPlace }
+export type FindState = 
+/**
+ * Every message up to `done` is in, of `last`: numbers of messages, which
+ * say how far it is and count nothing.
+ */
+{ kind: "building"; done: number; last: number } | { kind: "complete" } | 
+/**
+ * It stands still at `step` and is tried again.
+ */
+{ kind: "failed"; step: string; code: string | null }
+export type FindText = { text: string; marks: FindMark[] }
+/**
+ * Who said it: the user, a Driver, a participant of the session, or bot-hq.
+ */
+export type FindWho = "user" | "driver" | "agent" | "host"
 /**
  * One `findings` row projected for the frontend. snake_case (no `rename_all`),
  * like `SessionTrayView` — the generated TS reads `finding_uid` / `code_ref` /
@@ -2956,6 +3080,7 @@ export type ForcePushMode =
  * blocking by writing `force_push: blocked` in policy.yaml.
  */
 "allowed"
+export type FoundText = { source: FindSource; sections: FindSection[] }
 /**
  * How a matching Bash command is handled.
  */

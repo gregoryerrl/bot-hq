@@ -21,7 +21,7 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 }
 
 use crate::tauri_cmd::{
-    claude_config, cl, critical, day, docs, files, findings, meeting, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate, watches,
+    claude_config, cl, critical, day, docs, files, find, findings, meeting, messages, models, native, notifications, participant_changes, plugin_api, plugins, policy, roles, sessions, telemetry, terminal, tool_gate, watches,
     tray, updates,
 };
 use tauri_specta::{collect_commands, Builder};
@@ -220,6 +220,11 @@ pub fn builder() -> Builder<tauri::Wry> {
         // Workspace file preview (full-screen viewer)
         files::read_workspace_file,
         files::save_pasted_file,
+        // Find in record: the window's search, and nobody else's.
+        find::find_in_record,
+        find::find_page,
+        find::read_found,
+        find::find_state,
         // Findings (EYES-sign-off gate)
         findings::list_session_findings,
         // Session documents

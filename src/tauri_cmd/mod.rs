@@ -13,6 +13,7 @@
 //! - [`cl`] — Context Library index + folder search, audit, rescan
 //! - [`claude_config`] — Claude Config surface (global + per-role overrides)
 //! - [`tray`] — the pending tray: questions, approvals, resolve, staged responses
+//! - [`find`] — Find in record: the search over every session's record
 //! - [`files`] — the viewer's contained file read (`read_workspace_file`)
 //! - [`docs`] — session documents (IPAV tabs)
 //! - [`policy`] — session/global/project policy get + set
@@ -36,6 +37,7 @@ pub mod watches;
 pub mod docs;
 pub mod error;
 pub mod files;
+pub mod find;
 pub mod findings;
 pub mod meeting;
 pub mod messages;

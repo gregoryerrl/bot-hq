@@ -638,6 +638,10 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
     let registry_for_setup = Arc::clone(&registry);
     let bridge_for_fs = Arc::clone(&bridge_arc);
     let paths_for_fs = paths.clone();
+    // Find in record: the index over the record, in a file of its own. Only
+    // this process, which holds the instance lock, makes and follows it.
+    let record_index = bot_hq::storage::record_index::RecordIndex::new(&paths.db_path, bot_hq::policy::secret_scan::redact);
+    let record_index_for_setup = Arc::clone(&record_index);
     // A supervised restart waits for this app to say it serves.
     #[cfg(unix)]
     let restart_ready = startup_admission
@@ -725,6 +729,7 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
         .manage(Arc::clone(&core))
         .manage(Arc::clone(&registry))
         .manage(Arc::clone(&native))
+        .manage(record_index)
         .invoke_handler(specta_builder.invoke_handler())
         .setup(move |app| {
             // Tauri's setup runs on the OS main thread outside any Tokio
@@ -978,6 +983,12 @@ fn run_gui(startup: &mut StartupState) -> Result<()> {
                     });
                 }
             }
+            // The record's index starts once the window is up: nothing waits
+            // for it, the ready line least of all.
+            tokio::spawn(async move {
+                tokio::time::sleep(RECORD_INDEX_STARTS_AFTER).await;
+                record_index_for_setup.run().await;
+            });
             tracing::info!("Tauri setup complete; webview launching");
             Ok(())
         })
@@ -1254,6 +1265,9 @@ fn plugin_asset_error(status: u16) -> tauri::http::Response<Vec<u8>> {
 /// (`storage/gc.rs`): rows older than this many days are purged at startup.
 /// One number, spelled once (round 9).
 const GC_RETENTION_DAYS: i64 = 90;
+
+/// How long the record's index waits after the window's setup.
+const RECORD_INDEX_STARTS_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How many daily log files to keep. Bounded from the start: this data home
 /// used to carry one append-only, unrotated sink (`native-accounting.jsonl`,

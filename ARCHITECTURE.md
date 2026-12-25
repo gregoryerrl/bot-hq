@@ -3337,6 +3337,66 @@ written with `origin='user'` and read as the user's words.)
 
 ---
 
+## Find in record — the index
+
+One search over every session's messages, documents and cards
+(`src/storage/record_index/`, `src/tauri_cmd/find.rs`). The window asks; no
+MCP tool, `app_control` action or plugin capability does.
+
+**A file of its own**, `<data_dir>/.local/record-index.db`: no migration of the
+main database and nothing written to it, so an older build ignores the file.
+It is DERIVED + disposable. It is deleted and made again when it is damaged, of
+another version (`FORMAT`), of another record (the mark's message is compared),
+after a migration of the main database, or when the masking or the cutting
+changed (`parts::DERIVATION`; a test over one fixed sample fails when their
+result changes without a new number). **A change that rewrites stored text of
+messages must reset the index** (raise `DERIVATION` with it): messages are read
+once, in the order of their ids. Documents and cards are compared again.
+
+**What is in it.** An FTS5 table that holds no text (`content=''`), only which
+words stand where, and beside each row its session, time and who said it. A
+hit's text is read from the main database, and is left out when it is no longer
+what was indexed. Searched: messages of the kinds `text`, `system_notice` and
+`system_prompt` (tool calls and results are not), session documents but their
+archived versions, cut into parts of at most 6,000 bytes at headings and blank
+lines, and tray cards with their options, command, pick and refusal, for as
+long as the cards are kept (90 days once answered).
+
+**Whose words.** The user's: a message `session_user_words` records with
+exactly that text, a card he answered, and, from before that ledger, a row of
+origin `user`. A Driver's: a `delegated_messages` row whose request id has no
+colon (one with a colon is a watch's wake or a relayed peer message). An
+agent's: a participant's row, every document, a card nobody decided. bot-hq's:
+the rest, the channel's row of a card's answer too.
+
+**Masked twice.** Everything except what the user provably typed passes through
+`secret_scan::redact` before it is indexed and again before it leaves Rust:
+rows stored before redaction existed stand in the main database as they were
+written. The file's words are the record's all the same, so the boundary covers
+it and SQLite's `-wal` and `-shm` beside it as it covers `bot-hq.db`: the
+`Read(…)` rules, the command check, and the sandbox's `denyWrite`.
+
+**The indexer** is one task of the GUI process, started 5 s after the window's
+setup. It reads the main database over a read-only connection in statements of
+their own, so no read transaction keeps the write-ahead log back; a batch is at
+most 500 rows or 1 MB and is written together with the mark that says how far
+it came; it rests after each batch for as long as the batch took. Then it looks
+every 2 s for something new. Documents and cards are compared at most once in
+100 times the duration of the last comparison. Trouble is tried again after 5 s
+up to 10 min; `find_state` says `building`, `complete` or `failed`. The log has
+counts and SQLite's codes, never text.
+
+**A question** (`find_in_record`) is never query syntax: every word is quoted;
+a word being typed also finds what begins with it, text in quotation marks is a
+phrase, a commit id is found by its short and its longer forms. Rows with the
+words as typed come first, then those that hold only another ending of one.
+"Best first" ranks by BM25, bot-hq's own rows at half weight, up to 1,000 of
+the counted total; "newest first" goes on page by page. A new question stops
+the one that runs. `find_page` reads rows back with the matching places in
+UTF-16 units, 50 or about 2 MB at a time; `read_found` reads one whole.
+
+---
+
 ## IPAV state
 
 `SessionHandle.ipav: Arc<Mutex<IpavState>>` — one per live handle, plus a `Weak`
@@ -3506,6 +3566,8 @@ Defaults (env-overridable via `BOT_HQ_DATA_DIR`):
 - **Machine policy/config (`config/` since v1.1):** `<data_dir>/config/general-policy.yaml`,
   `<data_dir>/config/tool-gate.json`, `<data_dir>/config/claude-overrides.json`
 - **DB file:** `<data_dir>/.local/bot-hq.db`
+- **Index of Find in record:** `<data_dir>/.local/record-index.db` — made from
+  the DB file, may be deleted while the app is closed
 - **Single-instance lock:** `<data_dir>/.local/lock`
 - **Violations log:** `<data_dir>/.local/violations.jsonl`
 - **Policy-hash cache:** `<data_dir>/.local/.policy-hashes.json`
