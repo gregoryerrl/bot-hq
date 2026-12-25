@@ -7,7 +7,7 @@ import { CardRow } from "./CardRow";
 import type { Card } from "./cards";
 import { DocRows } from "./ForYouDocs";
 import { JournalView, useJournal, type JournalSpan } from "./Journal";
-import { RELAY_BASE } from "./shellSetting";
+import { DAY_PATH, RELAY_BASE, relayCardPath } from "./shellSetting";
 import { useDesk, useDocPages, useOpenDocs } from "./useRelayData";
 import { useStations } from "./useStations";
 
@@ -27,25 +27,36 @@ export function dayStart(span: Span, last: LastUserActivityView | null, pickedAt
 }
 
 /**
- * Day — "While you were away": the FOR YOU documents, each Driver's open cards
- * with the way to its Log, and after them the journal, collapsed.
+ * Day — "While you were away": each Driver's open cards with the way to its
+ * Log, the FOR YOU documents, and after them the journal, collapsed. A card
+ * holds a session up and a document does not: the cards come first.
  */
 export function Day() {
   const [journalOpen, setJournalOpen] = useState(false);
-  const docs = useOpenDocs();
+  const { count } = useOpenDocs();
+  // Those on the pages read so far: the first page is not all of them.
+  const listed = useDocPages(false).data?.pages.reduce((n, p) => n + p.items.length, 0) ?? 0;
+  const open = count === undefined ? "" : ` · ${listed < count ? `${listed} of ` : ""}${count} open`;
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title || undefined;
+  const drivers = useStations(useDesk());
+  // What the Drivers' part draws, by which it grows or shrinks and moves the documents.
+  const above = [
+    drivers.state.state === "failed" ? drivers.state.what : drivers.stood,
+    ...drivers.list.flatMap((s) => [s.sessionId, s.title, ...s.yours.cards.map((c) => c.choice_id)]),
+    ...(drivers.rest?.yours.cards ?? []).map((c) => c.choice_id),
+  ].join(" ");
   return (
     <div className="rl-agents rl-day">
       <h2>While you were away</h2>
-      <section aria-labelledby="rl-day-foryou">
-        <h3 id="rl-day-foryou">For you{docs.count !== undefined && ` · ${docs.count} open`}</h3>
-        <p className="rl-note">Documents of the open sessions. A closed session keeps its own on its page.</p>
-        <ForYou />
-      </section>
       <section aria-labelledby="rl-day-drivers">
         <h3 id="rl-day-drivers">Drivers</h3>
-        <Drivers titleOf={titleOf} />
+        <Drivers of={drivers} titleOf={titleOf} />
+      </section>
+      <section aria-labelledby="rl-day-foryou">
+        <h3 id="rl-day-foryou">For you{open}</h3>
+        <p className="rl-note">Documents of the open sessions. A closed session keeps its own on its page.</p>
+        <ForYou above={above} />
       </section>
       <section aria-labelledby="rl-day-journal">
         <h3 id="rl-day-journal">The journal</h3>
@@ -102,19 +113,24 @@ function DayJournal({ titleOf }: { titleOf: (id: string) => string | undefined }
   );
 }
 
-/** The FOR YOU documents: the open ones, and the done ones behind their count. */
-function ForYou() {
+/** The FOR YOU documents: the open ones, and the done ones behind their count.
+ *  `above`: what is drawn over them. */
+function ForYou({ above }: { above: string }) {
   const [showDone, setShowDone] = useState(false);
   const [doneCount, setDoneCount] = useState(0);
+  const open = useDocPages(false);
+  const openRows = open.data?.pages.flatMap((p) => p.items.map((d) => d.id)) ?? [];
   return (
     <>
-      <ForYouList done={false} onCount={setDoneCount} />
+      <ForYouList done={false} above={above} onCount={setDoneCount} />
       {doneCount > 0 && (
         <button type="button" className="rl-soft" aria-expanded={showDone} onClick={() => setShowDone((s) => !s)}>
           Done · {doneCount}
         </button>
       )}
-      {showDone && doneCount > 0 && <ForYouList done />}
+      {showDone && doneCount > 0 && (
+        <ForYouList done above={[above, ...openRows, open.hasNextPage, open.isFetchNextPageError].join(" ")} />
+      )}
     </>
   );
 }
@@ -122,7 +138,7 @@ function ForYou() {
 /** The open or the done FOR YOU documents of the open sessions, last written
  *  first, a page at a time — two reads, so a page of done ones cannot hide an
  *  open one. */
-function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) => void }) {
+function ForYouList({ done, above, onCount }: { done: boolean; above: string; onCount?: (n: number) => void }) {
   const q = useDocPages(done);
   const count = q.data?.pages[0]?.done_count;
   useEffect(() => {
@@ -139,7 +155,7 @@ function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) =>
   return (
     <>
       {!done && items.length === 0 && !q.hasNextPage && <p className="rl-empty">No open FOR YOU documents.</p>}
-      <DocRows items={items} done={done} />
+      <DocRows items={items} done={done} above={above} />
       {q.hasNextPage && (
         <button type="button" className="rl-soft" disabled={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()}>
           {q.isFetchingNextPage ? "Reading…" : "Older documents"}
@@ -155,10 +171,15 @@ function ForYouList({ done, onCount }: { done: boolean; onCount?: (n: number) =>
 }
 
 /** Each open Driver, with the cards its station counts (its own and those of
- *  the sessions it directs), each opening in the Queue, and the way to its Log
- *  on the radio. Then those that stand under none. */
-function Drivers({ titleOf }: { titleOf: (id: string) => string | undefined }) {
-  const { state, stood, list, rest } = useStations(useDesk());
+ *  the sessions it directs), each opening there, beside this page, and the way
+ *  to its Log on the radio. Then those that stand under none. */
+function Drivers({
+  of: { state, stood, list, rest },
+  titleOf,
+}: {
+  of: ReturnType<typeof useStations>;
+  titleOf: (id: string) => string | undefined;
+}) {
   if (state.state === "failed")
     return (
       <p className="rl-alert" role="alert">
@@ -192,7 +213,7 @@ function Drivers({ titleOf }: { titleOf: (id: string) => string | undefined }) {
   );
 }
 
-/** Cards as rows into the Queue; one of another session than `own` names it. */
+/** Cards as rows, each opening at its station; one of another session than `own` names it. */
 function DriverCards({
   cards,
   own,
@@ -208,7 +229,7 @@ function DriverCards({
       key={card.choice_id}
       card={card}
       of={card.session_id === own ? undefined : (titleOf(card.session_id) ?? card.session_id)}
-      onClick={() => navigate(`${RELAY_BASE}/queue?card=${encodeURIComponent(card.choice_id)}`)}
+      onClick={() => navigate(relayCardPath(card.choice_id, DAY_PATH))}
     />
   ));
 }

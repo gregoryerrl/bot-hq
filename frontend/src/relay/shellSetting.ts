@@ -37,9 +37,10 @@ export const libraryFilePath = (project: string, file: string) => `${HOSTED_BASE
 export const relaySessionPath = (id: string) => `${RELAY_BASE}/sessions/${encodeURIComponent(id)}`;
 /** That page with one of the session's custom documents open. */
 export const relayDocPath = (id: string, slug: string) => `${relaySessionPath(id)}?doc=${encodeURIComponent(slug)}`;
-/** The Desk with that open card in place in the Driver radio, at the station it
- *  stands under. */
-export const relayCardPath = (choiceId: string) => `${RELAY_BASE}?open=${encodeURIComponent(choiceId)}`;
+export const DAY_PATH = `${RELAY_BASE}/day`;
+/** The Desk, or the `page` the user is on, with that open card in place in the
+ *  Driver radio, at the station it stands under. */
+export const relayCardPath = (choiceId: string, page = RELAY_BASE) => `${page}?open=${encodeURIComponent(choiceId)}`;
 /** The same for a document for the user, by its id. */
 export const relayStationDocPath = (id: number) => `${RELAY_BASE}?doc=${id}`;
 /** The Desk with that Driver tuned in the radio, on its chat. */

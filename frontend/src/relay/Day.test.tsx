@@ -207,10 +207,15 @@ const openJournal = async () =>
   fireEvent.click(await main().findByRole("button", { name: "Show what happened, row by row" }));
 
 describe("Day", () => {
-  it("puts his list and the Drivers' cards before the journal, and reads no journal until it is opened", async () => {
+  it("puts the Drivers' cards and his list before the journal, and reads no journal until it is opened", async () => {
     renderDay();
     await main().findByRole("listitem", { name: "Driver alpha driver" });
-    expect(main().getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual(["For you · 2 open", "Drivers", "The journal"]);
+    await main().findByRole("heading", { name: "For you · 1 of 2 open" });
+    expect(main().getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
+      "Drivers",
+      "For you · 1 of 2 open",
+      "The journal",
+    ]);
     expect(journalCalls).toEqual([]);
     await openJournal();
     await waitFor(() => expect(journalCalls).toHaveLength(1));
@@ -301,7 +306,8 @@ describe("Day", () => {
 
   it("says one number of open documents, on the tab, over the list and on the Desk", async () => {
     const router = renderDay();
-    expect(await main().findByRole("heading", { name: "For you · 2 open" })).toBeInTheDocument();
+    // The first page ends before the last one: the number of all stands there too.
+    expect(await main().findByRole("heading", { name: "For you · 1 of 2 open" })).toBeInTheDocument();
     const tab = within(screen.getByRole("navigation", { name: "Relay pages" }));
     expect(tab.getByLabelText("2 documents for you")).toHaveTextContent("2");
     fireEvent.click(tab.getByRole("link", { name: "Desk" }));
@@ -318,6 +324,7 @@ describe("Day", () => {
     expect(await main().findByText("deploy-command")).toBeInTheDocument();
     fireEvent.click(main().getByRole("button", { name: "Older documents" }));
     expect(await main().findByText("older-doc")).toBeInTheDocument();
+    expect(main().getByRole("heading", { name: "For you · 2 open" })).toBeInTheDocument();
     expect(itemCalls).toEqual([
       { before: null, done: false, limit: null },
       { before: CURSOR, done: false, limit: null },
@@ -341,6 +348,27 @@ describe("Day", () => {
     expect(mockInvoke).toHaveBeenCalledWith("set_action_item_done", { id: 9, done: false });
     expect(await main().findByRole("button", { name: "Done · 1" })).toHaveAttribute("aria-expanded", "true");
     expect(main().getByRole("button", { name: "Not done: settled-doc" })).toBeInTheDocument();
+  });
+
+  // The Drivers' cards stand above his documents: one that comes moves them.
+  it("marks nothing done by a still mouse once a Driver's card above has come", async () => {
+    renderDay();
+    const done = await main().findByRole("button", { name: "Done: deploy-command" });
+    let y = 100;
+    const move = () => {
+      fireEvent.mouseMove(window, { clientX: 300, clientY: (y += 50) });
+      fireEvent.mouseMove(window, { clientX: 300, clientY: (y += 50) });
+    };
+    move();
+    tray = [...tray, question("s-1", "c-1", "Which parser?")];
+    fire("session:pending_choice", { session_id: "s-1", choice_id: "c-1" });
+    await main().findByText("Which parser?");
+    fireEvent.click(done, { detail: 1, clientX: 300, clientY: y });
+    expect(main().getByText("Move the mouse first")).toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith("set_action_item_done", expect.anything());
+    move();
+    fireEvent.click(done, { detail: 1, clientX: 300, clientY: y });
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("set_action_item_done", { id: 9, done: true }));
   });
 
   it("says so when an item could not be marked, and leaves it where it is", async () => {
@@ -372,6 +400,15 @@ describe("Day", () => {
     const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
     await waitFor(() => expect(radio.getByRole("tab", { name: "Log" })).toHaveAttribute("aria-selected", "true"));
     expect(router.state.location.search).toBe("?radio=s-drv&pane=log");
+  });
+
+  it("opens a card at its station, beside Day", async () => {
+    const router = renderDay();
+    const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
+    fireEvent.click(await driver.findByRole("button", { name: /Which slice next\?$/ }));
+    const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
+    expect(await radio.findByRole("region", { name: /^Question from/ })).toBeInTheDocument();
+    expect(router.state.location).toMatchObject({ pathname: "/relay/day", search: "?open=c-drv" });
   });
 
   it("counts the card of a session under a Driver as its station does, and names that session", async () => {
@@ -406,21 +443,5 @@ describe("Day", () => {
     // Picking a station by hand tunes it as before.
     fireEvent.click(radio.getByRole("button", { name: /alpha/ }));
     expect(await radio.findByRole("tab", { name: "Chat" })).toHaveAttribute("aria-selected", "true");
-  });
-
-  it("opens a Driver's card in the Queue", async () => {
-    const router = createMemoryRouter(
-      [{ path: "relay/*", element: <RelayApp classicPages={[]} /> }],
-      { initialEntries: ["/relay/day"] },
-    );
-    render(
-      <Providers>
-        <RouterProvider router={router} />
-      </Providers>,
-    );
-    const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
-    fireEvent.click(await driver.findByRole("button", { name: /Which slice next\?/ }));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/relay/queue"));
-    expect(router.state.location.search).toBe("?card=c-drv");
   });
 });

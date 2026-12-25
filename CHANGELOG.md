@@ -31,6 +31,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: Records lists a project's scopes, and each opens to its whole text.** An opened project showed its ⛔ lines, and one of them could fill the page. It is a list now: the scope's heading and how many ⛔ lines it has. A click on one shows what the project's focus file says of it, word for word; a very long one shows its beginning, and a button shows the rest. A scope that says when it was opened no longer stands among the dated entries.
 
+**Relay: on Day the cards come first, and open beside it.** The Drivers' cards stood under a page of documents, although only a card holds a session up. They stand above them now. A card on Day opens at its Driver's station, as on the Desk, and you stay on Day. The heading says how many of the open documents are listed so far, "20 of 28 open".
+
 **Relay: a Driver's Chat keeps what was said while it works.** The Chat read the session's newest 200 rows, and every tool call is a row: after half an hour of a Driver's work your words and its answers were gone, and the pane said "Nothing said between you and this Driver yet." It reads the Driver's own last 200 lines now, its halts among them, however many tool calls stand between. Your own words are never left out because the Driver's lines start later; where they do, one line says so. The sentence stands only where really nothing was said.
 
 **Relay: a station's line is the Driver's own.** It showed the session's last message, so your answer to a card stood there as if the Driver had said it. It shows the Driver's last words now, a halt's reason included, and when it said them.
