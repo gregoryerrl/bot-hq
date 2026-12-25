@@ -248,6 +248,7 @@
 /* Parked and a Driver's move need nobody: no colour of a halt. */
 .relay .rl-parked .rl-tmeta b { background: var(--surf3); color: var(--mute); }
 .relay .rl-clamp2,
+.relay .rl-rcard .rl-clamp2,
 .relay .rl-inlist strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .relay .rl-topic {
   /* A button centres what it holds: a one-line title keeps to the top. */
@@ -535,7 +536,9 @@
 .relay .rl-rscroll .rl-after { padding: 26px 19px; border-bottom: 1px solid var(--line); }
 .relay .rl-rcard small { display: block; font-size: 12px; color: var(--dim); }
 .relay .rl-rcard strong { font-weight: inherit; }
-.relay .rl-rcard span { display: block; margin-top: 6px; font-size: 12px; color: var(--driver); white-space: pre-line; overflow-wrap: anywhere; }
+.relay .rl-rcard span { display: block; margin-top: 6px; font-size: 12px; color: var(--mute); white-space: pre-line; overflow-wrap: anywhere; }
+/* The colour of what is being worked; what waits or rests does not wear it. */
+.relay .rl-rcard .rl-live { color: var(--driver); }
 @media (max-height: 800px) {
   .relay .rl-station { padding-block: 6px; }
   .relay .rl-standing { padding-top: 10px; }

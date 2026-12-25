@@ -584,7 +584,7 @@ function Moves({
               {elsewhere(i.project)}
               {i.ref && <b>{refLabel(i.ref)} </b>}
               {i.title}
-              <span>{i.reason}</span>
+              <span className={m === "watching" ? "rl-live" : undefined}>{i.reason}</span>
             </button>
           ))}
         </section>

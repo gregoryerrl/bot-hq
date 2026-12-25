@@ -1346,6 +1346,20 @@ describe("the radio's Log and Control", () => {
     await waitFor(() => expect(calls("close_session")).toEqual([["close_session", { sessionId: "s-1", archive: true }]]));
   });
 
+  it("says in how many work items its sessions stand and what Close does, and colours only what is worked", async () => {
+    created = [session("s-new", "review the parser #7", "reading")];
+    projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    const under = within(await radio().findByRole("region", { name: "Sessions here" }));
+    expect(await under.findByRole("heading", { name: "Sessions here · 2 in 1 work item" })).toBeInTheDocument();
+    expect(radio().getByText(/^Close… asks first\. It stops the runtime and archives the session;/)).toBeInTheDocument();
+    const reason = (title: RegExp) => under.getByRole("button", { name: title }).querySelector("span");
+    expect(reason(/review the parser/)).toHaveClass("rl-live", "rl-clamp2");
+    expect(reason(/fix the parser/)).not.toHaveClass("rl-live");
+  });
+
   it("controls the sessions that stand under no Driver too", async () => {
     pending = [tray("s-b", "choice", "Which colour?")];
     renderRelay();

@@ -38,6 +38,7 @@ export function useSessionStateLine(sessionId: string) {
 }
 
 const PAUSE_HELP = "Pause stops its turn and holds every wake until it is resumed or sent a message.";
+const CLOSE_HELP = "Close… asks first. It stops the runtime and archives the session; Reopen on its page brings it back.";
 
 /**
  * A session's Pause, Resume and Close — the classic session's own commands,
@@ -107,7 +108,7 @@ export function ControlButtons({ controls: c }: { controls: Controls }) {
           Pause
         </button>
       )}
-      <button type="button" className="rl-soft" disabled={c.busy || c.confirm !== null} onClick={c.askClose}>
+      <button type="button" className="rl-soft" title={CLOSE_HELP} disabled={c.busy || c.confirm !== null} onClick={c.askClose}>
         Close…
       </button>
     </>
@@ -180,6 +181,7 @@ export function SessionControls({
         <ControlButtons controls={controls} />
       </div>
       <small>{PAUSE_HELP}</small>
+      <small>{CLOSE_HELP}</small>
       <ControlAsk controls={controls} noun={noun} title={title} />
     </section>
   );

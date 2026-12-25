@@ -7,6 +7,10 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**Relay: a station's Control is short enough to scan.** Each session's row carried its whole halt, so the Driver's context and its handoff lay far down. A row has two lines of it now; the whole stands in Standing. The pane says what "Close…" does before you click it, and in how many work items its sessions stand, which is what Standing counts.
+
+**Relay: the colour of running work is kept for running work.** In a station's Standing and Control, halted, held and parked rows were written in the same green as what is being worked.
+
 **Relay: Records shows what was added to a project's focus last.** Entries with a date in their heading were only counted, although they often replace what the scopes above them say. They are listed now under the scopes, the file's last one first, and the page says that they can replace what stands above.
 
 **Relay: a session's documents open on their newest part.** Agents add to a document at its end, and the page showed its oldest lines first. It opens now on the part added last, and each document that was added to has a "Newest part" button. When the session has gone on for more than an hour since its newest document, a line over it says how old that document is.

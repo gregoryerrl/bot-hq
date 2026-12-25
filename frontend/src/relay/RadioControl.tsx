@@ -7,6 +7,7 @@ import { ScheduledRuns } from "../components/ScheduledRuns";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
 import type { ContextReadingView, SessionDocumentView, SessionTrayView } from "../lib/bindings";
+import { cn } from "../lib/cn";
 import { authorLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
 import { useContextStore } from "../stores/context";
 import { rowToTop } from "./inView";
@@ -142,6 +143,8 @@ function SessionsUnder({ place, own, above }: { place: Pick<Station, "items">; o
   const gates = useTauriQuery<SessionTrayView[]>("list_scheduled_gates", {}, { refetchInterval: HALT_REFRESH_MS });
   const gatesOf = (id: string) => (gates.data ?? []).filter((g) => g.session_id === id);
   const sessions = place.items.flatMap((i) => i.members).filter((m) => m.kind === "session");
+  // Standing counts work items, and several sessions can share one.
+  const items = place.items.filter((i) => i.members.some((m) => m.kind === "session")).length;
   return (
     <section aria-label="Sessions here" ref={list}>
       {gates.isError && (
@@ -150,7 +153,10 @@ function SessionsUnder({ place, own, above }: { place: Pick<Station, "items">; o
         </p>
       )}
       {own && gatesOf(own).length > 0 && <Scheduled sessionId={own} rows={gatesOf(own)} />}
-      <h3 className="rl-sect">Sessions here · {sessions.length}</h3>
+      <h3 className="rl-sect">
+        Sessions here · {sessions.length}
+        {items < sessions.length && ` in ${items} work item${items === 1 ? "" : "s"}`}
+      </h3>
       {sessions.length === 0 && <p className="rl-empty">No session stands here.</p>}
       {sessions.map((s, i) => (
         <Fragment key={s.id}>
@@ -161,7 +167,8 @@ function SessionsUnder({ place, own, above }: { place: Pick<Station, "items">; o
             onClick={once(() => setOpenId(s.id === openId ? null : s.id))}
           >
             {s.title}
-            {s.id !== openId && <span>{s.reason}</span>}
+            {/* Two lines of it: whole, a few halts pushed Context out of reach. */}
+            {s.id !== openId && <span className={cn("rl-clamp2", s.move === "watching" && "rl-live")}>{s.reason}</span>}
           </button>
           {gatesOf(s.id).length > 0 && <Scheduled sessionId={s.id} rows={gatesOf(s.id)} />}
           {s.id === openId && (
