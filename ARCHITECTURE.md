@@ -1706,7 +1706,11 @@ phase and number of open cards, without the roster.
 Every address recorded for a participant is masked in each `app_control` reply,
 a refusal included, and in a watch's wake row, wherever the text came from; one
 cut by the end of a page or a line as well. `session` lists an account by its
-folder alone. Nothing else is masked, and the window shows what it showed.
+folder alone. A card's command is masked in the reply as well; what runs and
+what the user sees are not. Two edges: a page that ends inside an address's
+name, before the `@`, shows that piece, and a text that begins with an address
+whose name is the end of a recorded one (same domain) is masked too. The window
+shows what it showed.
 
 `send_session_message` / `session_message_status` (`signaling::bridge::peer_relay`)
 are the narrow sibling of the controller's `send`: attributed PEER text into
