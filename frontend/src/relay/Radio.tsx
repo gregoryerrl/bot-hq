@@ -1,9 +1,9 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from "react";
+import { Fragment, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { wakesLabel } from "../lib/attention";
-import type { OpenSessionHalt, SessionPause } from "../lib/bindings";
+import type { SessionPause } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { haltAuthor } from "../lib/heldBy";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
@@ -15,8 +15,9 @@ import type { Card, Outcome } from "./cards";
 import { CriticalStrip } from "./CriticalStrip";
 import type { CriticalStep } from "./critical";
 import { StationDocs } from "./ForYouDocs";
+import { useRowStays } from "./inView";
 import { MessageBox } from "./MessageBox";
-import { MOVE_LABEL, type Member, type Move, type WorkItem } from "./model";
+import { MOVE_LABEL, refLabel, type Member, type Move } from "./model";
 import { Icon, Sprite } from "./Pixels";
 import { once } from "./once";
 import { CardAfter, QueueCard } from "./QueueCard";
@@ -24,11 +25,12 @@ import { RadioChat } from "./RadioChat";
 import { RadioControl, RadioLog, UndrivenControl } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
 import { RELAY_BASE } from "./shellSetting";
-import { NO_DRIVER, docsOf, waitingAt, wakesLater, type DriverOf, type Station, type Undriven } from "./stations";
+import { NO_DRIVER, docsOf, waitingAt, wakesLater, type Station, type Undriven } from "./stations";
 import { memberPath } from "./Tile";
-import { STATION_DOCS_MAX, useCritical, useDesk, type StationDocsRead } from "./useRelayData";
+import { STATION_DOCS_MAX, useCritical, useDesk, type Desk, type StationDocsRead } from "./useRelayData";
 import { useStations } from "./useStations";
 import { When } from "./When";
+import { WorkerDetail, type SessionMember } from "./WorkerDetail";
 
 type Pane = "chat" | "standing" | "cards" | "docs" | "log" | "watches" | "control";
 const PANES: Pane[] = ["chat", "standing", "cards", "docs", "log", "watches", "control"];
@@ -266,8 +268,7 @@ export function Radio() {
           }}
           docs={docs}
           link={link}
-          halts={desk.halts}
-          driverOf={desk.driverOf}
+          desk={desk}
           now={now}
         />
       )}
@@ -338,8 +339,7 @@ function Tuned({
   card,
   docs,
   link,
-  halts,
-  driverOf,
+  desk,
   now,
 }: {
   place: Station | Undriven;
@@ -351,8 +351,7 @@ function Tuned({
   docs: StationDocsRead;
   /** The document a tile's link asked for. */
   link: { doc: number; nth: number } | null;
-  halts: OpenSessionHalt[];
-  driverOf: DriverOf;
+  desk: Desk;
   now: number;
 }) {
   // The place can be as it last stood; the cards that are open are known.
@@ -398,8 +397,8 @@ function Tuned({
           <Moves
             place={place}
             station={station}
-            halts={halts}
-            driverOf={driverOf}
+            desk={desk}
+            now={now}
             onCard={card.onOpen}
             docs={docs}
             onDocs={() => onPane("docs")}
@@ -474,8 +473,8 @@ function DriverRecord({ station, now }: { station: Station; now: number }) {
 function Moves({
   place,
   station,
-  halts,
-  driverOf,
+  desk,
+  now,
   onCard,
   docs,
   onDocs,
@@ -483,33 +482,81 @@ function Moves({
 }: {
   place: Station | Undriven;
   station: Station | null;
-  halts: OpenSessionHalt[];
-  driverOf: DriverOf;
+  desk: Desk;
+  now: number;
   onCard: (choiceId: string) => void;
   docs: StationDocsRead;
   onDocs: () => void;
   onChat: () => void;
 }) {
   const navigate = useNavigate();
-  // A halted session opens in place, one at a time; the one being answered
-  // stays, with what is typed to it, also when it is no longer the user's move.
-  const [openId, setOpenId] = useState<string | null>(null);
+  // A session opens in place, one at a time, wherever its row stands: it stays
+  // open when its move changes. One the user answers (`answering`) keeps its
+  // row, with what is typed to it, also when it is no longer their move.
+  const [open, setOpen] = useState<{ id: string; answering: boolean } | null>(null);
   const [replied, setReplied] = useState<string | null>(null);
+  const [doc, setDoc] = useState<{ session: string; slug: string } | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  useRowStays(list, open?.id ?? null);
+  const toggle = (id: string, isOpen: boolean) =>
+    once(() => {
+      setReplied(null);
+      setDoc(null);
+      setOpen(isOpen ? null : { id, answering: false });
+    });
   const halted = place.items
     .flatMap((i) => i.members)
     .filter((who) => who.kind === "session")
-    .filter((who) => who.id === openId || place.yours.members.includes(who));
-  const open = (item: WorkItem) => navigate(memberPath(item.members.find((m) => m.move === item.move) ?? item.members[0]));
+    .filter((who) => (open?.answering && who.id === open.id) || place.yours.members.includes(who));
+  // What else belongs to an item on the user's move and has no other row; and
+  // the session being read, when it has put up a card.
+  const beside = place.items
+    .filter((i) => i.move === "yours")
+    .flatMap((item) => item.members.map((who) => ({ who, item })))
+    .filter(({ who }) =>
+      who.kind === "task" ? who.move !== "yours" : !halted.includes(who) && (who.move !== "yours" || who.id === open?.id),
+    );
   const rowsOf = (m: Move) => (m === "yours" ? [] : place.items.filter((i) => i.move === m));
   const elsewhere = (project: string | null | undefined) =>
     project !== place.project && <small>{projectName(project)}</small>;
+  const detail = (who: SessionMember, box?: ReactNode) => (
+    <WorkerDetail
+      who={who}
+      desk={desk}
+      now={now}
+      openDoc={doc?.session === who.id ? doc.slug : null}
+      onDoc={(slug) => setDoc(slug === null ? null : { session: who.id, slug })}
+      box={box}
+    />
+  );
+  const sessionRow = (who: SessionMember, over: ReactNode, box?: ReactNode) => {
+    const isOpen = who.id === open?.id;
+    return (
+      <Fragment key={who.id}>
+        <button type="button" className="rl-rcard rl-opens" aria-expanded={isOpen} onClick={toggle(who.id, isOpen)}>
+          {over}
+          {who.title}
+          {!isOpen && <span className="rl-clamp4">{who.reason}</span>}
+        </button>
+        {isOpen && detail(who, box)}
+      </Fragment>
+    );
+  };
+  // A task is read on its own page.
+  const taskRow = (who: Member, line: ReactNode, over: ReactNode = elsewhere(who.project)) => (
+    <button key={memberPath(who)} type="button" className="rl-rcard rl-opens" onClick={() => navigate(memberPath(who))}>
+      {over}
+      {who.title}
+      {line}
+    </button>
+  );
   // Without a named project only what its Driver instructed stands under the
   // station; its own cards and halt always do.
   const moves = typeof place.project === "string" || place.items.length > 0 ? MOVES : MOVES.slice(0, 1);
   const own = place.yours.docs;
   const unread = docs.failed && !docs.items;
   return (
-    <>
+    <div ref={list}>
       {moves.map((m) => (
         <section key={m} aria-label={MOVE_LABEL[m]}>
           <h3 className="rl-sect">
@@ -524,7 +571,7 @@ function Moves({
           )}
           {m === "yours" && station?.yours.ownHalt && (
             // Its reason stands whole above; the chat is where it is answered.
-            <button type="button" className="rl-rcard" onClick={onChat}>
+            <button type="button" className="rl-rcard rl-opens" onClick={onChat}>
               {station.title}
               <span>{station.haltWords}</span>
             </button>
@@ -537,43 +584,29 @@ function Moves({
             </p>
           )}
           {m === "yours" &&
-            halted.map((who) => (
-              <Fragment key={who.id}>
-                <button
-                  type="button"
-                  className="rl-rcard rl-opens"
-                  aria-expanded={who.id === openId}
-                  onClick={(e) => {
-                    if (e.detail > 1) return;
-                    setReplied(null);
-                    setOpenId(who.id === openId ? null : who.id);
+            halted.map((who) =>
+              sessionRow(
+                who,
+                elsewhere(who.project),
+                <HaltedBox
+                  who={who}
+                  halted={desk.halts.some((h) => h.session_id === who.id)}
+                  directed={!!station && !!desk.driverOf[who.id]}
+                  onAnswering={() => setOpen((was) => (was?.answering ? was : { id: who.id, answering: true }))}
+                  onSent={() => {
+                    setOpen(null);
+                    setReplied(who.title);
                   }}
-                >
-                  {elsewhere(who.project)}
-                  {who.title}
-                  {who.id !== openId && <span>{who.reason}</span>}
-                </button>
-                {who.id === openId && (
-                  <WorkerHalt
-                    who={who}
-                    halt={halts.find((h) => h.session_id === who.id)}
-                    directed={!!station && !!driverOf[who.id]}
-                    onSent={() => {
-                      setOpenId(null);
-                      setReplied(who.title);
-                    }}
-                  />
-                )}
-              </Fragment>
-            ))}
+                />,
+              ),
+            )}
           {m === "yours" &&
             place.yours.members
               .filter((who) => who.kind === "task")
-              .map((who) => (
-                <button key={memberPath(who)} type="button" className="rl-rcard" onClick={() => navigate(memberPath(who))}>
-                  {elsewhere(who.project)}
-                  {who.title}
-                  {who.asks ? (
+              .map((who) =>
+                taskRow(
+                  who,
+                  who.asks ? (
                     // Whole here; it is answered on the task's page.
                     who.asks.map((a, i) => (
                       <span key={i}>
@@ -583,13 +616,24 @@ function Moves({
                     ))
                   ) : (
                     <span>{who.reason}</span>
-                  )}
-                </button>
-              ))}
+                  ),
+                ),
+              )}
+          {m === "yours" &&
+            beside.map(({ who, item }) => {
+              const why = (
+                <small>
+                  {who.move === "yours"
+                    ? "Its card stands above"
+                    : `Not your move, on the same work item${item.ref ? ` (${refLabel(item.ref)})` : ""}`}
+                </small>
+              );
+              return who.kind === "session" ? sessionRow(who, why) : taskRow(who, <span className="rl-clamp2">{who.reason}</span>, why);
+            })}
           {m === "yours" && own.length > 0 && (
             // One row for them all: each stands in Docs, and listed here they
             // pushed what is watched and parked out of view.
-            <button type="button" className="rl-rcard" onClick={once(onDocs)}>
+            <button type="button" className="rl-rcard rl-opens" onClick={once(onDocs)}>
               {docsWords(own.length)}
               <span>
                 Listed in Docs; the newest is {own[0].slug}.
@@ -597,13 +641,31 @@ function Moves({
               </span>
             </button>
           )}
-          {rowsOf(m).map((i) => (
-            <button key={i.key} type="button" className="rl-rcard" onClick={() => open(i)}>
-              {elsewhere(i.project)}
-              {i.title}
-              <span className={m === "watching" ? "rl-live" : undefined}>{i.reason}</span>
-            </button>
-          ))}
+          {rowsOf(m).map((i) => {
+            const sessions = i.members.filter((who) => who.kind === "session");
+            const line = <span className={cn("rl-clamp2", m === "watching" && "rl-live")}>{i.reason}</span>;
+            const isOpen = !open?.answering && sessions.some((who) => who.id === open?.id);
+            const lead = sessions.find((who) => who.move === m) ?? sessions[0];
+            return !lead ? (
+              taskRow(i.members.find((who) => who.move === m) ?? i.members[0], line)
+            ) : (
+              <Fragment key={i.key}>
+                <button type="button" className="rl-rcard rl-opens" aria-expanded={isOpen} onClick={toggle(lead.id, isOpen)}>
+                  {elsewhere(i.project)}
+                  {i.title}
+                  {!isOpen && line}
+                </button>
+                {isOpen &&
+                  sessions.map((who) => (
+                    <Fragment key={who.id}>
+                      {i.members.length > 1 && <h4 className="rl-which">{who.title}</h4>}
+                      {detail(who)}
+                    </Fragment>
+                  ))}
+                {isOpen && i.members.filter((who) => who.kind === "task").map((who) => taskRow(who, <span>{who.reason}</span>))}
+              </Fragment>
+            );
+          })}
         </section>
       ))}
       {station && typeof station.project !== "string" && (
@@ -613,38 +675,29 @@ function Moves({
             : "Reading its project…"}
         </p>
       )}
-    </>
+    </div>
   );
 }
 
-/** A halted session answered in place: its halt whole, and one message to it. */
-function WorkerHalt({
+/** One message to a halted session, under its halt. */
+function HaltedBox({
   who,
-  halt,
+  halted,
   directed,
+  onAnswering,
   onSent,
 }: {
-  who: Extract<Member, { kind: "session" }>;
-  halt: OpenSessionHalt | undefined;
+  who: SessionMember;
+  halted: boolean;
   /** Does a Driver direct it? */
   directed: boolean;
+  /** The user is in the box. */
+  onAnswering: () => void;
   onSent: () => void;
 }) {
-  const { labels } = useParticipantLabels(who.id);
   return (
-    <div className="rl-reply">
-      {halt ? (
-        <>
-          <small>
-            Halted by {haltAuthor(halt.declared_by, (by) => authorLabel(by, labels)) || "a participant"} at{" "}
-            <When at={halt.declared_at} />
-            {halt.driver?.cannot_be_woken && ` · its Driver cannot be woken: ${halt.driver.cannot_be_woken}`}
-          </small>
-          <p>{halt.reason}</p>
-        </>
-      ) : (
-        <p>It is not halted any more: {who.reason}</p>
-      )}
+    <div onFocus={onAnswering} onChange={onAnswering}>
+      {!halted && <p>It is not halted any more.</p>}
       <MessageBox
         sessionId={who.id}
         whose="This session"
@@ -653,7 +706,7 @@ function WorkerHalt({
         placeholder="Message this session…"
         effect={
           [
-            halt && "A message ends the halt.",
+            halted && "A message ends the halt.",
             directed && "It goes past the Driver: the session's next halt is your move, until its Driver writes to it again.",
           ]
             .filter(Boolean)
@@ -689,22 +742,10 @@ function Cards({ cards, open }: { cards: Card[]; open: OpenCard }) {
   useEffect(() => {
     if (outcome) focusOf(after.current);
   }, [outcome]);
-  // A card that opens is shown from its row on, at the top of the pane, not
-  // where the last one was scrolled to. After that a row that comes or goes
-  // above it must not move the card's buttons under the pointer (WebKit does
-  // not anchor a scroll by itself). A pane with nothing to scroll cannot make
-  // up for it, so the card also waits for the mouse (`beside`).
-  const stood = useRef<{ id: string; top: number } | null>(null);
-  useLayoutEffect(() => {
-    const row = pane.current?.querySelector<HTMLElement>('.rl-rcard[aria-expanded="true"]');
-    if (!pane.current || !row || !open.id) {
-      stood.current = null;
-      return;
-    }
-    if (stood.current?.id === open.id) pane.current.scrollTop += row.offsetTop - stood.current.top;
-    else pane.current.scrollTop += row.getBoundingClientRect().top - pane.current.getBoundingClientRect().top;
-    stood.current = { id: open.id, top: row.offsetTop };
-  });
+  // The card's buttons do not move under the pointer. A pane with nothing to
+  // scroll cannot make up for it, so the card also waits for the mouse
+  // (`beside`).
+  useRowStays(pane, open.id);
   return (
     <div className="rl-rscroll" ref={pane}>
       {open.id && !opened && <CardAfter ref={after} outcome={outcome} />}

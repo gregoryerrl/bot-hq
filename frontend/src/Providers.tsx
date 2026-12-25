@@ -166,6 +166,8 @@ export const RESYNC_KEYS = [
   "get_session_user_words",
   // And the Driver's own lines: a turn's last one may be in the lost batch.
   "get_driver_lines",
+  // A session's, where its row is open at a station.
+  "read_session_last_words",
   // Relay's radio Watches pane: no event says a watch changed; a resync
   // re-reads it with the rest.
   "list_session_watches",

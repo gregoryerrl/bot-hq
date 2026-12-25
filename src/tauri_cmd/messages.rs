@@ -94,6 +94,43 @@ async fn driver_lines(storage: &Storage, session_id: &str, limit: i64) -> anyhow
     Ok(DriverLinesView { rows: lines.rows.into_iter().map(AgentMessage::from).collect(), more: lines.more })
 }
 
+/// The last words in a session, whole: its own participants' and its Driver's.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type, PartialEq)]
+pub struct LastWordsView {
+    /// The newest text of any of its participants, and the halts declared
+    /// since (each call with its result). Empty when none said anything.
+    pub own: Vec<AgentMessage>,
+    /// The last message the Driver it stands under wrote into it, and when;
+    /// `None` when it wrote none or the session stands under none.
+    pub driver: Option<DriverWordsView>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type, PartialEq)]
+pub struct DriverWordsView {
+    pub text: String,
+    pub at: String,
+}
+
+/// What a session's participants said last and what its Driver last wrote to
+/// it, both whole, for a row that opens in place. The window's alone, as
+/// [`get_driver_lines`]. Read only.
+#[tauri::command]
+#[specta::specta]
+pub async fn read_session_last_words(
+    storage: tauri::State<'_, Arc<Storage>>,
+    session_id: String,
+) -> Result<LastWordsView, AppError> {
+    last_words(&storage, &session_id).await.map_err(|e| AppError::DbError(e.to_string()))
+}
+
+async fn last_words(storage: &Storage, session_id: &str) -> anyhow::Result<LastWordsView> {
+    let ids: Vec<i64> = storage.participants_for_session(session_id).await?.into_iter().map(|p| p.id).collect();
+    Ok(LastWordsView {
+        own: storage.last_own_line(&ids).await?.into_iter().map(AgentMessage::from).collect(),
+        driver: storage.last_direction(session_id).await?.map(|(text, at)| DriverWordsView { text, at }),
+    })
+}
+
 /// The command's dispatch, as a plain function so a test can reach it: which
 /// storage read each `(since_id, before_id, limit)` shape becomes. Extracted in
 /// round 9 — the command had NO test caller (its two tests were named after it
@@ -198,6 +235,27 @@ mod tests {
         let after = storage.messages_for_session("s1", Some(id1)).await.unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].content, "second");
+    }
+
+    /// A row that opens in place shows the newest text of whoever spoke last,
+    /// whole; a tool call or a pass after it takes nothing away.
+    #[tokio::test]
+    async fn a_sessions_last_words_are_its_newest_text_whole() {
+        let storage = Storage::memory().await.unwrap();
+        storage.create_session("s1", "t", None).await.unwrap();
+        storage.ensure_session_roster("s1", 2).await.unwrap();
+        assert_eq!(last_words(&storage, "s1").await.unwrap(), LastWordsView { own: vec![], driver: None });
+        let long = "Read it. ".repeat(3000);
+        for (by, kind, text) in [
+            ("hands", "text", "Done."),
+            ("eyes", "text", long.as_str()),
+            ("eyes", "tool_use", r#"{"input":{},"name":"Bash","tool_use_id":"b"}"#),
+            ("hands", "text", crate::core::pump::PASS_NOTICE),
+        ] {
+            storage.post_to_channel("s1", "participant", Some(by), kind, text, None).await.unwrap();
+        }
+        let own = last_words(&storage, "s1").await.unwrap().own;
+        assert_eq!(own.iter().map(|m| (m.author.as_str(), m.content.as_str())).collect::<Vec<_>>(), [("eyes", long.as_str())]);
     }
 
     /// The three shapes of the dispatch, through the function the command

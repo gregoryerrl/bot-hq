@@ -542,6 +542,18 @@
 .relay .rl-reply > small { color: var(--dim); font-size: 11.5px; }
 .relay .rl-reply > p { margin: 6px 0 12px; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .relay .rl-reply .rl-outbox { padding: 0; box-shadow: none; }
+/* One read in place: its halt, its last words, its Driver's, its documents. */
+.relay .rl-which { margin: 0; padding: 0 19px 6px; font-size: 13px; font-weight: 650; color: var(--ink); }
+.relay .rl-worker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.relay .rl-worker > p { margin: 0; }
+.relay .rl-worker small { color: var(--dim); font-size: 11.5px; }
+.relay .rl-worker a { color: var(--info); }
+.relay .rl-worker section { min-width: 0; padding-top: 9px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.relay .rl-worker .rl-words { margin-top: 5px; font-size: 13px; }
+.relay .rl-worker ul:not(:where(.rl-md *)) { list-style: none; margin: 4px 0 0; padding: 0; }
+.relay .rl-worker li > .rl-opens { display: block; width: 100%; padding: 6px 28px 6px 0; text-align: left; font-size: 13px; color: var(--text); background: none; border: 0; cursor: pointer; }
+.relay .rl-worker li > .rl-opens:hover { color: var(--grape); }
+.relay .rl-worker .rl-doc { padding: 4px 0 10px; border-top: 0; }
 .relay .rl-rscroll .rl-note { margin: 0; padding: 4px 19px 12px; }
 .relay .rl-rscroll .rl-q { font-size: 14px; }
 .relay .rl-rscroll .rl-after { padding: 26px 19px; border-bottom: 1px solid var(--line); }

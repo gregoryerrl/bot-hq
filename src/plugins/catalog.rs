@@ -212,10 +212,10 @@ mod tests {
         }
     }
 
-    /// The window's own reads of what a Driver said: no plugin can be granted them.
+    /// The window's own reads of what a session said: no plugin can be granted them.
     #[test]
     fn a_drivers_own_lines_are_not_listed() {
-        for name in ["get_driver_lines", "list_controller_sessions"] {
+        for name in ["get_driver_lines", "list_controller_sessions", "read_session_last_words"] {
             assert!(!CATALOG.iter().any(|e| e.name == name), "{name}");
         }
     }

@@ -25,13 +25,13 @@ const sessionPath = relaySessionPath;
 
 /** The session's documents, on the classic document pane's own query key (so
  *  `doc_changed` refreshes both). */
-function useDocs(sessionId: string) {
+export function useDocs(sessionId: string) {
   return useTauriQuery<SessionDocumentView[]>("session_doc_search", { sessionId });
 }
 
 /** A document's body, its Markdown drawn; of a long one the newest part, with
  *  the way to all of it. */
-function DocBody({ doc, sessionId }: { doc: SessionDocumentView; sessionId: string }) {
+export function DocBody({ doc, sessionId }: { doc: SessionDocumentView; sessionId: string }) {
   const { text, cut } = useMemo(() => newestPart(doc.body), [doc.body]);
   return (
     <section className="rl-doc" aria-label={doc.slug}>

@@ -76,6 +76,9 @@ let pending: unknown[];
 let slot: unknown;
 let tasks: unknown[] = [];
 let docs: unknown[] = [];
+/** The documents of every session that is no Driver's, and its last words. */
+let workerDocs: unknown[] = [];
+let lastWords: unknown;
 /** A halt as the Driver's own call of it is stored. */
 const haltCall = (id: number, reason: string, { at }: { at: string }) => ({
   ...msg(id, "driver", "tool_use", JSON.stringify({ input: { reason }, name: "mcp__bot-hq-signaling__mark_awaiting_user", tool_use_id: `t${id}` })),
@@ -145,6 +148,8 @@ beforeEach(() => {
   tasks = [];
   pending = [tray("s-1", "approval", "Push the branch?"), tray("s-drv", "choice", "Which slice next?")];
   docs = [];
+  workerDocs = [];
+  lastWords = { own: [], driver: null };
   forYou = [];
   forYouFail = false;
   stuck = [];
@@ -214,7 +219,9 @@ beforeEach(() => {
       case "native_tasks":
         return { project: { project: "alpha" }, tasks };
       case "session_doc_search":
-        return a["sessionId"] === "s-drv" ? docs : [];
+        return a["sessionId"] === "s-drv" ? docs : workerDocs;
+      case "read_session_last_words":
+        return lastWords;
       case "list_session_participants":
         return a["sessionId"] === "s-drv"
           ? [
@@ -615,7 +622,7 @@ describe("the Driver radio", () => {
     fireEvent.click(await within(station).findByRole("button", { name: "Yours 2" }));
     const row = await radio().findByRole("button", { name: /^fix the parser #7/ });
     fireEvent.click(row);
-    expect(radio().getByText((_, el) => el?.tagName === "P" && el.textContent === "Two ways to split it.\nWhich one?")).toBeInTheDocument();
+    expect(await radio().findByRole("region", { name: "Its halt" })).toHaveTextContent("Two ways to split it. Which one?");
     expect(radio().getByText(/A message ends the halt\. It goes past the Driver/)).toBeInTheDocument();
     const box = radio().getByRole("textbox", { name: "Message fix the parser #7" });
     fireEvent.change(box, { target: { value: "By module." } });
@@ -1210,6 +1217,102 @@ describe("the Driver radio", () => {
     } finally {
       box.mockRestore();
     }
+  });
+
+  describe("a session that is not the user's move, read in place", () => {
+    const wordsIn = (own: string, driver: string) => ({
+      own: [{ ...msg(20, "hands", "text", own), session_id: "s-b" }],
+      driver: { text: driver, at: "2026-12-21T10:30:00Z" },
+    });
+    const doc = (slug: string, updated_at: string) => ({ id: slug.length, session_id: "s-b", slug, phase: null, kind: null, body: `the text of ${slug}`, created_at: updated_at, updated_at });
+    const openRow = async () => {
+      drivers = [{ session_id: "s-b", driver: "s-drv" }];
+      const router = renderRelay();
+      const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+      fireEvent.click(alpha.getByRole("button", { name: "Watching 1" }));
+      fireEvent.click(await radio().findByRole("button", { name: /beta chore/, expanded: false }));
+      return router;
+    };
+
+    it("shows what it does, its last words, its Driver's to it and its documents, whole", async () => {
+      runtime = [{ session_id: "s-b", activity: "busy", slot0_busy: true, slot1_busy: false, busy_slots: [], pause_detail: null, slot0_health: null, slot1_health: null, attention: null }];
+      lastWords = wordsIn("First line.\n\nAnd **all** of the rest.", "Do the chore.\n\nThen report.");
+      workerDocs = [doc("plan", "2026-12-21T09:00:00Z"), doc("apply", "2026-12-21T11:00:00Z")];
+      const router = await openRow();
+      const own = within(await radio().findByRole("region", { name: "Its last words" }));
+      expect(own.getByText("all").closest("p")).toHaveTextContent("And all of the rest.");
+      expect(within(radio().getByRole("region", { name: "Its Driver's last words to it" })).getByText("Then report.")).toBeInTheDocument();
+      expect(await radio().findByText("Working")).toBeInTheDocument();
+      const docsOfIt = within(await radio().findByRole("region", { name: "Its documents" }));
+      expect(docsOfIt.getAllByRole("button").map((b) => b.textContent)).toEqual([
+        expect.stringMatching(/^apply/),
+        expect.stringMatching(/^plan/),
+      ]);
+      fireEvent.click(docsOfIt.getByRole("button", { name: /^plan/ }));
+      expect(docsOfIt.getByText("the text of plan")).toBeInTheDocument();
+      expect(radio().getByRole("link", { name: "Open the session" })).toHaveAttribute("href", "/relay/sessions/s-b");
+      // Nothing is sent from here, and he is still at the station.
+      expect(radio().queryByRole("textbox", { name: /beta chore/ })).toBeNull();
+      expect(router.state.location.pathname).toBe("/relay");
+    });
+
+    it("stays open with its document when its move changes, and says its halt once", async () => {
+      lastWords = wordsIn("Waiting for the build.", "Go on.");
+      workerDocs = [doc("plan", "2026-12-21T09:00:00Z")];
+      await openRow();
+      fireEvent.click(await radio().findByRole("button", { name: /^plan/ }));
+      const reason = "The build runs; it wakes me.";
+      halts = [{ session_id: "s-b", declared_by: "hands", reason, declared_at: "2026-12-21T11:00:00Z", wake_at: new Date(Date.now() + 3_600_000).toISOString(), at_rest: false, driver: null }];
+      const call = { ...haltCall(21, reason, { at: "2026-12-21T11:00:00Z" }), author: "hands", session_id: "s-b" };
+      lastWords = { own: [...(lastWords as { own: unknown[] }).own, call], driver: null };
+      act(() => fire("session:awaiting_user", { session_id: "s-b", agent: "hands", reason }));
+      act(() => fire("agent:messages:batch", [call]));
+      const parked = within(await radio().findByRole("region", { name: "Parked" }));
+      await waitFor(() => expect(parked.getByRole("button", { name: /beta chore/ })).toHaveAttribute("aria-expanded", "true"));
+      expect(parked.getByText("the text of plan")).toBeInTheDocument();
+      expect(parked.getAllByText(reason)).toHaveLength(1);
+      expect(await parked.findByText(/^Not running · halted · wakes /)).toBeInTheDocument();
+      // It halts for him: open still, with the box to answer it, and its words
+      // are those of the halt before, which has ended.
+      halts = [{ ...(halts[0] as object), reason: "Which one?", wake_at: null }];
+      act(() => fire("session:awaiting_user", { session_id: "s-b", agent: "hands", reason: "Which one?" }));
+      const mine = within(await radio().findByRole("region", { name: "Your move" }));
+      expect(await mine.findByRole("textbox", { name: "Message beta chore" })).toBeInTheDocument();
+      expect(mine.getByRole("button", { name: /beta chore/ })).toHaveAttribute("aria-expanded", "true");
+      expect(mine.getByText("the text of plan")).toBeInTheDocument();
+      expect(within(mine.getByRole("region", { name: "Its last words" })).getByText(reason)).toBeInTheDocument();
+      expect(mine.getByText("Halted — your move · not running")).toBeInTheDocument();
+    });
+
+    it("says who paused it beside its halt, and nothing of a ring that stopped by itself", async () => {
+      useActivityStore.setState({ bySession: { "s-b": "paused" } });
+      runtime = [{ session_id: "s-b", activity: "paused", slot0_busy: false, slot1_busy: false, busy_slots: [], pause_detail: "at_rest", slot0_health: null, slot1_health: null, attention: null }];
+      halts = [{ session_id: "s-b", declared_by: "system", reason: "a full lap of passes", declared_at: "2026-12-21T11:00:00Z", wake_at: null, at_rest: true, driver: { session: "s-drv", slug: "driver", held: false, cannot_be_woken: null } }];
+      drivers = [{ session_id: "s-b", driver: "s-drv" }];
+      renderRelay();
+      const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+      fireEvent.click(await alpha.findByRole("button", { name: "Parked 1" }));
+      fireEvent.click(await radio().findByRole("button", { name: /beta chore/, expanded: false }));
+      expect(await radio().findByText(/^Paused by you since .+ · at rest · its Driver's move$/)).toBeInTheDocument();
+      expect(within(radio().getByRole("region", { name: "Its halt" })).getByText(/^At rest since/)).toBeInTheDocument();
+      expect(radio().queryByText(/full lap/)).toBeNull();
+    });
+
+    it("names the other session of an item on his move, and says that a task leads to its page", async () => {
+      created = [session("s-2", "review the parser #7", "reading the diff")];
+      tasks = [{ id: 30, number: 3, title: "sort the shelf", status: "running", hold: false, archived_at: null, run: { sight: "working", asking: null, last_line: "sorting" } }];
+      const router = renderRelay();
+      const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+      fireEvent.click(await alpha.findByRole("button", { name: "Watching 1" }));
+      const mine = within(await radio().findByRole("region", { name: "Your move" }));
+      const other = await mine.findByRole("button", { name: "Not your move, on the same work item (#7) review the parser #7 reading the diff" });
+      fireEvent.click(other);
+      expect(await mine.findByText("Nothing said in it yet.")).toBeInTheDocument();
+      const task = within(radio().getByRole("region", { name: "Watching" })).getByRole("button", { name: "sort the shelf sorting" });
+      expect(task).toHaveClass("rl-opens");
+      fireEvent.click(task);
+      expect(router.state.location.pathname).toBe("/relay/tasks/alpha/30");
+    });
   });
 
   it("shows a document that opens from its row on, once its text stands there", async () => {

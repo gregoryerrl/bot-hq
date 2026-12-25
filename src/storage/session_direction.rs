@@ -168,6 +168,25 @@ impl Storage {
         .context("reading which controller last instructed each open session")
     }
 
+    /// The last message of the controller an open session stands under
+    /// ([`Self::session_drivers_open`]), whole, and when it was written: without
+    /// the host's line that names the sender, its secrets masked as stored.
+    pub async fn last_direction(&self, session_id: &str) -> Result<Option<(String, String)>> {
+        let Some(stands) = self.session_drivers_open().await?.into_iter().find(|r| r.session_id == session_id) else {
+            return Ok(None);
+        };
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT content, created_at FROM messages WHERE id = (SELECT MAX(message_id) FROM delegated_messages \
+             WHERE target_session = ? AND source_session = ? AND instr(request_id, ':') = 0)",
+        )
+        .bind(session_id)
+        .bind(&stands.driver)
+        .fetch_optional(&self.pool)
+        .await
+        .context("reading a controller's last message to a session")?;
+        Ok(row.and_then(|(content, at)| Some((content.split_once('\n')?.1.trim().to_owned(), at))))
+    }
+
     /// The finished calls of `operations` among the control audit's newest
     /// [`AUDIT_LOOKED_THROUGH`] rows, the newest first.
     pub async fn audited_directions(&self, operations: &[&str]) -> Result<Vec<AuditedDirection>> {
@@ -400,6 +419,7 @@ mod tests {
         };
         answered(&s, "q1", "w", &at(1), Some(r#"{"session_id":"driver","participant_id":1,"slug":"hands"}"#)).await;
         assert_eq!(said().await, (None, None));
+        assert_eq!(s.last_direction("w").await.unwrap(), None);
         write("brief", 2, "Delegated message from hands of driver:\n\n  **Start** with it.\nThen more.".into()).await;
         write("watch:4:9", 3, "Delegated message from hands of driver:\na notice".into()).await;
         write("relay:r1", 4, "Message from hands of driver:\na relay".into()).await;
@@ -407,6 +427,10 @@ mod tests {
         assert_eq!(said().await, (Some("**Start** with it.".into()), Some(at(2))));
         write("long", 5, format!("Delegated message from hands of driver:\n{}", "é".repeat(300))).await;
         assert_eq!(said().await.0.unwrap().len(), 200);
+        // Read for one session, it is whole.
+        write("whole", 6, format!("Delegated message from hands of driver:\n\nStart.\n{}", "é".repeat(5000))).await;
+        assert_eq!(s.last_direction("w").await.unwrap(), Some((format!("Start.\n{}", "é".repeat(5000)), at(6))));
+        assert_eq!(s.last_direction("driver").await.unwrap(), None);
     }
 
     #[test]

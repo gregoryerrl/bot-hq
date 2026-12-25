@@ -937,7 +937,12 @@ sessions and planner tasks its Driver was the last to instruct,
 instructed, and what stands under none has a last entry, "No Driver"; its Pause and halt as
 recorded — a Driver whose ring stopped by itself, on consensus, a full lap of
 passes or the round cap, reads "at rest" and counts only for its cards
-(`OpenSessionHalt.at_rest`); a chat of the user's recorded words, `get_session_user_words`, and
+(`OpenSessionHalt.at_rest`; the same mark, from the one rule
+`core::sequencer::halt_is_at_rest`, is on `get_session_halt`, on the event
+`session:awaiting_user` and on a journal row, and a session under a Driver that
+can be woken reads "at rest · its Driver's move"); a session under the station
+read in place with its last words, its Driver's to it (`read_session_last_words`,
+the window's alone too) and its documents; a chat of the user's recorded words, `get_session_user_words`, and
 the Driver's prose with the reasons of its halts, `get_driver_lines` (its own
 newest lines, however many tool rows stand between; the window's alone, neither
 a plugin's nor `app_control`'s), sending with `broadcast_message`; a worker's halt that is

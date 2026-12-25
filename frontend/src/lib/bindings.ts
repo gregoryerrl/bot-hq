@@ -2888,6 +2888,8 @@ at_ms: number }
  * window.
  */
 export type DiagMarkKind = "user_turn_started" | "user_turn_done" | "assistant_turn_started" | "assistant_turn_done" | "local_speech_started" | "stop_pressed"
+export type LastWordsView = { own: AgentMessage[]; driver: DriverWordsView | null }
+export type DriverWordsView = { text: string; at: string }
 /**
  * What a Driver itself said in its session, oldest first.
  */
