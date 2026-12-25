@@ -1,7 +1,7 @@
 import type { NeedsYou } from "../lib/attention";
 import type { SessionInfo } from "../lib/bindings";
 import { plainLine } from "../lib/plainLine";
-import { haltStanding, openCards, OVERDUE, standingWords, stoppedWord, usersMove, wakeTime } from "../lib/standing";
+import { haltStanding, openCards, OVERDUE, standingWords, stoppedWord, usersMove, wakeTime, wakingWords } from "../lib/standing";
 import type { AgentHealth } from "../stores/health";
 import { anyHealth, type SessionRuntime } from "../stores/runtime";
 import { newestLine, type NewestLine } from "./model";
@@ -21,10 +21,11 @@ import { newestLine, type NewestLine } from "./model";
  * 3. `paused` — the session is paused;
  * 4. `busy` — a turn runs (or is being cancelled);
  * 5. `held` — a halt that is its Driver's move, or its Driver's hold;
- * 6. `waking` — a temporary halt still ahead of its wake time, with or without
- *    a runtime: neither at rest nor anybody's move;
+ * 6. `waking` — a temporary halt still ahead of its wake time, with a runtime
+ *    to wake: neither at rest nor anybody's move;
  * 7. `dormant` — `get_session_runtime` does not list it: no runtime (the
- *    backend lists the live sessions and the ones stored paused);
+ *    backend lists the live sessions and the ones stored paused). A wake time
+ *    it has stands on its row: nothing fires while it does not run;
  * 8. `idle` — the rest: at rest.
  */
 export type AgentState = "yours" | "dead" | "paused" | "busy" | "held" | "waking" | "dormant" | "idle";
@@ -130,11 +131,11 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   if (row?.activity === "busy") return { ...make("busy"), said };
   if (row?.activity === "cancelling") return make("busy", runs);
   if (standing === "driver" || standing === "held") return halted("held");
-  if (standing === "waking") return make("waking", wakeTime(needs!.wakesAt!, input.now), runs);
+  if (standing === "waking" && row) return make("waking", wakeTime(needs!.wakesAt!, input.now), runs);
   if (standing === "none" && row?.activity === "awaiting_user") {
     return make("idle", "it says it awaits you, with no card or halt on record");
   }
-  if (!row) return make("dormant", "a message starts it");
+  if (!row) return make("dormant", needs?.wakesAt ? wakingWords(needs.wakesAt, input.now, true) : "a message starts it");
   return { ...make("idle"), said };
 }
 

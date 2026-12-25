@@ -43,7 +43,7 @@ and in `docs/rebuild-archive/`.
 
 **Relay: an answered card tells the whole of it.** Its line begins with who answered: "You answered: …" or "The Driver “…” answered: …". Under a command it says who read it and when, and how it ended: well, with an error, or out of time, with its exit code. What the record does not hold is not said. An opened question lists the options that were not picked, or all of them where you answered in your own words.
 
-**Relay: a halt that wakes by itself is not shown as one that waits.** A session halted until a time stood in Agents among the idle ones, and elsewhere as "halted". Every place says "halted, wakes by itself at 14:05" now, and Agents has a group for them.
+**Relay: a halt that wakes by itself is not shown as one that waits.** A session halted until a time stood in Agents among the idle ones, and elsewhere as "halted". The Desk, the stations and Agents say "halted, wakes by itself at 14:05" now, and Agents has a group for them. bot-hq wakes no session that is paused or does not run: there they say "halted, its wake set for 14:05".
 
 **Relay: Pause and "Close…" on a session's page wait for the mouse.** They do so at a Driver's station; on a session's own page Pause acted at once. Both take a click there only once the mouse has moved.
 

@@ -89,6 +89,12 @@ describe("whose move a session is", () => {
       "halted, wakes by itself tomorrow at 14:05",
       "halted, wakes by itself Dec 23 at 14:05",
     ]);
+    // Without a runtime, or under a Pause, bot-hq does not wake it: no promise.
+    expect([21, 22].map((day) => wakingWords(at(day), noon, true))).toEqual([
+      "halted, its wake set for 14:05",
+      "halted, its wake set for tomorrow at 14:05",
+    ]);
+    expect(haltWords({ ...n!, wakeWaits: true }, false, NOW)).toMatch(/^halted, its wake set for \d\d:\d\d$/);
     expect(usersMove(n, false)).toBe(false);
   });
 

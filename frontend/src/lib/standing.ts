@@ -56,8 +56,12 @@ export const wakeTime = (wakeAt: string, now: number): string =>
   wakesLabel(wakeAt, now).replace(/^wakes (.+ )?(\S+)$/, (_, day = "", time) => `${day}at ${time}`);
 
 /** A temporary halt, which is neither at rest nor anybody's move: the one way
- *  every Relay page says it. */
-export const wakingWords = (wakeAt: string, now: number): string => `halted, wakes by itself ${wakeTime(wakeAt, now)}`;
+ *  every Relay page says it. bot-hq wakes no session without a runtime and none
+ *  that is paused: there (`waits`) the time is told and no wake is promised. */
+export const wakingWords = (wakeAt: string, now: number, waits = false): string =>
+  waits
+    ? `halted, its wake set for ${wakeTime(wakeAt, now).replace(/^at /, "")}`
+    : `halted, wakes by itself ${wakeTime(wakeAt, now)}`;
 
 /** The halt in words; `null` without one. `now` is epoch ms. */
 export function haltWords(n: NeedsYou | undefined, isDriver: boolean, now: number): string | null {
@@ -72,7 +76,7 @@ export function haltWords(n: NeedsYou | undefined, isDriver: boolean, now: numbe
     case "resting":
       return "at rest";
     case "waking":
-      return wakingWords(n!.wakesAt!, now);
+      return wakingWords(n!.wakesAt!, now, n!.wakeWaits);
     case "none":
       return null;
   }

@@ -53,6 +53,10 @@ describe("stationLine", () => {
     expect(stationLine(null, true, "hi", NOW)).toEqual({ state: "paused", line: "Paused" });
     expect(stationLine(halt("2026-12-21T13:00:00Z"), false, "hi", NOW).state).toBe("waking");
     expect(stationLine(halt("2026-12-21T13:00:00Z"), false, "hi", NOW).line).toMatch(/^Halted, wakes by itself .+ — waiting on CI$/);
+    // Under a Pause, or without a runtime, nothing wakes it.
+    const waits = /Halted, its wake set for .+ — waiting on CI$/;
+    expect(stationLine(halt("2026-12-21T13:00:00Z"), true, "hi", NOW).line).toMatch(new RegExp(`^Paused · ${waits.source}`));
+    expect(stationLine(halt("2026-12-21T13:00:00Z"), false, "hi", NOW, 0, true).line).toMatch(new RegExp(`^${waits.source}`));
     // A wake that has passed is an ordinary halt: the user's move.
     expect(stationLine(halt("2026-12-21T11:30:00Z"), false, "hi", NOW)).toEqual({
       state: "halted",

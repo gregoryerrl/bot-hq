@@ -54,8 +54,11 @@ export function readState(reads: [string, Q][]): ReadState {
  * `list_session_halts`) and the same first derivation as the classic bell and
  * dashboard; whose move it is comes from `lib/standing.ts` on top. The query
  * keys are the classic ones, so `Providers`' invalidations refresh Relay too.
+ * The runtime snapshot adds whether a wake time can fire (`wakeWaits`): until
+ * it has answered, no wake is promised.
  */
 export function useNeeds() {
+  const runtime = useRuntimes().data;
   const tray = useTauriQuery<SessionTrayView[]>("list_pending_tray", {});
   const haltRead = useSessionHalts();
   const pending = tray.data;
@@ -64,8 +67,13 @@ export function useNeeds() {
   const derived = useMemo(() => {
     const rows = pending ?? [];
     const bySession: Record<string, NeedsYou> = needsYouBySession(rows, halts ?? [], now);
+    for (const [id, needs] of Object.entries(bySession)) {
+      if (!needs.wakesAt) continue;
+      const run = runtime?.find((r) => r.session_id === id);
+      needs.wakeWaits = !run || run.activity === "paused";
+    }
     return { pending: rows, halts: halts ?? [], bySession, now };
-  }, [pending, halts, now]);
+  }, [pending, halts, now, runtime]);
   return {
     ...derived,
     reads: [

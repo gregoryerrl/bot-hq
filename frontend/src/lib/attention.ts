@@ -66,6 +66,9 @@ export interface NeedsYou {
   /** A temporary halt still ahead of its wake time: waiting on something
    *  external, not on the user. */
   wakesAt: string | null;
+  /** That wake was not seen able to fire: no runtime, or a Pause. Relay's own
+   *  (`useNeeds`); nothing else sets it. */
+  wakeWaits?: boolean;
 }
 
 /**

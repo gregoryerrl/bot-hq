@@ -116,8 +116,9 @@ describe("agentRow", () => {
       note: "r (its wake time has passed); not running",
     });
     const ahead = agentRow(s, inputs({ halts: [halt("a", LATER)] }));
-    expect(ahead.state).toBe("waking");
-    expect(ahead.note).toMatch(/^at \d\d:\d\d; not running$/);
+    // Nothing wakes what does not run, so no wake is promised.
+    expect(ahead.state).toBe("dormant");
+    expect(ahead.note).toMatch(/^halted, its wake set for \d\d:\d\d$/);
     // With nothing recorded: what starts it.
     expect(agentRow(s, inputs())).toMatchObject({ state: "dormant", note: "a message starts it" });
   });

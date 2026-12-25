@@ -370,13 +370,22 @@ describe("the Driver radio", () => {
     cardless = true;
     const wake = new Date(Date.now() + 2 * 3600_000).toISOString();
     halts = [{ session_id: "s-drv", declared_by: "driver", reason: LIMIT, declared_at: "2026-12-21T10:00:00Z", wake_at: wake }];
+    const run = (activity: string) => [{ session_id: "s-drv", activity, slot0_busy: false, slot1_busy: false, busy_slots: [], pause_detail: null, slot0_health: null, slot1_health: null, attention: null }];
+    runtime = run("idle");
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
     expect(
-      within(station).getByText(/^Halted, wakes by itself .+ — Provider limit: "You've hit your 5-hour limit"/),
+      await within(station).findByText(/^Halted, wakes by itself .+ — Provider limit: "You've hit your 5-hour limit"/),
     ).toBeInTheDocument();
     fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
     expect(await radio().findByRole("heading", { name: /^Halted, wakes by itself / })).toBeInTheDocument();
+    // Under a Pause, and once its runtime is gone, nothing wakes it.
+    for (const now of [run("paused"), run("idle"), []]) {
+      runtime = now;
+      act(() => useActivityStore.setState((s) => ({ bySession: { ...s.bySession } })));
+      const words = now.some((r) => r.activity === "idle") ? /^Halted, wakes by itself / : /^Halted, its wake set for /;
+      expect(await radio().findByRole("heading", { name: words })).toBeInTheDocument();
+    }
     // The reason as declared, whole.
     expect(radio().getByText((_, el) => el?.tagName === "P" && el.textContent === LIMIT)).toBeInTheDocument();
     expect(radio().getByText(/^Declared by /)).toBeInTheDocument();
@@ -1339,7 +1348,7 @@ describe("the Driver radio", () => {
       await waitFor(() => expect(parked.getByRole("button", { name: /beta chore/ })).toHaveAttribute("aria-expanded", "true"));
       expect(parked.getByText("the text of plan")).toBeInTheDocument();
       expect(parked.getAllByText(reason)).toHaveLength(1);
-      expect(await parked.findByText(/^Halted, wakes by itself at .+ · not running$/)).toBeInTheDocument();
+      expect(await parked.findByText(/^Not running · halted, its wake set for .+$/)).toBeInTheDocument();
       // It halts for him: open still, with the box to answer it, and its words
       // are those of the halt before, which has ended.
       halts = [{ ...(halts[0] as object), reason: "Which one?", wake_at: null }];

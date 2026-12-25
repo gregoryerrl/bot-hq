@@ -67,6 +67,7 @@ export function stationLine(
   last: string | null,
   now: number,
   openCards = 0,
+  wakeWaits = paused,
 ): { state: StationState; line: string } {
   const said = last ? plainLine(last) : "";
   const line = (...parts: (string | null)[]) => withCards(openCards, ...parts);
@@ -74,7 +75,7 @@ export function stationLine(
   const halted = !halt
     ? null
     : waking
-      ? `H${wakingWords(halt.wake_at!, now).slice(1)} — ${plainLine(halt.reason)}`
+      ? `H${wakingWords(halt.wake_at!, now, wakeWaits).slice(1)} — ${plainLine(halt.reason)}`
       : halt.at_rest
         ? `At rest since ${formatShort(halt.declared_at, now)}${said ? ` — ${said}` : ""}`
         : `Halted — ${plainLine(halt.reason)}`;
@@ -214,7 +215,7 @@ export function stations(input: {
           title: s.title,
           project,
           slugs: c.slugs,
-          ...stationLine(halt, paused(c.session_id), said?.text ?? null, now, yours.cards.length),
+          ...stationLine(halt, paused(c.session_id), said?.text ?? null, now, yours.cards.length, needs[c.session_id]?.wakeWaits),
           saidAt: said?.at ?? null,
           halt,
           haltWords: haltWords(needs[c.session_id], true, now),
