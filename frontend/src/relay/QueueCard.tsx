@@ -260,7 +260,7 @@ export function QueueCard({
       <ViewFiles command={card.command_text} onViewFile={onViewFile} />
       {(card.run_not_before || card.run_not_after) && (
         <p className="rl-rr">
-          Runs only
+          Starts only
           {card.run_not_before && (
             <>
               {" "}
@@ -270,7 +270,7 @@ export function QueueCard({
           {card.run_not_after && (
             <>
               {" "}
-              until <When at={card.run_not_after} />
+              until <When at={card.run_not_after} />; once started, it may finish after that
             </>
           )}
         </p>

@@ -154,6 +154,15 @@ describe("a gate", () => {
     expect(calls("resolve_choice")[0][1]).toEqual({ choiceId: "c-1", picked: "Approve", confirmStale: false });
   });
 
+  it("says of a time slot that it bounds the start, not the end of the run", async () => {
+    pending = [gate({ run_not_before: "2026-12-20T10:00:00Z", run_not_after: "2026-12-20T10:15:00Z" })];
+    renderQueue();
+    await screen.findByRole("button", { name: /Approve/ });
+    expect(screen.getByText(/^Starts only/)).toHaveTextContent(
+      /^Starts only from .*\d\d:\d\d until .*\d\d:\d\d; once started, it may finish after that$/,
+    );
+  });
+
   it("sends Reject with the typed reason", async () => {
     pending = [gate()];
     renderQueue();
