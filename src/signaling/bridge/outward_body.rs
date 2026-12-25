@@ -697,27 +697,50 @@ pub(crate) fn is_outward(command: &str) -> bool {
 /// so does any expansion in a flag's value. The endpoint is a URL path, never
 /// a body: nothing the variable holds leaves the machine as content.
 fn is_gh_api_get(c: &Cmd) -> bool {
+    gh_api_get(c).is_some()
+}
+
+/// What a `gh api` GET holds beside its endpoint, for a caller that allows
+/// less than every read (`policy::read_only_rules`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GhApiGet {
+    /// The endpoint as written.
+    pub endpoint: String,
+    /// A second word that is no option.
+    pub more_words: bool,
+    /// A field, which an explicit GET sends as a query parameter.
+    pub fields: bool,
+    /// `--hostname`: another server than the one gh is signed in to.
+    pub other_host: bool,
+    /// The names of the headers given, without their values.
+    pub headers: Vec<String>,
+    /// The answer's headers, or the whole exchange, are printed.
+    pub prints_headers: bool,
+}
+
+/// [`is_gh_api_get`], with what the call holds.
+fn gh_api_get(c: &Cmd) -> Option<GhApiGet> {
     if c.tool != "gh" || read_program_name(&c.program) != Some("gh") || c.opaque {
-        return false;
+        return None;
     }
     let args: Vec<&Word> = c.args.iter().filter(|w| !w.op).collect();
     if args.first().map(|w| w.text.as_str()) != Some("api") {
-        return false;
+        return None;
     }
     let args = &args[1..];
     // A wildcard/brace word can become --method/--field after this check.
     // This predicate also decides publication review outside read_gate.
     if args.iter().any(|w| w.unquoted_pattern) {
-        return false;
+        return None;
     }
     let dynamic: Vec<usize> = (0..args.len()).filter(|&i| args[i].dynamic).collect();
     let dynamic_index = match dynamic.as_slice() {
         [] => None,
         [i] if quoted_endpoint_shape(args[*i]) => Some(*i),
-        _ => return false,
+        _ => return None,
     };
     let mut method: Option<String> = None;
-    let mut has_body = false;
+    let mut found = GhApiGet::default();
     let mut endpoint: Option<(usize, &str)> = None;
     let mut i = 0;
     while i < args.len() {
@@ -736,36 +759,37 @@ fn is_gh_api_get(c: &Cmd) -> bool {
         if a == "-X" || a == "--method" || a.starts_with("-X") || a.starts_with("--method=") {
             match value_of(&mut i) {
                 Some(m) => method = Some(m.to_ascii_uppercase()),
-                None => return false,
+                None => return None,
             }
         } else if a == "--input" || a.starts_with("--input=") {
             // A body read from a file (or stdin): a file's contents leave the
             // machine. Never a read.
-            return false;
+            return None;
         } else if a == "--field" || a.starts_with("--field=") || (a.starts_with("-F") && !a.starts_with("--")) {
             // A typed field: `@path` sends a file's contents — never a read.
             let v = match value_of(&mut i) {
                 Some(v) => v,
-                None => return false,
+                None => return None,
             };
             if v.split_once('=').is_some_and(|(_, val)| val.starts_with('@')) {
-                return false;
+                return None;
             }
-            has_body = true;
+            found.fields = true;
         } else if a == "--raw-field" || a.starts_with("--raw-field=") || (a.starts_with("-f") && !a.starts_with("--")) {
             // A literal field: a query parameter under an explicit GET.
             if value_of(&mut i).is_none() {
-                return false;
+                return None;
             }
-            has_body = true;
+            found.fields = true;
         } else if a == "-H" || a == "--header" || a.starts_with("--header=") || (a.starts_with("-H") && a.len() > 2) {
             let v = match value_of(&mut i) {
                 Some(v) => v,
-                None => return false,
+                None => return None,
             };
             if v.to_ascii_lowercase().contains("x-http-method-override") {
-                return false;
+                return None;
             }
+            found.headers.push(v.split(':').next().unwrap_or_default().trim().to_string());
         } else if matches!(a, "-q" | "--jq" | "-t" | "--template" | "--hostname" | "--cache" | "-p" | "--preview")
             || a.starts_with("--jq=") || a.starts_with("--template=") || a.starts_with("--hostname=")
             || a.starts_with("--cache=") || a.starts_with("--preview=")
@@ -774,31 +798,38 @@ fn is_gh_api_get(c: &Cmd) -> bool {
             if !a.contains('=') {
                 i += 1;
             }
+            found.other_host |= a.starts_with("--hostname");
         } else if matches!(a, "-i" | "--include" | "--paginate" | "--silent" | "--verbose" | "--slurp") {
             // The known switches, exactly. Anything else that starts with a
             // dash — a combined short flag such as `-iXPOST`, a flag this
             // table does not know — is not a GET.
+            found.prints_headers |= matches!(a, "-i" | "--include" | "--verbose");
         } else if a.starts_with('-') {
-            return false;
+            return None;
         } else if endpoint.is_none() {
             endpoint = Some((i, a));
+        } else {
+            found.more_words = true;
         }
         i += 1;
     }
-    let Some((endpoint_index, endpoint)) = endpoint else { return false };
+    let Some((endpoint_index, endpoint)) = endpoint else { return None };
     // The one computed word, if any, must be the endpoint itself — not a
     // flag's value the loop consumed, not a second positional.
     if dynamic_index.is_some_and(|d| d != endpoint_index) {
-        return false;
+        return None;
     }
     if endpoint.trim_start_matches('/').eq_ignore_ascii_case("graphql") {
-        return false;
+        return None;
     }
     match method.as_deref() {
-        Some("GET") => true,
-        Some(_) => false,
-        None => !has_body,
+        Some("GET") => {}
+        Some(_) => return None,
+        None if found.fields => return None,
+        None => {}
     }
+    found.endpoint = endpoint.to_string();
+    Some(found)
 }
 
 /// May this computed word stand as a `gh api` endpoint (see
@@ -1031,14 +1062,18 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
 /// shell, nothing the shell computes? Such a command runs without approval
 /// whatever the Tool Gate keyword list says (`tool_gate::match_keyword`).
 pub(crate) fn is_gh_api_read(command: &str) -> bool {
-    if single_read_command_in(command, true).is_err() {
-        return false;
-    }
+    gh_api_read(command).is_some()
+}
+
+/// [`is_gh_api_read`], with what the call holds.
+pub(crate) fn gh_api_read(command: &str) -> Option<GhApiGet> {
+    single_read_command_in(command, true).ok()?;
     let cmds = simple_commands(command, 0);
-    let Some(first) = cmds.first() else { return false };
-    is_gh_api_get(first)
-        && cmds[1..].iter().all(|c| read_program_name(&c.program)
-            .is_some_and(|name| READ_FILTERS.contains(&name)) && !c.opaque)
+    let read = gh_api_get(cmds.first()?)?;
+    cmds[1..]
+        .iter()
+        .all(|c| read_program_name(&c.program).is_some_and(|name| READ_FILTERS.contains(&name)) && !c.opaque)
+        .then_some(read)
 }
 
 /// The file `command` writes TEXT into without running anything (feedback
@@ -1648,8 +1683,37 @@ fn relaxable(command: &str, cmds: &[Cmd]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunCommand {
     pub tool: String,
+    /// The program as the line names it: a path stays a path.
+    pub program: String,
     pub args: Vec<String>,
+    /// The words the program itself is given, redirections left out; `None`
+    /// when the shell computes one of them (a value, a glob, a brace, `~`).
+    pub written_args: Option<Vec<String>>,
     pub prefix: Vec<String>,
+}
+
+/// [`RunCommand::written_args`] of a command's words.
+fn written_args(args: &[Word]) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        i += 1;
+        if w.op {
+            // `2>` is the word `2` and the operator; `>&1` has no target.
+            if out.last().is_some_and(|last| last.len() == 1 && last.as_bytes()[0].is_ascii_digit()) {
+                out.pop();
+            }
+            if !w.text.contains('&') || w.text.ends_with('&') {
+                i += 1;
+            }
+            continue;
+        }
+        if w.dynamic || w.unquoted_pattern {
+            return None;
+        }
+        out.push(w.text.clone());
+    }
+    Some(out)
 }
 
 /// Every command `command` runs — through quotes, wrappers, `sh -c` and
@@ -1661,6 +1725,8 @@ pub(crate) fn commands_run(command: &str) -> Vec<RunCommand> {
         .into_iter()
         .map(|c| RunCommand {
             tool: c.tool,
+            program: c.program,
+            written_args: written_args(&c.args),
             args: c.args.iter().filter(|w| !w.op).map(|w| w.text.clone()).collect(),
             prefix: c.prefix,
         })
