@@ -351,11 +351,24 @@ pub async fn run_stall_watchdog(
     activity: Arc<ActivityTracker>,
     bridge: Arc<SignalingBridge>,
 ) {
+    watch_session(session_id, roster, activity, bridge, POLL_INTERVAL, IDLE_GRACE).await;
+}
+
+/// The loop of [`run_stall_watchdog`], with its two times as arguments so that a
+/// test can run it.
+pub(crate) async fn watch_session(
+    session_id: String,
+    roster: Weak<std::sync::Mutex<WatchdogRoster>>,
+    activity: Arc<ActivityTracker>,
+    bridge: Arc<SignalingBridge>,
+    poll: Duration,
+    idle_grace: Duration,
+) {
     // Idle-unflagged tracking (loop-local; see `idle_unflagged_decision`).
     let mut idle_since: Option<Instant> = None;
     let mut nudged_at: Option<u64> = None;
     loop {
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::time::sleep(poll).await;
         let Some(roster) = roster.upgrade() else { break };
         let snapshot = roster.lock().unwrap_or_else(|p| p.into_inner()).clone();
         drop(roster);
@@ -407,7 +420,7 @@ pub async fn run_stall_watchdog(
                 let since = *idle_since.get_or_insert_with(Instant::now);
                 let broadcasts = idle_watch.user_broadcasts.load(Ordering::Acquire);
                 // Only pay the (indexed) tray query once the cheap gates pass.
-                let candidate = since.elapsed() >= IDLE_GRACE && broadcasts > 0;
+                let candidate = since.elapsed() >= idle_grace && broadcasts > 0;
                 // Gates their reviewer did not read and is not shown any more:
                 // nobody works on them, so neither they nor the cards about
                 // them are a wait. Their asker has a way on of its own.
@@ -470,7 +483,7 @@ pub async fn run_stall_watchdog(
                     hands_down,
                     halted,
                     activity.is_work_held(),
-                    IDLE_GRACE,
+                    idle_grace,
                 );
                 // One call covers both directions: sets the chip while the
                 // anomaly holds, clears it if a tray flag appears mid-idle

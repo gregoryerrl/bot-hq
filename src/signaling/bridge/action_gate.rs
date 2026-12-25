@@ -7636,6 +7636,64 @@ mod tests {
         assert_eq!(status_of(&storage, &card.choice_id).await, "withdrawn");
     }
 
+    /// The watchdog's own loop hands on which gates nobody reads: neither such a
+    /// gate nor its card keeps an idle session quiet, and the nudge and the halt
+    /// that follows name the gate.
+    #[tokio::test]
+    async fn the_watchdogs_loop_names_the_gate_nobody_reads() {
+        use crate::core::watchdog::{watch_session, IdleWatch, WatchdogRoster};
+        use std::time::Duration;
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let gate = passed_twice(&bridge, &storage, eyes, &format!("gh issue comment 5 --body-file {path}"), 1).await;
+        assert_eq!(unread_card_of(&storage, &gate).await.status, "pending");
+        let activity = crate::core::ActivityTracker::new(
+            "s1",
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::clone(&bridge),
+            vec!["hands".into(), "eyes".into()],
+        );
+        let roster = Arc::new(std::sync::Mutex::new(WatchdogRoster {
+            scope: crate::agents::incarnation::Incarnation::new(),
+            agents: vec![],
+            hands_slug: Some("hands".into()),
+            idle_watch: Some(IdleWatch {
+                storage: storage.clone(),
+                hands_participant_id: Some(storage.participant_by_slug("s1", "hands").await.unwrap().unwrap().id),
+                ipav: Arc::new(tokio::sync::Mutex::new(crate::core::ipav::IpavState::default())),
+                user_broadcasts: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            }),
+            changing: false,
+        }));
+        let watch = tokio::spawn(watch_session(
+            "s1".into(),
+            Arc::downgrade(&roster),
+            activity,
+            Arc::clone(&bridge),
+            Duration::from_millis(5),
+            Duration::ZERO,
+        ));
+        let mut halt = None;
+        for _ in 0..1000 {
+            halt = storage.session_halt("s1").await.unwrap();
+            if halt.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (_, reason, _) = halt.expect("the loop took the waiting gate for a wait");
+        assert!(reason.contains(&format!("Gate {gate} is queued, not read by the reviewer")), "{reason}");
+        let rows = storage.messages_for_session("s1", None).await.unwrap();
+        let nudges = |what: &str| rows.iter().filter(|m| m.content.starts_with(what)).count();
+        assert_eq!(nudges(&format!("Session idled. Gate {gate} is queued and shown to no reviewer any more")), 1);
+        assert_eq!(nudges(&format!("This session went idle. Gate {gate} is queued")), 1);
+        // The loop ends with its roster.
+        drop(roster);
+        tokio::time::timeout(Duration::from_secs(10), watch).await.expect("it ends").unwrap();
+    }
+
     /// Neither answer approves the gate: the first shows it to its reviewer
     /// again, the second leaves it to its asker. A controller's answer is on
     /// record as that controller's.
