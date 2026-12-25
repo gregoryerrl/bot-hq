@@ -413,6 +413,20 @@ mod tests {
         repository::Revision,
     };
 
+    /// The program refuses a first word that is no command of its own, so a
+    /// helper started under an unknown name would never run.
+    #[test]
+    fn each_helper_is_started_by_a_command_the_program_knows() {
+        for worker in [Worker::Supervisor, Worker::Watch] {
+            let args = ["bot-hq".to_string(), worker.mode().to_string()];
+            let asked = crate::cli_args::first(&args);
+            assert!(
+                matches!(asked, crate::cli_args::First::Command(c) if c.name == worker.mode()),
+                "{asked:?}"
+            );
+        }
+    }
+
     #[test]
     fn retry_has_its_own_decision_and_only_the_scheduling_process_can_give_go() {
         let local = tempfile::tempdir().unwrap();

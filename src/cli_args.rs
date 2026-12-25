@@ -117,6 +117,21 @@ mod tests {
         }
     }
 
+    /// `./start` and the relaunch script's fallback run the program with no
+    /// argument. (What a restart passes is held where it launches:
+    /// `restart::supervisor`, `restart::handover`.)
+    #[test]
+    fn the_launch_scripts_pass_no_argument() {
+        for (name, script) in [
+            ("start", include_str!("../start")),
+            ("scripts/relaunch.sh", include_str!("../scripts/relaunch.sh")),
+        ] {
+            let runs: Vec<&str> = script.lines().map(str::trim).filter(|l| l.starts_with("\"$BIN\"")).collect();
+            assert_eq!(runs.len(), 1, "{name}: {runs:?}");
+            assert!(runs[0].starts_with("\"$BIN\" 2>&1 | tee "), "{name}: {}", runs[0]);
+        }
+    }
+
     #[test]
     fn the_usage_names_every_command() {
         let text = usage();

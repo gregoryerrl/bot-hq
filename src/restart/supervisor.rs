@@ -1922,6 +1922,29 @@ mod tests {
         assert!(f.none_left("new"), "the hung candidate was stopped");
     }
 
+    /// The program opens its window for no argument and refuses a word it does
+    /// not know. What this launch really passes, to the new build and to the
+    /// kept one, has to be the window's: refused, neither would start.
+    #[tokio::test]
+    async fn both_builds_are_launched_as_the_window() {
+        let mut f = Fixture::new().await;
+        f.run(Some(Verdict::Go), true, &["FAIL_NEW"]).await.unwrap();
+        let given = fs::read_to_string(f.root.path().join("arguments")).unwrap();
+        let starts: Vec<Vec<String>> = given
+            .lines()
+            .map(|l| l.split('\t').map(String::from).collect())
+            .collect();
+        let builds: Vec<&str> = starts.iter().map(|s| s[0].as_str()).collect();
+        assert_eq!(builds, ["new", "old"]);
+        for args in &starts {
+            let asked = crate::cli_args::first(args);
+            assert!(
+                matches!(asked, crate::cli_args::First::Window),
+                "{args:?} asks for {asked:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_executable_replaced_inside_the_window_never_passes_it() {
         let mut f = Fixture::new().await;

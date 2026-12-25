@@ -33,6 +33,15 @@ int main(int argc, char **argv) {
     if (!out) return 94;
     fprintf(out, "%s\n", BUILD_NAME);
     if (fclose(out)) return 95;
+    /* What the launch passed on the command line, a tab before each. */
+    n = snprintf(path, sizeof(path), "%s/arguments", data);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 93;
+    out = fopen(path, "a");
+    if (!out) return 94;
+    fprintf(out, "%s", BUILD_NAME);
+    for (int i = 1; i < argc; i++) fprintf(out, "\t%s", argv[i]);
+    fprintf(out, "\n");
+    if (fclose(out)) return 95;
     n = snprintf(path, sizeof(path), "%s/pids", data);
     if (n < 0 || (size_t)n >= sizeof(path)) return 93;
     out = fopen(path, "a");
