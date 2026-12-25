@@ -184,6 +184,26 @@ export function ledgerWords(c: Card, titleOf: (sessionId: string) => string): { 
   }
 }
 
+/** What a settled row holds of its command beside the answer: the reviewer's
+ *  read, and how the run ended. What it does not hold is `null` and is not
+ *  said: a card can have been read without a record of it, and a run without an
+ *  exit code has not begun, goes on, or is older than the codes. */
+export function runFacts(
+  c: Pick<Card, "status" | "review_state" | "reviewed_by" | "reviewed_at" | "command_text" | "exit_code">,
+): { read: string | null; ended: string | null; failed: boolean } {
+  const read =
+    c.review_state === "queued_for_review"
+      ? "The reviewer had not read it yet"
+      : c.review_state === "not_applicable"
+        ? c.command_text && "No reviewer step (push gate)"
+        : reviewWords({ ...c, earlier_read: null });
+  // An allowed run's exit stands in `ledgerWords`.
+  const code = c.status === "answered" ? c.exit_code : null;
+  // 124 is bot-hq's own time limit, and what `timeout` gives for its.
+  const how = code === 0 ? "It ran and ended well" : code === 124 ? "It ran out of time" : "It ran and ended with an error";
+  return { read, ended: code === null ? null : `${how} (exit ${code})`, failed: !!code };
+}
+
 /** Settled for the ledger: answered, withdrawn, replaced or finished under
  *  an allow rule — not a pending card, and not an allowed command still
  *  running (`auto_running`). */

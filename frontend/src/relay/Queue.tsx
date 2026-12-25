@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
+import { cn } from "../lib/cn";
 import {
   KIND_LABEL,
   cardKind,
@@ -14,6 +15,7 @@ import {
   ledger,
   ledgerWords,
   queueOrder,
+  runFacts,
   type Outcome,
 } from "./cards";
 import { InlineCode } from "./InlineCode";
@@ -113,6 +115,7 @@ function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: 
 function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: string) => string }) {
   const [open, setOpen] = useState(false);
   const { what, who } = ledgerWords(r, titleOf);
+  const { read, ended, failed } = runFacts(r);
   const line = cardLine(r);
   return (
     <article className="rl-receipt" aria-label={line}>
@@ -138,6 +141,8 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
       <span>
         {what} — {who}
       </span>
+      {read && <p className="rl-rr">{read}</p>}
+      {ended && <p className={cn("rl-rr", failed ? "rl-no" : "rl-ok")}>{ended}</p>}
     </article>
   );
 }

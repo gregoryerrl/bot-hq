@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { cardKind, cardLine, cardRow, gateQuestion, isCard, ledger, ledgerWords, queueOrder, rejectPick, type Card } from "./cards";
+import { formatShort } from "../lib/time";
+import { cardKind, cardLine, cardRow, gateQuestion, isCard, ledger, ledgerWords, queueOrder, rejectPick, runFacts, type Card } from "./cards";
 
 const card = (over: Partial<Card> = {}): Card => ({
   id: 1,
@@ -133,6 +134,28 @@ describe("the ledger", () => {
     expect(
       words(card({ status: "answered", picked_option: "Approve", decided_by: "the user", run_refusal: "outside its window" })).what,
     ).toBe("Answered: Approve · not run: outside its window");
+  });
+
+  it("says when the reviewer read a command and how it ended, and only what the row holds", () => {
+    const run = (over: Partial<Card>) =>
+      runFacts(card({ kind: "approval", options: ["Approve", "Reject"], command_text: "git push", status: "answered", picked_option: "Approve", ...over }));
+    const read = { review_state: "reviewed", reviewed_by: "eyes", reviewed_at: "2026-12-21T09:58:00Z" };
+    expect(run({ ...read, exit_code: 0 })).toEqual({
+      read: `Reviewed by eyes · ${formatShort(read.reviewed_at)}`,
+      ended: "It ran and ended well (exit 0)",
+      failed: false,
+    });
+    expect(run({ exit_code: 1 })).toMatchObject({ ended: "It ran and ended with an error (exit 1)", failed: true });
+    expect(run({ exit_code: 124 })).toMatchObject({ ended: "It ran out of time (exit 124)", failed: true });
+    expect(run({ review_state: "skipped" }).read).toMatch(/^Review skipped/);
+    // The present tense of an open card would be untrue of a settled one.
+    expect(run({ review_state: "queued_for_review", status: "withdrawn" }).read).toBe("The reviewer had not read it yet");
+    expect(run({ review_state: "not_applicable" }).read).toBe("No reviewer step (push gate)");
+    // Neither is on record: that is not said to be "unread" or "not run".
+    expect(run({ review_state: "unrecorded", exit_code: null })).toEqual({ read: null, ended: null, failed: false });
+    // An allowed run's exit stands in its own words already.
+    expect(run({ status: "auto_resolved", exit_code: 0 }).ended).toBeNull();
+    expect(runFacts(card({ status: "answered", review_state: "not_applicable" }))).toEqual({ read: null, ended: null, failed: false });
   });
 
   it("never reads an unrecorded decider as the user", () => {

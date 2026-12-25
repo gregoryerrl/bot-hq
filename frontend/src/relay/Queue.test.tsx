@@ -650,7 +650,7 @@ describe("the queue's reads", () => {
 
   it("gives an answered row its command, its session's link and a time, and no key hint", async () => {
     settled = [
-      gate({ choice_id: "g", status: "answered", picked_option: "Approve", decided_by: "driver of s-1 (delegated controller)", answered_at: "2026-12-21T10:00:00Z" }),
+      gate({ choice_id: "g", status: "answered", picked_option: "Approve", exit_code: 1, decided_by: "driver of s-1 (delegated controller)", answered_at: "2026-12-21T10:00:00Z" }),
       card({ choice_id: "w", prompt: "Which key?", status: "withdrawn", picked_option: "withdrawn", answered_at: null }),
     ];
     renderQueue();
@@ -659,6 +659,9 @@ describe("the queue's reads", () => {
     const run = within(await screen.findByRole("article", { name: "Run: git push origin feature" }));
     expect(run.getByRole("link", { name: "fix the parser #7" })).toHaveAttribute("href", "/relay/sessions/s-1");
     expect(run.getByText("Answered: Approve — the Driver “fix the parser #7”")).toBeInTheDocument();
+    // Who read it and when, and how it ended, without opening it.
+    expect(run.getByText(`Reviewed by eyes · ${formatShort("2026-12-21T10:01:00Z")}`)).toBeInTheDocument();
+    expect(run.getByText("It ran and ended with an error (exit 1)")).toBeInTheDocument();
     // Opened, it says all that was asked, the command with it.
     expect(run.queryByText("git push origin feature")).toBeNull();
     fireEvent.click(run.getByRole("button", { name: "Run: git push origin feature", expanded: false }), { detail: 1 });
