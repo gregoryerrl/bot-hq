@@ -318,11 +318,14 @@ describe("the Desk", () => {
     docs = [doc(9, "s-2", "deploy-command"), doc(8, "s-drv", "a-draft"), doc(7, "s-drv", "an-older-one")];
     renderDesk();
     await screen.findByRole("heading", { name: "3 documents for you" });
+    const mark = (tile: HTMLElement) => tile.querySelector(".rl-tmeta b")!.textContent;
+    const move = mark((await screen.findByRole("button", { name: "Document for you: deploy-command" })).closest("article")!);
+    expect(move).not.toMatch(/document|Your move/);
     fireEvent.click(screen.getByRole("button", { name: "Your move" }));
-    // It keeps its own move; its Driver's own stand in a row below.
+    // Its mark says why it is here; its Driver's own stand in a row below.
     const tiles = await screen.findAllByRole("article");
     expect(tiles).toHaveLength(1);
-    expect(within(tiles[0]).queryByText("Your move")).toBeNull();
+    expect(mark(tiles[0])).toBe("1 document for you");
     expect(within(tiles[0]).getByRole("button", { name: "Document for you: deploy-command" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "alpha driver · 2 documents for you a-draft" })).toHaveAttribute("href", "/relay?doc=8");
     expect(screen.queryByText(/documents written last/)).toBeNull();

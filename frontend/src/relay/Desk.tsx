@@ -148,6 +148,7 @@ export function Desk() {
                     tone={toneOf(item.project)}
                     firstCard={firstCard(ids)}
                     docs={docsIn(ids)}
+                    forDocs={filter.kind === "yours"}
                     // The newest first.
                     said={said.find((d) => ids.includes(d.session_id))}
                     taskDriver={item.members

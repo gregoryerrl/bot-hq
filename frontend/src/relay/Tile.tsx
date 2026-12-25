@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import type { ActionItemView, SessionDriverView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { docPreview } from "../lib/plainLine";
+import { docsWords } from "../lib/standing";
 import { formatShort } from "../lib/time";
 import { cardLine, type Card } from "./cards";
 import { MOVE_LABEL, refLabel, sessionNumbers, type Member, type WorkItem } from "./model";
@@ -27,7 +28,9 @@ const memberHint = (m: Member, n?: number) =>
 /** One work item on the Desk. `tone` is its project's colour; `firstCard` the
  *  first card it has in the queue; `docs` the open documents for the user of
  *  its sessions, the newest first; `said` the last message a Driver wrote into
- *  one; `taskDriver` what the Driver of its planner task is called. */
+ *  one; `taskDriver` what the Driver of its planner task is called;
+ *  `forDocs` where the user asked for what is theirs: an item whose move is
+ *  another's stands there for its documents, and its mark says so. */
 export function Tile({
   item,
   tone,
@@ -35,6 +38,7 @@ export function Tile({
   docs,
   said,
   taskDriver,
+  forDocs = false,
 }: {
   item: WorkItem;
   tone: string;
@@ -42,6 +46,7 @@ export function Tile({
   docs: ActionItemView[];
   said?: SessionDriverView;
   taskDriver?: string;
+  forDocs?: boolean;
 }) {
   const navigate = useNavigate();
   const doc = docs[0];
@@ -64,7 +69,7 @@ export function Tile({
         </span>
         {item.ref && <span>{refLabel(item.ref)}</span>}
         {item.since && <When at={item.since} age className="rl-since" />}
-        <b>{MOVE_LABEL[item.move]}</b>
+        <b>{forDocs && item.move !== "yours" ? docsWords(docs.length) : MOVE_LABEL[item.move]}</b>
       </div>
       <button
         type="button"
