@@ -36,7 +36,7 @@ export function Day() {
   const { count } = useOpenDocs();
   // Those on the pages read so far: the first page is not all of them.
   const listed = useDocPages(false).data?.pages.reduce((n, p) => n + p.items.length, 0) ?? 0;
-  const open = count === undefined ? "" : ` · ${listed < count ? `${listed} of ` : ""}${count} open`;
+  const open = count === undefined ? "" : ` · ${count} open${listed < count ? `, the newest ${listed} shown` : ""}`;
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title || undefined;
   const drivers = useStations(useDesk());

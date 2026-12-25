@@ -210,10 +210,10 @@ describe("Day", () => {
   it("puts the Drivers' cards and his list before the journal, and reads no journal until it is opened", async () => {
     renderDay();
     await main().findByRole("listitem", { name: "Driver alpha driver" });
-    await main().findByRole("heading", { name: "For you · 1 of 2 open" });
+    await main().findByRole("heading", { name: "For you · 2 open, the newest 1 shown" });
     expect(main().getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
       "Drivers",
-      "For you · 1 of 2 open",
+      "For you · 2 open, the newest 1 shown",
       "The journal",
     ]);
     expect(journalCalls).toEqual([]);
@@ -310,7 +310,7 @@ describe("Day", () => {
   it("says one number of open documents, on the tab, over the list and on the Desk", async () => {
     const router = renderDay();
     // The first page ends before the last one: the number of all stands there too.
-    expect(await main().findByRole("heading", { name: "For you · 1 of 2 open" })).toBeInTheDocument();
+    expect(await main().findByRole("heading", { name: "For you · 2 open, the newest 1 shown" })).toBeInTheDocument();
     const tab = within(screen.getByRole("navigation", { name: "Relay pages" }));
     expect(tab.getByLabelText("2 documents for you")).toHaveTextContent("2");
     fireEvent.click(tab.getByRole("link", { name: "Desk" }));
