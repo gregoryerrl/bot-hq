@@ -1316,13 +1316,14 @@ pub(crate) mod tests {
         r.probe.errors.lock().unwrap().extend(["blip".to_string(), "blip".to_string()]);
         shift(&r, 61);
         r.bridge.run_condition_pass().await;
+        let since = blind(&r, "queued").await.unwrap().since;
         shift(&r, 61);
         r.bridge.run_condition_pass().await;
         let ended = endings(&r).await;
         assert_eq!((ended.len(), ended[0].kind.as_str()), (1, "condition_expired"), "{ended:#?}");
         assert_eq!(
             ended[0].detail,
-            Some(format!("the deadline {deadline} passed without the condition; at the check of {}: macos-latest still queued, attempt 3", last["at"].as_str().unwrap()))
+            Some(format!("the deadline {deadline} passed without the condition; at the check of {}: macos-latest still queued, attempt 3; nothing could be read since {since}, so whether it came is not known; the last error: blip", last["at"].as_str().unwrap()))
         );
 
         *r.probe.ci.lock().unwrap() = Some(ci_over(vec![ci_job(2, "macos-latest", "success", 9)]));
@@ -1741,11 +1742,11 @@ pub(crate) mod tests {
     async fn a_command_that_outlives_its_limit_can_heal() {
         let mut slow = crate::process::tokio_command("/bin/sleep");
         slow.arg("20");
-        let e = crate::meeting::external::run_bounded(slow, 16, Duration::from_millis(50)).await.unwrap_err().context("gh run view");
+        let e = crate::meeting::external::run_bounded(slow, 16, Duration::from_millis(50)).await.err().unwrap().context("gh run view");
         assert!(can_heal(&e));
         assert_eq!(format!("{e:#}"), "gh run view: it did not finish within 0 seconds");
         let missing = crate::process::tokio_command("/nowhere/to/be/found");
-        let e = crate::meeting::external::run_bounded(missing, 16, Duration::from_secs(5)).await.unwrap_err();
+        let e = crate::meeting::external::run_bounded(missing, 16, Duration::from_secs(5)).await.err().unwrap();
         assert!(!can_heal(&e), "a program that is not there does not come back by itself");
     }
 

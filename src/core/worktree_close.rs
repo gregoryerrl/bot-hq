@@ -162,15 +162,15 @@ impl WorktreeFate {
                 text(deleted)
             )),
             WorktreeFate::Kept { path, reason, files, deleted } => {
-                let mut text = format!("[System: this session's worktree was kept, {}: {reason}.", path.display());
+                let mut row = format!("[System: this session's worktree was kept, {}: {reason}.", path.display());
                 if !files.is_empty() {
-                    text.push_str(&format!(" Kept in it: {}.", text(files)));
+                    row.push_str(&format!(" Kept in it: {}.", text(files)));
                 }
                 if !deleted.is_empty() {
-                    text.push_str(&format!(" Deleted from it: {}.", text(deleted)));
+                    row.push_str(&format!(" Deleted from it: {}.", text(deleted)));
                 }
-                text.push(']');
-                Some(text)
+                row.push(']');
+                Some(row)
             }
             _ => None,
         }

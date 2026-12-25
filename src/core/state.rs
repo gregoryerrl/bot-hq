@@ -5591,7 +5591,7 @@ mod tests {
         // Idempotence: the mark is the ownership test — a second overlapping
         // teardown returns before touching anything.
         let join = td[lock..]
-            .find("return Ok(())")
+            .find("return Ok(WorktreeFate::Later)")
             .map(|n| lock + n)
             .expect("a second teardown returns early");
         assert!(

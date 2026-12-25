@@ -11209,8 +11209,7 @@ mod tests {
         send(&tx, SequencerCommand::TurnComplete { participant_id: seats[0].id, epoch: 1, ending: SPOKE }).await;
         let eyes = seats[1].expect_raw(1).await.remove(0);
         let rest = eyes.strip_prefix(&format!("{}{join}", text(&[TurnCut::Pause]).unwrap())).expect("the reason is first");
-        assert!(rest.starts_with("[bot-hq] ") && rest.contains("plan"), "then the digest: {rest}");
-        assert_eq!((handoffs.turn_cuts("s1", "hands"), handoffs.turn_cuts("s1", "eyes")), (vec![], vec![]), "told");
+        assert!(rest.starts_with("[bot-hq · ") && rest.contains("session doc `plan`"), "then the digest: {rest}");
 
         post(&storage, "participant", Some("eyes"), "reviewed").await;
         send(&tx, SequencerCommand::TurnComplete { participant_id: seats[1].id, epoch: 2, ending: SPOKE }).await;
@@ -11219,6 +11218,7 @@ mod tests {
         drop(tx);
         bridge.unregister_session("s1").await;
         assert!(exited(task).await);
+        assert_eq!((handoffs.turn_cuts("s1", "hands"), handoffs.turn_cuts("s1", "eyes")), (vec![], vec![]), "told");
     }
 
     /// A page that never landed told nobody: the reason waits for the next one.
@@ -11229,15 +11229,27 @@ mod tests {
         let dir = tempdir().unwrap();
         let handoffs = storage.clone().with_handoff_dir(dir.path().to_path_buf());
         deps.storage = handoffs.clone();
+        let bridge = SignalingBridge::new();
+        let mut events = bridge.subscribe();
+        deps.bridge = Some(Arc::clone(&bridge));
         handoffs.note_turn_cut("s1", "hands", TurnCut::HostStopped);
         post(&storage, "user", None, "go").await;
         drop(seats.remove(0));
         let (tx, rx) = mpsc::channel(8);
         let task = tokio::spawn(run_sequencer(deps, rx));
         send(&tx, user_message()).await;
+        let reason = tokio::time::timeout(DEADLINE, async {
+            loop {
+                if let crate::signaling::SignalingEvent::AwaitingUser { reason, .. } = events.recv().await.unwrap() {
+                    return reason;
+                }
+            }
+        })
+        .await
+        .expect("the page could not be handed over, and that was said");
+        assert!(reason.contains("unreachable") && !activity.is_busy_slug("hands"), "{reason}");
         drop(tx);
         assert!(exited(task).await);
-        assert!(!activity.is_busy_slug("hands"), "the deal was tried and undone");
         assert_eq!(handoffs.turn_cuts("s1", "hands"), vec![TurnCut::HostStopped]);
     }
 
