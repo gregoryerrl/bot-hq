@@ -564,6 +564,11 @@ applied migration again, add a forward no-op). One timestamp helper
 | `src/storage/agent_config.rs` | `agent_configs` — read by the spawn chain. Its `emma\|brian\|rain` CHECK made it unreachable for every rc3 role slug until 0060 rebuilt the table without it; the test that pinned the refusal now pins the acceptance | S |
 | `src/storage/projects.rs` | `projects` registry, insert-only `ensure_project` for indexing without changing custom metadata, CL path resolution | M |
 | `src/storage/plugins.rs`, `src/storage/plugin_kv.rs` | plugin registry + per-plugin kv | M / S |
+| `src/storage/record_index/mod.rs` | Find in record: the index's file (`FILE_NAME`), row ranges per kind, `Who`, `State`, `Trouble`, and `RecordIndex` (the app's handle: its reading connections, `discard`). Uses nothing of the crate outside its tests | S |
+| `src/storage/record_index/parts.rs` | what goes in: a document masked and cut (`document`, `searched`), a card's fields (`CardRow`, `card`), `DERIVATION` (raise it when masking or cutting changes) | S |
+| `src/storage/record_index/build.rs` | the indexer: `Indexer` (`step` for messages, `sweep_documents`, `sweep_cards`, `finish`) and the task `RecordIndex::run` | M |
+| `src/storage/record_index/query.rs` | asking: `Words::parse`, `RecordIndex::ask` (best or newest first, a newer question stops an older one), `hits` and `whole` (read back, masked, matches marked) | M |
+| `src/storage/record_index/tests.rs` | the index against the app's own `Storage`: whose words, masking, following equals building anew, filters, a plain scan, refused and damaged files | M |
 | `src/storage/cl_index.rs`, `src/storage/cl_atoms.rs` | CL index/folders/reads; FTS5 atoms + `cl_retrieve` | M / M |
 | `migrations/` | ordered append-only SQL migrations (0056 absent) | — |
 | `tests/storage_test.rs` | cross-cutting smoke: empty-DB migration, tray scoping, message since-id, session close/list, config round-trips | M |

@@ -65,6 +65,7 @@ mod participant_mutations;
 mod plugin_kv;
 mod plugins;
 mod projects;
+pub mod record_index;
 mod retrieval_events;
 mod session_direction;
 pub use session_direction::{answer_detail, answer_parts, held_by, hold_owner, AuditedDirection, DirectedBy, DrivenSession};

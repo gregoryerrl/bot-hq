@@ -1,0 +1,678 @@
+//! The index against the app's own record: a file database in a folder of its
+//! own, written through `Storage` where it has the door.
+
+use super::build::Indexer;
+use super::query::*;
+use super::*;
+use crate::policy::secret_scan::redact;
+use crate::storage::{QuestionKind, Storage};
+
+/// A value of a credential's shape, made here: it was never one.
+fn made_secret() -> String {
+    format!("gh{}_{}", "p", "A1b2C3d4E5f6".repeat(3))
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+    db: Storage,
+}
+
+async fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bot-hq.db");
+    let db = Storage::open(&path).await.unwrap();
+    db.create_session("s1", "one", None).await.unwrap();
+    db.create_session("s2", "two", None).await.unwrap();
+    Fixture { _dir: dir, path, db }
+}
+
+impl Fixture {
+    async fn row(&self, session: &str, origin: &str, kind: &str, text: &str) -> i64 {
+        let author = if origin == "participant" { "hands" } else { "user" };
+        sqlx::query_scalar("INSERT INTO messages (session_id, origin, kind, content, author, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id")
+            .bind(session)
+            .bind(origin)
+            .bind(kind)
+            .bind(text)
+            .bind(author)
+            .bind(crate::storage::now_utc())
+            .fetch_one(self.db.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn sent(&self, request: &str, message: i64) {
+        sqlx::query("INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id) VALUES ('s2', 1, ?, 's1', 'x', ?)")
+            .bind(request)
+            .bind(message)
+            .execute(self.db.pool())
+            .await
+            .unwrap();
+    }
+
+    async fn doc(&self, session: &str, slug: &str, body: &str) {
+        sqlx::query(
+            "INSERT INTO session_documents (session_id, slug, body, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4) \
+             ON CONFLICT(session_id, slug) DO UPDATE SET body = ?3, updated_at = ?4",
+        )
+        .bind(session)
+        .bind(slug)
+        .bind(body)
+        .bind(crate::storage::now_utc())
+        .execute(self.db.pool())
+        .await
+        .unwrap();
+    }
+
+    async fn card(&self, choice: &str, prompt: &str, options: &[&str]) {
+        let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+        self.db.insert_tray_entry("s1", choice, "hands", QuestionKind::Choice, prompt, Some(&options), None, None).await.unwrap();
+    }
+
+    async fn answer(&self, choice: &str, picked: &str, actor: Option<&str>) {
+        sqlx::query("UPDATE session_tray SET status = 'answered', picked_option = ?, decision_actor_json = ?, answered_at = ? WHERE choice_id = ?")
+            .bind(picked)
+            .bind(actor)
+            .bind(crate::storage::now_utc())
+            .bind(choice)
+            .execute(self.db.pool())
+            .await
+            .unwrap();
+    }
+
+    fn index(&self) -> Arc<RecordIndex> {
+        RecordIndex::new(&self.path, redact)
+    }
+
+    async fn indexer(&self) -> Result<Indexer, Trouble> {
+        Indexer::open(&self.path, &self.path.with_file_name(FILE_NAME), redact).await
+    }
+
+    /// Everything there is, indexed; and the index open for questions.
+    async fn indexed(&self) -> (Arc<RecordIndex>, Indexer) {
+        let mut indexer = self.indexer().await.unwrap();
+        all(&mut indexer).await;
+        let index = self.index();
+        index.open_readers().await.unwrap();
+        (index, indexer)
+    }
+}
+
+async fn all(indexer: &mut Indexer) {
+    while indexer.step().await.unwrap() {}
+    while indexer.sweep_documents().await.unwrap() {}
+    while indexer.sweep_cards().await.unwrap() {}
+}
+
+fn question(typed: &str) -> Question {
+    Question {
+        words: Words::parse(typed).unwrap(),
+        kinds: Vec::new(),
+        who: Vec::new(),
+        sessions: None,
+        from: None,
+        before: None,
+        order: Order::Best,
+    }
+}
+
+async fn ask(index: &RecordIndex, question: &Question) -> Vec<i64> {
+    match index.ask(question, Older::default()).await.unwrap() {
+        Asked::Found(found) => found.rows,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn hits(f: &Fixture, index: &RecordIndex, typed: &str) -> Vec<Hit> {
+    let question = question(typed);
+    let rows = ask(index, &question).await;
+    index.hits(f.db.pool(), &question.words, &rows).await.unwrap().0
+}
+
+fn marked_words(shown: &Shown) -> Vec<String> {
+    let units: Vec<u16> = shown.text.encode_utf16().collect();
+    shown.marks.iter().map(|m| String::from_utf16(&units[m.from as usize..m.to as usize]).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn whose_words_a_message_holds() {
+    let f = fixture().await;
+    let old = f.row("s1", "user", "text", "zebra from before the ledger").await;
+    let typed = f.row("s1", "user", "text", "zebra as typed").await;
+    f.db.record_user_words("s1", typed, "zebra as typed").await.unwrap();
+    // A card's answer: his words are recorded, and the row is bot-hq's.
+    let answer = f.row("s1", "user", "text", "zebra answered, and a command's output").await;
+    f.db.record_user_words("s1", answer, "Q: zebra? → Picked: yes").await.unwrap();
+    let wrapped = f.row("s1", "user", "text", "zebra of a plugin").await;
+    let direction = f.row("s1", "system", "system_notice", "zebra of a Driver").await;
+    f.sent("brief-1", direction).await;
+    let wake = f.row("s1", "system", "system_notice", "zebra of a watch").await;
+    f.sent("watch:1:2", wake).await;
+    let relay = f.row("s1", "system", "system_notice", "zebra of a peer").await;
+    f.sent("relay:7", relay).await;
+    let agent = f.row("s1", "participant", "text", "zebra of an agent").await;
+    let (index, _) = f.indexed().await;
+    let mut who: Vec<(i64, Who)> = hits(&f, &index, "zebra").await.into_iter().map(|h| (h.row, h.who)).collect();
+    who.sort_by_key(|(row, _)| *row);
+    assert_eq!(
+        who,
+        [
+            (old, Who::User),
+            (typed, Who::User),
+            (answer, Who::Host),
+            (wrapped, Who::Host),
+            (direction, Who::Driver),
+            (wake, Who::Host),
+            (relay, Who::Host),
+            (agent, Who::Agent)
+        ]
+    );
+    let mut mine = question("zebra");
+    mine.who = vec![Who::User, Who::Driver];
+    let mut mine = ask(&index, &mine).await;
+    mine.sort();
+    assert_eq!(mine, [old, typed, direction]);
+}
+
+/// His words are recorded just after their message: indexed in between, the
+/// message is his from the next look on.
+#[tokio::test]
+async fn a_message_read_before_its_words_were_recorded_is_his_at_the_next_look() {
+    let f = fixture().await;
+    let secret = made_secret();
+    let first = f.row("s1", "user", "text", "the first").await;
+    f.db.record_user_words("s1", first, "the first").await.unwrap();
+    let text = format!("zebra {secret}");
+    let late = f.row("s1", "user", "text", &text).await;
+    let (index, mut indexer) = f.indexed().await;
+    assert_eq!(hits(&f, &index, "zebra").await[0].who, Who::Host);
+    assert!(Words::parse(&secret).is_some() && hits(&f, &index, &format!("{secret} ")).await.is_empty());
+    f.db.record_user_words("s1", late, &text).await.unwrap();
+    // The same with a stop in between.
+    drop(indexer);
+    indexer = f.indexer().await.unwrap();
+    all(&mut indexer).await;
+    let found = hits(&f, &index, &format!("{secret} ")).await;
+    assert_eq!((found.len(), found[0].row, found[0].who), (1, late, Who::User));
+    assert!(!indexer.step().await.unwrap(), "once is enough");
+}
+
+/// What the user typed stands as typed. Everything else is masked in the index
+/// and where it is shown, rows from before bot-hq masked them included.
+#[tokio::test]
+async fn only_what_he_typed_is_indexed_and_shown_unmasked() {
+    let f = fixture().await;
+    let secret = made_secret();
+    let text = format!("zebra {secret} end");
+    f.row("s1", "user", "text", &text).await;
+    let typed = f.row("s1", "user", "text", &text).await;
+    f.db.record_user_words("s1", typed, &text).await.unwrap();
+    f.row("s1", "participant", "text", &text).await;
+    f.row("s1", "system", "system_notice", &text).await;
+    f.doc("s1", "plan", &format!("# zebra\n\n{secret}")).await;
+    f.card("c-1", "zebra?", &["yes", "no"]).await;
+    sqlx::query("UPDATE session_tray SET prompt = ?, options_json = ?, command_text = ?")
+        .bind(format!("zebra? {secret}"))
+        .bind(serde_json::json!([format!("a {secret}"), "b"]).to_string())
+        .bind(format!("echo {secret}"))
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    // A listed pick is an agent's text; a controller's free text is not his.
+    f.answer("c-1", &format!("a {secret}"), None).await;
+    f.card("c-2", "zebra two", &["yes"]).await;
+    f.answer("c-2", &format!("controller {secret}"), Some(r#"{"slug":"driver","session_id":"s2"}"#)).await;
+    f.card("c-3", "zebra three", &["yes"]).await;
+    f.answer("c-3", &format!("typed {secret}"), None).await;
+    let (index, _) = f.indexed().await;
+    let found = hits(&f, &index, "zebra").await;
+    assert_eq!(found.len(), 8);
+    for hit in &found {
+        let whole = index.whole(f.db.pool(), &question("zebra").words, hit.row, true).await.unwrap().unwrap();
+        let all: String = whole.sections.iter().map(|(_, s)| s.text.as_str()).collect();
+        let his = hit.row == typed || all.contains("three");
+        assert_eq!(all.contains(&secret), his, "{all}");
+        let place = format!("{:?}", hit.place);
+        assert!(his || (!hit.snippet.text.contains(&secret) && !place.contains(&secret)), "{hit:?}");
+    }
+    let raw = hits(&f, &index, &format!("{secret} ")).await;
+    assert_eq!(raw.len(), 2, "{raw:?}");
+    // The file itself holds the value's words from those two places only.
+    let mine = hits(&f, &index, &format!("typed {secret}")).await;
+    assert_eq!(marked_words(&mine[0].snippet), ["typed", secret.as_str()]);
+}
+
+#[tokio::test]
+async fn which_messages_are_searched() {
+    let f = fixture().await;
+    let mut searched = Vec::new();
+    for kind in ["text", "system_notice", "system_prompt", "tool_use", "tool_result", "phase_change", "boot"] {
+        let id = f.row("s1", "system", kind, "zebra").await;
+        if build::KINDS.contains(&format!("'{kind}'")) {
+            searched.push(id);
+        }
+    }
+    assert_eq!(searched.len(), 3);
+    let (index, _) = f.indexed().await;
+    let mut rows = ask(&index, &question("zebra")).await;
+    rows.sort();
+    assert_eq!(rows, searched);
+}
+
+#[tokio::test]
+async fn a_document_follows_its_rewrites_and_archives_are_left_out() {
+    let f = fixture().await;
+    f.doc("s1", "plan", "# One\n\nzebra").await;
+    f.doc("s1", "plan@1", "zebra archived").await;
+    let (index, mut indexer) = f.indexed().await;
+    let before = hits(&f, &index, "zebra").await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].place, Place::Document { slug: "plan".into(), part: 0, parts: 1, heading: Some("One".into()) });
+    // By its name as well, which is not shown as if it stood in the text.
+    let named = hits(&f, &index, "plan").await;
+    assert_eq!((named.len(), named[0].snippet.marks.len()), (1, 0));
+    assert!(!named[0].snippet.text.contains("plan"));
+
+    // Rewritten and not swept yet: the old hit is not shown, whatever stands
+    // there now.
+    f.doc("s1", "plan", "é").await;
+    assert!(hits(&f, &index, "zebra").await.is_empty());
+    let words = question("zebra").words;
+    assert!(index.whole(f.db.pool(), &words, before[0].row, true).await.unwrap().is_none());
+    all(&mut indexer).await;
+    assert!(ask(&index, &question("zebra")).await.is_empty());
+
+    // Turned into an archive, then deleted.
+    f.doc("s1", "notes", "zebra notes").await;
+    all(&mut indexer).await;
+    assert_eq!(hits(&f, &index, "zebra").await.len(), 1);
+    sqlx::query("UPDATE session_documents SET slug = 'notes@1' WHERE slug = 'notes'").execute(f.db.pool()).await.unwrap();
+    assert!(hits(&f, &index, "zebra").await.is_empty(), "renamed: not the document that was indexed");
+    all(&mut indexer).await;
+    assert!(ask(&index, &question("zebra")).await.is_empty());
+    f.doc("s1", "gone", "zebra gone").await;
+    all(&mut indexer).await;
+    sqlx::query("DELETE FROM session_documents WHERE slug = 'gone'").execute(f.db.pool()).await.unwrap();
+    all(&mut indexer).await;
+    assert!(ask(&index, &question("zebra")).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_card_follows_its_answer_and_goes_with_it() {
+    let f = fixture().await;
+    f.card("c-1", "zebra or lion?", &["zebra", "lion"]).await;
+    let (index, mut indexer) = f.indexed().await;
+    let asked = hits(&f, &index, "zebra").await;
+    assert_eq!((asked.len(), asked[0].who), (1, Who::Agent));
+    f.answer("c-1", "lion", None).await;
+    assert!(hits(&f, &index, "zebra").await.is_empty(), "not what was indexed");
+    all(&mut indexer).await;
+    let answered = hits(&f, &index, "zebra").await;
+    assert_eq!((answered.len(), answered[0].who), (1, Who::User));
+    assert_eq!(answered[0].place, Place::Card { status: "answered".into(), picked: Some("lion".into()), actor: None });
+    let whole = index.whole(f.db.pool(), &question("lion").words, answered[0].row, false).await.unwrap().unwrap();
+    let fields: Vec<_> = whole.sections.iter().map(|(f, s)| (f.unwrap(), s.text.as_str(), s.marks.len())).collect();
+    use super::parts::Field::*;
+    assert_eq!(fields, [(Question, "zebra or lion?", 1), (Option, "zebra", 0), (Option, "lion", 1), (Pick, "lion", 1)]);
+    sqlx::query("DELETE FROM session_tray").execute(f.db.pool()).await.unwrap();
+    assert!(hits(&f, &index, "zebra").await.is_empty());
+    all(&mut indexer).await;
+    assert!(ask(&index, &question("zebra")).await.is_empty());
+}
+
+/// Who decided a card is the app's one derivation.
+#[test]
+fn a_cards_decider_is_the_trays() {
+    for status in ["pending", "queued", "answered", "withdrawn", "superseded"] {
+        for actor in [None, Some(r#"{"slug":"driver","session_id":"s2"}"#.to_string()), Some("{".to_string())] {
+            let card = parts::CardRow { status: status.into(), decision_actor_json: actor.clone(), ..Default::default() };
+            let theirs = crate::storage::tray_decider(status, Ok(Some(actor)));
+            assert_eq!(card.decided_by_the_user(), theirs == Some(Ok("the user".into())), "{status}");
+            assert_eq!(card.who() == Who::Agent, theirs.is_none(), "{status}");
+        }
+    }
+}
+
+#[test]
+fn an_archive_is_the_bridges_archive() {
+    for slug in ["plan", "plan@3", "plan@", "plan@x", "a@b@12", "@1", "plan@1x", "plan@٣"] {
+        assert_eq!(parts::is_archive(slug), crate::signaling::is_archive_slug(slug), "{slug}");
+    }
+}
+
+/// What the index holds, without the numbers that depend on the order it was
+/// made in.
+async fn content(index: &RecordIndex) -> Vec<(String, Vec<(i64, i64, i64, i64)>)> {
+    let mut connection = read_options(index.file()).connect().await.unwrap();
+    let mut out = Vec::new();
+    for typed in ["zebra", "lion*", "w1", "w17 OR w23", "plan"] {
+        let mut rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT CASE WHEN i.source IS NULL THEN i.id ELSE -i.source END, i.part, i.who, i.at FROM fts JOIN item i ON i.id = fts.rowid WHERE fts MATCH ?",
+        )
+        .bind(typed)
+        .fetch_all(&mut connection)
+        .await
+        .unwrap();
+        rows.sort();
+        out.push((typed.to_string(), rows));
+    }
+    let count: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM item), (SELECT COUNT(*) FROM fts)").fetch_one(&mut connection).await.unwrap();
+    out.push(("rows".into(), vec![(count.0, count.1, 0, 0)]));
+    out
+}
+
+/// Followed step by step, stopped and started again anywhere, the index is the
+/// one a fresh build makes.
+#[tokio::test]
+async fn followed_with_stops_it_equals_a_fresh_one() {
+    let f = fixture().await;
+    let mut indexer = f.indexer().await.unwrap();
+    for n in 0..60 {
+        let text = format!("zebra w{} w{} lions", n % 7, n % 29);
+        let id = f.row(if n % 3 == 0 { "s1" } else { "s2" }, ["user", "participant", "system"][n % 3], "text", &text).await;
+        if n % 6 == 0 {
+            f.db.record_user_words("s1", id, &text).await.unwrap();
+        }
+        f.doc("s1", &format!("plan-{}", n % 5), &format!("# H{n}\n\nzebra {}\n\n# Next\n\nw{n}", "word ".repeat(40 * n))).await;
+        if n % 4 == 0 {
+            f.card(&format!("c-{n}"), &format!("zebra w{n}?"), &["yes", "no"]).await;
+        }
+        if n % 8 == 0 {
+            f.answer(&format!("c-{n}"), "yes", None).await;
+        }
+        if n == 40 {
+            sqlx::query("DELETE FROM session_documents WHERE slug = 'plan-1'").execute(f.db.pool()).await.unwrap();
+        }
+        // One step at a time, and a stop after some of them.
+        match n % 4 {
+            0 => drop(indexer.step().await.unwrap()),
+            1 => drop(indexer.sweep_documents().await.unwrap()),
+            2 => drop(indexer.sweep_cards().await.unwrap()),
+            _ => {
+                drop(indexer);
+                indexer = f.indexer().await.unwrap();
+            }
+        }
+    }
+    all(&mut indexer).await;
+    let index = f.index();
+    let followed = content(&index).await;
+    assert!(followed[0].1.len() > 60 && followed[2].1.len() > 5, "{followed:?}");
+    drop(indexer);
+    index.discard().await.unwrap();
+    all(&mut f.indexer().await.unwrap()).await;
+    assert_eq!(content(&index).await, followed);
+}
+
+/// Each reason to make the file again is seen when it is opened.
+#[tokio::test]
+async fn a_file_of_another_version_or_record_is_refused() {
+    let f = fixture().await;
+    f.row("s1", "participant", "text", "zebra").await;
+    all(&mut f.indexer().await.unwrap()).await;
+    let file = f.path.with_file_name(FILE_NAME);
+    let on_index = |sql: &'static str| {
+        let file = file.clone();
+        async move { sqlx::query(sql).execute(&mut index_options(&file).connect().await.unwrap()).await.unwrap() }
+    };
+    f.indexer().await.unwrap();
+    for (change, back) in [
+        ("UPDATE mark SET derivation = derivation + 1", "UPDATE mark SET derivation = derivation - 1"),
+        // A migration ran on the record.
+        ("UPDATE mark SET record_schema = record_schema - 1", "UPDATE mark SET record_schema = record_schema + 1"),
+        ("PRAGMA user_version = 99", "PRAGMA user_version = 1"),
+    ] {
+        on_index(change).await;
+        assert!(f.indexer().await.err().unwrap().remake, "{change}");
+        on_index(back).await;
+        f.indexer().await.unwrap();
+    }
+    // Another record was put in its place: the same number, another message.
+    sqlx::query("UPDATE messages SET content = 'zebra of another day'").execute(f.db.pool()).await.unwrap();
+    assert!(f.indexer().await.err().unwrap().remake);
+    sqlx::query("DELETE FROM messages").execute(f.db.pool()).await.unwrap();
+    assert!(f.indexer().await.err().unwrap().remake);
+    // No database at all.
+    f.index().discard().await.unwrap();
+    std::fs::write(&file, "no database, and long enough to be looked at as one ".repeat(40)).unwrap();
+    let trouble = f.indexer().await.err().unwrap();
+    assert!(trouble.remake, "{trouble}");
+}
+
+/// The task itself: a damaged file is made again, and what is written while it
+/// runs is found.
+#[tokio::test]
+async fn the_task_makes_a_damaged_file_again_and_follows() {
+    let f = fixture().await;
+    f.row("s1", "participant", "text", "zebra").await;
+    let index = f.index();
+    assert_eq!(index.ask(&question("zebra"), Older::default()).await.unwrap(), Asked::NotYet);
+    std::fs::write(index.file(), "no database, and long enough to be looked at as one ".repeat(40)).unwrap();
+    let task = tokio::spawn(Arc::clone(&index).run());
+    let found = |typed: &'static str| {
+        let index = Arc::clone(&index);
+        async move {
+            for _ in 0..400 {
+                if let Asked::Found(found) = index.ask(&question(typed), Older::default()).await.unwrap() {
+                    if !found.rows.is_empty() {
+                        return true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        }
+    };
+    assert!(found("zebra").await);
+    f.row("s1", "participant", "text", "lion").await;
+    f.doc("s1", "plan", "giraffe").await;
+    assert!(found("lion").await && found("giraffe").await);
+    assert_eq!(index.state(), State::Complete);
+    task.abort();
+}
+
+/// The record is only read, and nothing is held open on it between batches:
+/// its write-ahead log can be emptied after each one.
+#[tokio::test]
+async fn the_record_is_not_written_and_its_log_is_not_kept_back() {
+    let f = fixture().await;
+    for n in 0..2_000 {
+        f.row("s1", "participant", "text", &format!("zebra {n}")).await;
+    }
+    f.doc("s1", "plan", "zebra").await;
+    f.card("c-1", "zebra?", &["yes"]).await;
+    let mut readonly = read_options(&f.path).connect().await.unwrap();
+    for sql in ["DELETE FROM messages", "CREATE TABLE x (y)", "PRAGMA user_version = 7"] {
+        assert!(sqlx::query(sql).execute(&mut readonly).await.is_err(), "{sql}");
+    }
+    drop(readonly);
+    let mut indexer = f.indexer().await.unwrap();
+    let mut steps = 0;
+    let mut go = true;
+    while go {
+        go = match steps % 3 {
+            0 => indexer.step().await.unwrap(),
+            1 => indexer.sweep_documents().await.unwrap() || steps < 9,
+            _ => indexer.sweep_cards().await.unwrap() || steps < 9,
+        };
+        steps += 1;
+        f.row("s1", "participant", "text", "written meanwhile").await;
+        let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)").fetch_one(f.db.pool()).await.unwrap();
+        assert_eq!(busy, 0, "after step {steps} something still read the record");
+        assert_eq!(std::fs::metadata(f.path.with_file_name("bot-hq.db-wal")).unwrap().len(), 0);
+        if steps > 12 {
+            break;
+        }
+    }
+    assert!(steps >= 9);
+}
+
+#[tokio::test]
+async fn the_filters_and_both_orders() {
+    let f = fixture().await;
+    let mut rows = Vec::new();
+    for n in 0..130 {
+        rows.push(f.row(if n % 2 == 0 { "s1" } else { "s2" }, "participant", "text", &format!("zebra {n}")).await);
+    }
+    sqlx::query("UPDATE messages SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-01', '+' || id || ' minutes')").execute(f.db.pool()).await.unwrap();
+    f.doc("s1", "plan", "zebra plan").await;
+    f.card("c-1", "zebra?", &["yes"]).await;
+    let (index, mut indexer) = f.indexed().await;
+
+    let mut q = question("zebra");
+    assert_eq!(ask(&index, &q).await.len(), 132);
+    q.sessions = Some(vec!["s2".into()]);
+    assert_eq!(ask(&index, &q).await.len(), 65);
+    q.sessions = Some(Vec::new());
+    assert!(ask(&index, &q).await.is_empty(), "no session is none, not all");
+    q.sessions = None;
+    q.kinds = vec![Kind::Message, Kind::Card];
+    assert_eq!(ask(&index, &q).await.len(), 131);
+    q.kinds = vec![Kind::Document];
+    assert_eq!(ask(&index, &q).await.len(), 1);
+    q.kinds.clear();
+    let at: i64 = sqlx::query_scalar(&format!("SELECT {} FROM messages WHERE id = ?", time_sql("created_at"))).bind(rows[10]).fetch_one(f.db.pool()).await.unwrap();
+    q.before = Some(at);
+    assert_eq!(ask(&index, &q).await.len(), 10);
+    (q.from, q.before) = (Some(at), None);
+    assert_eq!(ask(&index, &q).await.len(), 122);
+
+    // Newest first, page by page, while rows are added: none twice, none left out.
+    let mut q = question("zebra");
+    q.order = Order::Newest;
+    let (mut seen, mut older) = (Vec::new(), Some(Older::default()));
+    while let Some(from) = older {
+        let Asked::Found(found) = index.ask(&q, from).await.unwrap() else { panic!() };
+        assert!(found.rows.len() <= PAGE);
+        seen.extend(found.rows);
+        older = found.older;
+        f.row("s1", "participant", "text", "zebra meanwhile").await;
+        all(&mut indexer).await;
+    }
+    assert_eq!(seen.len(), 132);
+    let (others, messages): (Vec<i64>, Vec<i64>) = seen.into_iter().partition(|r| *r >= FIRST_PART);
+    assert_eq!(others.len(), 2);
+    assert_eq!(messages, rows.iter().rev().copied().collect::<Vec<_>>());
+}
+
+/// The same rows as reading everything and comparing word by word.
+#[tokio::test]
+async fn it_finds_what_reading_everything_finds() {
+    let f = fixture().await;
+    let words = ["halt", "restart", "install", "installed", "the", "keys.ts", "#1578", "1578", "snake_case_name", "Été", "09a7fb6ed98b57e1", "migration"];
+    let mut texts = Vec::new();
+    for n in 0..300usize {
+        let picked: Vec<&str> = (0..5).map(|k| words[(n * 7 + k * k * 5 + n / 11) % words.len()]).collect();
+        let text = picked.join(if n % 2 == 0 { " " } else { ", " });
+        texts.push((f.row("s1", "participant", "text", &text).await, text.to_lowercase().replace('é', "e")));
+    }
+    let (index, _) = f.indexed().await;
+    let split = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    for (typed, phrases) in [
+        ("halt restart ", vec!["halt", "restart"]),
+        ("keys.ts ", vec!["keys ts"]),
+        ("\"halt keys.ts\"", vec!["halt keys ts"]),
+        ("snake_case_name ", vec!["snake case name"]),
+        ("ete ", vec!["ete"]),
+        ("#1578", vec!["1578"]),
+    ] {
+        let mut found = ask(&index, &question(typed)).await;
+        found.sort();
+        let holds = |text: &str, phrase: &str| split(text).windows(split(phrase).len()).any(|w| w == split(phrase));
+        let read: Vec<i64> = texts.iter().filter(|(_, t)| phrases.iter().all(|p| holds(t, p))).map(|(id, _)| *id).collect();
+        assert!(!read.is_empty(), "{typed}");
+        // Other forms of `halt` and `restart` do not stand in these texts.
+        assert_eq!(found, read, "{typed}");
+    }
+    // The words as typed come before their other forms, whatever the score.
+    let found = ask(&index, &question("install ")).await;
+    let holds = |id: &i64| texts.iter().any(|(row, t)| row == id && split(t).contains(&"install".to_string()));
+    let exact: Vec<bool> = found.iter().map(holds).collect();
+    assert!(exact.contains(&false) && exact.contains(&true) && exact.is_sorted_by(|a, b| a >= b), "{exact:?}");
+    let short = hits(&f, &index, "09a7fb6").await;
+    let marked: Vec<String> = short.iter().flat_map(|h| marked_words(&h.snippet)).collect();
+    assert!(!marked.is_empty() && marked.iter().all(|w| w == "09a7fb6ed98b57e1"), "{marked:?}");
+}
+
+/// bot-hq's notices are short and many: they do not push everyone else down.
+#[tokio::test]
+async fn repeated_notices_do_not_lead() {
+    let f = fixture().await;
+    for n in 0..200 {
+        f.row("s1", "system", "system_notice", "halt before the restart").await;
+        if n % 5 == 0 {
+            f.row("s1", "participant", "text", &format!("I will halt here and wait for the restart, number {n}")).await;
+        }
+    }
+    let (index, _) = f.indexed().await;
+    let found = hits(&f, &index, "halt restart ").await;
+    assert!(found[..40].iter().all(|h| h.who == Who::Agent), "{:?}", found[0]);
+}
+
+/// A question asked while another one runs stops it, and only the newest one
+/// is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_question_stops_the_one_that_runs() {
+    let f = fixture().await;
+    let text = "zebra lion ".repeat(200);
+    let mut tx = f.db.pool().begin().await.unwrap();
+    for _ in 0..3_000 {
+        sqlx::query("INSERT INTO messages (session_id, origin, kind, content, author, created_at) VALUES ('s1', 'participant', 'text', ?, 'hands', '2026-12-25T00:00:00.000Z')")
+            .bind(&text)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let (index, _) = f.indexed().await;
+    let slow = question("\"zebra lion zebra lion zebra lion\" lion \"lion zebra lion\"");
+    let began = std::time::Instant::now();
+    assert!(!ask(&index, &slow).await.is_empty());
+    let alone = began.elapsed();
+    let first = tokio::spawn({
+        let (index, slow) = (Arc::clone(&index), slow.clone());
+        async move { index.ask(&slow, Older::default()).await.unwrap() }
+    });
+    tokio::time::sleep(alone / 10).await;
+    let rows = ask(&index, &question("zebra")).await;
+    assert_eq!(rows.len(), BEST);
+    assert_eq!(first.await.unwrap(), Asked::Replaced);
+    // The connection is well after it.
+    assert_eq!(ask(&index, &slow).await.len(), BEST);
+}
+
+#[tokio::test]
+async fn a_page_ends_when_its_texts_are_large() {
+    let f = fixture().await;
+    for _ in 0..10 {
+        f.row("s1", "participant", "text", &format!("zebra {}", "word ".repeat(150_000))).await;
+    }
+    let (index, _) = f.indexed().await;
+    let q = question("zebra");
+    let rows = ask(&index, &q).await;
+    let (hits, read) = index.hits(f.db.pool(), &q.words, &rows).await.unwrap();
+    assert!(read < 10 && hits.len() == read, "{read}");
+}
+
+/// Many parts of one document on a page: it is read and masked once, so they
+/// all stand on the page although their document is large.
+#[tokio::test]
+async fn a_page_reads_a_document_once() {
+    let f = fixture().await;
+    let body: String = (0..40).map(|n| format!("# Part {n}\n\nzebra {n} {}\n\n", "word ".repeat(1_100))).collect();
+    f.doc("s1", "long", &body).await;
+    let (index, _) = f.indexed().await;
+    let q = question("zebra ");
+    let rows = ask(&index, &q).await;
+    assert_eq!(rows.len(), 40);
+    let (hits, read) = index.hits(f.db.pool(), &q.words, &rows).await.unwrap();
+    assert_eq!((hits.len(), read), (40, 40));
+    let mut parts: Vec<i64> = hits.iter().map(|h| match &h.place { Place::Document { part, .. } => *part, other => panic!("{other:?}") }).collect();
+    parts.sort();
+    assert_eq!(parts, (0..40).collect::<Vec<_>>());
+    for hit in &hits {
+        let Place::Document { part, heading, .. } = &hit.place else { unreachable!() };
+        assert!(heading.as_deref() == Some(format!("Part {part}").as_str()) && hit.snippet.text.contains(&format!("zebra {part} ")), "{hit:?}");
+    }
+}
