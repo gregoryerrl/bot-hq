@@ -338,8 +338,9 @@ mod tests {
     async fn files_written_under_a_held_lock_are_indexed_after_it() {
         use std::time::Duration;
         let tmp = tempfile::tempdir().unwrap();
-        // macOS reports the real path of a temporary folder.
-        let root = tmp.path().canonicalize().unwrap();
+        // macOS reports the real path of a temporary folder; on Windows the real
+        // path begins with `\\?\`, which a database address cannot hold.
+        let root = if cfg!(windows) { tmp.path().to_path_buf() } else { tmp.path().canonicalize().unwrap() };
         let paths = crate::paths::Paths::for_data_dir(root.clone());
         let notes = paths.cl_dir.join("projects/p");
         std::fs::create_dir_all(&notes).unwrap();
