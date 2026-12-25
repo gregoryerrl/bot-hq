@@ -576,6 +576,20 @@ mod tests {
         assert!(disk_is_newer("2026-06-29T12:00:00.000Z", "not-a-date"));
     }
 
+    /// An index row is stamped in whole milliseconds and a file in nanoseconds,
+    /// so a file indexed within the millisecond it was written in reads as
+    /// changed at the next rescan. Wait until a stamp written now is not older
+    /// than the file; the file's time, for the message of a failing assertion.
+    async fn past_its_own_millisecond(file: &std::path::Path) -> String {
+        let written: chrono::DateTime<chrono::Utc> =
+            std::fs::metadata(file).unwrap().modified().unwrap().into();
+        let written = written.to_rfc3339();
+        while super::disk_is_newer(&crate::storage::now_utc(), &written) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        written
+    }
+
     #[tokio::test]
     async fn cl_rescan_backfills_atoms_for_existing_unchanged_index_rows() {
         let data_dir = std::env::temp_dir().join(format!(
@@ -587,6 +601,7 @@ mod tests {
         std::fs::create_dir_all(&lib).unwrap();
         let file = lib.join("notes.md");
         std::fs::write(&file, "# Notes\n## Retrieval\nqueryable context works\n").unwrap();
+        past_its_own_millisecond(&file).await;
 
         let storage = Storage::memory().await.unwrap();
         storage
@@ -616,6 +631,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(after.0, 1, "existing unchanged file should be atomized");
+        // Only the branch for a changed file writes the description anew.
+        let row = storage.cl_index_search(Some("_globals"), None).await.unwrap().remove(0);
+        assert_eq!(row.description, "old indexed row", "the file counted as unchanged");
 
         let retrieved = storage
             .cl_retrieve("_globals", "queryable", None, 1000, false)
@@ -705,6 +723,7 @@ mod tests {
             "# Notes\n## Gotchas\nthe migration is immutable\n## Setup\nrun cargo build\n",
         )
         .unwrap();
+        let written = past_its_own_millisecond(&file).await;
 
         // Storage is Clone (shared pool) — keep a handle to assert on cl_atoms.
         let storage = Storage::memory().await.unwrap();
@@ -723,9 +742,11 @@ mod tests {
         // #20/#24: a pass over an index that already matches disk — the shape
         // an agent's call sees after the fs-watcher refreshed the row first —
         // reports the row as UNCHANGED, not as nothing at all.
+        let row = storage.cl_index_search(Some("_globals"), None).await.unwrap().remove(0);
+        let weighed = format!("{} indexed {}, written {written}", row.file_path, row.updated_at);
         let again = bridge.cl_rescan("_globals").await.unwrap();
-        assert!(again.added.is_empty() && again.touched.is_empty(), "{again:?}");
-        assert!(again.unchanged >= 1, "the matched row is counted: {again:?}");
+        assert!(again.added.is_empty() && again.touched.is_empty(), "{again:?}; {weighed}");
+        assert!(again.unchanged >= 1, "the matched row is counted: {again:?}; {weighed}");
 
         // ORPHAN → removing the file purges its atoms alongside the index row.
         std::fs::remove_file(&file).unwrap();
