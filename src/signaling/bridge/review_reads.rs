@@ -623,6 +623,17 @@ impl SignalingBridge {
         epoch
     }
 
+    /// What a message must be later than to have this gate shown again, and the
+    /// newest one there is: for the message of an assertion that fails.
+    pub(crate) async fn weighed_for_a_showing(&self, session_id: &str, gate: &str, reviewer: i64) -> String {
+        let storage = self.storage.lock().await.clone().expect("a storage");
+        let (stopped, limited) = self.review_reads_of(session_id, |reads| {
+            (reads.stopped(gate).cloned(), reads.at_limit_since(reviewer).map(str::to_string))
+        });
+        let newest = storage.newest_message_from_outside(session_id).await;
+        format!("stopped {stopped:?}, limited {limited:?}, newest {newest:?}")
+    }
+
     pub(crate) fn row_is_in_an_open_turn(&self, session_id: &str, participant_id: i64, row: i64) -> bool {
         self.review_reads_of(session_id, |reads| reads.seen(participant_id, row)) == Seen::Open
     }

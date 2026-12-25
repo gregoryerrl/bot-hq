@@ -7540,6 +7540,15 @@ mod tests {
         bridge.app_control("c", "hands", request, proof.as_ref()).await.unwrap()["result"].clone()
     }
 
+    /// A message asks for a showing when it is LATER than the stop or the limit,
+    /// in milliseconds. Wait until the clock is past every stamp written so far.
+    async fn a_later_millisecond() {
+        let now = crate::storage::now_utc();
+        while crate::storage::now_utc() <= now {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     /// A gate for `cmd`, passed twice by its reviewer.
     async fn passed_twice(bridge: &Arc<SignalingBridge>, storage: &crate::storage::Storage, eyes: i64, cmd: &str, epoch: u64) -> String {
         let (gate, _) = queued(bridge.park_gated_command("s1", "hands", cmd).await.unwrap());
@@ -7638,6 +7647,7 @@ mod tests {
         // Nor does a message show it once it is to be dropped; the watchdog
         // still names it.
         let send = serde_json::json!({"action": "send", "session_id": "s1", "request_id": "later", "text": "go on"});
+        a_later_millisecond().await;
         control(&bridge, &proof, send).await;
         bridge.show_idle_reviews_again().await;
         assert_eq!(body_row_of(&storage, &gate).await, before);
@@ -7709,10 +7719,12 @@ mod tests {
         assert_eq!(body_row_of(&storage, &gate).await, before, "neither an earlier message nor a watch's notice");
         drain(&mut ring);
 
+        a_later_millisecond().await;
         control(&bridge, &proof, send("after")).await;
+        let weighed = bridge.weighed_for_a_showing("s1", &gate, eyes).await;
         bridge.show_idle_reviews_again().await;
         let again = body_row_of(&storage, &gate).await;
-        assert!(again > before && summons_in(&drain(&mut ring)).contains(&eyes));
+        assert!(again > before && summons_in(&drain(&mut ring)).contains(&eyes), "{weighed}");
         let shown = message_by_id(&storage, again).await.content;
         assert!(shown.starts_with(&format!("Shown again: gate {gate} is still queued, and a message reached this session.")), "{shown}");
         assert_eq!(status_of(&storage, &gate).await, "queued");
@@ -7726,10 +7738,12 @@ mod tests {
         bridge.reviewer_turn_ended("s1", eyes, 20, super::super::TurnEnd::AtLimit, false).await;
         bridge.show_idle_reviews_again().await;
         assert_eq!(body_row_of(&storage, &gate).await, again);
+        a_later_millisecond().await;
         control(&bridge, &proof, send("resumed")).await;
+        let weighed = bridge.weighed_for_a_showing("s1", &gate, eyes).await;
         bridge.show_idle_reviews_again().await;
         let last = body_row_of(&storage, &gate).await;
-        assert!(last > again);
+        assert!(last > again, "{weighed}");
         deal(&bridge, &storage, eyes, last, 21).await;
         bridge.reviewer_turn_ended("s1", eyes, 21, super::super::TurnEnd::Completed, false).await;
         assert_eq!(status_of(&storage, &gate).await, "pending", "read, so it goes on to the user");
