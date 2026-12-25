@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -40,8 +40,10 @@ const closed = (i: number) => ({
 let closedCount: number;
 let focusOfAlpha: string;
 let journalCalls: Record<string, unknown>[];
+let drivers: unknown[];
 
 beforeEach(() => {
+  drivers = [];
   closedCount = 2;
   focusOfAlpha = FOCUS;
   journalCalls = [];
@@ -65,7 +67,9 @@ beforeEach(() => {
       case "list_closed_sessions":
         return Array.from({ length: closedCount }, (_, i) => closed(i));
       case "get_session_project_info":
-        return { project: a["sessionId"] === "s-c0" ? "alpha" : null, provenance: "explicit" };
+        return { project: a["sessionId"] === "s-c0" ? "alpha" : a["sessionId"] === "s-drv" ? "gamma" : null, provenance: "explicit" };
+      case "list_controller_sessions":
+        return drivers;
       case "native_projects":
         return [{ project: "alpha" }];
       case "native_tasks":
@@ -217,6 +221,20 @@ describe("Records", () => {
     expect(await main().findByText("No focus.md, so no open scope on record: beta.")).toBeInTheDocument();
     expect(await main().findByRole("alert", {}, { timeout: 4000 })).toHaveTextContent("Could not read the focus.md of gamma");
     expect(main().getByRole("link", { name: "Context Library" })).toHaveAttribute("href", "/relay/classic/cl");
+  });
+
+  it("lists the projects with an open Driver first, each part in the order it came", async () => {
+    const order = async () => {
+      const gamma = await main().findByRole("alert", {}, { timeout: 4000 });
+      const alpha = await main().findByRole("region", { name: "Project alpha" });
+      return alpha.compareDocumentPosition(gamma) & Node.DOCUMENT_POSITION_FOLLOWING ? "alpha, gamma" : "gamma, alpha";
+    };
+    renderRecords();
+    expect(await order()).toBe("alpha, gamma");
+    cleanup();
+    drivers = [{ session_id: "s-drv", slugs: ["driver"], last: [] }];
+    renderRecords();
+    expect(await order()).toBe("gamma, alpha");
   });
 
   it("lists the dated entries under the scopes they can replace, the last of the file first", async () => {

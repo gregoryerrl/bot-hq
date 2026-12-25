@@ -12,7 +12,7 @@ import { JournalView, useJournal } from "./Journal";
 import { taskGroups } from "./model";
 import { NEWEST_CHARS, RelayMarkdown } from "./RelayMarkdown";
 import { HOSTED_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
-import { projectWords, readState, useNativeBoards, useSessionProjects } from "./useRelayData";
+import { projectWords, readState, useControllers, useNativeBoards, useSessionProjects } from "./useRelayData";
 import { When } from "./When";
 
 /** Closed sessions drawn at a time (the read itself is whole). */
@@ -157,8 +157,13 @@ export function Records({ onFind }: { onFind?: (event: Event) => void }) {
 
 function Projects() {
   const projects = useTauriQuery<ProjectView[]>("list_projects", {});
+  const ids = useControllers().controllers.map((c) => c.session_id);
+  const { projectOf } = useSessionProjects(ids);
+  const driven = new Set(ids.map((id) => projectOf[id]));
   // The library's own root is listed beside the projects; it is none, and has no scopes.
-  const list = (projects.data ?? []).filter((p) => p.name !== LIBRARY_ROOT);
+  const all = (projects.data ?? []).filter((p) => p.name !== LIBRARY_ROOT);
+  // What a Driver works on now is looked for first; each part keeps its order.
+  const list = [...all.filter((p) => driven.has(p.name)), ...all.filter((p) => !driven.has(p.name))];
   const focus = useQueries({
     queries: list.map((p) => ({
       queryKey: ["cl_read_file", { project: p.name, filePath: FOCUS_FILE }],
