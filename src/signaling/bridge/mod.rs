@@ -2521,10 +2521,10 @@ impl SignalingBridge {
         };
         let notice = format!(
             "📋 Close recap queued for review (gate {choice_id}) — {agent}: {action} this \
-             session.\n{recap_card}{detail}\n\n[Reviewer: read the recap on this turn — what would \
+             session.\n{recap_card}{detail}\n\nReviewer: read the recap on this turn — what would \
              archive, what is still open. To keep the session open, file a `blocking` finding with \
              gate_id \"{choice_id}\" saying what must happen first; anything else lets the close \
-             card park for the user after your turn.]"
+             card park for the user after your turn."
         );
         let Some(row) = crate::core::post_system_notice(
             &storage,

@@ -2303,6 +2303,22 @@ impl Storage {
             .collect())
     }
 
+    /// One row's stored text and envelope.
+    pub(crate) async fn row_with_envelope(&self, session_id: &str, id: i64) -> Result<Option<(String, Option<Envelope>)>> {
+        let row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT content, envelope FROM messages WHERE session_id = ? AND id = ?")
+                .bind(session_id)
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .context("reading a row and its envelope")?;
+        row.map(|(content, envelope)| {
+            let envelope = envelope.map(|json| serde_json::from_str(&json)).transpose().context("reading a row's envelope")?;
+            Ok((content, envelope))
+        })
+        .transpose()
+    }
+
     /// How many PEER text rows sit past this participant's cursor — other
     /// participants' `kind='text'` messages it has not been dealt. The
     /// starvation metric (2026-08-27): the ring's anti-starvation summons fires
@@ -2534,6 +2550,11 @@ pub struct Envelope {
     /// reconciliation directive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     system_prefix: Option<String>,
+    /// The code of the blocks in the body whose text is shown exactly
+    /// ([`super::exact_text`]). Set by the host for a row it built such blocks
+    /// in, never from text; a build without this field ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exact_text: Option<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -2558,6 +2579,21 @@ impl Envelope {
         self
     }
 
+    /// Only [`super::ExactText`] hands this out.
+    pub(super) fn with_exact_text(mut self, code: String) -> Self {
+        self.exact_text = Some(code);
+        self
+    }
+
+    pub(super) fn exact_text(&self) -> Option<&str> {
+        self.exact_text.as_deref()
+    }
+
+    /// Whether this envelope writes lines of its own before the body, so that
+    /// the body's first line starts a line.
+    fn body_starts_a_line(&self) -> bool {
+        self.phase.is_some() || self.open_blocking > 0 || self.system_prefix.is_some()
+    }
 }
 
 /// Render `(envelope, body)` into the bytes a participant reads.
@@ -2638,26 +2674,28 @@ pub const WIRE_JOIN: &str = "\n\n";
 /// content stays exact. This also bounds old rows and agent-authored dumps.
 pub const WIRE_BODY_CLAMP_BYTES: usize = 200_000;
 
+/// A character a reader does not see before a line's first real one.
+pub(super) fn is_prefix_format(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' |
+        '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' |
+        '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' |
+        '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' |
+        '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' |
+        '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' |
+        '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// Keep bracket-led data visibly quoted at visual line starts. Stored text
 /// stays exact; this deliberately also quotes JSON/phase-like body lines.
 /// Without envelope framing, body line one follows the genuine speaker tag
 /// on that same line. It cannot impersonate a new row there, for any origin.
 fn quoted_wire_body(body: &str, first_at_line_start: bool) -> std::borrow::Cow<'_, str> {
-    fn prefix_format(c: char) -> bool {
-        c.is_whitespace() || c.is_control() || matches!(c,
-            '\u{00ad}' | '\u{034f}' | '\u{061c}' |
-            '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' |
-            '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' |
-            '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' |
-            '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' |
-            '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' |
-            '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
-    }
     let mut quoted: Option<String>=None;
     let mut offset=0;
     // Preserve each separator verbatim, including CRLF's two code points.
-    for line in body.split_inclusive(|c|matches!(c,'\n'|'\r'|'\u{000b}'|'\u{000c}'|'\u{0085}'|'\u{2028}'|'\u{2029}')) {
-        let tag=line.trim_start_matches(prefix_format).starts_with(['[','［']);
+    for line in body.split_inclusive(super::exact_text::is_line_separator) {
+        let tag=line.trim_start_matches(is_prefix_format).starts_with(['[','［']);
         if tag && (offset > 0 || first_at_line_start) {
             quoted.get_or_insert_with(||body[..offset].to_string()).push_str("> ");
         }
@@ -2667,13 +2705,23 @@ fn quoted_wire_body(body: &str, first_at_line_start: bool) -> std::borrow::Cow<'
     quoted.map(std::borrow::Cow::Owned).unwrap_or(std::borrow::Cow::Borrowed(body))
 }
 
-/// Whether `body` reaches a participant WHOLE: quoted as the worst case
-/// (`first_at_line_start`, every bracket-led line) and within
-/// [`WIRE_BODY_CLAMP_BYTES`]. A caller that needs every byte READ — a review
-/// notice whose read is what parks a gate (feedback #127) — refuses before
-/// posting instead of discovering the cut after settlement.
-pub fn body_delivered_whole(body: &str) -> bool {
-    quoted_wire_body(body, true).len() <= WIRE_BODY_CLAMP_BYTES
+/// The body as it is dealt, before the clamp: the envelope's exact blocks
+/// behind their line numbers, every other bracket-led line quoted.
+fn dealt_body<'a>(envelope: Option<&Envelope>, body: &'a str, first_at_line_start: bool) -> std::borrow::Cow<'a, str> {
+    match envelope.and_then(Envelope::exact_text) {
+        Some(code) => std::borrow::Cow::Owned(super::exact_text::wire(body, code, first_at_line_start, quoted_wire_body)),
+        None => quoted_wire_body(body, first_at_line_start),
+    }
+}
+
+/// Whether `body` reaches a participant WHOLE under `envelope`: quoted as the
+/// worst case (`first_at_line_start`, every bracket-led line), with the line
+/// numbers of its exact blocks, and within [`WIRE_BODY_CLAMP_BYTES`]. A caller
+/// that needs every byte READ — a review notice whose read is what parks a
+/// gate (feedback #127) — refuses before posting instead of discovering the
+/// cut after settlement.
+pub fn body_delivered_whole(envelope: Option<&Envelope>, body: &str) -> bool {
+    dealt_body(envelope, body, true).len() <= WIRE_BODY_CLAMP_BYTES
 }
 
 /// [`WIRE_BODY_CLAMP_BYTES`] applied: oversized bodies are cut at a char
@@ -3041,9 +3089,8 @@ impl PersistedMessage {
         // message; this says whose message it is, which is the one thing a
         // participant cannot work out for itself.
         // Quote before clamping so the added framing also fits the budget.
-        let first_at_line_start = self.envelope.as_ref().is_some_and(|e|
-            e.phase.is_some() || e.open_blocking > 0 || e.system_prefix.is_some());
-        let body=quoted_wire_body(&self.body, first_at_line_start);
+        let first_at_line_start = self.envelope.as_ref().is_some_and(Envelope::body_starts_a_line);
+        let body = dealt_body(self.envelope.as_ref(), &self.body, first_at_line_start);
         format!(
             "[{}{}] {}",
             self.speaker,

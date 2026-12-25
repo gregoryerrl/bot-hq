@@ -64,6 +64,8 @@ mod participant_changes;
 mod participant_mutations;
 mod plugin_kv;
 mod plugins;
+mod exact_text;
+pub use exact_text::{text_facts, ExactText};
 mod projects;
 pub mod record_index;
 mod retrieval_events;

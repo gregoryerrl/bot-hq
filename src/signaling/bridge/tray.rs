@@ -2010,18 +2010,21 @@ impl SignalingBridge {
                         super::action_gate::window_time(not_before)
                     ));
                     if let Some(storage) = self.storage.lock().await.clone() {
+                        let (notice, envelope) = super::action_gate::with_command(command, |shown| {
+                            format!(
+                                "⏱ Gate {} approved — scheduled to run at {} UTC (window closes {}): {shown}{behind}",
+                                &choice_id[..choice_id.len().min(8)],
+                                super::action_gate::window_time(not_before),
+                                r.run_not_after.as_deref().map(super::action_gate::window_time).unwrap_or_default()
+                            )
+                        });
                         let _ = crate::core::post_system_notice(
                             &storage,
                             Some(self),
                             session_id,
                             MessageKind::SystemNotice,
-                            format!(
-                                "⏱ Gate {} approved — scheduled to run at {} UTC (window closes {}): `{command}`{behind}",
-                                &choice_id[..choice_id.len().min(8)],
-                                super::action_gate::window_time(not_before),
-                                r.run_not_after.as_deref().map(super::action_gate::window_time).unwrap_or_default()
-                            ),
-                            None,
+                            notice,
+                            envelope,
                         )
                         .await;
                     }
@@ -2430,11 +2433,11 @@ impl SignalingBridge {
             GateRunAuthority::ReviewedAuto { body_row_id },
         ).await;
         if matches!(outcome, GateRunOutcome::Unchanged) { return false; }
-        let body = format!(
-            "Automatic publication {} — authorized by auto_allow after review; no user approval was requested.\n`{}`\n{}",
-            row.choice_id, crate::policy::secret_scan::redact(command), crate::policy::secret_scan::redact(&output),
-        );
-        let receipt = crate::core::post_system_notice(&storage, Some(self), &row.session_id, MessageKind::SystemNotice, body, None).await;
+        let (body, envelope) = super::action_gate::with_command(command, |shown| format!(
+            "Automatic publication {} — authorized by auto_allow after review; no user approval was requested.\n{shown}\n{}",
+            row.choice_id, crate::policy::secret_scan::redact(&output),
+        ));
+        let receipt = crate::core::post_system_notice(&storage, Some(self), &row.session_id, MessageKind::SystemNotice, body, envelope).await;
         let (code, ms) = match &outcome {
             GateRunOutcome::Ran(run) => (run.exit_code, run.ran_ms),
             GateRunOutcome::Refused => (None, 0),
@@ -2475,23 +2478,22 @@ impl SignalingBridge {
             GateRunOutcome::Ran(_) => true,
             GateRunOutcome::Refused => false,
         };
-        let body = format!(
-            "⏱ Scheduled gate {id8} result at {} UTC — approved at {} for the window {} – {}: `{}`\n{}{}",
+        let (body, envelope) = super::action_gate::with_command(command, |shown| format!(
+            "⏱ Scheduled gate {id8} result at {} UTC — approved at {} for the window {} – {}: {shown}\n{}{}",
             super::action_gate::window_time(&crate::storage::now_utc()),
             row.answered_at.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
             row.run_not_before.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
             row.run_not_after.as_deref().map(super::action_gate::window_time).unwrap_or_default(),
-            crate::policy::secret_scan::redact(command),
             waited.unwrap_or_default(),
             crate::policy::secret_scan::redact(&run)
-        );
+        ));
         let receipt = crate::core::post_system_notice(
             storage,
             Some(self),
             &row.session_id,
             MessageKind::SystemNotice,
             body,
-            None,
+            envelope,
         )
         .await;
         let (exit_code, ran_ms) = match &outcome {
@@ -2801,13 +2803,16 @@ impl SignalingBridge {
             if let Err(e) = storage.set_tray_run_refusal(choice_id, short).await {
                 tracing::warn!(?e, choice_id, "could not record the run refusal");
             }
+            let (notice, envelope) = super::action_gate::with_command(command, |shown| {
+                format!("⛔ {authority} {choice_id} did not run — {refusal}: {shown}")
+            });
             let _ = crate::core::post_system_notice(
                 &storage,
                 Some(self),
                 session_id,
                 crate::storage::MessageKind::SystemNotice,
-                format!("⛔ {authority} {choice_id} did not run — {refusal}: `{command}`"),
-                None,
+                notice,
+                envelope,
             )
             .await;
         }
