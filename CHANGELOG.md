@@ -27,6 +27,8 @@ and in `docs/rebuild-archive/`.
 
 **A session that waited for a restart goes on when the restart ends.** When a restart gave up or its build failed, a session named in it that had stopped plainly got the message and no turn, and stayed at rest. Its stop is now released for that message if the session made it after the restart was asked for, the Driver that asked still directs it, and nothing else holds it: no card, Pause, hold or countdown. The Driver is told which sessions got no turn, and why.
 
+**A list of session documents without their text.** An agent can ask for the document list alone instead of every body, and a rewrite says under which name the earlier version was kept.
+
 **A controller's replies carry the time.** Each reply of `app_control` says when bot-hq answered, so a Driver dates what it read instead of guessing.
 
 **Relay: cards are answered at the Driver's station.** A row in the radio's Cards pane opens the whole card under it, with the exact command, the reviewer's read and the same buttons and keys as in the Queue; a card on the Desk opens there too. An open card and what you typed on it stay while a new session is read, a card takes the keyboard only when you pick it, and the second click of a double click decides nothing. A last station, "No Driver", holds the sessions and tasks no open Driver directs, while there are any.

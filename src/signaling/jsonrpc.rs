@@ -794,7 +794,8 @@ fn refuse_codoc_retire(target: &DocTarget) -> Result<(), JsonRpcError> {
     }
 }
 
-fn doc_write_reply(id: i64, slug: &str, redacted: usize, extra: Option<&str>) -> String {
+/// `previous`: where a replace kept the body it replaced (feedback #246).
+fn doc_write_reply(id: i64, slug: &str, previous: Option<&str>, redacted: usize, extra: Option<&str>) -> String {
     let mut notes: Vec<String> = Vec::new();
     if redacted > 0 {
         notes.push(format!("stored{}", crate::policy::secret_scan::redaction_note(redacted)));
@@ -802,10 +803,14 @@ fn doc_write_reply(id: i64, slug: &str, redacted: usize, extra: Option<&str>) ->
     if let Some(extra) = extra {
         notes.push(extra.to_string());
     }
-    if notes.is_empty() {
-        return json!({"id": id, "slug": slug}).to_string();
+    let mut reply = json!({"id": id, "slug": slug});
+    if let Some(previous) = previous {
+        reply["previous_body"] = json!(previous);
     }
-    json!({"id": id, "slug": slug, "note": notes.join("; ")}).to_string()
+    if !notes.is_empty() {
+        reply["note"] = json!(notes.join("; "));
+    }
+    reply.to_string()
 }
 
 async fn declare_halt(
@@ -1765,13 +1770,13 @@ async fn call_tool(
                         .await
                         .map_err(internal_err_no_prefix)?;
                     let note = written.vote_withdrawn.then_some(VOTE_WITHDRAWN_NOTE);
-                    Ok(ToolCallResult::text(doc_write_reply(written.id, &written.slug, redacted, note)))
+                    Ok(ToolCallResult::text(doc_write_reply(written.id, &written.slug, written.previous.as_deref(), redacted, note)))
                 }
                 DocTarget::Own => {
                     // Written AS the caller (feedback #102): the row is stamped,
                     // and a replace of a doc a peer or the user changed since
                     // the caller last saw it whole is refused with who and when.
-                    let id = bridge
+                    let (id, previous) = bridge
                         .session_doc_write_as(
                             &caller.session_id,
                             &caller.agent,
@@ -1805,7 +1810,7 @@ async fn call_tool(
                     // After the body AND the kind are stored: a write of a
                     // doc already marked counts too (Stage B (d)).
                     bridge.note_user_action_write(&caller.session_id, &slug, &caller.agent).await;
-                    Ok(ToolCallResult::text(doc_write_reply(id, &slug, redacted, note)))
+                    Ok(ToolCallResult::text(doc_write_reply(id, &slug, previous.as_deref(), redacted, note)))
                 }
             }
         }
@@ -1909,6 +1914,8 @@ async fn call_tool(
             // with its size and outline instead, so the caller reads the part
             // it needs. Every row says how big the doc is.
             let budget = crate::signaling::bridge::DOC_REPLY_BUDGET_BYTES;
+            // `bodies: false` (feedback #246): the list alone, which is no read.
+            let bodies = args.get("bodies").and_then(Value::as_bool).unwrap_or(true);
             let mut spent = 0usize;
             // A body that rides the reply is a whole read (feedback #102).
             let mut seen_whole: Vec<crate::storage::SessionDocument> = Vec::new();
@@ -1926,7 +1933,11 @@ async fn call_tool(
                         "created_at": d.created_at,
                         "updated_at": d.updated_at,
                     });
-                    if spent + bytes <= budget {
+                    if !bodies {
+                        if let Some(kind) = &d.kind {
+                            row["kind"] = json!(kind);
+                        }
+                    } else if spent + bytes <= budget {
                         spent += bytes;
                         row["body"] = json!(d.body);
                         seen_whole.push(d.clone());
@@ -5821,8 +5832,21 @@ mod tests {
                 v["result"]["content"][0]["text"].as_str().unwrap_or("").to_string()
             }
         };
-        call("session_doc_write", json!({"slug": "eod", "body": "Dug into it.\nsecond"})).await;
-        call("session_doc_write", json!({"slug": "eod", "body": "Confirmed it.\nsecond"})).await;
+        // Feedback #246: a replace says where the earlier body is kept, a
+        // first write and an append have none.
+        let first = call("session_doc_write", json!({"slug": "eod", "body": "Dug into it.\nsecond"})).await;
+        assert!(!first.contains("previous_body"), "got: {first}");
+        let again = call("session_doc_write", json!({"slug": "eod", "body": "Confirmed it.\nsecond"})).await;
+        assert!(again.contains(r#""previous_body":"eod@1""#), "got: {again}");
+        let list = call("session_doc_search", json!({"bodies": false})).await;
+        assert!(list.contains(r#""slug":"eod""#) && list.contains(r#""lines":2"#), "got: {list}");
+        assert!(!list.contains("Confirmed") && !list.contains("headings") && !list.contains("note"), "got: {list}");
+        // The list is no read: what a peer changed since stays protected.
+        bridge.session_doc_write_as("s1", "eyes", "eod", "a peer's line", None, true).await.unwrap();
+        call("session_doc_search", json!({"bodies": false})).await;
+        let blind = req("tools/call", json!({"name": "session_doc_write", "arguments": {"slug": "eod", "body": "blind"}}), 1);
+        let refused = serde_json::to_string(&dispatch(blind, &caller(), &bridge).await.map_err(|e| e.message)).unwrap();
+        assert!(refused.contains("eyes"), "got: {refused}");
         let bare = call("session_doc_search", json!({})).await;
         assert!(bare.contains("\"eod\"") && !bare.contains("eod@1"), "got: {bare}");
         let all = call("session_doc_search", json!({"include_archives": true})).await;

@@ -258,6 +258,8 @@ pub struct CodocWrite {
     pub slug: String,
     /// The writer had a standing phase vote and this write withdrew it.
     pub vote_withdrawn: bool,
+    /// Where a replace kept the earlier body.
+    pub previous: Option<String>,
 }
 
 /// What an in-place edit of a session doc did (`session_doc_edit`).
@@ -479,7 +481,7 @@ impl SignalingBridge {
     ) -> Result<i64> {
         // Test convenience: no writer identity, so no stamp and no replace
         // guard (feedback #102) — the production path is `session_doc_write_as`.
-        self.session_doc_write_as(session_id, "", slug, body, phase, append).await
+        self.session_doc_write_as(session_id, "", slug, body, phase, append).await.map(|(id, _)| id)
     }
 
     /// [`Self::session_doc_write`] as `writer` (a participant's slug): the row
@@ -488,6 +490,8 @@ impl SignalingBridge {
     /// — changed since this writer last saw it whole is refused (feedback
     /// #102: an executor's rewrite buried the twelve answers the user had typed
     /// into `decisions-needed`). An empty `writer` is the unguarded test path.
+    /// Returns the row's id and, for a replace, the slug its earlier body is
+    /// kept under (feedback #246).
     pub async fn session_doc_write_as(
         &self,
         session_id: &str,
@@ -496,7 +500,7 @@ impl SignalingBridge {
         body: &str,
         phase: Option<&str>,
         append: bool,
-    ) -> Result<i64> {
+    ) -> Result<(i64, Option<String>)> {
         // **F10: what an AGENT writes is redacted, before anything else sees it**
         // — before an append composes `{prev}` + new (so a prefix the user
         // typed into a custom doc stays as written) and before the archive
@@ -588,17 +592,19 @@ impl SignalingBridge {
             // append replaces nothing, so archiving it would just duplicate the
             // prefix into the archive on every slice. Untagged (custom) docs
             // archive too, at a lower cap (feedback #37).
-            if !append {
+            let previous = if append {
+                None
+            } else {
                 let cap = if phase.is_some() { MAX_DOC_ARCHIVES } else { MAX_UNTAGGED_DOC_ARCHIVES };
-                Self::archive_superseded_doc(&storage, session_id, key, body, cap).await;
-            }
+                Self::archive_superseded_doc(&storage, session_id, key, body, cap).await
+            };
             let id = storage
                 .upsert_session_document(session_id, key, body, phase)
                 .await?;
             if !writer.is_empty() {
                 self.stamp_doc_writer(&storage, session_id, key, writer, mark_seen).await;
             }
-            id
+            (id, previous)
         };
         // Notify the UI so the doc pane refreshes without a manual tab-switch.
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
@@ -1069,7 +1075,7 @@ impl SignalingBridge {
             Some(name) => format!("### Review findings — {name}"),
             None => "### Review findings".to_string(),
         };
-        let (id, storage) = {
+        let (id, previous, storage) = {
             let Some(storage) = self.storage.lock().await.clone() else {
                 return Err(anyhow::anyhow!("storage not configured"));
             };
@@ -1089,15 +1095,16 @@ impl SignalingBridge {
                 ),
                 None => format!("{heading}\n\n{body}"),
             };
-            if !append {
-                Self::archive_superseded_doc(&storage, session_id, &slug, &composed, MAX_DOC_ARCHIVES)
-                    .await;
-            }
+            let previous = if append {
+                None
+            } else {
+                Self::archive_superseded_doc(&storage, session_id, &slug, &composed, MAX_DOC_ARCHIVES).await
+            };
             let id = storage
                 .upsert_session_document(session_id, &slug, &composed, Some(phase))
                 .await?;
             self.stamp_doc_writer(&storage, session_id, &slug, author_slug, mark_seen).await;
-            (id, storage)
+            (id, previous, storage)
         };
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
@@ -1105,7 +1112,7 @@ impl SignalingBridge {
         let vote_withdrawn = self
             .after_codoc_write(&storage, session_id, author_slug, author.as_deref(), &slug)
             .await;
-        Ok(CodocWrite { id, slug, vote_withdrawn })
+        Ok(CodocWrite { id, slug, vote_withdrawn, previous })
     }
 
     /// [`Self::after_codoc_write`] for a caller that holds only the session and
