@@ -120,8 +120,9 @@ export function messageFeed(push: TickerStore["push"]) {
   };
 }
 
-/** When a run was looked at: every look writes them, whatever it saw. */
-const LOOKS = new Set(["last_seen_at", "last_alive_at", "last_alive_sight", "model_seen_at"]);
+/** When a run was looked at, and a start that waits for room: every look writes
+ *  them, whatever it saw. */
+const LOOKS = new Set(["last_seen_at", "last_alive_at", "last_alive_sight", "model_seen_at", "checks", "next_check_at"]);
 const record = (t: TaskView) => JSON.stringify(t, (key, value: unknown) => (LOOKS.has(key) ? undefined : value));
 
 /** The tasks of `now` whose record is not as `before` had it. A project that

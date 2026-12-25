@@ -33,6 +33,11 @@ describe("changedTasks", () => {
     const before = [board("alpha", task(1))];
     const looked = task(1, { run: { sight: "idle", last_seen_at: "b", last_alive_at: "b", last_alive_sight: "idle", model_seen_at: "b" } });
     expect(ids(before, [board("alpha", looked), board("beta", task(5))])).toEqual([]);
+    // Nor a look at a start that waits for room; why it waits is a change.
+    const start = (checks: number, waits_because = "at_capacity") =>
+      [board("alpha", task(1, { run: null, start_request: { waits_because, checks, next_check_at: `t${checks}` } }))];
+    expect(ids(start(1), start(2))).toEqual([]);
+    expect(ids(start(1), start(2, "checkout_in_use"))).toEqual([1]);
   });
 });
 
