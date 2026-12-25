@@ -479,8 +479,11 @@ describe("only a hand asks", () => {
     slash();
     expect(field()).toHaveValue("zebra");
     expect(listed()).toHaveLength(3);
-    fireEvent.keyDown(field(), { key: "Escape" });
+    // A script that opens it while it is open changes nothing.
     hands = real;
+    fireEvent.click(screen.getByRole("button", { name: /^Find in record/, hidden: true }));
+    expect(field()).toHaveValue("zebra");
+    fireEvent.keyDown(field(), { key: "Escape" });
     for (const open of [slash, () => fireEvent.click(screen.getByRole("button", { name: /^Find in record/ }))]) {
       open();
       expect(field()).toHaveValue("");

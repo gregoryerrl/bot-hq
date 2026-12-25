@@ -53,10 +53,15 @@ export default function RelayApp({ classicPages }: { classicPages: RouteObject[]
   const [finding, setFinding] = useState(false);
   // It keeps his question for him: a script that opens it gets a new one, empty.
   const [findOf, setFindOf] = useState(0);
-  const openFind = useCallback((event: Event) => {
-    if (!byHand(event)) setFindOf((n) => n + 1);
-    setFinding(true);
-  }, []);
+  // One that is open already stays as it is.
+  const openFind = useCallback(
+    (event: Event) => {
+      if (finding) return;
+      if (!byHand(event)) setFindOf((n) => n + 1);
+      setFinding(true);
+    },
+    [finding],
+  );
   const closeFind = useCallback(() => setFinding(false), []);
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
