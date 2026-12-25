@@ -626,6 +626,8 @@ mod tests {
                 notice_message_id: Some(42),
                 delivered_at: Some(crate::storage::now_utc()),
                 associated_halt: None,
+                decided: false,
+                no_turn: None,
                 paused_after: None,
             },
             true,

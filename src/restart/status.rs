@@ -306,6 +306,7 @@ fn wake(record: &Record, to: &Recipient, finished: bool) -> Result<Value> {
             json!({"session":to.session,"participant":to.participant,"slug":to.slug,"state":state,
             "effective_participant":saved["effective_participant"].as_i64(),
             "notice_message_id":saved["notice_message_id"].as_i64(),
+            "no_turn":saved["no_turn"].as_str(),
             "delivered_at":saved["delivered_at"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d|d.to_rfc3339())}),
         );
     }

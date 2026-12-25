@@ -1,8 +1,17 @@
 use super::*;
 
 pub(super) async fn restart_wake_record(f: &Fixture, participant: i64) -> crate::restart::record::Record {
+    let to = crate::restart::record::Recipient { session: "s1".into(), participant, slug: f.rows[0].slug.clone() };
+    restart_record(f, to, vec![])
+}
+
+fn restart_record(
+    f: &Fixture,
+    requested_by: crate::restart::record::Recipient,
+    also_wake: Vec<crate::restart::record::Recipient>,
+) -> crate::restart::record::Record {
     use crate::restart::{
-        record::{Owner, Recipient, Request},
+        record::{Owner, Request},
         repository::Revision,
     };
     std::fs::create_dir_all(&f.state.paths.local_dir).unwrap();
@@ -17,12 +26,8 @@ pub(super) async fn restart_wake_record(f: &Fixture, participant: i64) -> crate:
             main_repo: f._temp.path().into(),
             main_from: "b".repeat(40),
             running_build: "bbbbbbb".into(),
-            requested_by: Recipient {
-                session: "s1".into(),
-                participant,
-                slug: f.rows[0].slug.clone(),
-            },
-            also_wake: vec![],
+            requested_by,
+            also_wake,
             request_id: None,
             max_wait_secs: 60,
             alarm_env: None,
@@ -106,7 +111,7 @@ async fn restart_wake_preserves_a_newer_halt_and_recovers_a_post_before_its_rece
     r.mark("window-passed", "").unwrap();
     let to = r.request().unwrap().requested_by;
     let posted =
-        crate::restart::wake::post_once(&f.state.storage, &r, &to, to.participant, "window-passed")
+        crate::restart::wake::post_once(&f.state.storage, &r, &to, to.participant, "window-passed", &[])
             .await
             .unwrap();
     for _ in 0..2 {
@@ -124,6 +129,184 @@ async fn restart_wake_preserves_a_newer_halt_and_recovers_a_post_before_its_rece
         crate::restart::status::report(&f.state.paths.local_dir, Some(&r.id), None).unwrap();
     assert_eq!(status["wake"][0]["notice_message_id"], posted);
     assert_eq!(status["wake"][0]["state"], "posted");
+    f.end().await;
+}
+
+/// A second session with a participant `hands`; with `grant`, a controller.
+async fn other_session(f: &Fixture, id: &str, grant: bool) -> crate::restart::record::Recipient {
+    let storage = &f.state.storage;
+    storage.create_session(id, "another", None).await.unwrap();
+    storage.ensure_session_roster(id, 2).await.unwrap();
+    let caps = if grant { r#"["read_channel","control_bot_hq"]"# } else { "[]" };
+    sqlx::query("UPDATE session_participants SET capabilities = ? WHERE session_id = ?")
+        .bind(caps).bind(id).execute(storage.pool()).await.unwrap();
+    let hands = storage.participant_by_slug(id, "hands").await.unwrap().unwrap();
+    crate::restart::record::Recipient { session: id.into(), participant: hands.id, slug: "hands".into() }
+}
+
+/// `from` gives session `to` its newest instruction.
+async fn instruct(f: &Fixture, from: &str, request: &str, to: &str) {
+    let pool = f.state.storage.pool();
+    let id = sqlx::query("INSERT INTO messages (session_id, origin, kind, content, author, created_at) VALUES (?, 'system', 'system_notice', 'go on', 'user', ?)")
+        .bind(to).bind(crate::storage::now_utc()).execute(pool).await.unwrap().last_insert_rowid();
+    sqlx::query("INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id) VALUES (?, 1, ?, ?, 'h', ?)")
+        .bind(from).bind(request).bind(to).bind(id).execute(pool).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3)).await;
+}
+
+async fn plain_halt(f: &Fixture, session: &str, by: &str) -> String {
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    f.state.bridge.mark_awaiting_user(session.into(), by.into(), "nothing to do".into()).await;
+    f.state.storage.session_halt_snapshot(session).await.unwrap().unwrap().halt_id.unwrap()
+}
+
+async fn restart_notices(f: &Fixture, session: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT content FROM messages WHERE session_id = ? AND content LIKE '[System: restart %' ORDER BY id")
+        .bind(session).fetch_all(f.state.storage.pool()).await.unwrap()
+}
+
+/// Feedback #257: a restart that stopped nothing left a session it names at a
+/// plain halt, with the notice posted and no turn. The halt it declared after
+/// the request is released, once; every session left resting is named to the
+/// requester with the reason, also one whose record cannot be read.
+#[tokio::test]
+async fn a_finished_restart_wakes_a_session_that_halted_for_it_and_names_the_others() {
+    for outcome in ["gave-up", "build-failed"] {
+        let mut f = driver_fixture(true).await;
+        let asker = other_session(&f, "asker", true).await;
+        let kept = other_session(&f, "kept", false).await;
+        let unread = other_session(&f, "unread", false).await;
+        let s1 = crate::restart::record::Recipient { session: "s1".into(), participant: f.rows[0].id, slug: f.rows[0].slug.clone() };
+        instruct(&f, "asker", "brief-1", "s1").await;
+        let r = restart_record(&f, asker, vec![unread.clone(), s1, kept]);
+        plain_halt(&f, "s1", &f.rows[0].slug.clone()).await;
+        let stays = plain_halt(&f, "kept", "hands").await;
+        // The requester rests as well: its halt names no restart.
+        plain_halt(&f, "asker", "hands").await;
+        let wake = r.dir.join("wake");
+        std::fs::create_dir(&wake).unwrap();
+        std::fs::write(wake.join(format!("{}.json", unread.participant)), "{").unwrap();
+        r.mark(outcome, "").unwrap();
+        let mut finished = std::collections::HashSet::new();
+        for _ in 0..2 {
+            f.state.bridge.reconcile_restarts(&mut finished).await.unwrap();
+        }
+        let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
+        assert!(turn.message.content.contains(&r.id) && turn.message.content.contains(outcome));
+        assert!(f.state.storage.session_halt("s1").await.unwrap().is_none());
+        assert_eq!(restart_notices(&f, "s1").await.len(), 1);
+        assert_eq!(f.state.storage.session_halt_snapshot("kept").await.unwrap().unwrap().halt_id, Some(stays));
+        let told = restart_notices(&f, "asker").await;
+        assert_eq!(told.len(), 1);
+        assert!(told[0].contains("No turn was dealt in: unread (hands): it could not be told yet ("), "{told:?}");
+        assert!(told[0].contains("; kept (hands): its newest instruction is not from the controller that asked"), "{told:?}");
+        assert!(!told[0].contains("s1 ("), "{told:?}");
+        assert!(!restart_notices(&f, "kept").await[0].contains("No turn was dealt"), "only the requester is told of the others");
+        std::fs::remove_file(wake.join(format!("{}.json", unread.participant))).unwrap();
+        let status = crate::restart::status::report(&f.state.paths.local_dir, Some(&r.id), None).unwrap();
+        let row = status["wake"].as_array().unwrap().iter().find(|w| w["session"] == "kept").unwrap();
+        assert_eq!((row["state"].as_str(), row["no_turn"].as_str().map(|w| w.starts_with("its newest instruction"))), (Some("posted"), Some(true)));
+        f.end().await;
+    }
+}
+
+/// What keeps a plain halt standing, one by one, and that only the halt that
+/// passes all of it is released.
+#[tokio::test]
+async fn a_plain_halt_is_released_for_a_restart_only_on_the_askers_authority() {
+    let f = driver_fixture(true).await;
+    let (storage, bridge) = (f.state.storage.clone(), f.state.bridge.clone());
+    let asker = other_session(&f, "asker", true).await;
+    let hands = f.rows[0].slug.clone();
+    let s1 = crate::restart::record::Recipient { session: "s1".into(), participant: f.rows[0].id, slug: hands.clone() };
+    instruct(&f, "asker", "brief-1", "s1").await;
+    let r = restart_record(&f, asker.clone(), vec![s1.clone()]);
+    let request = r.request().unwrap();
+    let asked_at = r.milestones().unwrap()[0].at.clone();
+    let verdict = |to: &crate::restart::record::Recipient, asked: &str| {
+        let (bridge, storage, request, to, asked) = (bridge.clone(), storage.clone(), request.clone(), to.clone(), asked.to_string());
+        async move { bridge.plain_halt(&storage, &request, &asked, &to).await.unwrap() }
+    };
+    let why = |v: Option<Result<String, String>>| v.unwrap().unwrap_err();
+    assert_eq!(verdict(&s1, &asked_at).await, None, "no halt stands");
+
+    let stamp = plain_halt(&f, "s1", &hands).await;
+    assert_eq!(verdict(&s1, &asked_at).await, Some(Ok(stamp.clone())));
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(5)).to_rfc3339();
+    assert!(why(verdict(&s1, &later).await).contains("stood before the restart was requested"));
+    let own = plain_halt(&f, "asker", "hands").await;
+    assert!(!own.is_empty() && why(verdict(&asker, &asked_at).await).contains("not declared with this restart_id"));
+
+    // Any card, a question included.
+    let yes_no = ["yes".to_string(), "no".to_string()];
+    storage.insert_tray_entry("s1", "q", &hands, crate::storage::QuestionKind::Choice, "Go?", Some(&yes_no), None, None).await.unwrap();
+    assert!(why(verdict(&s1, &asked_at).await).contains("a card is open"));
+    let set = |sql: &'static str| {
+        let pool = storage.pool().clone();
+        async move { sqlx::query(sql).execute(&pool).await.unwrap(); }
+    };
+    set("UPDATE session_tray SET status = 'withdrawn'").await;
+    storage.insert_tray_entry("s1", "g", &hands, crate::storage::QuestionKind::Approval, "Run?", Some(&yes_no), None, Some("true")).await.unwrap();
+    assert!(why(verdict(&s1, &asked_at).await).contains("an approval gate is pending"));
+    set("UPDATE session_tray SET status = 'withdrawn'").await;
+
+    // A countdown, another declarer.
+    set("UPDATE sessions SET halt_wake_at = '2099-01-01T00:00:00.000Z' WHERE id = 's1'").await;
+    assert!(why(verdict(&s1, &asked_at).await).contains("has a countdown"));
+    set("UPDATE sessions SET halt_wake_at = NULL, halt_declared_by = 'someone' WHERE id = 's1'").await;
+    assert!(why(verdict(&s1, &asked_at).await).contains("declared by someone"));
+    let stamp = plain_halt(&f, "s1", &hands).await;
+    assert_eq!(verdict(&s1, &asked_at).await, Some(Ok(stamp.clone())));
+
+    // The grant withdrawn between the request and the outcome.
+    set("UPDATE session_participants SET capabilities = '[]' WHERE session_id = 'asker'").await;
+    assert!(why(verdict(&s1, &asked_at).await).contains("holds no grant now"));
+    set("UPDATE session_participants SET capabilities = '[\"read_channel\",\"control_bot_hq\"]' WHERE session_id = 'asker'").await;
+
+    // Another controller's word, then the user's, since the asker's own.
+    instruct(&f, "third", "word", "s1").await;
+    assert!(why(verdict(&s1, &asked_at).await).contains("its newest instruction"));
+    instruct(&f, "asker", "brief-2", "s1").await;
+    assert_eq!(verdict(&s1, &asked_at).await, Some(Ok(stamp)));
+    storage.record_user_words("s1", 1, "stop").await.unwrap();
+    assert!(why(verdict(&s1, &asked_at).await).contains("its newest instruction"));
+    f.end().await;
+}
+
+/// Decided once: a debt an earlier build posted releases nothing at this
+/// build's first pass, and a halt that replaced the decided one stands.
+#[tokio::test]
+async fn a_restart_wake_decides_once_which_plain_halt_it_releases() {
+    use crate::restart::wake::{post_once, LockedDebt};
+    let mut f = driver_fixture(true).await;
+    let asker = other_session(&f, "asker", true).await;
+    let hands = f.rows[0].slug.clone();
+    let s1 = crate::restart::record::Recipient { session: "s1".into(), participant: f.rows[0].id, slug: hands.clone() };
+    instruct(&f, "asker", "brief-1", "s1").await;
+    plain_halt(&f, "asker", "hands").await;
+    for decided in [false, true] {
+        let r = restart_record(&f, asker.clone(), vec![s1.clone()]);
+        let first = plain_halt(&f, "s1", &hands).await;
+        r.mark("gave-up", "").unwrap();
+        let notice = post_once(&f.state.storage, &r, &s1, s1.participant, "gave-up", &[]).await.unwrap();
+        let mut debt = LockedDebt::get(&r, &s1).await.unwrap();
+        debt.debt.state = "posted".into();
+        debt.debt.notice_message_id = Some(notice);
+        let standing = if decided {
+            debt.debt.decided = true;
+            debt.debt.associated_halt = Some(first);
+            plain_halt(&f, "s1", &hands).await
+        } else {
+            first
+        };
+        debt.save().unwrap();
+        drop(debt);
+        for _ in 0..2 {
+            f.state.bridge.reconcile_restarts(&mut Default::default()).await.unwrap();
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(200), f.seats[0].input.recv()).await.is_err(), "no turn");
+        assert_eq!(f.state.storage.session_halt_snapshot("s1").await.unwrap().unwrap().halt_id, Some(standing));
+    }
     f.end().await;
 }
 
@@ -171,7 +354,7 @@ async fn a_failed_builds_notice_tells_the_requester_alone_why() {
     };
     let mut said = Vec::new();
     for to in [&asker, &other] {
-        let id = crate::restart::wake::post_once(db, &r, to, to.participant, "build-failed").await.unwrap();
+        let id = crate::restart::wake::post_once(db, &r, to, to.participant, "build-failed", &[]).await.unwrap();
         let text: String =
             sqlx::query_scalar("SELECT content FROM messages WHERE id=?").bind(id).fetch_one(db.pool()).await.unwrap();
         assert!(text.contains("Restart outcome build-failed"), "{text}");
@@ -197,7 +380,7 @@ async fn a_replacement_with_a_later_cursor_gets_its_own_restart_notice() {
     let to = r.request().unwrap().requested_by;
     r.mark("window-passed", "").unwrap();
     let db = &f.state.storage;
-    let old = crate::restart::wake::post_once(db, &r, &to, retired, "window-passed")
+    let old = crate::restart::wake::post_once(db, &r, &to, retired, "window-passed", &[])
         .await
         .unwrap();
     let mut locked = crate::restart::wake::LockedDebt::get(&r, &to)

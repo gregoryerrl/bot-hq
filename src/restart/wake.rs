@@ -20,6 +20,13 @@ pub(crate) struct Debt {
     pub notice_message_id: Option<i64>,
     pub delivered_at: Option<String>,
     pub associated_halt: Option<String>,
+    /// Whether this wake may release a plain halt was decided (feedback
+    /// #257): once, just before the notice is posted, and never again.
+    #[serde(default)]
+    pub decided: bool,
+    /// Why the recipient got the notice and its halt was left standing.
+    #[serde(default)]
+    pub no_turn: Option<String>,
 }
 
 pub(crate) struct LockedDebt {
@@ -63,6 +70,8 @@ impl LockedDebt {
                 notice_message_id: None,
                 delivered_at: None,
                 associated_halt: None,
+                decided: false,
+                no_turn: None,
             };
             write_json(&path, &debt, true)?;
             debt
@@ -229,6 +238,7 @@ pub(crate) async fn post_once(
     to: &Recipient,
     effective: i64,
     outcome: &str,
+    others: &[String],
 ) -> Result<i64> {
     let key = format!(
         "[System: restart {} wake {}/{}] ",
@@ -257,8 +267,15 @@ pub(crate) async fn post_once(
         .then(|| super::failure::of(record, &steps))
         .flatten()
         .map_or_else(String::new, |f| f.notice());
+    // The sessions it asked to wake that got no turn, for the requester
+    // (feedback #257).
+    let others = if others.is_empty() {
+        String::new()
+    } else {
+        format!(" No turn was dealt in: {}. send with deliver \"now\" wakes a session that may be woken.", others.join("; "))
+    };
     let body = format!(
-        "{key}Restart outcome {outcome} for commit {}.{kept} {source}{failure}",
+        "{key}Restart outcome {outcome} for commit {}.{kept} {source}{others}{failure}",
         request.revision.commit
     );
     let mut tx = storage.pool().begin_with("BEGIN IMMEDIATE").await?;

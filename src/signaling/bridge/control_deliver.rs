@@ -20,7 +20,7 @@ pub(crate) enum Deliver {
 }
 
 /// What keeps a target from a turn.
-enum Stands {
+pub(super) enum Stands {
     /// Something this call does not release, and why.
     Kept(String),
     /// Nothing, or what the caller's own `resume` releases.
@@ -143,13 +143,14 @@ impl SignalingBridge {
     /// another controller's hold, a halt that waits for a restart, or a
     /// provider limit's countdown. What cannot be read counts as one.
     async fn what_stands(&self, core: &AppState, storage: &Storage, claim: &ControlClaim) -> Stands {
-        self.read_what_stands(core, storage, claim)
+        self.read_what_stands(core, storage, claim.target(), &claim.actor)
             .await
             .unwrap_or_else(|e| Stands::Kept(format!("what holds the session could not be read ({e:#})")))
     }
 
-    async fn read_what_stands(&self, core: &AppState, storage: &Storage, claim: &ControlClaim) -> Result<Stands> {
-        let (session, actor) = (claim.target(), &claim.actor);
+    /// [`Self::what_stands`] for `actor` without a call of its own: a finished
+    /// restart asks it for the Driver that requested it (`restart_wakes.rs`).
+    pub(super) async fn read_what_stands(&self, core: &AppState, storage: &Storage, session: &str, actor: &crate::storage::ControlActor) -> Result<Stands> {
         // The live tracker first: a Pause just taken has no row yet.
         let paused_live = self.live_activity(session).await.is_some_and(|a| a.is_paused());
         let pause = storage.pause_of(session).await?;
