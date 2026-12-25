@@ -383,7 +383,13 @@ impl HaltText {
         let room = SINCE_MAX_BYTES.saturating_sub(size(reply));
         match longest(&self.text, room, |text| size(&json!(text)) - 2) {
             Some(text) => reply[self.field]["reason"] = json!(text),
-            None => reply[self.field] = short,
+            None => {
+                // The short form, and that it is one, unless even that is too much.
+                reply[self.field]["reason"] = short["reason"].clone();
+                if size(reply) > SINCE_MAX_BYTES {
+                    reply[self.field] = short;
+                }
+            }
         }
     }
 }
@@ -644,6 +650,24 @@ mod tests {
         assert_eq!(read["events"], json!({"native_turn_end": 1}));
         assert_eq!(read["tasks"], Value::Null);
         assert!(read["tasks_unavailable"].as_str().unwrap().contains("not part of this run"));
+    }
+
+    /// With no room for more of it, a cut halt still says that it is cut and
+    /// how to read the rest; only a reply that is full to the byte does not.
+    #[test]
+    fn a_halt_cut_short_says_so_while_that_fits() {
+        let text = "a word ".repeat(400);
+        for room in 0..400 {
+            let mut reply = json!({"cut": false, "halt": {"by": "hands"}, "kept": ""});
+            let halt = HaltText::cut_into(&mut reply["halt"], "halt", Some("00000000-0000-0000-0000-000000000000"), &text);
+            let left = SINCE_MAX_BYTES - room - reply.to_string().len();
+            reply["kept"] = json!("k".repeat(left));
+            halt.widen(&mut reply);
+            assert!(reply.to_string().len() <= SINCE_MAX_BYTES, "{room}");
+            assert!(reply["halt"]["reason"].as_str().unwrap().starts_with("a word a word"), "{room}");
+            assert_eq!(reply["halt"]["halt_id"].is_string(), reply["halt"]["reason_bytes"].is_number());
+            assert!(room < 80 || reply["halt"]["halt_id"].is_string(), "{room}: {}", reply["halt"]);
+        }
     }
 
     /// A halt is read whole, over older messages and documents and never over
