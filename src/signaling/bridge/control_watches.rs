@@ -1032,7 +1032,13 @@ impl SignalingBridge {
             line["status"] = json!("unchanged");
             return line;
         }
-        json!({"status": "watching", "watch": watch, "note": note})
+        let mut reply = json!({"status": "watching", "watch": watch});
+        // The rules of a watch ride the reply that makes it or changes what it
+        // hears, not one that only moves its wake, its deadline or its pace.
+        if !before.is_some_and(|b| same_filters(b, watch) && b.condition == watch.condition) {
+            reply["note"] = json!(note);
+        }
+        reply
     }
 
     /// One watch's explicit, monotonic acknowledgement.
