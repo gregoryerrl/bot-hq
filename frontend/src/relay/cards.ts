@@ -187,11 +187,9 @@ export function runFacts(
   c: Pick<Card, "status" | "review_state" | "reviewed_by" | "reviewed_at" | "command_text" | "exit_code">,
 ): { read: string | null; ended: string | null; failed: boolean } {
   const read =
-    c.review_state === "queued_for_review"
-      ? "The reviewer had not read it yet"
-      : c.review_state === "not_applicable"
-        ? c.command_text && "No reviewer step (push gate)"
-        : reviewWords({ ...c, earlier_read: null });
+    c.review_state === "not_applicable"
+      ? c.command_text && "No reviewer step (push gate)"
+      : reviewWords({ ...c, earlier_read: null });
   // An allowed run's exit stands in `ledgerWords`.
   const code = c.status === "answered" ? c.exit_code : null;
   // 124 is bot-hq's own time limit, and what `timeout` gives for its.

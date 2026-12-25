@@ -151,8 +151,6 @@ describe("the ledger", () => {
     expect(run({ exit_code: 1 })).toMatchObject({ ended: "It ran and ended with an error (exit 1)", failed: true });
     expect(run({ exit_code: 124 })).toMatchObject({ ended: "It ran out of time (exit 124)", failed: true });
     expect(run({ review_state: "skipped" }).read).toMatch(/^Review skipped/);
-    // The present tense of an open card would be untrue of a settled one.
-    expect(run({ review_state: "queued_for_review", status: "withdrawn" }).read).toBe("The reviewer had not read it yet");
     expect(run({ review_state: "not_applicable" }).read).toBe("No reviewer step (push gate)");
     // Neither is on record: that is not said to be "unread" or "not run".
     expect(run({ review_state: "unrecorded", exit_code: null })).toEqual({ read: null, ended: null, failed: false });
