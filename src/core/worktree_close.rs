@@ -465,7 +465,7 @@ pub(crate) fn worktree_with_a_report(at: &Path, session: &str) -> (PathBuf, Path
         std::fs::create_dir_all(&base).unwrap();
         let git = |args: &[&str]| {
             let named = ["-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false"];
-            let out = std::process::Command::new("git").arg("-C").arg(&base).args(named).args(args).output().unwrap();
+            let out = crate::process::command("git").arg("-C").arg(&base).args(named).args(args).output().unwrap();
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
         git(&["init", "-q", "-b", "main"]);
