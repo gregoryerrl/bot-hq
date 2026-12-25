@@ -8,6 +8,7 @@ import {
   type BurstRow,
   type ToolCall,
 } from "../lib/chatRows";
+import { CodeText } from "./CodeText";
 import { fileArgInCommand } from "./FileViewerDialog";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CrossIcon } from "./icons";
 import { Button } from "./ui/Button";
@@ -128,7 +129,12 @@ function CallText({ call }: { call: ToolCall }) {
   return (
     <>
       <span className="text-on-surface">{call.tool}</span>
-      {rest && ` · ${rest}`}
+      {rest && (
+        <>
+          {" · "}
+          <CodeText text={rest} />
+        </>
+      )}
     </>
   );
 }
@@ -146,7 +152,9 @@ function CallLine({ call, onViewFile }: { call: ToolCall; onViewFile?: (path: st
           {summary && (
             <>
               {" — "}
-              <span className={call.failed ? "text-error" : undefined}>{summary}</span>
+              <span className={call.failed ? "text-error" : undefined}>
+                <CodeText text={summary} />
+              </span>
             </>
           )}
         </span>
@@ -207,6 +215,15 @@ function ViewFile({ path, onViewFile }: { path: string; onViewFile: (path: strin
   );
 }
 
+/** JSON with each text of several lines standing between its quotes as it reads,
+ *  its line breaks and all; every other value stays as JSON writes it. */
+function readable(json: string): string {
+  return json.replace(/"(?:[^"\\]|\\.)*"/g, (literal) => {
+    const text = JSON.parse(literal) as string;
+    return text.includes("\n") ? `"${text}"` : literal;
+  });
+}
+
 /** The call as it ran: its arguments and its output text. An image is named,
  *  never dumped — a screenshot's base64 is no use to a reader. */
 function rawText(call: ToolCall): string {
@@ -214,7 +231,7 @@ function rawText(call: ToolCall): string {
   if (call.use) {
     let input: string;
     try {
-      input = JSON.stringify(call.input, null, 2);
+      input = readable(JSON.stringify(call.input, null, 2));
     } catch {
       input = String(call.input);
     }

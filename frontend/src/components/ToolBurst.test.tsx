@@ -70,6 +70,37 @@ describe("ToolBurst", () => {
     expect(raw).toHaveTextContent("nothing to commit");
   });
 
+  it("breaks a call's line and its result's between words, and never after a hyphen", () => {
+    const burst = burstOf([
+      use("a", "Bash", { command: "ls --all /srv/my-app/src" }, 0),
+      result("a", "no-such file: /srv/my-app", 1, true),
+    ]);
+    const { container } = render(<Harness burst={burst} />);
+    const line = screen.getByRole("button", { name: /Bash/ });
+    expect(line).toHaveTextContent("Bash · ls --all /srv/my-app/src");
+    const held = (el: Element) => Array.from(el.querySelectorAll(".whitespace-nowrap"), (s) => s.textContent);
+    expect(held(line)).toEqual(["--a", "/s", "-a"]);
+    expect(line.querySelectorAll("wbr").length).toBeGreaterThan(0);
+    fireEvent.click(line);
+    const summary = container.querySelector("li .text-error:not([title])")!;
+    expect(summary).toHaveTextContent("no-such file: /srv/my-app");
+    expect(held(summary)).toEqual(["-s", "/s", "-a"]);
+  });
+
+  it("shows an argument of several lines in 'raw' with its own line breaks, and the rest as JSON", () => {
+    const input = { file_path: "/p/a.sh", content: 'echo "one"\n\tif true\n', edits: [{ old_string: "x\ny" }], pattern: "a\\nb", n: 3 };
+    const burst = burstOf([use("a", "Write", input, 0), result("a", "ok", 1)]);
+    const { container } = render(<Harness burst={burst} />);
+    fireEvent.click(screen.getByRole("button", { name: /Write/ }));
+    fireEvent.click(screen.getByRole("button", { name: "raw" }));
+    const raw = container.querySelector("pre")!.textContent!;
+    expect(raw).toContain('"content": "echo "one"\n\tif true\n"');
+    expect(raw).toContain('"old_string": "x\ny"');
+    // A backslash and an n that the text itself holds are no line break.
+    expect(raw).toContain('"pattern": "a\\\\nb"');
+    expect(raw).toContain('"n": 3');
+  });
+
   it("shows a single call as the call itself, with its file link while folded", () => {
     const onViewFile = vi.fn();
     const burst = burstOf([
@@ -77,7 +108,7 @@ describe("ToolBurst", () => {
       result("a", "1\timport", 1),
     ]);
     render(<Harness burst={burst} onViewFile={onViewFile} />);
-    expect(screen.getByRole("button", { name: /Read · components\/ChatPane.tsx/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Read/ })).toHaveTextContent("Read · components/ChatPane.tsx");
     fireEvent.click(screen.getByRole("button", { name: "View ChatPane.tsx" }));
     expect(onViewFile).toHaveBeenCalledWith("/p/src/components/ChatPane.tsx");
   });

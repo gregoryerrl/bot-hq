@@ -490,7 +490,7 @@ describe("ChatPane", () => {
     // Guessing "running" there would be a fresh lie, not a fix.
     renderPane();
     await screen.findByText("hello one");
-    expect(await screen.findByRole("button", { name: /Bash · ls -la/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /^Bash/ })).toHaveTextContent("Bash · ls -la");
     expect(screen.queryByText(/^running/)).not.toBeInTheDocument();
   });
 
@@ -551,14 +551,15 @@ describe("ChatPane", () => {
   it("opens and closes a burst via the lifted state, and its raw call behind 'raw'", async () => {
     renderPane();
     await screen.findByText("hello one");
-    const burst = screen.getByRole("button", { name: /Bash · ls -la/ });
+    const burst = screen.getByRole("button", { name: /^Bash/ });
+    expect(burst).toHaveTextContent("Bash · ls -la");
     expect(burst).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(burst);
     expect(await screen.findByRole("listitem")).toHaveTextContent("Bash · ls -la");
     fireEvent.click(screen.getByRole("button", { name: "raw" }));
     // The raw view is the call as it ran: its arguments, pretty-printed.
     expect(await screen.findByText(/"command": "ls -la"/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Bash · ls -la/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Bash/ }));
     expect(screen.queryByRole("listitem")).not.toBeInTheDocument();
   });
 });
