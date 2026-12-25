@@ -440,6 +440,49 @@ describe("Relay's session page", () => {
     await waitFor(() => expect(calls("close_session")).toHaveLength(1));
   });
 
+  it("lets the question with a new list wait again, though the mouse moved before it came", async () => {
+    const list = (name: string, digest: string) => ({
+      has_repo: true,
+      dirty_count: 0,
+      worktree: { kept_whole: null, files: [{ name, size: "12 bytes" }], build: [], digest },
+    });
+    let answer = (_: unknown) => {};
+    const others = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((command, args) =>
+      command === "check_session_dirty"
+        ? Promise.resolve(list("REPORT.md", "d1"))
+        : command === "close_session"
+          ? new Promise((r) => (answer = r))
+          : others(command, args),
+    );
+    const words = () => calls("close_session").map(([, args]) => (args as { deleteShown?: string }).deleteShown);
+    const move = (y: number) => {
+      fireEvent.mouseMove(window, { clientX: 200, clientY: 10 });
+      fireEvent.mouseMove(window, { clientX: 200, clientY: y });
+    };
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Close…" }));
+    const both = () => within(screen.getByRole("alertdialog")).getByRole("button", { name: "Close and delete these too" });
+    await screen.findByText("REPORT.md (12 bytes)");
+    fireEvent.click(both(), { detail: 1 });
+    expect(words()).toEqual([]);
+    move(40);
+    fireEvent.click(both(), { detail: 1 });
+    expect(words()).toEqual(["d1"]);
+    // The wait that this click began is over before the answer comes.
+    await act(() => new Promise((r) => setTimeout(r)));
+    move(90);
+    await act(async () => answer(list("late.log", "d2")));
+    await waitFor(() => expect(both()).toBeEnabled());
+    expect(screen.getByText("late.log (12 bytes)")).toBeInTheDocument();
+    fireEvent.click(both(), { detail: 1 });
+    expect(words()).toEqual(["d1"]);
+    move(140);
+    fireEvent.click(both(), { detail: 1 });
+    expect(words()).toEqual(["d1", "d2"]);
+    await act(async () => answer(null));
+  });
+
   it("keeps an unsent message in its box when a card is answered while a turn runs", async () => {
     rows = [tray("c-1", "choice", "Which way?")];
     localStorage.setItem("bothq:draft:s-1", "half a thought");

@@ -1709,6 +1709,51 @@ describe("the radio's Log and Control", () => {
     await waitFor(() => expect(calls("close_session")).toHaveLength(1));
   });
 
+  it("lets the question with a new list wait again, though the mouse moved before it came", async () => {
+    const list = (name: string, digest: string) => ({
+      has_repo: true,
+      dirty_count: 0,
+      worktree: { kept_whole: null, files: [{ name, size: "12 bytes" }], build: [], digest },
+    });
+    let answer = (_: unknown) => {};
+    const others = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((command, args) =>
+      command === "check_session_dirty"
+        ? Promise.resolve(list("REPORT.md", "d1"))
+        : command === "close_session"
+          ? new Promise((r) => (answer = r))
+          : others(command, args),
+    );
+    const words = () => calls("close_session").map(([, args]) => (args as { deleteShown?: string }).deleteShown);
+    const move = (y: number) => {
+      fireEvent.mouseMove(window, { clientX: 200, clientY: 10 });
+      fireEvent.mouseMove(window, { clientX: 200, clientY: y });
+    };
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    fireEvent.click(await radio().findByRole("button", { name: "Close…" }));
+    const both = () => within(radio().getByRole("alertdialog")).getByRole("button", { name: "Close and delete these too" });
+    await radio().findByText("REPORT.md (12 bytes)");
+    fireEvent.click(both(), { detail: 1 });
+    expect(words()).toEqual([]);
+    move(40);
+    fireEvent.click(both(), { detail: 1 });
+    expect(words()).toEqual(["d1"]);
+    // The wait that this click began is over before the answer comes.
+    await act(() => new Promise((r) => setTimeout(r)));
+    move(90);
+    await act(async () => answer(list("late.log", "d2")));
+    await waitFor(() => expect(both()).toBeEnabled());
+    expect(radio().getByText("late.log (12 bytes)")).toBeInTheDocument();
+    fireEvent.click(both(), { detail: 1 });
+    expect(words()).toEqual(["d1"]);
+    move(140);
+    fireEvent.click(both(), { detail: 1 });
+    expect(words()).toEqual(["d1", "d2"]);
+    await act(async () => answer(null));
+  });
+
   it("says in how many work items its sessions stand and what Close does, and colours only what is worked", async () => {
     created = [session("s-new", "review the parser #7", "reading")];
     projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
