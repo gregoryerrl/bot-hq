@@ -4,11 +4,19 @@ import { useLayoutEffect, useRef, type RefObject } from "react";
  * The one open row under `list`: when it opens (`id`) it is shown from its own
  * line on, at the top of its pane, not where the last one was scrolled to.
  * After that a row that comes or goes above it does not move it under the
- * pointer, also when it moves to another section (WebKit does not anchor a
- * scroll by itself).
+ * pointer, also when it moves to another section. WebKit does not anchor a
+ * scroll by itself; Chromium does, and would move the row a second time.
  */
 export function useRowStays(list: RefObject<HTMLElement>, id: string | null) {
   const stood = useRef<{ id: string; top: number } | null>(null);
+  useLayoutEffect(() => {
+    const pane = id === null ? null : list.current?.closest<HTMLElement>(".rl-rscroll");
+    if (!pane) return;
+    pane.style.overflowAnchor = "none";
+    return () => {
+      pane.style.overflowAnchor = "";
+    };
+  }, [list, id]);
   useLayoutEffect(() => {
     const row = list.current?.querySelector<HTMLElement>('.rl-rcard[aria-expanded="true"]');
     const pane = row?.closest(".rl-rscroll");

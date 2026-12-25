@@ -1055,7 +1055,7 @@ describe("the Driver radio", () => {
       await radio().findByRole("region", { name: "Driver of alpha" });
       fireEvent.click(radio().getByRole("tab", { name: "Cards 2" }));
       const rows = (await radio().findAllByRole("button", { expanded: false })).filter((b) => b.matches(".rl-rcard"));
-      const pane = rows[0]!.closest(".rl-rscroll")!;
+      const pane = rows[0]!.closest<HTMLElement>(".rl-rscroll")!;
       fireEvent.click(rows[0]!);
       expect(pane.scrollTop).toBe(0);
       pane.scrollTop = 640;
@@ -1065,6 +1065,10 @@ describe("the Driver radio", () => {
       // Back up to the first, its row above the pane's top by then.
       fireEvent.click(rows[0]!);
       expect(pane.scrollTop).toBe(0);
+      // Chromium's own correction would come on top, while a card is open.
+      expect(pane.style.overflowAnchor).toBe("none");
+      fireEvent.click(rows[0]!);
+      expect(pane.style.overflowAnchor).toBe("");
     } finally {
       box.mockRestore();
     }
