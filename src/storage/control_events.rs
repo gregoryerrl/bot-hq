@@ -31,6 +31,19 @@ pub struct ControlEvent {
     pub source_slug: Option<String>,
 }
 
+/// An event's own text is shown to this length: the journal keeps that much
+/// of most kinds, and a halt's whole reason (`app_control halt` reads it).
+pub const EVENT_DETAIL_BYTES: usize = 200;
+
+impl ControlEvent {
+    /// The row's text for a list of events.
+    pub fn detail_shown(&self) -> Option<&str> {
+        let detail = self.detail.as_deref()?;
+        let whole = self.kind != "halt_declared" || detail.len() <= EVENT_DETAIL_BYTES;
+        Some(if whole { detail } else { &detail[..crate::text::floor_char_boundary(detail, EVENT_DETAIL_BYTES)] })
+    }
+}
+
 /// What the journal writes; `at` is stamped here.
 #[derive(Debug, Clone, Default)]
 pub struct NewControlEvent {
@@ -344,6 +357,19 @@ impl Storage {
             .into_iter()
             .map(|(session_id, agent, reason, at, halt_id)| AttentionRow { session_id, agent, ref_id: halt_id, detail: reason, at })
             .collect())
+    }
+
+    /// The journal's row of the halt `halt_id`, or of the session's newest.
+    pub async fn halt_event(&self, session_id: &str, halt_id: Option<&str>) -> Result<Option<ControlEvent>> {
+        Ok(sqlx::query_as(
+            "SELECT id, at, session_id, kind, agent, ref_id, detail, source_session, source_slug FROM control_events \
+             WHERE session_id = ? AND kind = 'halt_declared' AND (? IS NULL OR ref_id = ?) ORDER BY id DESC LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(halt_id)
+        .bind(halt_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     /// The slot's current `halt_id`, for tests and callers correlating a halt.

@@ -70,6 +70,7 @@ pub struct ControlEventView {
 
 impl From<ControlEvent> for ControlEventView {
     fn from(e: ControlEvent) -> Self {
+        let detail = e.detail_shown().map(str::to_string);
         Self {
             id: e.id,
             at: e.at,
@@ -77,7 +78,7 @@ impl From<ControlEvent> for ControlEventView {
             kind: e.kind,
             agent: e.agent,
             ref_id: e.ref_id,
-            detail: e.detail,
+            detail,
             source_session: e.source_session,
             source_slug: e.source_slug,
         }

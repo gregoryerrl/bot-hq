@@ -35,11 +35,10 @@
 //! rebuilds anyway.
 
 use super::*;
-use crate::storage::{AttentionRow, NewControlEvent, CONTROL_EVENT_MAX_ROWS, CONTROL_EVENT_RETENTION_DAYS, JOURNAL_SESSION};
+use super::control_halt::halt_detail;
+use crate::storage::{AttentionRow, NewControlEvent, EVENT_DETAIL_BYTES, CONTROL_EVENT_MAX_ROWS, CONTROL_EVENT_RETENTION_DAYS, JOURNAL_SESSION};
 use anyhow::Context as _;
 use std::sync::atomic::AtomicU32;
-/// Detail text is cut here: a reader wanting the whole thing reads the row.
-const DETAIL_BYTES: usize = 200;
 /// How often the retention sweep runs, in inserts.
 const SWEEP_EVERY: u32 = 200;
 /// How long the controller-presence answer is trusted.
@@ -55,9 +54,11 @@ pub struct ControlEventJournal {
     watches: super::control_watches::WatchEngine,
 }
 
+/// Detail text is cut here: a reader wanting the whole thing reads the row
+/// it came from. A halt's has none once released: [`halt_detail`].
 fn cut(text: &str) -> String {
     let redacted = crate::policy::secret_scan::redact(text);
-    let end = crate::text::floor_char_boundary(&redacted, DETAIL_BYTES.min(redacted.len()));
+    let end = crate::text::floor_char_boundary(&redacted, EVENT_DETAIL_BYTES.min(redacted.len()));
     redacted[..end].to_string()
 }
 
@@ -120,25 +121,25 @@ impl ControlEventJournal {
 
     /// The reconciliation alone (the start's second half), for a live gap.
     async fn reconcile_attention(&self, storage: &Storage) {
-        let attention = |rows: Vec<AttentionRow>, kind: &str| {
+        let attention = |rows: Vec<AttentionRow>, kind: &str, kept: fn(&str) -> String| {
             rows.into_iter()
                 .map(|r| NewControlEvent {
                     session_id: r.session_id,
                     kind: kind.into(),
                     agent: Some(r.agent),
                     ref_id: r.ref_id,
-                    detail: Some(cut(&r.detail)),
+                    detail: Some(kept(&r.detail)),
                     ..Default::default()
                 })
                 .collect::<Vec<_>>()
         };
         let mut rows = Vec::new();
         match storage.pending_decisions_open().await {
-            Ok(decisions) => rows.extend(attention(decisions, "decision_pending")),
+            Ok(decisions) => rows.extend(attention(decisions, "decision_pending", cut)),
             Err(e) => tracing::warn!(?e, "control-event journal could not list pending decisions"),
         }
         match storage.standing_halts_open().await {
-            Ok(halts) => rows.extend(attention(halts, "halt_declared")),
+            Ok(halts) => rows.extend(attention(halts, "halt_declared", halt_detail)),
             Err(e) => tracing::warn!(?e, "control-event journal could not list standing halts"),
         }
         for row in rows {
@@ -276,7 +277,7 @@ impl ControlEventJournal {
                         kind: "halt_declared".into(),
                         agent: Some(agent.clone()),
                         ref_id: halt_id.clone(),
-                        detail: Some(cut(reason)),
+                        detail: Some(halt_detail(reason)),
                         ..Default::default()
                     })
                     .await;
@@ -1097,7 +1098,7 @@ mod tests {
         assert!(rows.iter().all(|r| r.session_id == "t"));
         let pending = &rows[3];
         assert_eq!((pending.agent.as_deref(), pending.ref_id.as_deref()), (Some("hands"), Some("q1")));
-        assert_eq!(pending.detail.as_ref().unwrap().len(), DETAIL_BYTES, "detail is cut");
+        assert_eq!(pending.detail.as_ref().unwrap().len(), EVENT_DETAIL_BYTES, "detail is cut");
         assert_eq!((rows[4].ref_id.as_deref(), rows[4].detail.as_deref(), rows[4].agent.as_deref()), (Some("q1"), Some("yes"), Some("hands")));
         assert_eq!((rows[5].agent.as_deref(), rows[5].detail.as_deref()), (Some("eyes"), Some("CI")));
         assert_eq!(rows[7].detail.as_deref(), Some("stalled"));

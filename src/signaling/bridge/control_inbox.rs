@@ -8,13 +8,18 @@
 //! acknowledged earlier only take the room that is left and hold no mark back,
 //! so a read always gets further.
 //!
+//! **A halt says what it waits for.** Once events and cards are placed, the
+//! room left goes to the halts' whole texts: the one that woke the caller
+//! first, then the standing ones, newest first, then the released ones. One
+//! that stays cut gives its length and the id `halt` reads it whole by.
+//!
 //! **One frontier.** The journal's newest id is read once, first, and no mark
 //! lies above it; one pass over the journal serves every watch.
 use super::application_control::condition_row_visible;
-use super::control_since::line;
+use super::control_since::{line, longest};
 use super::control_watches::{watch_covers_session, watch_matches};
 use super::*;
-use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, ANSWERED_KIND, JOURNAL_SESSION};
+use crate::storage::{condition_event_session, ControlActor, ControlEvent, ControlWatch, SessionTrayEntry, ANSWERED_KIND, EVENT_DETAIL_BYTES, JOURNAL_SESSION};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
@@ -25,8 +30,12 @@ pub(super) const COUNTED_KINDS: &[&str] = &["message", "activity", "doc_changed"
 /// A card's command or question, and why it is urgent.
 const TEXT_BYTES: usize = 160;
 /// An event's own text. The journal has cut it already, at 200 bytes for most
-/// kinds, so only the longest endings of the caller's conditions are cut here.
+/// kinds, so only the longest endings of the caller's conditions are cut here,
+/// and a halt's in the wake row.
 const DETAIL_BYTES: usize = 600;
+/// A halt's own text while events and cards are placed, and when it is longer
+/// than an event's own text: its length and id stand beside it.
+const HALT_BYTES: usize = 110;
 /// Events rendered at all: more never fit.
 const RENDERED: usize = 32;
 /// Rows one read goes through; behind that, the marks stop where it stopped.
@@ -188,6 +197,7 @@ impl SignalingBridge {
             }
             out = wider;
         }
+        widen_halts(&mut out, &scan.listed[..shown], &watches);
         let bytes = size(&out);
         anyhow::ensure!(bytes <= INBOX_MAX_BYTES, "the inbox came to {bytes} bytes with one event; read events instead");
         Ok(out)
@@ -211,6 +221,13 @@ impl SignalingBridge {
                 shown["stands"] = json!(stands.is_some());
                 if let Some(wake) = stands.and_then(|h| h.wake_at) {
                     shown["wakes_at"] = json!(wake);
+                }
+                let text = crate::policy::secret_scan::redact(event.detail.as_deref().unwrap_or(""));
+                if text.len() > EVENT_DETAIL_BYTES {
+                    shown["text"] = json!(line(&text, HALT_BYTES));
+                    shown["text_bytes"] = json!(text.len());
+                    shown["halt_id"] = json!(event.ref_id);
+                    return Ok(shown);
                 }
             }
             (ANSWERED_KIND, _) => {
@@ -246,7 +263,10 @@ impl SignalingBridge {
             _ => None,
         };
         let open = card.as_ref().filter(|c| c.status == "pending");
-        let shown = self.inbox_event(storage, event, open).await?;
+        let mut shown = self.inbox_event(storage, event, open).await?;
+        if shown["text_bytes"].is_number() {
+            shown["text"] = json!(clean_line(event.detail.as_deref().unwrap_or(""), DETAIL_BYTES));
+        }
         let word = |field: &str| shown[field].as_str();
         let mut said = format!("{} in {}", event.kind, event.session_id);
         // On an answer `agent` is who asked.
@@ -281,6 +301,9 @@ impl SignalingBridge {
         if let Some(text) = word("text") {
             said += &format!(": {}", json!(text));
         }
+        if let Some(bytes) = shown["text_bytes"].as_u64().filter(|bytes| *bytes > DETAIL_BYTES as u64) {
+            said += &format!(" ({bytes} bytes; inbox and halt show more)");
+        }
         Ok(said)
     }
 }
@@ -303,6 +326,37 @@ fn add_card(shown: &mut Value, card: &SessionTrayEntry) {
     }
     if let Some(ends) = &card.run_not_after {
         shown["window_ends"] = json!(ends);
+    }
+}
+
+/// The halts shown get their whole texts, as far as the reply has room.
+fn widen_halts(out: &mut Value, shown: &[Taken], watches: &[ControlWatch]) {
+    let woke = |t: &Taken| watches.iter().any(|w| w.woke_for == Some(t.event.id));
+    let mut halts: Vec<usize> = (0..shown.len()).filter(|i| out["events"][*i]["text_bytes"].is_number()).collect();
+    halts.sort_by_key(|i| (!woke(&shown[*i]), out["events"][*i]["stands"] != json!(true), std::cmp::Reverse(shown[*i].event.id)));
+    let size = |value: &Value| serde_json::to_vec(value).map_or(usize::MAX, |b| b.len());
+    let mut cut = Vec::new();
+    for i in halts {
+        let text = crate::policy::secret_scan::redact(shown[i].event.detail.as_deref().unwrap_or("")).trim().to_string();
+        let mut whole = out.clone();
+        whole["events"][i]["text"] = json!(text);
+        if let Some(event) = whole["events"][i].as_object_mut() {
+            event.remove("text_bytes");
+            event.remove("halt_id");
+        }
+        if size(&whole) <= INBOX_MAX_BYTES {
+            *out = whole;
+        } else {
+            cut.push((i, text));
+        }
+    }
+    // What is left goes to the first that does not fit.
+    if let Some((i, text)) = cut.into_iter().next() {
+        let was = size(&out["events"][i]["text"]);
+        let room = INBOX_MAX_BYTES.saturating_sub(size(out)) + was - 2;
+        if let Some(text) = longest(&text, room, |text| size(&json!(text)) - 2) {
+            out["events"][i]["text"] = json!(text);
+        }
     }
 }
 
@@ -679,5 +733,54 @@ mod tests {
         assert!(!text.contains("p_A1b2"), "{text}");
         assert_eq!(read["counts"], json!({"message": 60}), "too many sessions: one number for all");
         assert_eq!(read["marks"].as_object().unwrap().len(), crate::storage::MAX_WATCHES_PER_CONTROLLER);
+    }
+
+    /// The room left goes to the halts' own words: the one that woke the
+    /// caller, then the standing ones, then the released. What stays cut says
+    /// how long it is and how to read it, and no mark moves for it.
+    #[tokio::test]
+    async fn a_halts_words_fill_the_room_the_events_leave() {
+        let r = rig().await;
+        watch(&r, "all", None, None).await;
+        let text = |say: &str, bytes: usize| format!("{say}\n{}", "the head, the limits; ".repeat(bytes / 22));
+        let halt = |session: &'static str, text: String| {
+            let r = &r;
+            async move {
+                let id = r.storage.declare_session_halt_stamped(session, "hands", &text).await.unwrap().unwrap();
+                (journal(r, session, "halt_declared", Some(&id), &text).await, id)
+            }
+        };
+        let (released, _) = halt("t", text("released", 900)).await;
+        let (stands, _) = halt("t", text("stands", 900)).await;
+        r.storage.create_session("u", "s", None).await.unwrap();
+        let (woke, _) = halt("u", text("woke you", 900)).await;
+        r.storage.clear_session_halt("u").await.unwrap();
+        sqlx::query("UPDATE control_watches SET woke_for = ?").bind(woke).execute(r.storage.pool()).await.unwrap();
+        let read = inbox(&r, None).await;
+        let of = |read: &Value, id: i64| read["events"].as_array().unwrap().iter().find(|e| e["id"] == json!(id)).unwrap().clone();
+        for id in [released, stands, woke] {
+            let event = of(&read, id);
+            assert!(event["text"].as_str().unwrap().ends_with("limits;") && event.get("text_bytes").is_none(), "{event}");
+        }
+        assert_eq!(read["marks"], json!({"all": woke}));
+
+        // Two more long ones: who is first is seen.
+        let (longer, id) = halt("t", text("the newest that stands", 1700)).await;
+        let read = inbox(&r, None).await;
+        assert!(of(&read, woke)["text"].as_str().unwrap().ends_with("limits;"));
+        assert!(of(&read, longer)["text"].as_str().unwrap().ends_with("limits;"), "{read}");
+        for cut in [released, stands].map(|id| of(&read, id)) {
+            assert!(cut["text_bytes"].as_u64().unwrap() > 800 && cut["halt_id"].is_string(), "{cut}");
+        }
+        assert_eq!(read["marks"], json!({"all": longer}));
+        assert_eq!(id.len(), 36);
+
+        // A READY that no reply holds: as much of it as fits.
+        r.bridge.control_watch_ack(&r.storage, &r.actor, "all", longer).await.unwrap();
+        let (huge, _) = halt("t", text("READY", 9000)).await;
+        let read = inbox(&r, None).await;
+        let shown = of(&read, huge);
+        assert!(shown["text"].as_str().unwrap().len() > 3000 && shown["text_bytes"].as_u64().unwrap() > 8900, "{shown}");
+        assert_eq!(read["marks"], json!({"all": huge}));
     }
 }

@@ -43,6 +43,7 @@ pub(crate) mod control_events;
 pub(crate) mod control_watches;
 pub(crate) mod control_ci;
 pub(crate) mod control_conditions;
+mod control_halt;
 pub(crate) mod control_since;
 pub(crate) mod control_inbox;
 mod control_deliver;

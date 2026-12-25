@@ -2711,6 +2711,8 @@ mod tests {
             json!({"action":"sessions","before_id":"target","include_closed":true}),
             json!({"action":"action_items","before_id":40}),
             json!({"action":"session","session_id":"target"}),
+            json!({"action":"session","session_id":"target","brief":true}),
+            json!({"action":"halt","session_id":"target","halt_id":"halt","offset_bytes":5000}),
             json!({"action":"history","session_id":"target","query":{"source":"channel","message_id":1,"limit":5}}),
             json!({"action":"tray","session_id":"target","before_id":10}),
             json!({"action":"choice","choice_id":"choice","offset_bytes":5}),

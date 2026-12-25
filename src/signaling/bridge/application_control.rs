@@ -59,8 +59,19 @@ pub(crate) enum AppControlRequest {
         #[serde(default)]
         include_closed: bool,
     },
+    /// `brief`: its state, halt, phase and open cards, without the roster.
     Session {
         session_id: String,
+        #[serde(default)]
+        brief: bool,
+    },
+    /// One halt's own words, whole, in pages (`bridge::control_halt`): the
+    /// halt `halt_id`, or the session's newest.
+    Halt {
+        session_id: String,
+        halt_id: Option<String>,
+        #[serde(default)]
+        offset_bytes: usize,
     },
     /// Stage B (d): the FOR YOU (`user_action`) documents of every open
     /// session, newest first, paged by document id.
@@ -172,7 +183,8 @@ impl AppControlRequest {
             Self::Note { .. } => (crate::storage::CARD_NOTE, None),
             Self::Sessions { .. } => ("sessions", None),
             Self::ActionItems { .. } => ("action_items", None),
-            Self::Session { session_id } => ("session", Some(session_id)),
+            Self::Session { session_id, .. } => ("session", Some(session_id)),
+            Self::Halt { session_id, .. } => ("halt", Some(session_id)),
             Self::History { session_id, .. } => ("history", Some(session_id)),
             Self::Tray { session_id, .. } => ("tray", Some(session_id)),
             Self::Choice { .. } => ("choice", None),
@@ -617,13 +629,12 @@ impl SignalingBridge {
                     .collect();
                 json!({"action_items": items, "next_before_id": next})
             }
-            Session { session_id } => {
+            Halt { session_id, halt_id, offset_bytes } => self.control_halt(storage, &session_id, halt_id.as_deref(), offset_bytes).await?,
+            Session { session_id, brief } => {
                 let session = storage
                     .get_session(&session_id)
                     .await?
                     .context("session does not exist")?;
-                let participants =
-                    crate::tauri_cmd::sessions::participant_views(storage, &session_id).await?;
                 let runtime = self.session_activity.lock().await.get(&session_id).and_then(Weak::upgrade)
                     .map(|a| {
                         // #216 A4: how the Pause stands (pause, paused_at,
@@ -648,6 +659,10 @@ impl SignalingBridge {
                     }
                     (live, None) => live,
                 };
+                if brief {
+                    return self.session_brief(storage, &session, runtime).await;
+                }
+                let participants = crate::tauri_cmd::sessions::participant_views(storage, &session_id).await?;
                 let core = self.app_state.get().and_then(Weak::upgrade);
                 let controls = crate::tauri_cmd::participant_changes::controls_with_runtime(storage, &session_id, core.as_deref()).await?;
                 let halt = storage.session_halt(&session_id).await?;
@@ -748,7 +763,19 @@ impl SignalingBridge {
                     .await?;
                 // A condition's end is its owner's alone (B3.1).
                 page.events.retain(|e| condition_row_visible(e, actor));
-                json!({"events": page.events, "scanned": page.scanned, "next_since_id": page.next_since_id, "truncated": page.truncated, "markers": page.markers,
+                let events: Vec<Value> = page
+                    .events
+                    .iter()
+                    .map(|e| {
+                        let mut shown = json!(e);
+                        if let (Some(whole), Some(cut)) = (&e.detail, e.detail_shown().filter(|cut| Some(cut.len()) != e.detail.as_ref().map(String::len))) {
+                            shown["detail"] = json!(cut);
+                            shown["detail_bytes"] = json!(whole.len());
+                        }
+                        shown
+                    })
+                    .collect();
+                json!({"events": events, "scanned": page.scanned, "next_since_id": page.next_since_id, "truncated": page.truncated, "markers": page.markers,
                     "note": "A read: no cursor moved, nothing delivered. next_since_id is the last journal id scanned, so a filtered page still progresses; truncated means rows between since_id and the oldest retained row were swept; markers lists the journal_restart / journal_gap rows among the scanned ones whatever the filters — events before a restart marker, or counted by a gap row, may be missing, and the pending decisions / standing halts re-listed after a restart repeat earlier rows: (kind, session_id, ref_id) identifies a decision or a halt."})
             }
         };

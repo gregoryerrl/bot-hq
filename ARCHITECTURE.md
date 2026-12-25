@@ -1445,7 +1445,10 @@ attention toggles or staging plumbing (`signaling::bridge::control_events`). The
 read is forward by id with `sessions`/`kinds` filters applied to the returned
 rows only: `next_since_id` is the last id SCANNED so a filtered page still
 progresses, `truncated` says rows between the cursor and the oldest retained row
-were swept (7 days / 50,000 rows), `markers` lists the journal's own
+were swept (7 days / 50,000 rows), a halt's `detail` is its first 200 bytes
+(`detail_bytes` gives its length; the row keeps the whole redacted reason up to
+16 KiB, `halt_detail`, and Day and Records show the same 200:
+`ControlEvent::detail_shown`), `markers` lists the journal's own
 `journal_restart`/`journal_gap` rows among the scanned ones whatever the filters
 (a filtered page must not consume the only loss evidence), and it moves no
 cursor and delivers nothing. A runtime a restart's stop ends is journaled as
@@ -1639,8 +1642,11 @@ session's 100th-newest journal row (`last_100`). The journal's newest id `F` is
 read once, first; every journal part covers `(mark, F]` and `next_since_id` is
 `F`. Shape (classic): `session_id`, `mark {since_id, at, source}`,
 `next_since_id`, `truncated`, `markers {kind: {count, first_id, last_id}}`,
-`events {kind: count}`, `activity`, `paused`, `halt {by, at, reason (200 B),
-wakes_at?, held_for?}`, `decisions [{choice_id, kind, first_line (120 B)}]`
+`events {kind: count}`, `activity`, `paused`, `halt {by, at, reason,
+wakes_at?, held_for?}` (or, when none stands and one was journaled in range,
+`last_halt {by, at, reason}`: the reason whole, over older messages and
+documents up to 2 KB and never over a decision; one that still does not fit is
+cut, with `reason_bytes` and `halt_id`), `decisions [{choice_id, kind, first_line (120 B)}]`
 (pending now, newest 10), `messages [{id, author, at, text (120 B)}]` (the
 journal's `message` rows in range, newest 20 — so a message journaled after
 the mark is in whatever its own id), `documents [{slug, bytes, by, at}]` and
@@ -1663,7 +1669,11 @@ counts from the event that ended it, not before) to the newest id read first
 `at`, `session`, `kind`, `by`, `text` (as the journal keeps it, cleaned before
 it is cut); a decision adds `choice_id`, `asks`, `review` (`review_state`'s
 word), `urgent`, `window_ends`, and its `text` is the first 160 B of the command
-or question; a halt adds `stands` and `wakes_at`. `COUNTED_KINDS`, answered cards, and what a covered
+or question; a halt adds `stands` and `wakes_at`, and once events and
+cards are placed the room left goes to the halts' whole texts (`widen_halts`:
+the one a watch woke the caller for, then the standing ones newest first, then
+the released; one that stays cut has `text_bytes` and `halt_id`), which moves no
+mark. `COUNTED_KINDS`, answered cards, and what a covered
 session journaled that no watch takes are numbers in `counts` (by session, or
 over all when that is too long); every other kind is listed, and a test places
 each of `WATCHABLE_KINDS`. `cards` are the other open cards of covered
@@ -1679,8 +1689,17 @@ cursor, removed, pending {event, kind} | null}]`, never the watch itself. The
 wake row says its own event the same way (`wake_line`): a card's id, kind and
 `review_state`, or that it is no longer open; whether a halt stands and when it
 wakes; then the same text, in JSON quotes it cannot close (at most 600 B, which
-only the end of the caller's own condition can pass). It carries the `ack` for that one event as
+only a halt's reason and the end of the caller's own condition can pass). It carries the `ack` for that one event as
 the call to send, and names `inbox` for the rest.
+
+**`halt`** (`signaling::bridge::control_halt`). `app_control halt {session_id,
+halt_id?, offset_bytes?}` reads one halt's own words in pages of 5000 bytes:
+the halt named, or the session's newest. One that stands is read from the
+session's slot; a released one from its `halt_declared` row, so as far back as
+the journal goes, and a reason longer than 16 KiB says there that it was cut
+(`may_be_cut` marks a row of the length earlier builds cut at). `session
+{brief: true}` is the session's state, runtime, halt with its reason, `held_by`,
+phase and number of open cards, without the roster.
 
 `send_session_message` / `session_message_status` (`signaling::bridge::peer_relay`)
 are the narrow sibling of the controller's `send`: attributed PEER text into

@@ -7,6 +7,8 @@ and in `docs/rebuild-archive/`.
 
 ## [Unreleased]
 
+**A Driver reads a worker's halt whole.** What a worker says when it stops, often its report, reached the Driver cut at 200 bytes, so the Driver read the session's history for the rest. The Driver's read after a wake now has the words whole when they fit in it, and says how to read the rest when they do not. A halt's words can be read for 7 days after it was released. A Driver can also ask for a session's state without its roster. Day and Records show the start of a halt, as before.
+
 **A session says what it is at.** After an agent took back its own approval card, its session went on reading as waiting for you while it worked. And a session that had stopped could go on reading as if a turn were still running, when an answer reached it just as its last turn ended; a restart then waited for a turn that was over.
 
 **A review on call finds the commits it is asked about.** A review of a range or a file was refused, or read an older commit, when the project's native clone stood behind the project's own checkout. bot-hq now looks in both, and brings a commit that only the checkout has into the clone. The checkout is only read and nothing is pushed. A branch or a short id that means different commits in the two is refused with both ids, and a refusal says where bot-hq looked. For every project with the planner on, a review that a controller asks for can therefore read commits that are not on the project's remote.

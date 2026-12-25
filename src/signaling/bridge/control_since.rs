@@ -26,6 +26,8 @@ const DOCUMENTS: usize = 10;
 const DECISIONS: i64 = 10;
 const DECISION_BYTES: usize = 120;
 pub(super) const HALT_REASON_BYTES: usize = 200;
+/// What a halt's whole text may push out: older messages and documents.
+const HALT_PUSHES_BYTES: usize = 2048;
 const TASKS: usize = 5;
 const LAST_SAID_BYTES: usize = 300;
 
@@ -104,12 +106,18 @@ impl SignalingBridge {
             "markers": markers.into_iter().map(|(kind, count, first, last)| (kind, json!({"count": count, "first_id": first, "last_id": last}))).collect::<Map<_, _>>(),
             "events": counts.into_iter().map(|(kind, count)| (kind, json!(count))).collect::<Map<_, _>>(),
         });
-        match native {
-            Some(project) => self.since_native(storage, actor, project, mark, frontier, &mut reply).await?,
+        let halt = match native {
+            Some(project) => {
+                self.since_native(storage, actor, project, mark, frontier, &mut reply).await?;
+                None
+            }
             None => self.since_session(storage, session_id, mark, mark_at.as_deref(), frontier, &mut reply).await?,
-        }
+        };
         reply["cut"] = json!(false);
         fit(&mut reply);
+        if let Some(halt) = halt {
+            halt.widen(&mut reply);
+        }
         let bytes = serde_json::to_vec(&reply)?.len();
         anyhow::ensure!(bytes <= SINCE_MAX_BYTES, "the since read came to {bytes} bytes after every list was cut; read events instead");
         Ok(reply)
@@ -168,7 +176,7 @@ impl SignalingBridge {
         Ok((mark, at, source))
     }
 
-    async fn since_session(&self, storage: &Storage, session_id: &str, mark: i64, mark_at: Option<&str>, frontier: i64, reply: &mut Value) -> Result<()> {
+    async fn since_session(&self, storage: &Storage, session_id: &str, mark: i64, mark_at: Option<&str>, frontier: i64, reply: &mut Value) -> Result<Option<HaltText>> {
         let runtime = self.session_activity.lock().await.get(session_id).and_then(Weak::upgrade);
         reply["activity"] = json!(runtime.as_ref().map(|a| a.current().as_str()));
         reply["paused"] = json!(runtime.as_ref().is_some_and(|a| a.is_paused()));
@@ -183,25 +191,23 @@ impl SignalingBridge {
         if let Some(row) = storage.pause_of(session_id).await? {
             crate::core::pause_record::add_stored_pause(reply, &row, runtime.as_ref().map(|a| a.is_paused()));
         }
+        let mut whole = None;
         reply["halt"] = match storage.session_halt_snapshot(session_id).await? {
             None => Value::Null,
             Some(halt) => {
-                let mut shown = json!({"by": halt.by, "at": halt.at, "reason": line(&halt.reason, HALT_REASON_BYTES)});
-                if let Some(wake) = halt.wake_at {
-                    shown["wakes_at"] = json!(wake);
-                }
-                if let (Some(id), Some((held, watch))) = (&halt.halt_id, storage.session_halt_hold(session_id).await?) {
-                    if *id == held {
-                        // As admission reads it: a holder gone or no longer
-                        // waking holds nothing.
-                        if let Some(watch) = storage.control_watch_by_id(watch).await?.filter(|w| w.wake) {
-                            shown["held_for"] = json!(watch.request_id);
-                        }
-                    }
-                }
+                let mut shown = self.standing_halt(storage, session_id, &halt).await?;
+                whole = Some(HaltText::cut_into(&mut shown, "halt", halt.halt_id.as_deref(), &halt.reason));
                 shown
             }
         };
+        if whole.is_none() {
+            // The last one said something too, and nothing else here has it.
+            if let Some(row) = storage.halt_event(session_id, None).await?.filter(|row| row.id > mark && row.id <= frontier) {
+                let mut shown = json!({"by": row.agent, "at": row.at});
+                whole = Some(HaltText::cut_into(&mut shown, "last_halt", row.ref_id.as_deref(), row.detail.as_deref().unwrap_or("")));
+                reply["last_halt"] = shown;
+            }
+        }
         let decisions: Vec<(String, String, String)> =
             sqlx::query_as("SELECT choice_id, kind, prompt FROM session_tray WHERE session_id = ? AND status = 'pending' ORDER BY id DESC LIMIT ?")
                 .bind(session_id)
@@ -271,7 +277,7 @@ impl SignalingBridge {
             "current": storage.persisted_ipav_phase(session_id).await?,
             "votes": votes.into_iter().map(|(agent, target)| json!({"agent": agent, "target": target})).collect::<Vec<_>>(),
         });
-        Ok(())
+        Ok(whole)
     }
 
     /// A native project: the tasks its journal rows since the mark name
@@ -330,6 +336,72 @@ impl SignalingBridge {
         }
         reply["tasks"] = json!(tasks);
         Ok(())
+    }
+}
+
+/// A halt's whole text, whose short form stands in the reply under `field`.
+struct HaltText {
+    field: &'static str,
+    halt_id: Option<String>,
+    text: String,
+}
+
+impl HaltText {
+    /// Put the short form into `shown`, and keep the whole.
+    fn cut_into(shown: &mut Value, field: &'static str, halt_id: Option<&str>, reason: &str) -> Self {
+        let text = crate::policy::secret_scan::redact(reason).trim().to_string();
+        shown["reason"] = json!(line(&text, HALT_REASON_BYTES));
+        Self { field, halt_id: halt_id.map(str::to_string), text }
+    }
+
+    /// The whole text in place of the short form, over older messages and
+    /// documents up to [`HALT_PUSHES_BYTES`] and never over a decision. One
+    /// that still does not fit takes the room there is, with its length and
+    /// the id that `halt` reads it whole by.
+    fn widen(self, reply: &mut Value) {
+        if self.text.len() <= HALT_REASON_BYTES {
+            return;
+        }
+        let size = |value: &Value| serde_json::to_vec(value).map_or(usize::MAX, |b| b.len());
+        let short = reply[self.field].clone();
+        let mut pushed = 0;
+        loop {
+            reply[self.field] = short.clone();
+            reply[self.field]["reason"] = json!(self.text);
+            if size(reply) <= SINCE_MAX_BYTES {
+                return;
+            }
+            reply[self.field] = short.clone();
+            let oldest = ["messages", "documents"].into_iter().find(|list| reply[*list].as_array().is_some_and(|items| !items.is_empty()));
+            let Some(item) = oldest.filter(|_| pushed < HALT_PUSHES_BYTES).and_then(|list| reply[list].as_array_mut()?.pop()) else { break };
+            pushed += size(&item) + 1;
+            reply["cut"] = json!(true);
+        }
+        reply[self.field]["reason"] = json!("");
+        reply[self.field]["reason_bytes"] = json!(self.text.len());
+        reply[self.field]["halt_id"] = json!(self.halt_id);
+        let room = SINCE_MAX_BYTES.saturating_sub(size(reply));
+        match longest(&self.text, room, |text| size(&json!(text)) - 2) {
+            Some(text) => reply[self.field]["reason"] = json!(text),
+            None => reply[self.field] = short,
+        }
+    }
+}
+
+/// `text` cut so that `cost` of it is at most `room`; `None` when that leaves
+/// less than the short form shows.
+pub(super) fn longest(text: &str, room: usize, cost: impl Fn(&str) -> usize) -> Option<String> {
+    let mut bytes = room.min(text.len());
+    loop {
+        if bytes < HALT_REASON_BYTES {
+            return None;
+        }
+        let cut = super::control_halt::cut_to(text, bytes);
+        let over = cost(&cut).saturating_sub(room);
+        if over == 0 {
+            return Some(cut);
+        }
+        bytes = bytes.saturating_sub(over.max(1));
     }
 }
 
@@ -572,5 +644,52 @@ mod tests {
         assert_eq!(read["events"], json!({"native_turn_end": 1}));
         assert_eq!(read["tasks"], Value::Null);
         assert!(read["tasks_unavailable"].as_str().unwrap().contains("not part of this run"));
+    }
+
+    /// A halt is read whole, over older messages and documents and never over
+    /// a decision; the last one stays readable once it is released.
+    #[tokio::test]
+    async fn a_halts_words_are_whole_and_the_last_one_stays() {
+        let r = rig().await;
+        for n in 0..20 {
+            let id = message(&r, "t", "eyes", &format!("{n} {}", "x".repeat(120))).await;
+            journal(&r, "t", "message", Some(id.to_string())).await;
+        }
+        for n in 0..5 {
+            let options = ["yes".to_string(), "no".to_string()];
+            r.storage.insert_tray_entry("t", &format!("q{n}"), "hands", crate::storage::QuestionKind::Choice, "Which?", Some(&options), None, None).await.unwrap();
+        }
+        let reason = |bytes: usize| format!("READY\n{}end", "the head; the limits; ".repeat(bytes / 22));
+        let halt = |reason: String| {
+            let r = &r;
+            async move {
+                let id = r.storage.declare_session_halt_stamped("t", "hands", &reason).await.unwrap().unwrap();
+                let row = NewControlEvent { session_id: "t".into(), kind: "halt_declared".into(), agent: Some("hands".into()), ref_id: Some(id.clone()), detail: Some(reason), ..Default::default() };
+                r.storage.insert_control_event(&row).await.unwrap();
+                id
+            }
+        };
+        let kept = since(&r, "t", SinceFrom::Id(0)).await["messages"].as_array().unwrap().len();
+        halt(reason(1500)).await;
+        let read = since(&r, "t", SinceFrom::Id(0)).await;
+        assert_eq!(read["halt"]["reason"], json!(reason(1500)));
+        assert!(read["halt"].get("reason_bytes").is_none() && read.get("last_halt").is_none());
+        let messages = read["messages"].as_array().unwrap().len();
+        assert!(messages < kept && messages > 0, "{messages} of {kept}");
+        assert_eq!((read["decisions"].as_array().unwrap().len(), &read["cut"]), (5, &json!(true)));
+
+        // Longer than what it may push out: cut, with the way to the rest.
+        let id = halt(reason(9000)).await;
+        let read = since(&r, "t", SinceFrom::Id(0)).await;
+        let shown = &read["halt"];
+        assert!(shown["reason"].as_str().unwrap().len() > 1500, "{read}");
+        assert_eq!((&shown["reason_bytes"], &shown["halt_id"]), (&json!(reason(9000).len()), &json!(id)));
+        assert_eq!(read["decisions"].as_array().unwrap().len(), 5);
+
+        r.storage.clear_session_halt("t").await.unwrap();
+        let read = since(&r, "t", SinceFrom::Id(0)).await;
+        assert_eq!((&read["halt"], &read["last_halt"]["halt_id"], &read["last_halt"]["by"]), (&Value::Null, &json!(id), &json!("hands")));
+        let after = since(&r, "t", SinceFrom::Id(r.storage.last_control_event().await.unwrap().unwrap().0)).await;
+        assert!(after.get("last_halt").is_none(), "one before the mark was read already");
     }
 }
