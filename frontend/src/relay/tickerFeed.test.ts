@@ -27,6 +27,18 @@ describe("the ticker store", () => {
     ]);
   });
 
+  it("tells a halt from a ring that stopped by itself, and names whose halt ended", () => {
+    const { push } = useTicker.getState();
+    push("session:awaiting_user", { session_id: "s-a", at_rest: false });
+    push("session:awaiting_user", { session_id: "s-a", at_rest: true });
+    push("session:halt_cleared", { session_id: "s-a" });
+    expect(useTicker.getState().events.map((e) => [e.label, e.sessionId])).toEqual([
+      ["halted", "s-a"],
+      ["at rest", "s-a"],
+      ["halt ended", "s-a"],
+    ]);
+  });
+
   it("keeps the project a planner event names", () => {
     const { push } = useTicker.getState();
     push("native:changed", { project: "alpha" });

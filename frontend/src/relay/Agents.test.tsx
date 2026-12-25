@@ -72,7 +72,15 @@ beforeEach(() => {
       case "get_session_project_info":
         return { project: "alpha", provenance: "explicit" };
       case "list_controller_sessions":
-        return [{ session_id: "s-drv", slugs: ["driver"], last: [] }];
+        return [
+          {
+            session_id: "s-drv",
+            slugs: ["driver"],
+            last: [{ id: 5, session_id: "s-drv", author: "driver", kind: "text", content: "Installed and checked.", created_at: "2026-12-21T10:00:00Z" }],
+          },
+        ];
+      case "get_session_pause":
+        return { paused_by: "user", controller_session: null, paused_at: "2026-12-21T09:00:00Z" };
       case "list_projects":
         return [{ name: "alpha", display_name: "alpha", working_repo_path: "/repo/alpha" }];
       case "list_roles":
@@ -141,7 +149,8 @@ describe("Agents", () => {
     renderAgents();
     const held = within(await main().findByRole("region", { name: "Its Driver's move" }));
     expect(held.getByText("review the cache")).toBeInTheDocument();
-    expect(held.getByText("halted · its Driver's move")).toBeInTheDocument();
+    // Its halt's own words: the group's name says whose move it is.
+    expect(held.getByText("pick one")).toBeInTheDocument();
     expect(await main().findByText("Nothing waits on you")).toBeInTheDocument();
     expect(main().queryByRole("region", { name: "Your move" })).toBeNull();
   });
@@ -163,15 +172,18 @@ describe("Agents", () => {
     renderAgents();
     const group = async (name: string) => within(await main().findByRole("region", { name }));
     expect((await group("Your move")).getByText("review the cache")).toBeInTheDocument();
-    expect((await group("Your move")).getByText("halted — your move")).toBeInTheDocument();
+    expect((await group("Your move")).getByText("pick one")).toBeInTheDocument();
     expect((await group("Working")).getByText("fix the parser")).toBeInTheDocument();
     // Each row names its session's project.
     expect(await (await group("Working")).findByText("alpha")).toBeInTheDocument();
     expect((await group("Paused")).getByText("a paused one")).toBeInTheDocument();
+    expect(await (await group("Paused")).findByText(/^by you since /)).toBeInTheDocument();
     expect((await group("Not running")).getByText("a dormant one")).toBeInTheDocument();
     const idle = await group("At rest");
     expect(idle.getByText("alpha driver")).toBeInTheDocument();
     expect(idle.getByText("Driver")).toBeInTheDocument();
+    // At rest: when it last spoke, and its line.
+    expect(idle.getByRole("link").querySelector(".rl-anote")).toHaveTextContent(/ago · Installed and checked\.$/);
   });
 
   it("opens a session's classic page, hosted", async () => {

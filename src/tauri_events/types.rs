@@ -67,6 +67,9 @@ pub struct AwaitingUser {
     pub session_id: String,
     pub agent: String,
     pub reason: String,
+    /// The ring stopped by itself and nobody asked anything
+    /// (`core::sequencer::halt_is_at_rest`).
+    pub at_rest: bool,
 }
 
 impl AwaitingUser {
@@ -344,7 +347,7 @@ pub const PLUGIN_CRASHED: &str = "plugin:crashed";
 /// dropped `session:*` events; the frontend refetches every event-backed query.
 pub const SESSION_RESYNC: &str = "session:resync";
 /// `session:halt_cleared` — the session's halt slot was cleared (the user's
-/// next message); the tray/bell refetch. Null payload.
+/// next message); the tray/bell refetch. `{ session_id }`.
 pub const SESSION_HALT_CLEARED: &str = "session:halt_cleared";
 /// `session:stage_delivered` — a staged user message landed at the turn
 /// boundary; `{ session_id }`.

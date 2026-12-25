@@ -27,6 +27,12 @@ and in `docs/rebuild-archive/`.
 
 **A review on call finds the commits it is asked about.** A review of a range or a file was refused, or read an older commit, when the project's native clone stood behind the project's own checkout. bot-hq now looks in both, and brings a commit that only the checkout has into the clone. The checkout is only read and nothing is pushed. A branch or a short id that means different commits in the two is refused with both ids, and a refusal says where bot-hq looked. For every project with the planner on, a review that a controller asks for can therefore read commits that are not on the project's remote.
 
+**Relay: "halted" and "at rest" mean two things.** A session halts when it says something and waits. It rests when every participant passed and nobody asked anything. The bottom line said "stopped" for both, and a resting session said "nothing to add without you" although its Driver goes on with it. Both words are used by one rule now, on the Desk, at a station, in Agents, on a session's page, in the journal and in the bottom line. A resting session shows its newest line. The bottom line also says whose halt ended.
+
+**Relay: Agents tells more on each row.** A halted session shows what it halted with. A paused one says who paused it and since when. One that works or rests shows its newest line and how old it is; a Driver's row shows the Driver's own.
+
+**Relay: your answer is not shown as a session's words.** After you answered a card, "Tray answer …" stood on the session's tile as its latest line. It says "nothing said since it was last written to" until the session speaks again.
+
 **A long command breaks between its words.** In a card's command, a chat or a document, `--repo` or `!=` could stand half on one line and half on the next. A line of code now goes on at a space or after a mark such as `/` or `,`, and only a piece longer than the whole line is broken inside. The command stands there whole, and what you copy is the command as it was. In both interfaces.
 
 **Relay: Records lists a project's scopes, and each opens to its whole text.** An opened project showed its ⛔ lines, and one of them could fill the page. It is a list now: the scope's heading and how many ⛔ lines it has. A click on one shows what the project's focus file says of it, word for word; a very long one shows its beginning, and a button shows the rest. A scope that says when it was opened no longer stands among the dated entries.

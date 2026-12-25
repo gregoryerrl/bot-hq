@@ -13,6 +13,7 @@ const event = (kind: string, over: Partial<ControlEventView> = {}): ControlEvent
   detail: null,
   source_session: null,
   source_slug: null,
+  at_rest: false,
   ...over,
 });
 const titleOf = (id: string) => (id === "s-drv" ? "alpha driver" : undefined);
@@ -44,6 +45,11 @@ describe("detailWords", () => {
 });
 
 describe("rowWords", () => {
+  it("tells a halt from a ring that stopped by itself", () => {
+    expect(words("halt_declared", { detail: "Which one?" })).toEqual({ what: "halted", text: "Which one?", routine: false });
+    expect(words("halt_declared", { detail: "A full lap.", at_rest: true })).toMatchObject({ what: "at rest", routine: false });
+  });
+
   it("says a state in words, and a Pause and a state it does not know as no routine", () => {
     expect(words("activity", { detail: "awaiting_user" })).toEqual({ what: "waiting at a halt or a card", text: null, routine: true });
     expect(words("activity", { detail: "busy" })).toMatchObject({ what: "working", routine: true });

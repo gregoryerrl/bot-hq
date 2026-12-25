@@ -6,8 +6,10 @@ import { waitingOf, waitingWords } from "../lib/standing";
 import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
 import { queueOrder } from "./cards";
 import { Fold } from "./Fold";
-import { taskGroups } from "./model";
+import { asLine, taskGroups } from "./model";
+import { pauseWords } from "./pauseWords";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
+import { ownRows } from "./stations";
 import {
   askingIn,
   projectWords,
@@ -18,10 +20,12 @@ import {
   useNativeBoards,
   useNeeds,
   useOpenDocs,
+  usePauses,
   useRuntimes,
   useSessionProjects,
   useTaskDrivers,
 } from "./useRelayData";
+import { When } from "./When";
 
 const sessionPath = relaySessionPath;
 const taskPath = (project: string, task: TaskView) => relayTaskPath(project, task.id);
@@ -97,6 +101,8 @@ export function Agents() {
     (sessionRead.data ?? []).filter((s) => !s.closed_at && !s.archived).map((s) => s.id),
   );
   const taskReads = readState(native.reads);
+  const pauses = usePauses((runtimeRead.data ?? []).filter((r) => r.activity === "paused").map((r) => r.session_id));
+  const titleOf = (id: string) => sessionRead.data?.find((s) => s.id === id)?.title;
   const groups =
     sessionReads.state === "ready"
       ? agentGroups({
@@ -105,6 +111,13 @@ export function Agents() {
           needs: needs.bySession,
           now: needs.now,
           drivers,
+          driverSaid: Object.fromEntries(
+            controllers.map((c) => {
+              const own = ownRows(c.last, c.slugs).pop();
+              return [c.session_id, asLine(own?.text, own?.at)];
+            }),
+          ),
+          paused: Object.fromEntries([...pauses].map(([id, p]) => [id, pauseWords(p, titleOf, needs.now)])),
         })
       : [];
   const boards = native.boards
@@ -144,7 +157,17 @@ export function Agents() {
                     <span className="rl-atitle">{r.session.title || "Untitled session"}</span>
                     <span className="rl-aproj">{projectWords(projectOf[r.session.id])}</span>
                     <span>{r.driver && <span className="rl-achip">Driver</span>}</span>
-                    <span className="rl-anote" title={r.note ?? undefined}>{r.note}</span>
+                    <span className="rl-anote" title={[r.note, r.said?.text].filter(Boolean).join(" · ") || undefined}>
+                      {r.note}
+                      {r.note && r.said && " · "}
+                      {r.said?.at && (
+                        <>
+                          <When at={r.said.at} age />
+                          {" · "}
+                        </>
+                      )}
+                      {r.said?.text}
+                    </span>
                   </Link>
                 </li>
               ))}

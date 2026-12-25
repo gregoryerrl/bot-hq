@@ -2811,7 +2811,12 @@ verdict: string; created_at: string }
 /**
  * One journal row, as stored.
  */
-export type ControlEventView = { id: number; at: string; session_id: string; kind: string; agent: string | null; ref_id: string | null; detail: string | null; source_session: string | null; source_slug: string | null }
+export type ControlEventView = { id: number; at: string; session_id: string; kind: string; agent: string | null; ref_id: string | null; detail: string | null; source_session: string | null; source_slug: string | null;
+/**
+ * A halt by which the ring stopped itself, nobody asking anything
+ * (`core::sequencer::halt_is_at_rest`); `false` on every other row.
+ */
+at_rest: boolean }
 /**
  * A page of the journal, newest row first.
  */
@@ -4507,7 +4512,11 @@ export type SessionHaltView = { declared_by: string; reason: string; declared_at
  * A TEMPORARY halt's wake instant (RFC3339-Z; round 12) — the banner
  * counts down to it. `None` = an ordinary halt, until the user's message.
  */
-wake_at: string | null; 
+wake_at: string | null;
+/**
+ * As in [`OpenSessionHalt`].
+ */
+at_rest: boolean;
 /**
  * Whose move it is, when not the user's (`bridge.halt_drivers`).
  */

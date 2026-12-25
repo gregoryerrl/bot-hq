@@ -71,6 +71,10 @@ describe("HaltBanner", () => {
     // A participant's own halt: the classic page leaves it the user's, Relay the Driver's.
     expect(says({ driver })).toContain("the session is waiting on you");
     expect(says({ driver }, "driver")).toContain("its Driver's move");
+    expect(says({ driver, at_rest: true }, "driver")).toMatch(/AT REST.*its Driver's move/);
+    expect(says({ at_rest: true }, "yours")).toMatch(/AT REST.*the session is waiting on you/);
+    // The classic page's words do not change with it.
+    expect(says({ driver, at_rest: true })).toBe(says({ driver }));
     // A Driver whose ring stopped by itself, in Relay: at rest, asking nothing.
     expect(says({}, "resting")).toMatch(/AT REST.*nothing is asked of you/);
     expect(says({})).toContain("the session is waiting on you");

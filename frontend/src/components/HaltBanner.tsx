@@ -107,20 +107,24 @@ export type SessionHalt = {
    *  the user's own words: "TEMPORARY HALT 00:03:57". Null/absent = an
    *  ordinary halt, until the user's next message. */
   wake_at?: string | null;
+  /** The ring stopped by itself and nobody asked anything. */
+  at_rest?: boolean;
   /** The Driver that holds or directs the session, when one does. */
   driver?: HaltDriver | null;
 };
 
 /** What the header says of a halt with no countdown. */
 function haltHeader(
-  driver: HaltDriver | null | undefined,
+  { driver, at_rest }: Pick<SessionHalt, "driver" | "at_rest">,
   standing: HaltStanding | undefined,
 ): [title: string, words: string] {
   const stuck = driver?.cannot_be_woken ? `its Driver cannot be woken: ${driver.cannot_be_woken}` : null;
   if (driver?.held) return ["HELD AT REST", stuck ?? "by its Driver"];
-  if (standing === "driver") return ["HALT", "its Driver's move"];
+  // The classic page, which passes no standing, has the one word.
+  const title = at_rest && standing !== undefined ? "AT REST" : "HALT";
+  if (standing === "driver") return [title, "its Driver's move"];
   if (standing === "resting") return ["AT REST", "nothing is asked of you"];
-  return ["HALT", stuck ? `the session is waiting on you — ${stuck}` : "the session is waiting on you"];
+  return [title, stuck ? `the session is waiting on you — ${stuck}` : "the session is waiting on you"];
 }
 
 /** What an answer would do: the banner's last line, which must not ask for one
@@ -265,7 +269,7 @@ export function HaltBanner({
   // From here down the session is HALTED — the one state that genuinely
   // waits on the user, and the only surface allowed to say so. A hold waits
   // on the Driver that set it instead, and says that.
-  const [title, words] = haltHeader(activeHalt.driver, standing);
+  const [title, words] = haltHeader(activeHalt, standing);
   const author = haltAuthor(activeHalt.declared_by, label);
   return (
     <div

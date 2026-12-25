@@ -107,7 +107,8 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
             );
         }
         SignalingEvent::AwaitingUser { session_id, agent, reason, .. } => {
-            let payload = AwaitingUser { session_id, agent, reason };
+            let at_rest = crate::core::sequencer::halt_is_at_rest(&agent, &reason);
+            let payload = AwaitingUser { session_id, agent, reason, at_rest };
             emit_event(
                 AwaitingUser::EVENT_NAME,
                 serde_json::to_value(&payload).unwrap_or(Value::Null),
@@ -161,11 +162,11 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
                 serde_json::to_value(&payload).unwrap_or(Value::Null),
             );
         }
-        SignalingEvent::HaltsCleared { session_id: _ } => {
+        SignalingEvent::HaltsCleared { session_id } => {
             // Pending awaiting-halts were answered; invalidate the tray so the
-            // "needs input" bell clears. Null payload — the frontend just
-            // refetches list_pending_tray (it isn't per-session data).
-            emit_event(SESSION_HALT_CLEARED, Value::Null);
+            // "needs input" bell clears. The session is named for Relay's
+            // ticker; the tray is refetched whole.
+            emit_event(SESSION_HALT_CLEARED, serde_json::json!({ "session_id": session_id }));
         }
         SignalingEvent::StagedDeliveryDue { .. } => {
             // Internal plumbing: main.rs routes this to AppState::deliver_staged.
@@ -316,22 +317,27 @@ mod tests {
         let ev_cap = captured_events.clone();
 
         let emitter = BatchEmitter::new(|_| {}, storage);
-        let ev = SignalingEvent::AwaitingUser {
-            session_id: "s1".into(),
-            agent: "hands".into(),
-            reason: "test reason".into(),
-            halt_id: None,
-        };
-
-        route(ev, &emitter, &move |name: &str, payload: Value| {
-            ev_cap.lock().unwrap().push((name.to_string(), payload));
-        });
+        // A participant's halt, then the ring's own stop with nothing asked.
+        for (agent, reason) in [("hands", "test reason"), ("system", crate::core::sequencer::ALL_PASS_HALT)] {
+            let ev_cap = ev_cap.clone();
+            let ev = SignalingEvent::AwaitingUser {
+                session_id: "s1".into(),
+                agent: agent.into(),
+                reason: reason.into(),
+                halt_id: None,
+            };
+            route(ev, &emitter, &move |name: &str, payload: Value| {
+                ev_cap.lock().unwrap().push((name.to_string(), payload));
+            });
+        }
 
         let captured = captured_events.lock().unwrap();
-        assert_eq!(captured.len(), 1);
+        assert_eq!(captured.len(), 2);
         assert_eq!(captured[0].0, AwaitingUser::EVENT_NAME);
         assert_eq!(captured[0].1["session_id"], "s1");
         assert_eq!(captured[0].1["reason"], "test reason");
+        assert_eq!(captured[0].1["at_rest"], false);
+        assert_eq!(captured[1].1["at_rest"], true);
     }
 
     #[tokio::test]
@@ -442,7 +448,7 @@ mod tests {
         });
         let captured = captured_events.lock().unwrap();
         assert_eq!(captured.len(), 1);
-        assert_eq!(captured[0].0, "session:halt_cleared");
+        assert_eq!(captured[0], ("session:halt_cleared".to_string(), serde_json::json!({ "session_id": "s1" })));
     }
 
     #[tokio::test]

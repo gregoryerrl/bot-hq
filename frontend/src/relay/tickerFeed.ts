@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { AgentMessage } from "../lib/bindings";
+import { stoppedWord } from "../lib/standing";
 
 /**
  * The ticker's feed: the backend events Relay has seen since it opened, as
@@ -22,11 +23,9 @@ export const TICKER_EVENTS: Readonly<Record<string, string>> = {
   // Answered, withdrawn and superseded cards all emit this event, and its
   // payload does not say which: the line says only that the card left.
   "session:choice_resolved": "a card left the queue",
-  // A halt, or a ring that stopped by itself and reads "at rest" at its
-  // station: the event does not say which.
-  "session:awaiting_user": "stopped",
-  // This event carries no session, so its line reads on its own.
-  "session:halt_cleared": "a session's halt ended",
+  // `at rest` where the ring stopped by itself (`labelOf`).
+  "session:awaiting_user": stoppedWord(false),
+  "session:halt_cleared": "halt ended",
   "session:phase_changed": "moved to another phase",
   "session:findings_changed": "a review finding was filed or settled",
   "session:doc_changed": "a document was written",
@@ -49,6 +48,8 @@ export interface TickerEvent {
   /** The project a planner event names, when it names one; the event says
    *  nothing of the task. */
   project: string | null;
+  /** The card it is about. The event of one that left names nothing else. */
+  card: string | null;
 }
 
 /** How many lines the ticker keeps. */
@@ -66,11 +67,20 @@ export function sessionOf(payload: unknown): string | null {
   return null;
 }
 
-/** The project a payload names (`native:changed`). */
-export function projectOf(payload: unknown): string | null {
-  const project = payload && typeof payload === "object" ? (payload as Record<string, unknown>)["project"] : null;
-  return typeof project === "string" && project ? project : null;
+/** An event's line; `undefined` for one the ticker does not follow. */
+const labelOf = (kind: string, payload: unknown): string | undefined =>
+  kind === "session:awaiting_user" && (payload as { at_rest?: unknown } | null)?.at_rest === true
+    ? stoppedWord(true)
+    : TICKER_EVENTS[kind];
+
+/** What a payload names under `key`. */
+function named(payload: unknown, key: string): string | null {
+  const value = payload && typeof payload === "object" ? (payload as Record<string, unknown>)[key] : null;
+  return typeof value === "string" && value ? value : null;
 }
+
+/** The project a payload names (`native:changed`). */
+export const projectOf = (payload: unknown): string | null => named(payload, "project");
 
 /** The ticker's line for the chats' new rows: of what was written, never of a
  *  tool's traffic, the newest, once the line before has stood long enough. */
@@ -113,9 +123,17 @@ let nextId = 1;
 export const useTicker = create<TickerStore>((set) => ({
   events: [],
   push: (kind, payload, at = Date.now()) => {
-    const label = TICKER_EVENTS[kind];
+    const label = labelOf(kind, payload);
     if (!label) return;
-    const e: TickerEvent = { id: nextId++, at, kind, label, sessionId: sessionOf(payload), project: projectOf(payload) };
+    const e: TickerEvent = {
+      id: nextId++,
+      at,
+      kind,
+      label,
+      sessionId: sessionOf(payload),
+      project: projectOf(payload),
+      card: named(payload, "choice_id"),
+    };
     set((s) => ({ events: [...s.events, e].slice(-TICKER_KEEP) }));
   },
   reset: () => set({ events: [] }),

@@ -50,7 +50,7 @@ describe("a session's move", () => {
     expect(gate).toMatchObject({ move: "yours", reason: "approval waiting", cards: 1 });
     const halted = (over: object) =>
       sessionMember(sess("s-1", "t"), "p", { ...none, halt: { reason: "**Built.** Which way next?\nmore", declaredBy: "hands", driver: null, ...over } }, null, NOW);
-    expect(halted({})).toMatchObject({ move: "yours", reason: "Built. Which way next?", halted: true });
+    expect(halted({})).toMatchObject({ move: "yours", reason: "Built. Which way next?", stopped: "halted" });
     expect(halted({ overdue: true }).reason).toBe("halted — your move (its wake time has passed) — Built. Which way next?");
     expect(halted({ reason: "" }).reason).toBe("halted — your move");
   });
@@ -77,14 +77,36 @@ describe("a session's move", () => {
 
   it("is its Driver's when it is halted with no card and a Driver directs or holds it", () => {
     const m = sessionMember(sess("s-1", "t"), "p", halted(drv), null, NOW);
-    expect(m).toMatchObject({ move: "parked", reason: "halted · its Driver's move — r", halted: true });
+    expect(m).toMatchObject({ move: "parked", reason: "halted · its Driver's move — r", stopped: "halted" });
     expect(sessionMember(sess("s-1", "t"), "p", held, null, NOW)).toMatchObject({
       move: "parked",
       reason: "held at rest by its Driver — r",
-      halted: true,
+      stopped: "at rest",
     });
     // A Pause is said first, as for any parked session.
     expect(sessionMember(sess("s-1", "t"), "p", halted(drv), "paused by you since 09:00", NOW)).toMatchObject({ move: "parked", reason: "paused by you since 09:00" });
+  });
+
+  it("tells its newest line, not the ring's words, when it stopped by itself under a Driver", () => {
+    const rest: NeedsYou = { ...none, halt: { reason: "Every participant passed a full lap.", declaredBy: "system", driver: drv, atRest: true } };
+    const of = (last: object, needs: NeedsYou | undefined = rest) => sessionMember(sess("s-1", "t", last), "p", needs, null, NOW);
+    expect(of({ last_message: "The suite is green.", last_author: "hands" })).toMatchObject({
+      move: "parked",
+      stopped: "at rest",
+      reason: "at rest · its Driver's move — The suite is green.",
+    });
+    expect(of({}).reason).toBe("at rest · its Driver's move — nothing said yet");
+    // The same where it is his move: no Driver directs it, or none can be woken.
+    const mine = (driver: HaltDriver | null) => of({ last_message: "All green.", last_author: "hands" }, { ...rest, halt: { ...rest.halt!, driver } });
+    expect(mine(null)).toMatchObject({ move: "yours", stopped: "at rest", reason: "at rest — All green." });
+    expect(mine({ ...drv, cannot_be_woken: "paused" })).toMatchObject({
+      move: "yours",
+      reason: "at rest — its Driver cannot be woken: paused — All green.",
+    });
+    // His own answer is not the session's line, at rest or at work.
+    const his = { last_message: "Tray answer 1234 — Q: Which?\nPicked: A", last_author: "user", last_message_at: "2026-12-21T11:00:00Z" };
+    expect(of(his).reason).toBe("at rest · its Driver's move — nothing said since it was last written to");
+    expect(of(his, none)).toMatchObject({ move: "watching", reason: "nothing said since it was last written to", since: his.last_message_at });
   });
 
   it("is yours again, with the reason, while its Driver cannot be woken", () => {
@@ -189,7 +211,7 @@ describe("a task", () => {
 describe("work items", () => {
   const m = (over: Partial<Member> & { title: string; project: string | null | undefined }, kind: "session" | "task" = "session"): Member =>
     kind === "session"
-      ? ({ kind, id: over.title, move: "watching", reason: "w", cards: 0, halted: false, ...over } as Member)
+      ? ({ kind, id: over.title, move: "watching", reason: "w", cards: 0, stopped: null, ...over } as Member)
       : ({ kind, number: 1, move: "watching", reason: "w", held: false, ...over, project: over.project ?? "p" } as Member);
 
   it("fold a project's members by their number, keeping projects apart", () => {

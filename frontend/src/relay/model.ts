@@ -15,7 +15,7 @@ import { yourMoveWords, type NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
 import { askingWords, hasSession, sightWords, tasksByStatus, type Asked, type TaskGroup } from "../lib/nativeTasks";
 import { plainLine } from "../lib/plainLine";
-import { haltStanding, openCards, standingWords, usersMove } from "../lib/standing";
+import { haltStanding, openCards, standingWords, stoppedWord, usersMove } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
 
 /** Whose move an item is. */
@@ -63,7 +63,8 @@ export type Member =
       reason: string;
       /** Its open cards (gates, close cards, questions, requests). */
       cards: number;
-      halted: boolean;
+      /** How it stands still, in a word; `null` without a halt. */
+      stopped: ReturnType<typeof stoppedWord> | null;
       /** When it was opened (`sessions.created_at`). */
       openedAt: string;
       /** Since when it is that move: its oldest open card, its halt, or its
@@ -104,7 +105,7 @@ export interface WorkItem {
  *  Pause in words (`pauseWords`), `null` without one; `times` when its oldest
  *  open card was asked and its halt declared. */
 export function sessionMember(
-  s: Pick<SessionInfo, "id" | "title" | "last_message" | "last_message_at" | "created_at">,
+  s: Pick<SessionInfo, "id" | "title" | "last_message" | "last_author" | "last_message_at" | "created_at">,
   project: string | null | undefined,
   needs: NeedsYou | undefined,
   paused: string | null,
@@ -116,22 +117,45 @@ export function sessionMember(
   // A Driver's session is a station, never a Desk item.
   const standing = haltStanding(needs, false);
   const halted = standing !== "none";
+  const atRest = !!needs?.halt?.atRest;
+  const stopped = halted ? stoppedWord(standing === "held" || atRest) : null;
   const words = standingWords(needs, false, now);
-  // A halt alone is told by its own reason; beside a card, the card is what is
-  // needed (the tile shows its question).
-  const asks = cards === 0 ? plainLine((needs?.halt ?? needs?.held)?.reason ?? "") : "";
+  const said = newestLine(s);
+  // A halt alone is told by its own reason, or by what was said last where the
+  // ring stopped by itself and asked nothing; beside a card, the card is what
+  // is needed (the tile shows its question).
+  const tells = cards > 0 ? "" : atRest ? said.text : plainLine((needs?.halt ?? needs?.held)?.reason ?? "");
+  const told = (before: string) => [before, tells].filter(Boolean).join(" — ");
   if (usersMove(needs, false)) {
     // "your move" is what the tile's mark says already.
-    const reason = !asks ? words : words === yourMoveWords(null) ? asks : `${words} — ${asks}`;
-    return { ...base, cards, halted, move: "yours", reason, since: cards > 0 ? times.asked : times.halted };
+    const plain = words === yourMoveWords(null, stoppedWord(atRest)) && !!tells;
+    const reason = told(!plain ? words : atRest ? stoppedWord(true) : "");
+    return { ...base, cards, stopped, move: "yours", reason, since: cards > 0 ? times.asked : times.halted };
   }
-  if (paused) return { ...base, cards, halted, move: "parked", reason: paused };
-  if (halted)
-    return { ...base, cards, halted, move: "parked", reason: asks ? `${words} — ${asks}` : words, since: times.halted };
-  // The line alone: `last_author` is a participant slug, which rc3 D10 keeps
-  // off the screen (the classic tile maps it through the roster).
-  const said = lastLine(s.last_message);
-  return { ...base, cards, halted, move: "watching", reason: said || "nothing said yet", since: said ? s.last_message_at : null };
+  if (paused) return { ...base, cards, stopped, move: "parked", reason: paused };
+  if (halted) return { ...base, cards, stopped, move: "parked", reason: told(words), since: times.halted };
+  return { ...base, cards, stopped, move: "watching", reason: said.text, since: said.at };
+}
+
+/** What was said last in a session, and when. */
+export interface NewestLine {
+  text: string;
+  at: string | null;
+}
+
+/** A session's newest line. The user's own words, their answers to its cards
+ *  among them, are not the session's: it says that they are the last. The line
+ *  alone: `last_author` is a participant slug, which rc3 D10 keeps off the
+ *  screen (the classic tile maps it through the roster). */
+export function newestLine(s: Pick<SessionInfo, "last_message" | "last_author" | "last_message_at">): NewestLine {
+  if (s.last_author === "user") return { text: "nothing said since it was last written to", at: s.last_message_at };
+  return asLine(s.last_message, s.last_message_at);
+}
+
+/** Words as a newest line, or that there are none yet. */
+export function asLine(text: string | null | undefined, at: string | null | undefined): NewestLine {
+  const line = lastLine(text ?? null);
+  return line ? { text: line, at: at ?? null } : { text: "nothing said yet", at: null };
 }
 
 /** A last message as a tile's line; one with no word in it (a bare number)

@@ -1,9 +1,10 @@
 import type { NeedsYou } from "../lib/attention";
 import type { SessionInfo } from "../lib/bindings";
 import { plainLine } from "../lib/plainLine";
-import { haltStanding, standingWords, usersMove } from "../lib/standing";
+import { haltStanding, openCards, OVERDUE, standingWords, stoppedWord, usersMove } from "../lib/standing";
 import type { AgentHealth } from "../stores/health";
 import { anyHealth, type SessionRuntime } from "../stores/runtime";
+import { newestLine, type NewestLine } from "./model";
 
 /**
  * Relay's Agents page: every open session in one state, the first that
@@ -58,8 +59,11 @@ export const PAUSE_DETAIL_WORDS: Record<string, string> = {
 export interface AgentRow {
   session: SessionInfo;
   state: AgentState;
-  /** One plain line under the title; null when the state says it all. */
+  /** What the state's name leaves out; null when it says it all. */
   note: string | null;
+  /** Its newest line, where that is what tells most of it: while it works, and
+   *  at rest with nobody asked. */
+  said: NewestLine | null;
   driver: boolean;
 }
 
@@ -70,11 +74,16 @@ export interface AgentInputs {
   /** What waits, per session (`needsYouBySession`). */
   needs: Record<string, NeedsYou>;
   drivers: Set<string>;
+  /** Each Driver's own newest line (`list_controller_sessions`): its session's
+   *  newest can be a peer's. */
+  driverSaid?: Record<string, NewestLine>;
+  /** The Pause of each paused session, in words (`pauseWords`). */
+  paused?: Record<string, string>;
   now: number;
 }
 
 /** What the runtime does, in the words a row under another state adds. */
-function runtimeWords(row: SessionRuntime | undefined): string | null {
+export function runtimeWords(row: SessionRuntime | undefined): string | null {
   if (!row) return "not running";
   if (anyHealth(row, "dead")) return "a participant stopped after errors";
   if (row.activity === "paused") return "paused";
@@ -95,25 +104,37 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
     session,
     state,
     note: notes.filter(Boolean).join("; ") || null,
+    said: null,
     driver,
   });
+  const said = input.driverSaid?.[session.id] ?? newestLine(session);
   // What the group's name already says is not said again on the row.
   const more = standing === "resting" ? null : words;
-  if (usersMove(needs, driver)) return make("yours", words, runs);
+  /** A halt with no card beside it: its reason tells more than whose move it
+   *  is, which the group's name says, or its newest line where the ring stopped
+   *  by itself. Why it is not its Driver's stands before either. */
+  const halted = (state: AgentState): AgentRow => {
+    const stuck = needs?.halt?.driver?.cannot_be_woken;
+    if (needs?.halt?.atRest) return { ...make(state, stuck ? words : stoppedWord(true), runs), said };
+    const reason = plainLine((needs?.halt ?? needs?.held)?.reason ?? "");
+    if (!reason) return make(state, words, runs);
+    return make(state, standing === "held" || stuck ? `${words} — ${reason}` : reason + (needs?.halt?.overdue ? OVERDUE : ""), runs);
+  };
+  if (usersMove(needs, driver)) return openCards(needs) > 0 ? make("yours", words, runs) : halted("yours");
   if (row && anyHealth(row, "dead")) return make("dead", more);
   if (row?.activity === "paused") {
     const detail = row.pause_detail;
-    return make("paused", detail && detail !== "at_rest" ? (PAUSE_DETAIL_WORDS[detail] ?? detail) : null);
+    const by = (input.paused?.[session.id] ?? "").replace(/^paused ?/, "");
+    return make("paused", by, detail && detail !== "at_rest" ? (PAUSE_DETAIL_WORDS[detail] ?? detail) : null);
   }
-  // Its newest line, as the Sessions tile's quickview has it.
-  if (row?.activity === "busy") return make("busy", plainLine(session.last_message ?? ""));
+  if (row?.activity === "busy") return { ...make("busy"), said };
   if (row?.activity === "cancelling") return make("busy", runs);
-  if (standing === "driver" || standing === "held") return make("held", words, runs);
+  if (standing === "driver" || standing === "held") return halted("held");
   if (standing === "none" && row?.activity === "awaiting_user") {
     return make("idle", "it says it awaits you, with no card or halt on record");
   }
   if (!row) return make("dormant", more ?? "a message starts it");
-  return make("idle", more);
+  return more ? make("idle", more) : { ...make("idle"), said };
 }
 
 /** Every open session's row, grouped in {@link AGENT_STATE_ORDER}; within a

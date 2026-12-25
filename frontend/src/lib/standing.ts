@@ -16,7 +16,8 @@ import type { SessionActivity } from "../stores/activity";
  * What a session's halt asks, and of whom:
  *
  * - `yours` — it waits for the user;
- * - `driver` — a Driver directs the session and can be woken (#248);
+ * - `driver` — a Driver directs the session and can be woken (#248), whether
+ *   a halt was declared or the ring stopped by itself (`atRest`);
  * - `held` — its Driver holds it at rest and can be woken;
  * - `resting` — a Driver's own ring stopped by itself and asked nothing;
  * - `waking` — a temporary halt still ahead of its wake time;
@@ -42,14 +43,22 @@ export const openCards = (n: NeedsYou | undefined): number => (n ? n.approvals +
 export const usersMove = (n: NeedsYou | undefined, isDriver: boolean): boolean =>
   openCards(n) > 0 || haltStanding(n, isDriver) === "yours";
 
+/** `at rest` for a ring that stopped by itself, nobody asking anything, and
+ *  `halted` for a halt that was declared: one rule for both words, the
+ *  backend's (`core::sequencer::halt_is_at_rest`). */
+export const stoppedWord = (atRest: boolean | null | undefined): "at rest" | "halted" => (atRest ? "at rest" : "halted");
+
+/** What follows the words of a temporary halt that did not wake in time. */
+export const OVERDUE = " (its wake time has passed)";
+
 /** The halt in words; `null` without one. `now` is epoch ms. */
 export function haltWords(n: NeedsYou | undefined, isDriver: boolean, now: number): string | null {
-  const overdue = n?.halt?.overdue ? " (its wake time has passed)" : "";
+  const overdue = n?.halt?.overdue ? OVERDUE : "";
   switch (haltStanding(n, isDriver)) {
     case "yours":
-      return yourMoveWords(n!.halt!.driver) + overdue;
+      return yourMoveWords(n!.halt!.driver, stoppedWord(n!.halt!.atRest)) + overdue;
     case "driver":
-      return `halted · its Driver's move${overdue}`;
+      return `${stoppedWord(n!.halt!.atRest)} · its Driver's move${overdue}`;
     case "held":
       return "held at rest by its Driver";
     case "resting":
@@ -67,7 +76,7 @@ export function haltWords(n: NeedsYou | undefined, isDriver: boolean, now: numbe
 export function standingWords(n: NeedsYou | undefined, isDriver: boolean, now: number): string {
   if (!n) return "";
   const cards = needsYouParts({ ...n, halt: null });
-  const beside = { driver: "halted", held: "held at rest" } as Record<HaltStanding, string | undefined>;
+  const beside = { driver: stoppedWord(n.halt?.atRest), held: "held at rest" } as Record<HaltStanding, string | undefined>;
   const halt = (cards.length > 0 && beside[haltStanding(n, isDriver)]) || haltWords(n, isDriver, now);
   return [...cards, ...(halt ? [halt] : [])].join(" · ");
 }

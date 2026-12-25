@@ -48,8 +48,17 @@ describe("whose move a session is", () => {
       "held at rest — its Driver cannot be woken: paused",
       true,
     ],
-    ["a Driver whose ring stopped by itself", needs(halt({ at_rest: true })), true, "resting", "at rest", false],
-    ["the same stop in a session no Driver directs", needs(halt({ at_rest: true })), false, "yours", "halted — your move", true],
+    ["a ring that stopped by itself under a Driver", needs(halt({ at_rest: true, driver: DRIVER })), false, "driver", "at rest · its Driver's move", false],
+    ["a Driver whose ring stopped by itself",needs(halt({ at_rest: true })), true, "resting", "at rest", false],
+    ["the same stop in a session no Driver directs", needs(halt({ at_rest: true })), false, "yours", "at rest — your move", true],
+    [
+      "the same under a Driver that cannot be woken",
+      needs(halt({ at_rest: true, driver: { ...DRIVER, cannot_be_woken: "paused" } })),
+      false,
+      "yours",
+      "at rest — its Driver cannot be woken: paused",
+      true,
+    ],
     ["a Driver's declared halt", needs(halt()), true, "yours", "halted — your move", true],
     [
       "a wake time that has passed",
@@ -78,6 +87,7 @@ describe("whose move a session is", () => {
     expect(usersMove(driven, false)).toBe(true);
     expect(standingWords(driven, false, NOW)).toBe("1 question · halted");
     expect(standingWords(needs(halt({ driver: { ...DRIVER, held: true } }), 2), false, NOW)).toBe("2 questions · held at rest");
+    expect(standingWords(needs(halt({ at_rest: true, driver: DRIVER }), 1), false, NOW)).toBe("1 question · at rest");
     expect(standingWords(needs(halt({ at_rest: true }), 1), true, NOW)).toBe("1 question · at rest");
     expect(standingWords(needs(halt(), 1), false, NOW)).toBe("1 question · halted — your move");
     expect(standingWords(undefined, false, NOW)).toBe("");

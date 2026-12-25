@@ -66,12 +66,19 @@ pub struct ControlEventView {
     pub detail: Option<String>,
     pub source_session: Option<String>,
     pub source_slug: Option<String>,
+    /// A halt by which the ring stopped itself, nobody asking anything
+    /// (`core::sequencer::halt_is_at_rest`); `false` on every other row.
+    pub at_rest: bool,
 }
 
 impl From<ControlEvent> for ControlEventView {
     fn from(e: ControlEvent) -> Self {
         let detail = e.detail_shown().map(str::to_string);
+        // Read off the whole text: what a row shows of it is cut.
+        let at_rest = e.kind == "halt_declared"
+            && crate::core::sequencer::halt_is_at_rest(e.agent.as_deref().unwrap_or(""), e.detail.as_deref().unwrap_or(""));
         Self {
+            at_rest,
             id: e.id,
             at: e.at,
             session_id: e.session_id,
@@ -414,6 +421,19 @@ mod tests {
         let hidden = control_events(&db, None, Some(third), Some(1)).await.unwrap();
         assert!(hidden.events.is_empty());
         assert_eq!(ids(&control_events(&db, None, hidden.next_before_id, None).await.unwrap()), vec![first]);
+    }
+
+    #[tokio::test]
+    async fn a_halt_row_says_that_the_ring_stopped_by_itself() {
+        let db = storage().await;
+        let ring = crate::core::sequencer::ALL_PASS_HALT;
+        for (kind, by) in [("halt_declared", "system"), ("halt_declared", "hands"), ("message", "system")] {
+            let row = NewControlEvent { agent: Some(by.into()), detail: Some(ring.into()), ..ev("s-a", kind) };
+            db.insert_control_event(&row).await.unwrap();
+        }
+        let page = control_events(&db, None, None, None).await.unwrap();
+        // Newest first: only the ring's own halt.
+        assert_eq!(page.events.iter().map(|e| e.at_rest).collect::<Vec<_>>(), vec![false, false, true]);
     }
 
     #[tokio::test]

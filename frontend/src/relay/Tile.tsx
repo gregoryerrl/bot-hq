@@ -18,7 +18,7 @@ export function memberPath(m: Member): string {
 /** `n`: its number among the item's sessions, when there is more than one. */
 const memberName = (m: Member, n?: number) =>
   m.kind === "session"
-    ? `Session${n ? ` ${n}` : ""}${m.halted ? " · halted" : ""}`
+    ? `Session${n ? ` ${n}` : ""}${m.stopped ? ` · ${m.stopped}` : ""}`
     : `Task ${m.number}${m.held ? " · on hold" : ""}`;
 
 const memberHint = (m: Member, n?: number) =>

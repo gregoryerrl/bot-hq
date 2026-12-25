@@ -140,11 +140,12 @@ export function needsYouParts(n: NeedsYou): string[] {
 }
 
 /** A halt that is the user's move, in words: why it is when a Driver holds or
- *  directs the session. */
-export const yourMoveWords = (driver: HaltDriver | null | undefined): string =>
+ *  directs the session. `stopped` is Relay's word for a ring that stopped by
+ *  itself (`stoppedWord` in `lib/standing.ts`); the classic pages have one. */
+export const yourMoveWords = (driver: HaltDriver | null | undefined, stopped = "halted"): string =>
   driver?.cannot_be_woken
-    ? `${driver.held ? "held at rest" : "halted"} — its Driver cannot be woken: ${driver.cannot_be_woken}`
-    : "halted — your move";
+    ? `${driver.held ? "held at rest" : stopped} — its Driver cannot be woken: ${driver.cannot_be_woken}`
+    : `${stopped} — your move`;
 
 /** `wakes 14:05` — a temporary halt's wake time, in the user's local clock.
  *  A halt may now run up to 48 hours (feedback #53), so a wake that is not

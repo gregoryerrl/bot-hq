@@ -334,9 +334,9 @@ function haltReason(input: unknown): string {
   return typeof reason === "string" ? reason.trim() : "";
 }
 
-/** What the Driver participants said, in the order they said it: their prose
- *  rows but for a pass, which says nothing, and the reasons of their halts. */
-function ownRows(messages: AgentMessage[], slugs: string[]): ChatRow[] {
+/** What these participants said, in the order they said it: their prose rows
+ *  but for a pass, which says nothing, and the reasons of their halts. */
+export function ownRows(messages: AgentMessage[], slugs: string[]): ChatRow[] {
   return [
     ...messages
       .filter((m) => m.kind === "text" && slugs.includes(m.author) && !isPassNotice(m))

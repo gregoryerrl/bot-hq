@@ -51,6 +51,8 @@ pub struct SessionHaltView {
     /// A TEMPORARY halt's wake instant (RFC3339-Z; round 12) — the banner
     /// counts down to it. `None` = an ordinary halt, until the user's message.
     pub wake_at: Option<String>,
+    /// As in [`OpenSessionHalt`].
+    pub at_rest: bool,
     /// Whose move it is, when not the user's (`bridge.halt_drivers`).
     pub driver: Option<HaltDriver>,
 }
@@ -70,6 +72,7 @@ pub async fn get_session_halt(
     let wake_at = storage.session_halt_wake_at(&session_id).await?;
     let driver = bridge.halt_drivers(&storage, &[(&session_id, &declared_by)]).await?.pop().flatten();
     Ok(Some(SessionHaltView {
+        at_rest: crate::core::sequencer::halt_is_at_rest(&declared_by, &reason),
         declared_by,
         reason,
         declared_at,

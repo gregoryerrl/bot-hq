@@ -23,7 +23,7 @@ const item = (project: string | null | undefined, move: WorkItem["move"], sessio
   title: sessionId,
   move,
   reason: "",
-  members: [{ kind: "session", id: sessionId, title: sessionId, project, move, reason: "", cards: 0, halted: false, openedAt: "t" }],
+  members: [{ kind: "session", id: sessionId, title: sessionId, project, move, reason: "", cards: 0, stopped: null, openedAt: "t" }],
   cards: 0,
 });
 const word = (id: number): UserWordsView => ({ message_id: id, created_at: "t", text: `you ${id}` });
