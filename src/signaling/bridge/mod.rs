@@ -368,9 +368,12 @@ pub enum SignalingEvent {
     },
     /// A session document was written/updated (`session_doc_write`). The UI
     /// invalidates its doc queries so a freshly-written phase doc appears
-    /// without a manual tab-switch.
+    /// without a manual tab-switch. `slug` is the one the document is stored
+    /// under; `None` when only a FOR YOU mark changed, which moves neither the
+    /// text nor its time and has a `UserAction` event of its own.
     DocChanged {
         session_id: String,
+        slug: Option<String>,
     },
     /// A Driver wrote its read on a card of this session (`app_control
     /// note`). For the window alone: the user reads it beside the card, and

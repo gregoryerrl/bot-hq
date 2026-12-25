@@ -543,7 +543,7 @@ impl SignalingBridge {
         // step. The user's own save, `session_doc_save_custom`, is not.
         let body = crate::policy::secret_scan::redact(body);
         let body: &str = &body;
-        let id = {
+        let (id, stored) = {
             let Some(storage) = self.storage.lock().await.clone() else {
                 return Err(anyhow::anyhow!("storage not configured"));
             };
@@ -640,11 +640,12 @@ impl SignalingBridge {
             if !writer.is_empty() {
                 self.stamp_doc_writer(&storage, session_id, key, writer, mark_seen).await;
             }
-            (id, previous)
+            ((id, previous), key.to_string())
         };
         // Notify the UI so the doc pane refreshes without a manual tab-switch.
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
+            slug: Some(stored),
         });
         Ok(id)
     }
@@ -719,7 +720,7 @@ impl SignalingBridge {
         let marked = doc.kind.is_some();
         if marked {
             storage.set_session_document_kind(session_id, slug, None).await?;
-            self.notify_doc_changed(session_id);
+            self.notify_doc_changed(session_id, None);
             self.tell_user_action(session_id, slug, writer, UserActionChange::Retired);
         }
         Ok((doc.id, marked))
@@ -731,7 +732,7 @@ impl SignalingBridge {
     pub async fn set_user_action_done(&self, id: i64, done: bool) -> Result<()> {
         let Some(storage) = self.storage.lock().await.clone() else { anyhow::bail!("storage not configured") };
         if let Some((session_id, slug)) = storage.set_user_action_done(id, done).await? {
-            self.notify_doc_changed(&session_id);
+            self.notify_doc_changed(&session_id, None);
             let change = if done { UserActionChange::Done } else { UserActionChange::NotDone };
             self.tell_user_action(&session_id, &slug, USER_WRITER, change);
         }
@@ -740,9 +741,11 @@ impl SignalingBridge {
 
     /// Tell the UI a session's documents changed — the doc pane refetches —
     /// when the change did not come through the bridge's own document write.
-    pub fn notify_doc_changed(&self, session_id: &str) {
+    /// `slug` names the document unless only its FOR YOU mark changed.
+    pub fn notify_doc_changed(&self, session_id: &str, slug: Option<&str>) {
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
+            slug: slug.map(str::to_string),
         });
     }
 
@@ -1026,6 +1029,7 @@ impl SignalingBridge {
         };
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
+            slug: Some(slug.to_string()),
         });
         self.note_user_action_write(session_id, slug, USER_WRITER).await;
         Ok(id)
@@ -1052,6 +1056,7 @@ impl SignalingBridge {
         if deleted {
             let _ = self.event_tx.send(SignalingEvent::DocChanged {
                 session_id: session_id.to_string(),
+                slug: Some(slug.to_string()),
             });
         }
         Ok(deleted)
@@ -1144,6 +1149,7 @@ impl SignalingBridge {
         };
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
+            slug: Some(slug.clone()),
         });
         let vote_withdrawn = self
             .after_codoc_write(&storage, session_id, author_slug, author.as_deref(), &slug)
@@ -1290,6 +1296,7 @@ impl SignalingBridge {
         };
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
+            slug: Some(slug.to_string()),
         });
         if !writer.is_empty() {
             self.note_user_action_write(session_id, slug, writer).await;

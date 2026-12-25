@@ -428,9 +428,11 @@ impl ControlEventJournal {
                     ..Default::default()
                 }
             }
-            SignalingEvent::DocChanged { session_id } => NewControlEvent {
+            // The slug as stored: `since` finds the document by it (#278).
+            SignalingEvent::DocChanged { session_id, slug } => NewControlEvent {
                 session_id: session_id.clone(),
                 kind: "doc_changed".into(),
+                ref_id: slug.clone(),
                 ..Default::default()
             },
             SignalingEvent::FindingsChanged { session_id } => NewControlEvent {
@@ -952,6 +954,35 @@ mod tests {
         assert_eq!(pending(&default.request_id).await, None);
     }
 
+    /// Feedback #278: every write and delete of a document journals one row
+    /// with the slug it is stored under, whatever slug the caller gave. A
+    /// FOR YOU mark that changes journals one that names nothing: its
+    /// `user_action` row does.
+    #[tokio::test]
+    async fn a_doc_changed_row_names_the_document_as_stored() {
+        let (bridge, storage, journal) = fixture().await;
+        let mut sub = bridge.subscribe();
+        let id = bridge.session_doc_write_as("t", "hands", "my draft", "one", Some("plan"), false).await.unwrap().0;
+        assert_eq!(storage.session_document_by_slug("t", "plan").await.unwrap().map(|d| d.id), Some(id));
+        bridge.session_doc_write_eyes("t", "plan", "notes", "eyes", false).await.unwrap();
+        bridge.session_doc_save_custom("t", "list", "his words").await.unwrap();
+        bridge.session_doc_edit("t", "hands", "list", "words", "lines", 1).await.unwrap();
+        bridge.session_doc_delete_custom("t", "list").await.unwrap();
+        bridge.session_doc_delete_custom("t", "list").await.unwrap();
+        // The marks of a FOR YOU document.
+        let (todo, _) = bridge.session_doc_write_as("t", "hands", "todo", "run this", None, false).await.unwrap();
+        storage.set_session_document_kind("t", "todo", Some(crate::storage::DOC_KIND_USER_ACTION)).await.unwrap();
+        bridge.set_user_action_done(todo, true).await.unwrap();
+        bridge.set_user_action_done(todo, false).await.unwrap();
+        bridge.retire_user_action("t", "hands", "todo").await.unwrap();
+        while let Ok(event) = sub.try_recv() {
+            journal.record(&event).await;
+        }
+        let rows = rows(&storage).await;
+        let named: Vec<_> = rows.iter().filter(|r| r.kind == "doc_changed").map(|r| r.ref_id.as_deref()).collect();
+        assert_eq!(named, [Some("plan"), Some("plan-eyes"), Some("list"), Some("list"), Some("list"), Some("todo"), None, None, None]);
+    }
+
     /// #216 A4: a model call while paused is journaled as `paused_usage` and
     /// wakes a DEFAULT watch (it needs a controller); a paused session that
     /// is not at rest journals its activity as `paused:<detail>`, at rest as
@@ -1068,7 +1099,7 @@ mod tests {
         journal.record(&SignalingEvent::AgentHealth { session_id: "t".into(), agent: "hands".into(), health: "stalled".into() }).await;
         journal.record(&SignalingEvent::GateUrgent { session_id: "t".into(), choice_id: "g1".into(), agent: "hands".into(), reason: "prod".into(), command: "rm".into(), under_review: false }).await;
         journal.record(&SignalingEvent::ParticipantChanged { session_id: "t".into(), agent: "eyes".into(), context_reset: true }).await;
-        journal.record(&SignalingEvent::DocChanged { session_id: "t".into() }).await;
+        journal.record(&SignalingEvent::DocChanged { session_id: "t".into(), slug: Some("plan".into()) }).await;
         journal.record(&SignalingEvent::FindingsChanged { session_id: "t".into() }).await;
         journal.record(&SignalingEvent::AgentAdvancePhase { session_id: "t".into(), agent: "hands".into(), target: "Verify".into() }).await;
         journal.record(&SignalingEvent::SessionClosed { session_id: "t".into() }).await;

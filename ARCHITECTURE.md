@@ -1447,7 +1447,8 @@ event a controller may care about — a non-tool message row (a delegated messag
 names its controller as `source_session`/`source_slug`), a decision parked or
 resolved, a halt declared or cleared, a session closed, a participant's health,
 an activity transition (a repeated state once), an urgent gate, a phase vote, a
-document/findings/roster change, a `user_action` row when a FOR YOU document is
+findings or roster change, a document change (`ref_id` is the slug it is stored
+under; none when only a FOR YOU mark changed), a `user_action` row when a FOR YOU document is
 written, rewritten or edited by an agent or saved by the user, taken off the
 list by its writer, or marked done or not done by the user
 (`SignalingEvent::UserActionChanged`, sent once the change is
@@ -1696,11 +1697,16 @@ documents up to 2 KB and never over a decision; one that still does not fit is
 cut, with `reason_bytes` and `halt_id`), `decisions [{choice_id, kind, first_line (120 B)}]`
 (pending now, newest 10), `messages [{id, author, at, text (120 B)}]` (the
 journal's `message` rows in range, newest 20 — so a message journaled after
-the mark is in whatever its own id), `documents [{slug, bytes, by, at}]` and
-`findings {opened, changed, open}` (by their times, from the mark's time on:
-`documents_by: "updated_at"`; no id orders them against the journal, so one
-written in the mark's own millisecond is told and can be told twice, and a
-finding filed in it and touched since counts as `opened` and as `changed`),
+the mark is in whatever its own id), `documents [{slug, bytes, by, at}]` (ten:
+first those a `doc_changed` row in range names in its `ref_id`, by the newest
+such row, then those whose own time is the mark's or later;
+`documents_by: "doc_changed, then updated_at"`; `documents_more` counts the
+ones left out, and an archived version is neither listed nor counted. The time
+alone finds a document whose row is an older build's or was lost in a journal
+gap, so a document can be told twice) and `findings {opened, changed, open}`
+(by their times, from the mark's time on: no id orders them against the
+journal, so one filed in the mark's own millisecond is told and can be told
+twice, and one touched since counts as `opened` and as `changed`),
 `phase {current, votes [{agent, target}]}`,
 `cut`. Native: `events`, `markers` and `tasks [{task, status, run, sight,
 last_said (300 B), report {state, revision, bytes}, messages_waiting}]` — at

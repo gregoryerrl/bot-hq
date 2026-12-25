@@ -384,7 +384,7 @@ pub async fn meeting_notes_save(
 ) -> Result<crate::meeting::notes::SaveOutcome, AppError> {
     let saved = core.meetings.save_notes(&core.storage, &session_id, &draft_id, &body).await
         .map_err(|e| AppError::Validation(format!("{e:#}")))?;
-    core.bridge.notify_doc_changed(&session_id);
+    core.bridge.notify_doc_changed(&session_id, Some(&saved.slug));
     Ok(saved)
 }
 

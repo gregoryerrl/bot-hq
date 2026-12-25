@@ -75,6 +75,8 @@ and in `docs/rebuild-archive/`.
 
 **The test suite spends less time on its databases.** Nearly every backend test opens an in-memory database, and each ran all migrations again. A test process now migrates one and copies it for each test. The app opens its own database as before.
 
+**What changed since a mark names every document.** A document saved just before a Driver looked, whose event was written down just after, was missing from `app_control since` for good: only its time was compared. The event names the document now, and `since` lists it by that. It lists ten documents and says how many more there are.
+
 **A worker can tell its Driver something without stopping.** To say that a first part was ready, a session had to halt, and stood still until its Driver came. It can now send its Driver one line and go on working: at most one a minute and four an hour. A watch of that Driver that covers the session and may wake it does so, and the reply says whether one does; without one the Driver finds the line when it next looks. It reads it as information. Nothing is released or answered by such a line, and the user's own cards and halts are not touched by it.
 
 **A Driver can wait for the disk to run low.** `app_control watch` takes a condition `disk {path, below_gib}` and wakes the Driver when less than that is free. Two builders once filled the disk before anybody looked.

@@ -7,12 +7,14 @@
 //! `F`, so a row journaled during the read is in the next one, never lost
 //! between two. Messages come from the journal's `message` rows (their
 //! `ref_id` is the message id), so a message persisted before the mark but
-//! journaled after it is in. Documents and findings have no journal identity:
-//! they are read from their tables by their times, from the mark's time on
-//! (`documents_by: "updated_at"` says so), their journal counts are exact.
+//! journaled after it is in. So with a document: it is listed when a
+//! `doc_changed` row in range names it (its `ref_id` is the slug; feedback
+//! #278), and also when its own time is the mark's or later, for a row that
+//! names none (an older build's) or was lost in a journal gap. Findings are
+//! read by their times alone; the journal counts are exact.
 //! What was written in the mark's own millisecond may stand on either side of
 //! it, and nothing says which: it is told, so it can be told twice, and is
-//! never left out (feedback #276).
+//! not left out for that (feedback #276).
 use super::*;
 use crate::storage::{ControlActor, ControlEvent, FOR_DRIVER_KIND};
 use anyhow::Context;
@@ -25,7 +27,7 @@ pub const SINCE_MAX_BYTES: usize = 4096;
 const LAST_ROWS: i64 = 100;
 const MESSAGES: i64 = 20;
 const MESSAGE_BYTES: usize = 120;
-const DOCUMENTS: usize = 10;
+const DOCUMENTS: i64 = 10;
 const DECISIONS: i64 = 10;
 const DECISION_BYTES: usize = 120;
 pub(super) const HALT_REASON_BYTES: usize = 200;
@@ -266,23 +268,34 @@ impl SignalingBridge {
             .into_iter()
             .map(|(id, author, at, text)| json!({"id": id, "author": author, "at": at, "text": line(&text, MESSAGE_BYTES)}))
             .collect::<Vec<_>>());
-        let documents: Vec<(String, i64, Option<String>, String)> = sqlx::query_as(
-            "SELECT slug, length(CAST(body AS BLOB)), last_writer, updated_at FROM session_documents \
-             WHERE session_id = ? AND (? IS NULL OR updated_at >= ?) ORDER BY updated_at DESC, id DESC LIMIT ?",
+        // An archived version is a row of the same table: it is neither
+        // listed nor counted (`is_archive_slug`, said in SQL).
+        let documents: Vec<(String, i64, Option<String>, String, i64)> = sqlx::query_as(
+            "WITH named AS (SELECT ref_id AS slug, MAX(id) AS event FROM control_events \
+               WHERE session_id = ?1 AND kind = 'doc_changed' AND id > ?3 AND id <= ?4 AND ref_id IS NOT NULL GROUP BY ref_id), \
+             told AS (SELECT d.id, n.event, COUNT(*) OVER () AS told FROM session_documents d LEFT JOIN named n ON n.slug = d.slug \
+               WHERE d.session_id = ?1 AND (?2 IS NULL OR d.updated_at >= ?2 OR n.event IS NOT NULL) \
+               AND NOT (d.slug GLOB '*[0-9]' AND rtrim(d.slug, '0123456789') GLOB '*@') \
+               ORDER BY n.event DESC, d.updated_at DESC, d.id DESC LIMIT ?5) \
+             SELECT d.slug, length(CAST(d.body AS BLOB)), d.last_writer, d.updated_at, t.told FROM told t JOIN session_documents d ON d.id = t.id \
+             ORDER BY t.event DESC, d.updated_at DESC, d.id DESC",
         )
         .bind(session_id)
         .bind(mark_at)
-        .bind(mark_at)
-        .bind((DOCUMENTS * 4) as i64)
+        .bind(mark)
+        .bind(frontier)
+        .bind(DOCUMENTS)
         .fetch_all(storage.pool())
         .await?;
+        let more = documents.first().map_or(0, |d| d.4 - documents.len() as i64);
         reply["documents"] = json!(documents
             .into_iter()
-            .filter(|d| !super::session_docs::is_archive_slug(&d.0))
-            .take(DOCUMENTS)
-            .map(|(slug, bytes, by, at)| json!({"slug": slug, "bytes": bytes, "by": by, "at": at}))
+            .map(|(slug, bytes, by, at, _)| json!({"slug": slug, "bytes": bytes, "by": by, "at": at}))
             .collect::<Vec<_>>());
-        reply["documents_by"] = json!("updated_at");
+        if more > 0 {
+            reply["documents_more"] = json!(more);
+        }
+        reply["documents_by"] = json!("doc_changed, then updated_at");
         // One filed in the mark's millisecond counts as opened, and as changed
         // too once anything was done to it: its filing may have been told
         // before, and its change must not go untold for that.
@@ -408,7 +421,7 @@ impl HaltText {
             }
             reply[self.field] = short.clone();
             let oldest = ["messages", "documents"].into_iter().find(|list| reply[*list].as_array().is_some_and(|items| !items.is_empty()));
-            let Some(item) = oldest.filter(|_| pushed < HALT_PUSHES_BYTES).and_then(|list| reply[list].as_array_mut()?.pop()) else { break };
+            let Some(item) = oldest.filter(|_| pushed < HALT_PUSHES_BYTES).and_then(|list| drop_last(reply, list)) else { break };
             pushed += size(&item) + 1;
             reply["cut"] = json!(true);
         }
@@ -446,6 +459,16 @@ pub(super) fn longest(text: &str, room: usize, cost: impl Fn(&str) -> usize) -> 
     }
 }
 
+/// Take a list's last entry off. A document taken off is counted with those
+/// left out before.
+fn drop_last(reply: &mut Value, list: &str) -> Option<Value> {
+    let item = reply.get_mut(list)?.as_array_mut()?.pop()?;
+    if list == "documents" {
+        reply["documents_more"] = json!(reply["documents_more"].as_i64().unwrap_or(0) + 1);
+    }
+    Some(item)
+}
+
 /// Shrink the lists, oldest entries first, until the result fits:
 /// messages, documents, the lines for a Driver, decisions, then the tasks'
 /// `last_said` and the tasks themselves. `cut` says something was left out.
@@ -455,11 +478,9 @@ fn fit(reply: &mut Value) {
         reply["cut"] = json!(true);
         let mut shrunk = false;
         for list in ["messages", "documents", "for_driver", "decisions"] {
-            if let Some(items) = reply.get_mut(list).and_then(Value::as_array_mut) {
-                if items.pop().is_some() {
-                    shrunk = true;
-                    break;
-                }
+            if drop_last(reply, list).is_some() {
+                shrunk = true;
+                break;
             }
         }
         if !shrunk {
@@ -584,7 +605,6 @@ mod tests {
             r.storage.upsert_session_document("t", slug, "b", None).await.unwrap();
             sqlx::query("UPDATE session_documents SET updated_at = ? WHERE session_id = 't' AND slug = ?").bind(at).bind(slug).execute(r.storage.pool()).await.unwrap();
         }
-        let slugs = |read: &Value| read["documents"].as_array().unwrap().iter().map(|d| d["slug"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let read = since(&r, "t", SinceFrom::Id(mark)).await;
         assert_eq!(slugs(&read), ["after", "tie"]);
         // The same for an instant.
@@ -619,6 +639,71 @@ mod tests {
             assert_eq!(read["findings"], json!({"opened": 1, "changed": 1, "open": 1}), "{change}");
             sqlx::query("DELETE FROM findings").execute(r.storage.pool()).await.unwrap();
         }
+    }
+
+    fn slugs(read: &Value) -> Vec<String> {
+        read["documents"].as_array().unwrap().iter().map(|d| d["slug"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// Feedback #278: a document saved before the mark, its row journaled
+    /// after it, is listed. The row that names it decides, and one after the
+    /// frontier is the next read's.
+    #[tokio::test]
+    async fn a_document_saved_before_the_mark_and_journaled_after_it_is_told() {
+        let r = rig().await;
+        for (slug, at) in [("late", "2026-01-02T03:04:05.677Z"), ("told before", "2026-01-02T03:04:05.676Z"), ("by its time", "2026-01-02T03:04:05.679Z")] {
+            r.storage.upsert_session_document("t", slug, "b", None).await.unwrap();
+            sqlx::query("UPDATE session_documents SET updated_at = ? WHERE slug = ?").bind(at).bind(slug).execute(r.storage.pool()).await.unwrap();
+        }
+        journal(&r, "t", "doc_changed", Some("told before".into())).await;
+        let mark = journal(&r, "t", "activity", None).await;
+        sqlx::query("UPDATE control_events SET at = '2026-01-02T03:04:05.678Z' WHERE id = ?").bind(mark).execute(r.storage.pool()).await.unwrap();
+        assert_eq!(slugs(&since(&r, "t", SinceFrom::Id(mark)).await), ["by its time"], "no row names it yet");
+        let row = journal(&r, "t", "doc_changed", Some("late".into())).await;
+        // A document that is gone, one of another session, and a kind that names no document.
+        journal(&r, "t", "doc_changed", Some("deleted".into())).await;
+        journal(&r, "c", "doc_changed", Some("told before".into())).await;
+        journal(&r, "t", "activity", Some("told before".into())).await;
+        let read = since(&r, "t", SinceFrom::Id(mark)).await;
+        assert_eq!(slugs(&read), ["late", "by its time"], "a named one comes first");
+        assert_eq!(read["documents_by"], json!("doc_changed, then updated_at"));
+        assert!(read.get("documents_more").is_none(), "{read}");
+        let upto = r.bridge.since_upto(&r.storage, &r.actor, "t", SinceFrom::Id(mark), row - 1).await.unwrap();
+        assert_eq!(slugs(&upto), ["by its time"]);
+    }
+
+    /// Ten documents are listed, the one the newest row names first, and the
+    /// rest is a number. An archived version is neither listed nor counted.
+    #[tokio::test]
+    async fn the_documents_left_out_are_counted_and_an_archived_version_is_none() {
+        let r = rig().await;
+        let mark = journal(&r, "t", "activity", None).await;
+        for n in 0..10 {
+            r.storage.upsert_session_document("t", &format!("doc-{n}"), "b", None).await.unwrap();
+        }
+        for n in 0..45 {
+            r.bridge.session_doc_write("t", "apply", &format!("version {n}"), Some("apply"), false).await.unwrap();
+        }
+        let archived: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_documents WHERE slug LIKE 'apply@%'").fetch_one(r.storage.pool()).await.unwrap();
+        assert_eq!(archived, 44);
+        journal(&r, "t", "doc_changed", Some("doc-0".into())).await;
+        journal(&r, "t", "doc_changed", Some("doc-3".into())).await;
+        let read = since(&r, "t", SinceFrom::Id(mark)).await;
+        let listed = slugs(&read);
+        assert_eq!((listed.len(), &listed[0], &listed[1], &read["documents_more"]), (10, &"doc-3".to_string(), &"doc-0".to_string(), &json!(1)), "{read}");
+        assert!(listed.contains(&"apply".to_string()), "{listed:?}");
+
+        // The query leaves out what `is_archive_slug` names, and no more.
+        sqlx::query("DELETE FROM session_documents").execute(r.storage.pool()).await.unwrap();
+        let names = ["a@3", "a@1@2", "@3", "a@", "a@b3", "a@3x", "3", "a3"];
+        for slug in names {
+            r.storage.upsert_session_document("t", slug, "b", None).await.unwrap();
+        }
+        let mut listed = slugs(&since(&r, "t", SinceFrom::Id(mark)).await);
+        let mut kept: Vec<_> = names.iter().filter(|s| !super::super::session_docs::is_archive_slug(s)).map(|s| s.to_string()).collect();
+        listed.sort();
+        kept.sort();
+        assert_eq!((listed, kept.len()), (kept, 5));
     }
 
     /// The frontier: a message persisted before the mark but journaled after
@@ -661,6 +746,7 @@ mod tests {
         let bytes = serde_json::to_vec(&read).unwrap().len();
         assert!(bytes <= SINCE_MAX_BYTES, "{bytes}");
         assert_eq!(read["cut"], json!(true));
+        assert_eq!(read["documents"].as_array().unwrap().len() as i64 + read["documents_more"].as_i64().unwrap(), 30, "each document is listed or counted");
         assert!(!read["messages"].as_array().unwrap().is_empty(), "the newest messages are kept");
         assert_eq!(read["events"]["message"], json!(200), "the counts are whole");
         for m in read["messages"].as_array().unwrap() {

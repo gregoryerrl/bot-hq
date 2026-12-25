@@ -127,7 +127,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
             // core.close_session. That, once done, fires `SessionClosed`
             // (below) which IS what the UI reacts to.
         }
-        SignalingEvent::DocChanged { session_id } => {
+        SignalingEvent::DocChanged { session_id, .. } => {
             let payload = DocChangedEvent { session_id };
             emit_event(
                 DocChangedEvent::EVENT_NAME,
@@ -369,7 +369,7 @@ mod tests {
         let captured_events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let ev_cap = captured_events.clone();
         let emitter = BatchEmitter::new(|_| {}, storage);
-        let ev = SignalingEvent::DocChanged { session_id: "s1".into() };
+        let ev = SignalingEvent::DocChanged { session_id: "s1".into(), slug: Some("plan".into()) };
         route(ev, &emitter, &move |name: &str, payload: Value| {
             ev_cap.lock().unwrap().push((name.to_string(), payload));
         });
