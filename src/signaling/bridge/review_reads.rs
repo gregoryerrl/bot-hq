@@ -460,6 +460,10 @@ impl SignalingBridge {
         epoch
     }
 
+    pub(crate) fn row_is_in_an_open_turn(&self, session_id: &str, participant_id: i64, row: i64) -> bool {
+        self.review_reads_of(session_id, |reads| reads.seen(participant_id, row)) == Seen::Open
+    }
+
     /// The participant's turn that read everything up to its cursor ends now,
     /// and the queued gates are settled.
     pub(crate) async fn settle_after_a_read(&self, session_id: &str, participant_id: i64) {

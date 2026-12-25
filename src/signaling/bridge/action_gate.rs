@@ -7359,6 +7359,24 @@ mod tests {
         assert_eq!(status_of(&storage, &gate).await, "pending");
     }
 
+    /// #156 and #179: every reply to the asker of a queued gate says to end the
+    /// turn without a halt, and none says that a halt is fine.
+    #[test]
+    fn the_replies_of_a_queued_gate_ask_for_no_halt() {
+        let publish = "gh issue comment 5 --body-file /tmp/x.md";
+        let queued = ParkOutcome::Queued { gate_id: "g".into(), existing: false };
+        for text in [
+            queued_gate_text("g", publish, false),
+            queued_gate_text("g", publish, true),
+            queued_gate_text("g", "ls -la", false),
+            auto_preparation_text(&queued, publish, false),
+        ] {
+            assert!(text.contains("End your turn now without a halt: that deals the reviewer. A halt, also a temporary one, keeps the reviewer from reading until it ends."), "{text}");
+            assert!(text.contains("unless a row of bot-hq's asks for it"), "{text}");
+            assert!(!text.contains("halting is fine"), "{text}");
+        }
+    }
+
     /// Close: a queued publish is named in the channel, then retired by the
     /// widened sweep — never a live row on a closed session (P8 item 2).
     #[tokio::test]

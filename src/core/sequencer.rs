@@ -9717,6 +9717,64 @@ mod tests {
         assert!(exited(task).await);
     }
 
+    /// #156 and #179: a queued gate's summons waits under a halt, plain or
+    /// temporary, and is dealt at once when the asker's turn ends without one.
+    /// The notices and the general rules say exactly this; a ring that dealt
+    /// past a halt would make them false, and so would one that did not deal.
+    #[tokio::test]
+    async fn a_queued_gates_summons_waits_for_a_halt_and_needs_no_halt() {
+        for temporary in [false, true] {
+            let (mut deps, storage, mut seats) = ring(&[("hands", "active"), ("eyes", "active")]).await;
+            let (hands, eyes) = (seats[0].id, seats[1].id);
+            let bridge = crate::signaling::SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            deps.bridge = Some(Arc::clone(&bridge));
+            post(&storage, "user", None, "go").await;
+            let (tx, rx) = mpsc::channel(8);
+            let task = tokio::spawn(run_sequencer(deps, rx));
+            send(&tx, user_message()).await;
+            seats[0].expect(1).await;
+            storage
+                .post_to_channel("s1", "system", None, MessageKind::SystemNotice.as_str(), "queued: the body", None)
+                .await
+                .unwrap();
+            send(&tx, SequencerCommand::Summon { participant_id: eyes }).await;
+            bridge.register_session_sequencer("s1".into(), tx.clone()).await;
+            if temporary {
+                bridge.mark_temporary_halt("s1".into(), "hands".into(), "CI".into(), Duration::from_secs(3600)).await;
+            } else {
+                bridge.mark_awaiting_user("s1".into(), "hands".into(), "done".into()).await;
+            }
+            assert!(storage.session_halt("s1").await.unwrap().is_some());
+            send(&tx, SequencerCommand::TurnComplete { participant_id: hands, epoch: 1, ending: TurnEnding::Spoke }).await;
+            assert!(seats[1].extra_wire().await.is_none(), "temporary: {temporary}: the reviewer waits for the halt's end");
+            task.abort();
+        }
+
+        let (mut deps, storage, mut seats) = ring(&[("hands", "active"), ("eyes", "active")]).await;
+        let (hands, eyes) = (seats[0].id, seats[1].id);
+        let bridge = crate::signaling::SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        deps.bridge = Some(Arc::clone(&bridge));
+        post(&storage, "user", None, "go").await;
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, user_message()).await;
+        seats[0].expect(1).await;
+        let body = storage
+            .post_to_channel("s1", "system", None, MessageKind::SystemNotice.as_str(), "queued: the body", None)
+            .await
+            .unwrap()
+            .message_id();
+        send(&tx, SequencerCommand::Summon { participant_id: eyes }).await;
+        send(&tx, SequencerCommand::TurnComplete { participant_id: hands, epoch: 1, ending: TurnEnding::Spoke }).await;
+        assert_eq!(seats[1].expect(2).await, vec!["go", "queued: the body"]);
+        // #157's other half: the ring says which turn received the row.
+        assert!(bridge.row_is_in_an_open_turn("s1", eyes, body), "noted at the deal, before the turn can end");
+        drop(tx);
+        assert!(exited(task).await);
+    }
+
     /// A halt declared during boot does not release a stage: the stage waits
     /// for `BootEnded` like every other release (feedback #10).
     #[tokio::test]
