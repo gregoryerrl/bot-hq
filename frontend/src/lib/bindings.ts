@@ -2072,8 +2072,8 @@ async findPage(typed: string, rows: number[]) : Promise<Result<FindPage, AppErro
 }
 },
 /**
- * One hit whole: a message, a card by its fields, or a document's part (`all`
- * for the document). Null when its source changed since it was indexed.
+ * One hit whole: a message, a card by its fields, or the part of a document or
+ * a file of the Library (`all` for all of it). Null when its source changed since it was indexed.
  */
 async readFound(typed: string, row: number, all: boolean) : Promise<Result<FoundText | null, AppError>> {
     try {
