@@ -425,7 +425,7 @@ describe("Relay's session page", () => {
     const router = renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Rename" }));
     fireEvent.click(screen.getByRole("button", { name: "Close…" }));
-    await screen.findByRole("alertdialog", { name: "Close this session" });
+    await screen.findByRole("alertdialog", { name: "Close the session “fix the parser #7”" });
     await act(() => router.navigate("/relay/sessions/s-2"));
     expect(await screen.findByRole("heading", { name: "fix the lexer #8" })).toBeInTheDocument();
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();

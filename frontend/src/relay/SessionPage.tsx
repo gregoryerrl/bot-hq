@@ -339,7 +339,7 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
             {headError}
           </p>
         )}
-        {!closed && <ControlAsk controls={controls} noun="session" />}
+        {!closed && <ControlAsk controls={controls} noun="session" title={title} />}
         <div className="rl-sessnow">
           {closed ? (
             <span className="rl-achip">{phase ? `Phase: ${phase}` : "No phase recorded"}</span>

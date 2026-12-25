@@ -11,6 +11,8 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a button that waits for the mouse looks as if it waits.** It is drawn as a dashed outline until the mouse has moved: the answers of a card, Pause and "Close…" in Control, Done of a document. A card shows its keys (A, X, 1 to 9) only while they act on it, so of one card open in two places you see which one they answer.
 
+**Relay: you see whose session Pause and "Close…" act on.** A session opened in a station's Control goes to the top of the pane, its name over its buttons, and the question that "Close…" asks names the session. Done, Pause and "Close…" also wait for the mouse again when something above the pane comes or goes.
+
 **Relay: a document for you can be read whole where it opens.** At a station and on Day, a list in a document was drawn as columns side by side, which ran out of view and took Done with them. Lists, headings and code now stand as they do on the document's own page.
 
 **Relay: Pause, "Close…" and Done wait for the mouse.** A click that opened or closed a row could put one of these buttons under a mouse that had not moved, and the next click paused a session or marked a document done. After a click they now take another only once the mouse has moved.

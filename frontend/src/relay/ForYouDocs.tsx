@@ -6,6 +6,7 @@ import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { ActionItemBodyView, ActionItemView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { docPreview } from "../lib/plainLine";
+import { rowToTop } from "./inView";
 import { once } from "./once";
 import { NEWEST_CHARS, RelayMarkdown } from "./RelayMarkdown";
 import { relayDocPath } from "./shellSetting";
@@ -18,18 +19,21 @@ import { When } from "./When";
  * its document in place, one at a time. Done beside it is the user's own mark
  * and nothing but these rows sets it. `undo` offers it back once the row is
  * gone, where no list of the done ones stands below. `opened`: the document
- * the user picked to come here.
+ * the user picked to come here. `above`: what stands above the rows and moves
+ * them when it changes.
  */
 export function DocRows({
   items,
   done,
   undo = false,
   opened = null,
+  above = "",
 }: {
   items: ActionItemView[];
   done: boolean;
   undo?: boolean;
   opened?: number | null;
+  above?: string;
 }) {
   const client = useQueryClient();
   const [openId, setOpenId] = useState(opened);
@@ -41,7 +45,7 @@ export function DocRows({
   const marked = mark.isSuccess && mark.variables.done ? mark.variables.doc : null;
   // Done acts at one click, and what opens, closes, comes or goes here moves
   // the rows: it waits for the mouse as an open card does.
-  const aim = useAim([mark.isError, ...items.map((d) => d.id)].join(" "), { afterClick: true });
+  const aim = useAim([above, mark.isError,...items.map((d) => d.id)].join(" "), { afterClick: true });
   const waits = cn("rl-soft", aim.unaimed && "rl-unaimed");
   return (
     <>
@@ -117,11 +121,7 @@ function DocText({ item }: { item: ActionItemView }) {
   const text = useRef<HTMLElement>(null);
   // Again once its text stands there: under a last row there was nothing yet
   // to scroll to.
-  useLayoutEffect(() => {
-    const row = text.current?.closest("li")?.previousElementSibling;
-    const pane = row?.closest(".rl-rscroll, .rl-scroll");
-    if (row && pane) pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top;
-  }, [read.isPending]);
+  useLayoutEffect(() => rowToTop(text.current?.closest("li")?.previousElementSibling), [read.isPending]);
   return (
     <section className="rl-doc" aria-label={item.slug} ref={text}>
       {read.isPending && <p className="rl-empty">Reading the document…</p>}
@@ -153,7 +153,17 @@ function DocText({ item }: { item: ActionItemView }) {
 }
 
 /** The open documents of what stands at one station. */
-export function StationDocs({ docs, read, opened }: { docs: ActionItemView[]; read: StationDocsRead; opened: number | null }) {
+export function StationDocs({
+  docs,
+  read,
+  opened,
+  above,
+}: {
+  docs: ActionItemView[];
+  read: StationDocsRead;
+  opened: number | null;
+  above: string;
+}) {
   if (read.items === undefined)
     return read.failed ? (
       <p className="rl-alert" role="alert">
@@ -166,7 +176,7 @@ export function StationDocs({ docs, read, opened }: { docs: ActionItemView[]; re
     <div className="rl-stationdocs">
       <p className="rl-note">What the sessions here wrote for you to act on.</p>
       {docs.length === 0 && <p className="rl-empty">No open FOR YOU documents.</p>}
-      <DocRows items={docs} done={false} undo opened={opened} />
+      <DocRows items={docs} done={false} undo opened={opened} above={above} />
       {read.cut && (
         <p className="rl-note">
           Only the {STATION_DOCS_MAX} written last are looked through here; Day lists every one.

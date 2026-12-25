@@ -1048,6 +1048,50 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(calls("cancel_session_turn")).toEqual([["cancel_session_turn", { sessionId: "s-1" }]]));
   });
 
+  it("takes no still click on Done or Pause once what stands above the panes has changed", async () => {
+    forYou = [forYouDoc(9, "s-1", "deploy-command")];
+    renderRelay();
+    const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+    const headChanges = async (fails: boolean) => {
+      controllersFail = fails;
+      act(() => fire("session:created", { session_id: "s-1" }));
+      await waitFor(() => expect(radio().queryAllByText(/shown as they last stood/)).toHaveLength(fails ? 1 : 0), { timeout: 4000 });
+    };
+    click(await alpha.findByRole("button", { name: "Docs 1" }));
+    await settled();
+    moveMouse();
+    const done = () => radio().getByRole("button", { name: "Done: deploy-command" });
+    expect(done()).not.toHaveClass("rl-unaimed");
+    await headChanges(true);
+    click(done());
+    await settled();
+    expect(calls("set_action_item_done")).toHaveLength(0);
+    click(radio().getByRole("tab", { name: "Control" }));
+    await settled();
+    moveMouse();
+    await headChanges(false);
+    click(radio().getByRole("button", { name: "Pause" }));
+    expect(calls("cancel_session_turn")).toHaveLength(0);
+  }, 10_000);
+
+  it("shows a session whose controls open from its name on", async () => {
+    // Its row stands 900 px down the pane.
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const pane = this.closest(".rl-rscroll");
+      return { top: this.matches(".rl-rcard") ? 1000 - (pane?.scrollTop ?? 0) : 100 } as DOMRect;
+    });
+    try {
+      renderRelay();
+      await radio().findByRole("region", { name: "Driver of alpha" });
+      fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+      const row = await radio().findByRole("button", { name: /fix the parser #7/, expanded: false });
+      fireEvent.click(row);
+      expect(row.closest(".rl-rscroll")!.scrollTop).toBe(900);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
   it("shows a document that opens from its row on, once its text stands there", async () => {
     forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-1", "a-draft")];
     // The second row stands 900 px down; there is nothing to scroll to it by
@@ -1238,7 +1282,7 @@ describe("the radio's Log and Control", () => {
     await radio().findByRole("region", { name: "Driver of alpha" });
     fireEvent.click(radio().getByRole("tab", { name: "Control" }));
     fireEvent.click(await radio().findByRole("button", { name: "Close…" }));
-    const ask = await radio().findByRole("alertdialog", { name: "Close this Driver session" });
+    const ask = await radio().findByRole("alertdialog", { name: "Close the Driver session “alpha driver”" });
     expect(ask).toHaveTextContent("2 uncommitted files are kept in its worktree, not committed.");
     expect(calls("close_session")).toHaveLength(0);
     fireEvent.click(within(ask).getByRole("button", { name: "Keep it open" }));
@@ -1259,7 +1303,7 @@ describe("the radio's Log and Control", () => {
     fireEvent.click(await under.findByRole("button", { name: "Pause" }));
     await waitFor(() => expect(calls("cancel_session_turn")).toEqual([["cancel_session_turn", { sessionId: "s-1" }]]));
     fireEvent.click(under.getByRole("button", { name: "Close…" }));
-    fireEvent.click(within(await under.findByRole("alertdialog", { name: "Close this session" })).getByRole("button", { name: "Close it" }));
+    fireEvent.click(within(await under.findByRole("alertdialog", { name: "Close the session “fix the parser #7”" })).getByRole("button", { name: "Close it" }));
     await waitFor(() => expect(calls("close_session")).toEqual([["close_session", { sessionId: "s-1", archive: true }]]));
   });
 

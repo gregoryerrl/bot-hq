@@ -9,6 +9,7 @@ import { HALT_REFRESH_MS } from "../hooks/useSessionHalts";
 import type { ContextReadingView, SessionDocumentView, SessionTrayView } from "../lib/bindings";
 import { authorLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
 import { useContextStore } from "../stores/context";
+import { rowToTop } from "./inView";
 import { once } from "./once";
 import { newestPart, RelayMarkdown } from "./RelayMarkdown";
 import { SessionControls } from "./SessionControls";
@@ -131,15 +132,18 @@ function Scheduled({ sessionId, rows }: { sessionId: string; rows: SessionTrayVi
 }
 
 /** The sessions of a place under their Driver's own: a row each, which opens
- *  that session's Pause, Resume and Close, one at a time; an approved run that
- *  waits for its window stands under its row without a click. */
-function SessionsUnder({ place, own }: { place: Pick<Station, "items">; own?: string }) {
+ *  that session's Pause, Resume and Close, one at a time, its name at the top
+ *  of the pane; an approved run that waits for its window stands under its row
+ *  without a click. */
+function SessionsUnder({ place, own, above }: { place: Pick<Station, "items">; own?: string; above: string }) {
   const [openId, setOpenId] = useState<string | null>(null);
+  const list = useRef<HTMLElement>(null);
+  useLayoutEffect(() => rowToTop(list.current?.querySelector('.rl-opens[aria-expanded="true"]')), [openId]);
   const gates = useTauriQuery<SessionTrayView[]>("list_scheduled_gates", {}, { refetchInterval: HALT_REFRESH_MS });
   const gatesOf = (id: string) => (gates.data ?? []).filter((g) => g.session_id === id);
   const sessions = place.items.flatMap((i) => i.members).filter((m) => m.kind === "session");
   return (
-    <section aria-label="Sessions here">
+    <section aria-label="Sessions here" ref={list}>
       {gates.isError && (
         <p role="alert" className="rl-alert">
           The approved runs that wait for their time could not be read.
@@ -165,7 +169,9 @@ function SessionsUnder({ place, own }: { place: Pick<Station, "items">; own?: st
               <SessionControls
                 sessionId={s.id}
                 noun="session"
+                title={s.title}
                 beside={[
+                  above,
                   ...sessions.slice(0, i).map((above) => `${above.id} ${above.reason}`),
                   ...[own, ...sessions.slice(0, i + 1).map((above) => above.id)].map((id) => (id ? gatesOf(id).length : 0)),
                   gates.isError,
@@ -183,10 +189,10 @@ function SessionsUnder({ place, own }: { place: Pick<Station, "items">; own?: st
 }
 
 /** The controls of what stands under no Driver: its sessions' alone. */
-export function UndrivenControl({ place }: { place: Undriven }) {
+export function UndrivenControl({ place, above }: { place: Undriven; above: string }) {
   return (
     <div className="rl-rscroll">
-      <SessionsUnder place={place} />
+      <SessionsUnder place={place} above={above} />
     </div>
   );
 }
@@ -196,9 +202,9 @@ export function UndrivenControl({ place }: { place: Undriven }) {
  * the classic session's own commands, shared with Relay's session page); the
  * same for each session under it; each Driver participant's context meter (the
  * classic `ContextMeter`); and links to its handoff documents. No card is
- * answered here.
+ * answered here. `above`: what the radio draws above its panes.
  */
-export function RadioControl({ station }: { station: Station }) {
+export function RadioControl({ station, above }: { station: Station; above: string }) {
   const sessionId = station.sessionId;
   const { participants, labels } = useParticipantLabels(sessionId);
   const context = useContextStore((s) => s.bySession[sessionId]);
@@ -210,8 +216,8 @@ export function RadioControl({ station }: { station: Station }) {
     <div className="rl-rscroll">
       {/* Keyed: a Close confirmation opened on one station must not carry
           over to the next station's session. */}
-      <SessionControls key={sessionId} sessionId={sessionId} noun="Driver session" />
-      <SessionsUnder place={station} own={sessionId} />
+      <SessionControls key={sessionId} sessionId={sessionId} noun="Driver session" title={station.title} beside={above} />
+      <SessionsUnder place={station} own={sessionId} above={above} />
       <section className="rl-record" aria-label="Context">
         <h3>Context</h3>
         {drivers.length === 0 && <p className="rl-empty">Reading its roster…</p>}

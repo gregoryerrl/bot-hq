@@ -1,3 +1,10 @@
+/** Scrolls its pane so that a row that has just opened stands at the top, its
+ *  name over what opened under it. */
+export function rowToTop(row: Element | null | undefined) {
+  const pane = row?.closest(".rl-rscroll, .rl-scroll");
+  if (row && pane) pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+}
+
 /**
  * Whether `el` stands whole on the screen from its top to its bottom: within
  * the window and within every pane around it that scrolls or clips. One that is

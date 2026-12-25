@@ -115,13 +115,22 @@ export function ControlButtons({ controls: c }: { controls: Controls }) {
 }
 
 /** What Close asks, and what the last of the three commands answered when it failed. */
-export function ControlAsk({ controls: { confirm, busy, error, close, keepOpen }, noun }: { controls: Controls; noun: string }) {
+export function ControlAsk({
+  controls: { confirm, busy, error, close, keepOpen },
+  noun,
+  title,
+}: {
+  controls: Controls;
+  noun: string;
+  title: string;
+}) {
+  const what = `Close the ${noun} “${title}”`;
   return (
     <>
       {confirm && (
-        <div role="alertdialog" aria-label={`Close this ${noun}`} className="rl-confirm">
+        <div role="alertdialog" aria-label={what} className="rl-confirm">
           <p>
-            Close this {noun}? Its runtime is stopped and the session archived.
+            {what}? Its runtime is stopped and the session archived.
             {confirm.dirty !== null && confirm.dirty > 0
               ? ` ${confirm.dirty} uncommitted file${confirm.dirty === 1 ? " is" : "s are"} kept in its worktree, not committed.`
               : ""}
@@ -146,7 +155,17 @@ export function ControlAsk({ controls: { confirm, busy, error, close, keepOpen }
 /** `beside`: what stands above it and can move it when it changes. Pause acts at
  *  one click, among rows that open and close: it waits for the mouse as an open
  *  card does. */
-export function SessionControls({ sessionId, noun, beside = "" }: { sessionId: string; noun: string; beside?: string }) {
+export function SessionControls({
+  sessionId,
+  noun,
+  title,
+  beside,
+}: {
+  sessionId: string;
+  noun: string;
+  title: string;
+  beside: string;
+}) {
   const controls = useSessionControls(sessionId);
   const aim = useAim(`${beside} ${controls.line}`, { afterClick: true });
   return (
@@ -161,7 +180,7 @@ export function SessionControls({ sessionId, noun, beside = "" }: { sessionId: s
         <ControlButtons controls={controls} />
       </div>
       <small>{PAUSE_HELP}</small>
-      <ControlAsk controls={controls} noun={noun} />
+      <ControlAsk controls={controls} noun={noun} title={title} />
     </section>
   );
 }

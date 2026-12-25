@@ -409,13 +409,17 @@ function Tuned({
       {pane === "docs" && (
         <div className="rl-rscroll">
           {/* Afresh for another document picked while the pane is drawn. */}
-          <StationDocs key={doc.id} docs={mine} read={docs} opened={doc.id} />
+          <StationDocs key={doc.id} docs={mine} read={docs} opened={doc.id} above={card.above} />
         </div>
       )}
       {station && pane === "chat" && <RadioChat station={station} />}
       {station && pane === "log" && <RadioLog station={station} />}
       {station && pane === "watches" && <RadioWatches station={station} />}
-      {pane === "control" && (station ? <RadioControl station={station} /> : <UndrivenControl place={place} />)}
+      {pane === "control" && (station ? (
+        <RadioControl station={station} above={card.above} />
+      ) : (
+        <UndrivenControl place={place} above={card.above} />
+      ))}
     </div>
   );
 }
