@@ -489,7 +489,7 @@ command (issues.md #12); hooks run without a tracing subscriber; hook subprocess
 reads sqlite READ-ONLY + fail-open. Immutable-migration guard escape:
 `BOTHQ_ALLOW_IMMUTABLE_EDIT=1`, never `--no-verify`.
 
-**Tests pin.** `added_lines_only`, immutable violations, force detection, push
+**Tests pin.** The added lines the screen reads, immutable violations, force detection, push
 response classification, `tool_gate_exit`, findings-gate query through the real
 `Storage` writer, forbidden-word boundaries. Not pinned: `run_pre_push` with a
 session present (`ask` → HTTP → exit code).

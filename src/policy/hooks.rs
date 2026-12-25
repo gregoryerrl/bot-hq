@@ -32,6 +32,7 @@
 //!   the app is unreachable; a push with no session context is blocked with
 //!   guidance.
 
+use crate::native::checkout::added_lines;
 use crate::policy::violations::{ViolationKind, ViolationOutcome, ViolationsLog};
 use crate::policy::hook_strict::{self, StrictContext};
 use crate::policy::hook_trust::{hook_place, HookPlace};
@@ -639,7 +640,7 @@ fn run_native_pre_commit(data_dir: &Path, project: Option<&str>, repo: &Path) ->
         return Ok(1);
     }
     let diff = git_strict(repo, &["diff", "--cached", "-p", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", "--end-of-options", &base])?;
-    let added = crate::native::checkout::added_lines(&diff);
+    let added = added_lines(&diff);
     match policy.first_forbidden_word_in_content(&added) {
         None => Ok(0),
         Some(word) => {
@@ -695,27 +696,11 @@ fn git_strict(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(decode_git_stdout(out.stdout))
 }
 
-/// Extract just the added content from a unified diff. Filters out:
-/// - File headers (`+++ b/...`)
-/// - Hunk headers (`@@ -... +... @@`)
-/// - Context lines (no prefix or starting with ` `)
-/// - Deleted lines (starting with `-`)
-///
-/// This makes the forbidden-word scan reflect the comment's intent ("source
-/// code being committed"): legitimate cleanup that removes a forbidden word
-/// from a file should pass, even though the deleted line is still in the
-/// raw diff.
-fn added_lines_only(diff: &str) -> String {
-    diff.lines()
-        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-        .map(|l| &l[1..])
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// The staged lines the pre-commit content scan screens.
 ///
-/// Ordinarily every line the staged diff ADDS against HEAD. **During a merge
+/// Ordinarily every line the staged diff ADDS against HEAD, whatever it begins
+/// with (#204); file and hunk headers, context and deletions are not read, so
+/// a cleanup that takes a forbidden word out of a file passes. **During a merge
 /// (MERGE_HEAD present), only the lines new to EVERY parent** — feedback #39,
 /// the user's pick (tray 59a9fc5a): a conflicted merge finished with `git
 /// commit` restates the other branch's content in its staged diff, and a
@@ -729,13 +714,13 @@ fn staged_lines_to_screen(repo: &Path) -> String {
     let against_head = read_staged_diff(repo).unwrap_or_default();
     let heads = merge_heads(repo);
     if heads.is_empty() {
-        return added_lines_only(&against_head);
+        return added_lines(&against_head);
     }
     let mut diffs = vec![against_head.clone()];
     for head in &heads {
         match git_output_in(repo, &["diff", "--cached", "--no-color", "--no-ext-diff", head]) {
             Some(d) => diffs.push(d),
-            None => return added_lines_only(&against_head),
+            None => return added_lines(&against_head),
         }
     }
     lines_new_to_every_side(&diffs)
@@ -749,7 +734,7 @@ fn staged_lines_to_screen(repo: &Path) -> String {
 /// read falls back to the plain `git show`.
 fn committed_lines_to_screen(repo: &Path) -> String {
     let full = || {
-        added_lines_only(
+        added_lines(
             &git_output_in(repo, &["show", "--no-color", "--no-ext-diff", "HEAD"])
                 .unwrap_or_default(),
         )
@@ -3656,7 +3641,7 @@ mod tests {
                      context line\n\
                     -old line with FORBID\n\
                     +new line lowercase forbid\n";
-        let added = added_lines_only(diff);
+        let added = added_lines(diff);
         assert!(
             !added.contains("FORBID"),
             "deletion must not be scanned: {added:?}"
@@ -3983,6 +3968,52 @@ mod tests {
         git(r, &["add", "a.txt"]);
         assert!(merge_heads(r).is_empty());
         assert_eq!(run_pre_commit(data.path(), Some("p"), r, None).unwrap(), 1);
+    }
+
+    /// #204: an added line whose own text begins with `++` reads `+++…` in the
+    /// diff, as a file header does. It is content and is screened, at the gate
+    /// and by the backstop; a file's header lines still are not.
+    #[test]
+    fn an_added_line_that_begins_with_two_pluses_is_screened() {
+        let violations = |data: &Path| {
+            std::fs::read_to_string(
+                crate::paths::Paths::for_data_dir(data.to_path_buf()).violations_path,
+            )
+            .unwrap_or_default()
+        };
+        for line in ["++ Acme-Trailer", "++Acme-Trailer", "++ b/Acme-Trailer"] {
+            let data = stand_in_policy();
+            let repo = tempdir().unwrap();
+            let r = repo.path();
+            init_repo(r);
+            std::fs::write(r.join("a.txt"), format!("line1\n{line}\n")).unwrap();
+            git(r, &["add", "a.txt"]);
+            assert_eq!(
+                run_pre_commit(data.path(), Some("p"), r, None).unwrap(),
+                1,
+                "{line:?} passed the gate"
+            );
+            git(r, &["commit", "-qm", "notes"]);
+            run_post_commit(data.path(), Some("p"), r, None).unwrap();
+            assert!(
+                violations(data.path()).contains("detected post-commit"),
+                "{line:?} was not seen by the backstop"
+            );
+
+            // Taking the line out again is a cleanup, and passes.
+            std::fs::write(r.join("a.txt"), "line1\n").unwrap();
+            git(r, &["add", "a.txt"]);
+            assert_eq!(run_pre_commit(data.path(), Some("p"), r, None).unwrap(), 0);
+        }
+
+        // The word in a file's NAME stands in the header only.
+        let data = stand_in_policy();
+        let repo = tempdir().unwrap();
+        let r = repo.path();
+        init_repo(r);
+        std::fs::write(r.join("Acme-Trailer.txt"), "line1\n").unwrap();
+        git(r, &["add", "Acme-Trailer.txt"]);
+        assert_eq!(run_pre_commit(data.path(), Some("p"), r, None).unwrap(), 0);
     }
 
     /// The post-commit backstop applies the same merge rule, or every merge
