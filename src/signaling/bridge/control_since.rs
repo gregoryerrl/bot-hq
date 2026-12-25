@@ -861,6 +861,26 @@ mod tests {
         }
     }
 
+    /// A document that a halt's words push out is counted with those left out
+    /// before, also when none was.
+    #[test]
+    fn a_document_pushed_out_by_a_halts_words_is_counted() {
+        let text = "a word ".repeat(285);
+        for left_out in [None, Some(20)] {
+            let mut reply = json!({"cut": false, "halt": {"by": "hands"}, "messages": [], "documents": vec![json!({"slug": "x".repeat(300)}); 10]});
+            if let Some(more) = left_out {
+                reply["documents_more"] = json!(more);
+            }
+            let halt = HaltText::cut_into(&mut reply["halt"], "halt", None, &text);
+            assert!(reply.to_string().len() <= SINCE_MAX_BYTES, "it fits before the halt's words are whole");
+            halt.widen(&mut reply);
+            assert_eq!(reply["halt"]["reason"], json!(text.trim()), "the words are whole");
+            let listed = reply["documents"].as_array().unwrap().len() as i64;
+            assert!((1..10).contains(&listed), "{listed} are left");
+            assert_eq!((listed + reply["documents_more"].as_i64().unwrap_or(0), &reply["cut"]), (10 + left_out.unwrap_or(0), &json!(true)));
+        }
+    }
+
     /// A halt is read whole, over older messages and documents and never over
     /// a decision; the last one stays readable once it is released.
     #[tokio::test]
