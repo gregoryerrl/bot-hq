@@ -62,7 +62,9 @@ let drivers: unknown[];
 let halts: unknown[];
 let runtime: unknown[];
 let words: unknown[];
+/** The Driver's own lines, as the backend picks them, and whether older ones were left out. */
 let messages: unknown[];
+let older: boolean;
 let controllersFail = false;
 let noProject = false;
 let cardless = false;
@@ -127,12 +129,14 @@ const watch = (over: Record<string, unknown>) => ({
 beforeEach(() => {
   handlers.clear();
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
-  controllers =[{ session_id: "s-drv", slugs: ["driver"] }];
+  const last = { ...msg(1, "driver", "text", "watching the queue"), created_at: new Date(Date.now() - 20 * 60_000).toISOString() };
+  controllers = [{ session_id: "s-drv", slugs: ["driver"], last: [last] }];
   drivers = [];
   halts = [];
   runtime = [];
   words = [];
   messages = [];
+  older = false;
   controllersFail = false;
   noProject = false;
   cardless = false;
@@ -156,7 +160,8 @@ beforeEach(() => {
     switch (command) {
       case "list_sessions":
         return [
-          session("s-drv", "alpha driver", "watching the queue"),
+          // The session's last message is the user's own answer: no Driver's line.
+          session("s-drv", "alpha driver", "Tray answer c-1 — Q: Which slice next?"),
           session("s-1", "fix the parser #7", "working"),
           session("s-b", "beta chore", "working"),
           ...created,
@@ -202,8 +207,8 @@ beforeEach(() => {
         };
       case "get_session_user_words":
         return words;
-      case "get_session_messages":
-        return messages;
+      case "get_driver_lines":
+        return { rows: messages, more: older };
       case "native_projects":
         return tasks.length > 0 ? [{ project: "alpha" }] : [];
       case "native_tasks":
@@ -294,7 +299,20 @@ describe("the Driver radio", () => {
     ];
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
-    await waitFor(() => expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent("working now · tuned in · last message 20m ago"));
+    await waitFor(() => expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent("working now · tuned in · last said 20m ago"));
+  });
+
+  it("reads its line again when the Driver halts, and not at its other tool calls", async () => {
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    const before = calls("list_controller_sessions").length;
+    const halt = haltCall(11, "Install is in; watching.", { at: new Date().toISOString() });
+    controllers = [{ session_id: "s-drv", slugs: ["driver"], last: [halt] }];
+    act(() => fire("agent:messages:batch", [msg(10, "driver", "tool_use", '{"name":"Bash"}')]));
+    expect(calls("list_controller_sessions")).toHaveLength(before);
+    act(() => fire("agent:messages:batch", [halt]));
+    expect(await within(station).findByText("2 open cards · Install is in; watching.")).toBeInTheDocument();
+    expect(station).toHaveTextContent("last said just now");
   });
 
   it("stands another project's session under the Driver that instructed it, and says which project", async () => {
@@ -414,6 +432,40 @@ describe("the Driver radio", () => {
     expect(within(chat).queryByText(/Bash/)).toBeNull();
     // rc3 D10: the slug is never shown as a byline.
     expect(within(chat).queryByText("driver")).toBeNull();
+  });
+
+  it("never says that nothing was said when older lines were left out", async () => {
+    older = true;
+    renderRelay();
+    const chat = within(await radio().findByLabelText("Chat with this Driver"));
+    expect(await chat.findByText(/^Earlier lines are in/)).toBeInTheDocument();
+    expect(chat.queryByText(/^Nothing said/)).toBeNull();
+    // The user's words from before the Driver's window stand above it, and
+    // where that starts is said there.
+    words = [{ message_id: 5, created_at: "2026-12-21T07:47:00Z", text: "Yes, delete it." }];
+    messages = [msg(900, "driver", "text", "Installed.")];
+    act(() => fire("session:resync", {}));
+    const gap = await chat.findByText(/^The Driver's lines before this are in/);
+    expect(chat.queryByText(/^Earlier lines are in/)).toBeNull();
+    const text = gap.parentElement!.textContent!;
+    const at = ["Yes, delete it.", "lines before this", "Installed."].map((t) => text.indexOf(t));
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+    expect(at[0]).toBeGreaterThan(-1);
+    // With everything read and nothing in it, it says so.
+    [words, messages, older] = [[], [], false];
+    act(() => fire("session:resync", {}));
+    expect(await chat.findByText("Nothing said between you and this Driver yet.")).toBeInTheDocument();
+  });
+
+  it("lets go of a halt when its refusal comes", async () => {
+    const halt = haltCall(9, "Waiting for a peer.", { at: "2026-12-21T10:00:00Z" });
+    messages = [halt];
+    renderRelay();
+    expect(await radio().findByText("Waiting for a peer.")).toBeInTheDocument();
+    const refusal = msg(10, "driver", "tool_result", '{"content":"refused","is_error":true,"tool_use_id":"t9"}');
+    messages = [halt, refusal];
+    act(() => fire("agent:messages:batch", [refusal]));
+    await waitFor(() => expect(radio().queryByText("Waiting for a peer.")).toBeNull());
   });
 
   it("sends one message with broadcast_message and never answers a card with it", async () => {
@@ -595,7 +647,7 @@ describe("the Driver radio", () => {
       haltCall(10, "Not this one yet.", { at: "2026-12-21T09:59:00Z" }),
       haltCall(11, "Two ways: **A** or B. Which?", { at: "2026-12-21T10:00:00Z" }),
     ];
-    act(() => fire("agent:messages:batch", [{ session_id: "s-drv" }]));
+    act(() => fire("agent:messages:batch", messages.slice(1)));
     expect(await radio().findByText(/· and 1 earlier halt$/)).toHaveTextContent(/halted — your move ·/);
     expect(said()).toEqual(["Reading the plan.", "Two ways: A or B. Which?"]);
     // The user answers: the halt ends, and what was answered stays readable.
@@ -617,8 +669,12 @@ describe("the Driver radio", () => {
     await radio().findByLabelText("Chat with this Driver");
     await waitFor(() => expect(calls("get_session_user_words").length).toBeGreaterThan(0));
     messages = [msg(11, "driver", "text", "CI is green.")];
-    act(() => fire("agent:messages:batch", [{ session_id: "s-other" }]));
-    act(() => fire("agent:messages:batch", [{ session_id: "s-drv" }]));
+    const reads = calls("get_driver_lines").length;
+    // Neither another session's line nor this one's tool traffic changes it.
+    act(() => fire("agent:messages:batch", [{ ...msg(9, "hands", "text", "theirs"), session_id: "s-other" }]));
+    act(() => fire("agent:messages:batch", [msg(10, "driver", "tool_use", '{"name":"Bash"}')]));
+    expect(calls("get_driver_lines")).toHaveLength(reads);
+    act(() => fire("agent:messages:batch", messages));
     expect(await radio().findByText("CI is green.")).toBeInTheDocument();
   });
 

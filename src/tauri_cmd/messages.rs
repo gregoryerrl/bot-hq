@@ -4,7 +4,7 @@
 //! `broadcast_message` is the inverse — the user→agent send path.
 
 use crate::core::AppState as CoreAppState;
-use crate::storage::Storage;
+use crate::storage::{OwnLinesPage, Storage, HALT_CALLS_LOOKED_THROUGH};
 use crate::tauri_cmd::error::AppError;
 use crate::tauri_events::types::AgentMessage;
 use std::sync::Arc;
@@ -60,6 +60,38 @@ pub async fn get_session_user_words(
                 .collect()
         })
         .map_err(|e| AppError::DbError(e.to_string()))
+}
+
+/// What a Driver itself said in its session, oldest first.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type, PartialEq)]
+pub struct DriverLinesView {
+    /// Its text rows, and each halt's call with its result.
+    pub rows: Vec<AgentMessage>,
+    /// Older lines were left out: nothing of it before the first row was read.
+    pub more: bool,
+}
+
+/// The newest `limit` (at most 1,000) own lines of the participants that hold
+/// application control in an open session, their halts among them, however
+/// many tool rows stand between ([`Storage::own_lines`]); none for a session
+/// without one. The window's alone: `app_control` has no action for it and the
+/// plugin catalog does not list it. Read only.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_driver_lines(
+    storage: tauri::State<'_, Arc<Storage>>,
+    session_id: String,
+    limit: i64,
+) -> Result<DriverLinesView, AppError> {
+    driver_lines(&storage, &session_id, limit).await.map_err(|e| AppError::DbError(e.to_string()))
+}
+
+async fn driver_lines(storage: &Storage, session_id: &str, limit: i64) -> anyhow::Result<DriverLinesView> {
+    let ids: Vec<i64> = storage.controller_participants_of(session_id).await?.into_iter().map(|(id, _)| id).collect();
+    let limit = limit.clamp(1, 1000);
+    let page = OwnLinesPage { texts: limit, halts: limit, calls: HALT_CALLS_LOOKED_THROUGH };
+    let lines = storage.own_lines(&ids, page).await?;
+    Ok(DriverLinesView { rows: lines.rows.into_iter().map(AgentMessage::from).collect(), more: lines.more })
 }
 
 /// The command's dispatch, as a plain function so a test can reach it: which

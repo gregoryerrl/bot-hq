@@ -1,22 +1,22 @@
-import { useCallback, useLayoutEffect, useRef } from "react";
+import { Fragment, useCallback, useLayoutEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { useResized } from "../hooks/useResized";
-import type { AgentMessage, UserWordsView } from "../lib/bindings";
+import type { AgentMessage, DriverLinesView, UserWordsView } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { haltAuthor } from "../lib/heldBy";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { MessageBox } from "./MessageBox";
 import { RelayMarkdown } from "./RelayMarkdown";
 import { relaySessionPath } from "./shellSetting";
-import { chatRows, withHalt, type Station } from "./stations";
+import { chatRows, saysSomething, withHalt, type Station } from "./stations";
 import { readState, useBatchRefresh } from "./useRelayData";
 import { When } from "./When";
 
-/** How much of a Driver's record the chat reads: the newest user words and
- *  the newest channel rows (the Driver's prose is picked from those). */
+/** How much of a Driver's record the chat reads: the newest user words and the
+ *  newest lines of the Driver itself, however many tool rows stand between. */
 export const CHAT_WORDS = 100;
-export const CHAT_MESSAGES = 200;
+export const CHAT_LINES = 200;
 
 /** How near its end the chat counts as at its end (the classic ChatPane's). */
 const AT_END_PX = 80;
@@ -32,23 +32,21 @@ export function RadioChat({ station }: { station: Station }) {
   const sessionId = station.sessionId;
   const { labels } = useParticipantLabels(sessionId);
   const words = useTauriQuery<UserWordsView[]>("get_session_user_words", { sessionId, limit: CHAT_WORDS });
-  const messages = useTauriQuery<AgentMessage[]>("get_session_messages", {
-    sessionId,
-    sinceId: null,
-    beforeId: null,
-    limit: CHAT_MESSAGES,
-  });
+  const lines = useTauriQuery<DriverLinesView>("get_driver_lines", { sessionId, limit: CHAT_LINES });
   const { refetch: rereadWords } = words;
-  const { refetch: rereadMessages } = messages;
-  const refetch = useCallback(() => Promise.all([rereadWords(), rereadMessages()]), [rereadWords, rereadMessages]);
-  const mine = useCallback((batch: AgentMessage[]) => batch.some((m) => m.session_id === sessionId), [sessionId]);
+  const { refetch: rereadLines } = lines;
+  const refetch = useCallback(() => Promise.all([rereadWords(), rereadLines()]), [rereadWords, rereadLines]);
+  const mine = useCallback(
+    (batch: AgentMessage[]) => batch.some((m) => m.session_id === sessionId && saysSomething(m)),
+    [sessionId],
+  );
   useBatchRefresh(refetch, mine);
 
   const reads = readState([
     ["the user's words", words],
-    ["the session's messages", messages],
+    ["the Driver's lines", lines],
   ]);
-  const chat = reads.state === "ready" ? chatRows(words.data ?? [], CHAT_WORDS, messages.data ?? [], CHAT_MESSAGES, station.slugs) : null;
+  const chat = words.data && lines.data && reads.state === "ready" ? chatRows(words.data, CHAT_WORDS, lines.data, station.slugs) : null;
   // The halt that stands is one of the rows; a ring that stopped by itself said
   // nothing. One that is released keeps its words, from the Driver's own call.
   const halt = station.halt && !station.halt.at_rest ? station.halt : null;
@@ -95,16 +93,23 @@ export function RadioChat({ station }: { station: Station }) {
             No answer from {reads.what.join(", ")}: the chat is not shown. <Link to={sessionPath}>Open the session</Link>
           </p>
         )}
-        {chat && rows.length === 0 && <p className="rl-empty">Nothing said between you and this Driver yet.</p>}
+        {chat && !chat.cut && rows.length === 0 && <p className="rl-empty">Nothing said between you and this Driver yet.</p>}
         {rows.map((r) => (
-          <div key={r.id} className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
-            <small>
-              <b>{r.slug === null ? "You" : r.halt ? by(r.slug) : authorLabel(r.slug, labels)}</b>
-              {r.halt && ` ${r === standing ? station.haltWords : "halted"}`} · <When at={r.at} age />
-              {!!r.halt?.earlier && ` · and ${r.halt.earlier} earlier halt${r.halt.earlier === 1 ? "" : "s"}`}
-            </small>
-            <RelayMarkdown text={r.text} className="rl-bubble" />
-          </div>
+          <Fragment key={r.id}>
+            {r === chat?.gap && (
+              <p className="rl-earlier">
+                The Driver's lines before this are in <Link to={sessionPath}>the whole session</Link>.
+              </p>
+            )}
+            <div className={cn("rl-msg", r.slug === null ? "rl-mine" : "rl-theirs")}>
+              <small>
+                <b>{r.slug === null ? "You" : r.halt ? by(r.slug) : authorLabel(r.slug, labels)}</b>
+                {r.halt && ` ${r === standing ? station.haltWords : "halted"}`} · <When at={r.at} age />
+                {!!r.halt?.earlier && ` · and ${r.halt.earlier} earlier halt${r.halt.earlier === 1 ? "" : "s"}`}
+              </small>
+              <RelayMarkdown text={r.text} className="rl-bubble" />
+            </div>
+          </Fragment>
         ))}
       </div>
       <MessageBox

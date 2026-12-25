@@ -500,6 +500,21 @@ async getSessionUserWords(sessionId: string, limit: number) : Promise<Result<Use
 }
 },
 /**
+ * The newest `limit` (at most 1,000) own lines of the participants that hold
+ * application control in an open session, their halts among them, however
+ * many tool rows stand between ([`Storage::own_lines`]); none for a session
+ * without one. The window's alone: `app_control` has no action for it and the
+ * plugin catalog does not list it. Read only.
+ */
+async getDriverLines(sessionId: string, limit: number) : Promise<Result<DriverLinesView, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_driver_lines", { sessionId, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * The FOR YOU documents of open sessions, last written first, `limit` a page
  * (20 without one, at most 200) — the read behind `app_control action_items`;
  * `done` narrows it to the done or the open ones. Read only.
@@ -2767,7 +2782,13 @@ withheld: number }
  * Relay shows it — and the slugs of its participants whose invite-time
  * snapshot grants `control_bot_hq`.
  */
-export type ControllerSessionView = { session_id: string; slugs: string[] }
+export type ControllerSessionView = { session_id: string; slugs: string[]; 
+/**
+ * The last line of their own: their newest text, at most
+ * [`LAST_LINE_CHARS`] of it, and the halts declared since (each call with
+ * its result), as the channel has them. Empty when they said nothing.
+ */
+last: AgentMessage[] }
 /**
  * A session that was found beside a run's own.
  */
@@ -2808,6 +2829,18 @@ at_ms: number }
  * window.
  */
 export type DiagMarkKind = "user_turn_started" | "user_turn_done" | "assistant_turn_started" | "assistant_turn_done" | "local_speech_started" | "stop_pressed"
+/**
+ * What a Driver itself said in its session, oldest first.
+ */
+export type DriverLinesView = { 
+/**
+ * Its text rows, and each halt's call with its result.
+ */
+rows: AgentMessage[]; 
+/**
+ * Older lines were left out: nothing of it before the first row was read.
+ */
+more: boolean }
 /**
  * A read recorded on an earlier, identical gate ([`Storage::earlier_read`]).
  * It is that gate's read: the card that names it stays `unrecorded`.

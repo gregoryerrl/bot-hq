@@ -52,6 +52,8 @@ pub use gate_results::UnreadGateResult;
 mod gc;
 mod messages;
 mod models;
+mod own_lines;
+pub use own_lines::{OwnLines, OwnLinesPage, HALT_CALLS_LOOKED_THROUGH};
 mod participants;
 mod participant_changes;
 mod participant_mutations;

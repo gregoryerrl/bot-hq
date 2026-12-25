@@ -72,7 +72,7 @@ beforeEach(() => {
       case "get_session_project_info":
         return { project: "alpha", provenance: "explicit" };
       case "list_controller_sessions":
-        return [{ session_id: "s-drv", slugs: ["driver"] }];
+        return [{ session_id: "s-drv", slugs: ["driver"], last: [] }];
       case "list_projects":
         return [{ name: "alpha", display_name: "alpha", working_repo_path: "/repo/alpha" }];
       case "list_roles":

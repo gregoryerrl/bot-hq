@@ -5,6 +5,7 @@ use crate::core::AppState as CoreAppState;
 use crate::signaling::SignalingBridge;
 use crate::storage::{Session, SessionWithPreview, Storage};
 use crate::tauri_cmd::error::AppError;
+use crate::tauri_events::types::AgentMessage;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::path::Path;
@@ -107,19 +108,41 @@ pub async fn get_session_project_info(
 pub struct ControllerSessionView {
     pub session_id: String,
     pub slugs: Vec<String>,
+    /// The last line of their own: their newest text, at most
+    /// [`LAST_LINE_CHARS`] of it, and the halts declared since (each call with
+    /// its result), as the channel has them. Empty when they said nothing.
+    pub last: Vec<AgentMessage>,
 }
 
+/// How much of a Driver's last text its station is given: it shows two lines.
+const LAST_LINE_CHARS: usize = 1_000;
+
 /// Group `(session, slug)` rows, already ordered by session, into one view
-/// per session.
+/// per session, its last line still to be read.
 fn group_controllers(rows: Vec<(String, String)>) -> Vec<ControllerSessionView> {
     let mut out: Vec<ControllerSessionView> = Vec::new();
     for (session_id, slug) in rows {
         match out.last_mut() {
             Some(last) if last.session_id == session_id => last.slugs.push(slug),
-            _ => out.push(ControllerSessionView { session_id, slugs: vec![slug] }),
+            _ => out.push(ControllerSessionView { session_id, slugs: vec![slug], last: Vec::new() }),
         }
     }
     out
+}
+
+async fn controller_sessions(storage: &Storage) -> anyhow::Result<Vec<ControllerSessionView>> {
+    let mut views = group_controllers(storage.controller_participants_open().await?);
+    for view in &mut views {
+        let of = storage.controller_participants_of(&view.session_id).await?;
+        let ids: Vec<i64> = of.into_iter().map(|(id, _)| id).collect();
+        view.last = storage.last_own_line(&ids).await?.into_iter().map(AgentMessage::from).collect();
+        for m in view.last.iter_mut().filter(|m| m.kind == "text") {
+            if let Some((at, _)) = m.content.char_indices().nth(LAST_LINE_CHARS) {
+                m.content.truncate(at);
+            }
+        }
+    }
+    Ok(views)
 }
 
 /// The open sessions whose roster holds the application-control grant (the
@@ -131,11 +154,7 @@ fn group_controllers(rows: Vec<(String, String)>) -> Vec<ControllerSessionView> 
 pub async fn list_controller_sessions(
     storage: tauri::State<'_, Arc<Storage>>,
 ) -> Result<Vec<ControllerSessionView>, AppError> {
-    storage
-        .controller_participants_open()
-        .await
-        .map(group_controllers)
-        .map_err(|e| AppError::DbError(e.to_string()))
+    controller_sessions(&storage).await.map_err(|e| AppError::DbError(e.to_string()))
 }
 
 /// One open session and the open Driver session that last instructed it.
@@ -1565,10 +1584,31 @@ mod tests {
     fn controller_rows_group_by_session() {
         let rows = vec![("a".to_string(), "driver".to_string()), ("a".to_string(), "second".to_string()), ("b".to_string(), "hands".to_string())];
         assert_eq!(group_controllers(rows), vec![
-            ControllerSessionView { session_id: "a".into(), slugs: vec!["driver".into(), "second".into()] },
-            ControllerSessionView { session_id: "b".into(), slugs: vec!["hands".into()] },
+            ControllerSessionView { session_id: "a".into(), slugs: vec!["driver".into(), "second".into()], last: vec![] },
+            ControllerSessionView { session_id: "b".into(), slugs: vec!["hands".into()], last: vec![] },
         ]);
         assert!(group_controllers(Vec::new()).is_empty());
+    }
+
+    /// A station's line is the Driver's own: the user's answer that came after
+    /// it, and another participant's text, are not it (the seventh look's F3).
+    #[tokio::test]
+    async fn a_drivers_last_line_is_its_own_and_is_cut() {
+        let (s, _) = setup().await;
+        s.create_session("d", "a Driver", None).await.unwrap();
+        s.ensure_session_roster("d", 2).await.unwrap();
+        sqlx::query("UPDATE session_participants SET capabilities = '[\"read_channel\",\"control_bot_hq\"]' WHERE slug = 'hands'")
+            .execute(s.pool()).await.unwrap();
+        assert_eq!(controller_sessions(&s).await.unwrap()[0].last, vec![], "it said nothing yet");
+        let post = |origin: &'static str, slug: Option<&'static str>, text: String| {
+            let s = s.clone();
+            async move { s.post_to_channel("d", origin, slug, "text", text, None).await.unwrap() }
+        };
+        post("participant", Some("hands"), "é".repeat(1_200)).await;
+        post("participant", Some("eyes"), "Read and clear.".into()).await;
+        post("user", None, "Tray answer: yes".into()).await;
+        let last = controller_sessions(&s).await.unwrap().remove(0).last;
+        assert_eq!(last.iter().map(|m| (m.author.as_str(), m.content.chars().count())).collect::<Vec<_>>(), [("hands", LAST_LINE_CHARS)]);
     }
 
     async fn setup() -> (Arc<Storage>, Arc<SignalingBridge>) {

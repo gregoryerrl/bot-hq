@@ -203,10 +203,10 @@ export function Radio() {
                   {s.project === null && "no project · "}
                   {s.saidAt ? (
                     <>
-                      last message <When at={s.saidAt} age />
+                      last said <When at={s.saidAt} age />
                     </>
                   ) : (
-                    "no message yet"
+                    "nothing said yet"
                   )}
                 </small>
               </span>

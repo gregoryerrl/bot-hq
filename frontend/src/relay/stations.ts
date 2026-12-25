@@ -3,8 +3,9 @@
  * an open session that holds application control (`list_controller_sessions`),
  * named by its project (`get_session_project_info`). What a station says is
  * the session's record: its Pause, its halt as declared (a provider limit's
- * included, with its wake time), or its latest line. Its counts are its open
- * cards and documents, and the Desk's moves over what stands under it
+ * included, with its wake time), or the Driver's own last words, which come with
+ * the list and are nobody else's in the session. Its counts are its open cards
+ * and documents, and the Desk's moves over what stands under it
  * ({@link stationItems}).
  */
 import { wakesLabel, type NeedsYou } from "../lib/attention";
@@ -12,6 +13,7 @@ import type {
   ActionItemView,
   AgentMessage,
   ControllerSessionView,
+  DriverLinesView,
   OpenSessionHalt,
   SessionInfo,
   UserWordsView,
@@ -37,10 +39,9 @@ export interface Station {
   /** The participants that hold application control in it. */
   slugs: string[];
   state: StationState;
-  /** One line: the Pause, the halt as declared, or the latest line. */
+  /** One line: the Pause, the halt as declared, or the Driver's last words. */
   line: string;
-  /** When it last said something: its latest message, or the halt its Driver
-   *  declared after it, while that stands (a released one is no session read). */
+  /** When the Driver last said something itself: a text, or a halt's reason. */
   saidAt: string | null;
   /** The halt the backend records for it, if any. */
   halt: OpenSessionHalt | null;
@@ -57,17 +58,17 @@ export const wakesLater = (h: Pick<OpenSessionHalt, "wake_at">, now: number) =>
   !!h.wake_at && parseUtcMs(h.wake_at) > now;
 
 /** What a station says: its open cards first, then a Pause, then its halt (as
- *  declared, with its wake time while it is ahead), then its latest line. A
- *  Driver whose ring stopped by itself says since when it is at rest and what
- *  was last said, never the ring's own words for stopping. */
+ *  declared, with its wake time while it is ahead), then the Driver's own last
+ *  words (`last`). A Driver whose ring stopped by itself says since when it is
+ *  at rest and what it said last, never the ring's own words for stopping. */
 export function stationLine(
   halt: OpenSessionHalt | null,
   paused: boolean,
-  lastMessage: string | null,
+  last: string | null,
   now: number,
   openCards = 0,
 ): { state: StationState; line: string } {
-  const said = lastMessage ? plainLine(lastMessage) : "";
+  const said = last ? plainLine(last) : "";
   const line = (...parts: (string | null)[]) => withCards(openCards, ...parts);
   const waking = !!halt && wakesLater(halt, now);
   const halted = !halt
@@ -85,10 +86,6 @@ export function stationLine(
 /** A station's line: its open cards first, then what else it says. */
 const withCards = (open: number, ...parts: (string | null)[]) =>
   [open > 0 ? `${open} open card${open === 1 ? "" : "s"}` : null, ...parts].filter(Boolean).join(" · ");
-
-/** The later of two times, either of which may be missing. */
-const lastSaid = (message: string | null, halted: string | null): string | null =>
-  message && halted ? (parseUtcMs(halted) > parseUtcMs(message) ? halted : message) : (message ?? halted);
 
 /** The open Driver session that last instructed each open session, by session id
  *  (`list_session_drivers`), and each planner task, by {@link taskKey}
@@ -183,7 +180,7 @@ export function countsOf(yours: StationYours, items: WorkItem[]): Counts {
  *  then those still being read), then by title. */
 export function stations(input: {
   controllers: ControllerSessionView[];
-  sessions: Pick<SessionInfo, "id" | "title" | "last_message" | "last_message_at">[];
+  sessions: Pick<SessionInfo, "id" | "title">[];
   projectOf: Record<string, string | null | undefined>;
   halts: OpenSessionHalt[];
   /** What waits, per session (`needsYouBySession`). */
@@ -210,14 +207,15 @@ export function stations(input: {
       const project = projectOf[c.session_id];
       const items = stationItems({ sessionId: c.session_id, project }, input.items, driverOf);
       const yours = stationYours({ sessionId: c.session_id, needs: needs[c.session_id], cards, docs, items });
+      const said = ownRows(c.last, c.slugs).pop();
       return [
         {
           sessionId: c.session_id,
           title: s.title,
           project,
           slugs: c.slugs,
-          ...stationLine(halt, paused(c.session_id), s.last_message, now, yours.cards.length),
-          saidAt: lastSaid(s.last_message_at, halt && c.slugs.includes(halt.declared_by) ? halt.declared_at : null),
+          ...stationLine(halt, paused(c.session_id), said?.text ?? null, now, yours.cards.length),
+          saidAt: said?.at ?? null,
           halt,
           haltWords: haltWords(needs[c.session_id], true, now),
           items,
@@ -336,43 +334,58 @@ function haltReason(input: unknown): string {
   return typeof reason === "string" ? reason.trim() : "";
 }
 
-/**
- * The radio's chat: the user's words FROM the backend's record of them (a
- * `user`-origin channel row is not always the user — host notices, plugin
- * sends and a gate's output post as `user` too, and a gate answer's row can
- * carry the command's output under the words), the Driver participants'
- * prose rows but for a pass, which says nothing, and the reasons of their
- * halts, the last of a run that has nothing between them. Everything else is
- * the whole session's, one link away.
- *
- * Both reads are newest-first windows; where one was cut, rows older than
- * its oldest are dropped from the other too, so a gap in one is never shown
- * as silence. `cut` says older rows exist.
- */
-export function chatRows(
-  words: UserWordsView[],
-  wordsLimit: number,
-  messages: AgentMessage[],
-  messagesLimit: number,
-  slugs: string[],
-): { rows: ChatRow[]; cut: boolean } {
-  const wordsCut = words.length >= wordsLimit;
-  const messagesCut = messages.length >= messagesLimit;
-  const minId = (ids: number[]) => (ids.length ? Math.min(...ids) : -Infinity);
-  const from = Math.max(
-    wordsCut ? minId(words.map((w) => w.message_id)) : -Infinity,
-    messagesCut ? minId(messages.map((m) => m.id)) : -Infinity,
-  );
-  const rows: ChatRow[] = [
-    ...words.map((w) => ({ id: w.message_id, at: w.created_at, slug: null, text: w.text })),
+/** What the Driver participants said, in the order they said it: their prose
+ *  rows but for a pass, which says nothing, and the reasons of their halts. */
+function ownRows(messages: AgentMessage[], slugs: string[]): ChatRow[] {
+  return [
     ...messages
       .filter((m) => m.kind === "text" && slugs.includes(m.author) && !isPassNotice(m))
       .map((m) => ({ id: m.id, at: m.created_at, slug: m.author, text: m.content })),
     ...haltRows(messages, slugs),
-  ]
-    .filter((r) => r.id >= from)
-    .sort((a, b) => a.id - b.id);
-  return { rows: foldHalts(rows), cut: wordsCut || messagesCut };
+  ].sort((a, b) => a.id - b.id);
+}
+
+/** Can a new row change what {@link ownRows} gives, or the user's own words? A
+ *  text can, a halt's call, and a failed result, which may be that halt's
+ *  refusal; the rest of the tool traffic, most of the rows, cannot. */
+export const saysSomething = (m: Pick<AgentMessage, "kind" | "content">): boolean =>
+  m.kind === "text" ||
+  (m.kind === "tool_use" && [...HALT_TOOLS].some((tool) => m.content.includes(`__${tool}"`))) ||
+  (m.kind === "tool_result" && m.content.includes('"is_error":true'));
+
+/**
+ * The radio's chat: the user's words FROM the backend's record of them (a
+ * `user`-origin channel row is not always the user — host notices, plugin
+ * sends and a gate's output post as `user` too, and a gate answer's row can
+ * carry the command's output under the words), and the Driver's own
+ * ({@link ownRows}), of a run of halts with nothing between them the last.
+ * Everything else is the whole session's, one link away.
+ *
+ * Both reads are newest-first windows. The user's words are never left out for
+ * the Driver's window: where that starts later, `gap` is the Driver's first row
+ * in it, before which older ones are missing. Where the words were cut, the
+ * Driver's rows older than the oldest of them go too. `cut` says that older
+ * rows exist before the first one here.
+ */
+export function chatRows(
+  words: UserWordsView[],
+  wordsLimit: number,
+  lines: DriverLinesView,
+  slugs: string[],
+): { rows: ChatRow[]; cut: boolean; gap: ChatRow | null } {
+  const wordsCut = words.length >= wordsLimit;
+  const from = wordsCut ? Math.min(...words.map((w) => w.message_id)) : -Infinity;
+  const own = ownRows(lines.rows, slugs);
+  const rows = foldHalts(
+    [
+      ...words.map((w) => ({ id: w.message_id, at: w.created_at, slug: null, text: w.text })),
+      ...own.filter((r) => r.id >= from),
+    ].sort((a, b) => a.id - b.id),
+  );
+  const first = rows.findIndex((r) => r.slug !== null);
+  const missing = lines.more && !own.some((r) => r.id < from);
+  const gap = missing && first > 0 ? rows[first] : null;
+  return { rows, cut: wordsCut || (missing && !gap), gap };
 }
 
 /** Of halts with nothing said between them, the last, with their number. */

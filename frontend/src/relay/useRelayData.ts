@@ -33,7 +33,7 @@ import { queueOrder, type Card } from "./cards";
 import { criticalRows, unreadDrivers, type Critical } from "./critical";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
 import { pauseWords } from "./pauseWords";
-import { taskKey, type DriverOf } from "./stations";
+import { saysSomething, taskKey, type DriverOf } from "./stations";
 
 /** Whether the reads a count rests on have answered. */
 export type ReadState = { state: "loading" } | { state: "failed"; what: string[] } | { state: "ready" };
@@ -323,6 +323,8 @@ export const taskMembers = (boards: Board[]): Member[] =>
 /** How many of them wait on the user. */
 export const askingIn = (tasks: Member[]): number => tasks.filter((t) => t.move === "yours").length;
 
+const someoneSpoke = (batch: AgentMessage[]) => batch.some(saysSomething);
+
 /** The Desk: every open non-Driver session and every running or held task,
  *  folded into work items. */
 export function useDesk(): Desk {
@@ -338,6 +340,8 @@ export function useDesk(): Desk {
   const { refetch: readSessions } = sessionRead;
   const { refetch: readDrivers } = directionRead;
   useBatchRefresh(useCallback(() => Promise.all([readSessions(), readDrivers()]), [readSessions, readDrivers]));
+  // The Drivers' own last lines come with their list.
+  useBatchRefresh(controllerRead.refetch, someoneSpoke);
 
   // Cheap to derive on each render: a few dozen rows at most.
   const sessions = (sessionRead.data ?? []).filter((s) => !s.archived && !s.closed_at);

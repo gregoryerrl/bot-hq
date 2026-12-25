@@ -136,7 +136,7 @@ beforeEach(() => {
         doneIds = a["done"] ? [...doneIds, a["id"] as number] : doneIds.filter((id) => id !== a["id"]);
         return null;
       case "list_controller_sessions":
-        return [{ session_id: "s-drv", slugs: ["driver"] }];
+        return [{ session_id: "s-drv", slugs: ["driver"], last: [] }];
       case "get_session_project_info":
         if (a["sessionId"] === "s-new") return new Promise(() => {});
         return { project: "alpha", provenance: "explicit" };

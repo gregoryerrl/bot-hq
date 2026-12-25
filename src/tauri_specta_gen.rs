@@ -73,6 +73,8 @@ pub fn builder() -> Builder<tauri::Wry> {
         messages::broadcast_message,
         // Relay slice 1: the user's own words of a session.
         messages::get_session_user_words,
+        // Relay: what a Driver itself said, however long it has worked since.
+        messages::get_driver_lines,
         // Relay slice 3: Day and Records — the FOR YOU documents, the user's
         // last words and the control-events journal, read only but for the
         // user's own Done on a FOR YOU document.

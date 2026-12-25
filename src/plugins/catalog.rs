@@ -212,6 +212,14 @@ mod tests {
         }
     }
 
+    /// The window's own reads of what a Driver said: no plugin can be granted them.
+    #[test]
+    fn a_drivers_own_lines_are_not_listed() {
+        for name in ["get_driver_lines", "list_controller_sessions"] {
+            assert!(!CATALOG.iter().any(|e| e.name == name), "{name}");
+        }
+    }
+
     #[test]
     fn catalog_names_are_unique() {
         let mut names: Vec<_> = CATALOG.iter().map(|e| e.name).collect();

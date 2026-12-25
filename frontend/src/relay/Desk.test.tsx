@@ -64,7 +64,7 @@ const halt = (session_id: string, declared_by = "hands") => ({
 beforeEach(() => {
   useDeskFilter.getState().keep({ kind: "all" });
   handlers.clear();
-  controllers = [{ session_id: "s-drv", slugs: ["driver"] }];
+  controllers = [{ session_id: "s-drv", slugs: ["driver"], last: [] }];
   trayFails = false;
   controllersFail = false;
   lastLine = "working on it";
