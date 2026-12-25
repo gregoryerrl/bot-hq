@@ -605,8 +605,9 @@ impl Storage {
     }
 
     /// [`Self::mark_auto_gate_reviewed`] naming the reviewer whose read it was
-    /// (0117, feedback #143) — the production path; the unnamed form is kept
-    /// for the fixtures that only exercise the authority.
+    /// (0117, feedback #143). Both are for fixtures that only exercise the
+    /// authority: the settlement records a read with the time it ended, through
+    /// [`Self::mark_auto_gate_read`].
     pub async fn mark_auto_gate_reviewed_by(&self, choice_id: &str, body_row_id: i64, reviewer: Option<&str>) -> Result<bool> {
         self.mark_auto_gate_read(choice_id, body_row_id, reviewer, &now_utc()).await
     }

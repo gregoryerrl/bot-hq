@@ -274,7 +274,7 @@ async fn the_compaction_gate_hook_reads_the_live_mirror_and_clears_after_deliver
 
 /// Both built connectors traverse the authenticated HTTP route. The native
 /// command is blocked while review is owed; only the host runs the local
-/// publisher after settlement. No remote service or model inference is used.
+/// publisher, once the reviewer's read is recorded. No remote service or model inference is used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn both_native_hooks_queue_auto_publications_and_the_host_runs_them_once() {
     use bot_hq::{paths::Paths, policy::ViolationsLog, signaling::{SignalingBridge, start_signaling_server}, storage::Storage};
@@ -341,7 +341,9 @@ async fn both_native_hooks_queue_auto_publications_and_the_host_runs_them_once()
         assert_eq!(std::fs::read_to_string(&marker).unwrap_or_default(), expected);
         let shown = storage.get_tray_entry(&row.choice_id).await.unwrap().unwrap().body_row_id.unwrap();
         assert!(shown > row.body_row_id.unwrap(), "shown again");
-        // The read of that text, as the settlement records it on the gate.
+        // The read of that text: it is delivered, and the gate records the read
+        // that a settlement would.
+        storage.commit_delivery(reviewer, &[(shown, None)]).await.unwrap();
         assert!(storage.mark_auto_gate_reviewed_by(&row.choice_id, shown, Some("eyes")).await.unwrap());
         assert_eq!(bridge.run_reviewed_auto_publications().await, 1);
         assert_eq!(bridge.run_reviewed_auto_publications().await, 0);
