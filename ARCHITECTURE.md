@@ -884,7 +884,8 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   started itself, bot-hq's own stop) in `<participant>.cut` beside the count
   above, and the next dealt page opens with one sentence, before the digest.
   A halt that bot-hq declares under a participant's name (`HaltAcked` with
-  `own: false`) notes nothing: it follows a turn that ended by itself.
+  `own: false`) notes nothing, because it follows a turn that has ended. A
+  generation still in flight then is interrupted without a word about it.
   The note goes once the page has landed, and with a new conversation. A stop
   of bot-hq is noted at the next boot, only for the turn holder the ring left
   in the record of a session last seen working.

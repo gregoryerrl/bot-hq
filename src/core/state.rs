@@ -3455,7 +3455,8 @@ impl AppState {
     /// `own`: the participant declared the halt itself. Its next page then says
     /// that this ended its turn, when it was still in one. A halt that bot-hq
     /// declares under its name (a provider limit, errored turns, a repeat)
-    /// follows a turn that ended by itself, so the page says nothing of it.
+    /// follows a turn that has ended, so the page says nothing of it. When a
+    /// generation is still in flight then, it is cut without a word.
     pub async fn halt_declared(&self, session_id: &str, agent_slug: &str,
         incarnation: Option<Arc<crate::agents::incarnation::Incarnation>>, own: bool, temporary: bool) {
         let _lease = match incarnation.as_ref() {
