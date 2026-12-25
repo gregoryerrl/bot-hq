@@ -45,6 +45,16 @@ pub struct NamedFile {
     pub name: String,
     /// "12.0 KB", or that it was not read.
     pub size: String,
+    #[serde(skip)]
+    exact: Option<Extent>,
+}
+
+/// How much is in a file or a folder, exactly. Rounded, "12.0 MB" stays as it
+/// is when one more file comes into a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Extent {
+    bytes: u64,
+    entries: u64,
 }
 
 /// The first names of a list in one line, and how many more there are.
@@ -276,22 +286,23 @@ fn is_build_output(path: &Path) -> bool {
     }
 }
 
-/// The size of a file, or of all in a folder; a link counts as itself. `None`
+/// How much a file holds, or all in a folder; a link counts as itself. `None`
 /// past `until`, or when something in it cannot be read.
-fn size_of(path: &Path, until: Instant) -> Option<u64> {
-    let mut total = 0u64;
+fn extent_of(path: &Path, until: Instant) -> Option<Extent> {
+    let mut total = Extent { bytes: 0, entries: 0 };
     let mut open = vec![path.to_path_buf()];
     while let Some(next) = open.pop() {
         if Instant::now() >= until {
             return None;
         }
         let meta = std::fs::symlink_metadata(&next).ok()?;
+        total.entries += 1;
         if meta.is_dir() {
             for entry in std::fs::read_dir(&next).ok()? {
                 open.push(entry.ok()?.path());
             }
         } else {
-            total = total.saturating_add(meta.len());
+            total.bytes = total.bytes.saturating_add(meta.len());
         }
     }
     Some(total)
@@ -339,7 +350,8 @@ fn named(worktree: &Path, paths: &[PathBuf], until: Instant) -> Vec<NamedFile> {
         .map(|path| {
             let at = worktree.join(path);
             let folder = std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir());
-            NamedFile { name: shown_name(path, folder), size: size_text(size_of(&at, until)) }
+            let exact = extent_of(&at, until);
+            NamedFile { name: shown_name(path, folder), size: size_text(exact.map(|e| e.bytes)), exact }
         })
         .collect()
 }
@@ -350,7 +362,10 @@ fn digest_of(found: &Ignored, files: &[NamedFile]) -> String {
     for (path, said) in found.files.iter().zip(files) {
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update([0]);
-        hash.update(&said.size);
+        match said.exact {
+            Some(Extent { bytes, entries }) => hash.update(format!("{bytes} in {entries}")),
+            None => hash.update("not read"),
+        }
         hash.update([0]);
     }
     for path in &found.build {
@@ -716,11 +731,14 @@ mod tests {
             f.build_output();
             f.put("REPORT.md", "what I found");
             f.put("web/run.log", "l");
+            f.put("notes/a", &"n".repeat(20_480));
             f
         };
         for (case, path, text) in [
             ("another file", "late.log", "written after the dialog"),
             ("a file that grew", "REPORT.md", "what I found, and more"),
+            ("one more file in a folder, its size shown as before", "notes/b", "x"),
+            ("an empty one", "notes/empty", ""),
             ("other build output", "node_modules/a.js", "js"),
         ] {
             let f = fresh();
@@ -779,8 +797,10 @@ mod tests {
         std::fs::write(dir.path().join("in/a"), vec![0u8; 1536]).unwrap();
         std::fs::write(dir.path().join("b"), vec![0u8; 512]).unwrap();
         let later = Instant::now() + Duration::from_secs(60);
-        assert_eq!(size_text(size_of(dir.path(), later)), "2.0 KB");
-        assert_eq!(size_text(size_of(dir.path(), Instant::now())), "size not read");
+        let read = extent_of(dir.path(), later).unwrap();
+        assert_eq!((size_text(Some(read.bytes)).as_str(), read.entries), ("2.0 KB", 4));
+        assert_eq!(extent_of(dir.path(), Instant::now()), None);
+        assert_eq!(size_text(None), "size not read");
         assert_eq!(size_text(Some(1023)), "1023 bytes");
         assert_eq!(size_text(Some(3 << 30)), "3.0 GB");
     }

@@ -3245,8 +3245,9 @@ session and instruct it.
   only `schemas`; the files `.DS_Store` and `*.tsbuildinfo`. Such a folder
   goes whatever else was put into it.
   The user can say that the other files go too, with the dialogs' second
-  button. The dialog lists every one of them, and the request carries a digest
-  of that list: with another list at the close nothing is deleted and nothing
+  button. The dialog lists every one of them as git reports it (a folder that is
+  ignored whole is one entry, with the size of all in it), and the request
+  carries a digest of that list with the exact sizes: with another list at the close nothing is deleted and nothing
   closed, and the dialog shows the new one. A list that changes only while the
   agents stop keeps the worktree whole in a closed session. A controller has
   no dialog: `delete_ignored_files` on `app_control close` deletes unseen. The
