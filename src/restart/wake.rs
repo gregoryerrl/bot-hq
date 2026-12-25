@@ -1,6 +1,6 @@
 //! One durable wake obligation per named recipient. It survives a crash
 //! between posting the notice, summoning the participant, and seeing delivery.
-use super::record::{exclusive, private_file, read_json, write_json, Recipient, Record};
+use super::record::{exclusive, private_file, read_json, unlock, write_json, Recipient, Record};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{DirBuilder, File};
@@ -29,8 +29,34 @@ pub(crate) struct Debt {
     pub no_turn: Option<String>,
 }
 
+/// A debt's lock while it is held. It is released here, not by the close: a
+/// child forked meanwhile holds a copy of the descriptor until it execs, and a
+/// flock belongs to the open file description, so the close alone would leave
+/// the debt locked. A halt that waits for nothing would then read as held for
+/// a restart, and the restart decides that once and for good: the session is
+/// not woken (feedback #273). No process is ever handed this descriptor on
+/// purpose, so the release takes the lock from nobody.
+struct Held(File);
+
+impl Held {
+    /// `lock` was just taken.
+    fn taken(lock: File) -> Self {
+        #[cfg(test)]
+        lock_tests::keep_a_fork_copy(&lock);
+        Self(lock)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Err(error) = unlock(&self.0) {
+            tracing::warn!(%error, "a restart wake's lock could not be released");
+        }
+    }
+}
+
 pub(crate) struct LockedDebt {
-    _lock: File,
+    _lock: Held,
     path: PathBuf,
     pub debt: Debt,
 }
@@ -57,6 +83,7 @@ impl LockedDebt {
         while !exclusive(&lock, false)? {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        let lock = Held::taken(lock);
         let debt: Debt = if path.try_exists()? {
             read_json(&path)?
         } else {
@@ -149,13 +176,14 @@ pub(crate) fn halt_awaits_restart(local: &Path, session: &str, halt_id: &str) ->
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => return HaltLink::Unknown(format!("restart {id}: wake lock unreadable: {e}")),
             };
-            if let Some(lock) = &lock {
-                match exclusive(lock, false) {
-                    Ok(true) => {}
+            let lock = match lock {
+                Some(lock) => match exclusive(&lock, false) {
+                    Ok(true) => Some(Held::taken(lock)),
                     Ok(false) => return HaltLink::Held,
                     Err(e) => return HaltLink::Unknown(format!("restart {id}: wake lock failed: {e}")),
-                }
-            }
+                },
+                None => None,
+            };
             let path = dir.join(format!("{}.json", to.participant));
             // Read while the lock is held (EYES, Apply note): a debt being
             // rewritten is never read half-way through its change.
@@ -314,6 +342,59 @@ pub(crate) async fn received(
 ) -> Result<bool> {
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM participant_deliveries WHERE participant_id=? AND message_id=? AND delivered_at IS NOT NULL AND withheld_reason IS NULL)")
         .bind(participant).bind(message).fetch_one(storage.pool()).await?)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    thread_local! {
+        static FORK_COPY: std::cell::RefCell<Option<Option<File>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// When a test asked for it: a copy of the next lock's descriptor, as a
+    /// child forked while the lock is held has one until it execs.
+    pub(super) fn keep_a_fork_copy(lock: &File) {
+        FORK_COPY.with(|copy| {
+            if let Some(slot @ None) = copy.borrow_mut().as_mut() {
+                *slot = Some(lock.try_clone().unwrap());
+            }
+        });
+    }
+
+    fn ask_for_a_copy() {
+        FORK_COPY.with(|copy| *copy.borrow_mut() = Some(None));
+    }
+
+    fn the_copy() -> File {
+        FORK_COPY.with(|copy| copy.borrow_mut().take()).flatten().expect("no copy was taken")
+    }
+
+    /// While a child still holds a copy, a debt that was let go is free, both
+    /// after a wake let it go and after a look at it did.
+    #[tokio::test]
+    async fn a_forked_copy_of_a_debts_lock_does_not_keep_it_locked() {
+        let local = tempfile::tempdir().unwrap();
+        let owner = crate::restart::record::Owner::take(local.path()).unwrap();
+        let record = owner.schedule(&crate::restart::record::tests::request()).unwrap();
+        let to = record.request().unwrap().requested_by;
+        let look = || halt_awaits_restart(local.path(), &to.session, "a-halt");
+
+        ask_for_a_copy();
+        let debt = LockedDebt::get(&record, &to).await.unwrap();
+        assert_eq!(look(), HaltLink::Held, "the debt is locked");
+        drop(debt);
+        let child = the_copy();
+        ask_for_a_copy();
+        assert_eq!(look(), HaltLink::Free, "a copy kept the debt of a wake locked");
+        drop(child);
+
+        let child = the_copy();
+        let path = record.dir.join("wake").join(format!("{}.lock", to.participant));
+        let next = private_file(&path, false).unwrap();
+        assert!(exclusive(&next, false).unwrap(), "a copy kept the debt locked after a look at it");
+        drop(child);
+    }
 }
 
 #[cfg(test)]
