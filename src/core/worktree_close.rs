@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 const SHOWN: usize = 10;
 /// How many a controller's answer names.
 const ANSWERED: usize = 200;
-/// How long the sizes of one list may take to read, together.
+/// How long the entries of one list may take to read, together: one look at
+/// each, and the names of one folder at a time.
 const SIZING: Duration = Duration::from_secs(2);
 /// The longest name that a card, a chat row or an answer shows whole.
 const NAME_CHARS: usize = 160;
@@ -49,12 +50,13 @@ pub struct NamedFile {
     exact: Option<Extent>,
 }
 
-/// How much is in a file or a folder, exactly. Rounded, "12.0 MB" stays as it
-/// is when one more file comes into a folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What is in a file or a folder: how much, and a seal over every entry of it.
+/// A size alone, even an exact one, stays as it is when a file is replaced by
+/// another of the same size.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Extent {
     bytes: u64,
-    entries: u64,
+    seal: String,
 }
 
 /// The first names of a list in one line, and how many more there are.
@@ -286,26 +288,51 @@ fn is_build_output(path: &Path) -> bool {
     }
 }
 
-/// How much a file holds, or all in a folder; a link counts as itself. `None`
-/// past `until`, or when something in it cannot be read.
+/// How much a file holds, or all in a folder, sealed ([`seal_entry`]); a link
+/// counts as itself. `None` past `until`, or when something in it cannot be
+/// read. The entries are taken in the order of their names, so the order the
+/// disk gives them in is no difference. No file is opened.
 fn extent_of(path: &Path, until: Instant) -> Option<Extent> {
-    let mut total = Extent { bytes: 0, entries: 0 };
+    let mut bytes = 0u64;
+    let mut seal = Sha256::new();
     let mut open = vec![path.to_path_buf()];
     while let Some(next) = open.pop() {
         if Instant::now() >= until {
             return None;
         }
         let meta = std::fs::symlink_metadata(&next).ok()?;
-        total.entries += 1;
+        seal_entry(&mut seal, next.strip_prefix(path).ok()?, &meta);
         if meta.is_dir() {
-            for entry in std::fs::read_dir(&next).ok()? {
-                open.push(entry.ok()?.path());
-            }
+            let mut inside = std::fs::read_dir(&next).ok()?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>().ok()?;
+            inside.sort_unstable();
+            open.append(&mut inside);
         } else {
-            total.bytes = total.bytes.saturating_add(meta.len());
+            bytes = bytes.saturating_add(meta.len());
         }
     }
-    Some(total)
+    Some(Extent { bytes, seal: format!("{:x}", seal.finalize()) })
+}
+
+/// What tells one entry from another that took its place: its name, its kind,
+/// its size and when it last changed. On Unix the time its inode changed too,
+/// which nobody sets back: a file put there with an old time is another one.
+fn seal_entry(seal: &mut Sha256, name: &Path, meta: &std::fs::Metadata) {
+    let name = name.as_os_str().as_encoded_bytes();
+    let kind = match meta.file_type() {
+        kind if kind.is_symlink() => 'l',
+        kind if kind.is_dir() => 'd',
+        kind if kind.is_file() => 'f',
+        _ => 'o',
+    };
+    seal.update(format!("{} ", name.len()));
+    seal.update(name);
+    seal.update(format!(" {kind} {} {:?}", meta.len(), meta.modified().ok()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        seal.update(format!(" {}.{}", meta.ctime(), meta.ctime_nsec()));
+    }
+    seal.update([0]);
 }
 
 fn size_text(bytes: Option<u64>) -> String {
@@ -351,7 +378,7 @@ fn named(worktree: &Path, paths: &[PathBuf], until: Instant) -> Vec<NamedFile> {
             let at = worktree.join(path);
             let folder = std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir());
             let exact = extent_of(&at, until);
-            NamedFile { name: shown_name(path, folder), size: size_text(exact.map(|e| e.bytes)), exact }
+            NamedFile { name: shown_name(path, folder), size: size_text(exact.as_ref().map(|e| e.bytes)), exact }
         })
         .collect()
 }
@@ -362,10 +389,7 @@ fn digest_of(found: &Ignored, files: &[NamedFile]) -> String {
     for (path, said) in found.files.iter().zip(files) {
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update([0]);
-        match said.exact {
-            Some(Extent { bytes, entries }) => hash.update(format!("{bytes} in {entries}")),
-            None => hash.update("not read"),
-        }
+        hash.update(said.exact.as_ref().map_or("not read", |e| &e.seal));
         hash.update([0]);
     }
     for path in &found.build {
@@ -424,9 +448,9 @@ pub fn close_worktree(base_repo: &Path, worktree: &Path, word: &DeleteWord) -> W
         Ok(found) => found,
         Err(why) => return kept(why, vec![], vec![]),
     };
-    let until = Instant::now() + SIZING;
-    let files = named(worktree, &found.files, until);
-    let build = named(worktree, &found.build, until);
+    // The files last: what the word is held to is read as late as can be.
+    let build = named(worktree, &found.build, Instant::now() + SIZING);
+    let files = named(worktree, &found.files, Instant::now() + SIZING);
     if matches!(word, DeleteWord::Shown(shown) if *shown != digest_of(&found, &files)) {
         let there = files.into_iter().chain(build).collect();
         return kept("the files git ignores in it are not those that the dialog showed, so none was deleted".into(), there, vec![]);
@@ -767,6 +791,46 @@ mod tests {
         assert!(!f.wt.exists());
     }
 
+    /// The size of all in a folder is no word on what is in it: a file that was
+    /// replaced by one of the same size, or that has another name, is another
+    /// list. What nobody touched is the same one, however often it is read.
+    #[test]
+    fn a_file_replaced_in_an_ignored_folder_makes_another_list() {
+        let fresh = || {
+            let f = Fixture::new();
+            f.put("notes/deep/a.md", "first");
+            f.put("notes/b.md", "b");
+            f.put("REPORT.md", "report");
+            f
+        };
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let dated = |at: &Path| std::fs::File::options().write(true).open(at).unwrap().set_modified(old).unwrap();
+        for case in ["replaced", "replaced, its time set back", "renamed", "a file of its own"] {
+            let f = fresh();
+            let a = f.wt.join("notes/deep/a.md");
+            dated(&a);
+            let seen = preview(&f.wt).unwrap();
+            assert_eq!(preview(&f.wt).unwrap(), seen, "{case}: read again, the same list");
+            match case {
+                "renamed" => std::fs::rename(&a, f.wt.join("notes/deep/c.md")).unwrap(),
+                "a file of its own" => f.put("REPORT.md", "REPORT"),
+                _ => f.put("notes/deep/a.md", "other"),
+            }
+            if case.ends_with("set back") {
+                if cfg!(windows) {
+                    continue; // no time there that cannot be set back
+                }
+                dated(&a);
+            }
+            let sizes = |p: &WorktreePreview| p.files.iter().map(|f| f.size.clone()).collect::<Vec<_>>();
+            assert_eq!(sizes(&preview(&f.wt).unwrap()), sizes(&seen), "{case}: it looks the same");
+            let fate = f.close(DeleteWord::Shown(seen.digest));
+            let WorktreeFate::Kept { reason, deleted, .. } = &fate else { panic!("{case}: {fate:?}") };
+            assert!(reason.contains("not those that the dialog showed") && deleted.is_empty(), "{case}: {fate:?}");
+            assert!(f.wt.join("notes/b.md").exists());
+        }
+    }
+
     /// A dialog gets every name. A card and a chat row show ten and an answer
     /// 200, then a count; a name cannot break out of its line.
     #[test]
@@ -798,7 +862,11 @@ mod tests {
         std::fs::write(dir.path().join("b"), vec![0u8; 512]).unwrap();
         let later = Instant::now() + Duration::from_secs(60);
         let read = extent_of(dir.path(), later).unwrap();
-        assert_eq!((size_text(Some(read.bytes)).as_str(), read.entries), ("2.0 KB", 4));
+        assert_eq!(size_text(Some(read.bytes)), "2.0 KB");
+        // Each entry is in the seal, one without a byte too.
+        std::fs::write(dir.path().join("in/empty"), "").unwrap();
+        let more = extent_of(dir.path(), later).unwrap();
+        assert!(more.bytes == read.bytes && more.seal != read.seal);
         assert_eq!(extent_of(dir.path(), Instant::now()), None);
         assert_eq!(size_text(None), "size not read");
         assert_eq!(size_text(Some(1023)), "1023 bytes");
