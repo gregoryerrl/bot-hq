@@ -2122,7 +2122,10 @@ so it does not warn) but parses into nothing and is not enforced.
   pinned scripts (`push_check::repository_mark`: the git folder itself, the
   working folder, where the remote pushes to). A mark that differs at the
   approval, or none, refuses the run (`moved_push_place`); the same holds for an
-  approved line with a push that §Tool Gate held. Unknown means that
+  approved line with a push that §Tool Gate held, whose mark has every remote
+  and the one that the settings name for a push that names none. A held line's mark
+  does not hold what is pushed: a commit made between the card and the approval
+  goes out with it. Unknown means that
   nothing is run again, and the card, the hook's text and the late answer say
   so. Fail-closed (exit 1 + a `PushGate`/Denied
   violation) if the app is unreachable; a push with no session context is
@@ -2701,8 +2704,12 @@ three stays refused, and so does every form the check does not know.
   comment`); a line with several is held for the first that no keyword names.
   Behind `xargs` or `parallel`, which add words that the line does not show, a
   call is a read only when its noun and reading verb are written out, and no
-  `gh api` call is one. Not seen: a `gh` inside a script file or an interpreter's text, and a program
-  that gh itself starts (a pager, an extension).
+  `gh api` call is one. The quoted command of `parallel` is read behind any
+  wrapper, and with none the words that it runs in its place. Not seen: what
+  `parallel` or a shell reads as commands from a file or from a program's output,
+  the words that `parallel` runs in a command's place behind an option that takes
+  a value and that the check does not know, a `gh` inside a script file or an
+  interpreter's text, and a program that gh itself starts (a pager, an extension).
 - **Pushes past the hook** (`policy/push_check.rs`; same date). The push gate is
   a git hook, and a repository inside the session's folder has none of bot-hq's.
   Before a line with a push runs, git is asked which hooks each push in it uses
@@ -2722,7 +2729,9 @@ three stays refused, and so does every form the check does not know.
   counts as one whose folder the shell computes. In a nested shell a push has
   what the shells around it are given: their folders and variables. What a shell
   that has ended changed is none of the push's, and a variable that may or may
-  not have been set is judged both ways. The repositories of a held line are
+  not have been set is judged both ways. Only what `&&` alone joins has surely
+  happened; the command behind `||` may be skipped, and what follows it runs all
+  the same. The repositories of a held line are
   marked on its card and compared right before it runs; a line for which git finds
   no repository gets no card. The hook, `action_gate` and automatic publication ask the same
   function, the last one again right before it runs: what is refused by then is
@@ -3224,6 +3233,14 @@ message: a tag in brackets, a block's marker, and a line that begins like one of
 bot-hq's own rows about a queued or read card (#282; the beginnings stand in one
 table, `row_begins`, from which the writers take them). The card repeats that hash, and says when the file changed
 after the read; approval checks the real bytes as before (0084).
+
+**A redirection and its file are no words of a command**
+(`outward_body::own_words`). Every check reads a command's words, and those in
+front of it, without them. Three readers look for a name wherever it stands and
+read the files' names too (`RunCommand::args_and_targets`): the Tool Gate's
+keywords, a project's listed data reads, and a second look of the rules for a
+role that may not edit. A redirection that writes a call's body file is found
+wherever it stands on the line (`Walk::written`).
 
 **Where a body file is** (#213, #220). A relative path behind a leading
 `cd <absolute path> &&` is read in that folder, a script behind it is pinned
