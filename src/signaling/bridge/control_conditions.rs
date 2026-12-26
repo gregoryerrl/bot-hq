@@ -177,6 +177,10 @@ pub struct Baseline {
     /// Set from the first probe error to the next answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blind: Option<Blind>,
+    /// Met by the first reading already, with this: stored with the watch, so
+    /// whoever ends it says so and looks at nothing again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub met: Option<String>,
     /// The exact reads, as the audit records them.
     #[serde(default)]
     pub commands: Vec<String>,
@@ -407,6 +411,11 @@ fn valid_reference(reference: &str) -> bool {
         && !reference.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// What a disk watch is met with, when less than its figure is free.
+fn too_little_free(path: &str, below_gib: u64, free: u64) -> Option<String> {
+    (free < below_gib.saturating_mul(GIB)).then(|| format!("{} free on the volume of {path}, below {below_gib} GiB", gib(free)))
+}
+
 fn cut(text: &str) -> String {
     let redacted = crate::policy::secret_scan::redact(text);
     let end = crate::text::floor_char_boundary(&redacted, DETAIL_BYTES.min(redacted.len()));
@@ -563,6 +572,7 @@ impl SignalingBridge {
                 let free = probe.free_disk(Path::new(&path)).await?;
                 base.last = Some(LastLook { at: stamp(now), saw: format!("{} free", gib(free)) });
                 base.commands.push(format!("the free space of the volume of {path} (statvfs)"));
+                base.met = too_little_free(&path, below_gib, free);
                 (Condition::Disk { path, below_gib }, now)
             }
         };
@@ -602,6 +612,14 @@ impl SignalingBridge {
                 .bind(audit)
                 .execute(storage.pool())
                 .await;
+        }
+        // By what the watch was stored with: a repeat keeps the first reading,
+        // and the pass goes by it too. A pass that is running may have ended
+        // it first, with the same words.
+        let stored: Baseline = serde_json::from_value(watch.condition_base.clone().unwrap_or_default()).context("the stored baseline cannot be read")?;
+        if let Some(detail) = &stored.met {
+            self.end_condition(storage, &watch, actor, &stored, "met", detail).await;
+            return storage.control_watch_by_id(watch.id).await?.context("the watch vanished");
         }
         Ok(watch)
     }
@@ -725,10 +743,13 @@ impl SignalingBridge {
         }
     }
 
-    /// One look at a condition. A `time` watch is met once `at` has come,
-    /// whenever that is seen; any other kind past its deadline is expired
-    /// without a probe.
+    /// One look at a condition. One that its first reading met stays met. A
+    /// `time` watch is met once `at` has come, whenever that is seen; any
+    /// other kind past its deadline is expired without a probe.
     async fn evaluate(&self, condition: &Condition, base: &Baseline, deadline: chrono::DateTime<chrono::Utc>, now: chrono::DateTime<chrono::Utc>) -> Verdict {
+        if let Some(detail) = &base.met {
+            return Verdict::Met(detail.clone());
+        }
         if let Condition::Time { at } = condition {
             return match parse_instant("at", at) {
                 Ok(at) if now >= at => Verdict::Met(format!("the time {} came (seen {})", stamp(at), stamp(now))),
@@ -775,10 +796,10 @@ impl SignalingBridge {
                 Condition::Time { .. } => None,
                 Condition::Disk { path, below_gib } => {
                     let free = probe.free_disk(Path::new(path)).await?;
-                    if free >= below_gib.saturating_mul(GIB) {
-                        return Ok(Seen::Not(format!("{} free", gib(free))));
+                    match too_little_free(path, *below_gib, free) {
+                        None => return Ok(Seen::Not(format!("{} free", gib(free)))),
+                        met => met,
                     }
-                    Some(format!("{} free on the volume of {path}, below {below_gib} GiB", gib(free)))
                 }
             }
             .map_or(Seen::Nothing, Seen::Met))
@@ -1481,6 +1502,42 @@ pub(crate) mod tests {
         // The host's own read answers for a folder that is there.
         assert!(HostProbe.free_disk(Path::new(&r.repo)).await.unwrap() > 0);
         assert!(HostProbe.free_disk(Path::new(&under(&r, "nowhere"))).await.is_err());
+    }
+
+    /// Less than its figure is free when a disk watch is made: it ends there,
+    /// with its one event, also when its deadline comes before the next check.
+    #[tokio::test]
+    async fn a_disk_watch_that_starts_under_its_figure_ends_at_once() {
+        let r = rig().await;
+        *r.probe.free.lock().unwrap() = Some(20 * GIB);
+        let disk = json!({"kind": "disk", "path": r.repo, "below_gib": 25});
+        let made = register(&r, "disk", disk, &ahead(&r, 5), None, true).await.unwrap();
+        assert_eq!(made.ended.as_deref(), Some("met"));
+        assert_eq!(made.pending_since, made.ended_event, "its wake is owed");
+        let first = made.ended_event.unwrap();
+        *r.probe.free.lock().unwrap() = Some(90 * GIB);
+        shift(&r, 6);
+        r.bridge.run_condition_pass().await;
+        let ended = endings(&r).await;
+        assert_eq!(ended.iter().map(|e| (e.kind.as_str(), Some(e.id))).collect::<Vec<_>>(), [("condition_met", Some(first))]);
+        let words = format!("20.0 GiB free on the volume of {}, below 25 GiB", r.repo);
+        assert_eq!(ended[0].detail.as_deref(), Some(words.as_str()));
+        // A repeat goes by the first reading, not by its own.
+        let deadline = ahead(&r, 600);
+        let ask = || register(&r, "enough", json!({"kind": "disk", "path": r.repo, "below_gib": 25}), &deadline, None, true);
+        assert!(ask().await.unwrap().ended.is_none());
+        *r.probe.free.lock().unwrap() = Some(20 * GIB);
+        assert!(ask().await.unwrap().ended.is_none(), "the next check ends it");
+        *r.probe.free.lock().unwrap() = Some(90 * GIB);
+        r.storage.delete_control_watch(r.actor.participant_id, "enough").await.unwrap();
+        // The pass finds it as it was stored, before its end was written: the
+        // space is back and the deadline over, and it was met all the same.
+        sqlx::query("UPDATE control_watches SET next_check_at = deadline, ended = NULL, ended_event = NULL, pending_since = NULL, pending_kind = NULL, woke_for = NULL, wake_delivered_at = NULL")
+            .execute(r.storage.pool()).await.unwrap();
+        r.bridge.run_condition_pass().await;
+        let again = endings(&r).await;
+        assert_eq!(again.len(), 2);
+        assert!(again.iter().all(|e| e.kind == "condition_met" && e.detail.as_deref() == Some(words.as_str())), "{again:?}");
     }
 
     /// A process watch is met when its pid is gone or runs another process;
