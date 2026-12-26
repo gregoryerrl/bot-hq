@@ -196,11 +196,29 @@ impl Looked {
     }
 }
 
+/// A front matter value without what has a credential's shape: by itself, and
+/// in the quotes that it stands in in the file.
+fn masked_as_written(key: &str, quote: Option<char>, value: &str) -> String {
+    let clean = |text: &str| crate::meeting::external::clip_chars(text, usize::MAX);
+    let value = clean(value);
+    let Some(quote) = quote else { return value };
+    let line = clean(&format!("{key}: {quote}{value}{quote}"));
+    let line = line.strip_prefix(&format!("{key}: ")).unwrap_or(&line);
+    let line = line.strip_prefix(quote).unwrap_or(line);
+    line.strip_suffix(quote).unwrap_or(line).to_string()
+}
+
 /// What a task's session is started with: the task's number and title, where
 /// it came from, its brief, the decisions made so far, and the project's
 /// rule for git when it has one. What of the file has a credential's shape is
 /// taken out: the file itself keeps it, and a session, its command line and
 /// its transcript are not given it.
+///
+/// It is looked for in the whole, and then again in the title and the source as
+/// they stand in the file. A value's own quotes can be what tells it (a header
+/// in a quoted title), and a label in front of it can hide it; here the quotes
+/// are gone and the label is new. The second look comes last: it only takes out
+/// more.
 fn launch_text(number: i64, file: &taskfile::TaskFile, git_rule: Option<&str>) -> String {
     let mut text = match file.title() {
         "" => format!("Task {number}"),
@@ -213,7 +231,14 @@ fn launch_text(number: i64, file: &taskfile::TaskFile, git_rule: Option<&str>) -
     if !file.decisions().is_empty() {
         text.push_str(&format!("\n\nDecisions so far:\n{}", file.decisions()));
     }
-    let mut text = crate::meeting::external::clip_chars(&text, usize::MAX);
+    let text = crate::meeting::external::clip_chars(&text, usize::MAX);
+    let mut lines: Vec<_> = text.split('\n').map(str::to_string).collect();
+    for (line, label, key) in [(0, format!("Task {number}: "), "title"), (1, "Source: ".to_string(), "source")] {
+        if let Some(value) = lines.get(line).and_then(|line| line.strip_prefix(&label)) {
+            lines[line] = label + &masked_as_written(key, file.quote_of(key), value);
+        }
+    }
+    let mut text = lines.join("\n");
     if let Some(rule) = git_rule.map(str::trim).filter(|rule| !rule.is_empty()) {
         text.push_str(&format!("\n\nGit rule for this project: {rule}"));
     }
@@ -655,5 +680,47 @@ mod tests {
         let file = taskfile::TaskFile::parse("---\ntask: 5\n---\n\n## Brief\n\nDo it.\n").unwrap();
         assert_eq!(launch_text(5, &file, Some("  \n")), "Task 5\n\nDo it.");
         assert_eq!(launch_text(5, &file, None), "Task 5\n\nDo it.");
+    }
+
+    /// A credential the scanner knows in the file is not in the launch text
+    /// either: the quotes around a title or a source are what it was known by,
+    /// and they are gone there.
+    #[test]
+    fn a_credential_known_by_its_quotes_is_not_launched() {
+        const VALUE: &str = "canary-value-0001";
+        for (title, source) in [
+            (format!("\"Authorization: Bearer {VALUE}\""), "an issue".to_string()),
+            ("Fix it".into(), format!("'Authorization: Basic {VALUE}'")),
+            (format!("\"password: {VALUE}\""), "an issue".into()),
+            ("Fix it".into(), format!("'password: {VALUE}'")),
+            ("Fix it".into(), format!("\"curl -H 'X-Api-Key: {VALUE}'\"")),
+            // Unquoted there: a label is all that stands before it.
+            (format!("password: {VALUE}"), "an issue".into()),
+        ] {
+            let written = format!("---\ntask: 5\ntitle: {title}\nsource: {source}\n---\n\n## Brief\n\nDo it.\n\n## Decisions\n\nNone yet.\n");
+            let file = taskfile::TaskFile::parse(&written).unwrap();
+            let text = launch_text(5, &file, None);
+            assert!(!text.contains(VALUE), "{written}{text}");
+            assert!(text.contains("[redacted: ") && text.ends_with("\n\nDo it.\n\nDecisions so far:\nNone yet."), "{text}");
+        }
+    }
+
+    /// What was taken out of the whole before is taken out still, wherever it
+    /// stands, also where taking it out leaves another file than it was.
+    #[test]
+    fn a_credential_in_a_section_is_taken_out_as_before() {
+        const VALUE: &str = "canary-value-0001";
+        let key = |inside: &str| format!("-----BEGIN {kind}-----\nMIIcanary\n{inside}-----END {kind}-----", kind = "RSA PRIVATE KEY");
+        for (brief, decisions) in [
+            (format!("Use it.\nCANARY_DB_PASSWORD={VALUE}"), "None yet.".to_string()),
+            ("Use it.".into(), format!("password: {VALUE}")),
+            (key(VALUE), "None yet.".into()),
+            // Its end stands in the next section: the heading between them goes with it.
+            (key(&format!("{VALUE}\n\n## Decisions\n\n")), "None yet.".into()),
+        ] {
+            let file = taskfile::TaskFile::parse(&format!("---\ntask: 5\ntitle: Fix it\n---\n\n## Brief\n\n{brief}\n\n## Decisions\n\n{decisions}\n")).unwrap();
+            let text = launch_text(5, &file, None);
+            assert!(!text.contains(VALUE) && text.contains("[redacted: ") && text.starts_with("Task 5: Fix it\n\n"), "{text}");
+        }
     }
 }

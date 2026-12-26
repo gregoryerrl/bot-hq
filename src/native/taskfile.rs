@@ -252,6 +252,14 @@ impl TaskFile {
         self.front_value("title").unwrap_or("")
     }
 
+    /// The quote that the value of a front matter line stands in, if in one. It
+    /// is no part of the value.
+    pub fn quote_of(&self, key: &str) -> Option<char> {
+        let line = self.front.iter().find(|line| is_key(line, key))?;
+        let value = line.split_once(':')?.1.trim();
+        value.chars().next().filter(|first| matches!(first, '"' | '\'') && value.len() >= 2 && value.ends_with(*first))
+    }
+
     /// The `source:` line's value: where the task came from.
     pub fn source(&self) -> Option<&str> {
         self.front_value("source").filter(|value| !value.is_empty())
