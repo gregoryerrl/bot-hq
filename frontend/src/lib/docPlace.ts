@@ -26,11 +26,15 @@ const HEADING_MAX = 200;
 export function headingOf(place: DocPlace, headings: { text: string; down: number }[]): number | null {
   if (place.heading === null) return null;
   const kept = [...place.heading];
-  // A cut one is compared as far as it goes, without a link the cut left open.
+  // A cut one is compared as far as it goes. A link the cut left open keeps its
+  // words when they are whole. Brackets do not count: a cut just behind "]" does
+  // not say whether an address followed.
   const cut = kept.length > HEADING_MAX;
-  const wanted = reads(cut ? kept.slice(0, HEADING_MAX).join("").replace(/\[[^\]]*(\](\([^)]*)?)?$/, "") : place.heading);
-  if (!wanted) return null;
-  const same = (text: string) => (cut ? reads(text).startsWith(wanted) : reads(text) === wanted);
+  const begins = (heading: string) => reads(heading).replace(/[[\]]/g, "");
+  const closed = (heading: string) => heading.replace(/\[([^\]]*)(\]\([^)]*)?$/, (_, words, address) => (address ? words : ""));
+  const wanted = cut ? begins(closed(kept.slice(0, HEADING_MAX).join(""))) : reads(place.heading);
+  if (cut && !wanted) return null;
+  const same = (text: string) => (cut ? begins(text).startsWith(wanted) : reads(text) === wanted);
   const far = (i: number) => Math.abs(headings[i]!.down - downOf(place));
   return headings.reduce<number | null>((best, h, i) => (same(h.text) && (best === null || far(i) < far(best)) ? i : best), null);
 }

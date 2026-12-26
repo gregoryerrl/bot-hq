@@ -25,6 +25,21 @@ describe("the heading a place in a document stands under", () => {
     expect(headingOf({ heading: "More…", part: 0, parts: 1 }, at("More… of it"))).toBeNull();
   });
 
+  it("keeps the words of a link whose address was cut", () => {
+    const kept = (heading: string) => ({ heading: `${[...heading].slice(0, 200).join("")}…`, part: 0, parts: 1 });
+    const address = `(https://example.com/${"a".repeat(300)})`;
+    expect(headingOf(kept(`See [Installation]${address}`), at("See troubleshooting", "See Installation"))).toBe(1);
+    expect(headingOf(kept(`[Installation]${address}`), at("Else", "Installation"))).toBe(1);
+    // The cut fell just behind the words: a link, or brackets that are drawn.
+    const start = "a".repeat(185);
+    expect(headingOf(kept(`${start} [Installation]${address}`), at(`${start} b`, `${start} Installation`))).toBe(1);
+    expect(headingOf(kept(`${start} [Installation] and more`), at(`${start} b`, `${start} [Installation] and more`))).toBe(1);
+  });
+
+  it("is found when it reads as nothing and was not cut", () => {
+    expect(headingOf({ heading: "_", part: 0, parts: 1 }, at("a", "_"))).toBe(1);
+  });
+
   it("is the nearest of several that read the same", () => {
     const headings = at("Fixed", "a", "Fixed", "b", "Fixed");
     expect([0, 4, 9].map((part) => headingOf({ heading: "Fixed", part, parts: 10 }, headings))).toEqual([0, 2, 4]);
