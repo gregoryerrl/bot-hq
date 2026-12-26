@@ -2538,7 +2538,7 @@ impl SignalingBridge {
             .await
             .clone()
             .ok_or_else(|| anyhow::anyhow!("storage not configured"))?;
-        let Some(reviewer) = self.queued_reviewer(session_id, agent).await else {
+        let Some(reviewer) = self.queued_reviewer(session_id, agent, None).await else {
             return Ok(CloseQueue::NoReviewer);
         };
         // A reviewer that is Stalled/Dead and not recently active cannot take

@@ -2621,6 +2621,19 @@ pub struct Envelope {
     /// in, never from text; a build without this field ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exact_text: Option<String>,
+    /// On the notice of a gate that names its reviewer (`approve_after`): the
+    /// gate and that participant. Never rendered; a build without this field
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    named_reader: Option<NamedReader>,
+}
+
+/// Which reviewer a gate was given to by name
+/// ([`Storage::reader_a_gate_names`] finds it by the gate).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct NamedReader {
+    gate: String,
+    participant: i64,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -2653,6 +2666,12 @@ impl Envelope {
 
     pub(super) fn exact_text(&self) -> Option<&str> {
         self.exact_text.as_deref()
+    }
+
+    /// `envelope` for the notice of `gate`, which waits for `participant` by name.
+    pub(crate) fn for_reader(envelope: Option<Self>, gate: &str, participant: i64) -> Self {
+        let named_reader = Some(NamedReader { gate: gate.to_string(), participant });
+        Self { named_reader, ..envelope.unwrap_or_default() }
     }
 
     /// Whether this envelope writes lines of its own before the body, so that

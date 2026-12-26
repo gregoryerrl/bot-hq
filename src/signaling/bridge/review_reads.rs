@@ -541,7 +541,7 @@ impl SignalingBridge {
         let Some(storage) = self.storage.lock().await.clone() else { return };
         let Ok(queued) = storage.queued_gates_for_session(session_id).await else { return };
         let Some(row) = queued.iter().find(|row| row.kind == crate::storage::QuestionKind::Close.as_str()) else { return };
-        if let Some(reviewer) = self.queued_reviewer(session_id, &row.agent).await {
+        if let Ok(Some(reviewer)) = self.reader_of(&storage, row).await {
             self.show_again_on_request(&storage, session_id, row, agent, reviewer.id).await;
         }
     }
@@ -641,7 +641,7 @@ impl SignalingBridge {
     /// newest row when its judgement began.
     pub(super) async fn judge_idle_review(&self, storage: &Storage, row: &SessionTrayEntry, newest: i64) {
         let session = row.session_id.as_str();
-        let Some(reviewer) = self.queued_reviewer(session, &row.agent).await else { return };
+        let Ok(Some(reviewer)) = self.reader_of(storage, row).await else { return };
         let Some(body_row) = row.body_row_id else { return };
         let activity = self.session_activity.lock().await.get(session).and_then(std::sync::Weak::upgrade);
         let resting = activity.is_none_or(|a| !a.holds_wakes() && !a.busy_slugs().contains(&reviewer.slug));

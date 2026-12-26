@@ -565,6 +565,19 @@ impl Storage {
         Ok(res.rows_affected() == 1)
     }
 
+    /// The participant a gate was given to by name, from the envelope of the
+    /// newest notice that says so ([`super::Envelope::for_reader`]). Found by the
+    /// gate and not through `body_row_id`: a gate has no body row while its
+    /// notice is replaced, and none after a replacement that failed.
+    pub(crate) async fn reader_a_gate_names(&self, session_id: &str, choice_id: &str) -> Result<Option<i64>> {
+        sqlx::query_scalar(
+            "SELECT json_extract(envelope, '$.named_reader.participant') FROM messages \
+             WHERE session_id = ? AND envelope IS NOT NULL AND json_extract(envelope, '$.named_reader.gate') = ? \
+             ORDER BY id DESC LIMIT 1",
+        ).bind(session_id).bind(choice_id).fetch_optional(&self.pool).await
+            .context("reading which reviewer a gate names")
+    }
+
     /// Every open session's gate that waits for a reviewer's read of a posted
     /// body.
     pub async fn gates_waiting_for_a_read(&self) -> Result<Vec<SessionTrayEntry>> {

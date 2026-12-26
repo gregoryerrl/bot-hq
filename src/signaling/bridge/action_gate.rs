@@ -250,8 +250,8 @@ pub(crate) enum ReviewIntent {
 enum AfterWhom {
     /// It names no participant.
     Nobody,
-    /// It names a reviewer who can read the command first.
-    Reviewer,
+    /// It names a reviewer who can read the command first: the slug.
+    Reviewer(String),
     /// It names a participant who gets no turn while the card waits.
     Participant(String),
 }
@@ -413,14 +413,15 @@ impl SignalingBridge {
             .collect();
         anyhow::ensure!(configured.len() == registered.len() && configured.iter().all(|s| registered.contains(s)),
             "outward publish held: reviewer registration does not match the enabled roster; restore the reviewer before automatic publication");
-        if let Some(reviewer) = self.reviewer_dead(session_id, agent) {
+        let named = self.reader_named(session_id, agent, command, approve_after).await?;
+        if let Some(reviewer) = self.reviewer_dead(session_id, agent, named.as_deref()) {
             anyhow::bail!("outward publish held: reviewer {reviewer} is dead; restore it or request the existing reviewer override");
         }
         // Validate revised content before dedupe can update its digest/body
         // pointer. Otherwise an empty or unreadable revision could be blessed
         // by a later review of the queue's diagnostic text.
         let review = self
-            .outward_review_check(session_id, agent, command)
+            .outward_review_check(session_id, agent, command, named.as_deref())
             .await?;
         if let OutwardReview::Refuse(reason) = &review {
             anyhow::bail!("{reason}");
@@ -443,7 +444,7 @@ impl SignalingBridge {
                     })
                 }
                 "queued" => {
-                    if let Some(reviewer) = self.queued_reviewer(session_id, &row.agent).await {
+                    if let Some(reviewer) = self.queued_reviewer(session_id, &row.agent, named.as_deref()).await {
                         self.repost_revised_body(
                             &storage,
                             session_id,
@@ -451,6 +452,7 @@ impl SignalingBridge {
                             &row.choice_id,
                             command,
                             reviewer.id,
+                            named.is_some(),
                         )
                         .await;
                     }
@@ -458,6 +460,7 @@ impl SignalingBridge {
                         outcome: ParkOutcome::Queued {
                             gate_id: row.choice_id,
                             existing: true,
+                            named,
                         },
                         approval_required: row.approval_required,
                     });
@@ -476,8 +479,8 @@ impl SignalingBridge {
             OutwardReview::HadATurn { .. } => unreachable!("mapped above"),
             OutwardReview::Queued { reviewer_id } => {
                 let extra = card_extra(command, self.script_pins(session_id, command).await, None, approve_after, None, None);
-                let (gate_id, existing) = self.queue_outward_park(session_id, agent, command, reviewer_id, QueueSubject::Publish, &extra, false, run_timeout_secs).await?;
-                Ok(AutoPublishPreparation::Deferred { outcome: ParkOutcome::Queued { gate_id, existing }, approval_required: false })
+                let (gate_id, existing) = self.queue_outward_park(session_id, agent, command, reviewer_id, named.is_some(), QueueSubject::Publish, &extra, false, run_timeout_secs).await?;
+                Ok(AutoPublishPreparation::Deferred { outcome: ParkOutcome::Queued { gate_id, existing, named }, approval_required: false })
             }
             OutwardReview::Covered { reviewer, .. } => Ok(AutoPublishPreparation::Direct {
                 note: Some(format!("The reviewer ({reviewer}) already received this exact body; auto_allow permits the run.")),
@@ -586,7 +589,7 @@ impl SignalingBridge {
         let after = self.after_whom(&session_id, &agent, approve_after.as_deref()).await;
         let asked = match after {
             _ if require_approval => ReviewIntent::Explicit,
-            AfterWhom::Reviewer => ReviewIntent::Named,
+            AfterWhom::Reviewer(_) => ReviewIntent::Named,
             _ => ReviewIntent::Routine,
         };
         let nobodys_turn = |outcome: &ParkOutcome| match (&after, outcome) {
@@ -653,7 +656,8 @@ impl SignalingBridge {
     }
 
     /// Whom `approve_after` names, by slug or by the user's label (#162). A
-    /// reviewer comes before anybody else it names.
+    /// reviewer comes before anybody else it names, and of several reviewers
+    /// the first in the roster's order.
     async fn after_whom(&self, session_id: &str, agent: &str, approve_after: Option<&str>) -> AfterWhom {
         let Some(text) = approve_after else { return AfterWhom::Nobody };
         let Some(storage) = self.storage.lock().await.clone() else { return AfterWhom::Nobody };
@@ -664,10 +668,47 @@ impl SignalingBridge {
             .map(|p| p.slug)
             .collect();
         let reviewers = self.session_reviewers(session_id);
-        if named.iter().any(|slug| slug != agent && reviewers.contains(slug)) {
-            return AfterWhom::Reviewer;
+        if let Some(slug) = named.iter().find(|slug| *slug != agent && reviewers.contains(slug)) {
+            return AfterWhom::Reviewer(slug.clone());
         }
         named.into_iter().next().map_or(AfterWhom::Nobody, AfterWhom::Participant)
+    }
+
+    /// The slug of the reviewer who has to read `command` because it was given
+    /// to them by name; `None` for the roster's first. A gate that waits already
+    /// keeps the one it has, whatever this request names; one that shows no
+    /// notice and has no name on record takes this request's.
+    async fn reader_named(&self, session_id: &str, agent: &str, command: &str, approve_after: Option<&str>) -> Result<Option<String>> {
+        if let Some(storage) = self.storage.lock().await.clone() {
+            let standing = storage.active_gate_for_command(session_id, command).await?;
+            if let Some(gate) = standing.filter(|gate| gate.status == crate::storage::TRAY_STATUS_QUEUED) {
+                let on_record = storage.reader_a_gate_names(session_id, &gate.choice_id).await?;
+                if on_record.is_some() || gate.body_row_id.is_some() {
+                    return self.reader_a_gate_names(&storage, &gate).await;
+                }
+            }
+        }
+        Ok(match self.after_whom(session_id, agent, approve_after).await {
+            AfterWhom::Reviewer(slug) => Some(slug),
+            _ => None,
+        })
+    }
+
+    /// The reviewer a queued gate was given to by name, while they review here.
+    /// Read from its notices' envelopes, never from a text.
+    async fn reader_a_gate_names(&self, storage: &crate::storage::Storage, gate: &crate::storage::SessionTrayEntry) -> Result<Option<String>> {
+        let Some(id) = storage.reader_a_gate_names(&gate.session_id, &gate.choice_id).await? else { return Ok(None) };
+        let named = storage.participant_by_id(id).await?.map(|p| p.slug);
+        Ok(named.filter(|slug| self.session_reviewers(&gate.session_id).contains(slug)))
+    }
+
+    /// Who reads what `agent` asks for: the reviewer `named`, while they are one
+    /// here, else the first in the roster. Never `agent`.
+    fn reader(&self, session_id: &str, agent: &str, named: Option<&str>) -> Option<String> {
+        let mut reviewers = self.session_reviewers(session_id);
+        reviewers.retain(|slug| slug != agent);
+        let at = reviewers.iter().position(|slug| Some(slug.as_str()) == named).unwrap_or(0);
+        (at < reviewers.len()).then(|| reviewers.swap_remove(at))
     }
 
     /// Record the agent's bound on the gate the park produced (0093), so the
@@ -679,7 +720,7 @@ impl SignalingBridge {
     async fn record_run_timeout(&self, outcome: &ParkOutcome, secs: Option<u64>) -> Bound {
         let Some(secs) = secs else { return Bound::Default };
         let (gate_id, existing) = match outcome {
-            ParkOutcome::Parked { gate_id, existing, .. } | ParkOutcome::Queued { gate_id, existing } => {
+            ParkOutcome::Parked { gate_id, existing, .. } | ParkOutcome::Queued { gate_id, existing, .. } => {
                 (gate_id, *existing)
             }
         };
@@ -711,7 +752,7 @@ impl SignalingBridge {
     async fn record_run_window(&self, outcome: &ParkOutcome, window: Option<&RunWindow>) -> String {
         let Some(window) = window else { return String::new() };
         let (gate_id, existing) = match outcome {
-            ParkOutcome::Parked { gate_id, existing, .. } | ParkOutcome::Queued { gate_id, existing } => {
+            ParkOutcome::Parked { gate_id, existing, .. } | ParkOutcome::Queued { gate_id, existing, .. } => {
                 (gate_id, *existing)
             }
         };
@@ -759,7 +800,7 @@ impl SignalingBridge {
         let Some(reason) = reason else { return String::new() };
         let (gate_id, existing, queued) = match outcome {
             ParkOutcome::Parked { gate_id, existing, .. } => (gate_id, *existing, false),
-            ParkOutcome::Queued { gate_id, existing } => (gate_id, *existing, true),
+            ParkOutcome::Queued { gate_id, existing, .. } => (gate_id, *existing, true),
         };
         if existing {
             return "\nThe existing gate stands as it was parked; this call's urgency does not change it."
@@ -857,8 +898,8 @@ impl SignalingBridge {
     /// no other reviewer in the roster parks it directly, with a note (so a
     /// reviewer's own read goes straight to the user); a reviewer down holds
     /// it unless the user approved an override.
-    async fn data_read_review(&self, session_id: &str, agent: &str, command: &str) -> Result<OutwardReview> {
-        self.fresh_review(session_id, agent, command, "listed data read").await
+    async fn data_read_review(&self, session_id: &str, agent: &str, command: &str, named: Option<&str>) -> Result<OutwardReview> {
+        self.fresh_review(session_id, agent, command, "listed data read", named).await
     }
 
     /// A read the reviewer takes EVERY time, no coverage shortcut: the listed
@@ -868,11 +909,11 @@ impl SignalingBridge {
     /// `44fd3e56`: a re-issue used to get a NEW gate the old veto no longer
     /// named, and its card could say "nothing blocking" while the finding was
     /// still open); the same command-keyed guard the publish path has.
-    async fn fresh_review(&self, session_id: &str, agent: &str, command: &str, what: &str) -> Result<OutwardReview> {
+    async fn fresh_review(&self, session_id: &str, agent: &str, command: &str, what: &str, named: Option<&str>) -> Result<OutwardReview> {
         if let Some(refusal) = self.open_veto_refusal(session_id, command, what).await? {
             return Ok(OutwardReview::Refuse(refusal));
         }
-        Ok(match self.fresh_reader(session_id, agent, what).await? {
+        Ok(match self.fresh_reader(session_id, agent, what, named).await? {
             FreshRead::Reviewer(reviewer_id) => OutwardReview::Queued { reviewer_id },
             FreshRead::Skipped(note) => OutwardReview::Proceed(Some(note)),
             FreshRead::Held(reason) => OutwardReview::Refuse(reason),
@@ -899,29 +940,23 @@ impl SignalingBridge {
         }))
     }
 
-    /// Who takes a fresh read now: the first other reviewer in the roster
-    /// (`Reviewer`), nobody — no other reviewer, a user-approved reviewer-down
+    /// Who takes a fresh read now: the one [`Self::reader`] picks (`Reviewer`), nobody — no other reviewer, a user-approved reviewer-down
     /// override, or a reviewer missing from the roster rows — with the note
     /// the reply and the card carry (`Skipped`), or a configured reviewer that
     /// is down with no override (`Held`, the refusal).
-    async fn fresh_reader(&self, session_id: &str, agent: &str, what: &str) -> Result<FreshRead> {
-        let reviewers: Vec<String> = self
-            .session_reviewers(session_id)
-            .into_iter()
-            .filter(|slug| slug != agent)
-            .collect();
-        let Some(reviewer_slug) = reviewers.first() else {
+    async fn fresh_reader(&self, session_id: &str, agent: &str, what: &str, named: Option<&str>) -> Result<FreshRead> {
+        let Some(reviewer_slug) = self.reader(session_id, agent, named) else {
             return Ok(FreshRead::Skipped(format!(
                 "note: no other reviewer in this roster — the {what} parks without a reviewer's read"
             )));
         };
-        if self.reviewer_overridden(session_id, agent) {
+        if self.reviewer_overridden(session_id, agent, named) {
             return Ok(FreshRead::Skipped(format!(
                 "note: reviewer down — user-approved override in effect; the {what} parks \
                  without a reviewer's read"
             )));
         }
-        if self.reviewer_dead(session_id, agent).is_some() {
+        if self.reviewer_dead(session_id, agent, named).is_some() {
             return Ok(FreshRead::Held(format!(
                 "{what} held: the reviewer ({reviewer_slug}) is dead and not \
                  recently active. Respawn it, or ask the user to approve \
@@ -934,7 +969,7 @@ impl SignalingBridge {
             .await
             .clone()
             .ok_or_else(|| anyhow::anyhow!("no storage wired"))?;
-        match storage.participant_by_slug(session_id, reviewer_slug).await? {
+        match storage.participant_by_slug(session_id, &reviewer_slug).await? {
             Some(reviewer) => Ok(FreshRead::Reviewer(reviewer.id)),
             None => Ok(FreshRead::Skipped(format!(
                 "note: reviewer not in this session's roster rows — the {what} parks without a \
@@ -1062,6 +1097,7 @@ impl SignalingBridge {
     ) -> Result<ParkOutcome> {
         self.refuse_without_repo(session_id, command).await?;
         let explicit = intent != ReviewIntent::Routine;
+        let named = self.reader_named(session_id, agent, command, approve_after).await?;
         let mut upgraded = None;
         // Bound first: the `if let` scrutinee's guard would otherwise live
         // across the awaits below, and the explicit branch locks storage again.
@@ -1108,7 +1144,7 @@ impl SignalingBridge {
                     if let Some(refusal) = self.open_veto_refusal(session_id, command, "forced approval request").await? {
                         anyhow::bail!("{refusal}");
                     }
-                    let note = match self.fresh_reader(session_id, agent, "forced approval request").await? {
+                    let note = match self.fresh_reader(session_id, agent, "forced approval request", named.as_deref()).await? {
                         FreshRead::Reviewer(_) => anyhow::bail!(
                             "action_gate: an identical command is ALREADY parked for the user's approval \
                              WITHOUT the reviewer's read a forced approval requires (gate_id: {id}). Nothing \
@@ -1178,7 +1214,7 @@ impl SignalingBridge {
         // queued, nothing to do" would leave the executor waiting on a read
         // that can never happen.
         if outward_command(command) || reviewed_read || explicit {
-            if let Some(reviewer) = self.reviewer_dead(session_id, agent) {
+            if let Some(reviewer) = self.reviewer_dead(session_id, agent, named.as_deref()) {
                 let what = if outward_command(command) {
                     "outward publish"
                 } else if reviewed_read {
@@ -1202,13 +1238,13 @@ impl SignalingBridge {
                     // a changed body is the revision step of feedback #69
                     // (re-posted for the reviewer, the advisory settled); with
                     // the body unchanged this is the plain dedupe.
-                    if let Some(reviewer) = self.queued_reviewer(session_id, agent).await {
+                    if let Some(reviewer) = self.queued_reviewer(session_id, agent, named.as_deref()).await {
                         if upgraded.is_some() {
-                            if let OutwardReview::Refuse(reason) = self.outward_review_check(session_id, agent, command).await? {
+                            if let OutwardReview::Refuse(reason) = self.outward_review_check(session_id, agent, command, named.as_deref()).await? {
                                 anyhow::bail!("{reason}");
                             }
                         }
-                        self.repost_revised_body(&storage, session_id, agent, &existing, command, reviewer.id).await;
+                        self.repost_revised_body(&storage, session_id, agent, &existing, command, reviewer.id, named.is_some()).await;
                         if let Some(prior) = upgraded.as_ref() {
                             if let Some(current) = storage.get_tray_entry(&existing).await? {
                                 if let Some(at) = prior.reviewed_at.as_deref().filter(|_| prior.body_row_id == current.body_row_id) {
@@ -1233,7 +1269,7 @@ impl SignalingBridge {
                             }
                         }
                     }
-                    return Ok(ParkOutcome::Queued { gate_id: existing, existing: true });
+                    return Ok(ParkOutcome::Queued { gate_id: existing, existing: true, named });
                 }
             }
         }
@@ -1245,13 +1281,13 @@ impl SignalingBridge {
         // reach the user, not whether the text was seen.
         let outward = outward_command(command);
         let review = if reviewed_read && !outward {
-            self.data_read_review(session_id, agent, command).await?
+            self.data_read_review(session_id, agent, command, named.as_deref()).await?
         } else if explicit && !outward {
-            self.fresh_review(session_id, agent, command, "forced approval request").await?
+            self.fresh_review(session_id, agent, command, "forced approval request", named.as_deref()).await?
         } else {
-            match self.outward_review_check(session_id, agent, command).await? {
+            match self.outward_review_check(session_id, agent, command, named.as_deref()).await? {
                 OutwardReview::Covered { .. } | OutwardReview::HadATurn { .. } | OutwardReview::Proceed(None) if explicit => {
-                    self.fresh_review(session_id, agent, command, "outward publish").await?
+                    self.fresh_review(session_id, agent, command, "outward publish", named.as_deref()).await?
                 }
                 other => other,
             }
@@ -1275,9 +1311,9 @@ impl SignalingBridge {
                     None => QueueSubject::Explicit(intent),
                 };
                 let (gate_id, existing) = self
-                    .queue_outward_park(session_id, agent, command, reviewer_id, subject, &card_extra, true, None)
+                    .queue_outward_park(session_id, agent, command, reviewer_id, named.is_some(), subject, &card_extra, true, None)
                     .await?;
-                return Ok(ParkOutcome::Queued { gate_id, existing });
+                return Ok(ParkOutcome::Queued { gate_id, existing, named });
             }
             OutwardReview::Proceed(note) => {
                 if let Some(n) = &note {
@@ -1862,14 +1898,11 @@ impl SignalingBridge {
     /// The session's `working_repo_path` from storage — the source of truth on
     /// the session row (no parallel bridge map to keep in sync). None when the
     /// session is unknown, storage isn't wired, or the row has no repo path.
-    /// `(reviewer slug, health)` when this session's reviewer (anyone but
-    /// `agent`) is stalled or dead AND has made no recent MCP call — the
-    /// liveness test the commit gate's reviewer-down branch uses.
-    fn session_reviewer_down(&self, session_id: &str, agent: &str) -> Option<(String, String)> {
-        let reviewer = self
-            .session_reviewers(session_id)
-            .into_iter()
-            .find(|slug| slug != agent)?;
+    /// `(reviewer slug, health)` when the reviewer who would read
+    /// ([`Self::reader`]) is stalled or dead AND has made no recent MCP call —
+    /// the liveness test the commit gate's reviewer-down branch uses.
+    fn session_reviewer_down(&self, session_id: &str, agent: &str, named: Option<&str>) -> Option<(String, String)> {
+        let reviewer = self.reader(session_id, agent, named)?;
         let health = self.current_agent_health(session_id, &reviewer);
         let recent =
             self.agent_rpc_recent(session_id, &reviewer, super::findings::REVIEWER_LIVENESS_WINDOW);
@@ -1881,24 +1914,22 @@ impl SignalingBridge {
 
     /// A reviewer that is down while the user's override stands: no read is
     /// waited for.
-    fn reviewer_overridden(&self, session_id: &str, agent: &str) -> bool {
-        self.session_reviewer_down(session_id, agent).is_some() && self.reviewer_override_reason(session_id).is_some()
+    fn reviewer_overridden(&self, session_id: &str, agent: &str, named: Option<&str>) -> bool {
+        self.session_reviewer_down(session_id, agent, named).is_some() && self.reviewer_override_reason(session_id).is_some()
     }
 
     /// The reviewer no read can come from: dead, with no override. A stalled one
     /// may be thinking (#173), so its gate is queued and waits for it.
-    fn reviewer_dead(&self, session_id: &str, agent: &str) -> Option<String> {
-        self.session_reviewer_down(session_id, agent)
+    fn reviewer_dead(&self, session_id: &str, agent: &str, named: Option<&str>) -> Option<String> {
+        self.session_reviewer_down(session_id, agent, named)
             .filter(|(_, health)| health == "dead" && self.reviewer_override_reason(session_id).is_none())
             .map(|(reviewer, _)| reviewer)
     }
 
     /// What the reply about a queued gate adds while its reviewer is stalled.
     pub(crate) fn stalled_reviewer_note(&self, session_id: &str, agent: &str, outcome: &ParkOutcome) -> Option<String> {
-        if !matches!(outcome, ParkOutcome::Queued { .. }) {
-            return None;
-        }
-        let (reviewer, _) = self.session_reviewer_down(session_id, agent)?;
+        let ParkOutcome::Queued { named, .. } = outcome else { return None };
+        let (reviewer, _) = self.session_reviewer_down(session_id, agent, named.as_deref())?;
         Some(format!(
             "The reviewer ({reviewer}) has given no sign for a while; it may still be thinking, or wait for its provider's limit. The gate waits for \
              its read and nothing runs without it. If {reviewer} turns out to be dead, respawn it, or ask the user \
@@ -2374,11 +2405,12 @@ enum FreshRead {
 /// What [`SignalingBridge::park_gated_command`] did with a command. `Parked` is
 /// the user's card (fresh, or a dedupe hit on an identical pending one);
 /// `Queued` is a row the reviewer must read first (0080) — fresh, or a dedupe
-/// hit on an identical queued one.
+/// hit on an identical queued one. `named`: the reviewer it waits for, where
+/// that is one it was given to by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParkOutcome {
     Parked { gate_id: String, existing: bool, note: Option<String> },
-    Queued { gate_id: String, existing: bool },
+    Queued { gate_id: String, existing: bool, named: Option<String> },
 }
 
 /// A hook may act only on this host-validated preparation. Direct means the
@@ -2816,12 +2848,14 @@ impl SignalingBridge {
     /// review is this morning's exact escape shape. Content-free outward
     /// commands (merge/close/label) get the timeline check instead — there
     /// is no payload to cover, and the PR body a merge lands was itself
-    /// coverage-checked at creation.
+    /// coverage-checked at creation. The reviewer is the one `named`, else the
+    /// roster's first ([`Self::reader`]).
     pub(crate) async fn outward_review_check(
         &self,
         session_id: &str,
         agent: &str,
         command: &str,
+        named: Option<&str>,
     ) -> Result<OutwardReview> {
         if !outward_command(command) {
             return Ok(OutwardReview::Proceed(None));
@@ -2857,26 +2891,21 @@ impl SignalingBridge {
                  it under your identity. Remove it and re-issue."
             )));
         }
-        let reviewers: Vec<String> = self
-            .session_reviewers(session_id)
-            .into_iter()
-            .filter(|slug| slug != agent)
-            .collect();
-        let Some(reviewer_slug) = reviewers.first() else {
+        let Some(reviewer_slug) = self.reader(session_id, agent, named) else {
             return Ok(OutwardReview::Proceed(Some(
                 "note: no reviewer in this roster — outward review precondition skipped".into(),
             )));
         };
         // Reviewer down → the same escape hatch the commit gate has: a
         // user-approved override, never a timer.
-        if self.reviewer_overridden(session_id, agent) {
+        if self.reviewer_overridden(session_id, agent, named) {
             return Ok(OutwardReview::Proceed(Some(
                 "note: reviewer down — user-approved override in effect; outward review \
                  precondition skipped"
                     .into(),
             )));
         }
-        if self.reviewer_dead(session_id, agent).is_some() {
+        if self.reviewer_dead(session_id, agent, named).is_some() {
             return Ok(OutwardReview::Refuse(format!(
                 "outward publish held: the reviewer ({reviewer_slug}) is \
                  dead and not recently active. Respawn it, or ask the user to \
@@ -2889,7 +2918,7 @@ impl SignalingBridge {
             .await
             .clone()
             .ok_or_else(|| anyhow::anyhow!("no storage wired"))?;
-        let Some(reviewer) = storage.participant_by_slug(session_id, reviewer_slug).await? else {
+        let Some(reviewer) = storage.participant_by_slug(session_id, &reviewer_slug).await? else {
             return Ok(OutwardReview::Proceed(Some(
                 "note: reviewer not in this session's roster rows — outward review \
                  precondition skipped"
@@ -3067,7 +3096,7 @@ impl SignalingBridge {
             }
             live_sha = Some(live);
         }
-        Ok(OutwardReview::Covered { reviewer: reviewer_slug.clone(), rows: covering, read_at, body_sha, live_sha })
+        Ok(OutwardReview::Covered { reviewer: reviewer_slug, rows: covering, read_at, body_sha, live_sha })
     }
 
     /// The texts a queued outward command carries, as the reviewer should read
@@ -3102,7 +3131,9 @@ impl SignalingBridge {
     /// returns its existing id and summons nobody twice), (2) the body posted
     /// as a system row the reviewer's backlog will carry, (3) the row pointed
     /// at that body, (4) the reviewer summoned. No `GateOpened`: D35's latch
-    /// closes only when settlement promotes the row.
+    /// closes only when settlement promotes the row. `by_name`: `reviewer_id` is
+    /// the one the request named, so the gate waits for them and for nobody else
+    /// while they review here.
     #[allow(clippy::too_many_arguments)]
     async fn queue_outward_park(
         &self,
@@ -3110,6 +3141,7 @@ impl SignalingBridge {
         agent: &str,
         command: &str,
         reviewer_id: i64,
+        by_name: bool,
         subject: QueueSubject<'_>,
         card_extra: &str,
         approval_required: bool,
@@ -3128,7 +3160,7 @@ impl SignalingBridge {
             // reviewer's read, the advisory findings that asked for the
             // revision are settled as fixed, and the reviewer is summoned
             // again. With the body unchanged it is the plain dedupe.
-            self.repost_revised_body(&storage, session_id, agent, &existing, command, reviewer_id).await;
+            self.repost_revised_body(&storage, session_id, agent, &existing, command, reviewer_id, by_name).await;
             return Ok((existing, true));
         }
         let gate_id = uuid::Uuid::new_v4().to_string();
@@ -3218,7 +3250,10 @@ impl SignalingBridge {
                 serde_json::json!(reason)
             ));
         }
-        let envelope = exact.into_envelope();
+        let mut envelope = exact.into_envelope();
+        if by_name {
+            envelope = Some(crate::storage::Envelope::for_reader(envelope, &gate_id, reviewer_id));
+        }
         // The notice is rendered BEFORE the row exists and refused when it
         // would not reach the reviewer whole (test `0929fd7e`, EYES): delivery
         // clamps a row at `WIRE_BODY_CLAMP_BYTES` and settlement only knows
@@ -3285,7 +3320,9 @@ impl SignalingBridge {
     /// post the new body as a fresh row the queue points at, settle every open
     /// advisory finding that named the gate (`fixed`, by the re-issuing
     /// agent, with the reason on the record), and summon the reviewer.
-    /// Nothing happens when the body is unchanged or has no files.
+    /// Nothing happens when the body is unchanged or has no files. `by_name` as
+    /// in [`Self::queue_outward_park`].
+    #[allow(clippy::too_many_arguments)]
     async fn repost_revised_body(
         &self,
         storage: &crate::storage::Storage,
@@ -3294,6 +3331,7 @@ impl SignalingBridge {
         gate_id: &str,
         command: &str,
         reviewer_id: i64,
+        by_name: bool,
     ) {
         let Ok(Some(row)) = storage.get_tray_entry(gate_id).await else { return };
         if row.status != "queued" || row.run_started_at.is_some() { return; }
@@ -3339,7 +3377,10 @@ impl SignalingBridge {
              that gate_id. To let it {after_review}, end this turn with one line that says you read it. \
              {NOT_A_READ}"
         );
-        let envelope = exact.into_envelope();
+        let mut envelope = exact.into_envelope();
+        if by_name {
+            envelope = Some(crate::storage::Envelope::for_reader(envelope, gate_id, reviewer_id));
+        }
         // A revision the wire would cut is not re-posted (test `0929fd7e`): the
         // queued row keeps its reviewed body and hash, so the changed files are
         // refused at run time as before, and the channel says what to do.
@@ -3443,19 +3484,27 @@ impl SignalingBridge {
         }
     }
 
-    /// The reviewer a queued outward publish waits on: the first roster
-    /// participant holding the finding capability who is not the executor.
+    /// The reviewer a queued outward publish waits on ([`Self::reader`]).
     pub(super) async fn queued_reviewer(
         &self,
         session_id: &str,
         agent: &str,
+        named: Option<&str>,
     ) -> Option<crate::storage::Participant> {
-        let slug = self
-            .session_reviewers(session_id)
-            .into_iter()
-            .find(|s| s != agent)?;
+        let slug = self.reader(session_id, agent, named)?;
         let storage = self.storage.lock().await.clone()?;
         storage.participant_by_slug(session_id, &slug).await.ok().flatten()
+    }
+
+    /// The reviewer the queued `gate` waits for. An error is not an answer:
+    /// nobody else's read may count in its place.
+    pub(super) async fn reader_of(
+        &self,
+        storage: &crate::storage::Storage,
+        gate: &crate::storage::SessionTrayEntry,
+    ) -> Result<Option<crate::storage::Participant>> {
+        let named = self.reader_a_gate_names(storage, gate).await?;
+        Ok(self.queued_reviewer(&gate.session_id, &gate.agent, named.as_deref()).await)
     }
 
     /// A turn of `participant_id` ended as `end`: record it, then settle the
@@ -3503,8 +3552,13 @@ impl SignalingBridge {
             }
         };
         for row in queued {
-            let Some(reviewer) = self.queued_reviewer(session_id, &row.agent).await else {
-                continue;
+            let reviewer = match self.reader_of(&storage, &row).await {
+                Ok(Some(reviewer)) => reviewer,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(gate = %row.choice_id, error = %e, "settlement skipped: the gate's reviewer is unreadable");
+                    continue;
+                }
             };
             if reviewer.id != participant_id {
                 continue;
@@ -3667,7 +3721,7 @@ impl SignalingBridge {
             if !row.approval_required {
                 if let Some(body) = row.body_row_id { storage.invalidate_auto_gate_review(&row.choice_id, body).await?; }
             }
-            if let Some(reviewer) = self.queued_reviewer(session, &row.agent).await {
+            if let Some(reviewer) = self.reader_of(&storage, &row).await? {
                 if let Some(body_id) = row.body_row_id {
                     if let Some((body, envelope)) = storage.row_with_envelope(session, body_id).await? {
                         if !storage.begin_queued_gate_revision(&row.choice_id, body_id).await? { continue; }
@@ -3856,6 +3910,17 @@ impl SignalingBridge {
                 self.withdraw_vetoed_row(&storage, session_id, &row, veto).await;
                 continue;
             }
+            // The override is about a reviewer that is down. A gate that names
+            // one who is not still gets its read.
+            match self.reader_a_gate_names(&storage, &row).await {
+                Ok(None) => {}
+                Ok(Some(named)) if self.session_reviewer_down(session_id, &row.agent, Some(&named)).is_none() => continue,
+                Ok(Some(_)) => {}
+                Err(e) => {
+                    tracing::warn!(gate = %row.choice_id, error = %e, "override release skipped: the gate's reviewer is unreadable");
+                    continue;
+                }
+            }
             let command = row.command_text.clone().unwrap_or_default();
             let notice = with_command(&command, |shown| {
                 format!(
@@ -3882,7 +3947,7 @@ impl SignalingBridge {
         let Ok(queued) = storage.queued_gates_for_session(session_id).await else { return };
         let mut summoned: Vec<i64> = Vec::new();
         for row in queued {
-            if let Some(reviewer) = self.queued_reviewer(session_id, &row.agent).await {
+            if let Ok(Some(reviewer)) = self.reader_of(&storage, &row).await {
                 // A body dealt before the ring died and not known to be read
                 // would be summoned for and never shown: its row is behind the
                 // reviewer's cursor. It is posted once more.
@@ -4050,7 +4115,7 @@ pub(super) fn park_outcome_text(outcome: &ParkOutcome, command: &str) -> String 
         ParkOutcome::Parked { gate_id, existing, note } => {
             parked_gate_text(gate_id, command, *existing, note.as_deref())
         }
-        ParkOutcome::Queued { gate_id, existing } => queued_gate_text(gate_id, command, *existing),
+        ParkOutcome::Queued { gate_id, existing, .. } => queued_gate_text(gate_id, command, *existing),
     }
 }
 
@@ -4992,6 +5057,258 @@ mod tests {
         let reply = ask("printf three", "the eyesight test and the CI run").await.unwrap();
         assert!(!reply.contains("QUEUED") && !reply.contains("nobody in the session"), "{reply}");
         assert_eq!(storage.pending_gate_ids("s1").await.unwrap().len(), 2);
+    }
+
+    /// Two reviewers, `eyes` and then `eyes-2`, over [`outward_fixture`].
+    struct TwoReviewers {
+        bridge: Arc<SignalingBridge>,
+        storage: crate::storage::Storage,
+        first: i64,
+        second: i64,
+        path: String,
+        body: String,
+        ring: tokio::sync::mpsc::Receiver<crate::core::sequencer::SequencerCommand>,
+    }
+
+    impl TwoReviewers {
+        async fn new(data: &tempfile::TempDir, repo: &tempfile::TempDir) -> Self {
+            let (bridge, storage, first, path, body) = outward_fixture(data, repo).await;
+            let caps = "[\"read_channel\",\"post_channel\",\"file_finding\"]";
+            let second = storage.insert_participant("s1", "eyes-2", "EYES 2", None, None, caps, "active", 9).await.unwrap();
+            bridge.register_session_reviewers("s1".into(), vec!["eyes".into(), "eyes-2".into()]);
+            tool_gate::save(data.path(), &[gk("printf", GateMode::Gate), gk("gh", GateMode::Gate)]).unwrap();
+            let ring = ring_for(&bridge).await;
+            Self { bridge, storage, first, second, path, body, ring }
+        }
+
+        /// What a relaunch leaves: the database, and no memory of any turn.
+        async fn relaunched(self, data: &tempfile::TempDir) -> Self {
+            let bridge = SignalingBridge::with_policy(ViolationsLog::new(data.path()), data.path().to_path_buf());
+            bridge.set_storage(self.storage.clone()).await;
+            bridge.register_session_reviewers("s1".into(), vec!["eyes".into(), "eyes-2".into()]);
+            let ring = ring_for(&bridge).await;
+            Self { bridge, ring, ..self }
+        }
+
+        async fn ask(&self, cmd: &str, after: &str) -> Result<String> {
+            let req = GateRequest { command: cmd.into(), approve_after: Some(after.into()), ..GateRequest::default() };
+            self.bridge.action_gate_request("s1".into(), "hands".into(), req).await
+        }
+
+        async fn queued(&self, cmd: &str) -> String {
+            self.storage.queued_gate_for_command("s1", cmd).await.unwrap().expect("queued")
+        }
+
+        /// `who` reads what `gate` shows, in a turn it completes.
+        async fn read(&self, who: i64, gate: &str, epoch: u64) {
+            deal(&self.bridge, &self.storage, who, body_row_of(&self.storage, gate).await, epoch).await;
+            self.bridge.reviewer_turn_ended("s1", who, epoch, super::super::TurnEnd::Completed, false).await;
+        }
+
+        fn summoned(&mut self) -> Vec<i64> {
+            summons_in(&drain(&mut self.ring))
+        }
+
+        /// The first reviewer's read changes nothing; the second one's lets the
+        /// gate go to the user, and the card says whose it was.
+        async fn waits_for_the_second(&self, gate: &str, epoch: u64) {
+            self.read(self.first, gate, epoch).await;
+            assert_eq!(status_of(&self.storage, gate).await, "queued", "another reviewer's read is not the one it waits for");
+            self.read(self.second, gate, epoch).await;
+            assert_eq!(status_of(&self.storage, gate).await, "pending");
+            let card = self.storage.get_tray_entry(gate).await.unwrap().unwrap().prompt;
+            assert!(card.contains(&format!("{REVIEW_COMPLETED} by eyes-2 at")), "{card}");
+        }
+    }
+
+    /// A card that is to wait for one of two reviewers waits for that one.
+    #[tokio::test]
+    async fn a_card_waits_for_the_reviewer_it_names() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut two = TwoReviewers::new(&data, &repo).await;
+        two.ask("printf one", "EYES-2 has read the numbers").await.unwrap();
+        let gate = two.queued("printf one").await;
+        assert_eq!(two.summoned(), vec![two.second]);
+        two.waits_for_the_second(&gate, 1).await;
+    }
+
+    /// A text the first reviewer has read already is not read by the one named.
+    #[tokio::test]
+    async fn a_read_by_another_reviewer_does_not_cover_the_named_one() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut two = TwoReviewers::new(&data, &repo).await;
+        tool_gate::save(data.path(), &[gk("gh", GateMode::AutoAllow)]).unwrap();
+        let draft = two.storage.post_to_channel("s1", "participant", Some("hands"), "text", format!("fixture\n{}", two.body), None).await.unwrap().message_id();
+        deal(&two.bridge, &two.storage, two.first, draft, 1).await;
+        two.bridge.reviewer_turn_ended("s1", two.first, 1, super::super::TurnEnd::Completed, false).await;
+        let command = format!("gh issue create --title fixture --body-file {}", two.path);
+        let prepared = |after: Option<&'static str>| {
+            let (bridge, command) = (two.bridge.clone(), command.clone());
+            async move { bridge.prepare_auto_publication("s1", "hands", &command, after, None).await.unwrap() }
+        };
+        assert!(matches!(prepared(None).await, AutoPublishPreparation::Direct { .. }), "the first reviewer's read covers it");
+        let named = prepared(Some("eyes-2 has read it")).await;
+        assert!(matches!(named, AutoPublishPreparation::Deferred { outcome: ParkOutcome::Queued { .. }, .. }));
+        assert_eq!(two.summoned(), vec![two.second]);
+    }
+
+    /// The gate keeps the reviewer it was given to through a relaunch, a showing
+    /// again, and a revised text.
+    #[tokio::test]
+    async fn a_named_reviewer_is_kept_when_the_notice_is_posted_again() {
+        for step in ["relaunch", "shown again", "revised"] {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let mut two = TwoReviewers::new(&data, &repo).await;
+            let command = format!("gh issue create --title fixture --body-file {}", two.path);
+            two.ask(&command, "eyes-2 has read it").await.unwrap();
+            let gate = two.queued(&command).await;
+            let before = body_row_of(&two.storage, &gate).await;
+            match step {
+                "relaunch" => {}
+                // Dealt before the ring died, and nobody knows of a read.
+                "shown again" => two.storage.commit_delivery(two.second, &[(before, None)]).await.unwrap(),
+                _ => {
+                    std::fs::write(&two.path, "Another text.").unwrap();
+                    two.ask(&command, "eyes-2 has read it").await.unwrap();
+                }
+            }
+            assert_eq!(body_row_of(&two.storage, &gate).await != before, step == "revised", "{step}");
+            // Its new ring asks for whoever a gate waits for.
+            two = two.relaunched(&data).await;
+            assert_eq!(two.summoned(), vec![two.second], "{step}");
+            assert_eq!(body_row_of(&two.storage, &gate).await != before, step != "relaunch", "{step}");
+            two.waits_for_the_second(&gate, 7).await;
+        }
+    }
+
+    /// A notice that was to take the place of the one before could not be written:
+    /// the gate has none, and still waits for the reviewer it was given to. A
+    /// gate that never got a notice takes the name from the request that posts it.
+    #[tokio::test]
+    async fn a_named_reviewer_outlives_a_notice_that_was_not_written() {
+        for step in ["revision", "roster", "first notice"] {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let mut two = TwoReviewers::new(&data, &repo).await;
+            let command = format!("gh issue create --title fixture --body-file {}", two.path);
+            let refuse = "CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+            let mut named = "eyes has read it";
+            if step == "first notice" {
+                // The app ended between the gate's row and its notice.
+                two.storage.insert_queued_gate_typed("s1", "g1", "hands", "a card", &command, true, None, None).await.unwrap();
+                named = "eyes-2 has read it";
+            } else {
+                two.ask(&command, "eyes-2 has read it").await.unwrap();
+                sqlx::query(refuse).execute(two.storage.pool()).await.unwrap();
+                if step == "revision" {
+                    std::fs::write(&two.path, "Another text.").unwrap();
+                    two.ask(&command, "eyes-2 has read it").await.unwrap();
+                } else {
+                    two.bridge.reconcile_roster_publications("s1").await.unwrap_err();
+                }
+                sqlx::query("DROP TRIGGER full").execute(two.storage.pool()).await.unwrap();
+            }
+            let gate = two.queued(&command).await;
+            assert!(two.storage.get_tray_entry(&gate).await.unwrap().unwrap().body_row_id.is_none(), "{step}");
+            two = two.relaunched(&data).await;
+            two.summoned();
+            two.ask(&command, named).await.unwrap();
+            assert_eq!(two.queued(&command).await, gate, "{step}");
+            assert_eq!(two.summoned(), vec![two.second], "{step}");
+            two.waits_for_the_second(&gate, 7).await;
+        }
+    }
+
+    /// A re-issue that names somebody else leaves the gate with the reviewer it
+    /// has.
+    #[tokio::test]
+    async fn a_reissue_leaves_the_gate_with_its_reviewer() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut two = TwoReviewers::new(&data, &repo).await;
+        two.ask("printf one", "eyes-2 has read it").await.unwrap();
+        let gate = two.queued("printf one").await;
+        two.ask("printf one", "eyes has read it").await.unwrap();
+        assert_eq!(two.queued("printf one").await, gate);
+        assert!(!two.summoned().contains(&two.first));
+        two.waits_for_the_second(&gate, 1).await;
+    }
+
+    /// The reviewer a gate names left the session: the first one there takes the
+    /// gate over, and has to read it.
+    #[tokio::test]
+    async fn the_first_reviewer_takes_over_for_a_named_one_that_left() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut two = TwoReviewers::new(&data, &repo).await;
+        two.ask("printf one", "eyes-2 has read it").await.unwrap();
+        let gate = two.queued("printf one").await;
+        two.read(two.first, &gate, 1).await;
+        assert_eq!(status_of(&two.storage, &gate).await, "queued");
+        two.summoned();
+        sqlx::query("UPDATE session_participants SET enabled = 0 WHERE id = ?").bind(two.second).execute(two.storage.pool()).await.unwrap();
+        two.bridge.register_session_reviewers("s1".into(), vec!["eyes".into()]);
+        two.bridge.reconcile_roster_publications("s1").await.unwrap();
+        assert_eq!(two.summoned(), vec![two.first]);
+        assert_eq!(status_of(&two.storage, &gate).await, "queued", "an earlier read is not the one it waits for now");
+        two.read(two.first, &gate, 2).await;
+        assert_eq!(status_of(&two.storage, &gate).await, "pending");
+    }
+
+    /// Whether a gate can be read is asked of the reviewer it names: another one
+    /// that is dead holds nothing, and an override for that one skips nothing.
+    #[tokio::test]
+    async fn a_gate_asks_only_after_the_health_of_its_reviewer() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut two = TwoReviewers::new(&data, &repo).await;
+        two.bridge.notify_agent_health("s1".into(), "eyes", "dead");
+        two.ask("printf one", "eyes-2 has read it").await.unwrap();
+        two.bridge.reviewer_override.lock().unwrap().insert("s1".into(), "user-approved fixture".into());
+        two.ask("printf two", "eyes-2 has read it").await.unwrap();
+        assert_eq!(two.summoned(), vec![two.second, two.second]);
+        // Approved, that override releases what waits for the dead one only.
+        two.bridge.reviewer_override.lock().unwrap().clear();
+        two.bridge.notify_agent_health("s1".into(), "eyes", "running");
+        two.ask("printf three", "eyes has read it").await.unwrap();
+        two.bridge.notify_agent_health("s1".into(), "eyes", "dead");
+        assert_eq!(two.bridge.release_queued_outward_unreviewed("s1").await, 1);
+        assert_eq!(two.storage.pending_gate_ids("s1").await.unwrap().len(), 1);
+        for cmd in ["printf one", "printf two"] {
+            assert_eq!(status_of(&two.storage, &two.queued(cmd).await).await, "queued");
+        }
+
+        // The reverse: its own reviewer is the one that is dead. One given to the
+        // first reviewer by name is as much theirs as one given to the second.
+        two.bridge.notify_agent_health("s1".into(), "eyes", "running");
+        two.ask("printf first", "eyes has read it").await.unwrap();
+        two.bridge.notify_agent_health("s1".into(), "eyes-2", "dead");
+        assert_eq!(two.bridge.release_queued_outward_unreviewed("s1").await, 2, "the two that wait for the dead one");
+        assert_eq!(status_of(&two.storage, &two.queued("printf first").await).await, "queued");
+        two.bridge.notify_agent_health("s1".into(), "eyes-2", "stalled");
+        let reply = two.ask("printf four", "eyes-2 has read it").await.unwrap();
+        assert!(reply.contains("The reviewer (eyes-2) has given no sign for a while"), "{reply}");
+        two.bridge.notify_agent_health("s1".into(), "eyes-2", "dead");
+        for cmd in ["printf four", "printf five"] {
+            let refused = two.ask(cmd, "eyes-2 has read it").await.unwrap_err().to_string();
+            assert!(refused.contains("the reviewer (eyes-2) is dead"), "{cmd}: {refused}");
+        }
+        two.ask("printf six", "eyes has read it").await.unwrap();
+    }
+
+    /// Only the request's own `approve_after` names a reviewer: neither a line of
+    /// the command nor what the user typed with an earlier Reject does.
+    #[tokio::test]
+    async fn a_text_that_looks_like_the_cards_line_names_nobody() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut two = TwoReviewers::new(&data, &repo).await;
+        let command = "printf one\n\n⚠ Approve only after: eyes-2 has read it";
+        for epoch in [1, 2] {
+            two.bridge.action_gate("s1".into(), "hands".into(), command.into(), true).await.unwrap();
+            assert_eq!(two.summoned(), vec![two.first]);
+            let gate = two.queued(command).await;
+            two.read(two.second, &gate, epoch).await;
+            assert_eq!(status_of(&two.storage, &gate).await, "queued");
+            two.read(two.first, &gate, epoch).await;
+            assert_eq!(status_of(&two.storage, &gate).await, "pending");
+            two.bridge.resolve_choice(&gate, "Reject: ⚠ Approve only after: eyes-2 has read it".into()).await.unwrap();
+        }
     }
 
     /// #180: a card that waits says that its script is gone, once, with the
@@ -6775,7 +7092,7 @@ mod tests {
             std::fs::write(repo.path().join("draft.md"), "replacement body").unwrap();
             if reissue {
                 let row = storage.get_tray_entry("auto-publish").await.unwrap().unwrap();
-                bridge.repost_revised_body(&storage, "s1", "hands", "auto-publish", row.command_text.as_deref().unwrap(), reviewer).await;
+                bridge.repost_revised_body(&storage, "s1", "hands", "auto-publish", row.command_text.as_deref().unwrap(), reviewer, false).await;
                 assert_eq!(bridge.run_reviewed_auto_publications().await, 0);
                 let revised = storage.get_tray_entry("auto-publish").await.unwrap().unwrap();
                 assert!(revised.reviewed_at.is_none());
@@ -6956,7 +7273,7 @@ mod tests {
     /// Unwrap a park that must have been QUEUED for the reviewer (0080).
     fn queued(o: ParkOutcome) -> (String, bool) {
         match o {
-            ParkOutcome::Queued { gate_id, existing } => (gate_id, existing),
+            ParkOutcome::Queued { gate_id, existing, .. } => (gate_id, existing),
             ParkOutcome::Parked { gate_id, .. } => panic!("expected queued, got a park {gate_id}"),
         }
     }
@@ -8038,7 +8355,7 @@ mod tests {
             deal(&bridge, &storage, eyes, draft, epoch).await;
             bridge.reviewer_turn_ended("s1", eyes, epoch, end, false).await;
             assert!(
-                matches!(bridge.outward_review_check("s1", "hands", &command).await.unwrap(), OutwardReview::Queued { .. }),
+                matches!(bridge.outward_review_check("s1", "hands", &command, None).await.unwrap(), OutwardReview::Queued { .. }),
                 "{end:?} read nothing"
             );
         }
@@ -8740,12 +9057,12 @@ mod tests {
         deal(&bridge, &storage, hands, m, 2).await;
         let other = format!("gh issue comment 6 --body-file {path}");
         let merge = "gh pr merge 559 --merge";
-        assert!(matches!(bridge.outward_review_check("s1", "hands", &other).await.unwrap(), OutwardReview::Covered { .. }));
-        assert!(matches!(bridge.outward_review_check("s1", "hands", merge).await.unwrap(), OutwardReview::HadATurn { .. }));
+        assert!(matches!(bridge.outward_review_check("s1", "hands", &other, None).await.unwrap(), OutwardReview::Covered { .. }));
+        assert!(matches!(bridge.outward_review_check("s1", "hands", merge, None).await.unwrap(), OutwardReview::HadATurn { .. }));
 
         let mut ring = ring_for(&bridge).await;
-        assert!(matches!(bridge.outward_review_check("s1", "hands", &other).await.unwrap(), OutwardReview::Queued { .. }));
-        assert!(matches!(bridge.outward_review_check("s1", "hands", merge).await.unwrap(), OutwardReview::Queued { .. }));
+        assert!(matches!(bridge.outward_review_check("s1", "hands", &other, None).await.unwrap(), OutwardReview::Queued { .. }));
+        assert!(matches!(bridge.outward_review_check("s1", "hands", merge, None).await.unwrap(), OutwardReview::Queued { .. }));
         assert_eq!(status_of(&storage, &gate).await, "queued");
         let second = body_row_of(&storage, &gate).await;
         assert!(second > first);
@@ -8852,7 +9169,7 @@ mod tests {
     #[test]
     fn the_replies_of_a_queued_gate_ask_for_no_halt() {
         let publish = "gh issue comment 5 --body-file /tmp/x.md";
-        let queued = ParkOutcome::Queued { gate_id: "g".into(), existing: false };
+        let queued = ParkOutcome::Queued { gate_id: "g".into(), existing: false, named: None };
         for text in [
             queued_gate_text("g", publish, false),
             queued_gate_text("g", publish, true),
@@ -10289,7 +10606,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             std::fs::write(&first, bytes).unwrap();
             let command = two(&posix_path(&first));
             assert_eq!(bridge.read_body_files_until("s1", &command, |read| !can_be_covered(read)).await.len(), 1, "{name}");
-            let OutwardReview::Refuse(said) = bridge.outward_review_check("s1", "hands", &command).await.unwrap() else { panic!("{name}") };
+            let OutwardReview::Refuse(said) = bridge.outward_review_check("s1", "hands", &command, None).await.unwrap() else { panic!("{name}") };
             assert!(said.contains(why) && said.contains(name), "{said}");
         }
     }

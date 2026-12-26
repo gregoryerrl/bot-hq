@@ -664,7 +664,7 @@ async fn handle_tool_gate(body: Incoming, bridge: Arc<SignalingBridge>) -> Respo
             Ok(AutoPublishPreparation::Deferred { outcome, approval_required }) => {
                 let queued = matches!(outcome, ParkOutcome::Queued { .. });
                 let (gate_id, existing) = match outcome {
-                    ParkOutcome::Queued { gate_id, existing } | ParkOutcome::Parked { gate_id, existing, .. } => (gate_id, existing),
+                    ParkOutcome::Queued { gate_id, existing, .. } | ParkOutcome::Parked { gate_id, existing, .. } => (gate_id, existing),
                 };
                 text_response(StatusCode::OK, &json!({"gate_id": gate_id, "existing": existing,
                     "queued": queued, "approval_required": approval_required}).to_string())
