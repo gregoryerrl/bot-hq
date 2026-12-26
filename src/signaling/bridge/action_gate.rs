@@ -2047,13 +2047,15 @@ impl SignalingBridge {
 
     /// Why an approved push does not run: a repository it was parked for is not
     /// the one that is there now, or the card does not name each one that it
-    /// would push from. `rerun` is a push that bot-hq would run again.
+    /// would push from. `needs_one`: a push that bot-hq would run again, or a
+    /// card that says a push is held for it.
     pub(super) async fn moved_push_place(
         &self,
         session_id: &str,
         command: &str,
         pinned_json: Option<&str>,
         rerun: bool,
+        needs_one: bool,
     ) -> Option<(String, String)> {
         let pins: std::collections::BTreeMap<String, String> = all_pins(pinned_json);
         let places: Vec<(String, String)> = pins
@@ -2062,7 +2064,7 @@ impl SignalingBridge {
             .collect();
         let now = self.push_places(session_id, command).await;
         let unnamed = match &now {
-            Ok(now) => (rerun && places.is_empty()) || now.iter().any(|(folder, _)| !places.iter().any(|(named, _)| named == folder)),
+            Ok(now) => (needs_one && places.is_empty()) || now.iter().any(|(folder, _)| !places.iter().any(|(named, _)| named == folder)),
             // With a card that names them, what moved is told below.
             Err(_) => places.is_empty(),
         };
@@ -4230,10 +4232,22 @@ mod tests {
         std::fs::rename(repo.path().join("inner"), repo.path().join("away-too")).unwrap();
         let pins = serde_json::json!({ place: "repository:none" }).to_string();
         for command in [command, "true && cd inner && git push"] {
-            assert!(bridge.moved_push_place("s1", command, Some(&pins), false).await.is_some(), "{command}");
-            assert!(bridge.moved_push_place("s1", command, None, false).await.is_some(), "{command}");
+            assert!(bridge.moved_push_place("s1", command, Some(&pins), false, false).await.is_some(), "{command}");
+            assert!(bridge.moved_push_place("s1", command, None, false, false).await.is_some(), "{command}");
         }
-        assert!(bridge.moved_push_place("s1", "echo a push", None, false).await.is_none());
+        assert!(bridge.moved_push_place("s1", "echo a push", None, false, false).await.is_none());
+        std::fs::rename(repo.path().join("away-too"), repo.path().join("inner")).unwrap();
+
+        // What the card was asked for counts, not what the check would say now:
+        // since then the repository got a hook of bot-hq's, and asks itself.
+        bridge.action_gate("s1".into(), "hands".into(), command.into(), false).await.unwrap();
+        let gate = storage.pending_gate_ids("s1").await.unwrap().pop().unwrap();
+        storage.set_tray_pinned_scripts(&gate, "{}").await.unwrap();
+        crate::policy::hooks::install_hooks(&repo.path().join("inner"), data.path(), None).unwrap();
+        assert_eq!(bridge.push_verdict("s1", command).await, None);
+        bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
+        let refusal = storage.get_tray_entry(&gate).await.unwrap().unwrap().run_refusal;
+        assert_eq!(refusal.as_deref(), Some("the card names no repository for this push"));
     }
 
     /// Publishing under `auto_allow` does not carry such a push past the card.

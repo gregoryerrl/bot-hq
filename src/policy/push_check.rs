@@ -56,6 +56,10 @@ const WRITE_IT_OUT: &str = "NOT RUN: bot-hq cannot tell which repository this pu
 const HOOK_MUST_RUN: &str = "NOT RUN: bot-hq's push hook must run, and this command turns it off (`--no-verify`, another \
     hooks folder, or another git configuration). Push without that. Nothing was parked.";
 
+/// What the card of a held push says ([`PushVerdict::Hold`]): by this it is
+/// known as one when it is answered, whatever the check would say by then.
+pub(crate) const HELD: &str = "whose push hook is not bot-hq's, so it is held for approval";
+
 /// Whether `command` can hold a push at all, before anything is asked about it.
 /// The shell joins `pu"sh"` and `pu\sh` to the same word.
 pub fn may_push(command: &str) -> bool {
@@ -210,7 +214,7 @@ fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option
             held_in.push(push.place_in(folder));
             held.get_or_insert_with(|| {
                 let forced = push.forced.as_deref().map(|word| format!("; {}", forcing(word))).unwrap_or_default();
-                format!("this push runs in {}, whose push hook is not bot-hq's, so it is held for approval{forced}", push.place_in(folder).display())
+                format!("this push runs in {}, {HELD}{forced}", push.place_in(folder).display())
             });
         }
     }
