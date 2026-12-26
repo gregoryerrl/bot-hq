@@ -116,7 +116,7 @@ impl SignalingBridge {
         };
         // Before it is cut: a page that ends inside an address shows a half of
         // it that no mask knows, and the next page shows the other.
-        let text = super::account_mask::AccountMask::read(storage).await?.text(&text).unwrap_or(text);
+        let text = super::account_mask::without_addresses(storage, text).await?;
         anyhow::ensure!(
             offset_bytes <= text.len() && text.is_char_boundary(offset_bytes),
             "offset_bytes must be a UTF-8 boundary in this halt's text"
@@ -310,6 +310,35 @@ mod tests {
         for (offset, shown) in [(0, "As [address] ."), (3, "[address] ."), (4, "address] .")] {
             let page = control(&r, json!({"action": "halt", "session_id": "t", "halt_id": id, "offset_bytes": offset})).await.unwrap();
             assert_eq!((page["body"].as_str(), &page["total_bytes"]), (Some(shown), &json!(14)));
+        }
+    }
+
+    /// The same for the pages of a document and of a card, whose own hash stays
+    /// that of the card as it is.
+    #[tokio::test]
+    async fn an_address_on_an_edge_is_in_no_page_of_a_document_or_a_card() {
+        let r = rig().await;
+        let address = "first.last@example.com";
+        let roster = r.storage.participants_for_session("t").await.unwrap();
+        r.storage.set_account_at_spawn(roster[0].id, "/accounts/two", Some(address), None).await.unwrap();
+        for before in (PAGE_BYTES - 400..PAGE_BYTES).step_by(address.len() / 2) {
+            let text = format!("{} {address} is signed in", "w".repeat(before - 1));
+            r.storage.upsert_session_document("t", "notes", &text, None).await.unwrap();
+            let card = format!("q{before}");
+            r.storage.insert_tray_entry("t", &card, "hands", crate::storage::QuestionKind::Choice, &text, None, None, None).await.unwrap();
+            for request in [json!({"action": "document", "session_id": "t", "slug": "notes"}), json!({"action": "choice", "choice_id": card})] {
+                let (mut said, mut offset) = (String::new(), json!(0));
+                while !offset.is_null() {
+                    let mut request = request.clone();
+                    request["offset_bytes"] = offset;
+                    let page = control(&r, request).await.unwrap();
+                    let body = page["body"].as_str().unwrap();
+                    assert!(body.len() <= PAGE_BYTES && !body.contains("first") && !body.contains("example"), "{before}: {}", &body[body.len().saturating_sub(40)..]);
+                    said += body;
+                    offset = page["next_offset_bytes"].clone();
+                }
+                assert!(said.contains("w [address] is signed in"), "{before}");
+            }
         }
     }
 

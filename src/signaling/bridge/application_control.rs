@@ -727,6 +727,10 @@ impl SignalingBridge {
                     .await?
                     .context("choice does not exist")?;
                 let body = serde_json::to_string(&row)?;
+                use sha2::{Digest, Sha256};
+                // Of the row as it is: what the answer claim recomputes.
+                let sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
+                let body = super::account_mask::without_addresses(storage, body).await?;
                 anyhow::ensure!(
                     offset_bytes <= body.len() && body.is_char_boundary(offset_bytes),
                     "offset_bytes must be a UTF-8 boundary in this choice"
@@ -735,11 +739,9 @@ impl SignalingBridge {
                     &body,
                     offset_bytes.saturating_add(5000).min(body.len()),
                 );
-                use sha2::{Digest, Sha256};
-                // Beside the row, never inside it: `sha256` stays the hash of
-                // the row alone, which is what the answer claim recomputes.
+                // Beside the row, never inside it.
                 let explained = self.explain_tray_row(&row).await;
-                let mut reply = json!({"choice_id":row.choice_id,"session_id":row.session_id,"sha256":format!("{:x}",Sha256::digest(body.as_bytes())),
+                let mut reply = json!({"choice_id":row.choice_id,"session_id":row.session_id,"sha256":sha256,
                     "total_bytes":body.len(),"offset_bytes":offset_bytes,"body":&body[offset_bytes..end],"next_offset_bytes":(end<body.len()).then_some(end),
                     "explained": explained});
                 if super::card_note::shown_to(actor, &row.session_id) {
@@ -756,15 +758,16 @@ impl SignalingBridge {
                     .session_document_by_slug(&session_id, &slug)
                     .await?
                     .context("document does not exist")?;
+                let body = super::account_mask::without_addresses(storage, doc.body).await?;
                 anyhow::ensure!(
-                    offset_bytes <= doc.body.len() && doc.body.is_char_boundary(offset_bytes),
+                    offset_bytes <= body.len() && body.is_char_boundary(offset_bytes),
                     "offset_bytes must be a UTF-8 boundary in this document"
                 );
                 let end = crate::text::floor_char_boundary(
-                    &doc.body,
-                    offset_bytes.saturating_add(5000).min(doc.body.len()),
+                    &body,
+                    offset_bytes.saturating_add(5000).min(body.len()),
                 );
-                json!({"slug":doc.slug,"updated_at":doc.updated_at,"total_bytes":doc.body.len(),"offset_bytes":offset_bytes,"body":&doc.body[offset_bytes..end],"next_offset_bytes": (end < doc.body.len()).then_some(end)})
+                json!({"slug":doc.slug,"updated_at":doc.updated_at,"total_bytes":body.len(),"offset_bytes":offset_bytes,"body":&body[offset_bytes..end],"next_offset_bytes": (end < body.len()).then_some(end)})
             }
             Audit {
                 session_id,

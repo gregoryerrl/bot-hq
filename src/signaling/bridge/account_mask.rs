@@ -56,6 +56,12 @@ impl AccountMask {
     }
 }
 
+/// `text` for a controller, before it is cut into pages: a page that ends
+/// inside an address shows a half that no mask knows.
+pub(super) async fn without_addresses(storage: &Storage, text: String) -> Result<String> {
+    Ok(AccountMask::read(storage).await?.text(&text).unwrap_or(text))
+}
+
 /// Where `address` stands in `low` around the `@` at `at`: whole, or cut by
 /// the text's own start or end — a page or a line ends where its size says,
 /// and the half that shows would name the account all the same.
