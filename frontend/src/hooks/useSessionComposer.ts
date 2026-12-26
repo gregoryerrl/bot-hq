@@ -280,13 +280,15 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
       try {
         // After a change that is on its way, which would come back after it.
         await inTurn(sessionId, async () => {
-          const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
-          // The box takes the words it shows for a draft again when this ends
-          // well: words that were delivered would be sent twice, and those
-          // staged since would be lost.
-          if (!now) throw new Error("nothing is staged any more: it was delivered, or taken back elsewhere");
-          if (now.text !== (stagedResp?.text ?? "")) throw new Error("another message is staged now; look again");
-          await invoke("unstage_user_response", { sessionId, read: { held: now } });
+          // What this page shows, whole, and nothing else: the box takes its
+          // words for a draft again when this ends well, and words that were
+          // delivered would be sent twice, those staged since be lost.
+          try {
+            await invoke("unstage_user_response", { sessionId, read: { held: stagedResp } });
+          } catch (e) {
+            const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+            throw now ? e : new Error("nothing is staged any more: it was delivered, or taken back elsewhere");
+          }
           // Those another page staged meanwhile too.
           const mine = stagedFor(useTrayStaging.getState().staged, sessionId);
           handOver(sessionId, trayRows.filter((r) => r.user_only_reason && mine[r.choice_id]).map((r) => r.choice_id), false);

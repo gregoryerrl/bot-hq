@@ -264,23 +264,16 @@ describe("useSessionComposer", () => {
       expect(store()).toEqual({ staged: { "c-1": "Yes" }, held: ["c-1"] });
     });
 
-    const next = { text: "and this", picks: [] };
     it.each([
-      ["before it is read again", "get_staged_response", null],
-      ["before it is taken back", "unstage_user_response", null],
-      ["before it is read again, with another staged since", "get_staged_response", next],
-      ["before it is taken back, with another staged since", "unstage_user_response", next],
-    ])("makes no draft of a message that was delivered %s", async (_, at, since) => {
+      ["and nothing since", null],
+      ["and another since", { text: "and this", picks: [] }],
+    ])("makes no draft of a message that was delivered, %s", async (_, since) => {
       slot = { text: "later", picks: [] };
       const key = "bothq:draft:s-one";
       localStorage.removeItem(key);
       const page = await both();
       const box = render(createElement(ChatInput, { ...page.current.page.inputProps, draftKey: key, activity: "busy" }));
-      const answer = mockInvoke.getMockImplementation()!;
-      mockInvoke.mockImplementation(async (cmd, args) => {
-        if (cmd === at) slot = since;
-        return answer(cmd, args);
-      });
+      slot = since;
       fireEvent.click(box.getByRole("button", { name: "Staged" }));
       expect(await box.findByRole("alert")).toBeInTheDocument();
       expect(localStorage.getItem(key)).toBeNull();
@@ -289,14 +282,34 @@ describe("useSessionComposer", () => {
       expect(page.current.page.inputProps.stagedText).toBe(since?.text ?? null);
     });
 
-    it("takes everything back after a change that is on its way", async () => {
+    it.each([
+      ["other answers alone", "", [pick("c-1")], [pick("c-2")]],
+      ["another answer to the same card", "", [pick("c-1")], [pick("c-1", "No")]],
+      ["the same words with other answers", "later", [pick("c-1")], [pick("c-2")]],
+    ])("takes back only what it shows, not %s staged since", async (_, text, shown, since) => {
+      slot = { text, picks: shown };
+      const at = await both();
+      const takeBack = () => act(() => at.current.page.inputProps.onUnstage());
+      slot = { text, picks: since };
+      await expect(takeBack()).rejects.toThrow("what is staged has changed");
+      expect(slot).toEqual({ text, picks: since });
+      // It shows them now.
+      await settled();
+      await takeBack();
+      expect(slot).toBeNull();
+    });
+
+    it("takes everything back after a change that is on its way, once it is shown", async () => {
       slot = { text: "later", picks: [] };
       const at = await both();
       await act(async () => {
         const there = at.current.radio.stage("", [pick("c-2")]);
-        await Promise.allSettled([there, at.current.page.inputProps.onUnstage()]);
+        await expect(at.current.page.inputProps.onUnstage()).rejects.toThrow("what is staged has changed");
+        await there;
       });
+      expect(slot).toEqual({ text: "later", picks: [pick("c-2")] });
       await settled();
+      await act(() => at.current.page.inputProps.onUnstage());
       expect(slot).toBeNull();
     });
   });
