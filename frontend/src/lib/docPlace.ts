@@ -16,14 +16,23 @@ const reads = (heading: string) =>
     .replace(/\s+/g, " ")
     .trim();
 
+/** The most characters a part keeps of its heading; of a longer one it has these
+ *  and "…" (`HEADING_MAX` in `record_index/parts.rs`). */
+const HEADING_MAX = 200;
+
 /** Which of a drawn document's headings a place stands under: `down` is how far
  *  down the document each stands, from 0 to 1. Of several that read the same,
  *  the one nearest to where the part should stand. Null when none does. */
 export function headingOf(place: DocPlace, headings: { text: string; down: number }[]): number | null {
   if (place.heading === null) return null;
-  const wanted = reads(place.heading);
+  const kept = [...place.heading];
+  // A cut one is compared as far as it goes, without a link the cut left open.
+  const cut = kept.length > HEADING_MAX;
+  const wanted = reads(cut ? kept.slice(0, HEADING_MAX).join("").replace(/\[[^\]]*(\](\([^)]*)?)?$/, "") : place.heading);
+  if (!wanted) return null;
+  const same = (text: string) => (cut ? reads(text).startsWith(wanted) : reads(text) === wanted);
   const far = (i: number) => Math.abs(headings[i]!.down - downOf(place));
-  return headings.reduce<number | null>((best, h, i) => (reads(h.text) === wanted && (best === null || far(i) < far(best)) ? i : best), null);
+  return headings.reduce<number | null>((best, h, i) => (same(h.text) && (best === null || far(i) < far(best)) ? i : best), null);
 }
 
 /** About how far down its document a part stands. */

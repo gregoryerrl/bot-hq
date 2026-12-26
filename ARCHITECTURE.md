@@ -3788,8 +3788,9 @@ what was indexed. Searched: messages of the kinds `text`, `system_notice` and
 `system_prompt` (tool calls and results are not), session documents but their
 archived versions, cut into parts of at most 6,000 bytes at headings and blank
 lines (each part carries the first 200 characters of its heading, since a long
-section gives the same one to many parts), tray cards with their options, command, pick and refusal, for as long as
-the cards are kept (90 days once answered), and the Context Library's files.
+section gives the same one to many parts; the page finds a longer heading in the
+document by this beginning), tray cards with their options, command, pick and
+refusal, for as long as the cards are kept (90 days once answered), and the Context Library's files.
 
 **The Library's files** are taken from `cl_atoms`, the Library's own index, not
 from the disk: put together again (`parts::library`; empty lines and headings
