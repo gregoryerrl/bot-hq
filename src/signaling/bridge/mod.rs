@@ -3324,7 +3324,9 @@ impl SignalingBridge {
                      down-incident AND lets outward publishes (GitHub comments, PRs, \
                      releases) skip the reviewer's read: each still parks as its own \
                      Approve card for you, marked unreviewed, and any publish already \
-                     queued for review is released to you now. It auto-clears when the \
+                     queued for review is released to you now, except one that waits for a \
+                     named reviewer who is well: that one stays queued for them. It \
+                     auto-clears when the \
                      reviewer recovers. Reject keeps commits and outward publishes blocked \
                      until the reviewer is back."
                 ),

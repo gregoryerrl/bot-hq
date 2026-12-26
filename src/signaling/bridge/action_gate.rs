@@ -1250,7 +1250,8 @@ impl SignalingBridge {
                     "{what} held: the reviewer ({reviewer}) is dead and not \
                      recently active. Respawn it, or ask the user to approve \
                      override_reviewer_block — approving it also releases any publish already \
-                     queued for review to the user, marked unreviewed."
+                     queued for review to the user, marked unreviewed, except one that waits for \
+                     a named reviewer who is well: that one stays queued for them."
                 );
             }
         }
@@ -10043,6 +10044,10 @@ mod tests {
         bridge.override_reviewer_block("s1", "hands", "reviewer crashed").await;
         let card = override_card(bridge.clone()).await;
         assert!(card.prompt.contains("skip the reviewer's read"), "the prompt says what it waives");
+        let kept = "except one that waits for a named reviewer who is well: that one stays queued for them";
+        assert!(card.prompt.contains(kept), "{}", card.prompt);
+        let refused = bridge.park_gated_command("s1", "hands", &cmd).await.unwrap_err().to_string();
+        assert!(refused.contains("is dead and not") && refused.contains(kept), "{refused}");
         bridge.resolve_choice_confirmable(&card.choice_id, "Reject".into(), false).await.unwrap();
         assert_eq!(status_of(&storage, &gate_id).await, "queued");
 
