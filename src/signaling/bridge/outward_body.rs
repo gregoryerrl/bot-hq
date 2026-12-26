@@ -560,9 +560,10 @@ struct Cmd {
     chain: usize,
     /// See [`RunCommand::around`].
     around: Vec<Around>,
-    /// The file its simple command reads its input from: `<file`, before its
-    /// words or behind them.
-    input: Option<Word>,
+    /// Every file its simple command opens for reading (`<file`), before its
+    /// words or behind them. Which one is its stdin is not told apart: the
+    /// number of `3<file` is not kept.
+    input: Vec<Word>,
 }
 
 /// A shell (`sh -c`, `eval`, `ssh`, a quoted command of `parallel`) that a
@@ -758,7 +759,7 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
                 behind: own_texts(&words[primary.min(k)..k]),
                 chain: own_chain,
                 around: around.to_vec(),
-                input: words.iter().rposition(|w| w.op && w.text == "<").and_then(|at| words.get(at + 1)).cloned(),
+                input: words.windows(2).filter(|w| w[0].op && matches!(w[0].text.as_str(), "<" | "<>")).map(|w| w[1].clone()).collect(),
             });
         }
     }
@@ -1229,18 +1230,20 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
         if SHELLS.contains(&tool) || SCRIPT_RUNNERS.contains(&tool) {
             let mut i = 0;
             // With no file among its words it runs what it reads.
-            let mut file: Option<&Word> = c.input.as_ref();
+            let mut files: Vec<&Word> = c.input.iter().collect();
             while i < args.len() {
                 let a = args[i].text.as_str();
                 if a == "--" {
-                    file = args.get(i + 1).or(file);
+                    if let Some(file) = args.get(i + 1) {
+                        files = vec![file];
+                    }
                     break;
                 }
                 if a.starts_with('-') {
                     // `-c`, `-m`, `-e`, `-s`: the script is inline, a module,
                     // an expression or stdin — no file. `-o OPT` takes a value.
                     if matches!(a, "-c" | "-m" | "-e" | "-s" | "--command" | "--module") {
-                        file = None;
+                        files.clear();
                         break;
                     }
                     if a == "-o" || a == "-O" {
@@ -1250,10 +1253,10 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
                     i += 1;
                     continue;
                 }
-                file = Some(&args[i]);
+                files = vec![&args[i]];
                 break;
             }
-            if let Some(w) = file {
+            for w in files {
                 if !w.dynamic && looks_like_file(&w.text) {
                     note(standing, &w.text);
                 }
@@ -3225,6 +3228,24 @@ mod tests {
         }
         assert_eq!(executed_scripts_split(">log cd sub && ./run.sh"), (vec![], vec!["./run.sh".to_string()]));
         assert_eq!(executed_scripts_split("bash -c 'true' <answers.txt"), (vec![], vec![]));
+    }
+
+    /// A file that is opened beside the script's own does not take its place.
+    #[test]
+    fn a_second_input_hides_no_script() {
+        let scripts = |command: &str| executed_scripts_split(command).0;
+        for command in [
+            "bash <scripts/deploy.sh 3<config.txt",
+            "bash 3<config.txt <scripts/deploy.sh",
+            "3<config.txt bash <scripts/deploy.sh -x",
+            "bash 3<scripts/deploy.sh 4<config.txt <&3",
+            "bash <>scripts/deploy.sh 3<>config.txt",
+            "python3 <scripts/deploy.sh 3<config.txt",
+        ] {
+            assert!(scripts(command).contains(&"scripts/deploy.sh".to_string()), "{command}");
+        }
+        // With a script among its words what it opens is no script.
+        assert_eq!(scripts("bash scripts/deploy.sh <answers.txt 3<config.txt"), ["scripts/deploy.sh"]);
     }
 
     /// #213, #220: the one `cd` bot-hq follows, and the forms it does not.
