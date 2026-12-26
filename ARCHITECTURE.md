@@ -2106,11 +2106,25 @@ so it does not warn) but parses into nothing and is not enforced.
   exit 0, reject → exit 1. An Approve after the hook has gone runs the push
   again, pinned by sha, only when the push was the whole command line
   (feedback #166; `push_is_whole_line`: a leading `cd <folder> &&` and a
-  trailing `2>&1` are allowed). For a command bot-hq runs, the child carries
-  `BOT_HQ_LINE_IS_ONE_PUSH`; for a participant's own line the PreToolUse hook
-  leaves a note in `<data_dir>/.local/push-lines/`, which the next line removes,
-  one push takes and ten minutes end. Unknown means that nothing is run again,
-  and the card, the hook's text and the late answer say so. Fail-closed (exit 1 + a `PushGate`/Denied
+  trailing `2>&1` are allowed, and only the options of `RERUN_OPTIONS` as they
+  are written there, because git takes many spellings of one). For a command
+  bot-hq runs, the child carries `BOT_HQ_LINE_IS_ONE_PUSH`; for a participant's
+  own line the PreToolUse hook leaves a note in `<data_dir>/.local/push-lines/`
+  with the line's sha256, the processes around the hook and the children they
+  have at that moment, which the next line removes, one push takes and ten
+  minutes end. A push takes it only when the shell it runs in, read from `ps`, is
+  a new child of one of those processes and is given that very line and no more
+  (`PushLine::holds`). Claude Code's shell shows its whole line. Codex's can turn
+  into the last command of a longer one, so a Codex participant's push is never
+  run again; nor is any where `ps` does not answer, as on Windows. The re-run names the
+  folder in which git started the hook (`push_check::rerun_folder`,
+  `push_rerun_in`), and the card keeps a mark of the repository there beside its
+  pinned scripts (`push_check::repository_mark`: the git folder itself, the
+  working folder, where the remote pushes to). A mark that differs at the
+  approval, or none, refuses the run (`moved_push_place`); the same holds for an
+  approved line with a push that §Tool Gate held. Unknown means that
+  nothing is run again, and the card, the hook's text and the late answer say
+  so. Fail-closed (exit 1 + a `PushGate`/Denied
   violation) if the app is unreachable; a push with no session context is
   blocked with guidance. A push from a repository without this hook is held
   before it runs (§Tool Gate, "Pushes past the hook").
@@ -2685,7 +2699,9 @@ three stays refused, and so does every form the check does not know.
   nobody thought of waits. An `auto_allow` keyword lets a command through only
   when it names it from its beginning in whole words (`gh`, `gh pr`, `gh pr
   comment`); a line with several is held for the first that no keyword names.
-  Not seen: a `gh` inside a script file or an interpreter's text, and a program
+  Behind `xargs` or `parallel`, which add words that the line does not show, a
+  call is a read only when its noun and reading verb are written out, and no
+  `gh api` call is one. Not seen: a `gh` inside a script file or an interpreter's text, and a program
   that gh itself starts (a pager, an extension).
 - **Pushes past the hook** (`policy/push_check.rs`; same date). The push gate is
   a git hook, and a repository inside the session's folder has none of bot-hq's.
@@ -2700,7 +2716,15 @@ three stays refused, and so does every form the check does not know.
   is `blocked`, a forced or deleting push that no hook of bot-hq's would see;
   under `ask` one whose folder the shell computes, and one whose folder depends
   on a shell that stands elsewhere than the session's folder, where an approved
-  command runs. The hook, `action_gate` and automatic publication ask the same
+  command runs; the same for a line of which another command, or a file that it
+  names, would then be looked for there (`line_stays`: only commands that name no
+  file and look at no folder stand aside). A push that may run in more than 32 folders
+  counts as one whose folder the shell computes. In a nested shell a push has
+  what the shells around it are given: their folders and variables. What a shell
+  that has ended changed is none of the push's, and a variable that may or may
+  not have been set is judged both ways. The repositories of a held line are
+  marked on its card and compared right before it runs; a line for which git finds
+  no repository gets no card. The hook, `action_gate` and automatic publication ask the same
   function, the last one again right before it runs: what is refused by then is
   withdrawn. The folder is the payload's `cwd`: Claude Code's moves with the
   shell, Codex's is the call's own working folder since 0.166.0 (before, the
