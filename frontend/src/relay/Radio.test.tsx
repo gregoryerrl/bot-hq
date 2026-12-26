@@ -9,6 +9,7 @@ import { useActivityStore } from "../stores/activity";
 import { CriticalStrip } from "./CriticalStrip";
 import { watchSentence } from "./RadioWatches";
 import RelayApp from "./RelayApp";
+import { haltsSeen } from "./useStations";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -163,6 +164,7 @@ beforeEach(() => {
   workerDocs = [];
   lastWords = { own: [], driver: null };
   docRead = null;
+  haltsSeen.clear();
   forYou = [];
   forYouFail = false;
   stuck = [];
@@ -853,6 +855,27 @@ describe("the Driver radio", () => {
     act(() => fire("session:awaiting_user", { session_id: "s-drv" }));
     await radio().findByText(/^This Driver is at rest/);
     expect(said()).toHaveLength(3);
+  });
+
+  it("keeps the reason of a halt another declared above the answer to it, and wherever the user has been since", async () => {
+    const chat = () => radio().getByLabelText("Chat with this Driver");
+    const said = () => [...chat().querySelectorAll(".rl-bubble")].map((e) => e.textContent);
+    messages = [{ ...msg(9, "driver", "text", "Reading the plan."), created_at: "2026-12-21T09:55:00Z" }];
+    halts = [{ session_id: "s-drv", declared_by: "eyes", reason: "Which **branch**?", declared_at: "2026-12-21T10:00:00Z", wake_at: null, at_rest: false, driver: null }];
+    renderRelay();
+    expect(await radio().findByText(/halted — your move ·/)).toBeInTheDocument();
+    expect(said()).toEqual(["Reading the plan.", "Which branch?"]);
+    halts = [];
+    words = [{ message_id: 12, created_at: "2026-12-21T10:03:00Z", text: "This one." }];
+    messages = [...messages, { ...msg(13, "driver", "text", "Taken."), created_at: "2026-12-21T10:04:00Z" }];
+    act(() => fire("session:halt_cleared", { session_id: "s-drv" }));
+    act(() => fire("session:resync", {}));
+    const all = ["Reading the plan.", "Which branch?", "This one.", "Taken."];
+    await waitFor(() => expect(said()).toEqual(all));
+    expect(within(chat()).getByText(/EYES/).closest("small")).toHaveTextContent(/halted ·/);
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    fireEvent.click(radio().getByRole("tab", { name: "Chat" }));
+    await waitFor(() => expect(said()).toEqual(all));
   });
 
   it("re-reads the chat when the Driver's session posts", async () => {

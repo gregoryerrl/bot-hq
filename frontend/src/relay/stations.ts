@@ -403,10 +403,34 @@ function foldHalts(rows: ChatRow[]): ChatRow[] {
   const out: ChatRow[] = [];
   for (const r of rows) {
     const before = out[out.length - 1];
-    if (r.halt && before?.halt) out[out.length - 1] = { ...r, halt: { earlier: before.halt.earlier + 1 } };
+    if (r.halt && before?.halt) out[out.length - 1] = { ...r, halt: { earlier: before.halt.earlier + 1 + r.halt.earlier } };
     else out.push(r);
   }
   return out;
+}
+
+/**
+ * The chat with halts in it that are released and that none of its rows tells:
+ * another's (a provider limit's, a peer's) has no call among the Driver's. Those
+ * from before a chat whose older rows are missing (`cut`) stay out.
+ */
+export function withReleased(
+  rows: ChatRow[],
+  released: Pick<OpenSessionHalt, "declared_at" | "declared_by" | "reason">[],
+  cut: boolean,
+): ChatRow[] {
+  const start = cut && rows[0] ? parseUtcMs(rows[0].at) : -Infinity;
+  const own = released
+    .filter((h) => parseUtcMs(h.declared_at) >= start)
+    // Its number is no channel row's, and not that of the one that stands.
+    .map((h, i): ChatRow => ({ id: -1 - i, at: h.declared_at, slug: h.declared_by, text: h.reason, halt: { earlier: 0 } }));
+  if (own.length === 0) return rows;
+  const out = [...rows];
+  for (const h of own) {
+    const later = out.findIndex((r) => parseUtcMs(r.at) > parseUtcMs(h.at));
+    out.splice(later < 0 ? out.length : later, 0, h);
+  }
+  return foldHalts(out);
 }
 
 /**

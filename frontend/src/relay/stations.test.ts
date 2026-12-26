@@ -4,7 +4,7 @@ import type { ActionItemView, AgentMessage, OpenSessionHalt, UserWordsView } fro
 import { PASS_NOTICE } from "../lib/chatRows";
 import type { Card } from "./cards";
 import type { Member, WorkItem } from "./model";
-import { chatRows, countsOf, docsOf, noDriver, saysSomething, stationItems, stationLine, stations, stationYours, uncovered, waitingAt, withHalt, type DriverOf, type Station } from "./stations";
+import { NO_DRIVER, chatRows, countsOf, docsOf, noDriver, saysSomething, stationItems, stationLine, stations, stationYours, uncovered, waitingAt, withHalt, withReleased, type DriverOf, type Station } from "./stations";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessionHalt => ({
@@ -233,6 +233,35 @@ describe("counts and coverage", () => {
     // Not once a Driver of another project directed them.
     expect(noDriver([tasks], list.slice(1), { "a/3": "db" }, [], [])).toBeNull();
     expect(uncovered([tasks], list.slice(1), { "a/3": "db" })).toEqual([]);
+  });
+});
+
+it("gives what stands under no Driver an id that no session can have", () => {
+  // What `create_session` takes.
+  expect(NO_DRIVER).not.toMatch(/^[A-Za-z0-9_-]{1,128}$/);
+});
+
+describe("withReleased", () => {
+  const rowAt = (id: number, time: string, over = {}) => ({ id, at: `2026-12-21T${time}Z`, slug: "driver", text: `row ${id}`, ...over });
+  const haltAt = (time: string, reason: string) => ({ declared_at: `2026-12-21T${time}Z`, declared_by: "system", reason });
+  const texts = (rows: { text: string }[]) => rows.map((r) => r.text);
+
+  it("puts each where it was declared, and of halts with nothing between them the last", () => {
+    const own = rowAt(3, "10:20:00", { halt: { earlier: 2 } });
+    const rows = [rowAt(1, "10:00:00"), rowAt(2, "10:10:00"), own];
+    expect(withReleased(rows, [], false)).toBe(rows);
+    const placed = withReleased(rows, [haltAt("10:05:00", "limit 1"), haltAt("10:06:00", "limit 2"), haltAt("10:15:00", "limit 3")], false);
+    expect(texts(placed)).toEqual(["row 1", "limit 2", "row 2", "row 3"]);
+    expect(placed[1]!.halt).toEqual({ earlier: 1 });
+    expect(placed[3]!.halt).toEqual({ earlier: 3 });
+    expect(new Set(placed.map((r) => r.id)).size).toBe(4);
+  });
+
+  it("leaves out those from before a chat whose older rows are missing", () => {
+    const rows = [rowAt(5, "10:00:00")];
+    const early = [haltAt("09:00:00", "long ago"), haltAt("10:30:00", "since")];
+    expect(texts(withReleased(rows, early, true))).toEqual(["row 5", "since"]);
+    expect(texts(withReleased(rows, early, false))).toEqual(["long ago", "row 5", "since"]);
   });
 });
 

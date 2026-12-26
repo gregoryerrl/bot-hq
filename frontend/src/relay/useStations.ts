@@ -1,8 +1,24 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
+import type { OpenSessionHalt } from "../lib/bindings";
 import { useNow } from "../hooks/useNow";
 import { isLocked, useActivityStore } from "../stores/activity";
 import { noDriver, stations, type Station, type Undriven } from "./stations";
 import { readState, useSessionProjects, useStationDocs, type Desk } from "./useRelayData";
+
+/** How many of a session's halts are kept once they are released. */
+const HALTS_KEPT = 20;
+
+/** The halts this window has seen stand, by session, the oldest first. The
+ *  backend's reads keep only the one that stands, and a halt that no Driver
+ *  declared has no call in the chat: its words would go with the answer. */
+export const haltsSeen = new Map<string, OpenSessionHalt[]>();
+
+function note(standing: OpenSessionHalt[]) {
+  for (const h of standing) {
+    const seen = (haltsSeen.get(h.session_id) ?? []).filter((s) => s.declared_at !== h.declared_at);
+    haltsSeen.set(h.session_id, [...seen, h].slice(-HALTS_KEPT));
+  }
+}
 
 /**
  * The stations over the Desk's reads, for the radio and for Day: one list, so
@@ -20,6 +36,7 @@ export function useStations(desk: Desk) {
   const busyFlags = useActivityStore((s) => s.busyBySession);
   const now = useNow(30_000);
   const state = desk.reads.state !== "ready" ? desk.reads : readState(reads);
+  useEffect(() => note(desk.halts), [desk.halts]);
   const stood = useRef<{ list: Station[]; rest: Undriven | null } | null>(null);
   if (state.state === "ready") {
     const list = stations({

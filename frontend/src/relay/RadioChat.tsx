@@ -11,7 +11,8 @@ import { authorLabel, useParticipantLabels } from "../lib/participants";
 import { MessageBox } from "./MessageBox";
 import { RelayMarkdown } from "./RelayMarkdown";
 import { relaySessionPath } from "./shellSetting";
-import { chatRows, saysSomething, withHalt, type Station } from "./stations";
+import { chatRows, saysSomething, withHalt, withReleased, type Station } from "./stations";
+import { haltsSeen } from "./useStations";
 import { readState, useBatchRefresh } from "./useRelayData";
 import { When } from "./When";
 
@@ -56,9 +57,13 @@ export function RadioChat({ station }: { station: Station }) {
   ]);
   const chat = words.data && lines.data && reads.state === "ready" ? chatRows(words.data, wordsLimit, lines.data, station.slugs) : null;
   // The halt that stands is one of the rows; a ring that stopped by itself said
-  // nothing. One that is released keeps its words, from the Driver's own call.
+  // nothing. One that is released keeps its words, from the Driver's own call,
+  // or, where another declared it, as this window saw it stand.
   const halt = station.halt && !station.halt.at_rest ? station.halt : null;
-  const { rows, standing } = chat ? withHalt(chat.rows, halt) : { rows: [], standing: null };
+  const released = (haltsSeen.get(sessionId) ?? []).filter(
+    (h) => !h.at_rest && !station.slugs.includes(h.declared_by) && h.declared_at !== station.halt?.declared_at,
+  );
+  const { rows, standing } = chat ? withHalt(withReleased(chat.rows, released, chat.cut), halt) : { rows: [], standing: null };
   const by = (slug: string) => haltAuthor(slug, (s) => authorLabel(s, labels)) || "This Driver's session";
   // The chat opens at its newest line and follows new ones, as the classic
   // chat does, until the user scrolls up to read; back at the end, it follows
