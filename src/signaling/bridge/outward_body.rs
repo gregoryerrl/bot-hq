@@ -1229,7 +1229,7 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
         let args = own_words(&c.args);
         let tool = c.tool.as_str();
         if SHELLS.contains(&tool) || SCRIPT_RUNNERS.contains(&tool) {
-            for w in script_files(SHELLS.contains(&tool), &args, &c.input) {
+            for w in script_files(tool, &args, &c.input) {
                 if !w.dynamic && looks_like_file(&w.text) {
                     note(standing, &w.text);
                 }
@@ -1264,11 +1264,27 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
     (out, after_cd)
 }
 
+/// Of the letters behind a shell's `-` or `+`: those that are options, and how
+/// many of the words that follow are their values. bash and dash take one for
+/// each `o` (bash for each `O` too) wherever it stands (`-oe pipefail`); zsh and
+/// ksh read the rest of the word as the value of `o`, or the next word when
+/// nothing is left (`-opipefail`, `-eo pipefail`).
+fn shell_letters<'a>(tool: &str, letters: &'a str) -> (&'a str, usize) {
+    if matches!(tool, "zsh" | "ksh") {
+        return match letters.split_once('o') {
+            Some((before, value)) => (before, usize::from(value.is_empty())),
+            None => (letters, 0),
+        };
+    }
+    (letters, letters.matches(['o', 'O']).count())
+}
+
 /// The files a shell or an interpreter runs, of its own words and those it
 /// reads. The two read their options differently: `-s` tells a shell to run
 /// what it reads and says nothing of the kind to an interpreter, and `-e` and
 /// `-m` give an interpreter its program and a shell a setting.
-fn script_files<'a>(shell: bool, args: &'a [Word], input: &'a [Word]) -> Vec<&'a Word> {
+fn script_files<'a>(tool: &str, args: &'a [Word], input: &'a [Word]) -> Vec<&'a Word> {
+    let shell = SHELLS.contains(&tool);
     let mut files = Vec::new();
     let mut runs_input = false;
     let mut i = 0;
@@ -1295,11 +1311,9 @@ fn script_files<'a>(shell: bool, args: &'a [Word], input: &'a [Word]) -> Vec<&'a
             files.extend(args.get(i));
             i += 1;
         } else if !option.starts_with("--") {
-            runs_input |= option.starts_with('-') && option.contains('s');
-            // `-o pipefail`, `+O extglob`, `-eo pipefail`.
-            if option.ends_with(['o', 'O']) {
-                i += 1;
-            }
+            let (letters, values) = shell_letters(tool, &option[1..]);
+            runs_input |= option.starts_with('-') && letters.contains('s');
+            i += values;
         }
     }
     // These alone are what it reads: a script can lie in `/dev/shm`.
@@ -3260,6 +3274,23 @@ mod tests {
             ("python3 -u - prod.env <tools/report.py", "tools/report.py"),
             ("perl -- - prod.env <tools/report.pl", "tools/report.pl"),
             ("bash - scripts/deploy.sh prod.env <answers.txt", "scripts/deploy.sh"),
+        ] {
+            assert_eq!(executed_scripts_split(command), (vec![script.to_string()], vec![]), "{command}");
+        }
+    }
+
+    /// The value of `o` is no script, wherever the letter stands in its word.
+    #[test]
+    fn a_shells_letters_in_one_word_hide_no_script() {
+        for (command, script) in [
+            ("sh -oex pipefail scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash +oe pipefail scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash -oO pipefail extglob scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash -oo pipefail errexit scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash -oes pipefail prod.env <scripts/deploy.sh", "scripts/deploy.sh"),
+            ("zsh -opipefail scripts/deploy.sh", "scripts/deploy.sh"),
+            ("zsh -eo pipefail scripts/deploy.sh", "scripts/deploy.sh"),
+            ("ksh -oposix scripts/deploy.sh <answers.txt", "scripts/deploy.sh"),
         ] {
             assert_eq!(executed_scripts_split(command), (vec![script.to_string()], vec![]), "{command}");
         }
