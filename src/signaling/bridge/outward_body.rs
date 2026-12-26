@@ -553,6 +553,22 @@ struct Cmd {
     behind: Vec<String>,
     /// See [`RunCommand::chain`].
     chain: usize,
+    /// See [`RunCommand::around`].
+    around: Vec<Around>,
+}
+
+/// A shell (`sh -c`, `eval`, `ssh`, a quoted command of `parallel`) that a
+/// command runs in, as the line starts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Around {
+    /// The words of its simple command in front of it: assignments, `env -C
+    /// x`, `xargs -I%`, `find . -execdir`.
+    pub words: Vec<String>,
+    /// The commands of its script have a [`RunCommand::chain`] above this,
+    /// and every command before it has none above.
+    pub floor: usize,
+    /// `ssh`: another machine, which inherits nothing.
+    pub remote: bool,
 }
 
 /// Every simple command `command` runs, as `(tool, args)`, looking through:
@@ -564,7 +580,7 @@ struct Cmd {
 /// `ssh host '…'` strings; and a shell's stdin script — its own heredoc or
 /// herestring, or a literal `cat <<EOF` / `echo` / `printf` piped into it.
 fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
-    chained_commands(command, depth, &mut 0)
+    chained_commands(command, depth, &mut 0, &[])
 }
 
 /// What a shell without `&>` (dash, a plain POSIX `sh`) runs behind it: to that
@@ -579,8 +595,9 @@ fn read_without_both_outputs(seg: &Segment) -> Vec<Segment> {
         .collect()
 }
 
-/// [`simple_commands`], numbering the `&&` chains from `last` on.
-fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
+/// [`simple_commands`] in the shells `around`, numbering the `&&` chains from
+/// `last` on.
+fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Around]) -> Vec<Cmd> {
     fn next(last: &mut usize) -> usize {
         *last += 1;
         *last
@@ -607,7 +624,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
         if depth < MAX_NESTING {
             for w in words.iter().filter(|w| w.dynamic) {
                 for inner in substitution_bodies(&w.text) {
-                    out.extend(chained_commands(&inner, depth + 1, last));
+                    out.extend(chained_commands(&inner, depth + 1, last, around));
                 }
             }
         }
@@ -636,11 +653,13 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
             let tool = basename(&words[k].text).to_string();
             let args: Vec<Word> = words[k + 1..end].to_vec();
             let mut opaque = false;
+            let texts = |words: &[Word]| -> Vec<String> { words.iter().filter(|w| !w.op).map(|w| w.text.clone()).collect() };
+            let within = |floor: usize, remote: bool| [around, &[Around { words: texts(&words[..k]), floor, remote }]].concat();
             if depth < MAX_NESTING {
                 match tool.as_str() {
                     t if SHELLS.contains(&t) => {
                         match shell_script(&args, seg, idx, &segs) {
-                            ShellScript::Text(script) => out.extend(chained_commands(&script, depth + 1, last)),
+                            ShellScript::Text(script) => out.extend(chained_commands(&script, depth + 1, last, &within(*last, false))),
                             ShellScript::Opaque => opaque = true,
                             ShellScript::None => {}
                         }
@@ -650,7 +669,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
                             opaque = true;
                         } else {
                             let s = own_words(&args).iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                            out.extend(chained_commands(&s, depth + 1, last));
+                            out.extend(chained_commands(&s, depth + 1, last, &within(*last, false)));
                         }
                     }
                     "ssh" => {
@@ -661,13 +680,12 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
                             opaque = true;
                         } else if !rest.is_empty() {
                             let s = rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                            out.extend(chained_commands(&s, depth + 1, last));
+                            out.extend(chained_commands(&s, depth + 1, last, &within(*last, true)));
                         }
                     }
                     _ => {}
                 }
             }
-            let texts = |words: &[Word]| -> Vec<String> { words.iter().filter(|w| !w.op).map(|w| w.text.clone()).collect() };
             out.push(Cmd {
                 tool,
                 program: words[k].text.clone(),
@@ -677,6 +695,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
                 words: own_words(&words[k + 1..]),
                 behind: texts(&words[primary.min(k)..k]),
                 chain: own_chain,
+                around: around.to_vec(),
             });
         }
     }
@@ -1803,6 +1822,8 @@ pub(crate) struct RunCommand {
     /// Commands of one number are joined by `&&` alone, in one shell: each of
     /// them runs only when all before it succeeded.
     pub chain: usize,
+    /// The shells it runs in, the outermost first.
+    pub around: Vec<Around>,
     /// A `gh api` call that is a recognised GET.
     pub is_api_get: bool,
 }
@@ -1839,6 +1860,7 @@ pub(crate) fn commands_run(command: &str) -> Vec<RunCommand> {
             words: c.words,
             behind: c.behind,
             chain: c.chain,
+            around: c.around,
             tool: c.tool,
             program: c.program,
             written_args: written_args(&c.args),

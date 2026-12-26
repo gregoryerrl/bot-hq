@@ -135,6 +135,9 @@ struct Push {
     /// `-C <folder>` and `env -C <folder>`, in their order; `None` in place of
     /// one the shell computes.
     moves: Vec<Option<PathBuf>>,
+    /// The same for each shell the push runs in, with the shell's
+    /// `Around::floor`.
+    shells: Vec<(usize, Vec<Option<PathBuf>>)>,
     /// Options and variables that say which repository: `--git-dir`, `GIT_DIR`.
     location: Settings,
     /// Those that can say where its hooks lie: `-c`, `GIT_CONFIG_…`, `HOME`.
@@ -212,14 +215,30 @@ impl Push {
         if run.tool == "find" {
             push.moves.push(None);
         }
-        let exports = before
+        // What the push inherits, the oldest first: of two values of one
+        // variable the later counts. Another machine inherits nothing.
+        let local = run.around.iter().rposition(|shell| shell.remote).map_or(0, |at| at + 1);
+        let mut exports = before
             .iter()
             .filter(|run| matches!(run.tool.as_str(), "export" | "declare" | "typeset"))
-            .flat_map(|run| run.words.iter().map(|w| w.text.as_str()));
+            .peekable();
+        for shell in &run.around[local..] {
+            while let Some(export) = exports.next_if(|export| export.chain <= shell.floor) {
+                push.read_environment(export.words.iter().map(|w| w.text.as_str()).collect());
+            }
+            let mut moves = push.read_environment(shell.words.iter().map(String::as_str).collect());
+            if shell.words.iter().any(|word| matches!(word.as_str(), "-execdir" | "-okdir")) {
+                moves.push(None);
+            }
+            push.shells.push((shell.floor, moves));
+        }
+        for export in exports {
+            push.read_environment(export.words.iter().map(|w| w.text.as_str()).collect());
+        }
         // The program too: `env --chdir x git push` reads as a run of `x`.
         let own = run.prefix.iter().chain([&run.program]).map(String::as_str);
-        let own = own.chain(words[..git].iter().map(|w| w.text.as_str()));
-        push.read_environment(exports.chain(own).collect());
+        let moves = push.read_environment(own.chain(words[..git].iter().map(|w| w.text.as_str())).collect());
+        push.moves.splice(0..0, moves);
         Some(push)
     }
 
@@ -232,8 +251,10 @@ impl Push {
         }
     }
 
-    /// `NAME=value` in front of the command, and `env -C <folder>`.
-    fn read_environment(&mut self, words: Vec<&str>) {
+    /// `NAME=value` in front of the command; the answer is the folders of
+    /// `env -C <folder>`.
+    fn read_environment(&mut self, words: Vec<&str>) -> Vec<Option<PathBuf>> {
+        let mut moves = Vec::new();
         let mut in_env = false;
         let mut words = words.into_iter();
         while let Some(word) = words.next() {
@@ -243,7 +264,7 @@ impl Push {
                 _ => word.strip_prefix("--chdir=").filter(|_| in_env),
             };
             if let Some(folder) = folder {
-                self.moves.insert(0, (!folder.contains(['$', '`'])).then(|| PathBuf::from(folder)));
+                moves.insert(0, (!folder.contains(['$', '`'])).then(|| PathBuf::from(folder)));
                 continue;
             }
             let Some((name, value)) = word.split_once('=') else { continue };
@@ -259,6 +280,7 @@ impl Push {
             let value = value.strip_prefix("~/").and_then(under_home).unwrap_or_else(|| value.into());
             settings.env.push((name.to_string(), value.display().to_string()));
         }
+        moves
     }
 
     /// What stands behind the verb. git takes a long option by any beginning
@@ -309,8 +331,20 @@ impl Push {
     /// with `&&` alone has surely happened; after any other the push may run
     /// where the line was before.
     fn folders(&self, run: &RunCommand, before: &[RunCommand], shell: &Path) -> Option<Vec<PathBuf>> {
+        // Without the `.` of `-C .`, for the texts.
+        fn go(folders: &mut [PathBuf], moves: &[Option<PathBuf>]) -> Option<()> {
+            for step in moves {
+                let step = step.as_ref()?;
+                folders.iter_mut().for_each(|f| *f = f.join(step).components().collect());
+            }
+            Some(())
+        }
         let mut folders = vec![shell.to_path_buf()];
+        let mut shells = self.shells.iter().peekable();
         for step in before {
+            while let Some((_, moves)) = shells.next_if(|(floor, _)| step.chain > *floor) {
+                go(&mut folders, moves)?;
+            }
             match step.tool.as_str() {
                 // `chdir` is zsh's other name for `cd`.
                 "cd" | "chdir" | "pushd" => {
@@ -332,11 +366,10 @@ impl Push {
                 _ => {}
             }
         }
-        for step in &self.moves {
-            let step = step.as_ref()?;
-            // Without the `.` of `-C .`, for the texts.
-            folders.iter_mut().for_each(|f| *f = f.join(step).components().collect());
+        for (_, moves) in shells {
+            go(&mut folders, moves)?;
         }
+        go(&mut folders, &self.moves)?;
         folders.sort();
         folders.dedup();
         Some(folders)
@@ -598,6 +631,67 @@ mod tests {
         let nobody = || None;
         let unread = PushPlace { data_dir: &at.data, policy: None, shell: &at.own, session: &nobody };
         assert!(matches!(check("cd inner && git push", &unread), Some(PushVerdict::Refuse(_))));
+    }
+
+    /// A shell that the line starts hands its script the variables and the
+    /// folder it is given itself.
+    #[test]
+    fn a_push_in_a_shell_is_judged_with_what_the_shell_is_given() {
+        let at = place();
+        let inner = at.own.join("inner").display().to_string();
+        for command in [
+            "GIT_DIR=inner/.git sh -c 'git push'",
+            "GIT_DIR=inner/.git GIT_WORK_TREE=inner bash -c 'git push origin main'",
+            "env GIT_DIR=inner/.git sh -c 'git push'",
+            "env -C inner sh -c 'git push'",
+            "env --chdir=inner bash -c 'git push'",
+            "timeout 5 env -C inner sh -c 'git push'",
+            "GIT_DIR=inner/.git eval 'git push'",
+            "GIT_DIR=inner/.git sh -c 'timeout 5 git push'",
+            "GIT_DIR=inner/.git sh -c 'sh -c \"git push\"'",
+            "sh -c 'GIT_DIR=inner/.git sh -c \"git push\"'",
+            "GIT_DIR=inner/.git sh <<'X'\ngit push\nX",
+            "echo 'git push' | GIT_DIR=inner/.git sh",
+            "env -C sub sh -c 'cd ../inner && git push'",
+            "GIT_DIR=.git sh -c 'GIT_DIR=inner/.git git push'",
+            "export GIT_DIR=.git; GIT_DIR=inner/.git sh -c 'git push'",
+            "GIT_DIR=.git sh -c 'export GIT_DIR=inner/.git; git push'",
+            "GIT_DIR=inner/.git sh -c 'echo $(git push)'",
+        ] {
+            let why = held(at.judge(&asks(), command), command);
+            assert!(why.contains(&inner), "{command}: {why}");
+        }
+        // The `cd` counts as one that may have failed.
+        let command = "cd sub && env -C ../inner sh -c 'git push'";
+        held(at.judge(&asks(), command), command);
+        for command in [
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null sh -c 'git push'",
+            "env GIT_CONFIG_GLOBAL=x GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" sh -c 'git push'",
+        ] {
+            assert_eq!(refused(at.judge(&asks(), command), command), HOOK_MUST_RUN, "{command}");
+        }
+        for command in [
+            "GIT_DIR=$d sh -c 'git push'",
+            "env -C \"$d\" sh -c 'git push'",
+            "find . -name x -execdir sh -c 'git push' \\;",
+        ] {
+            assert_eq!(refused(at.judge(&asks(), command), command), WRITE_IT_OUT, "{command}");
+        }
+        for command in [
+            "sh -c 'git push'",
+            "GIT_TRACE=1 sh -c 'git push'",
+            "env -C sub sh -c 'git push'",
+            "env -C inner sh -c 'cd .. && git push'",
+            "env -C inner sh -c 'git status' && git push",
+            "GIT_DIR=inner/.git sh -c 'git status'; git push",
+            "GIT_DIR=inner/.git sh -c 'GIT_DIR=.git git push'",
+            "export GIT_DIR=inner/.git; GIT_DIR=.git sh -c 'git push'",
+            "find . -name x -exec sh -c 'git push' \\;",
+            // Another machine inherits nothing.
+            "GIT_DIR=inner/.git ssh host 'git push'",
+        ] {
+            assert_eq!(at.judge(&asks(), command), None, "{command}");
+        }
     }
 
     #[test]
