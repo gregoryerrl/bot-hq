@@ -18,14 +18,37 @@ enum Told {
     Settled,
     /// No turn now, and why.
     Rests(String),
-    /// The notice is posted and a turn is due; `halt` is the one to release.
-    Due { participant: i64, notice: i64, halt: Option<(String, String)> },
+    /// The notice is posted and a turn is due; `halt` is the one to release,
+    /// `asker` on whose authority when its declarer did not link it.
+    Due { participant: i64, notice: i64, halt: Option<(String, String)>, asker: Option<(String, String)> },
 }
 
 impl Told {
     fn rests(why: &str) -> Result<Self> {
         Ok(Self::Rests(why.into()))
     }
+}
+
+const NO_GRANT: &str = "the controller that asked for the restart holds no grant now";
+const NOT_NEWEST: &str = "its newest instruction is not from the controller that asked for the restart";
+
+/// The controller that asked, while it holds its grant. A read that failed is
+/// an error and no answer: the wake stays owed.
+async fn granted(db: &Storage, asker: &Recipient) -> Result<Option<crate::storage::ControlActor>> {
+    match db.controller_actor(&asker.session, &asker.slug).await {
+        Ok(actor) => Ok(Some(actor)),
+        Err(e) if e.chain().any(|cause| cause.is::<sqlx::Error>()) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Why `asker` no longer has a word on the halt of `session`, or `None`.
+async fn asks_no_more(db: &Storage, asker: &Recipient, session: &str) -> Result<Option<&'static str>> {
+    if granted(db, asker).await?.is_none() {
+        return Ok(Some(NO_GRANT));
+    }
+    let newest = Storage::session_directed_by_on(&mut *db.pool().acquire().await?, session).await?;
+    Ok((newest != crate::storage::DirectedBy::Controller(asker.session.clone())).then_some(NOT_NEWEST))
 }
 
 impl SignalingBridge {
@@ -149,8 +172,8 @@ impl SignalingBridge {
         if db.session_halt_hold(&to.session).await?.is_some_and(|(held, _)| held == stamp) {
             return kept("its halt waits for a watch".into());
         }
-        let Ok(actor) = db.controller_actor(&asker.session, &asker.slug).await else {
-            return kept("the controller that asked for the restart holds no grant now".into());
+        let Some(actor) = granted(db, asker).await? else {
+            return kept(NO_GRANT.into());
         };
         let core = self
             .app_state
@@ -179,7 +202,7 @@ impl SignalingBridge {
         }
         let newest = Storage::session_directed_by_on(&mut *db.pool().acquire().await?, &to.session).await?;
         if newest != DirectedBy::Controller(asker.session.clone()) {
-            return kept("its newest instruction is not from the controller that asked for the restart".into());
+            return kept(NOT_NEWEST.into());
         }
         Ok(Some(Ok(stamp)))
     }
@@ -274,6 +297,7 @@ impl SignalingBridge {
                 (Some(_), _) => Some(false),
                 (None, _) => None,
             };
+            locked.debt.on_authority = Some(false);
             locked.debt.no_turn = match (linked, plain) {
                 // The recipient linked the standing halt itself.
                 (Some(true), _) | (_, None) => None,
@@ -281,6 +305,7 @@ impl SignalingBridge {
                 (None, Some(Err(why))) => Some(why),
                 (None, Some(Ok(stamp))) => {
                     locked.debt.associated_halt = Some(stamp);
+                    locked.debt.on_authority = Some(true);
                     None
                 }
             };
@@ -298,12 +323,26 @@ impl SignalingBridge {
                 id
             }
         };
+        let standing = db.session_halt_owner(&to.session).await?;
+        // A build before the field decided without saying who had linked the
+        // halt: it may stand on the asker's authority, unless it is the asker's.
+        let on_authority = locked.debt.on_authority.unwrap_or(*to != request.requested_by);
+        // The wake is tried until it is received, and what was decided once may
+        // no longer hold: then the halt stands like any other.
+        if on_authority && standing.as_ref().is_some_and(|(id, _)| *id == locked.debt.associated_halt) {
+            if let Some(why) = asks_no_more(db, &request.requested_by, &to.session).await? {
+                locked.debt.associated_halt = None;
+                locked.debt.on_authority = Some(false);
+                locked.debt.no_turn = Some(why.into());
+                locked.save()?;
+            }
+        }
         let halt = locked
             .debt
             .associated_halt
             .as_ref()
             .map(|stamp| (stamp.clone(), to.slug.clone()));
-        if let Some((current, by)) = db.session_halt_owner(&to.session).await? {
+        if let Some((current, by)) = standing {
             if current.is_none_or(|stamp| halt.as_ref() != Some(&(stamp, by))) {
                 return Told::rests(locked.debt.no_turn.as_deref().unwrap_or("a later halt stands"));
             }
@@ -311,7 +350,8 @@ impl SignalingBridge {
         if !db.pending_gate_ids(&to.session).await?.is_empty() {
             return Told::rests("an approval gate is open in the session");
         }
-        Ok(Told::Due { participant: target.id, notice, halt })
+        let asker = on_authority.then(|| (request.requested_by.session.clone(), request.requested_by.slug.clone()));
+        Ok(Told::Due { participant: target.id, notice, halt, asker })
     }
 
     /// The turn a recipient is due. The ring clears exactly `halt`.
@@ -321,6 +361,7 @@ impl SignalingBridge {
         participant: i64,
         notice: i64,
         halt: Option<(String, String)>,
+        asker: Option<(String, String)>,
     ) -> Result<()> {
         let core = self
             .app_state
@@ -333,6 +374,7 @@ impl SignalingBridge {
                 participant_id: participant,
                 notice,
                 halt,
+                asker,
             });
         }
         Ok(())
@@ -397,7 +439,7 @@ impl SignalingBridge {
                 match told {
                     Ok(Told::Settled) => continue,
                     Ok(Told::Rests(why)) => others.push(format!("{} ({}): {why}", to.session, to.slug)),
-                    Ok(Told::Due { participant, notice, halt }) => due.push((to, participant, notice, halt)),
+                    Ok(Told::Due { participant, notice, halt, asker }) => due.push((to, participant, notice, halt, asker)),
                     Err(e) => {
                         tracing::warn!(restart=%r.id,error=%e,"restart wake will retry");
                         let why: String = e.to_string().chars().take(160).collect();
@@ -407,8 +449,8 @@ impl SignalingBridge {
                 done = false;
             }
             // The requester's turn first; starting a session can take long.
-            for (to, participant, notice, halt) in due.into_iter().rev() {
-                if let Err(e) = self.deal_recipient(to, participant, notice, halt).await {
+            for (to, participant, notice, halt, asker) in due.into_iter().rev() {
+                if let Err(e) = self.deal_recipient(to, participant, notice, halt, asker).await {
                     tracing::warn!(restart=%r.id,error=%e,"restart wake will retry");
                 }
             }

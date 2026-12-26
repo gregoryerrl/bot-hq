@@ -27,6 +27,12 @@ pub(crate) struct Debt {
     /// Why the recipient got the notice and its halt was left standing.
     #[serde(default)]
     pub no_turn: Option<String>,
+    /// Whether that decision linked `associated_halt`, on the authority of the
+    /// one that asked for the restart, and not the halt's own declarer: it is
+    /// released only while that authority stands. `None`: not decided yet, or
+    /// decided by a build that did not write it down.
+    #[serde(default)]
+    pub on_authority: Option<bool>,
 }
 
 /// A debt's lock while it is held. It is released here, not by the close: a
@@ -98,6 +104,7 @@ impl LockedDebt {
                 associated_halt: None,
                 decided: false,
                 no_turn: None,
+                on_authority: None,
             };
             write_json(&path, &debt, true)?;
             debt

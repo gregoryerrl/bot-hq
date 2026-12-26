@@ -628,6 +628,7 @@ mod tests {
                 associated_halt: None,
                 decided: false,
                 no_turn: None,
+                on_authority: None,
                 paused_after: None,
             },
             true,
