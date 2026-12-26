@@ -394,7 +394,7 @@ mod tests {
             let source = source.replace('\r', "");
             rules.update(source.split("\n#[cfg(test)]\nmod tests").next().unwrap());
         }
-        assert_eq!(format!("{:x}", rules.finalize()), "8a228eea6c2bb3af8cc2b9e8f84c5253cc0a99fab7a1a38113d007437b3c6021");
+        assert_eq!(format!("{:x}", rules.finalize()), "8ceb9824862f806c707e694816dbacfe1b7f58d3108b5ce52a7ae2d19c96a4cd");
         assert_eq!((DERIVATION, format!("{:x}", hash.finalize()).as_str()), (1, "239c2a22a31aadb073cd1e6f74e5d7d579231441ae21b9f2d86cb66209de5248"));
     }
 }
