@@ -121,12 +121,18 @@ async fn a_direct_push_is_told_whether_it_is_the_whole_line() {
     git(&["init", "-q", "--bare", "there.git"]);
     git(&["remote", "add", "origin", "./there.git"]);
     let mut replies = Vec::new();
-    for command in ["git push -q origin HEAD:refs/heads/one", "git push -q origin HEAD:refs/heads/two && echo done"] {
+    for command in [
+        "git push -q origin HEAD:refs/heads/one",
+        "git push -q origin HEAD:refs/heads/two && echo done",
+        // Whole lines, which send nothing: run again they would.
+        "git push -qn origin HEAD:refs/heads/three",
+        "git push -q '--dry-run' origin HEAD:refs/heads/three",
+    ] {
         replies.push(rpc(&f.state, "token-hands", command, false).await.to_string());
     }
     let said = std::fs::read_to_string(repo.join("said")).unwrap_or_default();
     f.end().await;
-    assert_eq!(said, "said 1\nsaid 0\n", "{replies:#?}");
+    assert_eq!(said, "said 1\nsaid 0\nsaid 0\nsaid 0\n", "{replies:#?}");
 }
 
 #[tokio::test]
