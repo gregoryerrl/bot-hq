@@ -342,20 +342,13 @@ impl SignalingBridge {
         let before = super::account_mask::AccountMask::read(&storage).await?;
         let of_a_card = matches!(request, AppControlRequest::Choice { .. });
         // Boxed: a request's futures stay out of this frame.
-        let mut result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
+        let result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
         // And again: a start in between may have read an address and named it.
         let after = super::account_mask::AccountMask::read(&storage).await;
-        // A card's page is a piece of a JSON text that was masked by what its
-        // strings say. Read by its letters it would lose some of its escapes.
-        let page = match (&mut result, &after) {
-            (Ok(reply), Ok(after)) if of_a_card && *after == before => reply.pointer_mut("/result/body").map(Value::take),
-            _ => None,
-        };
-        let mut reply = super::account_mask::masked(result, after)?;
-        if let Some(page) = page {
-            reply["result"]["body"] = page;
+        if of_a_card {
+            return super::account_mask::masked_card(result, &before, after);
         }
-        Ok(reply)
+        super::account_mask::masked(result, after)
     }
 
     async fn app_control_unmasked(

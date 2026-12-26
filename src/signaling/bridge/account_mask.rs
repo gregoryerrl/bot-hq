@@ -114,6 +114,23 @@ pub(super) fn masked(result: Result<Value>, mask: Result<AccountMask>) -> Result
     }
 }
 
+/// [`masked`] for a page of a card, a piece of a JSON text that `before` masked
+/// by what its strings say. Read by its letters it would lose some of its
+/// escapes, so it is left as it is; with another list of addresses by now the
+/// card is to be read again.
+pub(super) fn masked_card(mut result: Result<Value>, before: &AccountMask, after: Result<AccountMask>) -> Result<Value> {
+    let mut page = None;
+    if let (Ok(reply), Ok(after)) = (&mut result, &after) {
+        anyhow::ensure!(after == before, "an account's address was recorded while this card was read: read the card again, from its start");
+        page = reply.pointer_mut("/result/body").map(Value::take);
+    }
+    let mut reply = masked(result, after)?;
+    if let Some(page) = page {
+        reply["result"]["body"] = page;
+    }
+    Ok(reply)
+}
+
 /// `text` for a controller, before it is cut into pages: a page that ends
 /// inside an address shows a half that no mask knows.
 pub(super) async fn without_addresses(storage: &Storage, text: String) -> Result<String> {
@@ -212,6 +229,23 @@ mod tests {
         // Order, spaces and escapes of the rest are kept.
         let text = r#"{ "z" : "\u00fc\/\n", "a":[1.50, "me@example.com"] }"#;
         assert_eq!(mask.in_json(text), text.replace("me@example.com", MASK));
+    }
+
+    /// A card's page is shown as it was made, or not at all when an address came
+    /// to the list since: masked again it could be no JSON any more.
+    #[test]
+    fn a_page_of_a_card_is_not_masked_a_second_time() {
+        let list = |all: &[&str]| AccountMask(all.iter().map(|a| a.to_string()).collect());
+        let page = r#"x\name@example.com"}"#;
+        let reply = || Ok(json!({"result": {"body": page, "notes": ["name@example.com"]}}));
+        let before = list(&["name@example.com"]);
+        let shown = masked_card(reply(), &before, Ok(list(&["name@example.com"]))).unwrap();
+        assert_eq!(shown, json!({"result": {"body": page, "notes": [MASK]}}));
+        let refused = masked_card(reply(), &before, Ok(list(&["other@example.com", "name@example.com"]))).unwrap_err().to_string();
+        assert!(refused.contains("read the card again") && !refused.contains('@'), "{refused}");
+        assert!(masked_card(reply(), &before, Err(anyhow::anyhow!("disk I/O error"))).is_err());
+        let error = masked_card(Err(anyhow::anyhow!("no name@example.com")), &before, Ok(list(&["name@example.com"]))).unwrap_err();
+        assert_eq!(error.to_string(), format!("no {MASK}"));
     }
 
     /// An answer whose mask can't be read is held back, and a change that went

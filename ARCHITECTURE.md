@@ -1786,7 +1786,8 @@ folder alone. A card's command is masked in the reply as well; what runs and
 what the user sees are not. A card, and a string that is a JSON array or object,
 is masked by what the strings in it say (`in_json`), not by its letters, where
 the `n` of a line break reads as part of a name; a piece of such a text, as a
-history's page or a preview can be, still is read by its letters. Two edges: a short form (a line of `since`, a
+history's page or a preview can be, still is read by its letters. When an address
+is recorded while a card is read, the read is refused and says to read it again. Two edges: a short form (a line of `since`, a
 preview) or a page of a history that ends inside an address's name, before the `@`, shows that piece,
 and a text that begins with an address whose name is the end of a recorded one
 (same domain) is masked too. The window shows what it showed. The app log
