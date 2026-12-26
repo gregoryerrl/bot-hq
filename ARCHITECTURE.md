@@ -873,7 +873,11 @@ mechanical (feedback #54 / #63 / #67 / #74 / #81):
   the text, to `<data_dir>/.local/handoffs/<session>/<participant>.unposted`;
   the `handoff-due` hook claims it on the participant's next tool call (rename,
   read, delete: told once; a helper's call leaves it), or the next dealt page
-  opens with it and takes it off the count once the page has landed. A start on
+  opens with it and takes it off the count once the page has landed. The count has
+  an identity that stays while it grows (`<chars> <uuid>`; a bare number is still
+  read), and a page takes off only the one it told: a count that a tool call
+  claimed meanwhile and that began anew stays whole. The same count can be told
+  twice then, never lost. A start on
   a new conversation drops it (`Storage::untold_at_start`). Every
   failure on this path is logged and dropped: no turn, tool call or delivery
   depends on it. The Codex connector never reports one.
@@ -967,7 +971,10 @@ a plugin's nor `app_control`'s), sending with `broadcast_message`; a worker's ha
 the user's is answered under its row with the same box; while a turn runs the
 words, or a question's answer, are staged with `stage_user_response` instead,
 added to what the slot holds (one message, one answer a card; a change names
-what it `read`, and is refused when the slot was delivered or changed since)
+what it `read`, and is refused when the slot was delivered or changed since:
+each staging has an id, so the same words staged again are another one; a failed
+delivery keeps it, and so does a start of the session that finds the message as
+it was; a reading without an id is compared by its content)
 and never while
 the session's own composer keeps an unsent draft; over the stations, what is
 critical (`relay/critical.ts`, from the tray, `get_session_runtime` — a runtime
@@ -1394,8 +1401,10 @@ source, when one did, and under the pick who held the session then
 (`answer_detail` / `answer_parts`): the holder's watch without `kinds` takes
 that row unless the holder gave the answer, and no other controller's does. The
 window reads whose move a halt is by the same derivation without the user's
-answers to cards (`Storage::session_led_by`; an answer's row in
-`session_user_words` is known by its fixed text): an answer gives a session what
+answers to cards (`Storage::session_led_by`; a row of `session_user_words` is an
+answer when it has the fixed text of one and its channel row does not hold
+exactly that text, as a typed message's does; without a channel row the text
+decides, `storage::user_words::IS_CARD_ANSWER`): an answer gives a session what
 it asked for, and only what the user types takes it from its Driver. Each halt
 (`list_session_halts`, `get_session_halt`) carries `driver` — the open controller
 session that holds or directs its session, and why that one cannot be woken
@@ -1764,6 +1773,13 @@ event); whether a halt stands and when it wakes; then the same text, in JSON quo
 only a halt's reason and the end of the caller's own condition can pass). It carries the `ack` for that one event as
 the call to send, and names `inbox` for the rest.
 
+**A card that a finding withdrew**, read with `choice` (`explain_tray_row`): the
+line that the withdrawal left in the channel says which finding did it, also one
+that names no gate, and `review.finding` carries that one with who filed it, when
+and how it stands. Where the line does not settle it, the cause is said to be
+unknown and `review.related_findings` lists the blocking findings that name the
+gate.
+
 **`halt`** (`signaling::bridge::control_halt`). `app_control halt {session_id,
 halt_id?, offset_bytes?}` reads one halt's own words in pages of 5000 bytes:
 the halt named, or the session's newest. One that stands is read from the
@@ -1961,7 +1977,13 @@ predicate says so for the hook, the check, the count and both windows
 (`storage::findings::OPEN_BLOCKING_FOR_SESSION`), which is why the tray purge
 keeps a card that an open blocking finding names. `flag_finding` answers what
 such a finding stops; until the reviewer's turn ends, the gate's state names the
-finding that will withdraw it (#283). The same summary filed without a gate is a
+finding that will withdraw it (#283). **The refusal of the same command holds
+whoever is left to read it:** `refuse_if_withdrawn` stands where a new card or a
+new notice is written, where a queued gate's text is revised and where the
+reviewer is down, and compares every open finding of that command, not only the
+newest, with the body it is about to hold. Another body is another publish. An
+ordinary command that runs directly is not looked at; an automatic publish is.
+The same summary filed without a gate is a
 finding of its own. The gate is fail-CLOSED when the
 reviewer is down — the reviewers it watches are the participants holding
 `file_finding`, registered at spawn. `override_reviewer_block` is the explicit
@@ -2133,8 +2155,8 @@ so it does not warn) but parses into nothing and is not enforced.
   (feedback #166; `push_is_whole_line`: a leading `cd <folder> &&` and a
   trailing `2>&1` are allowed, and only the options of `RERUN_OPTIONS` as they
   are written there, because git takes many spellings of one). For a command
-  bot-hq runs, the child carries `BOT_HQ_LINE_IS_ONE_PUSH`; for a participant's
-  own line the PreToolUse hook leaves a note in `<data_dir>/.local/push-lines/`
+  bot-hq runs, after an approval or directly (`host_run_envs`), the child carries
+  `BOT_HQ_LINE_IS_ONE_PUSH`; for a participant's own line the PreToolUse hook leaves a note in `<data_dir>/.local/push-lines/`
   with the line's sha256, the processes around the hook and the children they
   have at that moment, which the next line removes, one push takes and ten
   minutes end. A push takes it only when the shell it runs in, read from `ps`, is
@@ -2857,14 +2879,28 @@ three stays refused, and so does every form the check does not know.
   pull request also gets the issues GitHub links it to close. An edit is read
   once more before a mismatch is reported.
 - **A queued edit is shown against the live body.** The reviewer's message
-  carries the diff against the issue's or PR's live body. That body's hash is
-  stored on the gate (0088), and approval refuses the edit if the live body
+  carries the diff against the issue's or PR's live body. The hash of the first
+  live body that could be read is stored on the gate (0088), also when only a
+  revision could read it, and approval refuses the edit if the live body
   changed in between, the same shape as the body-file hash check (0084).
   Since feedback #260 an edit parks on an earlier read only while the live
   text is the one a diff of the same edit was made against that the reviewer
-  read (`Storage::edit_diff_rows`). Otherwise, also when the live text cannot
-  be read, it is queued for the reviewer again. Every parked edit stores the
-  live hash where it could be read, so approval re-checks a re-issue too.
+  read (`Storage::edit_diff_rows`). Which text that was is kept per notice, in
+  memory (`ReviewReads::diff_shown`): a revision's notice has its own, one
+  without a diff has none, and an approval also refuses an edit whose last
+  notice was made against another live text. Otherwise, also when the live text
+  cannot be read, it is queued for the reviewer again. After a relaunch the
+  record is empty: an edit asked for again is read again, and one that is parked
+  already is checked against the hash on its gate alone.
+  Every parked edit stores the live hash where it could be read, so approval
+  re-checks a re-issue too.
+- **One reading of a body file.** What is judged as read, what a notice shows and
+  the hash the card is tied to come from one reading of the file, at a park, at
+  the queue and at a revision; the check for secrets before them reads by itself.
+  A file that changed since the read is refused at the approval, and a publish
+  whose file is gone before its notice is built is not queued. An automatic
+  publish (`auto_allow`) has no approval: it keeps the checks it had, which are
+  weaker than a card's for a file or a live text that changes after the read.
 
 The global list defaults EMPTY (no gating until configured in Settings).
 
@@ -2896,6 +2932,15 @@ still treat both alike.
 
 **`approve_after` that names a reviewer of the session sends the gate through
 that reviewer first** (feedback #162; `after_whom`, `ReviewIntent::Named`).
+The name is resolved once, from the request's own line, and kept in the envelope
+of the gate's notice (`Envelope.named_reader`, host data that no agent is shown;
+`Storage::reader_a_gate_names`). **Of several named, the first in the roster's
+order reads.** Coverage, the checks for a reviewer that is down, settlement, a
+showing again, a revision, a relaunch and a changed roster all ask for that
+reviewer (`reader`); one that has left is replaced by the first reviewer of the
+roster, who has to read it. The card says who read it. An approved override for a
+reviewer that is down leaves a gate that names a healthy one queued; a gate
+without a name is released as before.
 Naming another participant cannot: while a card waits for the user nobody in
 the session gets a turn, so the reply to the asker says how to have that
 participant act first.
@@ -3206,7 +3251,9 @@ reviewer parks unread, labelled.
 **What counts as a read** (`src/signaling/bridge/review_reads.rs`; #157, #154).
 A participant's cursor moves at the deal, before its model has seen a word, so
 it does not say that anybody read a row. The ring notes which rows each turn
-received (`note_rows_dealt`, in `deliver_backlog`), the pump reports how each
+received (`note_rows_dealt`, called as the page is handed over: after it has its
+place in the input and before anybody can take it, `PageEpoch.handing_over`, so
+a turn that ends at once is known), the pump reports how each
 turn ended (`reviewer_turn_ended`), and a row was read when a turn that received
 it ended by itself and was not a pass. A `peer_ack` is a read; so is a turn that
 called `pass_turn` and wrote more than a pass may, because there the text wins
@@ -3215,7 +3262,10 @@ exact body" and the check for a merge or close all ask this record. A gate whose
 body was dealt and not read is shown again, its notice under a new code, and the
 reviewer summoned; after two passes, or three turns that were cut off or failed,
 it stays queued, a row names the ways on, and the identical command (or
-`close_session`) shows it again.
+`close_session`) shows it again. A revised text begins with all its showings, and
+an ending of the old text that comes late counts nothing for it. The same text
+issued again keeps its count while it is still being shown; a gate that had
+stopped begins anew.
 
 A turn that met the provider's limit (`TurnEnd::AtLimit`) is neither: the gate
 waits, unshown, until a turn of that participant ends without one.

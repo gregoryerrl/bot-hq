@@ -31,6 +31,30 @@ and in `docs/rebuild-archive/`.
 
 **Two wrong refusals of a push are gone.** A push whose setting git reads from a variable was refused as one that turns bot-hq's hook off, and copying a file named `git` could be held as a push.
 
+**An edit on GitHub is approved against the text its difference was shown for.** When an edit of an issue or a pull request was revised while it waited, or the live text could not be read at first, your approval could rest on a difference made against another live text, and a later change on GitHub could be overwritten. Each shown difference now belongs to the live text it was made against: only that pair counts as read, and an approval refuses the edit when the live text is another one. After a restart of bot-hq an edit that is asked for again is read once more, and a card that waited already is compared with the first live text only. An edit that runs without a card keeps the one check it had.
+
+**A published file is read once.** A file that changed between the reviewer's read and your card could be recorded as if it had been read. The text that is judged, shown and tied to the card is now one reading of the file, so an approval refuses a file that changed since. A publish whose file is gone before it can be shown is not queued.
+
+**A card that waits for a named reviewer waits for that one.** An agent can say after whose read a card is to come. With several reviewers in a session the first of them read it all the same. Now the one that is named reads; of several named, the first in the session's order; and when the named one has left, the first reviewer, who then has to read it. An approved override for a reviewer that is down no longer releases a card that waits for one who is well.
+
+**A quick reviewer's read counts.** A reviewer that answered within a moment of being shown a text could be done before bot-hq had noted that the text was shown, and the card went on waiting.
+
+**A revised text is shown as often as a new one.** The showings that the old text had used up no longer count against it, so the card that says nobody reads a text does not come too early.
+
+**A withdrawn command stays withdrawn.** When a reviewer's objection withdraws a card, the same command is refused until the objection is answered. It could still reach you when the reviewer had left, when an override was active, when it was asked for without a read, or when a waiting card was revised back to the withdrawn text. An earlier objection counts as much as the newest. Another text is still another publish, and an ordinary command that needs no card still runs.
+
+**A push you approve late runs also when it began as a direct command.** bot-hq runs a push again after a late approval only when it knows that the push was the whole command. A command that ran without a card of its own was not told so.
+
+**A Driver reads why a card was withdrawn.** For a card that a reviewer's objection ended, a Driver was told that no reviewer had been asked. It now reads that a finding withdrew the card, which one, who filed it and how it stands.
+
+**The advisories are listed also while the reviewer is down.** An agent that asked for their texts before a commit got only the verdict about the reviewer.
+
+**No text that went unseen is dropped from the count.** What an agent writes and nobody sees is counted and told to it. When two ways of telling it crossed, new characters could be taken off unsaid. An older version of bot-hq cannot read a count that this one wrote, and drops it.
+
+**What you staged is not mixed up with the same words staged before.** A page that still knew an earlier staged message could take back, or write over, a newer one with the same text. Each staging is its own now.
+
+**A message you type counts as yours when it quotes an answer.** One that read like bot-hq's own record of an answered card was taken for that answer, so a session's next halt was shown as its Driver's move. It is your instruction now.
+
 **A reviewer can read a repository on GitHub, a patch's numbers and the stash.** A role that may not edit files was refused every `gh api` call, `git stash list` and `git apply --numstat`. It may run these reads now: one `gh api` GET of a path under `repos/<owner>/<repo>`, with none about your account, your organisations, your notifications, webhooks, variables or secrets. Everything else of the three stays refused. On Claude Code this needs version 2.1.295 or later; on Windows and with an older version nothing changes.
 
 **A card can be yours alone.** An agent can mark a question or an approval that no Driver may answer for you, with one line that says why. The card shows "Only you:" and that line. A Driver's answer to it is refused; its read beside the card works as before. In both interfaces only your own click or key answers or discards such a card, or cancels the run you approved for a time slot, never a press that an agent makes through the window tools, so you answer it at the Mac. The mark stays: when it is wrong, the agent that asked takes the card back and asks again. Cards for a push, for closing a session and for a read of production data cannot carry it. This changes the database: an older version of bot-hq cannot open it afterwards.
