@@ -1,7 +1,7 @@
 //! A session's chat around one place, for the page a message's hit opens on:
 //! read from the record, masked like a hit. It needs no index.
 
-use super::build::off_thread;
+use super::build::{millis, off_thread};
 use super::*;
 
 /// The most rows one read takes on a side, and about how much text.
@@ -79,7 +79,10 @@ impl RecordIndex {
             Spot::Message(id) | Spot::After(id) => *id,
             Spot::Before(id) => *id - 1,
             Spot::Moment(at) => {
-                let first: Option<i64> = sqlx::query_scalar("SELECT id FROM messages WHERE session_id = ? AND created_at >= ? ORDER BY created_at, id LIMIT 1")
+                // As times: a row can be written in another form than the moment.
+                let (written, asked) = (millis("created_at"), millis("?"));
+                let sql = format!("SELECT id FROM messages WHERE session_id = ? AND {written} >= {asked} ORDER BY {written}, id LIMIT 1");
+                let first: Option<i64> = sqlx::query_scalar(&sql)
                     .bind(session)
                     .bind(at)
                     .fetch_optional(record)

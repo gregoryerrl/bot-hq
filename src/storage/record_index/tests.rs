@@ -1045,3 +1045,21 @@ async fn the_chat_is_read_around_a_place() {
     assert_eq!((shown(&near), near.older), (vec![two], true));
     assert_eq!(shown(&at(Spot::Before(two)).await), vec![one]);
 }
+
+/// A moment is a time, not a text: the row it names is found in whatever form
+/// the record wrote it.
+#[tokio::test]
+async fn a_moment_is_found_in_whatever_form_its_row_was_written() {
+    let f = fixture().await;
+    let index = f.index();
+    let mut ids = Vec::new();
+    for n in 0..SIDE as i64 * 3 {
+        ids.push(f.row("s1", "participant", "text", &format!("line {n}")).await);
+    }
+    let moment = format!("2026-12-25T00:{:02}:{:02}.000Z", ids[75] / 60, ids[75] % 60);
+    for form in ["2026-12-25T00:%02d:%02d.000Z", "2026-12-25T00:%02d:%02d+00:00", "2026-12-25 00:%02d:%02d", "2026-12-25T01:%02d:%02d.000+01:00"] {
+        sqlx::query("UPDATE messages SET created_at = printf(?, id / 60, id % 60)").bind(form).execute(f.db.pool()).await.unwrap();
+        let lines = index.around(f.db.pool(), "s1", Spot::Moment(moment.clone())).await.unwrap();
+        assert_eq!(lines.lines.iter().map(|l| l.id).collect::<Vec<_>>(), ids[26..126], "{form}");
+    }
+}
