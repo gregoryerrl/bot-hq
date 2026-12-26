@@ -515,9 +515,10 @@
 .relay .rl-rscroll .rl-alert { padding: 12px 19px; }
 .relay .rl-rscroll > .rl-soft { margin: 14px 19px; }
 .relay .rl-airchat { padding: 4px 18px 8px; }
-/* It floats over the lines and takes no height of its own from them. */
-.relay .rl-latest { position: sticky; bottom: 0; height: 0; display: flex; justify-content: flex-end; align-items: flex-end; }
-.relay .rl-latest .rl-soft { flex: none; padding: 4px 12px; border-radius: 99px; font-size: 12px; box-shadow: 0 2px 8px var(--shade); }
+/* Under the lines, not over them: it covers none, and takes its height from
+   the pane only while the user reads further up. */
+.relay .rl-latest { flex: none; display: flex; justify-content: flex-end; padding: 4px 18px 8px; }
+.relay .rl-latest .rl-soft { flex: none; padding: 4px 12px; border-radius: 99px; font-size: 12px; }
 .relay .rl-earlier { margin: 8px 0; font-size: 12px; color: var(--dim); }
 .relay .rl-earlier button { padding: 0; font: inherit; color: var(--info); background: none; border: 0; cursor: pointer; }
 .relay .rl-earlier button:hover:enabled { text-decoration: underline; }

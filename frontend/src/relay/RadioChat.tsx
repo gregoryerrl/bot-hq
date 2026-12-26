@@ -163,14 +163,14 @@ export function RadioChat({ station }: { station: Station }) {
             </div>
           </Fragment>
         ))}
-        {away && rows.length > 0 && (
-          <div className="rl-latest">
-            <button type="button" className="rl-soft" onClick={toLatest}>
-              ↓ Jump to latest
-            </button>
-          </div>
-        )}
       </div>
+      {away && rows.length > 0 && (
+        <div className="rl-latest">
+          <button type="button" className="rl-soft" onClick={toLatest}>
+            ↓ Jump to latest
+          </button>
+        </div>
+      )}
       <MessageBox
         sessionId={sessionId}
         whose="This Driver"

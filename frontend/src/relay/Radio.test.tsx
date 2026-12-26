@@ -805,6 +805,8 @@ describe("the Driver radio", () => {
       expect(back()).toBeNull();
       chat.scrollTop = 120;
       fireEvent.scroll(chat);
+      // Beside the lines, not over them.
+      expect(chat).not.toContainElement(back());
       fireEvent.click(back()!);
       expect(chat.scrollTop).toBe(5200);
       expect(back()).toBeNull();

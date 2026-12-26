@@ -138,6 +138,11 @@ describe("relay.css", () => {
     expect(all(".relay .rl-offered ul")).toMatch(/list-style: disc/);
   });
 
+  it("floats nothing over the chat's lines: the way to the newest has a row of its own", () => {
+    expect(all(".relay .rl-latest")).toMatch(/flex: none/);
+    expect(all(".relay .rl-latest")).not.toMatch(/position|height/);
+  });
+
   it("draws what a station's cards ask in yellow, and a halt that wakes by itself in no colour of its own", () => {
     const yellow = rules.filter((r) => /color: var\(--warn\)/.test(r.body)).flatMap((r) => selectorsOf(r.prelude));
     expect(yellow).toContain(".relay .rl-tune .rl-linecards");
