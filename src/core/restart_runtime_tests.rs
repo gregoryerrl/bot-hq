@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::state::StagedResponse;
 
 pub(super) async fn restart_wake_record(f: &Fixture, participant: i64) -> crate::restart::record::Record {
     let to = crate::restart::record::Recipient { session: "s1".into(), participant, slug: f.rows[0].slug.clone() };
@@ -620,12 +621,82 @@ async fn a_change_of_the_stage_slot_is_refused_once_it_was_delivered() {
     f.state.stage_user_response("s1", "", answer.clone(), Some(None)).await.unwrap();
     assert!(f.state.stage_user_response("s1", "more", vec![], Some(None)).await.is_err());
     let held = f.state.staged_response("s1").await;
-    assert_eq!(held, Some((String::new(), answer)));
+    assert_eq!(held.clone().map(|held| (held.text, held.picks)), Some((String::new(), answer)));
     f.state.unstage_user_response("s1", Some(held)).await.unwrap();
     // The classic composer names nothing and replaces, as before.
     f.state.stage_user_response("s1", "one", vec![], None).await.unwrap();
     f.state.stage_user_response("s1", "two", vec![], None).await.unwrap();
-    assert_eq!(f.state.staged_response("s1").await.unwrap().0, "two");
+    assert_eq!(f.state.staged_response("s1").await.unwrap().text, "two");
+    f.end().await;
+}
+
+/// The same words and the same answer staged again are another staged
+/// response: a reading from before the delivery neither takes the new one back
+/// nor changes it, though it looks the same.
+#[tokio::test]
+async fn a_reading_from_before_a_delivery_does_not_take_back_the_same_words_staged_again() {
+    let f = driver_fixture(true).await;
+    let finished = staged_delivery_in_flight(&f, "same words").await;
+    let old = f.state.staged_response("s1").await;
+    f.state.deliver_staged("s1").await;
+    f.state.bridge.finish_staged_delivery("s1", finished).await;
+    assert!(f.state.staged_response("s1").await.is_none());
+    f.state.stage_user_response("s1", "same words", vec![], None).await.unwrap();
+    let new = f.state.staged_response("s1").await;
+    let error = f.state.unstage_user_response("s1", Some(old.clone())).await.unwrap_err();
+    assert!(error.to_string().contains("delivered or changed"), "{error:#}");
+    assert!(f.state.stage_user_response("s1", "other words", vec![], Some(old)).await.is_err());
+    assert_eq!(f.state.staged_response("s1").await, new, "it is still staged as it was");
+    // What was read now is what stands now.
+    f.state.unstage_user_response("s1", Some(new)).await.unwrap();
+    assert!(f.state.staged_response("s1").await.is_none());
+    f.end().await;
+}
+
+/// One reading carries one change: the second write from it is refused, also
+/// when the first one left the same words behind.
+#[tokio::test]
+async fn a_second_write_from_one_reading_of_the_stage_slot_is_refused() {
+    let f = driver_fixture(true).await;
+    f.state.stage_user_response("s1", "words", vec![], None).await.unwrap();
+    let read = f.state.staged_response("s1").await;
+    f.state.stage_user_response("s1", "words", vec![], Some(read.clone())).await.unwrap();
+    let error = f.state.stage_user_response("s1", "words and more", vec![], Some(read.clone())).await.unwrap_err();
+    assert!(error.to_string().contains("delivered or changed"), "{error:#}");
+    assert!(f.state.unstage_user_response("s1", Some(read)).await.is_err());
+    assert!(f.state.staged_response("s1").await.is_some());
+    f.end().await;
+}
+
+/// Starting the session again puts its staged message back from the row; what
+/// already stands in the slot is no new staging. A page that names no staging
+/// is held against the content, as before.
+#[tokio::test]
+async fn a_start_leaves_a_staged_message_the_one_that_was_read() {
+    let f = driver_fixture(true).await;
+    f.state.stage_user_response("s1", "words", vec![], None).await.unwrap();
+    let read = f.state.staged_response("s1").await;
+    f.state.rehydrate_stage("s1").await;
+    assert_eq!(f.state.staged_response("s1").await, read);
+    let nameless = |text: &str| Some(read.clone().map(|read| StagedResponse { id: None, text: text.into(), ..read }));
+    assert!(f.state.unstage_user_response("s1", nameless("other words")).await.is_err());
+    f.state.unstage_user_response("s1", nameless("words")).await.unwrap();
+    assert!(f.state.staged_response("s1").await.is_none());
+    f.end().await;
+}
+
+/// A delivery that failed puts back the response it took, not another one: what
+/// was read before it still takes it back.
+#[tokio::test]
+async fn a_staged_response_put_back_after_a_failed_delivery_is_the_one_that_was_read() {
+    let f = driver_fixture(true).await;
+    // An answer to a card that does not exist, and no message: nothing to send.
+    f.state.stage_user_response("s1", "", vec![("no-card".into(), "Yes".into())], None).await.unwrap();
+    let read = f.state.staged_response("s1").await;
+    f.state.deliver_staged("s1").await;
+    assert_eq!(f.state.staged_response("s1").await, read, "it was not delivered and stands again");
+    f.state.unstage_user_response("s1", Some(read)).await.unwrap();
+    assert!(f.state.staged_response("s1").await.is_none());
     f.end().await;
 }
 

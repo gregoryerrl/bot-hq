@@ -4884,7 +4884,7 @@ export type StagedRead = { held: StagedResponseView | null }
 /**
  * The staged response, as the frontend rehydrates it after a reload.
  */
-export type StagedResponseView = { text: string; picks: StagedPick[] }
+export type StagedResponseView = { id?: string | null; text: string; picks: StagedPick[] }
 /**
  * What became of the word to cancel a start that waits for room.
  */

@@ -1,5 +1,6 @@
 //! Pending choice / question commands.
 
+use crate::core::state::StagedResponse;
 use crate::core::AppState as CoreAppState;
 use crate::signaling::{HaltDriver, SignalingBridge};
 use crate::tauri_cmd::error::AppError;
@@ -165,6 +166,10 @@ pub async fn send_user_response(
 /// The staged response, as the frontend rehydrates it after a reload.
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
 pub struct StagedResponseView {
+    // Which staging it is, for a page that hands back what it read; without
+    // it the slot is held against the text and the picks.
+    #[serde(default)]
+    pub id: Option<String>,
     pub text: String,
     pub picks: Vec<StagedPick>,
 }
@@ -177,8 +182,12 @@ pub struct StagedRead {
 }
 
 impl StagedRead {
-    fn held(self) -> Option<(String, Vec<(String, String)>)> {
-        self.held.map(|v| (v.text, v.picks.into_iter().map(|p| (p.choice_id, p.picked)).collect()))
+    fn held(self) -> Option<StagedResponse> {
+        self.held.map(|v| StagedResponse {
+            id: v.id,
+            text: v.text,
+            picks: v.picks.into_iter().map(|p| (p.choice_id, p.picked)).collect(),
+        })
     }
 }
 
@@ -230,15 +239,14 @@ pub async fn get_staged_response(
     core: tauri::State<'_, Arc<CoreAppState>>,
     session_id: String,
 ) -> Result<Option<StagedResponseView>, AppError> {
-    Ok(core.staged_response(&session_id).await.map(|(text, picks)| {
-        StagedResponseView {
-            text,
-            picks: picks
-                .into_iter()
-                .map(|(choice_id, picked)| StagedPick { choice_id, picked })
-                .collect(),
-        }
-    }))
+    Ok(core.staged_response(&session_id).await.map(StagedResponseView::from))
+}
+
+impl From<StagedResponse> for StagedResponseView {
+    fn from(StagedResponse { id, text, picks }: StagedResponse) -> Self {
+        let picks = picks.into_iter().map(|(choice_id, picked)| StagedPick { choice_id, picked }).collect();
+        Self { id, text, picks }
+    }
 }
 
 /// One durable `session_tray` row, projected for the session-view Tray tab.
@@ -497,6 +505,23 @@ pub async fn discard_choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The page hands back the object it was given: which staging it read goes
+    /// with it. One from before the field names none.
+    #[test]
+    fn a_staged_response_comes_back_from_the_page_as_the_one_it_was() {
+        let held = StagedResponse {
+            id: Some("s-1".into()),
+            text: "words".into(),
+            picks: vec![("c-1".into(), "Yes".into())],
+        };
+        let page = serde_json::json!({ "held": StagedResponseView::from(held.clone()) });
+        assert_eq!(serde_json::from_value::<StagedRead>(page).unwrap().held(), Some(held));
+        let old = serde_json::json!({ "held": { "text": "words", "picks": [] } });
+        assert_eq!(serde_json::from_value::<StagedRead>(old).unwrap().held().unwrap().id, None);
+        let empty = serde_json::json!({ "held": null });
+        assert_eq!(serde_json::from_value::<StagedRead>(empty).unwrap().held(), None);
+    }
 
     /// A tray row with the given `asked_at`, pending and gated — the only shape
     /// `with_staleness` acts on.

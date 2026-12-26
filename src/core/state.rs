@@ -196,19 +196,39 @@ type StagedPick = (String, String);
 
 /// What the Stage toggle holds for one session: the typed message, and the tray
 /// answers staged alongside it.
-///
-/// An alias rather than a struct, on purpose — this shape crosses
-/// `send_user_response`, `deliver_staged` and the rehydrate read as a plain
-/// tuple, and a struct would change all three signatures plus the frontend's
-/// hand-written mirror for a naming gain. What was actually wrong was that
-/// `Vec<(String, String)>` said nothing at any of those call sites; now the two
-/// names do, and `staged_responses`' type is readable in one line.
-type StagedResponse = (String, Vec<StagedPick>);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedResponse {
+    /// Which staging this is: the same words staged again are another one. In
+    /// the slot it is always set; a reading handed back without it is held
+    /// against the slot by its content.
+    pub id: Option<String>,
+    pub text: String,
+    pub picks: Vec<StagedPick>,
+}
+
+impl StagedResponse {
+    fn new(text: String, picks: Vec<StagedPick>) -> Self {
+        Self { id: Some(uuid::Uuid::new_v4().to_string()), text, picks }
+    }
+
+    /// Is `self`, which a caller read, what the slot holds now?
+    fn is_still(&self, held: &StagedResponse) -> bool {
+        match &self.id {
+            Some(id) => held.id.as_ref() == Some(id),
+            None => self.text == held.text && self.picks == held.picks,
+        }
+    }
+}
 
 /// Refuses a change of the stage slot when it no longer holds what the caller
 /// `read`; one that read nothing replaces as it always did.
 fn still_as_read(slots: &HashMap<String, StagedResponse>, session_id: &str, read: Option<&Option<StagedResponse>>) -> Result<()> {
-    if read.is_some_and(|read| read.as_ref() != slots.get(session_id)) {
+    let stands = match (read, slots.get(session_id)) {
+        (None, _) | (Some(None), None) => true,
+        (Some(Some(read)), Some(held)) => read.is_still(held),
+        _ => false,
+    };
+    if !stands {
         anyhow::bail!("what is staged was delivered or changed a moment ago; look again");
     }
     Ok(())
@@ -2862,7 +2882,7 @@ impl AppState {
     /// The picks are deliberately not restored: they are durable tray rows, and
     /// `send_user_response` re-derives them at delivery — which is also what
     /// keeps a pick staged after the message from being lost.
-    async fn rehydrate_stage(&self, session_id: &str) {
+    pub(super) async fn rehydrate_stage(&self, session_id: &str) {
         let text = match self.storage.staged_message(session_id).await {
             Ok(Some(text)) => text,
             Ok(None) => return,
@@ -2876,10 +2896,14 @@ impl AppState {
             bytes = text.len(),
             "restoring a staged message across the restart"
         );
-        self.staged_responses
-            .lock()
-            .await
-            .insert(session_id.to_string(), (text, Vec::new()));
+        {
+            let mut slots = self.staged_responses.lock().await;
+            // A session started again within one run of the app still has its
+            // slot: what stands there unchanged stays the one that was read.
+            if !slots.get(session_id).is_some_and(|held| held.text == text && held.picks.is_empty()) {
+                slots.insert(session_id.to_string(), StagedResponse::new(text, Vec::new()));
+            }
+        }
         self.bridge.notify_ring_stage(session_id, true).await;
     }
 
@@ -2912,7 +2936,7 @@ impl AppState {
         {
             let mut slots = self.staged_responses.lock().await;
             still_as_read(&slots, session_id, read.as_ref())?;
-            slots.insert(session_id.to_string(), (text.to_string(), picks));
+            slots.insert(session_id.to_string(), StagedResponse::new(text.to_string(), picks));
         }
         // A fresh stage is a fresh set of delivery attempts.
         if let Ok(mut a) = self.staged_attempts.lock() {
@@ -2975,13 +2999,13 @@ impl AppState {
     /// message survives to the next boundary instead of vanishing.
     pub async fn deliver_staged(&self, session_id: &str) {
         let Ok(_admission) = self.bridge.restart_barrier.admit() else {return;};
-        let Some((text, picks)) = self.staged_responses.lock().await.remove(session_id) else {
+        let Some(staged) = self.staged_responses.lock().await.remove(session_id) else {
             return;
         };
         // `Staged` is the whole point of this path: the user queued this message
         // so it would NOT cut a turn. See [`UserSend`].
         match self
-            .send_user_response(session_id, &text, picks.clone(), UserSend::Staged)
+            .send_user_response(session_id, &staged.text, staged.picks.clone(), UserSend::Staged)
             .await
         {
             Ok(()) => {
@@ -3012,7 +3036,7 @@ impl AppState {
                 self.staged_responses
                     .lock()
                     .await
-                    .insert(session_id.to_string(), (text, picks));
+                    .insert(session_id.to_string(), staged);
                 if attempts < STAGED_DELIVERY_MAX_ATTEMPTS {
                     tracing::warn!(
                         ?e,

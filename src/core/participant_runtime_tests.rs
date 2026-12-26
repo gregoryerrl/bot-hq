@@ -718,7 +718,7 @@ async fn driver_send_preserves_pause_human_stage_and_retry_tombstones() {
     let id = sent["result"]["message_id"].as_i64().unwrap();
     assert!(activity.is_paused());
     assert_eq!(sent["result"]["wake_requested"], false);
-    assert_eq!(f.state.staged_response("target").await.unwrap().0, "Human draft must survive");
+    assert_eq!(f.state.staged_response("target").await.unwrap().text, "Human draft must survive");
     assert_eq!(driver_rpc(&f.state, args.clone()).await.unwrap()["result"]["message_id"], id);
     let mut changed = args.clone(); changed["text"] = "different instruction".into();
     assert!(driver_rpc(&f.state, changed).await.unwrap_err().to_string().contains("different message"));
