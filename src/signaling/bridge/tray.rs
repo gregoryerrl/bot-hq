@@ -2487,7 +2487,7 @@ impl SignalingBridge {
     ) -> bool {
         let pins = row.and_then(|r| r.pinned_scripts.as_deref());
         let needs_one = rerun || row.is_some_and(|r| r.prompt.contains(crate::policy::push_check::HELD));
-        let Some((refusal, short)) = self.moved_push_place(session_id, command, pins, rerun, needs_one).await else { return false };
+        let Some((refusal, short)) = self.moved_push_place(session_id, command, pins, needs_one).await else { return false };
         let told = "approved but NOT RUN: the push's repository changed or is not known";
         self.refuse_approved_run(session_id, choice_id, command, row, body, &refusal, &short, told).await;
         true

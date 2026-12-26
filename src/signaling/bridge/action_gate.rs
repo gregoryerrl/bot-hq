@@ -2019,9 +2019,8 @@ impl SignalingBridge {
         if !push_check::may_push(command) {
             return Ok(Vec::new());
         }
-        let marked = match crate::policy::push_rerun_place(command).filter(|_| crate::policy::push_rerun_refspecs(command).is_some()) {
+        let marked = match marked_with_its_remote(command) {
             Some((folder, remote)) => {
-                let (folder, remote) = (folder.to_string(), remote.to_string());
                 tokio::task::spawn_blocking(move || {
                     let mark = push_check::repository_mark(std::path::Path::new(&folder), Some(&remote));
                     mark.map(|mark| vec![(folder.clone(), mark)]).ok_or_else(|| format!("git finds no repository in {folder}"))
@@ -2054,7 +2053,6 @@ impl SignalingBridge {
         session_id: &str,
         command: &str,
         pinned_json: Option<&str>,
-        rerun: bool,
         needs_one: bool,
     ) -> Option<(String, String)> {
         let pins: std::collections::BTreeMap<String, String> = all_pins(pinned_json);
@@ -2076,7 +2074,7 @@ impl SignalingBridge {
                 "the card names no repository for this push".to_string(),
             ));
         }
-        let remote = crate::policy::push_rerun_place(command).filter(|_| rerun).map(|(_, remote)| remote.to_string());
+        let remote = marked_with_its_remote(command).map(|(_, remote)| remote);
         let moved = tokio::task::spawn_blocking(move || {
             places.into_iter().find(|(folder, then)| {
                 let now = push_check::repository_mark(std::path::Path::new(folder), remote.as_deref());
@@ -2421,6 +2419,17 @@ enum BrokenPin {
 /// The end of the line a card gets about a pinned script that is missing or
 /// changed. A card that ends with it was told.
 const BROKEN_PIN_TAIL: &str = "While that is so an Approve is refused and nothing runs.";
+
+/// The folder and the remote of a line that reads as bot-hq writes the second
+/// run of a push ([`crate::policy::push_rerun_in`]), whoever wrote this one: its
+/// repository is marked with that remote alone. Asked at the park and at the
+/// approval, so that both take the same mark.
+fn marked_with_its_remote(command: &str) -> Option<(String, String)> {
+    let (folder, remote) = crate::policy::push_rerun_place(command)?;
+    crate::policy::push_rerun_refspecs(command)?;
+    // A folder that is not written whole counts from the session's.
+    std::path::Path::new(folder).is_absolute().then(|| (folder.to_string(), remote.to_string()))
+}
 
 /// What a pin of a repository begins with ([`SignalingBridge::push_places`]); a
 /// script's pin is its sha256 alone.
@@ -4232,10 +4241,10 @@ mod tests {
         std::fs::rename(repo.path().join("inner"), repo.path().join("away-too")).unwrap();
         let pins = serde_json::json!({ place: "repository:none" }).to_string();
         for command in [command, "true && cd inner && git push"] {
-            assert!(bridge.moved_push_place("s1", command, Some(&pins), false, false).await.is_some(), "{command}");
-            assert!(bridge.moved_push_place("s1", command, None, false, false).await.is_some(), "{command}");
+            assert!(bridge.moved_push_place("s1", command, Some(&pins), false).await.is_some(), "{command}");
+            assert!(bridge.moved_push_place("s1", command, None, false).await.is_some(), "{command}");
         }
-        assert!(bridge.moved_push_place("s1", "echo a push", None, false, false).await.is_none());
+        assert!(bridge.moved_push_place("s1", "echo a push", None, false).await.is_none());
         std::fs::rename(repo.path().join("away-too"), repo.path().join("inner")).unwrap();
 
         // What the card was asked for counts, not what the check would say now:
@@ -4248,6 +4257,41 @@ mod tests {
         bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
         let refusal = storage.get_tray_entry(&gate).await.unwrap().unwrap().run_refusal;
         assert_eq!(refusal.as_deref(), Some("the card names no repository for this push"));
+    }
+
+    /// An agent can write a push as bot-hq writes its second run. Its card is
+    /// not the hook's, and approved it runs like any other.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_held_push_written_like_a_second_run_runs_when_approved() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let git = second_repository(data.path(), repo.path());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let storage = bridge.storage.lock().await.clone().unwrap();
+        let inner = repo.path().canonicalize().unwrap().join("inner").display().to_string();
+        let head = git("inner", &["rev-parse", "HEAD"]).trim().to_string();
+        let park = |command: String| {
+            let (bridge, storage) = (bridge.clone(), storage.clone());
+            async move {
+                bridge.action_gate("s1".into(), "hands".into(), command, false).await.unwrap();
+                storage.pending_gate_ids("s1").await.unwrap().pop().unwrap()
+            }
+        };
+        let refusal = |gate: String| {
+            let storage = storage.clone();
+            async move { storage.get_tray_entry(&gate).await.unwrap().unwrap().run_refusal }
+        };
+        for (folder, name) in [(inner.as_str(), "x"), ("inner", "y")] {
+            let gate = park(format!("git -C \"{folder}\" push origin {head}:refs/heads/{name}")).await;
+            bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
+            assert_eq!(refusal(gate).await, None, "{folder}");
+            assert_eq!(git("remote", &["rev-parse", name]).trim(), head, "{folder}");
+        }
+        // The remote it names is still compared.
+        let gate = park(format!("git -C \"{inner}\" push origin {head}:refs/heads/z")).await;
+        git("inner", &["remote", "set-url", "origin", "../elsewhere"]);
+        bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
+        assert_eq!(refusal(gate).await.as_deref(), Some("the repository of this push changed after it was parked"));
     }
 
     /// Publishing under `auto_allow` does not carry such a push past the card.
