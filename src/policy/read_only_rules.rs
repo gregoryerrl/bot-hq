@@ -247,7 +247,11 @@ fn denials(command: &str, for_claude: bool) -> Vec<Denial> {
     let redefined = gh_commands::is_redefined(command, &runs);
     let judge = |run: RunCommand| {
         let change = gh_commands::change(&run);
-        let rule = rule_for(&run.tool, &run.args_and_targets, 0).or_else(|| change.as_ref().map(|c| c.said.clone()))?;
+        // A redirection's file is no word of the command. Read with it too:
+        // that refuses no less than before.
+        let rule = rule_for(&run.tool, &run.args, 0)
+            .or_else(|| rule_for(&run.tool, &run.args_and_targets, 0))
+            .or_else(|| change.as_ref().map(|c| c.said.clone()))?;
         let hint = match rule.as_str() {
             "gh api" => match gh_api_read(command) {
                 Some(call) if is_repository_read(&call) => return None,
@@ -1121,6 +1125,28 @@ mod tests {
             "git log &>out -5",
         ] {
             assert_passes(command);
+        }
+    }
+
+    /// Nor does the name of a redirection's file make another command of one
+    /// that is refused.
+    #[test]
+    fn the_name_of_a_redirections_file_opens_nothing() {
+        for op in [">", "2>>", "&>", "<"] {
+            for command in [
+                format!("git {op}status push"),
+                format!("git {op}log commit -m x"),
+                format!("git -C {op}x sub push"),
+                format!("xargs {op}echo git push"),
+                format!("timeout 5 {op}cat git commit -m x"),
+                format!("gh {op}pr issue close 5"),
+            ] {
+                assert!(command_denial(&command).is_some(), "{command}");
+                assert!(claude_denial(&command, true).is_some(), "{command}");
+            }
+            for command in [format!("git {op}out status"), format!("git log {op}out -5"), format!("git status {op}push")] {
+                assert_eq!(command_denial(&command), None, "{command}");
+            }
         }
     }
 
