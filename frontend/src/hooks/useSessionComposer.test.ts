@@ -198,6 +198,47 @@ describe("useSessionComposer", () => {
       expect(slot).toEqual({ text: "later", picks: [pick("c-2")] });
     });
 
+    const store = () => {
+      const { staged, held } = useTrayStaging.getState();
+      return { staged: staged["s-one"] ?? {}, held: held["s-one"] ?? [] };
+    };
+    /** What was staged goes out: the slot empties, and the store hears of it. */
+    const deliver = () => {
+      slot = null;
+      useTrayStaging.getState().clear("s-one");
+    };
+
+    it("holds a pick for the user alone until Stage is taken, also past the delivery of an older response", async () => {
+      slot = null;
+      const at = await both();
+      act(() => tray("c-1", true));
+      // Staged from elsewhere since: Stage is refused, and that one goes out while Stage waits.
+      slot = { text: "older", picks: [] };
+      await act(async () => {
+        const there = at.current.page.inputProps.onStage("later");
+        const refused = expect(there).rejects.toThrow("staged already");
+        useTrayStaging.getState().clear("s-one");
+        await refused;
+      });
+      expect(store()).toEqual({ staged: { "c-1": "No" }, held: ["c-1"] });
+      deliver();
+      await act(() => at.current.page.inputProps.onStage("later"));
+      expect(slot).toEqual({ text: "later", picks: [pick("c-1", "No")] });
+      expect(store().held).toEqual([]);
+    });
+
+    it("holds the answer that a pick for the user alone was changed to while Stage was on its way", async () => {
+      slot = null;
+      const at = await both();
+      act(() => tray("c-1", true));
+      await act(async () => {
+        const there = at.current.page.inputProps.onStage("later");
+        useTrayStaging.getState().stage("s-one", "c-1", "Yes", true);
+        await there;
+      });
+      expect(store()).toEqual({ staged: { "c-1": "Yes" }, held: ["c-1"] });
+    });
+
     it("takes everything back after a change that is on its way", async () => {
       slot = { text: "later", picks: [] };
       const at = await both();
