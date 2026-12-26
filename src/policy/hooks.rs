@@ -87,22 +87,15 @@ fn push_line_note(data_dir: &Path, session_id: &str, agent: &str) -> PathBuf {
     data_dir.join(".local").join("push-lines").join(format!("{}.{}", plain(session_id), plain(agent)))
 }
 
-/// How a runtime hands a line to the shell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum LineForm {
-    /// Claude Code: `<shell> -c "… eval '<line>' …"`.
-    Eval,
-    /// Codex: `<shell> -lc <line>`.
-    Whole,
-}
-
-/// A line that is one push, and the processes that were around its hook: the
-/// shell that runs the line is a child of one of them.
+/// A line that is one push, noted before its shell starts. That shell is a
+/// child of one of the processes that were around the noting hook, and none of
+/// the children that they had then.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PushLine {
+    /// The sha256 of the line; the line itself is not written down.
     line: String,
-    form: LineForm,
     around: Vec<u32>,
+    older: Vec<u32>,
 }
 
 type CommandLines = std::collections::HashMap<u32, (u32, String)>;
@@ -120,36 +113,52 @@ fn parents_of(pid: u32, processes: &CommandLines) -> Vec<u32> {
 }
 
 impl PushLine {
-    /// Whether process `pid` runs in this very line. A script or a longer line
-    /// can make the same push at the same moment; the process that the runtime
-    /// started for it reads otherwise.
-    fn holds(&self, pid: u32, processes: &CommandLines) -> bool {
-        parents_of(pid, processes)
-            .iter()
-            .filter_map(|pid| processes.get(pid))
-            .find(|(parent, _)| self.around.contains(parent))
-            .is_some_and(|(_, args)| self.is_run_by(args))
+    /// The note of `line`, written by process `hook`.
+    fn of(line: &str, hook: u32, processes: &CommandLines) -> Self {
+        let around = parents_of(hook, processes).split_off(1);
+        let older = processes.iter().filter(|(_, (parent, _))| around.contains(parent)).map(|(pid, _)| *pid).collect();
+        PushLine { line: digest(line), around, older }
     }
 
-    /// Whether `args`, a command line as `ps` prints it, runs this line and
-    /// nothing else of its participant's.
-    fn is_run_by(&self, args: &str) -> bool {
-        let line = self.line.trim();
-        match self.form {
-            LineForm::Eval => ["'\\''", "'\"'\"'"]
-                .iter()
-                .any(|quote| args.contains(&format!(" eval '{}'", line.replace('\'', quote)))),
-            // A shell can become the last command it runs.
-            LineForm::Whole => {
-                args == line
-                    || args.strip_suffix(line).is_some_and(|shell| {
-                        let mut words = shell.split_whitespace();
-                        words.next().is_some()
-                            && shell.ends_with("c ")
-                            && words.clone().next().is_some()
-                            && words.all(|word| word.starts_with('-'))
-                    })
+    /// Whether process `pid`, the hook of a push, runs in the shell that the
+    /// runtime started for this very line, after the note. A script or a longer
+    /// line can make the same push at the same moment; its shell reads
+    /// otherwise. Nor is it a push that this one's own hooks or its remote make:
+    /// a second git stands between.
+    fn holds(&self, pid: u32, processes: &CommandLines) -> bool {
+        let chain = parents_of(pid, processes);
+        let runs: Vec<(u32, &(u32, String))> = chain.iter().filter_map(|pid| Some((*pid, processes.get(pid)?))).collect();
+        let Some(at) = runs.iter().position(|(_, (parent, _))| self.around.contains(parent)) else { return false };
+        let (shell, (_, args)) = runs[at];
+        let is_git = |args: &str| args.split_whitespace().next().is_some_and(|program| program.rsplit('/').next() == Some("git"));
+        !self.older.contains(&shell)
+            && runs[..at].iter().filter(|(_, (_, args))| is_git(args)).count() <= 1
+            && evaluated_line(args).is_some_and(|line| digest(&line) == self.line)
+    }
+}
+
+fn digest(line: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(line.trim()))
+}
+
+/// The whole line that a shell of Claude Code's runs, from the shell's command
+/// line as `ps` prints it: `<shell> -c … eval '<line>' …`, every quote of the
+/// line written as `'"'"'` or `'\''`. `None` for any other process. Codex's
+/// shell has the line as its last argument, and it can become the last command
+/// of a longer line; that form proves nothing.
+fn evaluated_line(args: &str) -> Option<String> {
+    let mut rest = args.split_once(" eval '")?.1;
+    let mut line = String::new();
+    loop {
+        let (text, behind) = rest.split_once('\'')?;
+        line.push_str(text);
+        match behind.strip_prefix("\"'\"'").or_else(|| behind.strip_prefix("\\''")) {
+            Some(more) => {
+                line.push('\'');
+                rest = more;
             }
+            None => return (behind.is_empty() || behind.starts_with(' ')).then_some(line),
         }
     }
 }
@@ -158,16 +167,15 @@ impl PushLine {
 /// and nothing else (feedback #166). The pre-push hook inside that push cannot
 /// see the line it is part of. Every other line removes the note, so the note
 /// speaks of the participant's last line or of none. Best effort: a note that
-/// cannot be written means that nothing is re-run. A line with a secret in it
-/// is not written down.
-fn note_push_line(data_dir: &Path, session_id: &str, agent: &str, command: &str, form: LineForm) {
+/// cannot be written means that nothing is re-run; so does a line with a secret
+/// in it.
+fn note_push_line(data_dir: &Path, session_id: &str, agent: &str, command: &str) {
     let note = push_line_note(data_dir, session_id, agent);
     let written = || {
         if !crate::policy::push_is_whole_line(command) || !crate::policy::secret_scan::find_redactable(command).is_empty() {
             return None;
         }
-        let around = parents_of(std::process::id(), &crate::process::command_lines()?).split_off(1);
-        serde_json::to_string(&PushLine { line: command.trim().to_string(), form, around }).ok()
+        serde_json::to_string(&PushLine::of(command, std::process::id(), &crate::process::command_lines()?)).ok()
     };
     let Some(written) = written() else {
         let _ = std::fs::remove_file(note);
@@ -2051,7 +2059,7 @@ fn run_tool_gate(data_dir: &Path, project: Option<&str>, session_id: Option<&str
         }
     };
     if let Some(session) = session_id {
-        note_push_line(data_dir, session, &hook_agent(), &command, LineForm::Eval);
+        note_push_line(data_dir, session, &hook_agent(), &command);
     }
     // The zsh `$var:x` trap (feedback #96) comes FIRST — before the keyword
     // match and above all before the auto-park below, so a trapped command is
@@ -2308,7 +2316,6 @@ fn run_codex_gate_phased(
     let mut push = None;
     let (keywords, listed, parked) = match (posture, payload.command.as_deref()) {
         (CodexPosture::EditFiles, Some(command)) => {
-            note_push_line(data_dir, session_id, agent, command, LineForm::Whole);
             let keywords = crate::policy::tool_gate::resolve_keywords(data_dir, sid);
             let policy = Policy::resolve(data_dir, project, sid).ok();
             let listed = policy.as_ref().and_then(|policy| crate::policy::data_reads::match_command(policy, command));
@@ -4819,7 +4826,7 @@ mod tests {
     fn a_noted_push_line_is_taken_once_and_the_next_line_removes_it() {
         let data = tempdir().unwrap();
         let d = data.path();
-        let note_push_line = |d: &Path, session: &str, agent: &str, line: &str| super::note_push_line(d, session, agent, line, LineForm::Eval);
+        let note_push_line = |d: &Path, session: &str, agent: &str, line: &str| super::note_push_line(d, session, agent, line);
         let take_push_line = |d: &Path, session: &str, agent: &str| super::take_push_line(d, session, agent, |_| true);
         assert!(!take_push_line(d, "s1", "hands"), "nothing noted");
         note_push_line(d, "s1", "hands", "git push origin x");
@@ -4841,7 +4848,10 @@ mod tests {
         // Another command's push leaves it for its own.
         note_push_line(d, "s1", "hands", "git push origin x");
         assert!(!super::take_push_line(d, "s1", "hands", |_| false), "another command");
-        assert!(super::take_push_line(d, "s1", "hands", |note| note.line == "git push origin x" && !note.around.is_empty()));
+        assert!(super::take_push_line(d, "s1", "hands", |note| note.line == digest("git push origin x") && !note.around.is_empty()));
+        // The line itself is not written down.
+        note_push_line(d, "s1", "hands", "git push origin some-branch");
+        assert!(!std::fs::read_to_string(push_line_note(d, "s1", "hands")).unwrap().contains("some-branch"));
         // One from an earlier build says nothing of its line.
         std::fs::write(push_line_note(d, "s1", "hands"), "").unwrap();
         assert!(!take_push_line(d, "s1", "hands"), "empty");
@@ -4856,7 +4866,7 @@ mod tests {
     /// push and from one of a longer line.
     #[test]
     fn a_push_is_known_by_the_line_its_process_runs() {
-        let noted = |line: &str, form| PushLine { line: line.to_string(), form, around: vec![70, 50] };
+        let noted = |line: &str| PushLine { line: digest(line), around: vec![70, 50], older: vec![60] };
         // The runtime 50, its shell 80, git and the hook behind it.
         let under = |shell: &str, between: &[&str]| -> CommandLines {
             let mut all: CommandLines = [(50, (1, "claude".to_string())), (80, (50, shell.to_string()))].into();
@@ -4868,11 +4878,11 @@ mod tests {
             all
         };
         let last = |all: &CommandLines| *all.keys().max().unwrap();
-        let push = noted("git push origin x", LineForm::Eval);
+        let push = noted("git push origin x");
         let runs = |line: &PushLine, all: &CommandLines| line.holds(last(all), all);
         assert!(runs(&push, &under("/bin/zsh -c source a.sh && eval 'git push origin x' && pwd -P >| /tmp/cwd", &[])));
         assert!(runs(&push, &under("/bin/zsh -c source a.sh && eval 'git push origin x' < /dev/null && pwd -P", &["/bin/sh hook"])));
-        let named = noted("cd '/srv/my app' && git push", LineForm::Eval);
+        let named = noted("cd '/srv/my app' && git push");
         assert!(runs(&named, &under(r#"zsh -c true && eval 'cd '"'"'/srv/my app'"'"' && git push' && pwd"#, &[])));
         for shell in [
             "/bin/zsh -c source a.sh && eval './release.sh' && pwd",
@@ -4880,25 +4890,37 @@ mod tests {
             "/bin/zsh -c source a.sh && eval 'make && git push origin x' && pwd",
             r#"/bin/zsh -c source a.sh && eval 'sh -c '"'"'git push origin x'"'"'; ./deploy.sh' && pwd"#,
             "/bin/zsh -c source a.sh && eval 'git push origin xy' && pwd",
+            // The noted line is only how this one begins.
+            r#"/bin/zsh -c source a.sh && eval 'git push origin x'"'"''"'"' && ./deploy.sh' && pwd"#,
+            r"/bin/bash -c eval 'git push origin x'\'''\'' && ./deploy.sh' && pwd",
+            "/bin/zsh -c source a.sh && eval 'git push origin x",
+            // A shell that can become the last command of a longer line.
             "/bin/zsh -lc git push origin x",
-        ] {
-            assert!(!runs(&push, &under(shell, &["/bin/sh ./release.sh"])), "{shell}");
-        }
-        let push = noted("git push origin x", LineForm::Whole);
-        assert!(runs(&push, &under("/bin/zsh -lc git push origin x", &[])));
-        assert!(runs(&push, &under("git push origin x", &[])), "the shell became git");
-        for shell in [
-            "/bin/zsh -lc make && git push origin x",
-            "/bin/zsh -lc git push origin x && ./deploy.sh",
-            "/bin/zsh -lc ./release.sh",
-            "./release.sh git push origin x",
+            "git push origin x",
         ] {
             assert!(!runs(&push, &under(shell, &[])), "{shell}");
+            assert!(!runs(&push, &under(shell, &["/bin/sh ./release.sh"])), "{shell}");
         }
+        let line = "/bin/zsh -c source a.sh && eval 'git push origin x' && pwd";
+        // A shell that ran when the line was noted runs an earlier one.
+        assert!(runs(&push, &under(line, &[])));
+        assert!(!runs(&PushLine { older: vec![80], ..push.clone() }, &under(line, &[])));
+        // A push that this push's own hooks make.
+        assert!(!runs(&push, &under(line, &["git push origin x", "/bin/sh .git/hooks/post-receive"])));
         // Nothing that the participant's runtime started.
-        let mut other = under("/bin/zsh -lc git push origin x", &[]);
-        other.insert(80, (60, "/bin/zsh -lc git push origin x".to_string()));
+        let mut other = under(line, &[]);
+        other.insert(80, (61, line.to_string()));
         assert!(!runs(&push, &other));
+        // The children that the processes around the hook had already.
+        let mut before = under(line, &[]);
+        before.insert(90, (50, "/bin/sh hook".to_string()));
+        before.insert(91, (90, "bot-hq policy-check tool-gate".to_string()));
+        let note = PushLine::of(" git push origin x\n", 91, &before);
+        let sorted = |mut pids: Vec<u32>| {
+            pids.sort();
+            pids
+        };
+        assert_eq!((note.line, note.around, sorted(note.older)), (push.line.clone(), vec![90, 50], vec![80, 90, 91]));
         assert!(!push.holds(99, &other), "a process that is gone");
     }
 
@@ -4917,7 +4939,12 @@ mod tests {
         program("git", "echo $$ > pid.new; mv pid.new pid; read line");
         program("release.sh", "git push origin x\ntrue");
         let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
-        let line = PushLine { line: "git push origin x".into(), form: LineForm::Eval, around: vec![std::process::id()] };
+        // Noted as a hook does it, by a child of the process that starts the line.
+        let mut hook = crate::process::command("sleep").arg("60").spawn().unwrap();
+        let line = PushLine::of("git push origin x", hook.id(), &crate::process::command_lines().unwrap());
+        assert!(line.around.contains(&std::process::id()) && line.older.contains(&hook.id()));
+        hook.kill().unwrap();
+        hook.wait().unwrap();
         for (typed, whole) in [("git push origin x", true), ("./release.sh", false), ("git push origin x && true", false)] {
             let mut shell = crate::process::command("sh")
                 .args(["-c", &format!("true && eval '{typed}' && pwd > /dev/null")])
