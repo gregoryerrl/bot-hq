@@ -134,6 +134,13 @@ describe("relay.css", () => {
     expect(all(".relay .rl-tmeta .rl-proj")).toMatch(/min-width: 0/);
   });
 
+  it("gives the tuned station's pane the most of the radio's height, and a station that is not tuned in no line that is cut without need", () => {
+    expect(Number(/max-height: (\d+)%/.exec(all(".relay .rl-standing"))?.[1])).toBeLessThanOrEqual(40);
+    expect(all(".relay .rl-untuned .rl-tune span")).toMatch(/flex-wrap: wrap/);
+    // Yellow is for what waits, not for the word "Yours" beside a zero.
+    expect(rules.filter((r) => /rl-counts/.test(r.prelude) && /var\(--owner\)/.test(r.body)).map((r) => r.prelude)).toEqual([".relay .rl-counts button.rl-due"]);
+  });
+
   it("marks each option that was not picked with a bullet", () => {
     expect(all(".relay .rl-offered ul")).toMatch(/list-style: disc/);
   });

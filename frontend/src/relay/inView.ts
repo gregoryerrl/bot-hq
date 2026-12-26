@@ -37,6 +37,15 @@ export function rowToTop(row: Element | null | undefined) {
   if (row && pane) pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top;
 }
 
+/** Scrolls `pane` no further than it takes for `el` to stand whole in it. */
+export function paneTo(el: Element | null | undefined, pane: Element | null) {
+  if (!el || !pane) return;
+  const box = el.getBoundingClientRect();
+  const view = pane.getBoundingClientRect();
+  if (box.top < view.top) pane.scrollTop += box.top - view.top;
+  else if (box.bottom > view.bottom) pane.scrollTop += Math.min(box.bottom - view.bottom, box.top - view.top);
+}
+
 /**
  * Whether `el` stands whole on the screen from its top to its bottom: within
  * the window and within every pane around it that scrolls or clips. One that is

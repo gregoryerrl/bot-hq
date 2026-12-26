@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { FileViewerDialog } from "../components/FileViewerDialog";
 import { useTauriQuery } from "../hooks/useInvoke";
@@ -14,7 +14,7 @@ import type { Card, Outcome } from "./cards";
 import { CriticalStrip } from "./CriticalStrip";
 import type { CriticalStep } from "./critical";
 import { StationDocs } from "./ForYouDocs";
-import { useRowStays } from "./inView";
+import { paneTo, useRowStays } from "./inView";
 import { MessageBox } from "./MessageBox";
 import { MOVE_LABEL, refLabel, type Member, type Move } from "./model";
 import { Icon, Sprite } from "./Pixels";
@@ -106,6 +106,12 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   useEffect(() => {
     if (answered) setSpread(true);
   }, [answered]);
+  // Of more stations than there is room for, the tuned one stays in view.
+  const standing = useRef<HTMLDivElement>(null);
+  const at = place?.sessionId;
+  useLayoutEffect(() => {
+    if (!folded) paneTo(standing.current?.querySelector(".rl-tunedst"), standing.current);
+  }, [at, folded, places.length]);
   const failed =
     state.state === "failed"
       ? `No answer from ${state.what.join(", ")}: the stations are ${stood ? "shown as they last stood" : "not shown"}.`
@@ -161,7 +167,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   return (
     <>
       <CriticalStrip critical={critical} onGo={go} />
-      <div className="rl-standing" aria-label="Standing lines">
+      <div className="rl-standing" aria-label="Standing lines" ref={standing}>
         <h2 className="rl-radiotitle">
           <Icon name="signal" /> Driver radio
           {folded && (
@@ -182,7 +188,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
             key={s.sessionId}
             className={cn(
               "rl-station",
-              s === place && "rl-tunedst",
+              s === place ? "rl-tunedst" : "rl-untuned",
               `rl-st-${s.state}`,
               working(s.sessionId) && "rl-busy",
             )}
@@ -198,28 +204,33 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
             >
               <Sprite shell={i} />
               <span>
-                <strong>{stationName(s)}</strong>
-                <PlaceLine place={s} />
-                {/* What the two rings mean, in words. */}
-                <small className="rl-ringwords">
-                  {working(s.sessionId) && <b>working now · </b>}
-                  {s === place && "tuned in · "}
-                  {s.project === null && "no project · "}
-                  {s.saidAt ? (
-                    <>
-                      last said <When at={s.saidAt} age />
-                    </>
-                  ) : (
-                    "nothing said yet"
-                  )}
-                </small>
+                <PlaceName
+                  // Two of one project are told apart by their titles.
+                  name={s !== place && list.some((o) => o !== s && o.project === s.project) ? s.title : stationName(s)}
+                  title={s === place && s.project !== null ? s.title : null}
+                />
+                {s === place ? (
+                  <>
+                    <PlaceLine place={s} />
+                    {/* What the two rings mean, in words. */}
+                    <small className="rl-ringwords">
+                      {working(s.sessionId) && <b>working now · </b>}
+                      tuned in · {s.project === null && "no project · "}
+                      <LastSaid at={s.saidAt} />
+                    </small>
+                  </>
+                ) : (
+                  <small className={cn(working(s.sessionId) && s.state !== "paused" && "rl-worksnow")}>
+                    {s.state === "paused" ? "paused" : working(s.sessionId) ? "working now" : (s.haltWords ?? <LastSaid at={s.saidAt} />)}
+                  </small>
+                )}
               </span>
             </button>
-            <CountButtons place={s} read={docs} onPick={(p) => tune(s.sessionId, p)} />
+            <CountButtons place={s} read={docs} all={s === place} onPick={(p) => tune(s.sessionId, p)} />
           </section>
         ))}
         {!folded && rest && (
-          <section className={cn("rl-station rl-undriven", rest === place && "rl-tunedst")} aria-label="No Driver">
+          <section className={cn("rl-station rl-undriven", rest === place ? "rl-tunedst" : "rl-untuned")} aria-label="No Driver">
             <button
               type="button"
               className="rl-tune"
@@ -228,11 +239,11 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
               onClick={once(() => tune(NO_DRIVER, "standing"))}
             >
               <span>
-                <strong>No Driver</strong>
-                <PlaceLine place={rest} />
+                <PlaceName name="No Driver" title={rest === place ? rest.title : null} />
+                {rest === place ? <PlaceLine place={rest} /> : <small>{rest.title}</small>}
               </span>
             </button>
-            <CountButtons place={rest} read={docs} onPick={(p) => tune(NO_DRIVER, p)} />
+            <CountButtons place={rest} read={docs} all={rest === place} onPick={(p) => tune(NO_DRIVER, p)} />
           </section>
         )}
       </div>
@@ -272,11 +283,32 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
           link={link}
           desk={desk}
           now={now}
+          named={folded}
         />
       )}
     </>
   );
 }
+
+/** A place's name and, where it is tuned in, its session's title. */
+function PlaceName({ name, title }: { name: string; title: string | null }) {
+  return (
+    <strong>
+      {name}
+      {title && <em>{title}</em>}
+    </strong>
+  );
+}
+
+/** When its Driver last said something. */
+const LastSaid = ({ at }: { at: string | null }) =>
+  at ? (
+    <>
+      last said <When at={at} age />
+    </>
+  ) : (
+    <>nothing said yet</>
+  );
 
 /** What a place says, on two lines: the cards in it stand in the colour of what
  *  waits on the user, whatever the rest says. */
@@ -299,30 +331,34 @@ const yoursWords = (place: Station | Undriven, docs: StationDocsRead) =>
   );
 
 /** A place's counts, and beside them how many of "Yours" are documents, while
- *  there is one: they are no card and hold nothing up. */
+ *  there is one: they are no card and hold nothing up. Where the user is not
+ *  tuned in (without `all`), only what waits on them. */
 function CountButtons({
   place,
   read,
+  all,
   onPick,
 }: {
   place: Station | Undriven;
   read: StationDocsRead;
+  all: boolean;
   onPick: (pane: Pane) => void;
 }) {
   const docs = place.yours.docs.length;
   return (
     <div className="rl-counts">
-      {MOVES.map((m) => (
+      {(all ? MOVES : MOVES.slice(0, 1)).map((m) => (
         <button
           key={m}
           type="button"
+          className={m === "yours" && place.counts.yours > 0 ? "rl-due" : undefined}
           title={m === "yours" ? yoursWords(place, read) : undefined}
           onClick={once(() => onPick("standing"))}
         >
           {COUNT_LABEL[m]} <b>{place.counts[m]}</b>
         </button>
       ))}
-      {docs > 0 && (
+      {all && docs > 0 && (
         <button type="button" title={`${docsWords(docs)}, counted in Yours`} onClick={once(() => onPick("docs"))}>
           Docs <b>{docs}</b>
         </button>
@@ -355,6 +391,7 @@ function Tuned({
   link,
   desk,
   now,
+  named,
 }: {
   place: Station | Undriven;
   /** The same as a Driver's; `null` for what stands under none. */
@@ -367,6 +404,8 @@ function Tuned({
   link: { doc: number; nth: number } | null;
   desk: Desk;
   now: number;
+  /** Say its name here: the stations, which say it, are put away. */
+  named: boolean;
 }) {
   // The place can be as it last stood; the cards that are open are known.
   const open = card.all.filter((c) => place.yours.cards.some((y) => y.choice_id === c.choice_id));
@@ -387,10 +426,12 @@ function Tuned({
     (station || UNDRIVEN_PANES.includes(p)) && (p !== "docs" || mine.length > 0 || pane === "docs" || (docs.failed && !docs.items));
   return (
     <div className="rl-tuned">
-      <div className="rl-tunedtitle">
-        <b>{station ? stationName(station) : "No Driver"}</b>
-        <small>{station?.project === null ? "No project" : place.title}</small>
-      </div>
+      {named && (
+        <div className="rl-tunedtitle">
+          <b>{station ? stationName(station) : "No Driver"}</b>
+          <small>{station?.project === null ? "No project" : place.title}</small>
+        </div>
+      )}
       <div className="rl-rtabs" role="tablist" aria-label="Driver panes">
         {tabs.filter(([p]) => drawn(p)).map(([p, label]) => (
           <button key={p} type="button" role="tab" aria-selected={p === pane} onClick={() => p !== pane && onPane(p)}>

@@ -307,7 +307,7 @@ describe("the Driver radio", () => {
     expect(within(station).getByText("2 open cards", { selector: ".rl-linecards" }).parentElement).toHaveTextContent(/^2 open cards · watching the queue$/);
     expect(within(station).getByRole("button", { name: "Yours 2" })).toBeInTheDocument();
     expect(within(station).getByRole("button", { name: "Watching 0" })).toBeInTheDocument();
-    expect(radio().getByText("No Driver session open for beta")).toBeInTheDocument();
+    expect(radio().getByTitle("No Driver session open for beta")).toBeInTheDocument();
     // Standing lists what the count stands for.
     fireEvent.click(within(station).getByRole("button", { name: "Yours 2" }));
     const mine = within(await radio().findByRole("region", { name: "Your move" }));
@@ -315,6 +315,43 @@ describe("the Driver radio", () => {
     expect(mine.getAllByRole("button")).toHaveLength(2);
     expect(mine.getByRole("button", { name: /Which slice next\?/ })).toBeInTheDocument();
     expect(radio().getByRole("tab", { name: "Cards 2" })).toBeInTheDocument();
+  });
+
+  it("keeps of a station that is not tuned in its name, how it stands and what waits there; tuned in, it says the rest", async () => {
+    drivers = [{ session_id: "s-b", driver: "s-new" }];
+    created = [session("s-new", "gamma driver", "x")];
+    controllers = [...controllers, { session_id: "s-new", slugs: ["driver"], last: [{ ...msg(5, "driver", "text", "Two builds are green."), session_id: "s-new" }] }];
+    projectOfNew = Promise.resolve({ project: "gamma", provenance: "explicit" });
+    const halt = { declared_by: "driver", reason: "Pick one.", declared_at: "2026-12-21T10:00:00Z", wake_at: null };
+    halts = [{ ...halt, session_id: "s-new" }, { ...halt, session_id: "s-drv" }];
+    runtime = [{ session_id: "s-drv", activity: "awaiting_user", slot0_busy: true, slot1_busy: false, busy_slots: ["driver"], slot0_health: null, slot1_health: null, attention: null }];
+    renderRelay();
+    const gamma = await radio().findByRole("region", { name: "Driver of gamma" });
+    const tune = () => within(gamma).getByRole("button", { name: /^gamma/ });
+    const words = () => [...gamma.querySelectorAll("button")].map((b) => b.textContent);
+    expect(words()).toEqual(["gammahalted — your move", "Yours 1"]);
+    expect(within(gamma).getByRole("button", { name: "Yours 1" })).toHaveClass("rl-due");
+    expect(within(gamma).getByTitle("gamma driver — Halted — Pick one.")).toBe(tune());
+    const alpha = within(radio().getByRole("region", { name: "Driver of alpha" }));
+    expect(alpha.getByRole("button", { name: "Watching 0" })).toBeInTheDocument();
+    // Its button stays the one that has the focus.
+    const button = tune();
+    fireEvent.click(button);
+    expect(tune()).toBe(button);
+    expect(button).toHaveTextContent(/^gamma\s*gamma driver\s*Halted — Pick one\.\s*tuned in · last said/);
+    expect(words().slice(1)).toEqual(["Yours 1", "Watching 1", "Parked 0"]);
+    expect(alpha.queryByRole("button", { name: "Watching 0" })).toBeNull();
+    // A turn that runs is said before the halt that is still on record.
+    await waitFor(() => expect(alpha.getByRole("button", { name: /^alpha/ })).toHaveTextContent(/^alpha\s*working now$/));
+  });
+
+  it("tells two stations of one project apart by their titles", async () => {
+    created = [session("s-new", "alpha at night", "x")];
+    controllers = [...controllers, { session_id: "s-new", slugs: ["driver"], last: [] }];
+    projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
+    renderRelay();
+    expect(await radio().findByRole("button", { name: /^alpha driver\s*last said/ })).toHaveAttribute("aria-pressed", "false");
+    expect(radio().getByRole("button", { name: /^alpha\s*alpha at night/ })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("says in words what the rings mean, and how old its line is", async () => {
@@ -922,7 +959,7 @@ describe("the Driver radio", () => {
       expect(radio().getByLabelText("Rejection reason")).toBe(reason);
       await act(async () => answer());
       fireEvent.click(radio().getByRole("button", { name: /^Show the .* stations$/ }));
-      expect(await radio().findByText(/No Driver session open for beta, gamma|gamma/)).toBeInTheDocument();
+      expect(await radio().findByTitle("No Driver session open for beta, gamma")).toBeInTheDocument();
       expect(radio().getByLabelText("Rejection reason")).toBe(reason);
       expect(reason).toHaveValue("not yet");
       expect(elsewhere).toHaveFocus();
@@ -1157,8 +1194,9 @@ describe("the Driver radio", () => {
     pending = [tray("s-b", "choice", "Which colour?")];
     renderRelay();
     const none = within(await radio().findByRole("region", { name: "No Driver" }));
-    expect(none.getByText("1 open card").parentElement).toHaveTextContent(/^1 open card · No Driver session open for beta$/);
+    expect(none.getByRole("button", { pressed: false })).toHaveTextContent(/^No Driver\s*what no open Driver directs$/);
     fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
+    expect(none.getByText("1 open card").parentElement).toHaveTextContent(/^1 open card · No Driver session open for beta$/);
     // Its line, cut in the entry, stands whole here, with what the entry is.
     expect(radio().getByText(/^1 open card · No Driver session open for beta\. Here stands what no Driver directed yet/)).toBeInTheDocument();
     expect(radio().getAllByRole("tab").map((t) => t.textContent)).toEqual(["Standing", "Cards 1", "Control"]);
@@ -1209,7 +1247,8 @@ describe("the Driver radio", () => {
     expect(await radio().findByRole("tab", { name: "Docs 2" })).toBeInTheDocument();
     expect(calls("set_action_item_done").map(([, a]) => a)).toEqual([{ id: 9, done: true }, { id: 9, done: false }]);
     // One of a session under no open Driver stands in the last entry.
-    fireEvent.click(within(radio().getByRole("region", { name: "No Driver" })).getByRole("button", { name: "Docs 1" }));
+    fireEvent.click(within(radio().getByRole("region", { name: "No Driver" })).getByRole("button", { name: "Yours 1" }));
+    fireEvent.click(radio().getByRole("tab", { name: "Docs 1" }));
     expect(await radio().findByRole("button", { name: /^a-note/ })).toBeInTheDocument();
     expect(radio().queryByRole("button", { name: /^deploy-command/ })).toBeNull();
   });

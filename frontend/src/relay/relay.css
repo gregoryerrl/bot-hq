@@ -473,11 +473,13 @@
 .relay .rl-offered ul { list-style: disc; margin: 2px 0 0; padding-left: 18px; color: var(--mute); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
 
 /* ---- the Driver radio ---- */
-.relay .rl-standing { flex: none; max-height: 54%; overflow-y: auto; overflow-x: hidden; padding: 19px 17px 4px; }
-.relay .rl-radiotitle { display: flex; align-items: center; gap: 8px; margin: 0 3px 15px; font-size: 18px; font-weight: 700; letter-spacing: -0.55px; color: var(--ink); }
+/* The tuned station's pane has the most of the radio's height: more stations
+   than fit above it scroll, the tuned one in view (`Radio.tsx`). */
+.relay .rl-standing { flex: none; max-height: 40%; overflow-y: auto; overflow-x: hidden; padding: 12px 17px 3px; }
+.relay .rl-radiotitle { display: flex; align-items: center; gap: 8px; margin: 0 3px 9px; font-size: 18px; line-height: 1.2; font-weight: 700; letter-spacing: -0.55px; color: var(--ink); }
 .relay .rl-radiotitle .rl-icon { color: var(--grape); width: 20px; height: 20px; }
 .relay .rl-radiotitle .rl-soft { margin-left: auto; padding: 3px 9px; font-size: 12px; letter-spacing: 0; }
-.relay .rl-station { position: relative; margin-bottom: 9px; padding: 11px 12px 8px; border: 1px solid var(--line); border-radius: 13px; }
+.relay .rl-station { position: relative; margin-bottom: 6px; padding: 8px 12px 6px; border: 1px solid var(--line); border-radius: 13px; }
 .relay .rl-station.rl-tunedst { background: var(--selected); border-color: var(--accent-line); box-shadow: 0 0 0 1px var(--accent-line); }
 .relay .rl-station.rl-busy { box-shadow: 0 0 0 1px var(--driver); }
 .relay:not(.rl-calm) .rl-station.rl-busy .rl-sprite { animation: rl-listening 1.25s infinite; }
@@ -498,9 +500,23 @@
 .relay .rl-tune .rl-ringwords b { color: var(--driver); font-weight: 650; }
 .relay .rl-counts { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px; margin: 7px 0 0 48px; }
 .relay .rl-counts button { padding: 0; font-size: 11.5px; color: var(--mute); background: none; border: 0; cursor: pointer; }
-.relay .rl-counts button:first-child { color: var(--owner); }
+/* Yellow only while something waits on the user there. */
+.relay .rl-counts button.rl-due { color: var(--owner); }
 .relay .rl-counts b { font-weight: 700; }
 .relay .rl-undriven .rl-counts { margin-left: 0; }
+/* The session's title beside its station's name, on the name's one line. */
+.relay .rl-tunedst .rl-tune strong { display: flex; align-items: baseline; gap: 8px; }
+.relay .rl-tune em { flex: 1; min-width: 0; font: 400 12px var(--sans); letter-spacing: 0; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* One the user is not tuned to: its name and how it stands, on one line while
+   both fit and on two when they do not, and what waits there. */
+.relay .rl-untuned { display: flex; align-items: center; gap: 10px; padding-block: 4px; }
+.relay .rl-untuned .rl-tune { flex: 1; min-width: 0; gap: 10px; }
+.relay .rl-untuned .rl-sprite { width: 24px; height: 25px; }
+.relay .rl-untuned .rl-tune span { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; }
+.relay .rl-untuned .rl-tune strong,
+.relay .rl-untuned .rl-tune small { display: block; max-width: 100%; margin: 0; line-height: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.relay .rl-untuned .rl-tune small.rl-worksnow { color: var(--driver); font-weight: 650; }
+.relay .rl-untuned .rl-counts { flex: none; margin: 0; }
 .relay .rl-tuned { flex: 1; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--line); }
 .relay .rl-tunedtitle { display: flex; align-items: baseline; gap: 8px; padding: 15px 19px 5px; min-width: 0; }
 .relay .rl-tunedtitle b { font-size: 14px; letter-spacing: -0.3px; color: var(--ink); white-space: nowrap; }
