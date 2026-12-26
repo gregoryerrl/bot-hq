@@ -455,6 +455,7 @@ impl SignalingBridge {
                 "invalid restart request_id"
             );
             let awaited = self.awaited_sends(storage, actor, &opts.after_delivered).await?;
+            super::restart_cut::refuse_too_old(&awaited)?;
             let data = self.data_dir().context("restart data home unavailable")?;
             let mut detail = json!({"commit":opts.commit});
             if !opts.after_delivered.is_empty() {

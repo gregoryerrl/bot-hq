@@ -54,6 +54,7 @@ mod findings;
 mod gate_results;
 pub use gate_results::UnreadGateResult;
 mod gc;
+pub use gc::GC_RETENTION_DAYS;
 mod memory_image;
 mod messages;
 mod models;

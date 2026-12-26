@@ -297,6 +297,53 @@ async fn a_restart_waits_for_the_messages_it_names() {
     h.f.end().await;
 }
 
+/// Receipts are swept after ninety days, so an older message is refused at the
+/// request, the dry run's too; one that grows old during the wait is not.
+#[tokio::test]
+async fn a_restart_is_not_asked_to_wait_for_a_message_without_receipts() {
+    use crate::signaling::QuietWait;
+    let h = Held::new().await;
+    h.room("w").await;
+    let s = &h.f.state.storage;
+    let ask = async |id: &str| {
+        h.rpc(json!({"action": "restart", "commit": "a".repeat(40), "branch": "candidate", "review": "fixture", "dry_run": true, "after_delivered": [id]})).await
+    };
+    let age = async |days: u32| {
+        h.sql(&format!("UPDATE messages SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{days} days') \
+            WHERE id = (SELECT message_id FROM delegated_messages WHERE request_id = 'w-brief')")).await;
+    };
+    age(88).await;
+    assert_eq!(ask("w-brief").await.unwrap()["result"]["quiet_now"]["after_delivered"][0]["state"], "unread");
+    age(90).await;
+    let refused = ask("w-brief").await.unwrap_err().to_string();
+    assert!(refused.contains("whether `w-brief` was read is not known any more"), "{refused}");
+    // The wait that began before goes on as it was.
+    let bridge = &h.f.state.bridge;
+    let actor = bridge.controller_authority("driver", "hands").await.unwrap();
+    let record = super::restart_runtime_tests::restart_wake_record(&h.f, h.f.rows[0].id).await;
+    let mut wait = QuietWait::default();
+    for _ in 0..3 {
+        assert!(!wait.look(bridge, s, &actor, &["w-brief".to_string()], &record).await.unwrap());
+    }
+    // The message itself goes: nothing says that it was read, so the wait goes
+    // on, until its receipts do.
+    let message: i64 = sqlx::query_scalar("SELECT message_id FROM delegated_messages WHERE request_id = 'w-brief'").fetch_one(s.pool()).await.unwrap();
+    h.sql(&format!("DELETE FROM messages WHERE id = {message}")).await;
+    assert!(ask("w-brief").await.is_err());
+    let state = async || bridge.awaited_sends(s, &actor, &["w-brief".to_string()]).await.unwrap().remove(0);
+    assert!(state().await.unread());
+    for _ in 0..3 {
+        assert!(!wait.look(bridge, s, &actor, &["w-brief".to_string()], &record).await.unwrap());
+    }
+    h.sql(&format!("INSERT INTO participant_deliveries (participant_id, message_id, delivered_at) \
+        SELECT id, {message}, '2026-12-01T00:00:00Z' FROM session_participants WHERE session_id = 'w' ON CONFLICT (participant_id, message_id) DO UPDATE SET delivered_at = excluded.delivered_at, withheld_reason = NULL")).await;
+    assert!(!state().await.unread());
+    // One to a closed session is not waited for.
+    h.sql("UPDATE sessions SET closed_at = '2026-12-01T00:00:00Z' WHERE id = 'w'").await;
+    assert_eq!(ask("w-brief").await.unwrap()["result"]["quiet_now"]["after_delivered"][0]["state"], "session_closed");
+    h.f.end().await;
+}
+
 /// A request that names no messages has the bytes it had before the field
 /// existed, so a repeat of one an older build recorded is recognized.
 #[test]
