@@ -105,6 +105,28 @@ impl Installation {
     }
 }
 
+const GIB: u64 = 1 << 30;
+
+pub(crate) fn restart_space_required(local: &Path) -> Result<u64> {
+    let bytes = local
+        .join("bot-hq.db")
+        .metadata()?
+        .len()
+        .saturating_add(local.join("native/native.db").metadata()?.len());
+    Ok(20 * GIB + bytes.saturating_mul(3))
+}
+
+fn space_detail(required: u64, available: u64) -> String {
+    // Round conservatively for display only. Even a one-byte shortage
+    // must show up in the two numbers.
+    let wants = (u128::from(required) * 100).div_ceil(u128::from(GIB));
+    let has = u128::from(available) * 100 / u128::from(GIB);
+    format!(
+        "wants {}.{:02} GiB free, has {}.{:02} GiB",
+        wants / 100, wants % 100, has / 100, has % 100
+    )
+}
+
 fn available(path: &Path) -> Result<u64> {
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -241,22 +263,16 @@ pub(crate) async fn check(
         }
         .await,
     );
-    checked(
-        &mut checks,
-        "space",
-        (|| {
-            let bytes = local
-                .join("bot-hq.db")
-                .metadata()?
-                .len()
-                .saturating_add(local.join("native/native.db").metadata()?.len());
-            ensure!(
-                installed.available_bytes? >= 20 * 1024 * 1024 * 1024u64 + bytes.saturating_mul(3),
-                "insufficient space for the build and database copies"
-            );
-            Ok(())
-        })(),
-    );
+    match (restart_space_required(&local), installed.available_bytes) {
+        (Ok(required), Ok(available)) => checks.push(Check {
+            name: "space",
+            ok: available >= required,
+            detail: space_detail(required, available),
+        }),
+        (Err(error), _) | (_, Err(error)) => {
+            checked::<()>(&mut checks, "space", Err(error));
+        }
+    }
     checked(
         &mut checks,
         "installation_owner",
@@ -380,6 +396,40 @@ pub(crate) async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn space_reports_both_measurements_and_decides_in_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join(".local");
+        std::fs::create_dir_all(local.join("native")).unwrap();
+        std::fs::write(local.join("bot-hq.db"), b"ab").unwrap();
+        std::fs::write(local.join("native/native.db"), b"cde").unwrap();
+        let storage = Storage::memory().await.unwrap();
+        let actor = ControlActor { session_id: "c".into(), participant_id: 1, slug: "driver".into() };
+        let opts = Options {
+            commit: String::new(), branch: String::new(), review: String::new(),
+            also_wake: vec![], after_delivered: vec![], alarm: Some(false),
+            max_wait_secs: None, request_id: None, dry_run: true,
+        };
+        let gib = 1_u64 << 30;
+        let wanted = 20 * gib + 3 * (2 + 3);
+        for (bytes, ok, has) in [
+            (wanted - 1, false, "20.00"),
+            (wanted, true, "20.00"),
+            (22 * gib - 1, true, "21.99"),
+        ] {
+            // Only the space check needs to succeed in this fixture.
+            let installed = Installation {
+                build: BuildManifest::current(),
+                checkout: Err(anyhow::anyhow!("no checkout")),
+                available_bytes: Ok(bytes),
+            };
+            let preview = check(&storage, dir.path(), &actor, &opts, installed, None).await;
+            let space = preview.checks.iter().find(|c| c.name == "space").unwrap();
+            assert_eq!(space.ok, ok);
+            assert_eq!(space.detail, format!("wants 20.01 GiB free, has {has} GiB"));
+        }
+    }
 
     fn preview(failing: &[&'static str]) -> Preview {
         let mut checks = vec![Check {

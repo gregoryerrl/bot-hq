@@ -75,12 +75,19 @@ fn exe_state() -> Option<build_info::ExeState> {
 
 /// The running app for the brief read.
 pub(super) fn app_line(bridge: &SignalingBridge) -> Value {
+    #[cfg(unix)]
+    let restart_wants_bytes = bridge.data_dir().and_then(|data| {
+        crate::restart::preflight::restart_space_required(&data.join(".local")).ok()
+    });
+    #[cfg(not(unix))]
+    let restart_wants_bytes: Option<u64> = None;
     json!({
         "pid": std::process::id(),
         "commit": build_info::build_commit().as_deref().map(label),
         "exe": exe_state(),
         "started_at": build_info::started_at().map(Time::from).map(crate::core::provider_limits::instant),
         "free_disk_bytes": bridge.data_dir().and_then(|d| crate::paths::free_bytes(d)),
+        "restart_wants_bytes": restart_wants_bytes,
     })
 }
 

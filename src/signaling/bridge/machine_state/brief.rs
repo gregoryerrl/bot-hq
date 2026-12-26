@@ -86,6 +86,22 @@ mod tests {
     use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
     use crate::core::provider_limits::{MeterReading, ProviderAccount};
 
+    #[tokio::test]
+    async fn restart_requirement_is_in_the_brief_app_line_when_measurable() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(dir.path().to_owned()));
+        let local = dir.path().join(".local");
+        std::fs::create_dir_all(local.join("native")).unwrap();
+        std::fs::write(local.join("bot-hq.db"), b"ab").unwrap();
+        assert_eq!(host::app_line(&bridge).get("restart_wants_bytes"), Some(&Value::Null));
+        std::fs::write(local.join("native/native.db"), b"cde").unwrap();
+        let app = host::app_line(&bridge);
+        #[cfg(unix)]
+        assert_eq!(app["restart_wants_bytes"], (20_u64 << 30) + 15);
+        #[cfg(not(unix))]
+        assert_eq!(app["restart_wants_bytes"], Value::Null);
+    }
+
     /// The whole of a small machine: the build, each account with its newest
     /// meters and its marks, each session in one line, and nothing private.
     #[tokio::test]
