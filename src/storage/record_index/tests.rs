@@ -580,6 +580,51 @@ async fn a_hit_never_gets_the_number_of_the_file_that_took_its_place() {
     panic!("it never came to an end");
 }
 
+/// The index gives a file's number again once the file with the highest one is
+/// gone. A hit of that file is then left out, never read as the next file's:
+/// the reading is stopped at each of its waits in turn and the files change there.
+#[tokio::test]
+async fn a_hit_is_never_read_from_the_file_that_got_its_files_number() {
+    let f = fixture().await;
+    let (index, mut indexer) = f.indexed().await;
+    let zebra = question("zebra");
+    let mut numbers = read_options(&f.path.with_file_name(FILE_NAME)).connect().await.unwrap();
+    let mut number = async || -> i64 { sqlx::query_scalar("SELECT id FROM file").fetch_one(&mut numbers).await.unwrap() };
+    for waits in 1..60 {
+        f.file(0, "alpha", "b.md", &[]).await;
+        f.file(waits, "alpha", "a.md", &[("A", "zebra")]).await;
+        while indexer.sweep_library().await.unwrap() {}
+        let (row, before) = (ask(&index, &zebra).await[0], number().await);
+        let mut reading = Box::pin(index.whole(f.db.pool(), &zebra.words, row, true));
+        let mut read = None;
+        for _ in 0..waits {
+            if let std::task::Poll::Ready(whole) = futures::poll!(&mut reading) {
+                read = Some(whole);
+                break;
+            }
+            // What it waits for is there when it goes on.
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        f.file(0, "alpha", "a.md", &[]).await;
+        f.file(waits, "alpha", "b.md", &[("B", "a lion")]).await;
+        while indexer.sweep_library().await.unwrap() {}
+        assert_eq!(number().await, before, "the number is given again");
+        let ended = read.is_some();
+        let whole = match read {
+            Some(whole) => whole,
+            None => reading.await,
+        };
+        if let Some(whole) = whole.unwrap() {
+            assert!(whole.sections[0].1.text.contains("zebra"), "stopped at wait {waits}: {:?}", whole.place);
+        }
+        if ended {
+            // Every wait had its turn.
+            return assert!(waits > 4, "{waits}");
+        }
+    }
+    panic!("it never came to an end");
+}
+
 /// A file of the Library is found by its text, its headings and its path, in no
 /// session, and follows what the Library's scan makes of it.
 #[tokio::test]

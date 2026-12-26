@@ -3844,7 +3844,8 @@ words as typed come first, then those that hold only another ending of one.
 the counted total; "newest first" goes on page by page. A question takes its
 number before its first wait (`RecordIndex::number`), and a newer one stops it,
 however long it reads which sessions it is about. `find_page` reads rows back
-with the matching places in UTF-16 units, 50 or about 2 MB at a time;
+with the matching places in UTF-16 units, 50 or about 2 MB at a time, each hit
+in one read transaction of the index, which gives a file's number again;
 `read_found` reads one whole, marked with its name in front as its parts are
 searched.
 

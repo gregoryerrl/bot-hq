@@ -408,7 +408,10 @@ impl RecordIndex {
 
     async fn source(&self, readers: &Readers, record: &sqlx::SqlitePool, row: i64, all: bool, pile: &mut Pile) -> Result<Option<Source>, Trouble> {
         let (reading, mask) = ("reading a hit", self.mask);
-        let mut index = readers.hits.lock().await;
+        // The hit and what the index knows of its source are of ONE moment: a
+        // file's number is given again once the file with the highest one goes.
+        let mut hits = readers.hits.lock().await;
+        let mut index = hits.begin().await.map_err(|e| self.trouble(reading, &e))?;
         let item: Option<(i64, i64, Option<i64>, i64)> = sqlx::query_as("SELECT at, who, source, part FROM item WHERE id = ?")
             .bind(row)
             .fetch_optional(&mut *index)
@@ -465,8 +468,6 @@ impl RecordIndex {
                 Ok(Some(Source { row, session, at, who, place, sections: vec![(None, own..text.len())], text }))
             }
             (Kind::Library, Some(id)) => {
-                // Its name and its state in ONE statement: the indexer can write
-                // the file anew between two.
                 let known = sqlx::query("SELECT project, path, first, last, sections, bytes, changed FROM file WHERE id = ?")
                     .bind(id)
                     .fetch_optional(&mut *index)
