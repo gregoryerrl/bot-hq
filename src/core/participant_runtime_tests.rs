@@ -697,6 +697,8 @@ async fn driver_send_waits_for_the_live_turn_and_reports_real_delivery() {
     assert!(page.message.content.contains("Delegated message from hands of s1"));
     assert!(page.message.content.contains("Review this after the current turn"));
     let status = driver_rpc(&f.state, serde_json::json!({"action":"message_status","session_id":"s1","message_id":id})).await.unwrap();
+    assert_eq!(status["result"]["state"], "delivered");
+    assert!(status["result"].get("waits_behind").is_none());
     assert!(status["result"]["participants"].as_array().unwrap().iter().any(|r|r["participant_id"] == f.rows[1].id && r["delivered_at"].is_string()));
     let human: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_user_words WHERE message_id = ?").bind(id).fetch_one(f.state.storage.pool()).await.unwrap();
     assert_eq!(human, 0);

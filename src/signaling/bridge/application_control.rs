@@ -654,7 +654,7 @@ impl SignalingBridge {
             MessageStatus {
                 session_id,
                 message_id,
-            } => self.message_receipts(storage, &session_id, message_id).await?,
+            } => self.control_message_status(storage, &session_id, message_id).await?,
             Answer { .. } => anyhow::bail!("answer is a write operation"),
             Note { .. } => anyhow::bail!("note is a write operation"),
             Sessions {

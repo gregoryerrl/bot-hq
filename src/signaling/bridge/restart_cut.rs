@@ -8,11 +8,7 @@ use super::*;
 use crate::storage::ControlActor;
 use anyhow::Context;
 use serde_json::{json, Value};
-use std::sync::Weak;
-
-/// Whether a message was read is known only while its receipts are kept; a day
-/// less, since a restart may wait for hours.
-const RECEIPT_DAYS: i64 = crate::storage::GC_RETENTION_DAYS - 1;
+use super::control_deliver::{Behind, Reading, RECEIPT_DAYS, reading, reading_of};
 
 /// How many unread messages the dry run names; the rest are counted.
 const UNREAD_SHOWN: usize = 10;
@@ -26,18 +22,6 @@ pub(super) struct Unread {
     pub sent_at: String,
     behind: Behind,
     mine: bool,
-}
-
-/// What an unread message waits behind, when that is more than the turn in
-/// flight, and what its sender must do: the restart releases nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Behind {
-    /// Everything that applies, not only what is met first.
-    on: Vec<String>,
-    /// Without a `resume` it stays unread.
-    resume_needed: bool,
-    /// Nothing runs there until a `start`, and a `resume` before it fails.
-    start_needed: bool,
 }
 
 /// A message a restart waits for (`after_delivered`).
@@ -63,14 +47,6 @@ enum AwaitedState {
     /// The message is not kept any more, and its receipts do not show that
     /// those it called had read it: not known, so the restart waits.
     Gone,
-}
-
-/// How far a message got with the participants it called.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reading {
-    Done,
-    Waits,
-    NoReader,
 }
 
 impl Awaited {
@@ -118,8 +94,9 @@ impl Unread {
     }
 
     fn shown(&self) -> Value {
-        json!({"request_id": self.request_id, "session": self.session, "message_id": self.message_id, "sent_at": self.sent_at,
-            "waits_behind": self.behind.on, "resume_needed": self.behind.resume_needed, "start_needed": self.behind.start_needed})
+        let mut shown = json!({"request_id": self.request_id, "session": self.session, "message_id": self.message_id, "sent_at": self.sent_at});
+        self.behind.add_to(&mut shown);
+        shown
     }
 }
 
@@ -229,48 +206,6 @@ impl SignalingBridge {
         Ok(awaited)
     }
 
-    /// Everything that keeps a new message from being dealt in `session`,
-    /// whose Pause or halt it is, and what lifts it. A `resume` ends a Pause
-    /// and a halt, but no approval and no meeting. A dormant session wants a
-    /// `start` first, which a stored Pause refuses: there the `resume` starts
-    /// it. A halt with a countdown ends by itself once the session runs.
-    async fn message_waits_behind(&self, storage: &Storage, session: &str) -> Result<Behind> {
-        let runtime = self.session_activity.lock().await.get(session).and_then(Weak::upgrade);
-        let dormant = runtime.is_none();
-        let mut on = Vec::new();
-        let recorded = storage.pause_of(session).await?;
-        let paused = recorded.is_some() || runtime.as_ref().is_some_and(|a| a.is_paused());
-        if paused {
-            on.push(match recorded {
-                Some(p) if p.paused_by == crate::storage::PAUSED_BY_USER => "the user's Pause".into(),
-                Some(p) => match (p.controller_slug, p.controller_session) {
-                    (Some(slug), Some(from)) => format!("the Pause of {slug} of {from}"),
-                    _ => "a controller's Pause".into(),
-                },
-                // Latched, and its record not written yet.
-                None => "a Pause".into(),
-            });
-        }
-        let halt = storage.session_halt_snapshot(session).await?;
-        let (halted, timed) = (halt.is_some(), halt.as_ref().is_some_and(|h| h.wake_at.is_some()));
-        if let Some(halt) = halt {
-            let until = halt.wake_at.map(|at| format!(" until {at}")).unwrap_or_default();
-            on.push(format!("a halt declared by {}{until}", halt.by));
-        }
-        match storage.pending_gate_ids(session).await?.len() {
-            0 => {}
-            1 => on.push("an approval not answered yet".into()),
-            n => on.push(format!("{n} approvals not answered yet")),
-        }
-        if runtime.is_some_and(|a| a.is_work_held()) {
-            on.push("a meeting".into());
-        }
-        if dormant {
-            on.push("no runtime: the session is dormant".into());
-        }
-        Ok(Behind { on, resume_needed: paused || (halted || dormant) && !timed, start_needed: dormant && !paused })
-    }
-
     /// The names beside `quiet_now`'s counts.
     pub(super) async fn restart_names(&self, storage: &Storage, actor: &ControlActor, quiet: &Quiet, awaited: &[Awaited]) -> Value {
         let waiting: Vec<Value> = quiet
@@ -328,31 +263,6 @@ impl SignalingBridge {
         }
         one_step(&said)
     }
-}
-
-/// Whether those a message called have been dealt it: whom it called then, as
-/// its `send` wrote it down, and for a send that wrote nothing whom its words
-/// call today. A receipt counts, also of one that has left since.
-async fn reading(storage: &Storage, (source, participant): (&str, i64), session: &str, message_id: i64, text: &str) -> Result<Reading> {
-    let called = match storage.called_by_send(source, participant, session, message_id).await? {
-        Some(called) => called,
-        None => super::application_control::called_by_message(storage, session, text).await?,
-    };
-    reading_of(storage, &called, session, message_id).await
-}
-
-async fn reading_of(storage: &Storage, called: &[i64], session: &str, message_id: i64) -> Result<Reading> {
-    let mut reading = if called.is_empty() { Reading::NoReader } else { Reading::Done };
-    for &id in called {
-        if storage.wake_notice_delivered(id, message_id).await? {
-            continue;
-        }
-        if storage.participant_by_id(id).await?.is_some_and(|p| p.enabled && p.session_id == session) {
-            return Ok(Reading::Waits);
-        }
-        reading = Reading::NoReader;
-    }
-    Ok(reading)
 }
 
 /// A restart is not asked to wait for a message whose reading is not known any

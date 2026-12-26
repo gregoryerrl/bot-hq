@@ -108,6 +108,9 @@ async fn a_message_is_waited_for_from_those_it_called() {
     h.sql(&format!("UPDATE session_participants SET enabled = 0 WHERE id = {hands}")).await;
     let (now, waits, line, note) = state("to-hands").await;
     assert_eq!((now.as_str(), waits), ("no_reader", true), "{line}");
+    let status = h.rpc(json!({"action":"message_status","session_id":"w","message_id":brief})).await.unwrap();
+    assert_eq!(status["result"]["state"], "no_reader");
+    assert!(status["result"].get("start_needed").is_none());
     assert!(line.contains("your message to-hands, which nobody it called in w can read any more"), "{line}");
     assert!(note.contains("under a new request_id"), "{note}");
     assert!(!ids(&h.quiet_now().await).contains(&"to-hands"), "no start and no resume brings it to anyone");
@@ -147,6 +150,11 @@ async fn an_unread_message_names_everything_it_waits_behind() {
     // (behind, start needed, resume needed)
     let behind = || async {
         let entry = h.quiet_now().await["undelivered"]["newest"][0].clone();
+        let status = h.rpc(json!({"action":"message_status","session_id":"w","message_id":entry["message_id"]})).await.unwrap();
+        assert_eq!(status["result"]["state"], "unread");
+        for field in ["waits_behind", "start_needed", "resume_needed"] {
+            assert_eq!(status["result"][field], entry[field], "{field}: {status}");
+        }
         let on: Vec<String> = serde_json::from_value(entry["waits_behind"].clone()).unwrap();
         (on, entry["start_needed"].as_bool().unwrap(), entry["resume_needed"].as_bool().unwrap())
     };
@@ -315,6 +323,10 @@ async fn a_restart_is_not_asked_to_wait_for_a_message_without_receipts() {
     age(88).await;
     assert_eq!(ask("w-brief").await.unwrap()["result"]["quiet_now"]["after_delivered"][0]["state"], "unread");
     age(90).await;
+    let id: i64 = sqlx::query_scalar("SELECT message_id FROM delegated_messages WHERE request_id = 'w-brief'")
+        .fetch_one(s.pool()).await.unwrap();
+    let status = h.rpc(json!({"action":"message_status","session_id":"w","message_id":id})).await.unwrap();
+    assert_eq!(status["result"]["state"], "unknown");
     let refused = ask("w-brief").await.unwrap_err().to_string();
     assert!(refused.contains("whether `w-brief` was read is not known any more"), "{refused}");
     // The wait that began before goes on as it was.
