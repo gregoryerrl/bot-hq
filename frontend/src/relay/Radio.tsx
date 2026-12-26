@@ -106,12 +106,15 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   useEffect(() => {
     if (answered) setSpread(true);
   }, [answered]);
-  // Of more stations than there is room for, the tuned one stays in view.
+  // Of more stations than there is room for, the tuned one stays in view, also
+  // when they change places: they stand by project and title, and a session can
+  // be renamed.
   const standing = useRef<HTMLDivElement>(null);
   const at = place?.sessionId;
+  const nth = places.findIndex((p) => p === place);
   useLayoutEffect(() => {
     if (!folded) paneTo(standing.current?.querySelector(".rl-tunedst"), standing.current);
-  }, [at, folded, places.length]);
+  }, [at, folded, places.length, nth]);
   /** How a station the user is not tuned to stands, in a few words; `null`
    *  where nothing of it does. */
   const stands = (s: Station) => (s.state === "paused" ? "paused" : working(s.sessionId) ? "working now" : s.haltWords);

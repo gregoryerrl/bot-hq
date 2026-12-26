@@ -1394,6 +1394,35 @@ describe("the Driver radio", () => {
     expect(calls("cancel_session_turn")).toHaveLength(0);
   });
 
+  it("keeps the tuned station in view when the stations change places, their number the same", async () => {
+    // The stations' pane shows one and a half of them, 100 px each.
+    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const pane = this.closest(".rl-standing");
+      const nth = [...(pane?.querySelectorAll(".rl-station") ?? [])].indexOf(this);
+      const top = nth < 0 ? 0 : nth * 100 - pane!.scrollTop;
+      return { top, bottom: top + (nth < 0 ? 150 : 100), height: nth < 0 ? 150 : 100 } as DOMRect;
+    });
+    try {
+      created = [session("s-new", "night driver", "x")];
+      controllers = [...controllers, { session_id: "s-new", slugs: ["driver"], last: [] }];
+      projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
+      renderRelay();
+      const stations = () => radio().getAllByRole("region", { name: "Driver of alpha" });
+      await waitFor(() => expect(stations()).toHaveLength(2));
+      const pane = radio().getByLabelText("Standing lines");
+      fireEvent.click(within(stations()[0]!).getByRole("button", { name: /alpha driver/ }));
+      expect(stations()[0]).toHaveClass("rl-tunedst");
+      expect(pane.scrollTop).toBe(0);
+      // Its new title stands before the tuned one's.
+      created = [session("s-new", "a night driver", "x")];
+      act(() => fire("session:created", { session_id: "s-new" }));
+      await waitFor(() => expect(stations()[1]).toHaveClass("rl-tunedst"));
+      expect(pane.scrollTop).toBe(50);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
   it("shows a session whose controls open from its name on", async () => {
     // Its row stands 900 px down the pane.
     const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
