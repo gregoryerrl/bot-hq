@@ -65,9 +65,13 @@ impl AccountMask {
             }
             let literal = &rest[open..=end];
             masked.push_str(&rest[..open]);
-            match serde_json::from_str::<String>(literal).ok().and_then(|text| self.string(&text)) {
-                Some(text) => masked.push_str(&Value::from(text).to_string()),
-                None => masked.push_str(literal),
+            match serde_json::from_str::<Said>(literal) {
+                Ok(Said(text)) => match self.string(&text) {
+                    Some(text) => masked.push_str(&Value::from(text).to_string()),
+                    None => masked.push_str(literal),
+                },
+                // Not read as a string: masked by its letters.
+                Err(_) => masked.push_str(self.text(literal).as_deref().unwrap_or(literal)),
             }
             rest = &rest[end + 1..];
         }
@@ -86,6 +90,27 @@ impl AccountMask {
             Value::Object(fields) => fields.values_mut().for_each(|v| self.value(v)),
             _ => {}
         }
+    }
+}
+
+/// What a string in a JSON text says. Half of a surrogate pair (`\ud800`) is
+/// valid there and no `String` can hold it, so it is read as `\u{fffd}`: the
+/// rest of the string says what it says.
+struct Said(String);
+
+impl<'de> serde::Deserialize<'de> for Said {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        struct Bytes;
+        impl serde::de::Visitor<'_> for Bytes {
+            type Value = Said;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> std::result::Result<Said, E> {
+                Ok(Said(String::from_utf8_lossy(bytes).into_owned()))
+            }
+        }
+        from.deserialize_bytes(Bytes)
     }
 }
 
@@ -229,6 +254,26 @@ mod tests {
         // Order, spaces and escapes of the rest are kept.
         let text = r#"{ "z" : "\u00fc\/\n", "a":[1.50, "me@example.com"] }"#;
         assert_eq!(mask.in_json(text), text.replace("me@example.com", MASK));
+    }
+
+    /// Half of a surrogate pair in a string hides no address in it, in a card's
+    /// row and in a string of a reply alike; without an address the string stays
+    /// as it is written.
+    #[test]
+    fn a_string_that_is_no_text_is_masked_too() {
+        let mask = AccountMask(vec!["me@example.com".into()]);
+        for half in [r"\ud800", r"\udc00", r"\ud800\n", r"\ud800\ud800"] {
+            let nested = |line: &str| format!(r#"{{"a":"x\n{line} {half}","b":"{half}"}}"#);
+            assert!(serde_json::from_str::<Value>(&nested("")).is_err(), "{half}");
+            let hidden = |text: &str| !text.contains("example") && text.contains(MASK) && text.ends_with(&format!(r#","b":"{half}"}}"#));
+            let card = json!({"options": nested("me@example.com")}).to_string();
+            let shown: Value = serde_json::from_str(&mask.in_json(&card)).unwrap();
+            assert!(hidden(shown["options"].as_str().unwrap()), "{shown}");
+            let mut reply = json!([nested("me@example.com"), nested("you@example.com")]);
+            mask.value(&mut reply);
+            assert!(hidden(reply[0].as_str().unwrap()), "{reply}");
+            assert_eq!(reply[1], nested("you@example.com"));
+        }
     }
 
     /// A card's page is shown as it was made, or not at all when an address came
