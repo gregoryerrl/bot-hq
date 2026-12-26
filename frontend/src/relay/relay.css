@@ -570,7 +570,11 @@
 .relay .rl-opens { position: relative; padding-right: 34px; }
 .relay .rl-opens::after { content: "›"; position: absolute; top: 50%; right: 16px; translate: 0 -50%; font-size: 18px; color: var(--mute); }
 .relay .rl-opens[aria-expanded="false"]::after { rotate: 90deg; }
-.relay .rl-opens[aria-expanded="true"]::after { rotate: -90deg; }
+/* Open, it can be many lines: its arrow stands at the first. */
+.relay .rl-opens[aria-expanded="true"]::after { top: 22px; rotate: -90deg; }
+.relay .rl-asked[aria-expanded="true"]::after { top: 9px; }
+.relay .rl-worker li > .rl-opens[aria-expanded="true"]::after { top: 15px; }
+.relay .rl-foryou .rl-opens[aria-expanded="true"]::after { top: 18px; }
 /* A card opened in place, in the radio's width. */
 .relay .rl-rcard[aria-expanded="true"] { border-bottom: 0; color: var(--grape); }
 .relay .rl-rscroll .rl-qcard { margin: 0 14px 14px; }

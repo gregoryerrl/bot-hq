@@ -143,6 +143,11 @@ describe("relay.css", () => {
     expect(all(".relay .rl-latest")).not.toMatch(/position|height/);
   });
 
+  it("puts an open row's arrow at its first line", () => {
+    const tops = rules.filter((r) => /\[aria-expanded="true"\]::after$/.test(r.prelude)).map((r) => /top: (\d+)px/.exec(r.body)?.[1]);
+    expect(tops).toEqual(["22", "9", "15", "18"]);
+  });
+
   it("draws what a station's cards ask in yellow, and a halt that wakes by itself in no colour of its own", () => {
     const yellow = rules.filter((r) => /color: var\(--warn\)/.test(r.body)).flatMap((r) => selectorsOf(r.prelude));
     expect(yellow).toContain(".relay .rl-tune .rl-linecards");
