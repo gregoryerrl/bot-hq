@@ -412,7 +412,8 @@ export const DocumentPane = memo(function DocumentPane({
       )}
       {left && (
         <p className="border-b border-outline-variant px-4 py-2 font-code-sm text-code-sm text-on-surface-variant">
-          The newest document here was written {formatRelative(left.updated_at)}; the session has gone on since.
+          {/* Not "the newest": a handoff that was passed over can be newer. */}
+          This document was written {formatRelative(left.updated_at)}; the session has gone on since.
         </p>
       )}
       {/* min-w-0: without it a flex item's `min-width:auto` refuses to shrink

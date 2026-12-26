@@ -261,7 +261,7 @@ describe("opening on the newest document (openNewest)", () => {
       const readyNow = await screen.findByText("Ready now.");
       const scroller = readyNow.closest(".overflow-y-auto")!;
       expect(scroller.scrollTop).toBe(700);
-      expect(screen.getByText(/^The newest document here was written .+; the session has gone on since\.$/)).toBeInTheDocument();
+      expect(screen.getByText(/^This document was written .+; the session has gone on since\.$/)).toBeInTheDocument();
       // More is appended while it is read: nothing moves by itself.
       scroller.scrollTop = 20;
       const more = { ...long, body: `${long.body}\n\n---\n_appended 2026-07-10T00:00:00Z_\n\nAnd more.` };
