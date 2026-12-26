@@ -8416,8 +8416,9 @@ mod tests {
         let hands = storage.participant_by_slug("s1", "hands").await.unwrap().unwrap().id;
         let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
         cfg.participant_id = Some(hands);
-        // The wake is due at once: the reset is under a minute away.
-        cfg.limit_resume_margin = -chrono::Duration::seconds(120);
+        // Even rounded down to the minute, the reset is at least a minute
+        // ahead. The negative margin makes the wake due at once.
+        cfg.limit_resume_margin = -chrono::Duration::seconds(180);
         let bridge = SignalingBridge::new();
         bridge.set_storage(storage.clone()).await;
         bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
@@ -8429,7 +8430,7 @@ mod tests {
         let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
         let zone = host_zone();
         let line = || {
-            let next = chrono::Local::now() + chrono::Duration::seconds(60);
+            let next = chrono::Local::now() + chrono::Duration::seconds(120);
             let (pm, hour) = next.hour12();
             format!(
                 "You've hit your 5-hour limit \u{b7} resets {hour}:{:02}{} ({zone})",
@@ -8524,7 +8525,7 @@ mod tests {
         let hands = storage.participant_by_slug("s1", "hands").await.unwrap().unwrap().id;
         let (mut cfg, mut ring_rx) = cfg_with_ring("hands");
         cfg.participant_id = Some(hands);
-        cfg.limit_resume_margin = -chrono::Duration::seconds(120);
+        cfg.limit_resume_margin = -chrono::Duration::seconds(180);
         let bridge = SignalingBridge::new();
         bridge.set_storage(storage.clone()).await;
         bridge.register_session_awaiting("s1".into(), Arc::new(AtomicBool::new(false))).await;
@@ -8533,7 +8534,7 @@ mod tests {
         cfg.bridge = Some(Arc::clone(&bridge));
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
         let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
-        let next = chrono::Local::now() + chrono::Duration::seconds(60);
+        let next = chrono::Local::now() + chrono::Duration::seconds(120);
         let (pm, hour) = next.hour12();
         let line = format!(
             "You've hit your 5-hour limit \u{b7} resets {hour}:{:02}{} ({})",
