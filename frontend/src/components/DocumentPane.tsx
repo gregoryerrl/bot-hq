@@ -504,7 +504,7 @@ export const DocumentPane = memo(function DocumentPane({
 /** A phase-doc REPLACE archives the previous body as `<slug>@<n>` (see
  *  `bridge/session_docs.rs::archive_superseded_doc`) — untagged, and history
  *  rather than a document of its own. */
-function isArchivedVersion(slug: string): boolean {
+export function isArchivedVersion(slug: string): boolean {
   return /@\d+$/.test(slug);
 }
 

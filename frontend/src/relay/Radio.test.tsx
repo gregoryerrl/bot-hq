@@ -1409,7 +1409,8 @@ describe("the Driver radio", () => {
     it("shows what it does, its last words, its Driver's to it and its documents, whole", async () => {
       runtime = [{ session_id: "s-b", activity: "busy", slot0_busy: true, slot1_busy: false, busy_slots: [], pause_detail: null, slot0_health: null, slot1_health: null, attention: null }];
       lastWords = wordsIn("First line.\n\nAnd **all** of the rest.", "Do the chore.\n\nThen report.");
-      workerDocs = [doc("plan", "2026-12-21T09:00:00Z"), doc("apply", "2026-12-21T11:00:00Z")];
+      // The version its last rewrite put away is newer than the plan, and no document of its own.
+      workerDocs = [doc("plan", "2026-12-21T09:00:00Z"), doc("apply@1", "2026-12-21T10:00:00Z"), doc("apply", "2026-12-21T11:00:00Z")];
       const router = await openRow();
       const own = within(await radio().findByRole("region", { name: "Its last words" }));
       expect(own.getByText("all").closest("p")).toHaveTextContent("And all of the rest.");
@@ -1420,6 +1421,7 @@ describe("the Driver radio", () => {
         expect.stringMatching(/^apply/),
         expect.stringMatching(/^plan/),
       ]);
+      expect(docsOfIt.getByText("Documents · 2")).toBeInTheDocument();
       fireEvent.click(docsOfIt.getByRole("button", { name: /^plan/ }));
       expect(docsOfIt.getByText("the text of plan")).toBeInTheDocument();
       expect(radio().getByRole("link", { name: "Open the session" })).toHaveAttribute("href", "/relay/sessions/s-b");

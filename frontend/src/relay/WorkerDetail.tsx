@@ -1,5 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
+import { isArchivedVersion } from "../components/DocumentPane";
 import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { AgentMessage, LastWordsView, OpenSessionHalt } from "../lib/bindings";
 import { haltAuthor, heldBy } from "../lib/heldBy";
@@ -153,7 +154,8 @@ export function WorkerDetail({
   );
 }
 
-/** A session's documents, the newest first, each read in place, one at a time. */
+/** A session's documents, the newest first, each read in place, one at a time:
+ *  a replaced body's archived version is none of them (`DocumentPane`'s rule). */
 function Documents({
   sessionId,
   openSlug,
@@ -165,7 +167,7 @@ function Documents({
 }) {
   const read = useDocs(sessionId);
   const [all, setAll] = useState(false);
-  const docs = [...(read.data ?? [])].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  const docs = (read.data ?? []).filter((d) => !isArchivedVersion(d.slug)).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   // The one that is open stays listed when others are written after it.
   const listed = all ? docs : docs.filter((d, i) => i < DOCS_LISTED || d.slug === openSlug);
   if (read.isPending) return null;
