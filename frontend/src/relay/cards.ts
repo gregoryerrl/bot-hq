@@ -81,6 +81,12 @@ export function gateQuestion(c: Pick<Card, "prompt" | "command_text">): string {
   return after ? `${question}\n${after}` : question;
 }
 
+/** A settled card's question for a surface that says the reviewer's read in the
+ *  window's clock itself: without the line bot-hq wrote of that same read under
+ *  the text, in UTC (`review_completed_note`). */
+export const askedWithoutRead = (c: Pick<Card, "prompt" | "command_text" | "review_state">): string =>
+  c.review_state === "reviewed" ? gateQuestion(c).replace(/\n+✅ Review completed[^\n]*\s*$/, "") : gateQuestion(c);
+
 /** What a card asks, on one line: its first line that says something, else its
  *  kind. The host asks the same thing over every gated command, so such a card
  *  is told by its command. */

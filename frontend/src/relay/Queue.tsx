@@ -8,10 +8,10 @@ import { cn } from "../lib/cn";
 import { CardWhat, OnlyYouMark } from "./CardRow";
 import {
   KIND_LABEL,
+  askedWithoutRead,
   cardKind,
   cardLine,
   decidedBy,
-  gateQuestion,
   isCanonicalMenu,
   ledger,
   ledgerWords,
@@ -123,7 +123,7 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
   return (
     <article className="rl-receipt" aria-label={line}>
       <button type="button" className="rl-asked rl-opens" aria-expanded={open} onClick={once(() => setOpen(!open))}>
-        <strong className={open ? undefined : "rl-clamp2"}>{open ? <InlineCode text={gateQuestion(r)} /> : line}</strong>
+        <strong className={open ? undefined : "rl-clamp2"}>{open ? <InlineCode text={askedWithoutRead(r)} /> : line}</strong>
       </button>
       {r.command_text &&
         (open ? (

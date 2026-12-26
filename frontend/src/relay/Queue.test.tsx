@@ -688,6 +688,25 @@ describe("the queue's reads", () => {
     expect(offered(rows[2])).toEqual([]);
   });
 
+  it("tells the reviewer's read once on an opened receipt, in the window's clock", async () => {
+    const asked = "Run gated command in this session's repo?\n`git push origin feature`\n\nIt publishes the branch.";
+    const hosts = "\n\n✅ Review completed by eyes at 10:01Z (Dec 21) — they received the whole text in a turn they completed, and filed nothing blocking.";
+    const answered = { status: "answered", picked_option: "Approve", decided_by: "the user" } as const;
+    settled = [
+      gate({ choice_id: "a", ...answered, prompt: asked + hosts, answered_at: "2026-12-21T12:00:00Z" }),
+      // With no read on the row, the host's line is all there is of it.
+      gate({ choice_id: "b", ...answered, prompt: asked + hosts, review_state: "unrecorded", reviewed_by: null, reviewed_at: null, answered_at: "2026-12-21T11:00:00Z" }),
+    ];
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
+    const rows = await screen.findAllByRole("article");
+    for (const row of rows) fireEvent.click(within(row).getByRole("button"), { detail: 1 });
+    expect(rows[0]).toHaveTextContent("It publishes the branch.");
+    expect(rows[0]).toHaveTextContent(/Reviewed by eyes · /);
+    expect(rows[0]).not.toHaveTextContent(/Review completed|10:01Z/);
+    expect(rows[1]).toHaveTextContent(/Review completed by eyes at 10:01Z/);
+  });
+
   it("goes back a step at a time until every answered card is drawn", async () => {
     settled = Array.from({ length: LEDGER_STEP + 3 }, (_, i) =>
       card({ choice_id: `c${i}`, prompt: `Ask ${i}?`, status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: new Date(Date.UTC(2026, 11, 21, 10, i)).toISOString() }),
