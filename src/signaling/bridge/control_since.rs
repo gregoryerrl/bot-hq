@@ -564,8 +564,7 @@ mod tests {
         journal(&r, "t", "message", Some(m2.to_string())).await;
         r.storage.insert_tray_entry("t", "q1", "hands", crate::storage::QuestionKind::Choice, "Deploy now?\nmore", Some(&["yes".to_string(), "no".to_string()]), None, None).await.unwrap();
         journal(&r, "t", "decision_pending", Some("q1".into())).await;
-        r.storage.upsert_session_document("t", "plan", "body!", Some("plan")).await.unwrap();
-        r.storage.set_session_document_writer("t", "plan", "hands").await.unwrap();
+        r.storage.write_session_document("t", "plan", "body!", Some("plan"), Some("hands")).await.unwrap();
         journal(&r, "t", "doc_changed", None).await;
         r.storage.declare_session_halt("t", "hands", "waiting on\nthe user").await.unwrap();
         let read = since(&r, "t", SinceFrom::Id(before)).await;

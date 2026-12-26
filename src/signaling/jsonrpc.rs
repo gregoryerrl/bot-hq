@@ -1805,18 +1805,15 @@ async fn call_tool(
                     // Written AS the caller (feedback #102): the row is stamped,
                     // and a replace of a doc a peer or the user changed since
                     // the caller last saw it whole is refused with who and when.
-                    let (id, previous) = bridge
-                        .session_doc_write_as(
-                            &caller.session_id,
-                            &caller.agent,
-                            &slug,
-                            &body,
-                            phase.as_deref(),
-                            append,
-                        )
-                        .await
-                        .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
-                    let mut note = None;
+                    let (session, writer, phase) = (&caller.session_id, &caller.agent, phase.as_deref());
+                    let written = if retire {
+                        bridge.session_doc_write_and_retire(session, writer, &slug, &body, phase, append).await
+                    } else {
+                        bridge.session_doc_write_as(session, writer, &slug, &body, phase, append).await.map(|(id, previous)| (id, previous, false))
+                    };
+                    let (id, previous, retired) =
+                        written.map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
+                    let mut note = retired.then_some(RETIRED_NOTE);
                     if user_action {
                         if let Some(storage) = bridge.storage_handle().await {
                             storage
@@ -1825,13 +1822,6 @@ async fn call_tool(
                                 .map_err(internal_err_no_prefix)?;
                         }
                         note = Some(USER_ACTION_NOTE);
-                    }
-                    if retire {
-                        let (_, marked) = bridge
-                            .retire_user_action(&caller.session_id, &caller.agent, &slug)
-                            .await
-                            .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
-                        note = marked.then_some(RETIRED_NOTE);
                     }
                     if note.is_none() {
                         note = done_note(bridge, &caller.session_id, &slug).await;
@@ -1883,7 +1873,7 @@ async fn call_tool(
             };
             let redacted = crate::policy::secret_scan::find_redactable(&new_string).len();
             let done = bridge
-                .session_doc_edit(&caller.session_id, &caller.agent, &target, &old_string, &new_string, expect)
+                .edit_doc(&caller.session_id, &caller.agent, &target, &old_string, &new_string, expect, retire)
                 .await
                 .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
             let vote_withdrawn = if codoc {
@@ -1910,14 +1900,8 @@ async fn call_tool(
             if vote_withdrawn {
                 notes.push(VOTE_WITHDRAWN_NOTE.to_string());
             }
-            if retire {
-                let (_, marked) = bridge
-                    .retire_user_action(&caller.session_id, &caller.agent, &done.slug)
-                    .await
-                    .map_err(|e| JsonRpcError::new(JsonRpcError::INVALID_PARAMS, format!("{e:#}")))?;
-                if marked {
-                    notes.push(RETIRED_NOTE.to_string());
-                }
+            if done.retired {
+                notes.push(RETIRED_NOTE.to_string());
             }
             notes.extend(done_note(bridge, &caller.session_id, &done.slug).await.map(String::from));
             if !notes.is_empty() {
@@ -7201,6 +7185,61 @@ mod tests {
         assert!(told().is_empty());
         // Without the kind, an edit still needs its two strings.
         assert!(tool(&bridge, caller(), "session_doc_edit", json!({"slug": "mine"})).await.is_err());
+    }
+
+    /// The user's save takes a FOR YOU document from no participant and gives
+    /// it to none: only the one that wrote it last takes it off the list, also
+    /// after a second save and after a restart. A document the user made has
+    /// no such writer, and one made anew under a slug does not inherit any.
+    #[tokio::test]
+    async fn the_users_save_leaves_a_document_to_its_writer() {
+        let (bridge, storage) = two_role_session().await;
+        let retire = |slug: &str| json!({"slug": slug, "kind": "none"});
+        let kind = |slug: &'static str| {
+            let storage = storage.clone();
+            async move { storage.session_document_by_slug("s1", slug).await.unwrap().unwrap().kind }
+        };
+        for slug in ["ask", "later", "again"] {
+            tool(&bridge, caller(), "session_doc_write", json!({"slug": slug, "body": "run this", "kind": "user_action"})).await.unwrap();
+            for body in ["run this, please", "run this, please!"] {
+                bridge.session_doc_save_custom("s1", slug, body).await.unwrap();
+            }
+        }
+        let restarted = SignalingBridge::new();
+        restarted.set_storage(storage.clone()).await;
+        for (bridge, slug) in [(&bridge, "ask"), (&restarted, "later")] {
+            let refused = tool(bridge, eyes_caller(), "session_doc_edit", retire(slug)).await.unwrap_err();
+            assert!(refused.message.contains("last written by hands"), "{}", refused.message);
+            assert_eq!(kind(slug).await.as_deref(), Some("user_action"));
+            tool(bridge, caller(), "session_doc_edit", retire(slug)).await.unwrap();
+            assert_eq!(kind(slug).await, None);
+        }
+        // Another participant's own later write makes it that one's.
+        tool(&bridge, eyes_caller(), "session_doc_write", json!({"slug": "again", "body": "and this", "mode": "append"})).await.unwrap();
+        bridge.session_doc_save_custom("s1", "again", "run both").await.unwrap();
+        assert!(tool(&bridge, caller(), "session_doc_edit", retire("again")).await.unwrap_err().message.contains("last written by eyes"));
+        // What a write in between would have left is judged in the step that
+        // takes the mark off, not only by the look before it: alone, and with
+        // a write or an edit, whose body does not land either.
+        let refused = crate::storage::MarkRetired::Refused { last: "eyes".into() };
+        assert_eq!(storage.retire_session_document_mark("s1", "again", "hands", "user").await.unwrap(), refused);
+        assert!(bridge.session_doc_write_and_retire("s1", "hands", "again", "settled", None, true).await.unwrap_err().to_string().contains("last written by eyes"));
+        assert!(bridge.edit_doc("s1", "hands", "again", "both", "none", 1, true).await.unwrap_err().to_string().contains("last written by eyes"));
+        let doc = storage.session_document_by_slug("s1", "again").await.unwrap().unwrap();
+        assert_eq!((doc.body.as_str(), doc.last_writer.as_deref(), doc.kind.as_deref()), ("run both", Some("user"), Some("user_action")));
+        // Body, writer and the kept participant are saved together or not at all.
+        tool(&bridge, eyes_caller(), "session_doc_write", json!({"slug": "again", "body": "and that", "mode": "append"})).await.unwrap();
+        let before = storage.session_document_by_slug("s1", "again").await.unwrap().unwrap();
+        let kept = storage.get_setting("doc_writers:s1").await.unwrap().unwrap();
+        storage.set_setting("doc_writers:s1", "unreadable").await.unwrap();
+        assert!(bridge.session_doc_save_custom("s1", "again", "lost").await.is_err());
+        let after = storage.session_document_by_slug("s1", "again").await.unwrap().unwrap();
+        assert_eq!((after.body, after.last_writer), (before.body, before.last_writer));
+        storage.set_setting("doc_writers:s1", &kept).await.unwrap();
+        // Deleted, and made anew by the user.
+        assert!(bridge.session_doc_delete_custom("s1", "again").await.unwrap());
+        bridge.session_doc_save_custom("s1", "again", "my own").await.unwrap();
+        tool(&bridge, caller(), "session_doc_edit", retire("again")).await.unwrap();
     }
 
     /// **The phase-doc router keys on the CAPABILITY, never on a slug.**
