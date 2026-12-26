@@ -161,6 +161,19 @@ pub fn watch_covers_session(watch: &ControlWatch, session: &str, controller_sess
     }
 }
 
+/// Whether the watch has woken its controller for its pending event, and wakes
+/// it no more before the `ack`: no halt is held for it then
+/// (`Storage::declare_held_session_halt` asks the same).
+fn has_woken(watch: &ControlWatch) -> bool {
+    watch.pending_since.is_some() && watch.woke_for == watch.pending_since && watch.wake_delivered_at.is_some()
+}
+
+/// Whether the watch can still wake its controller. A condition watch has one
+/// event: once that has woken the controller, the watch wakes nobody.
+fn has_a_wake_left(watch: &ControlWatch) -> bool {
+    watch.wake && !(watch.ended.is_some() && has_woken(watch))
+}
+
 /// Where a watch stands, in one line.
 fn standing(watch: &ControlWatch) -> Value {
     let pending = watch.pending_since.map(|event| json!({"event": event, "kind": watch.pending_kind}));
@@ -854,11 +867,12 @@ impl SignalingBridge {
         // own wake), or its countdown's, or the user's. Another watch's event
         // waits, pending. The hold counts only for the halt it was written
         // with, and only while its holder can still wake: a holder that is
-        // gone or no longer wakes leaves the halt to every watch, as before.
+        // gone, no longer wakes or has woken for its event (the halt was
+        // declared while that wake was under way) leaves it to every watch.
         if let DecidedHalt::Id(id) = &halt {
             match storage.session_halt_hold(session_id).await {
                 Ok(Some((held, holder))) if held == *id && Some(holder) != watch => match storage.control_watch_by_id(holder).await {
-                    Ok(Some(holder)) if holder.wake => return Err("held for a watch"),
+                    Ok(Some(holder)) if holder.wake && !has_woken(&holder) => return Err("held for a watch"),
                     Ok(_) => {}
                     Err(_) => return Err("hold read failed"),
                 },
@@ -930,7 +944,7 @@ impl SignalingBridge {
                     storage.control_watches_for(actor.participant_id).await
                 };
                 match watches.await {
-                    Ok(watches) if watches.iter().any(|w| w.wake) => None,
+                    Ok(watches) if watches.iter().any(has_a_wake_left) => None,
                     Ok(_) => Some((Stuck::NoWatch, "halted, with no watch to wake it".into())),
                     Err(_) => Some((Stuck::Unread, "unknown: watch read failed".into())),
                 }
@@ -1339,6 +1353,45 @@ mod tests {
             (event.session_id.as_str(), event.kind.as_str(), event.ref_id.as_deref()),
             ("late-target", "decision_pending", Some("late-choice")),
         );
+    }
+
+    /// A controller that rests with nothing but a condition watch that has
+    /// already woken it is named as one that nothing will wake; not before
+    /// the condition's end, nor while its wake is still to come.
+    #[tokio::test]
+    async fn a_condition_that_has_woken_its_controller_is_no_wake_to_come() {
+        let mut r = rig().await;
+        let (bridge, storage) = (r.bridge.clone(), r.storage.clone());
+        let actor = storage.controller_actor("c", "hands").await.unwrap();
+        let why = || bridge.controller_cannot_be_woken(&storage, "c", "hands");
+        storage.declare_session_halt("c", "hands", "until the time has come").await.unwrap();
+        bridge.time_watch_for_tests(&storage, &actor, "t", 60).await.unwrap();
+        assert_eq!(why().await, None);
+        r.tracker.set_paused(true);
+        bridge.condition_clock_offset_secs.fetch_add(61, Ordering::SeqCst);
+        bridge.run_condition_pass().await;
+        assert!(storage.control_watch(actor.participant_id, "t").await.unwrap().unwrap().ended.is_some());
+        r.tracker.set_paused(false);
+        assert_eq!(why().await, None, "it has ended and its wake is still to come");
+        bridge.retry_all_watches().await;
+        assert_eq!(pump(&bridge, "c", &mut r.rx).await.len(), 1);
+        storage.declare_session_halt("c", "hands", "nothing is awaited").await.unwrap();
+        assert_eq!(why().await.as_deref(), Some("halted, with no watch to wake it"));
+        let other = bridge.control_watch_upsert(&storage, &actor, "w", None, None, true).await.unwrap();
+        assert_eq!(why().await, None);
+        // No halt is held for it any more. One declared while its wake was
+        // under way does not keep the other watch from waking.
+        let hold = || bridge.halt_for_watch("c", "hands", "for the time".into(), "t", None);
+        assert!(hold().await.unwrap_err().to_string().contains("cannot wake again until you ack it"));
+        let delivered = async |at: Option<&str>| {
+            sqlx::query("UPDATE control_watches SET wake_delivered_at = ? WHERE request_id = 't'").bind(at).execute(storage.pool()).await.unwrap();
+        };
+        let held = async || bridge.session_admission(&storage, "c", Some(other.id)).await.err() == Some("held for a watch");
+        delivered(None).await;
+        hold().await.unwrap();
+        assert!(held().await);
+        delivered(Some("2026-12-01T00:00:00Z")).await;
+        assert!(!held().await);
     }
 
     /// Finding `1dbaafda`: an answer in a held session wakes the holder's
