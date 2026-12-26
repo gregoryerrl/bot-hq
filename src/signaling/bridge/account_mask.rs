@@ -100,7 +100,7 @@ fn around(low: &str, at: usize, address: &str) -> Option<(usize, usize)> {
     } else {
         return None;
     };
-    if before[..start].bytes().next_back().is_some_and(in_a_name) {
+    if in_a_name(&before[..start]) {
         return None;
     }
     let shown = after.strip_suffix('…').unwrap_or(after);
@@ -120,8 +120,16 @@ fn around(low: &str, at: usize, address: &str) -> Option<(usize, usize)> {
     (!longer).then_some((start, end))
 }
 
-fn in_a_name(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"._%+-".contains(&b)
+/// Whether what follows `before` goes on with a name. The letter of an escape
+/// does not count: in the text of a JSON value a line break is `\n`, and the
+/// address that begins the next line stands right behind the `n`.
+fn in_a_name(before: &str) -> bool {
+    let escape = match before.as_bytes() {
+        [.., b'\\', b'b' | b'f' | b'n' | b'r' | b't'] => true,
+        [.., b'\\', b'u', a, b, c, d] => [a, b, c, d].iter().all(|x| x.is_ascii_hexdigit()),
+        _ => false,
+    };
+    !escape && before.bytes().next_back().is_some_and(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
 }
 
 #[cfg(test)]
@@ -137,6 +145,10 @@ mod tests {
             ("signed in as Me@Example.com; it was first.last@example.com when", format!("signed in as {MASK}; it was {MASK} when")),
             ("<me@example.com>. Then ü me@example.com", format!("<{MASK}>. Then ü {MASK}")),
             ("bills me@example.com.", format!("bills {MASK}.")),
+            // Behind an escape in the text of a JSON value, once or twice over.
+            (r"a\nme@example.com\tme@example.com\u001bme@example.com", format!(r"a\n{MASK}\t{MASK}\u001b{MASK}")),
+            (r"a\\nme@example.com", format!(r"a\\n{MASK}")),
+            ("nme@example.com, u001bme@example.com", "nme@example.com, u001bme@example.com".into()),
             // Another's address, a longer one, one that only contains it.
             ("you@example.com", "you@example.com".into()),
             ("some@example.com", "some@example.com".into()),

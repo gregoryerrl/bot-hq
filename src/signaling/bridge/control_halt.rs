@@ -342,6 +342,29 @@ mod tests {
         }
     }
 
+    /// A card is read as the text of a JSON value, where a line break and a tab
+    /// are letters, and its options are such a text inside it.
+    #[tokio::test]
+    async fn an_address_at_a_lines_start_is_in_no_card_that_is_read() {
+        let r = rig().await;
+        let address = "first.last@example.com";
+        let roster = r.storage.participants_for_session("t").await.unwrap();
+        r.storage.set_account_at_spawn(roster[0].id, "/accounts/two", Some(address), None).await.unwrap();
+        let text = format!("Signed in:\n{address}\t{address}\r\n{address}");
+        let options = [text.clone()];
+        r.storage.insert_tray_entry("t", "q", "hands", crate::storage::QuestionKind::Choice, &text, Some(&options), None, None).await.unwrap();
+        let page = control(&r, json!({"action": "choice", "choice_id": "q"})).await.unwrap();
+        let shown: Value = serde_json::from_str(page["body"].as_str().unwrap()).unwrap();
+        let masked = "Signed in:\n[address]\t[address]\r\n[address]";
+        assert_eq!(shown["prompt"], masked);
+        assert_eq!(shown["options_json"], serde_json::to_string(&[masked]).unwrap());
+        assert!(!page.to_string().contains("first"), "{page}");
+        // The hash is the card's own, which an answer must name.
+        let row = serde_json::to_string(&r.storage.get_tray_entry("q").await.unwrap().unwrap()).unwrap();
+        use sha2::Digest;
+        assert_eq!(page["sha256"], format!("{:x}", sha2::Sha256::digest(row.as_bytes())));
+    }
+
     /// Whatever quotes a recorded address, no reply and no wake row has it.
     #[tokio::test]
     async fn no_reply_and_no_wake_row_carries_an_accounts_address() {
