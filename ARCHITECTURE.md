@@ -1576,12 +1576,16 @@ working. It is one journal row, kind `for_driver` under the worker's session,
 before it is written. It deals no turn, posts to no chat, and releases, answers
 and halts nothing. The caller names no target: it is the open session that
 holds control and last instructed this one (`session_drivers_open`), with no
-fallback to the project's Driver. `Storage::insert_line_for_driver` counts the
-session's lines in the same transaction that writes one (one a minute, four in
-any hour), behind the commit fence of a Pause. A watch takes the line only when
+fallback to the project's Driver. `Storage::insert_line_for_driver` reads who
+that is and counts the session's lines in the same transaction that writes one
+(one a minute, four in any hour), behind the commit fence of a Pause. The reply
+says that the line wakes the Driver (`wakes_it`) only when a waking watch of
+its waits on this very line; a watch that waits on an earlier event does not. A watch takes the line only when
 it was written for that watch's own session, whether it names the kind or no
 kinds at all; another controller finds it with `since` or `events`. `inbox`,
 `since` and `events` show it, marked as information and never a direction.
+`since` shows the four newest and counts the others (`for_driver_more`, with
+`cut`).
 
 **Condition watches** (Stage B item 3; `signaling::bridge::control_conditions`,
 migration 0119). `watch` with a `condition` in place of `sessions`/`kinds` —
@@ -1765,14 +1769,26 @@ the journal goes, and a reason longer than 16 KiB says there that it was cut
 phase and number of open cards, without the roster.
 
 **No account's address reaches a controller** (`signaling::bridge::account_mask`).
-Every address recorded for a participant is masked in each `app_control` reply,
+Every address bot-hq knows of is masked in each `app_control` reply,
 a refusal included, and in a watch's wake row, wherever the text came from; one
-cut by the end of a page or a line as well. `session` lists an account by its
+cut by the end of a line as well. Known are the ones recorded for a
+participant, the ones a limit mark holds, and every one a sign-in check read
+before a start, also when the participant's row keeps an earlier one: each check
+adds its address to a list that only grows (`Storage::note_account_address`, one
+`app_settings` row), a start copies into it what an earlier build recorded
+(`keep_recorded_addresses`, also run by every write that clears or replaces
+one, which fails when it does), and an address that cannot be added is left out of
+the notices. The addresses are read again after a call; while they can't be, its
+answer is held back and only says whether the request went through. The pages of a halt, a document and a card, but not of a history, are cut from the masked
+text, so their offsets and `total_bytes` are that text's; a card's `sha256` is
+still the row's own. `session` lists an account by its
 folder alone. A card's command is masked in the reply as well; what runs and
-what the user sees are not. Two edges: a page that ends inside an address's
-name, before the `@`, shows that piece, and a text that begins with an address
-whose name is the end of a recorded one (same domain) is masked too. The window
-shows what it showed.
+what the user sees are not. Two edges: a short form (a line of `since`, a
+preview) or a page of a history that ends inside an address's name, before the `@`, shows that piece,
+and a text that begins with an address whose name is the end of a recorded one
+(same domain) is masked too. The window shows what it showed. The app log
+says of a start which folder it runs in and whether an account was read, not
+whose.
 
 `send_session_message` / `session_message_status` (`signaling::bridge::peer_relay`)
 are the narrow sibling of the controller's `send`: attributed PEER text into
@@ -2163,8 +2179,8 @@ credential-named key — `NAME_PASSWORD=…`, `password: …`, `token = …`,
 of its own is found by its key. Metadata keys (`password_min_length`,
 `max_tokens`), references (`${NAME}`, `$(…)`, `{{…}}`), masks and unquoted
 literals keep their value. `find_redactable` is the union of both finders, and
-every redacting function (`redact`, `redact_string`, `redact_counting`,
-`redact_json`, `meeting::external::clip_chars`) reads it. The refusals read
+every redacting function (`redact`, `redact_with`, `redact_string`,
+`redact_counting`, `redact_json`, `meeting::external::clip_chars`) reads it. The refusals read
 `find_secrets` alone: prose about passwords is everywhere in a library, and a
 refusal that fired on it would be bypassed. Both choices are pinned by tests
 (`every_redaction_door_is_named_here`, `the_refusals_read_the_shape_finder_alone`).
@@ -2219,7 +2235,10 @@ inside a string is read one escape level down.
   earlier build. Reports, last words, messages and fields are made safe whole
   before they are cut; review on call redacts the reviewer's answer before it
   is checked and stored. What a session is started with from its task's file is
-  redacted (`tasks::launch_text`), although the file may keep it (below).
+  redacted (`tasks::launch_text`), although the file may keep it (below): by
+  what the whole shows, and by what the title's and the source's own lines show
+  in the file, quotes and all. Both are looked for before anything is replaced
+  (`secret_scan::redact_with`), because a marker hides what stands behind it.
 - **Outward publishes.** A `gh` / `curl` command whose PUBLISHED body carries a
   secret is refused before any reviewer lookup (`action_gate.rs`); headers and
   URLs are not published content.
@@ -3393,17 +3412,30 @@ session and instruct it.
   keeps it whole. Build output is what a tool makes again, told by name
   (`is_build_output`): the folders `node_modules`, `dist`, `.vite`, `.next`,
   `.turbo`, `__pycache__` and `.pytest_cache`; `target` with cargo's
-  `CACHEDIR.TAG`, `vendor` with Composer's `autoload.php`, `gen` that holds
+  `CACHEDIR.TAG` (a regular file; no more of it is read than its signature is
+  long), `vendor` with Composer's `autoload.php`, `gen` that holds
   only `schemas`; the files `.DS_Store` and `*.tsbuildinfo`. Such a folder
   goes whatever else was put into it.
   The user can say that the other files go too, with the dialogs' second
   button. The dialog lists every one of them as git reports it (a folder that is
   ignored whole is one entry, with the size of all in it), and the request
-  carries a digest of that list with the exact sizes: with another list at the close nothing is deleted and nothing
+  carries a digest of that list. A file stands in it with its size, the time of
+  its last change and, on Unix, of its inode's; an ignored folder with the same
+  of every entry in it. No content is read, and build output is in it by name
+  only. With another list at the close nothing is deleted and nothing
   closed, and the dialog shows the new one. A list that changes only while the
   agents stop keeps the worktree whole in a closed session. A controller has
   no dialog: `delete_ignored_files` on `app_control close` deletes unseen. The
-  agent's close card has no such choice. The card, both dialogs, the
+  agent's close card has no such choice.
+  What could not be read, or not within two seconds, is said to be kept and no
+  word deletes it, a controller's neither: the read part goes, the worktree
+  stays with the rest. When nothing could be read the second button is not
+  there. After the sizes are read, right before anything is deleted, what the
+  word names is read a second time and the ignored files are listed once more:
+  with a change or a new one among them everything stays. (On Windows a file
+  put back with the same size and its old time is not noticed.) And all of it happens only in the session's own worktree: the folder
+  and the session's folder over it are no links, it belongs to the same
+  repository, and git's record of it names this path (`not_its_own`). The card, both dialogs, the
   controller's answer (up to 200 names) and a row in the session's chat name
   what stays and what goes, by name and size only. The session branch always
   survives.
@@ -3693,8 +3725,10 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   heading_path, body, mtime, body_hash, code_hash; migrations
   0024/0026/0027) — heading-delimited CL sections, BM25-searchable,
   backing `cl_retrieve`. DERIVED + disposable: `cl_rescan` rebuilds it
-  from disk; FTS5 column adds drop+recreate the table and the boot
-  rescan repopulates.
+  from disk (a file's atoms, its description and the time it had when
+  it was read are one transaction, `index_file_text`, so a rescan that is
+  refused, or ends late with an older text, is made good by the next); FTS5 column adds
+  drop+recreate the table and the boot rescan repopulates.
 - `retrieval_events` (id PK, session_id/agent nullable audit, project_id,
   query, atom/token/stale counts, returned_atoms JSON; migration 0028,
   deliberately FK-free append-only telemetry) — one row per
@@ -3903,7 +3937,7 @@ resolver, and policy audit (so the `library/` location can't desync them).
 chat instead; the seeded EYES role does not hold it). The tool is a guarded
 create-or-replace
 inside the project's CL root: relative-path + traversal checks, a 1 MiB
-cap, atomic tmp+rename, mkdir-p for new subfolders, an automatic
+cap (an edit's result is measured before it is built), atomic tmp+rename, mkdir-p for new subfolders, an automatic
 `cl_rescan`, and a refusal on bot-hq-owned `_globals` system files
 (`custom-instructions.md`, `custom-general-rules.md`, legacy `agents/`) so
 an agent can't rewrite its own standing rules. The session-close learnings
