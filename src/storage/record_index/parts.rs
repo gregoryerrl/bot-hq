@@ -61,7 +61,8 @@ const HEADING_MAX: usize = 200;
 
 /// A heading as each part under it keeps it. It can be one endless line: only
 /// its beginning is kept, and the text itself holds all of it. The Library's
-/// own index keeps its headings by the same bound.
+/// own index keeps its headings by the same bound. Only for text that is masked
+/// already: what is left of a private value that was cut is not known as one.
 pub fn bounded_heading(title: &str) -> String {
     match title.char_indices().nth(HEADING_MAX) {
         Some((end, _)) => format!("{}…", &title[..end]),

@@ -3926,7 +3926,10 @@ the source of truth; SQLite carries two DERIVED, disposable layers on top:
   ~≤200-token *atoms* (oversized sections sub-split at bullet/paragraph
   boundaries, code fences kept whole — `util::split_into_atoms`). An atom's
   path keeps the first 200 characters of each heading: the words behind them are
-  neither searched nor returned. A file's atoms are made again only when it
+  neither searched nor returned. A file with a longer heading is masked whole
+  before it is cut, so its atoms hold masked text: a private value that the cut
+  went through, or that lost its beginning to it, would not be known as one by
+  what masks the atoms later. A file's atoms are made again only when it
   changes, so the ones from before this bound stay until then.
   `cl_retrieve` runs ranked BM25 retrieval over them and returns atom
   BODIES inline under a token budget that counts each heading and staleness

@@ -240,6 +240,7 @@ fn heading_level(line: &str) -> Option<(usize, &str)> {
 /// its own — e.g. a parent that only holds sub-headings) are dropped; the heading
 /// still appears in its children's paths. h4+ and non-line-start `#` are body.
 pub(super) fn split_into_atoms(content: &str) -> Vec<Atom> {
+    use crate::storage::record_index::parts::bounded_heading;
     fn flush(path: &Option<String>, body: &[&str], atoms: &mut Vec<Atom>) {
         let trimmed = body.join("\n").trim().to_string();
         if trimmed.is_empty() {
@@ -261,6 +262,17 @@ pub(super) fn split_into_atoms(content: &str) -> Vec<Atom> {
         }
     }
 
+    // Readers mask what they take from here, and masking knows a private value
+    // only while it is whole: a text with a heading to cut is masked before.
+    let masked;
+    let cuts = |line: &str| heading_level(line).is_some_and(|(_, text)| bounded_heading(text) != text);
+    let content = if content.lines().any(cuts) {
+        masked = crate::policy::secret_scan::redact(content);
+        masked.as_ref()
+    } else {
+        content
+    };
+
     let mut atoms = Vec::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut path: Option<String> = None; // None until the first heading → "(intro)"
@@ -275,7 +287,7 @@ pub(super) fn split_into_atoms(content: &str) -> Vec<Atom> {
             }
             // Every atom under a heading carries it: of an endless line only the
             // beginning, by the bound Find in record keeps headings by.
-            stack.push((level, crate::storage::record_index::parts::bounded_heading(text)));
+            stack.push((level, bounded_heading(text)));
             path = Some(stack.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" > "));
         } else {
             body.push(line);
@@ -920,6 +932,34 @@ mod tests {
         assert_eq!((atoms[0].heading_path.as_str(), atoms[0].body.as_str()), (shown.as_str(), "under it"));
         assert!(atoms[1..].iter().all(|a| a.heading_path == format!("{shown} > Section")));
         assert_eq!(atoms[1..].iter().map(|a| a.body.matches("- an entry").count()).sum::<usize>(), 400);
+    }
+
+    /// A private value that a heading's bound would cut, and one that begins
+    /// behind the bound and goes on under the heading, reach neither the atoms
+    /// nor what Find in record makes of them.
+    #[test]
+    fn split_into_atoms_shows_nothing_of_a_private_value_at_a_headings_bound() {
+        use crate::policy::secret_scan::redact;
+        use crate::storage::record_index::parts;
+        // Of the shapes the masking knows, made here: they were never any.
+        let value = format!("gh{}_{}", "p", "A1b2C3d4E5f6".repeat(3));
+        let block = |edge: &str| format!("-----{edge} RSA {} KEY-----", "PRIVATE");
+        let across = format!("# {} {value} zebra\n\nunder it\n", "x".repeat(190));
+        let behind = format!("# {} {}\n\nMIIEmadeA1b2\n{}\n\nunder it\n", "x".repeat(210), block("BEGIN"), block("END"));
+        for (md, left) in [(across, "A1b2"), (behind, "MIIEmade")] {
+            let atoms = split_into_atoms(&md);
+            assert!(atoms.iter().any(|a| a.body.contains("under it")));
+            for atom in &atoms {
+                let shown = redact(&format!("{}\n{}", atom.heading_path, atom.body)).into_owned();
+                assert!(!shown.contains(left), "{shown}");
+            }
+            let sections: Vec<(String, String)> = atoms.into_iter().map(|a| (a.heading_path, a.body)).collect();
+            let (found, _) = parts::document(&parts::library(&sections), redact);
+            assert!(!found.contains(left), "{found}");
+        }
+        // Without a heading to cut the text is kept as it stands.
+        let whole = split_into_atoms(&format!("# Keys\n\n{value}\n"));
+        assert_eq!(whole[0].body, value);
     }
 
     #[test]
