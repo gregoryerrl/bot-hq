@@ -770,15 +770,16 @@ async fn a_start_leaves_a_staged_message_the_one_that_was_read() {
     f.end().await;
 }
 
+const REFUSE_STAGE: &str = "CREATE TRIGGER refuse_stage BEFORE UPDATE OF staged_message ON sessions \
+                            BEGIN SELECT RAISE(ABORT, 'write failed'); END";
+
 #[tokio::test]
 async fn a_failed_stage_write_only_refuses_a_change_of_words() {
-    const REFUSE: &str = "CREATE TRIGGER refuse_stage BEFORE UPDATE OF staged_message ON sessions \
-                          BEGIN SELECT RAISE(ABORT, 'write failed'); END";
     let f = driver_fixture(true).await;
     let s = &f.state;
     let picks = |answer: &str| vec![("q".to_string(), answer.to_string())];
     s.stage_user_response("s1", "words", picks("Yes"), None).await.unwrap();
-    sqlx::query(REFUSE).execute(s.storage.pool()).await.unwrap();
+    sqlx::query(REFUSE_STAGE).execute(s.storage.pool()).await.unwrap();
     s.stage_user_response("s1", "words", picks("No"), None).await.unwrap();
     let changed = s.staged_response("s1").await.unwrap();
     assert_eq!(changed.picks, picks("No"));
@@ -786,9 +787,16 @@ async fn a_failed_stage_write_only_refuses_a_change_of_words() {
     assert!(s.unstage_user_response("s1", None).await.is_err());
     assert_eq!(s.staged_response("s1").await, Some(changed));
     assert_eq!(s.storage.staged_message("s1").await.unwrap().as_deref(), Some("words"));
-    sqlx::query("DROP TRIGGER refuse_stage").execute(s.storage.pool()).await.unwrap();
+    f.end().await;
+}
+
+#[tokio::test]
+async fn a_failed_stage_write_allows_taking_back_and_restaging_picks_alone() {
+    let f = driver_fixture(true).await;
+    let s = &f.state;
+    let picks = |answer: &str| vec![("q".to_string(), answer.to_string())];
     s.stage_user_response("s1", "", picks("Yes"), None).await.unwrap();
-    sqlx::query(REFUSE).execute(s.storage.pool()).await.unwrap();
+    sqlx::query(REFUSE_STAGE).execute(s.storage.pool()).await.unwrap();
     s.unstage_user_response("s1", None).await.unwrap();
     assert!(s.staged_response("s1").await.is_none());
     s.stage_user_response("s1", "", picks("No"), Some(None)).await.unwrap();
