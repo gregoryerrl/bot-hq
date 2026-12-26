@@ -3247,10 +3247,13 @@ impl SignalingBridge {
         let mut body = shown_bodies(&mut exact, &bodies);
         // An edit's revision is shown against the live text too (#260). The
         // gate keeps the live text it was queued against: a text that moved
-        // since is refused at approval, whatever this notice shows.
+        // since is refused at approval, whatever this notice shows. A gate
+        // whose first notice could not read it records the one shown here.
+        let mut first_live = None;
         if let Some((section, now)) = self.live_edit_section(session_id, command).await {
             body.push_str("\n\n");
             body.push_str(&section);
+            first_live = now.clone().filter(|_| row.live_body_sha256.is_none());
             if let (Some(then), Some(now)) = (&row.live_body_sha256, &now) {
                 if then != now {
                     body.push_str(
@@ -3293,6 +3296,14 @@ impl SignalingBridge {
         }
         if let Some(old_body) = row.body_row_id {
             if !storage.begin_queued_gate_revision(gate_id, old_body).await.unwrap_or(false) { return; }
+        }
+        // Before the notice: a revision whose live text is not on record is not
+        // shown, because its approval would check nothing.
+        if let Some(sha) = first_live {
+            if let Err(e) = storage.set_tray_live_body_sha(gate_id, &sha).await {
+                tracing::warn!(%gate_id, error = %e, "could not record the live body's hash of a revision");
+                return;
+            }
         }
         if let Err(e) = storage.set_tray_body_sha(gate_id, &now_sha).await {
             tracing::warn!(%gate_id, error = %e, "could not record the revised body's hash");
@@ -9926,6 +9937,46 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             assert_eq!(notice.contains("an approval refuses this edit"), moved, "{notice}");
             assert_eq!(row.live_body_sha256, first.live_body_sha256);
         }
+    }
+
+    /// An edit queued while its live text could not be read records the live
+    /// text its revision is shown against, so the check at approval holds for
+    /// it too: a text that moved after that is not overwritten.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revision_records_the_live_text_the_first_notice_could_not_read() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        bridge.set_gh_program(fake_gh(repo.path()));
+        let live = |json: String| std::fs::write(repo.path().join("live.json"), json).unwrap();
+        let text = |body: &str| serde_json::json!({"body": body, "url": "https://github.com/o/r/pull/5"}).to_string();
+        std::fs::write(repo.path().join("on-publish.sh"), "touch \"$d/published\"\n").unwrap();
+        live("not json".into());
+        let command = format!("./gh pr edit 5 --body-file {path}");
+        let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+        assert!(storage.get_tray_entry(&gate).await.unwrap().unwrap().live_body_sha256.is_none());
+
+        // Revised once the live text can be read: shown, and recorded.
+        live(text("Old first line."));
+        std::fs::write(bridge.resolve_body_path("s1", "", &path).await, "A revised body.").unwrap();
+        let (again, existing) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+        assert!(existing && again == gate);
+        let row = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        let notice = message_by_id(&storage, row.body_row_id.unwrap()).await.content;
+        assert!(notice.contains("-Old first line.") && notice.contains("+A revised body."), "{notice}");
+
+        storage.commit_delivery(eyes, &[(row.body_row_id.unwrap(), None)]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        bridge.settle_after_a_read("s1", eyes).await;
+        assert_eq!(storage.get_tray_entry(&gate).await.unwrap().unwrap().status, "pending");
+        live(text("Someone else's edit."));
+        let ResolveOutcome::DeliveredOutOfBand { body, .. } = bridge.resolve_choice(&gate, "Approve".into()).await.unwrap() else {
+            panic!("expected the result row");
+        };
+        assert!(body.contains("NOT RUN: the live body this edit replaces changed"), "{body}");
+        assert!(!repo.path().join("published").exists(), "the edit did not run");
     }
 
     /// The other half: an approved queued edit whose live body did NOT move
