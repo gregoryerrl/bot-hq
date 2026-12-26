@@ -17,6 +17,8 @@ and in `docs/rebuild-archive/`.
 
 **The refusal over a private file's name says what to do when the name only stands in a text.** An agent that writes a text naming such a file through a shell command is told to write it with its edit tool. What is refused has not changed.
 
+**A private file is refused out of git's history too, when it is named.** An agent that could not run `cat .env` could run `git show HEAD:.env` and read what was committed of it. A git command that names a private file after a revision is refused now; `.env.example` and the like stay readable. What remains: a command that prints a whole commit or a difference (`git show HEAD`, `git log -p`) shows such a file with the rest, and so does a read of the repository on GitHub. A secret that was ever committed counts as read, and is changed at its source.
+
 **A screenshot by an agent shows bot-hq and nothing else.** On macOS the picture is now drawn from bot-hq's own page. Before, it was a piece of the screen, so another app's window or a dialog that stood over bot-hq was in it. The window is no longer brought to the front for it, it works while bot-hq is covered or minimised, and it needs no Screen Recording permission. The title bar and native menus are not in the picture. On Linux with X11 and ImageMagick the picture is of bot-hq's own window; with other programs it is still a piece of the screen.
 
 **A mistyped command no longer opens the app.** `bot-hq` followed by a word it does not know prints its commands and ends with code 2. `--version` and `--help` print and end. None of them touches your data. Every other way of starting bot-hq is as before.

@@ -2357,7 +2357,16 @@ around (limits below). It applies from each participant's next spawn.
   through (`READERS`, the user's picks of 2026-12-16): a private path given to
   `grep`, `egrep`, `fgrep` or `rg` (their pattern excepted), to `dd` as
   `if=`, to `tar`, to `source` or `.`, to `xxd` or `less`, or as the target
-  of `ln -s`, as an argument or through `<`, is refused in any shape. For
+  of `ln -s`, as an argument or through `<`, is refused in any shape. So is a
+  private path that a `git` command names after a revision (`object_path`,
+  feedback #295): `git show HEAD:.env`, `HEAD:a/.env`, the index's `:.env`. The
+  limit that remains: what git holds of a private file is still printed by a
+  command that names no path after a revision (`git show HEAD`, `git log -p`,
+  `git diff`, `git grep`, `git show HEAD -- .env`), by an object's id, by a name
+  that comes from a pipe (`git cat-file --batch`) or a brace expansion, by an
+  alias, and by a git that a program bot-hq does not know as one that runs
+  others starts; and `gh api` reads what GitHub holds of it. A private file that
+  was committed is no secret to a participant that may run git. For
   `rg` the check covers a path given as an operand (after `--` too), the
   file of `-f`/`--file`, and a file read in through `<`; the pattern is
   taken as the first operand unless `-e`/`--regexp` or `-f` gives it, and no

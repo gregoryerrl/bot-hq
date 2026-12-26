@@ -13,12 +13,16 @@
 //! Claude Code's own check, except a measured reading command that check
 //! lets through ([`READERS`]: `grep`, `egrep`, `fgrep`, `rg`, `dd if=`,
 //! `tar`, `source`/`.`, the target of `ln -s`, `xxd`, `less`), refused with a
-//! private path in any shape.
+//! private path in any shape. So is a `git` command that names one after a
+//! revision ([`object_path`]: `git show HEAD:.env`).
 //!
 //! What it is not: a file-access boundary. It reads words, so it misses a name
 //! built at run time, a glob, a folder walk (`grep -r`, `rg -g .env`), an
 //! interpreter that opens a path from its own text, and a reader not on the
-//! list. Only the OS sandbox stops those.
+//! list. Of what git holds it sees the name after `<revision>:` alone: a
+//! committed private file still comes out of `git show HEAD`, `git log -p`, `git
+//! grep` or an object's id. Only the OS sandbox stops a file's own reading, and
+//! nothing here stops the reading of a repository's history.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -733,6 +737,30 @@ fn git_config_key(command: &SimpleCommand) -> Option<&str> {
     }
 }
 
+/// The path in a word of git's form `<revision>:<path>`, when it names a private
+/// file: `HEAD:.env`, `HEAD^{tree}:a/.env`, and the index's `:.env` and
+/// `:0:.env`. Every colon is tried, since a revision can hold one
+/// (`HEAD^{/fix: x}:.env`). Not taken for one: prose, which has a space before
+/// its colon (outside braces) or after it, a URL, and what git reads otherwise when the word
+/// begins with the colon (`:!a`, `:^a`, `:(top)a`, `:/a`).
+fn object_path(word: &str, private: impl Fn(&str) -> Option<String>) -> Option<String> {
+    word.match_indices(':').find_map(|(at, _)| {
+        let (before, path) = (&word[..at], &word[at + 1..]);
+        let mut braces = 0u32;
+        let spaced = before.chars().any(|c| {
+            match c {
+                '{' => braces += 1,
+                '}' => braces = braces.saturating_sub(1),
+                _ => {}
+            }
+            braces == 0 && c.is_whitespace()
+        });
+        let prose = spaced || path.starts_with(char::is_whitespace);
+        let other = path.starts_with("//") || before.is_empty() && path.starts_with(['!', '^', '(', '/']);
+        if prose || other { None } else { private(path) }
+    })
+}
+
 /// The end of the second refusal for a participant that can write files.
 const NAME_IN_WRITTEN_TEXT: &str = " If the private name only stands in text that the command writes into a file, write that file \
                                     with your edit tool instead.";
@@ -741,10 +769,12 @@ const ASK_TAIL: &str ="If the task needs the file's contents, ask the user. (Thi
 
 /// The refusal for a Bash `command`, or `None` when it passes. Refused when a
 /// reading command of [`READERS`] (or `dd if=`, or `ln -s`) is given a
-/// private path, in any shape; or when the command holds a shape Claude
+/// private path, in any shape; when a `git` command names one after a revision
+/// ([`object_path`]), in any shape; or when the command holds a shape Claude
 /// Code's own check may not analyse AND one of its words (the part after an
-/// `=` in one, or a word inside one read as a command: a `bash -c` script, an
-/// interpreter's code) names a private path. `cwd` is the command's working
+/// `=` in one, a word inside one read as a command: a `bash -c` script, an
+/// interpreter's code, or beside a word `git` the path after a revision) names a
+/// private path. `cwd` is the command's working
 /// folder, from the hook's input; `root` the folder the participant was
 /// started in (Claude Code's `CLAUDE_PROJECT_DIR`), a place key files are
 /// private under. `edits`: the participant has an edit tool, so a private name
@@ -762,6 +792,15 @@ pub fn private_path_refusal(command: &str, cwd: Option<&Path>, home: Option<&Pat
             ));
         }
     }
+    let object_in = |w: &str| object_path(w, |path| private_name(path, cwd, home, data_dir, root));
+    for command in reading.commands.iter().filter(|c| c.name == "git") {
+        if let Some(name) = command.args.iter().find_map(|w| object_in(w)) {
+            return Some(format!(
+                "This command names a private file (`{name}`) after a revision, git's form `<revision>:<path>`, so \
+                 bot-hq refuses it however it is written. {ASK_TAIL}"
+            ));
+        }
+    }
     let shape = reading.shape?;
     // Each word, and the words inside it read as a command once more: the
     // script of `bash -c '…'` or `eval "…"`, the code of `python3 -c '…'`.
@@ -775,7 +814,8 @@ pub fn private_path_refusal(command: &str, cwd: Option<&Path>, home: Option<&Pat
         }
     }
     words.extend(reading.words.iter().filter(|w| w.contains(|c: char| c.is_whitespace() || "();\"'|&<>".contains(c))).flat_map(|w| read_command(w).words));
-    let name = words.iter().find_map(|w| name_in(w))?;
+    let runs_git = words.iter().any(|w| w.rsplit('/').next() == Some("git"));
+    let name = words.iter().find_map(|w| name_in(w).or_else(|| runs_git.then(|| object_in(w)).flatten()))?;
     let other_way = if edits { NAME_IN_WRITTEN_TEXT } else { "" };
     Some(format!(
         "This command names a private file (`{name}`) in a form bot-hq cannot check: it holds {shape}, \
@@ -923,6 +963,76 @@ mod tests {
         ] {
             let why = refused(command).unwrap_or_else(|| panic!("passed: {command}"));
             assert!(why.contains(name), "{command}: {why}");
+        }
+    }
+
+    /// Feedback #295: what git holds of a private file is named after a
+    /// revision, where the name was not looked at.
+    #[test]
+    fn a_private_file_named_after_a_revision_is_refused() {
+        for (command, name) in [
+            ("git show HEAD:.env", ".env"),
+            ("git show HEAD:config/.env.production", ".env.production"),
+            ("git show HEAD:./.env | head -3", ".env"),
+            ("git show 'main~2:.env'", ".env"),
+            ("git show \"$rev:.env\"", ".env"),
+            ("git show HEAD^{tree}:.env", ".env"),
+            ("git show 'HEAD^{/fix: a word}:.env'", ".env"),
+            ("git show 'main@{1 week ago}~2:.env'", ".env"),
+            ("git show :.env", ".env"),
+            ("git show :0:.env", ".env"),
+            ("git -C sub --no-pager show HEAD:.env", ".env"),
+            ("git --attr-source HEAD show HEAD:.env", ".env"),
+            ("/usr/bin/git cat-file -p HEAD:deploy/id_rsa", "id_rsa"),
+            ("git show HEAD:certs/server.pem", "server.pem"),
+            ("git diff HEAD~1:.env HEAD:notes.md", ".env"),
+            ("cd sub && git show HEAD:.env > out.txt", ".env"),
+            ("git show HEAD:.env; echo $?", ".env"),
+            ("echo $(git show HEAD:.env)", ".env"),
+        ] {
+            let why = refused(command).unwrap_or_else(|| panic!("passed: {command}"));
+            assert!(why.starts_with(&format!("This command names a private file (`{name}`) after a revision")), "{command}: {why}");
+            assert!(why.contains("ask the user") && why.contains("not a file-access boundary"), "{why}");
+        }
+        // Where another command runs git, the shape is what is told.
+        for command in [
+            "echo `git show HEAD:.env`",
+            "echo \"$(git show HEAD:.env)\"",
+            "bash -c 'git show HEAD:.env'",
+            "env -u X git show HEAD:.env",
+            "for r in a b; do git show $r:.env; done",
+            "echo HEAD:.env | xargs git show",
+        ] {
+            let why = refused(command).unwrap_or_else(|| panic!("passed: {command}"));
+            assert!(why.contains("(`.env`) in a form bot-hq cannot check"), "{command}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_git_command_that_names_no_private_file_after_a_revision_passes() {
+        for command in [
+            "git show HEAD:.env.example",
+            "git show HEAD:config/.env.sample; echo $?",
+            "git show HEAD:src/main.rs",
+            "git show HEAD:.gitignore | grep .env",
+            "git show main:environment.md; echo $?",
+            "git show HEAD:public.pem.md",
+            "git diff a:x.rs b:x.rs",
+            "git push origin HEAD:refs/heads/env",
+            // A pathspec, a search, a URL and prose are no revision and path.
+            "git add . ':!.env'",
+            "git add . ':!config/.env'",
+            "git add . ':(exclude)config/.env'",
+            "git diff -- ':^config/.env'",
+            "git log ':/drop .env'",
+            "git clone https://x.example/.env",
+            "git commit -m 'fix: ignore config/.env'",
+            "git commit -m 'keep these out:config/.env'",
+            "git commit -m 'a {b} c:config/.env'",
+            // No git: a volume, a remote file.
+            "docker run -v data:.env x",
+        ] {
+            assert_eq!(refused(command), None, "{command}");
         }
     }
 
