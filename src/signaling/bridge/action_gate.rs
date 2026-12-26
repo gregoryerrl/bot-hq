@@ -2773,6 +2773,22 @@ fn read_regular_file(path: &std::path::Path, most: u64) -> std::result::Result<V
     Ok(bytes)
 }
 
+/// Why a publish without a text is held.
+const EMPTY_BODY: &str = "outward publish held: the body resolves to EMPTY — a --body-file reading an empty file or \
+                          unpiped stdin produces this. Write the real body to a file first.";
+
+/// Why a publish is held whose body files read like `files`: one of them cannot
+/// be read, is no text, or is empty.
+fn held_by_a_file(files: &[BodyFile]) -> Option<String> {
+    files.iter().find_map(|(path, bytes)| match body_text(bytes) {
+        Ok(text) => text.trim().is_empty().then(|| EMPTY_BODY.to_string()),
+        Err(why) => Some(format!(
+            "outward publish held: cannot read {path} to check review coverage ({why}) — post the body in the \
+             channel or a session doc first."
+        )),
+    })
+}
+
 /// What a refusal calls a command that publishes.
 const OUTWARD_PUBLISH: &str = "outward publish";
 
@@ -3014,18 +3030,10 @@ impl SignalingBridge {
         // One reading: what covers the text, what tells a revision, and what the
         // card pins are the same bytes. It ends at the first file refused below.
         let files = self.read_reviewed_bodies(session_id, command).await;
-        for (p, bytes) in &files {
-            match body_text(bytes) {
-                Ok(s) => bodies.push(s.to_string()),
-                Err(e) => {
-                    return Ok(OutwardReview::Refuse(format!(
-                        "outward publish held: cannot read {p} to check review \
-                         coverage ({e}) — post the body in the channel or a session \
-                         doc first."
-                    )))
-                }
-            }
+        if let Some(why) = held_by_a_file(&files) {
+            return Ok(OutwardReview::Refuse(why));
         }
+        bodies.extend(files.iter().filter_map(|(_, bytes)| body_text(bytes).ok()).map(str::to_string));
         // Defence in depth (review round 2): the extractor is the authority on
         // body forms, so a body-carrying flag it returned NOTHING for means a
         // form it mis-parsed — refuse rather than downgrade to the weaker
@@ -3048,12 +3056,7 @@ impl SignalingBridge {
         // can return Queued. An empty body-file alongside a valid title must
         // never become publishable by reviewing the queue's diagnostic text.
         if bodies.iter().any(|body| body.trim().is_empty()) {
-            return Ok(OutwardReview::Refuse(
-                "outward publish held: the body resolves to EMPTY — a \
-                 --body-file reading an empty file or unpiped stdin \
-                 produces this. Write the real body to a file first."
-                    .into(),
-            ));
+            return Ok(OutwardReview::Refuse(EMPTY_BODY.into()));
         }
         let cursor = storage.cursor_for(reviewer.id).await?;
         // A TARGETED veto holds its content until the finding is answered: a
@@ -3227,11 +3230,11 @@ impl SignalingBridge {
         // The same card text a direct park builds — so a promoted queued card
         // also says why it was gated and whether it was rejected before.
         let prompt = self.gate_card_prompt(session_id, command, card_extra).await;
-        let files = self.read_body_files(session_id, command).await;
-        if let Some((path, why)) = files.iter().find_map(|(path, read)| Some((path, read.as_ref().err()?))).filter(|_| outward_command(command)) {
-            // It went away after the check. Queued, it would show no text and
-            // record no hash, and whatever stands there at approval would run.
-            anyhow::bail!("outward publish held: cannot read {path} ({why}). Nothing was queued; re-issue the command once the file is there.");
+        let files = self.read_reviewed_bodies(session_id, command).await;
+        // They may have changed after the check. Queued, a file without a text
+        // would be reviewed as what the notice says in its place.
+        if let Some(why) = held_by_a_file(&files) {
+            anyhow::bail!("{why} Nothing was queued.");
         }
         let body_sha = body_files_sha(&files).and_then(Result::ok);
         self.refuse_if_withdrawn(session_id, command, subject.what(), body_sha.as_deref()).await?;
@@ -3379,7 +3382,7 @@ impl SignalingBridge {
     /// agent, with the reason on the record), and summon the reviewer.
     /// Nothing happens when the body is unchanged or has no files. `by_name` as
     /// in [`Self::queue_outward_park`]. An error when a finding withdrew the new
-    /// text: the gate keeps the one it has.
+    /// text, or a file holds none: the gate keeps the one it has.
     #[allow(clippy::too_many_arguments)]
     async fn repost_revised_body(
         &self,
@@ -3393,7 +3396,10 @@ impl SignalingBridge {
     ) -> Result<()> {
         let Ok(Some(row)) = storage.get_tray_entry(gate_id).await else { return Ok(()) };
         if row.status != "queued" || row.run_started_at.is_some() { return Ok(()); }
-        let files = self.read_body_files(session_id, command).await;
+        let files = self.read_reviewed_bodies(session_id, command).await;
+        if let Some(why) = held_by_a_file(&files) {
+            anyhow::bail!("{why} Gate {gate_id} keeps the text it has.");
+        }
         let revised = match body_files_sha(&files) {
             Some(Ok(now)) if row.body_sha256.as_deref() != Some(now.as_str()) || row.body_row_id.is_none() => Some(now),
             _ => None,
@@ -11226,6 +11232,49 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             file.set_len(64 * 1024 * 1024 + over).unwrap();
             assert_eq!(bridge.body_files_digest("s1", &command).await.unwrap().is_ok(), read, "{over}");
         }
+    }
+
+    /// Bodies the check refuses, whichever reading finds them.
+    const NO_BODIES: [&[u8]; 3] = [b"", b" \n", &[0xff]];
+
+    /// Nor does one that is empty by then, or no text.
+    #[tokio::test]
+    async fn a_publish_whose_file_holds_no_text_by_then_is_not_queued() {
+        let mut said = Vec::new();
+        for bytes in NO_BODIES {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let (bridge, storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
+            let _ring = ring_for(&bridge).await;
+            let file = repo.path().join("draft.md");
+            bridge.at("reviewed", move || std::fs::write(&file, bytes).unwrap());
+            let refused = bridge.park_gated_command("s1", "hands", &format!("gh issue comment 5 --body-file {path}")).await;
+            said.push((bytes, refused.err().map(|e| e.to_string()), storage.queued_gates_for_session("s1").await.unwrap().len()));
+        }
+        assert!(said.iter().all(|(_, refused, gates)| *gates == 0
+            && refused.as_ref().is_some_and(|r| r.contains("outward publish held: ") && r.contains("Nothing was queued"))), "{said:#?}");
+    }
+
+    /// And a queued gate keeps the text it has.
+    #[tokio::test]
+    async fn a_gate_is_not_revised_to_a_file_that_holds_no_text() {
+        let mut said = Vec::new();
+        for bytes in NO_BODIES.map(Some).into_iter().chain([None]) {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let (bridge, storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
+            let _ring = ring_for(&bridge).await;
+            let cmd = format!("gh issue comment 5 --body-file {path}");
+            let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+            let before = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+            match bytes {
+                Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            let refused = bridge.park_gated_command("s1", "hands", &cmd).await.err().map(|e| e.to_string());
+            let after = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+            said.push((bytes, refused, (after.body_row_id, after.body_sha256) == (before.body_row_id, before.body_sha256)));
+        }
+        assert!(said.iter().all(|(_, refused, kept)| *kept
+            && refused.as_ref().is_some_and(|r| r.contains("outward publish held: ") && r.contains("keeps the text it has"))), "{said:#?}");
     }
 
     /// A notice posted again, after a pass or for a changed roster, shows the
