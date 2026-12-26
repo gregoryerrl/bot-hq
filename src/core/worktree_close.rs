@@ -28,6 +28,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use specta::Type;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -196,6 +197,17 @@ impl WorktreeFate {
 struct Ignored {
     files: Vec<PathBuf>,
     build: Vec<PathBuf>,
+}
+
+impl Ignored {
+    /// What is in this list and was not in `before`, or as the other kind.
+    fn beyond(self, before: &Self) -> Self {
+        let new = |now: Vec<PathBuf>, then: &[PathBuf]| {
+            let then: HashSet<&PathBuf> = then.iter().collect();
+            now.into_iter().filter(|path| !then.contains(path)).collect()
+        };
+        Self { files: new(self.files, &before.files), build: new(self.build, &before.build) }
+    }
 }
 
 fn git_out(worktree: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -467,10 +479,12 @@ fn delete(path: &Path) -> std::io::Result<()> {
 /// Close the worktree: see the module's text. What is there is read here
 /// again, whatever a card or a dialog showed before.
 pub fn close_worktree(base_repo: &Path, worktree: &Path, word: &DeleteWord) -> WorktreeFate {
-    close_within(base_repo, worktree, word, SIZING)
+    close_within(base_repo, worktree, word, SIZING, || ())
 }
 
-fn close_within(base_repo: &Path, worktree: &Path, word: &DeleteWord, sizing: Duration) -> WorktreeFate {
+/// `sized` runs when the sizes are read and nothing is decided yet: a test
+/// stands there what happens in that time.
+fn close_within(base_repo: &Path, worktree: &Path, word: &DeleteWord, sizing: Duration, sized: impl FnOnce()) -> WorktreeFate {
     if !worktree.exists() {
         remove_worktree_if_clean(base_repo, worktree); // prunes git's record of it
         return WorktreeFate::Gone;
@@ -491,6 +505,21 @@ fn close_within(base_repo: &Path, worktree: &Path, word: &DeleteWord, sizing: Du
     if matches!(word, DeleteWord::Shown(shown) if *shown != digest_of(&found, &files)) {
         let there = files.into_iter().chain(build).collect();
         return kept("the files git ignores in it are not those that the dialog showed, so none was deleted".into(), there, vec![]);
+    }
+    // Reading the sizes took its time: is it still that list? What came
+    // meanwhile would go with the worktree, and nobody would be told.
+    sized();
+    let now = match look(worktree) {
+        Ok(now) => now,
+        Err(why) => return kept(why, vec![], vec![]),
+    };
+    let came = now.beyond(&found);
+    if !(came.files.is_empty() && came.build.is_empty()) {
+        let mut there = named_files(worktree, &came, sizing);
+        there.extend(named_build(worktree, &came, sizing));
+        let first: HashSet<String> = there.iter().map(|f| f.name.clone()).collect();
+        there.extend(files.into_iter().chain(build).filter(|f| !first.contains(&f.name)));
+        return kept("files that git ignores came into it while it was read, so none was deleted".into(), there, vec![]);
     }
     let stays = |file: &NamedFile| *word == DeleteWord::None || file.exact.is_err();
     if files.iter().any(stays) {
@@ -902,7 +931,7 @@ mod tests {
                 "unseen" => DeleteWord::Unseen,
                 _ => DeleteWord::None,
             };
-            let fate = close_within(&f.base, &f.wt, &word, Duration::ZERO);
+            let fate = close_within(&f.base, &f.wt, &word, Duration::ZERO, || ());
             let WorktreeFate::Kept { files, deleted, .. } = &fate else { panic!("{word:?}: {fate:?}") };
             assert_eq!((names(files), names(deleted)), (vec!["REPORT.md", "notes/"], BUILD.to_vec()), "{word:?}");
             for there in ["notes/a.md", "notes/late.md", "REPORT.md"] {
@@ -936,6 +965,39 @@ mod tests {
         assert_eq!((names(files), files[0].size.as_str()), (vec!["notes/"], "could not be read, kept"));
         assert!(names(deleted).contains(&"REPORT.md") && names(deleted).contains(&"target/"), "{deleted:?}");
         assert!(f.wt.join("notes/closed/a.md").exists() && !f.wt.join("REPORT.md").exists());
+    }
+
+    /// The sizes take up to seconds. What comes in that time is in no list:
+    /// the worktree stays, nothing goes, and what came is named first.
+    #[test]
+    fn what_comes_while_the_sizes_are_read_keeps_the_worktree() {
+        for (case, path, reason) in [
+            ("another file", "late.log", "came into it while it was read"),
+            ("other build output", "node_modules/a.js", "came into it while it was read"),
+            ("build output that is none any more", "gen/mine.txt", "came into it while it was read"),
+            ("a file git does not ignore", "new.rs", "1 uncommitted change"),
+        ] {
+            for word in ["shown", "unseen", "none"] {
+                let f = Fixture::new();
+                f.put("gen/schemas/desktop.json", "{}");
+                f.put("target/CACHEDIR.TAG", CARGO_TAG);
+                let word = match word {
+                    "shown" => DeleteWord::Shown(preview(&f.wt).unwrap().digest),
+                    "unseen" => DeleteWord::Unseen,
+                    _ => DeleteWord::None,
+                };
+                let fate = close_within(&f.base, &f.wt, &word, SIZING, || f.put(path, "came late"));
+                let WorktreeFate::Kept { reason: said, files, deleted, .. } = &fate else { panic!("{case}, {word:?}: {fate:?}") };
+                assert!(said.contains(reason) && deleted.is_empty(), "{case}, {word:?}: {fate:?}");
+                assert_eq!(std::fs::read_to_string(f.wt.join(path)).unwrap(), "came late");
+                assert!(f.wt.join("target/CACHEDIR.TAG").exists());
+                if path != "new.rs" {
+                    let first = path.split('/').next().unwrap();
+                    assert_eq!(files[0].name.trim_end_matches('/'), first, "{case}, {word:?}: {files:?}");
+                    assert!(names(files).contains(&"target/"), "{case}: {files:?}");
+                }
+            }
+        }
     }
 
     /// A dialog gets every name. A card and a chat row show ten and an answer
