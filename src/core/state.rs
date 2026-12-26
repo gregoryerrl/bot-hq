@@ -228,6 +228,26 @@ struct Stages {
     taken: HashMap<String, StagedResponse>,
 }
 
+impl Stages {
+    async fn persist_edit(&self, storage: &Storage, session: &str, next: Option<&str>) -> Result<()> {
+        let taken = self.taken.get(session).map(|a| a.text.as_str());
+        let pending = next.map(|text| joined_stage_text(taken.unwrap_or_default(), text));
+        if pending.as_ref().is_some_and(|text| text.len() > crate::storage::WIRE_BODY_CLAMP_BYTES) {
+            anyhow::bail!("The previous staged message is being delivered. Together the messages exceed the paste limit. Please try again in a moment.");
+        }
+        if let Err(error) = storage.set_staged_message(session, pending.as_deref().or(taken)).await {
+            // The taken prefix is fixed under this lock. Empty and absent
+            // both restore no words. Picks live only in the editable slot.
+            let before = self.slots.get(session).map_or("", |s| s.text.as_str());
+            if before != next.unwrap_or_default() {
+                return Err(error);
+            }
+            tracing::warn!(?error, session, "could not refresh unchanged staged words");
+        }
+        Ok(())
+    }
+}
+
 fn joined_stage_text(first: &str, second: &str) -> String {
     match (first.is_empty(), second.is_empty()) {
         (true, _) => second.to_owned(),
@@ -3142,13 +3162,8 @@ impl AppState {
         }
         let mut stages = self.staged_responses.lock().await;
         still_as_read(&stages.slots, session_id, read.as_ref())?;
-        let taken = stages.taken.get(session_id);
-        let delivering = taken.is_some();
-        let pending = joined_stage_text(taken.map_or("", |a| a.text.as_str()), text);
-        if pending.len() > crate::storage::WIRE_BODY_CLAMP_BYTES {
-            anyhow::bail!("The previous staged message is being delivered. Together the messages exceed the paste limit. Please try again in a moment.");
-        }
-        self.storage.set_staged_message(session_id, Some(&pending)).await?;
+        let delivering = stages.taken.contains_key(session_id);
+        stages.persist_edit(&self.storage, session_id, Some(text)).await?;
         stages.slots.insert(session_id.to_string(), StagedResponse::new(text.to_string(), picks));
         // The sender flags any successor after its own send. A second
         // delivery request now could overtake the first at an idle boundary.
@@ -3171,9 +3186,8 @@ impl AppState {
     pub async fn unstage_user_response(&self, session_id: &str, read: Option<Option<StagedResponse>>) -> Result<()> {
         let mut stages = self.staged_responses.lock().await;
         still_as_read(&stages.slots, session_id, read.as_ref())?;
-        let taken = stages.taken.get(session_id);
-        let delivering = taken.is_some();
-        self.storage.set_staged_message(session_id, taken.map(|a| a.text.as_str())).await?;
+        let delivering = stages.taken.contains_key(session_id);
+        stages.persist_edit(&self.storage, session_id, None).await?;
         stages.slots.remove(session_id);
         if !delivering {
             if let Ok(mut a) = self.staged_attempts.lock() {

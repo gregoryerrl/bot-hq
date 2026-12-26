@@ -430,6 +430,8 @@ the second leaves the first in storage. Success removes only what was sent.
 Failure restores the first with its original id if it stands alone. Otherwise
 the two become one stage with a new id. The newer pick wins for a card named
 twice. Editing the second stage does not replenish the first one's retry budget.
+If writing the edit fails, a change of words is refused. An edit to the picks
+alone still takes effect and the write failure is logged.
 
 The delivery event carries the session and stage ids. One listener for both
 shells (`StageDeliverySync`) reads the slot in order with changes to it, even
