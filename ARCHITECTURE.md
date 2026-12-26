@@ -1000,7 +1000,8 @@ three new commands in `src/tauri_cmd/day.rs` wrap the storage reads
 `app_control` uses, and a condition watch's journal rows are withheld from them
 —, since slice 4, a Watches pane on the radio (`list_session_watches`, the
 `control_watches_for` read of each controller participant of the session, as
-`app_control watches` returns it; read on open and on resync, no watch event)
+`app_control watches` returns it, an ended condition with the time and the detail
+of the journal row that ended it; read on open and on resync, no watch event)
 and a session page (`/relay/sessions/<id>`: Relay's header — the phase select
 (`advance_session_phase`), rename (`rename_session`), each participant's health
 dot and context meter, the findings banner, the classic meeting and
@@ -1077,7 +1078,11 @@ is one of the user's action items: its pill carries a FOR YOU badge, until its
 writer takes the mark back with `kind: "none"` on `session_doc_edit` or
 `session_doc_write` (refused on a phase document and on one another
 participant wrote last). The user marks an item done, or not done, on Relay's
-Day page; the document stays either way, and writing it with
+Day page and at the radio's stations. Done names the revision that was read
+(`set_action_item_done(id, done, read)`, `read` = the `updated_at` the page
+shows) and is refused when the document was written again since. The revision is
+the time of the last write, so two writes within one millisecond are not told
+apart. The document stays either way, and writing it with
 `kind: "user_action"` again clears the Done. Any other write or edit keeps the
 Done, and its reply says so. It
 archives with the session like any other document, and the close card names it
@@ -3782,7 +3787,8 @@ hit's text is read from the main database, and is left out when it is no longer
 what was indexed. Searched: messages of the kinds `text`, `system_notice` and
 `system_prompt` (tool calls and results are not), session documents but their
 archived versions, cut into parts of at most 6,000 bytes at headings and blank
-lines, tray cards with their options, command, pick and refusal, for as long as
+lines (each part carries the first 200 characters of its heading, since a long
+section gives the same one to many parts), tray cards with their options, command, pick and refusal, for as long as
 the cards are kept (90 days once answered), and the Context Library's files.
 
 **The Library's files** are taken from `cl_atoms`, the Library's own index, not
@@ -3816,7 +3822,9 @@ most 500 rows or 1 MB and is written together with the mark that says how far
 it came; it rests after each batch for as long as the batch took. Then it looks
 every 2 s for something new. Documents and cards are compared at most once in
 100 times the duration of the last comparison, and the Library's files with
-them. Trouble is tried again after 5 s
+them. A card's row has nothing that says it changed, so a comparison reads them
+all, in the order of their numbers and a batch at a time, and takes a card out
+when a batch passes its number and does not find it. Trouble is tried again after 5 s
 up to 10 min; `find_state` says `starting`, `building`, `complete`,
 `low_disk` or `failed`. Putting the first build together writes the index once
 more through its write-ahead log, so it takes about twice the file's size for a
@@ -3830,9 +3838,12 @@ a word being typed also finds what begins with it, text in quotation marks is a
 phrase, a commit id is found by its short and its longer forms. Rows with the
 words as typed come first, then those that hold only another ending of one.
 "Best first" ranks by BM25, bot-hq's own rows at half weight, up to 1,000 of
-the counted total; "newest first" goes on page by page. A new question stops
-the one that runs. `find_page` reads rows back with the matching places in
-UTF-16 units, 50 or about 2 MB at a time; `read_found` reads one whole.
+the counted total; "newest first" goes on page by page. A question takes its
+number before its first wait (`RecordIndex::number`), and a newer one stops it,
+however long it reads which sessions it is about. `find_page` reads rows back
+with the matching places in UTF-16 units, 50 or about 2 MB at a time;
+`read_found` reads one whole, marked with its name in front as its parts are
+searched.
 
 **The page** (`frontend/src/relay/Find.tsx`) is part of Relay alone. It becomes
 a question only through an event the browser marks as made by a hand
@@ -3847,9 +3858,12 @@ on the screen while the user has the dialog open can still be photographed.
 (`read_record_around`), more on a click, masked like a hit, with nothing on it
 that answers, sends, pauses or closes. A decided card opens the same view at
 the time it was decided (`?when=<ms>`), because its row does not name a
-message; an open card opens at its station. A document opens on the live page,
-at the heading its part stands under, or about where the part is; the part
-travels in the navigation and not in the address. A file of the Library is
+message; an open card opens at its station. The moment is compared as a time, not
+as text. A document's name and a file's path are masked in a hit and so name
+nothing: the hit carries the document's number and the file's (`cl_index.id`,
+null when the Library's list does not hold it), and the page looks the name up
+by it, or says that it is gone. A document opens on the live page, at the
+heading its part stands under, or about where the part is; the part travels in the navigation and not in the address. A file of the Library is
 opened on the Library's page (`app/ContextLibrary.tsx`, the classic interface's
 too) by `?project=…&file=…`, which only selects a file of the page's own list; a
 file that is not in it is named in a line, and without the address the page is as
@@ -3908,7 +3922,10 @@ the source of truth; SQLite carries two DERIVED, disposable layers on top:
   freeze at first-index.
 - **Atom index** (`cl_atoms`, FTS5): each file split at headings into
   ~≤200-token *atoms* (oversized sections sub-split at bullet/paragraph
-  boundaries, code fences kept whole — `util::split_into_atoms`).
+  boundaries, code fences kept whole — `util::split_into_atoms`). An atom's
+  path keeps the first 200 characters of each heading: the words behind them are
+  neither searched nor returned. A file's atoms are made again only when it
+  changes, so the ones from before this bound stay until then.
   `cl_retrieve` runs ranked BM25 retrieval over them and returns atom
   BODIES inline under a token budget that counts each heading and staleness
   line too (`response::render_atoms`; convention/decision kinds win ties), replacing the "search → eyeball → Read the whole 38K-token

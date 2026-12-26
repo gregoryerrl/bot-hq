@@ -95,7 +95,17 @@ and in `docs/rebuild-archive/`.
 
 **Relay: a model that thinks no longer calls you.** The critical line named a session as silent after 90 seconds without output, and long thinking looks the same. It names one only after ten minutes now, and says for how long. Before that the session's own row in Agents says "silent for 3m: thinking, or stuck". A silence that began before the window opened has no known length and stands in Agents only. A stopped runtime stands in the critical line at once, as before.
 
-**Relay: Done acts on the text you have read.** A document for you that was written again while you had it open could be taken off the list with its new text unseen. Done waits until you have read it again, and a line says so.
+**Relay: Done acts on the text you have read.** A document for you that was written again while you had it open could be taken off the list with its new text unseen. Done waits until you have read it again, and a line says so. A rewrite that arrives while you press is seen as well: bot-hq takes Done only for the text you read, and refuses it with a line when the document was written again since.
+
+**Relay: Find in record opens what it found.** A document or a file of the Context Library whose name holds a masked value could not be opened from its hit; it opens now. When it is gone since the search, a line at the hit says so. "Show the whole document" marks the same places as the hit did, those matched with the document's name too. An older question that was slow to start no longer takes the place of a newer one. A session opens at the right moment also where a message's time was written in another form. A file that is written again while its hit is read no longer looks like damage to the search.
+
+**The search index keeps up with less work.** It read every card at once each time it looked for changes; it reads them in small batches now. A document or a file with an endless heading no longer makes the index many times its size: a heading is kept up to 200 characters. The same holds for the headings that an agent gets with a section of the Context Library: words behind the first 200 characters of a heading are not searched there, and the section's text is unchanged. A file that is already indexed keeps its headings until it changes.
+
+**Relay: a watch says when and with what it ended.** In the Driver radio's Watches an ended watch said only that it had happened. It gives the time and what was seen.
+
+**Relay: a session opened at a station counts its open cards.** Where the session had also halted, only the halt was named and the card that waits for you was not.
+
+**A code block does not hide the part appended last.** Whether an appended part stands inside a code block was judged by counting fences, so a block that shows another fence as text could hide the part, or cut the block in two. The block's own fence decides now.
 
 **Relay: a finished task that asks you something is counted.** A planner task that is agreed, done or dropped can still have a session that waits for you. The Desk and Agents said "Nothing waits on you" then. It is counted now, stands on the Desk, and in Agents above the folded finished ones.
 
