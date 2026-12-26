@@ -3529,7 +3529,7 @@ mod tests {
             for body in ["first page", "second page"] {
                 let row = storage.post_to_channel(session.clone(), "user", None,
                     MessageKind::Text.as_str(), body, None).await.unwrap();
-                assert!(input.deliver_turn_page(None, &[row], Some(PageEpoch { number: 7, cell: Some(&cell), id: None })).await);
+                assert!(input.deliver_turn_page(None, &[row], Some(PageEpoch { number: 7, cell: Some(&cell), id: None, handing_over: None })).await);
                 if body == "first page" {
                     runtime.input(pages.recv().await.unwrap().page, true);
                     delayed = runtime.idle();
@@ -3630,7 +3630,7 @@ mod tests {
             let (storage, session, input, cell) = (storage.clone(), session.clone(), &input, &cell);
             async move {
                 let row = storage.post_to_channel(session, "user", None, MessageKind::Text.as_str(), body, None).await.unwrap();
-                assert!(input.deliver_turn_page(None, &[row], Some(PageEpoch { number, cell: Some(cell), id: None })).await);
+                assert!(input.deliver_turn_page(None, &[row], Some(PageEpoch { number, cell: Some(cell), id: None, handing_over: None })).await);
             }
         };
 

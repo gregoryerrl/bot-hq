@@ -3564,7 +3564,10 @@ impl SignalingBridge {
                 continue;
             }
             let Some(body_row) = row.body_row_id else { continue };
-            if body_row > cursor {
+            // The record comes before the cursor: a page is recorded as it is
+            // handed over, and the cursor moves once that is on disk.
+            let seen = self.review_reads_of(session_id, |reads| reads.seen(participant_id, body_row));
+            if body_row > cursor && seen == super::review_reads::Seen::Unknown {
                 // Posted and not yet dealt: its turn is still to come.
                 continue;
             }
@@ -3580,7 +3583,7 @@ impl SignalingBridge {
             if findings.iter().any(|f| revises_queued_gate(f, &row)) {
                 continue;
             }
-            let (read_epoch, read_at) = match self.review_reads_of(session_id, |reads| reads.seen(participant_id, body_row)) {
+            let (read_epoch, read_at) = match seen {
                 super::review_reads::Seen::Read { epoch, at } => (epoch, at),
                 super::review_reads::Seen::Open => continue,
                 // An automatic gate whose read is on its row already.
@@ -4263,17 +4266,23 @@ pub(super) fn format_command_output(out: &tool_gate::CommandOutput, known: &[Str
     s
 }
 
-/// What a test does when a park reaches the point it names, once.
+/// What a test does when a park, or a delivery, reaches the point it names, once.
 #[cfg(test)]
 pub(super) type AtPoint = (&'static str, Box<dyn FnOnce() + Send>);
 
 impl SignalingBridge {
-    /// A point of a park at which a test can change what the park read.
+    /// A point at which a test can change what a park read, or hold a delivery.
     #[cfg(not(test))]
-    fn reached(&self, _point: &'static str) {}
+    pub(super) fn reached(&self, _point: &'static str) {}
+
+    /// Do `act` when `point` is reached next.
+    #[cfg(test)]
+    pub(crate) fn at(&self, point: &'static str, act: impl FnOnce() + Send + 'static) {
+        *self.at_point.lock().unwrap() = Some((point, Box::new(act)));
+    }
 
     #[cfg(test)]
-    fn reached(&self, point: &'static str) {
+    pub(super) fn reached(&self, point: &'static str) {
         let act = {
             let mut at = self.at_point.lock().unwrap();
             if at.as_ref().is_some_and(|(of, _)| *of == point) { at.take() } else { None }
@@ -8333,6 +8342,72 @@ mod tests {
 
     async fn body_row_of(storage: &crate::storage::Storage, gate: &str) -> i64 {
         storage.get_tray_entry(gate).await.unwrap().unwrap().body_row_id.expect("the gate has a body row")
+    }
+
+    /// A turn can end before the ring has moved the reviewer's cursor over what it
+    /// received. Its ending counts then too, once, as what it was.
+    #[tokio::test]
+    async fn an_ending_counts_before_the_cursor_has_moved() {
+        use super::super::TurnEnd;
+        for cursor_first in [true, false] {
+            for end in [TurnEnd::Completed, TurnEnd::Passed, TurnEnd::CutOff, TurnEnd::Failed, TurnEnd::AtLimit] {
+                let case = format!("{end:?}, cursor first: {cursor_first}");
+                let data = tempdir().unwrap();
+                let repo = tempdir().unwrap();
+                let (bridge, storage, eyes, _path, _body) = outward_fixture(&data, &repo).await;
+                let mut ring = ring_for(&bridge).await;
+                bridge.action_gate("s1".into(), "hands".into(), "printf one".into(), true).await.unwrap();
+                let gate = storage.queued_gate_for_command("s1", "printf one").await.unwrap().unwrap();
+                let shown = body_row_of(&storage, &gate).await;
+                drain(&mut ring);
+                bridge.note_rows_dealt("s1", eyes, 7, [shown]);
+                if cursor_first {
+                    storage.commit_delivery(eyes, &[(shown, None)]).await.unwrap();
+                }
+                // The late ending of an earlier turn says nothing about this one.
+                bridge.reviewer_turn_ended("s1", eyes, 6, TurnEnd::Completed, false).await;
+                assert_eq!((status_of(&storage, &gate).await.as_str(), body_row_of(&storage, &gate).await), ("queued", shown), "{case}");
+                bridge.reviewer_turn_ended("s1", eyes, 7, end, false).await;
+                let after = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+                let (status, again) = match end {
+                    TurnEnd::Completed => ("pending", false),
+                    TurnEnd::AtLimit => ("queued", false),
+                    _ => ("queued", true),
+                };
+                assert_eq!((after.status.as_str(), after.body_row_id != Some(shown)), (status, again), "{case}");
+                assert_eq!(summons_in(&drain(&mut ring)), if again { vec![eyes] } else { vec![] }, "{case}");
+                // The cursor comes after, and the same ending once more.
+                storage.commit_delivery(eyes, &[(shown, None)]).await.unwrap();
+                bridge.reviewer_turn_ended("s1", eyes, 7, end, false).await;
+                let last = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+                assert_eq!((last.status, last.body_row_id, last.prompt), (after.status, after.body_row_id, after.prompt), "{case}");
+                assert!(bridge.unread_gates("s1").is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// A gate that came after the page was handed over was not shown in that
+    /// turn: the turn's end neither reads it nor counts as a showing.
+    #[tokio::test]
+    async fn an_ending_says_nothing_about_a_gate_that_was_not_dealt() {
+        use super::super::TurnEnd;
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, _path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let other = storage.post_to_channel("s1", "participant", Some("hands"), "text", "a line", None).await.unwrap().message_id();
+        bridge.action_gate("s1".into(), "hands".into(), "printf one".into(), true).await.unwrap();
+        let gate = storage.queued_gate_for_command("s1", "printf one").await.unwrap().unwrap();
+        let shown = body_row_of(&storage, &gate).await;
+        for (epoch, end) in [(1, TurnEnd::Completed), (2, TurnEnd::Passed), (3, TurnEnd::Passed), (4, TurnEnd::CutOff)] {
+            bridge.note_rows_dealt("s1", eyes, epoch, [other]);
+            bridge.reviewer_turn_ended("s1", eyes, epoch, end, false).await;
+            assert_eq!((status_of(&storage, &gate).await.as_str(), body_row_of(&storage, &gate).await), ("queued", shown), "{end:?}");
+        }
+        assert!(bridge.unread_gates("s1").is_empty());
+        deal(&bridge, &storage, eyes, shown, 5).await;
+        bridge.reviewer_turn_ended("s1", eyes, 5, TurnEnd::Completed, false).await;
+        assert_eq!(status_of(&storage, &gate).await, "pending");
     }
 
     /// #157 and #154 where they could publish: a body that reached the reviewer

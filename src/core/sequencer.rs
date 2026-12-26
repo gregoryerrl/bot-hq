@@ -5510,6 +5510,14 @@ async fn deliver_backlog(
             });
         let mut landed: Vec<(i64, Option<&str>)> = Vec::with_capacity(total);
         let mut stop: Option<Stop> = None;
+        // Which turn received which rows: whether they were READ is known when
+        // that turn ends. Recorded as the page is handed over, because its
+        // reader can end the turn before anything below has run.
+        let handing_over = || {
+            if let Some(bridge) = deps.bridge.as_ref() {
+                bridge.note_rows_dealt(&deps.session_id, to.id, epoch, receipts.iter().map(PersistedMessage::message_id));
+            }
+        };
         // ONE write for the whole page, retried until it lands or a command
         // takes precedence — see "one turn, one write" in the module doc.
         loop {
@@ -5601,7 +5609,9 @@ async fn deliver_backlog(
                 },
                 landed_ok = input.deliver_turn_page(
                     preface.as_deref(), &receipts,
-                    Some(crate::agents::spawn::PageEpoch { number: epoch, cell: deps.epochs.get(&to.id).map(Arc::as_ref), id: page_id }),
+                    Some(crate::agents::spawn::PageEpoch {
+                        number: epoch, cell: deps.epochs.get(&to.id).map(Arc::as_ref), id: page_id, handing_over: Some(&handing_over),
+                    }),
                 ) => {
                     if !landed_ok {
                         stop = Some(Stop::Unreachable);
@@ -5624,12 +5634,6 @@ async fn deliver_backlog(
                     // `None` = delivered. Nothing on the turn path
                     // withholds; see the module doc.
                     landed.extend(receipts.iter().map(|m| (m.message_id(), None)));
-                    // Which turn received which rows: whether they were READ
-                    // is known when that turn ends. Before the await below, so
-                    // no ending can come first.
-                    if let Some(bridge) = deps.bridge.as_ref() {
-                        bridge.note_rows_dealt(&deps.session_id, to.id, epoch, landed.iter().map(|(id, _)| *id));
-                    }
                     break;
                 }
             }
@@ -11135,6 +11139,80 @@ mod tests {
         assert_eq!(seats[1].expect_raw(1).await, vec!["[hands] next".to_string()], "no digest: nothing new");
         drop(tx);
         bridge.unregister_session("s1").await;
+        assert!(exited(task).await);
+    }
+
+    /// A reviewer that answers at once can end its turn while the ring is still
+    /// about the delivery. Held right after the page went into the reviewer's
+    /// input, the turn's end finds what the page brought.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_that_ends_during_its_own_delivery_is_not_lost() {
+        use crate::signaling::TurnEnd;
+        for end in [TurnEnd::Completed, TurnEnd::Passed] {
+            let (mut deps, storage, mut seats) = ring(&[("eyes", "active"), ("hands", "active")]).await;
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            bridge.register_session_reviewers("s1".to_string(), vec!["eyes".to_string()]);
+            deps.bridge = Some(Arc::clone(&bridge));
+            let eyes = seats[0].id;
+            storage.insert_queued_gate("s1", "q-1", "hands", "Run gated command?", "printf ok").await.unwrap();
+            let body = storage.post_to_channel("s1", "system", None, "system_notice", "queued body", None).await.unwrap().message_id();
+            storage.set_tray_body_row("q-1", body).await.unwrap();
+            let (go_on, held) = std::sync::mpsc::channel::<()>();
+            // The other tasks of this worker go on: one returns the connection.
+            bridge.at("handed over", move || tokio::task::block_in_place(|| held.recv().unwrap()));
+
+            let (tx, rx) = mpsc::channel(32);
+            let task = tokio::spawn(run_sequencer(deps, rx));
+            send(&tx, user_message()).await;
+            seats[0].expect_raw(1).await;
+            assert!(storage.cursor_for(eyes).await.unwrap() < body, "the delivery is not over");
+            bridge.reviewer_turn_ended("s1", eyes, 1, end, false).await;
+            let row = storage.get_tray_entry("q-1").await.unwrap().unwrap();
+            go_on.send(()).unwrap();
+            drop(tx);
+            assert!(exited(task).await);
+            match end {
+                TurnEnd::Completed => assert_eq!(row.status, "pending", "it was read"),
+                _ => assert!(row.status == "queued" && row.body_row_id > Some(body), "shown again: {row:?}"),
+            }
+            assert!(storage.cursor_for(eyes).await.unwrap() >= body);
+        }
+    }
+
+    /// The turn ends while the second page of its backlog still waits for a
+    /// place: what stands on that page was not read.
+    #[tokio::test]
+    async fn a_turn_reads_only_the_pages_that_reached_it() {
+        let (mut deps, storage, mut seats) = ring_sized(&[("eyes", "active"), ("hands", "active")], 1).await;
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(storage.clone()).await;
+        bridge.register_session_reviewers("s1".to_string(), vec!["eyes".to_string()]);
+        deps.bridge = Some(Arc::clone(&bridge));
+        let eyes = seats[0].id;
+        for i in 0..UNREAD_BATCH_LIMIT {
+            post(&storage, "user", None, &format!("row {i}")).await;
+        }
+        let first_page = storage.latest_message_id("s1").await.unwrap();
+        storage.insert_queued_gate("s1", "q-1", "hands", "Run gated command?", "printf ok").await.unwrap();
+        let body = storage.post_to_channel("s1", "system", None, "system_notice", "queued body", None).await.unwrap().message_id();
+        storage.set_tray_body_row("q-1", body).await.unwrap();
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        send(&tx, user_message()).await;
+        tokio::time::timeout(DEADLINE, async {
+            while storage.cursor_for(eyes).await.unwrap() < first_page {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first page lands");
+        bridge.reviewer_turn_ended("s1", eyes, 1, crate::signaling::TurnEnd::Completed, false).await;
+        let row = storage.get_tray_entry("q-1").await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.body_row_id), ("queued", Some(body)));
+        assert!(bridge.unread_gates("s1").is_empty());
+        seats[0].expect_raw(2).await;
+        drop(tx);
         assert!(exited(task).await);
     }
 

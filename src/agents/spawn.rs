@@ -1097,6 +1097,9 @@ pub(crate) struct PageEpoch<'a> {
     /// (#216): the stdin message's `uuid`, which Claude Code echoes when it
     /// accepts the prompt. `None`: a fresh one, and no page line.
     pub id: Option<uuid::Uuid>,
+    /// Called once, when the page has its place in the input and before anybody
+    /// can take it from there; never for a page that does not go out.
+    pub handing_over: Option<&'a (dyn Fn() + Send + Sync)>,
 }
 
 /// The exact text one turn page puts on a participant's stdin: the page line
@@ -1342,6 +1345,9 @@ impl ParticipantInput {
             });
             if let Some(cell) = epoch.cell {
                 cell.store(epoch.number, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(handing_over) = epoch.handing_over {
+                handing_over();
             }
         }
         *latest = msg.page.clone();
@@ -3101,16 +3107,41 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(2);
         let input = ParticipantInput::new("test", tx);
         let epoch = AtomicU64::new(0);
-        assert!(input.send_page("one".into(), Some(PageEpoch { number: 1, cell: None, id: None })).await);
+        assert!(input.send_page("one".into(), Some(PageEpoch { number: 1, cell: None, id: None, handing_over: None })).await);
         let mut runtime = RuntimeTurns::default();
         runtime.input(rx.recv().await.unwrap().page, true);
         runtime.idle().unwrap().confirm();
         assert!(input.confirmed_idle(1));
-        assert!(input.send_page("two".into(), Some(PageEpoch { number: 2, cell: Some(&epoch), id: None })).await);
+        assert!(input.send_page("two".into(), Some(PageEpoch { number: 2, cell: Some(&epoch), id: None, handing_over: None })).await);
         // Still waiting in the *outer* input queue; the child still reports
         // the previous turn idle. Neither epoch can retire this delivery.
         assert!(!input.confirmed_idle(2));
         assert!(!input.confirmed_idle(1));
+    }
+
+    /// The caller hears of a page before its reader can have it, once, and not at
+    /// all of one that did not go out.
+    #[tokio::test]
+    async fn a_page_is_announced_before_it_can_be_taken_and_only_if_it_goes_out() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (tx, rx) = mpsc::channel(1);
+        let rx = std::sync::Mutex::new(rx);
+        let input = ParticipantInput::new("test", tx);
+        let heard = AtomicUsize::new(0);
+        let handing_over = || {
+            heard.fetch_add(1, Ordering::Relaxed);
+            assert!(rx.lock().unwrap().try_recv().is_err(), "nobody has it yet");
+        };
+        let page = |number| Some(PageEpoch { number, cell: None, id: None, handing_over: Some(&handing_over) });
+        assert!(input.send_page("one".into(), page(1)).await);
+        assert_eq!(heard.load(Ordering::Relaxed), 1);
+        // No place: the wait for one is given up.
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), input.send_page("two".into(), page(2))).await.is_err());
+        assert_eq!(heard.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.lock().unwrap().try_recv().unwrap().message.content, "one");
+        rx.lock().unwrap().close();
+        assert!(!input.send_page("three".into(), page(3)).await);
+        assert_eq!(heard.load(Ordering::Relaxed), 1);
     }
 
     fn cfg() -> SpawnConfig {

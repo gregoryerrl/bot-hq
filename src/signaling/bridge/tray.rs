@@ -1595,6 +1595,7 @@ impl SignalingBridge {
     /// a drain stopped by Pause. Agent halts and pending gates still own the
     /// awaiting flag; reuse the same conditional cleanup as a gate release.
     pub(crate) async fn clear_host_halt_after_delivery(&self, session_id: &str) {
+        self.reached("handed over");
         let tracker = self.session_activity.lock().await.get(session_id).and_then(std::sync::Weak::upgrade);
         if tracker.is_some_and(|activity| activity.holds_wakes()) {
             return;
