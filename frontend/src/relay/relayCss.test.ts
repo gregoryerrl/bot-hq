@@ -118,8 +118,9 @@ describe("relay.css", () => {
     expect(body(".relay .rl-files .rl-soft")).toMatch(/white-space: normal/);
   });
 
-  it("keeps the mark of a card only the user may answer in one piece", () => {
+  it("sets where a marked card is answered on a line of its own, and its mark on a row in one piece", () => {
     const body = (selector: string) => rules.find((r) => r.prelude === selector)?.body ?? "";
+    expect(body(".relay .rl-only span")).toMatch(/display: block/);
     expect(body(".relay .rl-onlymark")).toMatch(/white-space: nowrap/);
   });
 

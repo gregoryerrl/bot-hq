@@ -398,7 +398,7 @@
 /* A card only the user may answer: why, and where. */
 .relay .rl-only { margin: 0; font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
 .relay .rl-only b { font-weight: 500; color: var(--warn); }
-.relay .rl-only span { color: var(--dim); }
+.relay .rl-only span { display: block; color: var(--dim); }
 /* The same on a row that leads to it; a settled one waits on nobody. */
 .relay .rl-onlymark { font-weight: 650; white-space: nowrap; color: var(--warn); }
 .relay .rl-receipt .rl-onlymark { color: inherit; }
