@@ -1729,6 +1729,9 @@ impl SignalingBridge {
                 None => String::new(),
             }
         );
+        if let Some(overdue) = self.overdue_gate(&row) {
+            return Ok(overdue.notice() + &footer);
+        }
         let command = &*super::util::command_excerpt(full_command);
         if let Some(veto) = Self::queued_veto_text(&storage, &row).await {
             return Ok(format!("{veto} — `{command}`. Nothing ran.{footer}"));

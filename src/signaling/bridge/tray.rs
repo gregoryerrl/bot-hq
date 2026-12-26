@@ -110,6 +110,69 @@ fn executable_command(ctx: &super::ApprovalContext) -> Option<String> {
 /// Stated in the OOB row that carries the output.
 const PUSH_RERUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// The runner and the overdue diagnosis must agree on the bound. Only a
+/// push hook's own card gets the longer push replay timeout.
+fn gate_run_plan(command: &str, row: Option<&crate::storage::SessionTrayEntry>) -> (Option<Vec<String>>, std::time::Duration) {
+    let push = crate::policy::push_rerun_refspecs(command)
+        .filter(|_| row.is_none_or(|r| r.prompt.starts_with("Allow `git push`")));
+    let limit = if push.is_some() {
+        PUSH_RERUN_TIMEOUT
+    } else {
+        row.and_then(|r| r.run_timeout_secs)
+            .and_then(|s| u64::try_from(s).ok())
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(crate::policy::tool_gate::DEFAULT_TIMEOUT)
+    };
+    (push, limit)
+}
+
+/// A guard covers preparation, execution and readback. Neither its presence
+/// nor its absence proves anything about a child process or external effects.
+#[derive(serde::Serialize)]
+pub(super) struct OverdueGate {
+    choice_id: String,
+    since: String,
+    elapsed_ms: u64,
+    limit_secs: u64,
+    guard_held: bool,
+}
+
+impl OverdueGate {
+    pub(super) fn notice(&self) -> String {
+        let (from, ownership) = if self.guard_held {
+            ("run guard acquired", "still holds")
+        } else {
+            ("claim recorded", "does not hold")
+        };
+        format!(
+            "OVERDUE gate {} — {} at {}, {} ms elapsed against a {} s bound. \
+             bot-hq {ownership} the run guard. No result is recorded. Process state and outcome are unknown. Do not re-run it.",
+            self.choice_id, from, self.since, self.elapsed_ms, self.limit_secs
+        )
+    }
+}
+
+impl SignalingBridge {
+    pub(super) fn overdue_gate(&self, row: &crate::storage::SessionTrayEntry) -> Option<OverdueGate> {
+        let claimed = row.run_started_at.as_deref()?;
+        let command = row.command_text.as_deref()?;
+        if row.run_refusal.is_some() || row.result_row_id.is_some() || row.ran_ms.is_some() || row.exit_code.is_some() {
+            return None;
+        }
+        let (since, elapsed, limit, guard_held) = match self.gate_run_info(&row.session_id, &row.choice_id) {
+            Some(run) => (run.started_at, run.started.elapsed(), run.limit, true),
+            None => {
+                let age = (chrono::Utc::now() - parse_tray_ts(claimed)?).to_std().ok()?;
+                (claimed.to_owned(), age, gate_run_plan(command, Some(row)).1, false)
+            }
+        };
+        (elapsed > limit).then(|| OverdueGate {
+            choice_id: row.choice_id.clone(), since, elapsed_ms: elapsed.as_millis() as u64,
+            limit_secs: limit.as_secs(), guard_held,
+        })
+    }
+}
+
 /// How often the scheduler looks for a windowed gate whose start has come
 /// (feedback #66a). The motivating windows are six minutes long; a run lands
 /// within this of its start.
@@ -2094,19 +2157,7 @@ impl SignalingBridge {
                 }
             }
         }
-        // Only a push hook's card is run again; the same words in a gate that an
-        // agent asked for run as any other command, whose own hook asks.
-        let push_rerun = crate::policy::push_rerun_refspecs(command)
-            .filter(|_| row.as_ref().is_none_or(|r| r.prompt.starts_with("Allow `git push`")));
-        let limit = if push_rerun.is_some() {
-            PUSH_RERUN_TIMEOUT
-        } else {
-            row.as_ref()
-                .and_then(|r| r.run_timeout_secs)
-                .and_then(|s| u64::try_from(s).ok())
-                .map(std::time::Duration::from_secs)
-                .unwrap_or(crate::policy::tool_gate::DEFAULT_TIMEOUT)
-        };
+        let (push_rerun, limit) = gate_run_plan(command, row.as_ref());
         // **The one claim before any run** (0100, EYES 2577e626): the stamp
         // both paths take atomically, so an approval inside the window and the
         // scheduler's tick can never both run the command, and a run the app

@@ -264,6 +264,64 @@ mod tests {
         assert_eq!(full["participants"].as_array().unwrap().len(), 2);
     }
 
+    #[tokio::test]
+    async fn overdue_gates_are_diagnosed_without_releasing_or_retrying_them() {
+        let r = rig().await;
+        for id in ["owned", "lost", "done", "refused", "scheduled", "automatic"] {
+            r.storage.insert_tray_entry("t", id, "hands", crate::storage::QuestionKind::Approval,
+                "approval", Some(&["Approve".into(), "Reject".into()]), None, Some("private command")).await.unwrap();
+            r.storage.answer_tray_entry(id, "Approve").await.unwrap();
+        }
+        sqlx::query("UPDATE session_tray SET run_started_at = '2000-01-01T00:00:00Z', run_timeout_secs = 30 \
+                     WHERE session_id = 't' AND choice_id <> 'scheduled'").execute(r.storage.pool()).await.unwrap();
+        sqlx::query("UPDATE session_tray SET status = 'auto_running', approval_required = 0 WHERE choice_id = 'automatic'")
+            .execute(r.storage.pool()).await.unwrap();
+        sqlx::query("UPDATE session_tray SET ran_ms = 2, exit_code = 0 WHERE choice_id = 'done'").execute(r.storage.pool()).await.unwrap();
+        r.storage.set_tray_run_interrupted("refused", "interrupted").await.unwrap();
+        let guard = r.bridge.note_gate_running("t", "owned", std::time::Duration::from_secs(30));
+        let key = ("t".to_string(), "owned".to_string());
+        let status = |id: &'static str| r.bridge.gate_status_for(id, Some("t"));
+        assert!(!status("owned").await.unwrap().contains("OVERDUE"), "the live clock wins");
+        r.bridge.running_gates.lock().unwrap().get_mut(&key).unwrap().started -= std::time::Duration::from_secs(31);
+        let before = r.storage.get_tray_entry("lost").await.unwrap().unwrap();
+        for id in ["lost", "owned", "automatic"] {
+            let text = status(id).await.unwrap();
+            assert!(text.contains("OVERDUE") && text.contains("30 s") && text.contains("Do not re-run"), "{text}");
+            assert!(text.contains(if id == "owned" { "still holds" } else { "does not hold" }), "{text}");
+        }
+        for brief in [true, false] {
+            let read = control(&r, json!({"action":"session", "session_id":"t", "brief":brief})).await.unwrap();
+            let runs = read["overdue_gates"].as_array().unwrap();
+            assert_eq!(runs.len(), 3);
+            for id in ["owned", "lost", "automatic"] {
+                let run = runs.iter().find(|g| g["choice_id"] == id).unwrap();
+                assert_eq!(run["guard_held"], id == "owned");
+                assert_eq!(run["limit_secs"], 30);
+            }
+            assert!(!read.to_string().contains("private command"));
+        }
+        assert!(r.bridge.is_gate_running("t", "owned"));
+        drop(guard);
+        assert!(status("owned").await.unwrap().contains("does not hold"));
+        assert_eq!(json!(before), json!(r.storage.get_tray_entry("lost").await.unwrap().unwrap()));
+        assert!(!status("done").await.unwrap().contains("OVERDUE"));
+        assert!(!status("refused").await.unwrap().contains("OVERDUE"));
+        assert!(!r.bridge.gate_status_for("lost", Some("c")).await.unwrap().contains("OVERDUE"));
+        for id in ["ordinary", "hook", "third"] {
+            r.storage.insert_tray_entry("t", id, "hands", crate::storage::QuestionKind::Approval,
+                if id == "hook" { "Allow `git push`?" } else { "approval" },
+                Some(&["Approve".into(), "Reject".into()]), None, Some("git push origin a:b")).await.unwrap();
+            r.storage.answer_tray_entry(id, "Approve").await.unwrap();
+            sqlx::query("UPDATE session_tray SET run_started_at = '2000-01-01T00:00:00Z' WHERE choice_id = ?")
+                .bind(id).execute(r.storage.pool()).await.unwrap();
+        }
+        let read = control(&r, json!({"action":"session", "session_id":"t", "brief":true})).await.unwrap();
+        assert_eq!(read["overdue_more"], 1);
+        assert_eq!(read["overdue_gates"].as_array().unwrap().len(), 5);
+        assert_eq!(read["overdue_gates"][1]["limit_secs"], 600);
+        assert_eq!(read["overdue_gates"][2]["limit_secs"], crate::policy::tool_gate::DEFAULT_TIMEOUT.as_secs());
+    }
+
     /// A halt's whole text is redacted in each read of it, standing and
     /// released.
     #[tokio::test]

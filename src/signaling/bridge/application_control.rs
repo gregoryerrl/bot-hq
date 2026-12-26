@@ -605,6 +605,32 @@ impl SignalingBridge {
         Ok(json!({"status":"created", "session":session, "startup":startup}))
     }
 
+    /// Diagnose only. The startup sweep, not this read, owns reconciliation.
+    async fn with_overdue_gates(&self, storage: &Storage, session: &str, mut read: Value) -> Result<Value> {
+        use futures::TryStreamExt;
+        let mut rows = sqlx::query_as::<_, crate::storage::SessionTrayEntry>(
+            "SELECT * FROM session_tray WHERE session_id = ? AND run_started_at IS NOT NULL \
+             AND result_row_id IS NULL AND run_refusal IS NULL AND exit_code IS NULL AND ran_ms IS NULL ORDER BY id DESC",
+        ).bind(session).fetch(storage.pool());
+        let mut runs = Vec::new();
+        let mut more = 0usize;
+        while let Some(row) = rows.try_next().await? {
+            if let Some(overdue) = self.overdue_gate(&row) {
+                if runs.len() < 5 {
+                    runs.push(overdue);
+                } else {
+                    more += 1;
+                }
+            }
+        }
+        if !runs.is_empty() {
+            read["overdue_gates"] = json!(runs);
+            read["overdue_more"] = json!(more);
+            read["overdue_note"] = json!("No result is recorded. Elapsed time is from the run guard when held, otherwise from the recorded claim. Process state and outcome are unknown. Do not re-run these commands.");
+        }
+        Ok(read)
+    }
+
     async fn control_read(&self, storage: &Storage, request: AppControlRequest, actor: &ControlActor, proof: Option<&McpTokenProof>) -> Result<Value> {
         use AppControlRequest::*;
         let value = match request {
@@ -692,7 +718,8 @@ impl SignalingBridge {
                     (live, None) => live,
                 };
                 if brief {
-                    return self.session_brief(storage, &session, runtime).await;
+                    let read = self.session_brief(storage, &session, runtime).await?;
+                    return self.with_overdue_gates(storage, &session_id, read).await;
                 }
                 let mut participants = json!(crate::tauri_cmd::sessions::participant_views(storage, &session_id).await?);
                 for participant in participants.as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
@@ -703,9 +730,10 @@ impl SignalingBridge {
                 let controls = crate::tauri_cmd::participant_changes::controls_with_runtime(storage, &session_id, core.as_deref()).await?;
                 let halt = storage.session_halt(&session_id).await?;
                 let held_by = halt.as_ref().and_then(|(by, ..)| crate::storage::held_by(by)).map(|(session, slug)| json!({"session": session, "slug": slug}));
-                json!({"session": crate::tauri_cmd::sessions::SessionInfo::from(session), "participants": participants, "runtime":runtime,
+                let read = json!({"session": crate::tauri_cmd::sessions::SessionInfo::from(session), "participants": participants, "runtime":runtime,
                     "halt": halt, "held_by": held_by, "controls": controls,
-                    "accepts_relay": storage.session_accepts_relay(&session_id).await?})
+                    "accepts_relay": storage.session_accepts_relay(&session_id).await?});
+                self.with_overdue_gates(storage, &session_id, read).await?
             }
             History { session_id, query } => {
                 let mask = super::account_mask::AccountMask::read(storage).await?;
