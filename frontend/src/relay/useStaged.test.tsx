@@ -22,6 +22,7 @@ beforeEach(() => {
     const held = slots[sessionId] ?? null;
     if (command === "get_staged_response") return held;
     if (JSON.stringify(read.held) !== JSON.stringify(held)) throw new Error("what is staged has changed");
+    if (command === "stage_user_response" && !text.trim() && picks.length === 0) throw new Error("nothing to stage");
     slots[sessionId] = command === "unstage_user_response" ? null : { text, picks };
     return null;
   });

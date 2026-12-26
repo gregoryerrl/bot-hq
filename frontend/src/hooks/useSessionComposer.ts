@@ -214,7 +214,11 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
       const joins = currentPicks(mine).filter((p) => !held[sessionId]?.includes(p.choice_id) || joining.has(p.choice_id));
       const settled = (id: string) => trayRows.some((r) => r.choice_id === id && r.status !== "pending");
       const picks = picksOver(now.picks, joins, (id) => settled(id) || (undone.has(id) && !(id in mine)));
-      if (picksDiffer(picks, now.picks)) {
+      if (picks.length === 0 && !now.text.trim()) {
+        // The last of the answers was undone. The backend stages no empty
+        // response, and would deliver what it still holds.
+        await invoke("unstage_user_response", { sessionId, read: { held: now } });
+      } else if (picksDiffer(picks, now.picks)) {
         await invoke("stage_user_response", { sessionId, text: now.text, picks, read: { held: now } });
       }
       taken(joins);

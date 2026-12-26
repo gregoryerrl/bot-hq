@@ -124,6 +124,7 @@ describe("useSessionComposer", () => {
         if (cmd === "get_staged_response") return slot;
         if (!change) return null;
         if (read && JSON.stringify(read.held) !== JSON.stringify(slot)) throw new Error("what is staged has changed");
+        if (cmd === "stage_user_response" && !text.trim() && picks.length === 0) throw new Error("nothing to stage");
         slot = cmd === "unstage_user_response" ? null : { text, picks };
         return null;
       });
@@ -185,6 +186,21 @@ describe("useSessionComposer", () => {
       act(() => useTrayStaging.getState().unstage("s-one", "c-1"));
       await settled();
       expect(slot).toEqual({ text: "later", picks: [pick("c-2")] });
+    });
+
+    it("leaves nothing staged when the last answer of a response without a message is undone here", async () => {
+      slot = { text: "", picks: [pick("c-1", "No")] };
+      tray("c-1");
+      const at = await both();
+      await waitFor(() => expect(at.current.page.inputProps.staged).toBe(true));
+      act(() => useTrayStaging.getState().unstage("s-one", "c-1"));
+      await settled();
+      expect(slot).toBeNull();
+      expect(at.current.page.inputProps.staged).toBe(false);
+      expect(mockInvoke).toHaveBeenCalledWith("unstage_user_response", {
+        sessionId: "s-one",
+        read: { held: { text: "", picks: [pick("c-1", "No")] } },
+      });
     });
 
     it("stages a message with the answer that came there first, and replaces no message", async () => {

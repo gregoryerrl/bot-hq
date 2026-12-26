@@ -78,6 +78,7 @@ beforeEach(() => {
       // The backend refuses a change of what is not there as it was read.
       const { read } = args as { read?: { held: unknown } };
       if (refused || (read && JSON.stringify(read.held) !== JSON.stringify(slot))) throw new Error("not staged");
+      if (!text.trim() && picks.length === 0) throw new Error("nothing to stage");
       slot = { text, picks };
     }
     if (command === "unstage_user_response") slot = null;
