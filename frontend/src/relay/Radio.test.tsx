@@ -1779,6 +1779,17 @@ describe("the Driver radio", () => {
       expect(radio().getByRole("region", { name: "Its halt" })).toHaveTextContent(/^Since /);
     });
 
+    it("counts its open card, and beside it only names the halt that is its Driver's", async () => {
+      await openRow();
+      expect(await radio().findByText("Not running · a message starts it")).toBeInTheDocument();
+      pending = [...pending, tray("s-b", "choice", "Which colour?")];
+      halts = [{ session_id: "s-b", declared_by: "hands", reason: "Waits for the colour.", declared_at: "2026-12-21T11:00:00Z", wake_at: null, at_rest: false, driver: { session: "s-drv", slug: "driver", held: false, cannot_be_woken: null } }];
+      act(() => fire("session:pending_choice", { session_id: "s-b" }));
+      act(() => fire("session:awaiting_user", { session_id: "s-b", agent: "hands", reason: "Waits for the colour." }));
+      expect(await radio().findByText("Your move · 1 question · halted; not running")).toBeInTheDocument();
+      expect(radio().getByRole("region", { name: "Its halt" })).toHaveTextContent("Waits for the colour.");
+    });
+
     it("tells the two sessions of an opened item apart without repeating the row's title", async () => {
       cardless = true;
       created = [session("s-2", "review the parser #7", "reading the diff")];

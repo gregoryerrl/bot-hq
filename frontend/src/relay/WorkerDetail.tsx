@@ -5,7 +5,7 @@ import { errorMessage, useTauriQuery } from "../hooks/useInvoke";
 import type { AgentMessage, LastWordsView, OpenSessionHalt } from "../lib/bindings";
 import { haltAuthor, heldBy } from "../lib/heldBy";
 import { authorLabel, useParticipantLabels } from "../lib/participants";
-import { haltWords } from "../lib/standing";
+import { haltWords, openCards } from "../lib/standing";
 import { AGENT_STATE_LABEL, agentRow, runtimeWords, type AgentRow } from "./agentState";
 import { rowToTop } from "./inView";
 import type { Member } from "./model";
@@ -112,7 +112,8 @@ export function WorkerDetail({
   const doing = ({ state, note }: AgentRow) => {
     if (state === "busy") return [AGENT_STATE_LABEL.busy, halted].filter(Boolean).join(" · ");
     if (state === "paused") return capitalized([who.move === "parked" ? who.reason : "paused", halted].filter(Boolean).join(" · "));
-    if (!halted) return [AGENT_STATE_LABEL[state], note].filter(Boolean).join(" · ");
+    // Beside an open card the note counts it and only names the halt.
+    if (!halted || openCards(desk.needs[who.id]) > 0) return [AGENT_STATE_LABEL[state], note].filter(Boolean).join(" · ");
     // Their halt's own words say what the state's name would.
     if (state === "yours" || state === "held" || state === "waking" || state === "idle") return capitalized([halted, runtimeWords(runtime)].filter(Boolean).join(" · "));
     return `${AGENT_STATE_LABEL[state]} · ${halted}`;
