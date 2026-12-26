@@ -163,26 +163,33 @@ impl Storage {
     /// id: `(session, slug)` when it changed, `None` when it already stood so.
     /// An id that names no FOR YOU document (gone, or unmarked meanwhile) is
     /// an error. The document itself is untouched, `updated_at` included.
-    pub async fn set_user_action_done(&self, id: i64, done: bool) -> Result<Option<(String, String)>> {
+    ///
+    /// Done is said of the text the user read: `read` is that text's
+    /// `updated_at`, and Done without it, or of a text that was written again
+    /// since, is an error, never "already so". Taking it back asks for none.
+    /// Two writes within one millisecond have the same time and are not told
+    /// apart.
+    pub async fn set_user_action_done(&self, id: i64, done: bool, read: Option<&str>) -> Result<Option<(String, String)>> {
         let changed: Option<(String, String)> = sqlx::query_as(
-            "UPDATE session_documents SET dismissed_at = CASE WHEN ? THEN ? END \
-             WHERE id = ? AND kind = ? AND (dismissed_at IS NOT NULL) <> ? RETURNING session_id, slug",
+            "UPDATE session_documents SET dismissed_at = CASE WHEN ?1 THEN ?2 END \
+             WHERE id = ?3 AND kind = ?4 AND (dismissed_at IS NOT NULL) <> ?1 AND (NOT ?1 OR updated_at = ?5) RETURNING session_id, slug",
         )
         .bind(done)
         .bind(now_utc())
         .bind(id)
         .bind(DOC_KIND_USER_ACTION)
-        .bind(done)
+        .bind(read)
         .fetch_optional(&self.pool)
         .await
         .with_context(|| format!("marking FOR YOU document {id} done={done}"))?;
         if changed.is_none() {
-            let marked: Option<(i64,)> = sqlx::query_as("SELECT id FROM session_documents WHERE id = ? AND kind = ?")
+            let written: Option<String> = sqlx::query_scalar("SELECT updated_at FROM session_documents WHERE id = ? AND kind = ?")
                 .bind(id)
                 .bind(DOC_KIND_USER_ACTION)
                 .fetch_optional(&self.pool)
                 .await?;
-            anyhow::ensure!(marked.is_some(), "document {id} is no FOR YOU document any more");
+            anyhow::ensure!(written.is_some(), "document {id} is no FOR YOU document any more");
+            anyhow::ensure!(!done || written.as_deref() == read, "it was written again since you read it");
         }
         Ok(changed)
     }

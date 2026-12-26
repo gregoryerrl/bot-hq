@@ -559,13 +559,15 @@ async readActionItem(id: number) : Promise<Result<ActionItemBodyView | null, App
 },
 /**
  * The user marks a FOR YOU document done, or takes that back (feedback
- * #249). The document stays as it is; the change is journaled for
+ * #249). `read` is the `updated_at` of the text the user read: Done without
+ * it, or of a text that was written again since, is refused; taking Done back
+ * needs none. The document stays as it is; the change is journaled for
  * controllers. The window's alone: `app_control` has no action for it and
  * the plugin catalog does not list it.
  */
-async setActionItemDone(id: number, done: boolean) : Promise<Result<null, AppError>> {
+async setActionItemDone(id: number, done: boolean, read: string | null) : Promise<Result<null, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("set_action_item_done", { id, done }) };
+    return { status: "ok", data: await TAURI_INVOKE("set_action_item_done", { id, done, read }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

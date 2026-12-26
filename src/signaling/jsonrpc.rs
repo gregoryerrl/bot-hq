@@ -7108,8 +7108,11 @@ mod tests {
         for slug in ["ask", "open"] {
             change("session_doc_write", json!({"slug": slug, "body": "run this", "kind": "user_action"})).await.unwrap();
         }
-        let id = storage.session_document_by_slug("s1", "ask").await.unwrap().unwrap().id;
-        bridge.set_user_action_done(id, true).await.unwrap();
+        let done = async || {
+            let read = storage.session_document_by_slug("s1", "ask").await.unwrap().unwrap();
+            bridge.set_user_action_done(read.id, true, Some(&read.updated_at)).await.unwrap();
+        };
+        done().await;
         for (name, args) in [
             ("session_doc_edit", json!({"slug": "ask", "old_string": "run this", "new_string": "run that"})),
             ("session_doc_write", json!({"slug": "ask", "body": "and this", "mode": "append"})),
@@ -7124,7 +7127,7 @@ mod tests {
         let again = change("session_doc_write", json!({"slug": "ask", "body": "do it", "kind": "user_action"})).await.unwrap();
         assert!(again.contains("marked as one of") && !again.contains("marked this done"), "{again}");
         assert!(!storage.user_action_is_done("s1", "ask").await.unwrap());
-        bridge.set_user_action_done(id, true).await.unwrap();
+        done().await;
         let off = change("session_doc_edit", json!({"slug": "ask", "old_string": "do it", "new_string": "did", "kind": "none"})).await.unwrap();
         assert!(off.contains("taken off") && !off.contains("marked this done"), "{off}");
     }

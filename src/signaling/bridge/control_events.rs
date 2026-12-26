@@ -972,8 +972,9 @@ mod tests {
         // The marks of a FOR YOU document.
         let (todo, _) = bridge.session_doc_write_as("t", "hands", "todo", "run this", None, false).await.unwrap();
         storage.set_session_document_kind("t", "todo", Some(crate::storage::DOC_KIND_USER_ACTION)).await.unwrap();
-        bridge.set_user_action_done(todo, true).await.unwrap();
-        bridge.set_user_action_done(todo, false).await.unwrap();
+        let read = storage.session_document_by_slug("t", "todo").await.unwrap().unwrap().updated_at;
+        bridge.set_user_action_done(todo, true, Some(&read)).await.unwrap();
+        bridge.set_user_action_done(todo, false, None).await.unwrap();
         bridge.retire_user_action("t", "hands", "todo").await.unwrap();
         while let Ok(event) = sub.try_recv() {
             journal.record(&event).await;

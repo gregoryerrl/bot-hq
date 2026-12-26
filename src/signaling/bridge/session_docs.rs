@@ -726,12 +726,12 @@ impl SignalingBridge {
         Ok((doc.id, marked))
     }
 
-    /// The USER's Done, or Not done, on a FOR YOU document (Relay's Day). The
-    /// window's command is the one caller: no agent tool and no controller
-    /// action reaches it.
-    pub async fn set_user_action_done(&self, id: i64, done: bool) -> Result<()> {
+    /// The USER's Done, or Not done, on a FOR YOU document (Relay's Day);
+    /// `read` is the revision Done is said of. The window's command is the one
+    /// caller: no agent tool and no controller action reaches it.
+    pub async fn set_user_action_done(&self, id: i64, done: bool, read: Option<&str>) -> Result<()> {
         let Some(storage) = self.storage.lock().await.clone() else { anyhow::bail!("storage not configured") };
-        if let Some((session_id, slug)) = storage.set_user_action_done(id, done).await? {
+        if let Some((session_id, slug)) = storage.set_user_action_done(id, done, read).await? {
             self.notify_doc_changed(&session_id, None);
             let change = if done { UserActionChange::Done } else { UserActionChange::NotDone };
             self.tell_user_action(&session_id, &slug, USER_WRITER, change);

@@ -211,7 +211,9 @@ pub async fn read_action_item(
 }
 
 /// The user marks a FOR YOU document done, or takes that back (feedback
-/// #249). The document stays as it is; the change is journaled for
+/// #249). `read` is the `updated_at` of the text the user read: Done without
+/// it, or of a text that was written again since, is refused; taking Done back
+/// needs none. The document stays as it is; the change is journaled for
 /// controllers. The window's alone: `app_control` has no action for it and
 /// the plugin catalog does not list it.
 #[tauri::command]
@@ -220,8 +222,9 @@ pub async fn set_action_item_done(
     bridge: tauri::State<'_, Arc<SignalingBridge>>,
     id: i64,
     done: bool,
+    read: Option<String>,
 ) -> Result<(), AppError> {
-    Ok(bridge.set_user_action_done(id, done).await?)
+    Ok(bridge.set_user_action_done(id, done, read.as_deref()).await?)
 }
 
 /// The user's last recorded words across sessions (`None` when none are on
@@ -325,22 +328,64 @@ mod tests {
                 (page.items.into_iter().map(|i| i.slug).collect::<Vec<_>>(), page.done_count)
             }
         };
-        bridge.set_user_action_done(ids[1], true).await.unwrap();
+        bridge.set_user_action_done(ids[1], true, Some(&before)).await.unwrap();
         assert_eq!(slugs(false).await, (vec!["deploy-command".to_string()], 1));
         assert_eq!(slugs(true).await, (vec!["rule-block".to_string()], 1));
         assert_eq!(told(), [("rule-block".to_string(), "user".to_string(), UserActionChange::Done)]);
-        bridge.set_user_action_done(ids[1], true).await.unwrap();
+        bridge.set_user_action_done(ids[1], true, Some(&before)).await.unwrap();
         assert!(told().is_empty(), "already done: nothing changed, nothing is said");
         let doc = db.session_document_by_slug("s-a", "rule-block").await.unwrap().unwrap();
-        assert_eq!((doc.updated_at, doc.body.as_str()), (before, "x"), "the document itself is untouched");
-        bridge.set_user_action_done(ids[1], false).await.unwrap();
+        assert_eq!((doc.updated_at.as_str(), doc.body.as_str()), (before.as_str(), "x"), "the document itself is untouched");
+        bridge.set_user_action_done(ids[1], false, None).await.unwrap();
         assert_eq!(slugs(false).await.1, 0);
         assert_eq!(told(), [("rule-block".to_string(), "user".to_string(), UserActionChange::NotDone)]);
-        assert!(bridge.set_user_action_done(ids[2], true).await.is_err(), "an ordinary document has no Done");
-        assert!(bridge.set_user_action_done(9_999, true).await.is_err());
-        bridge.set_user_action_done(ids[1], true).await.unwrap();
+        let plain = db.session_document_by_slug("s-a", "plain").await.unwrap().unwrap().updated_at;
+        let why = bridge.set_user_action_done(ids[2], true, Some(&plain)).await.unwrap_err().to_string();
+        assert!(why.contains("no FOR YOU document"), "an ordinary document has no Done: {why}");
+        assert!(bridge.set_user_action_done(9_999, true, Some(&before)).await.is_err());
+        bridge.set_user_action_done(ids[1], true, Some(&before)).await.unwrap();
         db.set_session_document_kind("s-a", "rule-block", Some(DOC_KIND_USER_ACTION)).await.unwrap();
         assert_eq!(slugs(true).await, (vec![], 0));
+    }
+
+    /// Done is said of the text that was read. One written again since is
+    /// refused with those words, also when its Done stands from before; and so
+    /// is a Done that names no text. Taking it back names none.
+    #[tokio::test]
+    async fn done_is_said_of_the_text_that_was_read() {
+        let db = storage().await;
+        let bridge = SignalingBridge::new();
+        bridge.set_storage(db.clone()).await;
+        let mut id = 0;
+        let mut written = Vec::new();
+        for body in ["one", "two", "three"] {
+            // Each at a time of its own: the time is what tells them apart.
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            id = db.upsert_session_document("s-a", "todo", body, None).await.unwrap();
+            db.set_session_document_kind("s-a", "todo", Some(DOC_KIND_USER_ACTION)).await.unwrap();
+            written.push(db.user_action_body(id).await.unwrap().unwrap().0);
+        }
+        let [one, two, three] = [&written[0], &written[1], &written[2]].map(|at| Some(at.as_str()));
+        let refused = async |read: Option<&str>| {
+            let why = bridge.set_user_action_done(id, true, read).await.expect_err("refused").to_string();
+            assert!(why.contains("written again since you read it"), "{why}");
+        };
+        let done = async || db.user_action_is_done("s-a", "todo").await.unwrap();
+        for read in [one, two, None] {
+            refused(read).await;
+            assert!(!done().await);
+        }
+        bridge.set_user_action_done(id, true, three).await.unwrap();
+        assert!(done().await);
+        // Its Done stands while the text changes, and is of the text before.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        db.upsert_session_document("s-a", "todo", "four", None).await.unwrap();
+        assert!(done().await);
+        refused(three).await;
+        let four = db.user_action_body(id).await.unwrap().unwrap().0;
+        bridge.set_user_action_done(id, true, Some(&four)).await.unwrap();
+        bridge.set_user_action_done(id, false, None).await.unwrap();
+        assert!(!done().await);
     }
 
     #[tokio::test]
