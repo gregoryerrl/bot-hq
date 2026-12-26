@@ -889,7 +889,9 @@ fn gh_api_get(c: &Cmd) -> Option<GhApiGet> {
     if c.tool != "gh" || read_program_name(&c.program) != Some("gh") || c.opaque || gets_more_words(c) {
         return None;
     }
-    let args: Vec<&Word> = c.args.iter().filter(|w| !w.op).collect();
+    // Not a redirection's target: gh is not given it.
+    let own = own_words(&c.args);
+    let args: Vec<&Word> = own.iter().collect();
     if args.first().map(|w| w.text.as_str()) != Some("api") {
         return None;
     }
@@ -2842,6 +2844,26 @@ mod tests {
         let found = extract("gh issue comment 5 &>out --body-file notes.md").unwrap();
         assert_eq!(found.files, ["notes.md"]);
         assert!(extract("cat x &> notes.md && gh issue comment 5 --body-file notes.md").is_err());
+    }
+
+    /// The file a redirection names is no word of a `gh api` call, whatever it
+    /// is called.
+    #[test]
+    fn the_name_of_a_redirections_file_makes_no_read_of_a_write() {
+        for op in [">", ">>", "2>", "&>", "<", ">|"] {
+            for command in [
+                format!("gh api repos/o/r -X DELETE {op}--method=GET"),
+                format!("gh api repos/o/r -X DELETE {op} -XGET"),
+                format!("gh api repos/o/r/issues -f title=x {op}--method=GET"),
+                format!("gh api {op}repos/o/r graphql"),
+            ] {
+                assert!(is_outward(&command), "{command}");
+                assert!(!commands_run(&command)[0].is_api_get, "{command}");
+            }
+            for command in [format!("gh api repos/o/r {op}-XDELETE"), format!("gh api {op}out repos/o/r --jq .x")] {
+                assert!(!is_outward(&command), "{command}");
+            }
+        }
     }
 
     /// Feedback #260: every edit that carries a body, whatever stands around
