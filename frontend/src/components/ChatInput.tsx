@@ -14,6 +14,7 @@ import {
   type SessionActivity,
 } from "../stores/activity";
 import { CHAT_PAGE, useChatStore } from "../stores/chat";
+import { useTrayStaging } from "../stores/trayStaging";
 import { uriListToPaths } from "../lib/filePaste";
 import { runningTool } from "../lib/runningTool";
 import {
@@ -654,6 +655,11 @@ export function ChatInput({
   };
 
   const updateValue = (next: string) => {
+    // A fast delivery can make the box editable before its event arrives.
+    // The first edit makes the draft the user's again.
+    if (sessionId && useTrayStaging.getState().stagedBox[sessionId]) {
+      useTrayStaging.getState().tookBack(sessionId);
+    }
     setValue(next);
     setPickerDismissed(false);
     if (!draftKey) return;

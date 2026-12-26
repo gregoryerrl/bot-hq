@@ -86,7 +86,7 @@ export function useStaged(sessionId: string) {
         const empty = !left.text.trim() && left.picks.length === 0;
         if (empty) await change("unstage_user_response", {}, now);
         else await change("stage_user_response", { text: left.text, picks: left.picks }, now);
-        if (choiceId === null) useTrayStaging.getState().tookBack(sessionId);
+        if (choiceId === null || empty) useTrayStaging.getState().tookBack(sessionId);
         const current = empty ? null : (await read.refetch()).data;
         await show(current ?? null, () => {
           if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);

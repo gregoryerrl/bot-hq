@@ -1,10 +1,12 @@
-import { render, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { useQueryClient } from "@tanstack/react-query";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { inTurn } from "./lib/staging";
 import { Providers } from "./Providers";
+import { useSessionComposer } from "./hooks/useSessionComposer";
+import { ChatInput } from "./components/ChatInput";
 import { useActivityStore } from "./stores/activity";
 import { useHealthStore } from "./stores/health";
 import { slotKey } from "./lib/participants";
@@ -224,6 +226,85 @@ describe("Providers — the slot-shaped runtime wire", () => {
     localStorage.removeItem("bothq:draft:s2:files");
     useTrayStaging.getState().clear("s2");
   });
+
+  it.each(["sent", "before reply", "refused", "too late", "took back", "typed since"])(
+    "distinguishes a locally staged box from an editable one with an empty cache (%s)", async (scenario) => {
+      const { useTrayStaging } = await import("./stores/trayStaging");
+      const sessionId = "fast";
+      const key = ["get_staged_response", { sessionId }];
+      const draft = "bothq:draft:fast";
+      const files = draft + ":files";
+      const fire = () => emit("session:stage_delivered", { session_id: sessionId, id: "A" });
+      const held = { id: "A", text: "queued", picks: [] };
+      let slot: typeof held | null = null;
+      let client!: import("@tanstack/react-query").QueryClient;
+      let input!: ReturnType<typeof useSessionComposer>["inputProps"];
+      function Probe() {
+        client = useQueryClient();
+        input = useSessionComposer(sessionId, []).inputProps;
+        return scenario === "typed since" ? <ChatInput {...input} activity="busy" /> : null;
+      }
+      mockInvoke.mockImplementation(async (cmd) => {
+        if (cmd === "get_staged_response") return slot;
+        if (cmd === "stage_user_response") {
+          if (scenario === "refused") throw new Error("refused");
+          if (scenario === "too late" || scenario === "took back") slot = held;
+          if (scenario === "before reply") {
+            fire();
+            // ChatInput drops the draft key as staging completes.
+            localStorage.removeItem(draft);
+          }
+        }
+        if (cmd === "unstage_user_response") {
+          slot = null;
+          if (scenario === "too late") throw new Error("gone");
+        }
+        return [];
+      });
+      const page = render(<Providers><Probe /></Providers>);
+      await waitFor(() => expect(client.getQueryData(key)).toBeNull());
+      const state = useTrayStaging.getState;
+      const tick = () => state().delivered[sessionId] ?? 0;
+      const before = tick();
+      localStorage.setItem(draft, held.text);
+      localStorage.setItem(files, "attached");
+      act(() => state().stage(sessionId, "q", "Yes"));
+      try {
+        await act(async () => {
+          const press = input.onStage(held.text);
+          if (scenario === "refused") await expect(press).rejects.toThrow("refused");
+          else await press;
+        });
+        if (scenario === "too late" || scenario === "took back") {
+          await waitFor(() => expect(input.staged).toBe(true));
+          await act(async () => {
+            const undo = input.onUnstage();
+            if (scenario === "too late") await expect(undo).rejects.toThrow("nothing is staged");
+            else await undo;
+          });
+          localStorage.setItem(draft, "typing again");
+        }
+        expect(client.getQueryData(key)).toBeNull();
+        if (scenario === "typed since") {
+          fireEvent.change(page.getByRole("textbox"), { target: { value: "typing again" } });
+        }
+        await act(async () => {
+          if (scenario !== "before reply") fire();
+          await inTurn(sessionId, async () => {});
+        });
+        const sent = scenario === "sent" || scenario === "before reply";
+        expect(localStorage.getItem(draft)).toBe(sent ? null : scenario === "refused" ? held.text : "typing again");
+        expect(localStorage.getItem(files)).toBe(sent ? null : "attached");
+        expect(state().staged[sessionId]).toEqual(sent ? undefined : { q: "Yes" });
+        expect(tick()).toBe(before + Number(sent));
+        expect(state().stagedBox[sessionId]).toBeFalsy();
+      } finally {
+        localStorage.removeItem(draft);
+        localStorage.removeItem(files);
+        act(() => state().clear(sessionId));
+      }
+    },
+  );
 
   it("clears a delivered session's persisted draft even when no view for it is mounted", async () => {
     localStorage.setItem("bothq:draft:s2", "queued while they work");

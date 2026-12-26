@@ -436,11 +436,14 @@ alone still takes effect and the write failure is logged.
 The delivery event carries the session and stage ids. One listener for both
 shells (`StageDeliverySync`) reads the slot in order with changes to it, even
 when the session page is closed. A newer stage stays in view. A failed read
-clears nothing. If the window already knew the slot was empty when the event
-arrived, the user owns the draft and the read clears nothing. Otherwise an
-empty slot clears the delivered draft, files and picks and advances the composer's
-delivery tick, preserving a draft taken back during the wait and picks held for
-the user's own press. Every failed delivery asks for another read after
+clears nothing. A null cache entry when the event arrives usually means the
+user owns the draft. But the ring can take a response before the first read
+after staging. The session composer marks a successful Stage in the same
+queue as the delivery handler. An edit or take-back, even one too late,
+removes the mark. If the cache was null and no mark stands, the draft stays.
+Otherwise an empty slot clears the delivered draft, files and picks and advances
+the composer's delivery tick, preserving a draft taken back during the wait and
+picks held for the user's own press. Every failed delivery asks for another read after
 restoring the stage, even when it stands alone.
 A restart restores the stored words as one response. **It loses the staged
 picks. A crash after posting but before clearing the stored text can deliver

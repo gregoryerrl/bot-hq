@@ -62,14 +62,21 @@ export function StageDeliverySync() {
     const returned = () => useTrayStaging.getState().returned[sessionId];
     const words = draft(), attachments = files(), before = returned();
     const key = ["get_staged_response", { sessionId }];
-    // A known empty slot means the box is already the user's to edit.
-    // An unmounted page may have no cache entry at all (undefined).
-    const editing = client.getQueryData(key) === null;
+    // The cache can still be empty when the ring took the stage immediately.
+    // Check the press's result in turn, even if its reply came after this event.
+    const empty = client.getQueryData(key) === null;
     void inTurn(sessionId, async () => {
       const slot = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
       await client.cancelQueries({ queryKey: key });
       client.setQueryData(key, slot);
-      if (!delivered || editing || slot || before !== returned() || words !== draft() || attachments !== files()) return;
+      if (!delivered || slot) return;
+      const { stagedBox, markBox } = useTrayStaging.getState();
+      const ours = stagedBox[sessionId];
+      if (ours) markBox(sessionId, false);
+      if ((empty && !ours) || before !== returned() || attachments !== files()) return;
+      // ChatInput itself drops the draft key once the press succeeds.
+      const current = draft();
+      if (words !== current && !(ours && current === null)) return;
       localStorage.removeItem(draftKeyFor(sessionId));
       localStorage.removeItem(draftFilesKeyFor(sessionId));
       useTrayStaging.getState().clear(sessionId, true);

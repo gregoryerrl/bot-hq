@@ -36,6 +36,9 @@ interface TrayStagingStore {
    *  successful Send and after the delivery of a staged response. */
   clear: (sessionId: string, delivered?: boolean) => void;
   delivered: Record<string, number>;
+  /** The session composer staged its box, even if delivery beat the refetch. */
+  stagedBox: Record<string, boolean>;
+  markBox: (sessionId: string, staged: boolean) => void;
   returned: Record<string, number>;
   tookBack: (sessionId: string) => void;
 }
@@ -47,8 +50,13 @@ const without = (held: readonly string[] | undefined, ids: readonly string[]) =>
 
 export const useTrayStaging = create<TrayStagingStore>((set) => ({
   delivered: {},
+  stagedBox: {},
+  markBox: (id, staged) => set((s) => ({ stagedBox: { ...s.stagedBox, [id]: staged } })),
   returned: {},
-  tookBack: (id) => set((s) => ({ returned: { ...s.returned, [id]: (s.returned[id] ?? 0) + 1 } })),
+  tookBack: (id) => set((s) => ({
+    stagedBox: { ...s.stagedBox, [id]: false },
+    returned: { ...s.returned, [id]: (s.returned[id] ?? 0) + 1 },
+  })),
   staged: {},
   held: {},
   stage: (sessionId, choiceId, picked, held = false) =>

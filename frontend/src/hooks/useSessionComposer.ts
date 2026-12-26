@@ -181,6 +181,7 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
         // The last of the answers was undone. The backend stages no empty
         // response, and would deliver what it still holds.
         await invoke("unstage_user_response", { sessionId, read: { held: now } });
+        useTrayStaging.getState().tookBack(sessionId);
       } else if (picksDiffer(picks, now.picks)) {
         await invoke("stage_user_response", { sessionId, text: now.text, picks, read: { held: now } });
       }
@@ -230,6 +231,9 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
             picks: picksOver(now?.picks ?? [], picks),
             read: { held: now },
           });
+          // Delivery waits its turn behind this press. Mark only a successful
+          // write, before the refetch that may already see an empty slot.
+          useTrayStaging.getState().markBox(sessionId, true);
           taken(picks);
         });
       } finally {
@@ -250,6 +254,7 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
             if (now) throw e;
             // The words the box shows have left it, as at a delivery: editable
             // again, they would be sent a second time.
+            useTrayStaging.getState().tookBack(sessionId);
             setDeliveredTick((t) => t + 1);
             throw new Error("nothing is staged any more: it was delivered, or taken back elsewhere");
           }
