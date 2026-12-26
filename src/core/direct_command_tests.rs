@@ -103,7 +103,7 @@ async fn a_direct_push_is_told_whether_it_is_the_whole_line() {
     let f = gate_fixture().await;
     let repo = f._temp.path();
     let git = |args: &[&str]| {
-        let mut git = std::process::Command::new("git");
+        let mut git = crate::process::command("git");
         git.arg("-C").arg(repo).args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args);
         for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
             git.env_remove(name);
