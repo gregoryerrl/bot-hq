@@ -266,10 +266,13 @@ export function noDriver(
   if (left.length === 0) return null;
   const own = workItems(left);
   const yours = stationYours({ sessionId: NO_DRIVER, needs: undefined, cards, docs, items: own });
-  const projects = uncovered(items, list, driverOf);
-  // A project whose sessions a Driver of another directs is not without a
-  // Driver, and its tasks that none directed still are.
-  const tasksOf = new Set(left.flatMap((m) => (m.kind === "task" && !projects.includes(m.project) ? [m.project] : [])));
+  // Its sessions and its tasks are said apart: a Driver of another project can
+  // direct the one or the other, and some of a project's tasks but not all.
+  const projectsOf = (kind: Member["kind"]) => [
+    ...new Set(left.flatMap((m) => (m.kind === kind && typeof m.project === "string" ? [m.project] : []))),
+  ];
+  const projects = projectsOf("session");
+  const tasks = left.filter((m) => m.kind === "task").length;
   return {
     sessionId: NO_DRIVER,
     title: "what no open Driver directs",
@@ -277,29 +280,13 @@ export function noDriver(
     line: withCards(
       yours.cards.length,
       projects.length > 0 ? `No Driver session open for ${projects.join(", ")}` : null,
-      tasksOf.size > 0 ? `No Driver directs the tasks of ${[...tasksOf].join(", ")}` : null,
-      projects.length + tasksOf.size === 0 ? "No open Driver directs these" : null,
+      tasks > 0 ? `${tasks} task${tasks === 1 ? "" : "s"} that no open Driver directs: ${projectsOf("task").join(", ")}` : null,
+      projects.length + tasks === 0 ? "No open Driver directs these" : null,
     ),
     items: own,
     yours,
     counts: countsOf(yours, own),
   };
-}
-
-/** Projects with no Driver session open that have a session on the Desk no open
- *  Driver directs either, or no session at all and such a task. Empty while a
- *  station's project is still being read (it may be one of them). */
-export function uncovered(items: WorkItem[], list: Station[], driverOf: DriverOf): string[] {
-  if (list.some((s) => s.project === undefined)) return [];
-  const covered = new Set(list.map((s) => s.project));
-  const members = items.flatMap((i) => i.members);
-  const alone = (project: string) => {
-    const own = members.filter((m) => m.project === project);
-    const sessions = own.filter((m) => m.kind === "session");
-    return (sessions.length > 0 ? sessions : own).some((m) => !directs(m, driverOf));
-  };
-  const projects = new Set(members.flatMap((m) => (typeof m.project === "string" ? [m.project] : [])));
-  return [...projects].filter((p) => !covered.has(p) && alone(p));
 }
 
 /** One line of a Driver's chat: the user's own recorded words, or a Driver's. */

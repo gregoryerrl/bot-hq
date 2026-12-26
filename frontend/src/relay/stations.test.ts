@@ -4,7 +4,7 @@ import type { ActionItemView, AgentMessage, OpenSessionHalt, UserWordsView } fro
 import { PASS_NOTICE } from "../lib/chatRows";
 import type { Card } from "./cards";
 import type { Member, WorkItem } from "./model";
-import { NO_DRIVER, chatRows, countsOf, docsOf, noDriver, saysSomething, stationItems, stationLine, stations, stationYours, uncovered, waitingAt, withHalt, withReleased, type DriverOf, type Station } from "./stations";
+import { NO_DRIVER, chatRows, countsOf, docsOf, noDriver, saysSomething, stationItems, stationLine, stations, stationYours, waitingAt, withHalt, withReleased, type DriverOf, type Station } from "./stations";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const halt = (wake_at: string | null, reason = "waiting on CI\nmore"): OpenSessionHalt => ({
@@ -202,10 +202,9 @@ describe("counts and coverage", () => {
     expect(list.map((s) => s.items.length)).toEqual([2, 1, 0]);
     // A halt is said, also one that has ended; a refused one is not.
     expect(list.map((s) => [s.line, s.saidAt])).toEqual([["nothing said yet", null], ["driver 1", "t"], ["Ready.", "t"]]);
-    expect(uncovered(items, list.slice(1), {})).toEqual(["a"]);
-    expect(uncovered(items, list, {})).toEqual([]);
+    const says = (its: WorkItem[], under: Station[], driverOf: DriverOf) => noDriver(its, under, driverOf, [], [])?.line;
+    expect(says(items, list.slice(1), {})).toBe("No Driver session open for a");
     // While a station's project is unread it may cover anything: say nothing.
-    expect(uncovered(items, [{ ...list[1], project: undefined }], {})).toEqual([]);
     expect(noDriver(items, [{ ...list[1], project: undefined }], {}, [], [])).toBeNull();
     // What stands under none: never a session an open Driver instructed.
     const left = (under: Station[], driverOf: DriverOf) => noDriver(items, under, driverOf, [], [])?.items.map((i) => i.key);
@@ -217,22 +216,21 @@ describe("counts and coverage", () => {
       counts: { yours: 2, watching: 0, parked: 0 },
     });
     // A project whose every session an open Driver directs is not without one.
-    expect(uncovered(items, list.slice(1), { s1: "db" })).toEqual(["a"]);
-    expect(uncovered(items, list.slice(1), { s1: "db", s2: "dn" })).toEqual([]);
-    // Tasks go by project: they need one only where no session stands.
-    const task = { kind: "task", project: "a", id: 3, number: 3, title: "t", move: "parked", reason: "", held: true } as const;
-    const tasks = { ...item("a", "parked"), members: [task] };
-    expect(uncovered([tasks], list.slice(1), {})).toEqual(["a"]);
-    expect(uncovered([tasks, items[0]], list.slice(1), { s1: "db" })).toEqual([]);
-    // Those tasks still stand under no station, and the entry says whose they are.
-    expect(noDriver([tasks, items[0]], list.slice(1), { s1: "db" }, [], [])).toMatchObject({
-      line: "No Driver directs the tasks of a",
-      counts: { yours: 0, watching: 0, parked: 1 },
+    expect(says(items, list.slice(1), { s1: "db" })).toBe("No Driver session open for a");
+    expect(says(items, list.slice(1), { s1: "db", s2: "dn" })).toBe("No open Driver directs these");
+    // Its tasks are counted: a Driver of another project can direct the others,
+    // and the entry says nothing of all a project's tasks.
+    const task = (id: number, project = "a") => ({ kind: "task", project, id, number: id, title: "t", move: "parked", reason: "", held: true }) as const;
+    const tasks = { ...item("a", "parked"), members: [task(3), task(4), task(5), task(6, "c")] };
+    expect(noDriver([tasks, items[0]], list.slice(1), { s1: "db", "a/3": "db" }, [], [])).toMatchObject({
+      line: "3 tasks that no open Driver directs: a, c",
+      counts: { yours: 0, watching: 0, parked: 3 },
     });
-    expect(noDriver([tasks], list.slice(1), {}, [], [])?.line).toBe("No Driver session open for a");
+    expect(says([{ ...tasks, members: [task(3)] }, items[0]], list.slice(1), {})).toBe(
+      "No Driver session open for a · 1 task that no open Driver directs: a",
+    );
     // Not once a Driver of another project directed them.
-    expect(noDriver([tasks], list.slice(1), { "a/3": "db" }, [], [])).toBeNull();
-    expect(uncovered([tasks], list.slice(1), { "a/3": "db" })).toEqual([]);
+    expect(says([{ ...tasks, members: [task(3)] }], list.slice(1), { "a/3": "db" })).toBeUndefined();
   });
 });
 
