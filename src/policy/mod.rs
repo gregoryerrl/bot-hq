@@ -761,7 +761,9 @@ pub fn push_refspecs(updates: &[PushRef]) -> Option<Vec<String>> {
 /// remote NAME git handed the hook. `None` when the push cannot be rebuilt
 /// faithfully (see [`push_refspecs`]) or the remote name is not a plain token.
 pub fn push_rerun_command(remote: &str, updates: &[PushRef]) -> Option<String> {
+    // One that begins with `-` would be read as an option.
     let remote_ok = !remote.is_empty()
+        && !remote.starts_with('-')
         && remote
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '@'));
@@ -786,12 +788,42 @@ pub fn push_rerun_refspecs(command: &str) -> Option<Vec<String>> {
     Some(refspecs)
 }
 
+/// The options with which a push may be run again: none of them keeps it from
+/// sending anything, and none takes a value that the second run would lose.
+const RERUN_OPTIONS: &[&str] = &[
+    "-u",
+    "--set-upstream",
+    "-f",
+    "--force",
+    "--force-with-lease",
+    "--force-if-includes",
+    "-v",
+    "--verbose",
+    "-q",
+    "--quiet",
+    "--progress",
+    "--no-progress",
+    "--porcelain",
+    "--thin",
+    "--tags",
+    "--follow-tags",
+    "--all",
+    "--branches",
+    "-4",
+    "--ipv4",
+    "-6",
+    "--ipv6",
+];
+
 /// Whether `command` is one `git push` and nothing else, a leading
 /// `cd <folder> &&` and a trailing `2>&1` aside (feedback #166). Only then may
 /// a late approve re-run the push: of `git push … && gh pr create …` it would
 /// run the first half and leave the rest undone. Read narrowly: a line with
-/// any other shell syntax, a wrapper before `git`, or a push that sends nothing
-/// (`--dry-run`) is `false`, which only means that nothing is re-run.
+/// any other shell syntax, a wrapper before `git`, or an option that is not in
+/// [`RERUN_OPTIONS`] as it is written there is `false`, which only means that
+/// nothing is re-run. git takes an option by any beginning that is its own,
+/// and several letters in one word, so a push that sends nothing cannot be
+/// told by the words for it.
 pub fn push_is_whole_line(command: &str) -> bool {
     let line = command.trim();
     let line = line.strip_suffix("2>&1").map_or(line, str::trim_end);
@@ -803,16 +835,31 @@ pub fn push_is_whole_line(command: &str) -> bool {
     if !plain(folder) || !plain(push) {
         return false;
     }
-    let mut words = push.split_whitespace();
-    if words.next() != Some("git") {
+    let runs = crate::signaling::commands_run(push);
+    let Some(run) = runs.first().filter(|run| run.program == "git" && run.prefix.is_empty() && run.behind.is_empty()) else {
+        return false;
+    };
+    let words = match run.words.as_slice() {
+        [option, _, rest @ ..] if option.text == "-C" => rest,
+        words => words,
+    };
+    let Some((verb, words)) = words.split_first() else { return false };
+    if verb.text != "push" || !verb.is_literal() {
         return false;
     }
-    let mut next = words.next();
-    if next == Some("-C") {
-        words.next();
-        next = words.next();
-    }
-    next == Some("push") && !words.any(|w| matches!(w, "--dry-run" | "-n"))
+    let mut only_operands = false;
+    words.iter().all(|word| {
+        // A pattern can become an option.
+        if word.dynamic || (!word.is_literal() && word.text.contains(['*', '?', '[', '{'])) {
+            return false;
+        }
+        let text = word.text.as_str();
+        if only_operands || !text.starts_with('-') {
+            return true;
+        }
+        only_operands = text == "--";
+        only_operands || text.starts_with("--force-with-lease=") || RERUN_OPTIONS.contains(&text)
+    })
 }
 
 fn load_one(path: &Path) -> Result<Option<Policy>> {
@@ -1513,6 +1560,66 @@ mod tests {
         ] {
             assert!(!push_is_whole_line(command), "{command}");
         }
+    }
+
+    /// A push that sends nothing, however it says so, is never run again: the
+    /// second run would be a real one.
+    #[test]
+    fn a_push_is_run_again_only_with_options_that_are_known() {
+        for command in [
+            "git push --dry-run origin x",
+            "git push origin x --dry-run",
+            "git push --dry-ru origin x",
+            "git push --dry origin x",
+            "git push --dr origin x",
+            "git push --d origin x",
+            "git push -n origin x",
+            "git push -nu origin x",
+            "git push -un origin x",
+            "git push -vqn origin x",
+            "git push origin x -fn",
+            "git push '--dry-run' origin x",
+            "git push \"-n\" origin x",
+            "git push --dry''-run origin x",
+            "git push -''n origin x",
+            "git push {--dry-run,origin} x",
+            "git push -[n] origin x",
+            "git push --no-dry-run --dry-run origin x",
+            "git -C /srv/app push --dry origin x",
+            "cd /srv/app && git push -un",
+            // What the second run would lose or cannot know.
+            "git push -o ci.skip origin x",
+            "git push --push-option=ci.skip origin x",
+            "git push --atomic origin x y",
+            "git push --receive-pack=other origin x",
+            "git push --repo=other",
+            "git push --no-verify origin x",
+            "git push --some-later-option origin x",
+            "git push origin x*",
+            "git -c push.default=current push",
+            "git --git-dir=/srv/app/.git push",
+        ] {
+            assert!(!push_is_whole_line(command), "{command}");
+        }
+        for command in [
+            "git push -u origin feature/dry-run",
+            "git push -- origin x",
+            "git push --force-with-lease=x:1111aaaa origin x",
+            "git push --force-with-lease origin +x",
+            "git push -q --follow-tags origin 'refs/tags/*'",
+            "git push origin HEAD~1:refs/heads/x HEAD^:refs/heads/y",
+            "git push origin n",
+        ] {
+            assert!(push_is_whole_line(command), "{command}");
+        }
+        // A remote's name that git would read as an option.
+        let refs = [PushRef {
+            local_ref: "refs/heads/x".into(),
+            local_oid: "1111aaaa".into(),
+            remote_ref: "refs/heads/x".into(),
+            remote_oid: "0000".into(),
+        }];
+        assert_eq!(push_rerun_command("-n", &refs), None);
     }
 
     #[test]
