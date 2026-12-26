@@ -1993,7 +1993,11 @@ impl SignalingBridge {
     /// Record the pinned scripts of a freshly parked or queued gate (0096).
     pub(super) async fn record_script_pins(&self, session_id: &str, gate_id: &str, command: &str) {
         let (mut pinned, _) = self.script_pins(session_id, command).await;
-        pinned.extend(self.push_places(session_id, command).await);
+        // Without them a held push does not run (`moved_push_place`).
+        match self.push_places(session_id, command).await {
+            Ok(places) => pinned.extend(places),
+            Err(why) => tracing::warn!(%gate_id, %why, "the card's push is in no repository that could be marked"),
+        }
         if pinned.is_empty() {
             return;
         }
@@ -2008,23 +2012,25 @@ impl SignalingBridge {
 
     /// The repositories whose pushes `command` is parked for, as pins: by folder,
     /// [`REPOSITORY_PIN`] and the repository's mark. A push that is run again
-    /// names its folder; any other is one that `push_check` holds.
-    async fn push_places(&self, session_id: &str, command: &str) -> Vec<(String, String)> {
+    /// names its folder; any other is one that `push_check` holds. Empty when
+    /// the command holds no such push; `Err` when it does and one of its
+    /// repositories cannot be told.
+    async fn push_places(&self, session_id: &str, command: &str) -> Result<Vec<(String, String)>, String> {
         if !push_check::may_push(command) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let marked = match crate::policy::push_rerun_place(command).filter(|_| crate::policy::push_rerun_refspecs(command).is_some()) {
             Some((folder, remote)) => {
                 let (folder, remote) = (folder.to_string(), remote.to_string());
                 tokio::task::spawn_blocking(move || {
                     let mark = push_check::repository_mark(std::path::Path::new(&folder), Some(&remote));
-                    mark.map(|mark| (folder, mark)).into_iter().collect()
+                    mark.map(|mark| vec![(folder.clone(), mark)]).ok_or_else(|| format!("git finds no repository in {folder}"))
                 })
                 .await
             }
             None => {
                 let (Some(data_dir), Some(repo)) = (self.data_dir.clone(), self.session_working_repo(session_id).await) else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 };
                 let policy = self.resolve_policy_for(session_id).await.ok();
                 let command = command.to_string();
@@ -2035,22 +2041,34 @@ impl SignalingBridge {
                 .await
             }
         };
-        let marked: Vec<(String, String)> = marked.unwrap_or_default();
-        marked.into_iter().map(|(folder, mark)| (folder, format!("{REPOSITORY_PIN}{mark}"))).collect()
+        let marked = marked.map_err(|error| error.to_string())??;
+        Ok(marked.into_iter().map(|(folder, mark)| (folder, format!("{REPOSITORY_PIN}{mark}"))).collect())
     }
 
     /// Why an approved push does not run: a repository it was parked for is not
-    /// the one that is there now. `rerun` is a push that bot-hq would run
-    /// again; without its repository on the card it does not run.
-    pub(super) async fn moved_push_place(&self, command: &str, pinned_json: Option<&str>, rerun: bool) -> Option<(String, String)> {
+    /// the one that is there now, or the card does not name each one that it
+    /// would push from. `rerun` is a push that bot-hq would run again.
+    pub(super) async fn moved_push_place(
+        &self,
+        session_id: &str,
+        command: &str,
+        pinned_json: Option<&str>,
+        rerun: bool,
+    ) -> Option<(String, String)> {
         let pins: std::collections::BTreeMap<String, String> = all_pins(pinned_json);
         let places: Vec<(String, String)> = pins
             .into_iter()
             .filter_map(|(folder, pin)| Some((folder, pin.strip_prefix(REPOSITORY_PIN)?.to_string())))
             .collect();
-        if rerun && places.is_empty() {
+        let now = self.push_places(session_id, command).await;
+        let unnamed = match &now {
+            Ok(now) => (rerun && places.is_empty()) || now.iter().any(|(folder, _)| !places.iter().any(|(named, _)| named == folder)),
+            // With a card that names them, what moved is told below.
+            Err(_) => places.is_empty(),
+        };
+        if unnamed {
             return Some((
-                "NOT RUN: the card does not say in which repository this push was made, so bot-hq cannot run it again. \
+                "NOT RUN: the card does not say in which repository this push was made, so bot-hq cannot run it. \
                  Nothing was pushed. Run the push again; it is asked for again."
                     .to_string(),
                 "the card names no repository for this push".to_string(),
@@ -2060,11 +2078,12 @@ impl SignalingBridge {
         let moved = tokio::task::spawn_blocking(move || {
             places.into_iter().find(|(folder, then)| {
                 let now = push_check::repository_mark(std::path::Path::new(folder), remote.as_deref());
-                now.as_deref().unwrap_or("none") != then
+                now.as_ref() != Some(then)
             })
         })
         .await
         .unwrap_or_else(|_| Some(("its folder".to_string(), String::new())));
+        let moved = moved.or_else(|| now.is_err().then(|| ("its folder".to_string(), String::new())));
         moved.map(|(folder, _)| {
             (
                 format!(
@@ -2231,6 +2250,7 @@ impl SignalingBridge {
 
     /// What becomes of `command` for a push in it whose own hook would not
     /// ask (`policy::push_check`), run where a gated command runs.
+    /// One whose repository cannot be marked on a card is refused.
     async fn push_verdict(&self, session_id: &str, command: &str) -> Option<PushVerdict> {
         if !push_check::may_push(command) {
             return None;
@@ -2241,7 +2261,9 @@ impl SignalingBridge {
         let command = command.to_string();
         let judged = tokio::task::spawn_blocking(move || {
             let session = || Some(repo.clone());
-            push_check::check(&command, &PushPlace { data_dir: &data_dir, policy: policy.as_ref(), shell: &repo, session: &session })
+            let place = PushPlace { data_dir: &data_dir, policy: policy.as_ref(), shell: &repo, session: &session };
+            let verdict = push_check::check(&command, &place)?;
+            Some(push_check::held_places(&command, &place).map_or_else(PushVerdict::Refuse, |_| verdict))
         });
         judged.await.unwrap_or_else(|error| {
             tracing::error!(%error, session_id, "the push check broke off");
@@ -4187,6 +4209,31 @@ mod tests {
         let refusal = storage.get_tray_entry(&gate).await.unwrap().unwrap().run_refusal;
         assert_eq!(refusal.as_deref(), Some("the repository of this push changed after it was parked"));
         assert_eq!(git("remote", &["for-each-ref", "--format=%(refname:short)"]).trim(), "x");
+
+        // Approved without its repository on the card, or with one that names
+        // no repository that git found: nothing runs either.
+        for pins in ["{}", "not json", "{\"/elsewhere\":\"repository:0\"}"] {
+            bridge.action_gate("s1".into(), "hands".into(), command.into(), false).await.unwrap();
+            let gate = storage.pending_gate_ids("s1").await.unwrap().pop().unwrap();
+            storage.set_tray_pinned_scripts(&gate, pins).await.unwrap();
+            bridge.resolve_choice(&gate, "Approve".into()).await.unwrap();
+            let refusal = storage.get_tray_entry(&gate).await.unwrap().unwrap().run_refusal;
+            assert_eq!(refusal.as_deref(), Some("the card names no repository for this push"), "{pins}");
+        }
+        assert_eq!(git("remote", &["for-each-ref", "--format=%(refname:short)"]).trim(), "x");
+        // Where git finds none there is no card.
+        let gone = "git -C gone push origin HEAD:refs/heads/z";
+        let refusal = bridge.action_gate("s1".into(), "hands".into(), gone.into(), true).await.unwrap_err().to_string();
+        assert!(refusal.starts_with("NOT RUN: git finds no repository in "), "{refusal}");
+        // One that has gone since, on a card that says so, is not equal to it.
+        let place = repo.path().canonicalize().unwrap().join("inner").display().to_string();
+        std::fs::rename(repo.path().join("inner"), repo.path().join("away-too")).unwrap();
+        let pins = serde_json::json!({ place: "repository:none" }).to_string();
+        for command in [command, "true && cd inner && git push"] {
+            assert!(bridge.moved_push_place("s1", command, Some(&pins), false).await.is_some(), "{command}");
+            assert!(bridge.moved_push_place("s1", command, None, false).await.is_some(), "{command}");
+        }
+        assert!(bridge.moved_push_place("s1", "echo a push", None, false).await.is_none());
     }
 
     /// Publishing under `auto_allow` does not carry such a push past the card.

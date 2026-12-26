@@ -2233,24 +2233,10 @@ impl SignalingBridge {
         // pre-push hook redeems (instead of parking a second gate), a bound
         // sized for a network push rather than a local command (EYES F11), and
         // one line saying so — the agent reads the OOB row.
-        // The folder a push was written for stays with its card, and it runs
-        // only while the same repository lies there.
-        let pins = row.as_ref().and_then(|r| r.pinned_scripts.as_deref());
-        if let Some((refusal, short)) = self.moved_push_place(command, pins, push_rerun.is_some()).await {
-            self.refuse_approved_run(
-                session_id,
-                choice_id,
-                command,
-                row.as_ref(),
-                body,
-                &refusal,
-                &short,
-                "approved but NOT RUN: the push's repository changed or is not known",
-            )
-            .await;
-            return GateRunOutcome::Refused;
-        }
         if let Some(refspecs) = push_rerun {
+            if self.refuse_moved_push(session_id, choice_id, command, row.as_ref(), body, true).await {
+                return GateRunOutcome::Refused;
+            }
             let nonce = self.mint_push_nonce(session_id, choice_id, refspecs);
             body.push_str(
                 "Late approval: the hook that asked had already gone (the agent's \
@@ -2442,6 +2428,10 @@ impl SignalingBridge {
                 }
             }
         }
+        // The last step before the run: nothing slow stands between the two.
+        if self.refuse_moved_push(session_id, choice_id, command, row.as_ref(), body, false).await {
+            return GateRunOutcome::Refused;
+        }
         body.push_str("Output:\n");
         let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         // `limit` is the bound the running mark announced: the agent's
@@ -2482,6 +2472,24 @@ impl SignalingBridge {
                 ran(None)
             }
         })
+    }
+
+    /// The folder a push was written for stays with its card, and it runs only
+    /// while the same repository lies there. True: refused, and told.
+    async fn refuse_moved_push(
+        &self,
+        session_id: &str,
+        choice_id: &str,
+        command: &str,
+        row: Option<&crate::storage::SessionTrayEntry>,
+        body: &mut String,
+        rerun: bool,
+    ) -> bool {
+        let pins = row.and_then(|r| r.pinned_scripts.as_deref());
+        let Some((refusal, short)) = self.moved_push_place(session_id, command, pins, rerun).await else { return false };
+        let told = "approved but NOT RUN: the push's repository changed or is not known";
+        self.refuse_approved_run(session_id, choice_id, command, row, body, &refusal, &short, told).await;
+        true
     }
 
     /// Execute only a previously reviewed policy-authorized row. This never

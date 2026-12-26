@@ -68,19 +68,27 @@ pub fn check(command: &str, place: &PushPlace) -> Option<PushVerdict> {
 }
 
 /// The repositories of the pushes for which `command` is held, by folder, each
-/// with its [`repository_mark`].
-pub fn held_places(command: &str, place: &PushPlace) -> Vec<(String, String)> {
+/// with its [`repository_mark`]; empty when it is not held. `Err` is why no
+/// approval could stand for it: the line is refused, or git finds no repository
+/// in one of the folders.
+pub fn held_places(command: &str, place: &PushPlace) -> Result<Vec<(String, String)>, String> {
     let mut folders = Vec::new();
     match judge(command, place, &mut folders) {
-        Some(PushVerdict::Hold(_)) => marks_of(&folders),
-        _ => Vec::new(),
+        None => return Ok(Vec::new()),
+        Some(PushVerdict::Refuse(why)) => return Err(why),
+        Some(PushVerdict::Hold(_)) => {}
     }
-}
-
-fn marks_of(folders: &[PathBuf]) -> Vec<(String, String)> {
     folders
         .iter()
-        .map(|folder| (folder.display().to_string(), repository_mark(folder, None).unwrap_or_else(|| "none".to_string())))
+        .map(|folder| match repository_mark(folder, None) {
+            Some(mark) => Ok((folder.display().to_string(), mark)),
+            None => Err(format!(
+                "NOT RUN: git finds no repository in {}, where this push may run, so an approval could not say what it \
+                 stands for. Nothing was parked. Make the repository first, in a line of its own, and write the push as \
+                 `cd <folder> && git push …`.",
+                folder.display()
+            )),
+        })
         .collect()
 }
 
@@ -95,15 +103,15 @@ pub fn repository_mark(folder: &Path, remote: Option<&str>) -> Option<String> {
     let pushes_to = match remote {
         // A push can name a place in the remote's stead.
         Some(remote) => git_says(folder, &["remote", "get-url", "--push", "--all", remote]).unwrap_or_else(|| remote.to_string()),
-        None => git_says(folder, &["remote", "-v"]).unwrap_or_default(),
+        None => git_says(folder, &["remote", "-v"])?,
     };
     #[cfg(unix)]
     let itself = {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(&git_dir).ok().map(|m| (m.dev(), m.ino()))
+        std::fs::metadata(&git_dir).ok().map(|m| (m.dev(), m.ino()))?
     };
     #[cfg(not(unix))]
-    let itself = std::fs::metadata(&git_dir).and_then(|m| m.created()).ok();
+    let itself = std::fs::metadata(&git_dir).and_then(|m| m.created()).ok()?;
     Some(format!("{:x}", Sha256::digest(format!("{git_dir}\0{itself:?}\0{top}\0{pushes_to}"))))
 }
 
@@ -1220,6 +1228,27 @@ mod tests {
         assert_ne!(mark(&at.own), mark(&at.own.join("inner")));
         assert_eq!(mark(&at.own), mark(&at.own));
         assert_eq!(mark(&at.data), None);
+    }
+
+    /// A card stands for repositories that git found, each of them, or for none.
+    #[test]
+    fn a_held_push_without_a_repository_has_no_mark() {
+        let at = place();
+        let session = || Some(at.own.clone());
+        let asks = asks();
+        let marked = |command: &str| {
+            held_places(command, &PushPlace { data_dir: &at.data, policy: Some(&asks), shell: &at.own, session: &session })
+        };
+        let inner = at.own.join("inner");
+        let mark = repository_mark(&inner, None).unwrap();
+        assert_eq!(marked("git -C inner push"), Ok(vec![(inner.display().to_string(), mark)]));
+        assert_eq!(marked("git push"), Ok(Vec::new()));
+        for command in ["git -C not-there-yet push", "git -C inner push && git -C not-there-yet push", "cd gone; cd inner && git push"] {
+            held(at.judge(&asks, command), command);
+            let why = marked(command).unwrap_err();
+            assert!(why.starts_with("NOT RUN: git finds no repository in ") && why.contains("Nothing was parked"), "{command}: {why}");
+        }
+        assert_eq!(marked("git -C \"$d\" push"), Err(WRITE_IT_OUT.to_string()));
     }
 
     #[test]
