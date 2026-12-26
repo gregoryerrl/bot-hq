@@ -178,6 +178,34 @@ describe("ChatInput turn-status + Stop", () => {
     expect(localStorage.getItem(DRAFT_KEY)).toBe("mine");
   });
 
+  it.each([true, false])("keeps a pending Stage across a remount of just that session (accepted: %s)", async (accepted) => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const onStage = vi.fn(async () => {
+      await pending;
+      if (!accepted) throw new Error("refused");
+    });
+    const box = (id: string) => <ChatInput sessionId={id} draftKey={`bothq:draft:${id}`}
+      activity="busy" busy={{ hands: true }} onStage={onStage} onSend={() => {}} />;
+    const first = render(box("remount"));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "submitted" } });
+    fireEvent.click(screen.getByRole("button", { name: "Stage" }));
+    first.unmount();
+    const other = render(box("other"));
+    expect(screen.getByRole("textbox")).not.toHaveAttribute("readonly");
+    other.unmount();
+    render(box("remount"));
+    try {
+      expect(screen.getByRole("textbox")).toHaveAttribute("readonly");
+      expect(screen.getByRole("button", { name: "Staging…" })).toBeDisabled();
+    } finally {
+      await act(async () => { finish(); await pending; });
+    }
+    expect(screen.getByRole("textbox")).not.toHaveAttribute("readonly");
+    expect(onStage).toHaveBeenCalledTimes(1);
+    localStorage.removeItem("bothq:draft:remount");
+  });
+
   it("stages the typed message, locks it, and un-stages back to editable", async () => {
     const onStage = vi.fn().mockResolvedValue(undefined);
     const onUnstage = vi.fn().mockResolvedValue(undefined);

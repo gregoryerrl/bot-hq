@@ -440,7 +440,8 @@ when the session page is closed. A newer stage stays in view. A failed read
 clears nothing. A null cache entry when the event arrives usually means the
 user owns the draft. But the ring can take a response before the first read
 after staging. The session composer keeps the box read-only during the Stage
-call and its refetch, even if the turn ends. It marks a successful Stage in the same
+call and its refetch, even if the turn ends or the page is reopened. The
+pending flag belongs to that session. It marks a successful Stage in the same
 queue as the delivery handler. An edit or take-back, even one too late,
 removes the mark. If the cache was null and no mark stands, the draft stays.
 Otherwise an empty slot clears the delivered draft, files and only the picks

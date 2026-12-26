@@ -36,6 +36,9 @@ interface TrayStagingStore {
    *  answers, even when a later press changed the pick for that card. */
   clear: (sessionId: string, delivered?: readonly string[]) => void;
   delivered: Record<string, number>;
+  /** An outstanding Stage press outlives the page that made it. */
+  staging: Record<string, boolean>;
+  setStaging: (sessionId: string, pending: boolean) => void;
   /** The session composer staged its box, even if delivery beat the refetch. */
   stagedBox: Record<string, boolean>;
   markBox: (sessionId: string, staged: boolean) => void;
@@ -50,6 +53,13 @@ const without = (held: readonly string[] | undefined, ids: readonly string[]) =>
 
 export const useTrayStaging = create<TrayStagingStore>((set) => ({
   delivered: {},
+  staging: {},
+  setStaging: (id, pending) => set((s) => {
+    const staging = { ...s.staging };
+    if (pending) staging[id] = true;
+    else delete staging[id];
+    return { staging };
+  }),
   stagedBox: {},
   markBox: (id, staged) => set((s) => ({ stagedBox: { ...s.stagedBox, [id]: staged } })),
   returned: {},

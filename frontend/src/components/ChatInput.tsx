@@ -391,7 +391,12 @@ export function ChatInput({
     if (!locked) setCancelling(false);
   }, [locked]);
   const { refuse, refused } = useOnlyYou(onlyYou);
-  const [staging, setStaging] = useState(false);
+  const [localStaging, setLocalStaging] = useState(false);
+  const staging = useTrayStaging((s) => sessionId ? !!s.staging[sessionId] : localStaging);
+  const setStaging = (pending: boolean) => {
+    if (sessionId) useTrayStaging.getState().setStaging(sessionId, pending);
+    else setLocalStaging(pending);
+  };
   // The press has handed off this value. Keep it intact through the reply
   // and refetch, even if the turn ends and Stage becomes Send meanwhile.
   const boxReadOnly = staging || staged;
