@@ -1,7 +1,9 @@
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { useLayoutEffect } from "react";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { invoke } from "@tauri-apps/api/core";
 import { SessionView } from "./SessionView";
 import { useActivityStore } from "../stores/activity";
 import { useHealthStore } from "../stores/health";
@@ -167,15 +169,18 @@ vi.mock("@tauri-apps/api/event", () => {
 
 /** Goes to another session's page, as a link does: the view stays. */
 let goTo: (path: string) => void;
+/** Runs once the page of another path stands, before any effect of the view. */
+let onArrival = () => {};
 function Elsewhere() {
   goTo = useNavigate();
+  const { pathname } = useLocation();
+  useLayoutEffect(() => onArrival(), [pathname]);
   return null;
 }
 
-function renderSessionView() {
-  const qc = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
+const newClient = () => new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+function renderSessionView(qc = newClient()) {
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={["/session/s1"]}>
@@ -751,12 +756,22 @@ describe("SessionView close", () => {
         fireEvent.change(box()!, { target: { value } });
       };
       try {
-        renderSessionView();
+        // The other one was read before: its page stands at once.
+        const client = newClient();
+        await client.prefetchQuery({ queryKey: ["get_session", { sessionId: "s2" }], queryFn: () => invoke("get_session") });
+        renderSessionView(client);
         await type("fix the lexer");
         fireEvent.keyDown(box()!, { key: "Enter" });
         await type("fix the parser");
+        // The field loses the focus as the other page comes, before any effect.
+        let there: HTMLElement | null | undefined;
+        onArrival = () => {
+          there = box();
+          if (there) fireEvent.blur(there);
+        };
         act(() => goTo("/session/s2"));
-        expect(box()).toBeNull();
+        onArrival = () => {};
+        expect([there, box()]).toEqual([null, null]);
         fail();
         await settled();
         expect(box()).toBeNull();
@@ -769,6 +784,7 @@ describe("SessionView close", () => {
         act(() => goTo("/session/s1"));
         expect(screen.queryByText("Rename failed:")).toBeNull();
       } finally {
+        onArrival = () => {};
         renamed.answer = Promise.resolve();
       }
     });

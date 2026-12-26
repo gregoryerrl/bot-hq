@@ -318,8 +318,8 @@ export function SessionView() {
     setCloseAsked(null);
     setCloseError(null);
     // So does a title that is typed, and the error of its rename.
-    setEditingTitle(null);
-    setRenameError(null);
+    setTitleEdit(null);
+    setRenameFailed(null);
   }, [sessionId]);
   const atClose = closeAsked?.seen ?? null;
   const dirtyCount = atClose?.dirty_count ?? 0;
@@ -338,18 +338,21 @@ export function SessionView() {
   // Inline title rename. `editingTitle === null` = display mode; a string =
   // the in-progress edit. Commit on Enter/blur, cancel on Escape.
   const queryClient = useQueryClient();
-  const [editingTitle, setEditingTitle] = useState<string | null>(null);
-  const [renameError, setRenameError] = useState<string | null>(null);
+  // Both carry their session, as the close question does.
+  const [titleEdit, setTitleEdit] = useState<{ of: string; text: string } | null>(null);
+  const editingTitle = titleEdit?.of === sessionId ? titleEdit.text : null;
+  const [renameFailed, setRenameFailed] = useState<{ of: string; error: string } | null>(null);
+  const renameError = renameFailed?.of === sessionId ? renameFailed.error : null;
   const commitRename = async () => {
     const next = (editingTitle ?? "").trim();
-    setEditingTitle(null);
+    setTitleEdit(null);
     if (!next || !session || next === session.title) return;
     try {
       await invoke("rename_session", { sessionId, title: next });
       queryClient.invalidateQueries({ queryKey: ["get_session"] });
       queryClient.invalidateQueries({ queryKey: ["list_sessions"] });
     } catch (e) {
-      if (shownRef.current === sessionId) setRenameError(errorMessage(e));
+      if (shownRef.current === sessionId) setRenameFailed({ of: sessionId, error: errorMessage(e) });
     }
   };
 
@@ -503,8 +506,8 @@ export function SessionView() {
                   aria-label="Rename session"
                   title="Rename session"
                   onClick={() => {
-                    setRenameError(null);
-                    setEditingTitle(session.title);
+                    setRenameFailed(null);
+                    setTitleEdit({ of: sessionId, text: session.title });
                   }}
                   className="shrink-0 px-1 text-on-surface-variant opacity-0 transition-opacity hover:text-on-surface focus:opacity-100 group-hover:opacity-100"
                 >
@@ -515,7 +518,7 @@ export function SessionView() {
               <input
                 autoFocus
                 value={editingTitle}
-                onChange={(e) => setEditingTitle(e.target.value)}
+                onChange={(e) => setTitleEdit({ of: sessionId, text: e.target.value })}
                 onBlur={commitRename}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
@@ -523,7 +526,7 @@ export function SessionView() {
                     commitRename();
                   } else if (e.key === "Escape") {
                     e.preventDefault();
-                    setEditingTitle(null);
+                    setTitleEdit(null);
                   }
                 }}
                 aria-label="Session title"
@@ -776,7 +779,7 @@ export function SessionView() {
           edge
           label="Rename failed:"
           message={renameError}
-          onDismiss={() => setRenameError(null)}
+          onDismiss={() => setRenameFailed(null)}
         />
       )}
 
