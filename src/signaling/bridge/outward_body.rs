@@ -1192,8 +1192,9 @@ const SCRIPT_RUNNERS: &[&str] = &["python", "python3", "node", "ruby", "perl", "
 /// `. X`, and a path executed directly (`./deploy.sh`, `/tmp/check.sh`,
 /// `~/bin/x`). Only a literal word that looks like a file — a slash or an
 /// extension — counts; `bash -c '…'`, `python3 -c`, `python3 -m mod`, a
-/// stdin script and a bare command name do not. Flags before the script are
-/// skipped (`bash -x X`, `bash -o pipefail X`). Each is hashed when the gate
+/// script piped in and a bare command name do not; one read with `<` does.
+/// Flags before the script are skipped (`bash -x X`, `bash -o pipefail X`;
+/// [`script_files`]). Each is hashed when the gate
 /// parks and re-hashed at approval, like a publish's body files, so the user
 /// approves the script as it was, not whatever the path holds later.
 ///
@@ -1228,35 +1229,7 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
         let args = own_words(&c.args);
         let tool = c.tool.as_str();
         if SHELLS.contains(&tool) || SCRIPT_RUNNERS.contains(&tool) {
-            let mut i = 0;
-            // With no file among its words it runs what it reads.
-            let mut files: Vec<&Word> = c.input.iter().collect();
-            while i < args.len() {
-                let a = args[i].text.as_str();
-                if a == "--" {
-                    if let Some(file) = args.get(i + 1) {
-                        files = vec![file];
-                    }
-                    break;
-                }
-                if a.starts_with('-') {
-                    // `-c`, `-m`, `-e`, `-s`: the script is inline, a module,
-                    // an expression or stdin — no file. `-o OPT` takes a value.
-                    if matches!(a, "-c" | "-m" | "-e" | "-s" | "--command" | "--module") {
-                        files.clear();
-                        break;
-                    }
-                    if a == "-o" || a == "-O" {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    continue;
-                }
-                files = vec![&args[i]];
-                break;
-            }
-            for w in files {
+            for w in script_files(SHELLS.contains(&tool), &args, &c.input) {
                 if !w.dynamic && looks_like_file(&w.text) {
                     note(standing, &w.text);
                 }
@@ -1289,6 +1262,53 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
         }
     }
     (out, after_cd)
+}
+
+/// The files a shell or an interpreter runs, of its own words and those it
+/// reads. The two read their options differently: `-s` tells a shell to run
+/// what it reads and says nothing of the kind to an interpreter, and `-e` and
+/// `-m` give an interpreter its program and a shell a setting.
+fn script_files<'a>(shell: bool, args: &'a [Word], input: &'a [Word]) -> Vec<&'a Word> {
+    let mut files = Vec::new();
+    let mut runs_input = false;
+    let mut i = 0;
+    while let Some(option) = args.get(i).map(|w| w.text.as_str()) {
+        i += 1;
+        if option == "--" {
+            break;
+        }
+        if !option.starts_with('-') && !(shell && option.starts_with('+')) {
+            i -= 1;
+            break;
+        }
+        if !shell {
+            // The program stands on the line, or is a module.
+            if matches!(option, "-c" | "-m" | "-e" | "--command" | "--module") {
+                return files;
+            }
+        } else if option == "-c" {
+            return files;
+        } else if matches!(option, "--rcfile" | "--init-file") {
+            files.extend(args.get(i));
+            i += 1;
+        } else if !option.starts_with("--") {
+            runs_input |= option.starts_with('-') && option.contains('s');
+            // `-o pipefail`, `+O extglob`, `-eo pipefail`.
+            if option.ends_with(['o', 'O']) {
+                i += 1;
+            }
+        }
+    }
+    // These alone are what it reads: a script can lie in `/dev/shm`.
+    let is_input = |file: &str| {
+        let fd = file.strip_prefix("/dev/fd/").or_else(|| file.strip_prefix("/proc/self/fd/"));
+        file == "/dev/stdin" || fd.is_some_and(|fd| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()))
+    };
+    match args.get(i) {
+        Some(file) if !runs_input && !is_input(&file.text) => files.push(file),
+        _ => files.extend(input),
+    }
+    files
 }
 
 /// Is `command` a pure `gh api` READ (feedback #83, the user's standing
@@ -3228,6 +3248,34 @@ mod tests {
         }
         assert_eq!(executed_scripts_split(">log cd sub && ./run.sh"), (vec![], vec!["./run.sh".to_string()]));
         assert_eq!(executed_scripts_split("bash -c 'true' <answers.txt"), (vec![], vec![]));
+    }
+
+    /// A shell's options are not an interpreter's.
+    #[test]
+    fn a_shells_options_hide_no_script() {
+        for (command, script) in [
+            ("bash <scripts/deploy.sh -s", "scripts/deploy.sh"),
+            ("bash <scripts/deploy.sh -e", "scripts/deploy.sh"),
+            ("bash -s prod.env <scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash -es -- prod.env <scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash /dev/stdin prod.env <scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash /dev/fd/3 prod.env 3<scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash /dev/shm/deploy.sh", "/dev/shm/deploy.sh"),
+            ("bash /dev/shm/deploy.sh <answers.txt", "/dev/shm/deploy.sh"),
+            ("bash /dev/fd/../shm/deploy.sh <answers.txt", "/dev/fd/../shm/deploy.sh"),
+            ("bash -e scripts/deploy.sh", "scripts/deploy.sh"),
+            ("sh -m scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash +x scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash -eo pipefail scripts/deploy.sh", "scripts/deploy.sh"),
+            ("python3 -s tools/report.py", "tools/report.py"),
+            ("python3 -O tools/report.py", "tools/report.py"),
+        ] {
+            assert_eq!(executed_scripts_split(command), (vec![script.to_string()], vec![]), "{command}");
+        }
+        assert_eq!(executed_scripts_split("bash --rcfile ./rc.sh ./x.sh").0, ["./rc.sh", "./x.sh"]);
+        for command in ["bash -s prod.env", "bash -s -c true <answers.txt", "perl -e 'print <>' <answers.txt", "python3 -m http.server"] {
+            assert_eq!(executed_scripts_split(command), (vec![], vec![]), "{command}");
+        }
     }
 
     /// A file that is opened beside the script's own does not take its place.
