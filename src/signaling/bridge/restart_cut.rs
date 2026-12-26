@@ -50,11 +50,23 @@ enum AwaitedState {
     /// Its session closed: it will never be dealt, so nothing waits for it.
     Closed,
     Unread(Unread),
+    /// Unread, and by nobody who still could: it called nobody, or whom it
+    /// called was turned off or replaced. That is not "read", so the restart
+    /// waits, and says so.
+    NoReader,
+}
+
+/// How far a message got with the participants it called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Done,
+    Waits,
+    NoReader,
 }
 
 impl Awaited {
     pub(crate) fn unread(&self) -> bool {
-        matches!(self.state, AwaitedState::Unread(_))
+        matches!(self.state, AwaitedState::Unread(_) | AwaitedState::NoReader)
     }
 
     fn shown(&self) -> Value {
@@ -66,6 +78,7 @@ impl Awaited {
                 shown["state"] = json!("unread");
                 shown
             }
+            AwaitedState::NoReader => json!({"request_id": self.request_id, "session": self.session, "state": "no_reader"}),
         }
     }
 
@@ -74,6 +87,7 @@ impl Awaited {
             AwaitedState::Delivered => None,
             AwaitedState::Closed => Some(format!("{} was closed before your message {} was read: not waited for", self.session, self.request_id)),
             AwaitedState::Unread(u) => Some(format!("waits for your message {} to be read in {}{}", u.request_id, u.session, u.behind_line())),
+            AwaitedState::NoReader => Some(format!("waits for your message {}, which nobody it called in {} can read any more", self.request_id, self.session)),
         }
     }
 }
@@ -132,14 +146,14 @@ impl SignalingBridge {
             .collect()
     }
 
-    /// The `send`s of the last seven days, to sessions still open, that not
-    /// every participant they call has been dealt; the newest first. Not
+    /// The `send`s of the last seven days, to sessions still open, that a
+    /// participant they called can read and has not been dealt; the newest first. Not
     /// bot-hq's own wake rows and relays, which share the table: their ids
     /// hold a colon, which a `send` id cannot. Seven days, because receipts
     /// are deleted after 90 and an old message would then read as unread.
     pub(super) async fn unread_sends(&self, storage: &Storage, actor: &ControlActor) -> Result<Vec<Unread>> {
-        let rows: Vec<(i64, String, String, i64, String, String)> = sqlx::query_as(
-            "SELECT d.source_participant, d.request_id, d.target_session, d.message_id, m.created_at, m.content \
+        let rows: Vec<(String, i64, String, String, i64, String, String)> = sqlx::query_as(
+            "SELECT d.source_session, d.source_participant, d.request_id, d.target_session, d.message_id, m.created_at, m.content \
              FROM delegated_messages d JOIN messages m ON m.id = d.message_id AND m.session_id = d.target_session \
              JOIN sessions s ON s.id = d.target_session \
              WHERE s.closed_at IS NULL AND instr(d.request_id, ':') = 0 AND julianday(m.created_at) > julianday('now', '-7 days') \
@@ -151,8 +165,8 @@ impl SignalingBridge {
         .fetch_all(storage.pool())
         .await?;
         let mut unread = Vec::new();
-        for (source, request_id, session, message_id, sent_at, text) in rows {
-            if !self.called_and_not_dealt(storage, &session, message_id, &text).await? {
+        for (from, source, request_id, session, message_id, sent_at, text) in rows {
+            if reading(storage, (&from, source), &session, message_id, &text).await? != Reading::Waits {
                 continue;
             }
             let behind = self.message_waits_behind(storage, &session).await?;
@@ -184,27 +198,18 @@ impl SignalingBridge {
                 (true, _) => AwaitedState::Closed,
                 // Swept with old messages: long past waiting for.
                 (false, None) => AwaitedState::Delivered,
-                (false, Some((sent_at, text))) => {
-                    if self.called_and_not_dealt(storage, &session, message_id, &text).await? {
+                (false, Some((sent_at, text))) => match reading(storage, (&actor.session_id, actor.participant_id), &session, message_id, &text).await? {
+                    Reading::Done => AwaitedState::Delivered,
+                    Reading::NoReader => AwaitedState::NoReader,
+                    Reading::Waits => {
                         let behind = self.message_waits_behind(storage, &session).await?;
                         AwaitedState::Unread(Unread { request_id: request_id.clone(), session: session.clone(), message_id, sent_at, behind, mine: true })
-                    } else {
-                        AwaitedState::Delivered
                     }
-                }
+                },
             };
             awaited.push(Awaited { request_id: request_id.clone(), session, state });
         }
         Ok(awaited)
-    }
-
-    async fn called_and_not_dealt(&self, storage: &Storage, session: &str, message_id: i64, text: &str) -> Result<bool> {
-        for participant in super::application_control::called_by_message(storage, session, text).await? {
-            if !storage.wake_notice_delivered(participant, message_id).await? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Everything that keeps a new message from being dealt in `session`,
@@ -308,6 +313,27 @@ impl SignalingBridge {
     }
 }
 
+/// Whether those a message called have been dealt it: whom it called then, as
+/// its `send` wrote it down, and for a send that wrote nothing whom its words
+/// call today. A receipt counts, also of one that has left since.
+async fn reading(storage: &Storage, (source, participant): (&str, i64), session: &str, message_id: i64, text: &str) -> Result<Reading> {
+    let called = match storage.called_by_send(source, participant, session, message_id).await? {
+        Some(called) => called,
+        None => super::application_control::called_by_message(storage, session, text).await?,
+    };
+    let mut reading = if called.is_empty() { Reading::NoReader } else { Reading::Done };
+    for id in called {
+        if storage.wake_notice_delivered(id, message_id).await? {
+            continue;
+        }
+        if storage.participant_by_id(id).await?.is_some_and(|p| p.enabled && p.session_id == session) {
+            return Ok(Reading::Waits);
+        }
+        reading = Reading::NoReader;
+    }
+    Ok(reading)
+}
+
 /// How the messages a restart waits for stand, added to a dry run's or a
 /// scheduled restart's answer; nothing when it waits for none.
 pub(super) fn add_awaited(answer: &mut Value, awaited: &[Awaited]) {
@@ -316,9 +342,13 @@ pub(super) fn add_awaited(answer: &mut Value, awaited: &[Awaited]) {
     }
     answer["after_delivered"] = json!(awaited.iter().map(Awaited::shown).collect::<Vec<_>>());
     if awaited.iter().any(Awaited::unread) {
-        answer["after_delivered_note"] = json!(
-            "The restart waits until these are read and gives up when max_wait_secs ends first. It releases no halt and no Pause and starts no session: where start_needed is true, start the session; where resume_needed is true, resume it after that. An approval waits for its answer and a meeting for its end; no resume lifts them."
+        let mut note = String::from(
+            "The restart waits until these are read and gives up when max_wait_secs ends first. It releases no halt and no Pause and starts no session: where start_needed is true, start the session; where resume_needed is true, resume it after that. An approval waits for its answer and a meeting for its end; no resume lifts them.",
         );
+        if awaited.iter().any(|a| a.state == AwaitedState::NoReader) {
+            note.push_str(" A message with state no_reader is read by nobody: it called nobody, or whom it called was turned off or replaced. Send it again under a new request_id and wait for that one.");
+        }
+        answer["after_delivered_note"] = json!(note);
     }
 }
 
