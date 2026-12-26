@@ -196,49 +196,31 @@ impl Looked {
     }
 }
 
-/// A front matter value without what has a credential's shape: by itself, and
-/// in the quotes that it stands in in the file.
-fn masked_as_written(key: &str, quote: Option<char>, value: &str) -> String {
-    let clean = |text: &str| crate::meeting::external::clip_chars(text, usize::MAX);
-    let value = clean(value);
-    let Some(quote) = quote else { return value };
-    let line = clean(&format!("{key}: {quote}{value}{quote}"));
-    let line = line.strip_prefix(&format!("{key}: ")).unwrap_or(&line);
-    let line = line.strip_prefix(quote).unwrap_or(line);
-    line.strip_suffix(quote).unwrap_or(line).to_string()
-}
-
 /// What a task's session is started with: the task's number and title, where
 /// it came from, its brief, the decisions made so far, and the project's
 /// rule for git when it has one. What of the file has a credential's shape is
 /// taken out: the file itself keeps it, and a session, its command line and
 /// its transcript are not given it.
 ///
-/// It is looked for in the whole, and then again in the title and the source as
-/// they stand in the file. A value's own quotes can be what tells it (a header
-/// in a quoted title), and a label in front of it can hide it; here the quotes
-/// are gone and the label is new. The second look comes last: it only takes out
-/// more.
+/// It is looked for in the whole, and in the title and the source also by
+/// themselves and as their lines stand in the file. A value's own quotes can be
+/// what tells it (a header in a quoted title), and a label in front of it can
+/// hide it; here the quotes are gone and the label is new.
 fn launch_text(number: i64, file: &taskfile::TaskFile, git_rule: Option<&str>) -> String {
-    let mut text = match file.title() {
-        "" => format!("Task {number}"),
-        title => format!("Task {number}: {title}"),
-    };
-    if let Some(source) = file.source() {
-        text.push_str(&format!("\nSource: {source}"));
+    let mut text = format!("Task {number}");
+    let mut parts = Vec::new();
+    for (key, value, label) in [("title", Some(file.title()).filter(|title| !title.is_empty()), ": "), ("source", file.source(), "\nSource: ")] {
+        let Some(value) = value else { continue };
+        text.push_str(label);
+        parts.push((text.len(), value, 0..value.len()));
+        parts.extend(file.line_of(key).map(|(line, place)| (text.len(), line, place)));
+        text.push_str(value);
     }
     text.push_str(&format!("\n\n{}", file.brief()));
     if !file.decisions().is_empty() {
         text.push_str(&format!("\n\nDecisions so far:\n{}", file.decisions()));
     }
-    let text = crate::meeting::external::clip_chars(&text, usize::MAX);
-    let mut lines: Vec<_> = text.split('\n').map(str::to_string).collect();
-    for (line, label, key) in [(0, format!("Task {number}: "), "title"), (1, "Source: ".to_string(), "source")] {
-        if let Some(value) = lines.get(line).and_then(|line| line.strip_prefix(&label)) {
-            lines[line] = label + &masked_as_written(key, file.quote_of(key), value);
-        }
-    }
-    let mut text = lines.join("\n");
+    let mut text = crate::meeting::external::redact_with(&text, &parts);
     if let Some(rule) = git_rule.map(str::trim).filter(|rule| !rule.is_empty()) {
         text.push_str(&format!("\n\nGit rule for this project: {rule}"));
     }
@@ -688,12 +670,16 @@ mod tests {
     #[test]
     fn a_credential_known_by_its_quotes_is_not_launched() {
         const VALUE: &str = "canary-value-0001";
+        let token = format!("ghp_{}", "canary0001".repeat(3));
         for (title, source) in [
             (format!("\"Authorization: Bearer {VALUE}\""), "an issue".to_string()),
             ("Fix it".into(), format!("'Authorization: Basic {VALUE}'")),
             (format!("\"password: {VALUE}\""), "an issue".into()),
             ("Fix it".into(), format!("'password: {VALUE}'")),
             ("Fix it".into(), format!("\"curl -H 'X-Api-Key: {VALUE}'\"")),
+            // The first word of it is known by its own shape, and the rest not.
+            (format!("\"password: {token} {VALUE}\""), "an issue".into()),
+            ("Fix it".into(), format!("'password: {token} {VALUE}'")),
             // Unquoted there: a label is all that stands before it.
             (format!("password: {VALUE}"), "an issue".into()),
         ] {

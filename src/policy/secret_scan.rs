@@ -261,6 +261,25 @@ pub fn redact(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(replace_spans(text, &spans))
 }
 
+/// [`redact`], for a text that parts of another were put into. Each of `parts`
+/// is the byte in `text` where one begins, the line it was taken from, and its
+/// place in that line. What is found in such a line is replaced as well. All is
+/// looked for before anything is replaced: a marker hides what stands behind it
+/// ([`find_redactable`] takes the value of a key for redacted already).
+pub fn redact_with(text: &str, parts: &[(usize, &str, std::ops::Range<usize>)]) -> String {
+    let mut spans = find_redactable(text);
+    for (at, line, part) in parts {
+        debug_assert!(text[*at..].starts_with(&line[part.clone()]));
+        for span in find_redactable(line) {
+            let (start, end) = (span.start.max(part.start), span.end.min(part.end));
+            if start < end {
+                spans.push(SecretSpan { start: at + start - part.start, end: at + end - part.start, ..span });
+            }
+        }
+    }
+    replace_spans(text, &merge(spans))
+}
+
 /// [`redact`] for a string the caller owns: the same string, moved rather
 /// than copied, when there is nothing to redact.
 pub fn redact_string(text: String) -> String {
@@ -623,7 +642,7 @@ mod tests {
                     if code.starts_with("//") {
                         continue;
                     }
-                    for name in ["redact", "redact_string", "redact_json", "redact_counting", "mask_spans", "clip_chars", "find_redactable"] {
+                    for name in ["redact", "redact_with", "redact_string", "redact_json", "redact_counting", "mask_spans", "clip_chars", "find_redactable"] {
                         let call = format!("{name}(");
                         let mut from = 0;
                         while let Some(at) = code[from..].find(&call) {
@@ -648,7 +667,7 @@ mod tests {
             ("core/participant_runtime.rs", 1),
             ("core/pump.rs", 3),
             ("meeting/caption.rs", 1),
-            ("meeting/external.rs", 3),
+            ("meeting/external.rs", 4),
             ("meeting/github.rs", 19),
             ("meeting/history.rs", 5),
             ("meeting/notes.rs", 2),

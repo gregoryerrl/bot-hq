@@ -234,6 +234,13 @@ pub fn clip_chars(text: &str, max: usize) -> String {
     format!("{}… [cut at {max} characters]", redacted.chars().take(max).collect::<String>())
 }
 
+/// A text redacted whole, and by what the lines show that parts of it were
+/// taken from: `policy::secret_scan::redact_with`, here for the same reason as
+/// [`redact_json`].
+pub fn redact_with(text: &str, parts: &[(usize, &str, std::ops::Range<usize>)]) -> String {
+    crate::policy::secret_scan::redact_with(text, parts)
+}
+
 /// A JSON value redacted by key at any depth and as text (#217 Part B):
 /// `policy::secret_scan::redact_json`, here so that the native area, whose
 /// border keeps the policy module out of reach, redacts a decoded value the

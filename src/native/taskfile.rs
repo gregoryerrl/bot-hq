@@ -252,12 +252,14 @@ impl TaskFile {
         self.front_value("title").unwrap_or("")
     }
 
-    /// The quote that the value of a front matter line stands in, if in one. It
-    /// is no part of the value.
-    pub fn quote_of(&self, key: &str) -> Option<char> {
+    /// The front matter line of `key` as it is written, and the place of its
+    /// value in it, without the quotes around it.
+    pub fn line_of(&self, key: &str) -> Option<(&str, std::ops::Range<usize>)> {
         let line = self.front.iter().find(|line| is_key(line, key))?;
-        let value = line.split_once(':')?.1.trim();
-        value.chars().next().filter(|first| matches!(first, '"' | '\'') && value.len() >= 2 && value.ends_with(*first))
+        let (_, value) = key_value(line)?;
+        // The value is a part of the line.
+        let start = value.as_ptr() as usize - line.as_ptr() as usize;
+        Some((line, start..start + value.len()))
     }
 
     /// The `source:` line's value: where the task came from.
