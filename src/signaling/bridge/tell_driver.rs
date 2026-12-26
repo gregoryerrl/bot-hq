@@ -45,13 +45,14 @@ impl SignalingBridge {
         let engine = WatchEngine::new();
         engine.on_event(self, &storage, &event).await;
         let controllers = engine.controller_sessions(&storage).await;
-        let wakes = storage
-            .all_control_watches()
-            .await?
-            .iter()
-            .any(|w| w.wake && w.session_id == driver && control_watches::watch_matches(w, &event, &controllers));
+        let mut covering = storage.all_control_watches().await?;
+        covering.retain(|w| w.wake && w.session_id == driver && control_watches::watch_matches(w, &event, &controllers));
+        // A watch waits on one event: a later one wakes nobody by itself.
+        let wakes = covering.iter().any(|w| w.pending_since == Some(event.id) || w.woke_for == Some(event.id));
         let note = if wakes {
             "A watch of that Driver covers it: it is woken once it is free, at most once a minute. You go on; no answer is promised."
+        } else if !covering.is_empty() {
+            "A watch of that Driver covers it, but an earlier event there still waits: this line does not wake it by itself, and it reads both together. If you need it now, halt."
         } else {
             "No watch of that Driver wakes it for this line: it reads it when it next looks. If you need it now, halt."
         };
@@ -175,6 +176,26 @@ mod tests {
                 assert_eq!(control_watches::watch_matches(w, &event, &["c".into()]), taken, "{} for {:?}", w.request_id, event.ref_id);
             }
         }
+    }
+
+    /// A watch waits on one event at a time: the line behind it is not said to
+    /// wake the Driver before that one is acknowledged.
+    #[tokio::test]
+    async fn a_line_behind_a_waiting_event_is_not_said_to_wake() {
+        let r = directed().await;
+        watch(&r, "all", None).await;
+        let first = tell(&r, "first").await.unwrap();
+        assert_eq!(first["wakes_it"], json!(true));
+        later(&r, 61).await;
+        let second = tell(&r, "second").await.unwrap();
+        assert_eq!(second["wakes_it"], json!(false));
+        assert!(second["note"].as_str().unwrap().contains("an earlier event there still waits"), "{second}");
+        let watching = r.storage.all_control_watches().await.unwrap().remove(0);
+        assert_eq!(watching.pending_since, first["event_id"].as_i64());
+        let newest = second["event_id"].as_i64().unwrap();
+        r.storage.ack_control_watch(watching.id, newest, newest).await.unwrap();
+        later(&r, 61).await;
+        assert_eq!(tell(&r, "third").await.unwrap()["wakes_it"], json!(true));
     }
 
     /// Another Driver takes the session over while a line is on its way: the
