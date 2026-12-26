@@ -392,6 +392,9 @@ export function ChatInput({
   }, [locked]);
   const { refuse, refused } = useOnlyYou(onlyYou);
   const [staging, setStaging] = useState(false);
+  // The press has handed off this value. Keep it intact through the reply
+  // and refetch, even if the turn ends and Stage becomes Send meanwhile.
+  const boxReadOnly = staging || staged;
   // A staged delivery consumed the message: clear the draft. Ref-guarded so
   // the mount value never wipes a draft.
   const prevTickRef = useRef(deliveredTick);
@@ -512,7 +515,7 @@ export function ChatInput({
    *  "I want to see the actual `#filehere` and `/promptcodehere`"). The
    *  expansion happens once, at Send/Stage, in `expandComposerTokens`. */
   const insertItem = (item: PickerItem) => {
-    if (!token) return;
+    if (!token || boxReadOnly) return;
     const inserted = `${token.sigil}${item.key} `;
     const next = `${value.slice(0, token.start)}${inserted}${value.slice(caret)}`;
     const at = token.start + inserted.length;
@@ -532,7 +535,7 @@ export function ChatInput({
   /** Insert text at the caret (drop/paste of file paths), keeping the box
    *  editable state rules: a staged (read-only) box refuses the insert. */
   const insertAtCaret = (text: string) => {
-    if (!text || staged) return;
+    if (!text || boxReadOnly) return;
     const el = textareaRef.current;
     const at = el?.selectionStart ?? value.length;
     const next = `${value.slice(0, at)}${text}${value.slice(at)}`;
@@ -554,7 +557,7 @@ export function ChatInput({
    *  are sanitized basenames, deduped with `-2`-style suffixes against both
    *  earlier attachments and the document list. */
   const attachPaths = (paths: string[]) => {
-    if (paths.length === 0) return;
+    if (paths.length === 0 || boxReadOnly) return;
     // Computed OUTSIDE the state updater (review note on 9a43c5b): the
     // updater must stay pure — the first cut ran the caret insert inside it,
     // which was safe only because the insert read `value` non-functionally.
@@ -626,6 +629,7 @@ export function ChatInput({
    *  clipboard IMAGE data is saved via `savePastedImage` → insert the saved
    *  path. Plain text pastes fall through to the browser default. */
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (boxReadOnly) return;
     const data = e.clipboardData;
     if (!data) return;
     const uriList = data.getData("text/uri-list");
@@ -694,6 +698,7 @@ export function ChatInput({
   // keyboard path can call it with its own event and no cast.
   const handleSubmit = async (e: { preventDefault(): void }) => {
     e.preventDefault();
+    if (staging) return;
     // While the ring runs, submit means STAGE — nothing ever sends mid-turn.
     if (locked) {
       await handleStage();
@@ -895,6 +900,7 @@ export function ChatInput({
             placeholder={placeholder ?? "Message…"}
             value={value}
             onChange={(e) => {
+              if (boxReadOnly) return;
               updateValue(e.target.value);
               setCaret(e.target.selectionStart ?? e.target.value.length);
             }}
@@ -946,7 +952,7 @@ export function ChatInput({
               }
             }}
             disabled={sending || activity === "cancelling"}
-            readOnly={staged}
+            readOnly={boxReadOnly}
             title="Enter to send · Shift+Enter for a newline"
             className={cn(
               "relative w-full resize-none bg-transparent",
@@ -1020,7 +1026,7 @@ export function ChatInput({
               type="submit"
               onClick={pressSubmit}
               variant="primary"
-              disabled={(!value.trim() && stagedAnswers === 0) || sending}
+              disabled={(!value.trim() && stagedAnswers === 0) || sending || staging}
               // Fixed min-width so the label cycle (Send → Sending… → Send)
               // doesn't dance the layout on every submit.
               className="min-w-[5.5rem]"

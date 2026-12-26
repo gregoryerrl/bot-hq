@@ -153,6 +153,31 @@ describe("ChatInput turn-status + Stop", () => {
     expect(row.className).not.toContain("items-end");
   });
 
+  it("keeps the submitted box read-only until Stage replies, even if the turn ends", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const onStage = vi.fn(() => pending);
+    const onSend = vi.fn();
+    const props = { draftKey: DRAFT_KEY, onStage, onSend };
+    const { rerender } = render(<ChatInput {...props} activity="busy" busy={{ hands: true }} />);
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "submitted" } });
+    fireEvent.click(screen.getByRole("button", { name: "Stage" }));
+    expect(onStage).toHaveBeenCalledWith("submitted");
+    expect(box).toHaveAttribute("readonly");
+    rerender(<ChatInput {...props} activity="idle" />);
+    expect(box).toHaveAttribute("readonly");
+    fireEvent.paste(box, { clipboardData: { getData: () => "file:///tmp/later.txt" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(box).toHaveValue("submitted");
+    expect(localStorage.getItem(DRAFT_KEY + ":files")).toBeNull();
+    await act(async () => { finish(); await pending; });
+    expect(box).not.toHaveAttribute("readonly");
+    fireEvent.change(box, { target: { value: "mine" } });
+    expect(localStorage.getItem(DRAFT_KEY)).toBe("mine");
+  });
+
   it("stages the typed message, locks it, and un-stages back to editable", async () => {
     const onStage = vi.fn().mockResolvedValue(undefined);
     const onUnstage = vi.fn().mockResolvedValue(undefined);
