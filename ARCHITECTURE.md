@@ -1783,7 +1783,8 @@ answer is held back and only says whether the request went through. The pages of
 text, so their offsets and `total_bytes` are that text's; a card's `sha256` is
 still the row's own. `session` lists an account by its
 folder alone. A card's command is masked in the reply as well; what runs and
-what the user sees are not. Two edges: a short form (a line of `since`, a
+what the user sees are not. In a text that is a JSON value's, the letter of an
+escape (`\n`, `\t`) before an address is not read as part of its name. Two edges: a short form (a line of `since`, a
 preview) or a page of a history that ends inside an address's name, before the `@`, shows that piece,
 and a text that begins with an address whose name is the end of a recorded one
 (same domain) is masked too. The window shows what it showed. The app log
@@ -3439,7 +3440,8 @@ session and instruct it.
   back with the same size and its old time. And all of it happens only in the
   session's own worktree: the folder and the session's folder over it are no
   links, it belongs to the same repository, and git's record of it names this
-  path (`not_its_own`). The card, both dialogs, the
+  path (`not_its_own`). Another worktree of the same repository that somebody
+  has git put at this very path passes for the session's own. The card, both dialogs, the
   controller's answer (up to 200 names) and a row in the session's chat name
   what stays and what goes, by name and size only. The session branch always
   survives.
@@ -3731,7 +3733,9 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   backing `cl_retrieve`. DERIVED + disposable: `cl_rescan` rebuilds it
   from disk (a file's atoms, its description and the time it had when
   it was read are one transaction, `index_file_text`, so a rescan that is
-  refused, or ends late with an older text, is made good by the next); FTS5 column adds
+  refused, or ends late with an older text, is made good by the next; atoms of
+  an older text under a row that has the file's time are replaced alone, and the
+  row keeps its description); FTS5 column adds
   drop+recreate the table and the boot rescan repopulates.
 - `retrieval_events` (id PK, session_id/agent nullable audit, project_id,
   query, atom/token/stale counts, returned_atoms JSON; migration 0028,
