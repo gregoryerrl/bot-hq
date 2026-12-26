@@ -212,7 +212,7 @@ impl SignalingBridge {
                 // Gone since the restart was asked for (a request that names one
                 // is refused). Its receipts outlive it.
                 (false, None) => match storage.called_by_send(&actor.session_id, actor.participant_id, &session, message_id).await? {
-                    Some(called) if reading_of(storage, called, &session, message_id).await? == Reading::Done => AwaitedState::Delivered,
+                    Some(called) if reading_of(storage, &called, &session, message_id).await? == Reading::Done => AwaitedState::Delivered,
                     _ => AwaitedState::Gone,
                 },
                 (false, Some((sent_at, text))) => match reading(storage, (&actor.session_id, actor.participant_id), &session, message_id, &text).await? {
@@ -338,12 +338,12 @@ async fn reading(storage: &Storage, (source, participant): (&str, i64), session:
         Some(called) => called,
         None => super::application_control::called_by_message(storage, session, text).await?,
     };
-    reading_of(storage, called, session, message_id).await
+    reading_of(storage, &called, session, message_id).await
 }
 
-async fn reading_of(storage: &Storage, called: Vec<i64>, session: &str, message_id: i64) -> Result<Reading> {
+async fn reading_of(storage: &Storage, called: &[i64], session: &str, message_id: i64) -> Result<Reading> {
     let mut reading = if called.is_empty() { Reading::NoReader } else { Reading::Done };
-    for id in called {
+    for &id in called {
         if storage.wake_notice_delivered(id, message_id).await? {
             continue;
         }
