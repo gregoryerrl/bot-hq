@@ -1444,10 +1444,20 @@ impl SignalingBridge {
         }
         // What the card pins: the text that was read; for one nobody read, the
         // text the card names.
-        let now = self.body_files_snapshot(session_id, command).await;
+        let read = self.read_body_files(session_id, command).await;
+        let unread = read.iter().find_map(|(path, bytes)| Some((path.clone(), bytes.as_ref().err()?.clone())));
+        let now = body_files_read(read);
         let files = body_files_line(command, now.as_ref(), read_sha.as_deref());
         let pinned = read_sha.or_else(|| Some(now?.ok()?.0));
         self.refuse_if_withdrawn(session_id, command, what, pinned.as_deref()).await?;
+        // Without a hash an Approve could send a text that nobody was shown; and
+        // it is refused while the file cannot be read, so nothing is lost.
+        if let Some((path, why)) = unread {
+            anyhow::bail!(
+                "{what} held: cannot read {path} ({why}), so no card could be tied to its text. Nothing was \
+                 parked; re-issue the command once the file can be read."
+            );
+        }
         let prompt = self.gate_card_prompt(session_id, command, &format!("{files}{card_extra}")).await;
         // Park and return IMMEDIATELY (same contract as ask_user_choice). The
         // old design held the RPC open and the MCP client timed out at ~60s
@@ -1991,9 +2001,7 @@ impl SignalingBridge {
         session_id: &str,
         command: &str,
     ) -> Option<Result<(String, Vec<(String, Vec<u8>)>), String>> {
-        let files = self.read_body_files(session_id, command).await;
-        let sha = body_files_sha(&files)?;
-        Some(sha.map(|sha| (sha, files.into_iter().filter_map(|(path, bytes)| Some((path, bytes.ok()?))).collect())))
+        body_files_read(self.read_body_files(session_id, command).await)
     }
 
     /// Every body file of `command`, read once: what is judged, shown and
@@ -2849,6 +2857,13 @@ fn body_files_sha(files: &[BodyFile]) -> Option<std::result::Result<String, Stri
         hasher.update([0u8]);
     }
     Some(Ok(format!("{:x}", hasher.finalize())))
+}
+
+/// [`SignalingBridge::body_files_snapshot`] over one reading.
+#[allow(clippy::type_complexity)]
+fn body_files_read(files: Vec<BodyFile>) -> Option<std::result::Result<(String, Vec<(String, Vec<u8>)>), String>> {
+    let sha = body_files_sha(&files)?;
+    Some(sha.map(|sha| (sha, files.into_iter().filter_map(|(path, bytes)| Some((path, bytes.ok()?))).collect())))
 }
 
 /// [`SignalingBridge::body_files_note`] over a reading of its files
@@ -11362,6 +11377,40 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             file.set_len(64 * 1024 * 1024 + over).unwrap();
             assert_eq!(bridge.body_files_digest("s1", &command).await.unwrap().is_ok(), read, "{over}");
         }
+    }
+
+    /// Without a reviewer no check reads the files before the park does. A card
+    /// with a file that it could not read would hold no hash, and an Approve would
+    /// send whatever stands there by then: no card is made.
+    #[tokio::test]
+    async fn a_card_without_a_reviewer_needs_files_it_can_read() {
+        let mut said = Vec::new();
+        for overridden in [false, true] {
+            for (name, why) in [("gone.md", "No such file"), ("folder", "not a regular file"), ("large.md", "is too large")] {
+                let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+                let (bridge, storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
+                if overridden {
+                    bridge.notify_agent_health("s1".into(), "eyes", "dead");
+                    bridge.reviewer_override.lock().unwrap().insert("s1".into(), "user-approved fixture".into());
+                } else {
+                    bridge.register_session_reviewers("s1".into(), vec![]);
+                }
+                std::fs::create_dir(repo.path().join("folder")).unwrap();
+                std::fs::File::create(repo.path().join("large.md")).unwrap().set_len(64 * 1024 * 1024 + 1).unwrap();
+                let file = posix_path(&repo.path().join(name));
+                // The second file: every one of them is read.
+                let command = format!("gh issue comment 5 --body-file {path}; gh issue comment 6 --body-file {file}");
+                let refused = bridge.park_gated_command("s1", "hands", &command).await.err().map(|e| e.to_string()).unwrap_or_default();
+                let told = refused.contains(&format!("outward publish held: cannot read {file}")) && refused.contains(why);
+                let cards = storage.pending_gate_ids("s1").await.unwrap().len();
+                said.push((overridden, name, told && cards == 0, refused));
+                // One that can be read gets its card, tied to the text.
+                let command = format!("gh issue comment 5 --body-file {path}");
+                let gate = parked(bridge.park_gated_command("s1", "hands", &command).await.unwrap()).0;
+                assert!(storage.get_tray_entry(&gate).await.unwrap().unwrap().body_sha256.is_some());
+            }
+        }
+        assert!(said.iter().all(|(_, _, right, _)| *right), "{said:#?}");
     }
 
     /// Bodies the check refuses, whichever reading finds them.
