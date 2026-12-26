@@ -513,14 +513,16 @@
 /* The session's title beside its station's name, on the name's one line. */
 .relay .rl-tunedst .rl-tune strong { display: flex; align-items: baseline; gap: 8px; }
 .relay .rl-tune em { flex: 1; min-width: 0; font: 400 12px var(--sans); letter-spacing: 0; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* One the user is not tuned to: its name and how it stands, on one line while
-   both fit and on two when they do not, and what waits there. */
+/* One the user is not tuned to: its name, whether a card is open there and how
+   it stands, on one line while they fit and on more when they do not, and what
+   waits there. Only the name is ever cut. */
 .relay .rl-untuned { display: flex; align-items: center; gap: 10px; padding-block: 4px; }
 .relay .rl-untuned .rl-tune { flex: 1; min-width: 0; gap: 10px; }
 .relay .rl-untuned .rl-sprite { width: 24px; height: 25px; }
 .relay .rl-untuned .rl-tune span { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; }
 .relay .rl-untuned .rl-tune strong,
-.relay .rl-untuned .rl-tune small { display: block; max-width: 100%; margin: 0; line-height: 17px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.relay .rl-untuned .rl-tune small { display: block; max-width: 100%; margin: 0; line-height: 17px; }
+.relay .rl-untuned .rl-tune strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .relay .rl-untuned .rl-tune small.rl-worksnow { color: var(--driver); font-weight: 650; }
 .relay .rl-untuned .rl-counts { flex: none; margin: 0; }
 .relay .rl-tuned { flex: 1; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--line); }

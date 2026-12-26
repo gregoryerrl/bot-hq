@@ -112,6 +112,9 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   useLayoutEffect(() => {
     if (!folded) paneTo(standing.current?.querySelector(".rl-tunedst"), standing.current);
   }, [at, folded, places.length]);
+  /** How a station the user is not tuned to stands, in a few words; `null`
+   *  where nothing of it does. */
+  const stands = (s: Station) => (s.state === "paused" ? "paused" : working(s.sessionId) ? "working now" : s.haltWords);
   const failed =
     state.state === "failed"
       ? `No answer from ${state.what.join(", ")}: the stations are ${stood ? "shown as they last stood" : "not shown"}.`
@@ -220,9 +223,12 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
                     </small>
                   </>
                 ) : (
-                  <small className={cn(working(s.sessionId) && s.state !== "paused" && "rl-worksnow")}>
-                    {s.state === "paused" ? "paused" : working(s.sessionId) ? "working now" : (s.haltWords ?? <LastSaid at={s.saidAt} />)}
-                  </small>
+                  <>
+                    <OpenCards place={s} />
+                    <small className={cn(working(s.sessionId) && s.state !== "paused" && "rl-worksnow")}>
+                      {stands(s) ?? <LastSaid at={s.saidAt} />}
+                    </small>
+                  </>
                 )}
               </span>
             </button>
@@ -240,7 +246,14 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
             >
               <span>
                 <PlaceName name="No Driver" title={rest === place ? rest.title : null} />
-                {rest === place ? <PlaceLine place={rest} /> : <small>{rest.title}</small>}
+                {rest === place ? (
+                  <PlaceLine place={rest} />
+                ) : (
+                  <>
+                    <OpenCards place={rest} />
+                    <small>{rest.title}</small>
+                  </>
+                )}
               </span>
             </button>
             <CountButtons place={rest} read={docs} all={rest === place} onPick={(p) => tune(NO_DRIVER, p)} />
@@ -277,7 +290,13 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
             },
             picked,
             // Each of these adds or takes height above the panes.
-            above: [failed, driverless, folded ? 0 : places.length, gone].join(" "),
+            above: [
+              failed,
+              driverless,
+              // The words of a station that is not tuned in wrap: it grows with them.
+              folded ? 0 : places.map((p) => (p === place ? "tuned" : `${p.yours.cards.length} ${"state" in p ? stands(p) : ""}`)).join("/"),
+              gone,
+            ].join(" "),
           }}
           docs={docs}
           link={link}
@@ -318,6 +337,17 @@ function PlaceLine({ place }: { place: Station | Undriven }) {
     <small>
       {cards && <b className="rl-linecards">{cards}</b>}
       {rest}
+    </small>
+  );
+}
+
+/** That a card is open at a place the user is not tuned to: "Yours" beside it
+ *  counts documents too, which hold nothing up. */
+function OpenCards({ place }: { place: Station | Undriven }) {
+  const [cards] = lineParts(place);
+  return cards && (
+    <small>
+      <b className="rl-linecards">{cards}</b>
     </small>
   );
 }

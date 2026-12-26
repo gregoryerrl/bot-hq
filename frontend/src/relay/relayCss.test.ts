@@ -152,6 +152,11 @@ describe("relay.css", () => {
   it("gives the tuned station's pane the most of the radio's height, and a station that is not tuned in no line that is cut without need", () => {
     expect(Number(/max-height: (\d+)%/.exec(all(".relay .rl-standing"))?.[1])).toBeLessThanOrEqual(40);
     expect(all(".relay .rl-untuned .rl-tune span")).toMatch(/flex-wrap: wrap/);
+    // Its name may be cut; how it stands wraps, so that no time is lost.
+    expect(all(".relay .rl-untuned .rl-tune strong")).toMatch(/text-overflow: ellipsis/);
+    // (`display: block` takes the two-line clamp of the tuned one's words off.)
+    expect(all(".relay .rl-untuned .rl-tune small")).toMatch(/display: block/);
+    expect(all(".relay .rl-untuned .rl-tune small")).not.toMatch(/ellipsis|nowrap/);
     // Yellow is for what waits, not for the word "Yours" beside a zero.
     expect(rules.filter((r) => /rl-counts/.test(r.prelude) && /var\(--owner\)/.test(r.body)).map((r) => r.prelude)).toEqual([".relay .rl-counts button.rl-due"]);
   });

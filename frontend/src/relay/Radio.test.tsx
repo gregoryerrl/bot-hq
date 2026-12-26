@@ -342,7 +342,10 @@ describe("the Driver radio", () => {
     expect(words().slice(1)).toEqual(["Yours 1", "Watching 1", "Parked 0"]);
     expect(alpha.queryByRole("button", { name: "Watching 0" })).toBeNull();
     // A turn that runs is said before the halt that is still on record.
-    await waitFor(() => expect(alpha.getByRole("button", { name: /^alpha/ })).toHaveTextContent(/^alpha\s*working now$/));
+    await waitFor(() => expect(alpha.getByRole("button", { name: /^alpha/ })).toHaveTextContent(/^alpha\s*2 open cards\s*working now$/));
+    // That a card waits there is said apart from "Yours", which counts documents too.
+    expect(alpha.getByText("2 open cards")).toHaveClass("rl-linecards");
+    expect(within(gamma).queryByText(/open card/)).toBeNull();
   });
 
   it("tells two stations of one project apart by their titles", async () => {
@@ -350,7 +353,7 @@ describe("the Driver radio", () => {
     controllers = [...controllers, { session_id: "s-new", slugs: ["driver"], last: [] }];
     projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
     renderRelay();
-    expect(await radio().findByRole("button", { name: /^alpha driver\s*last said/ })).toHaveAttribute("aria-pressed", "false");
+    expect(await radio().findByRole("button", { name: /^alpha driver\s*2 open cards\s*last said/ })).toHaveAttribute("aria-pressed", "false");
     expect(radio().getByRole("button", { name: /^alpha\s*alpha at night/ })).toHaveAttribute("aria-pressed", "true");
   });
 
@@ -1222,7 +1225,7 @@ describe("the Driver radio", () => {
     pending = [tray("s-b", "choice", "Which colour?")];
     renderRelay();
     const none = within(await radio().findByRole("region", { name: "No Driver" }));
-    expect(none.getByRole("button", { pressed: false })).toHaveTextContent(/^No Driver\s*what no open Driver directs$/);
+    expect(none.getByRole("button", { pressed: false })).toHaveTextContent(/^No Driver\s*1 open card\s*what no open Driver directs$/);
     fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
     expect(none.getByText("1 open card").parentElement).toHaveTextContent(/^1 open card · No Driver session open for beta$/);
     // Its line, cut in the entry, stands whole here, with what the entry is.
@@ -1372,6 +1375,24 @@ describe("the Driver radio", () => {
     click(radio().getByRole("button", { name: "Pause" }));
     expect(calls("cancel_session_turn")).toHaveLength(0);
   }, 10_000);
+
+  it("takes no still click on Pause once another station's words have changed, which wrap", async () => {
+    created = [session("s-new", "gamma driver", "x")];
+    controllers = [...controllers, { session_id: "s-new", slugs: ["driver"], last: [] }];
+    projectOfNew = Promise.resolve({ project: "gamma", provenance: "explicit" });
+    renderRelay();
+    const gamma = await radio().findByRole("region", { name: "Driver of gamma" });
+    click(radio().getByRole("tab", { name: "Control" }));
+    await settled();
+    moveMouse();
+    const pause = () => radio().getByRole("button", { name: "Pause" });
+    expect(pause()).not.toHaveClass("rl-unaimed");
+    halts = [{ session_id: "s-new", declared_by: "driver", reason: "Pick one.", declared_at: "2026-12-21T10:00:00Z", wake_at: null }];
+    act(() => fire("session:awaiting_user", { session_id: "s-new", agent: "driver", reason: "Pick one." }));
+    await waitFor(() => expect(gamma).toHaveTextContent(/halted — your move/));
+    click(pause());
+    expect(calls("cancel_session_turn")).toHaveLength(0);
+  });
 
   it("shows a session whose controls open from its name on", async () => {
     // Its row stands 900 px down the pane.
