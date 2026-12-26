@@ -191,6 +191,9 @@ describe("the Desk", () => {
     // What the head cuts stands whole in its title.
     expect(tile.getByTitle("alpha")).toHaveTextContent(/^alpha$/);
     expect(tile.queryByText("older")).toBeNull();
+    // The name and the count apart: only the name gives way, and stands whole in the title.
+    expect(tile.getByText("and 1 more")).toBeInTheDocument();
+    expect(tile.getByTitle(/^deploy-command: run this/)).toBeInTheDocument();
     fireEvent.click(tile.getByRole("button", { name: "Document for you: deploy-command and 1 more" }));
     const radio = within(screen.getByRole("complementary", { name: "Project Drivers" }));
     expect(await radio.findByRole("tab", { name: "Docs 2" })).toHaveAttribute("aria-selected", "true");

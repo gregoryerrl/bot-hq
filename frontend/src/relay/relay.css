@@ -292,6 +292,9 @@
 .relay .rl-tilenote.rl-clamp2 { white-space: normal; overflow-wrap: anywhere; }
 .relay button.rl-tilenote { color: var(--info); cursor: pointer; }
 .relay .rl-tilenote b { font-weight: 650; }
+.relay .rl-tiledoc { display: flex; gap: 0.3em; }
+.relay .rl-tiledoc span { flex: none; }
+.relay .rl-tiledoc b { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .relay .rl-tfoot {
   display: flex;
   align-items: center;

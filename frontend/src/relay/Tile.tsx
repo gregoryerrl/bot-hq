@@ -112,13 +112,14 @@ export function Tile({
       {doc && (
         <button
           type="button"
-          className="rl-tilenote"
-          title={`${docPreview(doc.first_line)} — opens in the Driver radio`}
+          className="rl-tilenote rl-tiledoc"
+          title={`${doc.slug}: ${docPreview(doc.first_line)} — opens in the Driver radio`}
           onClick={() => navigate(relayStationDocPath(doc.id))}
         >
-          {/* The name first: the line is cut at its end. */}
-          Document for you: <b>{doc.slug}</b>
-          {docs.length > 1 && ` and ${docs.length - 1} more`}
+          {/* The name is what is cut, never how many more there are. */}
+          <span>Document for you: </span>
+          <b>{doc.slug}</b>
+          {docs.length > 1 && <span> and {docs.length - 1} more</span>}
         </button>
       )}
       <div className="rl-tfoot">

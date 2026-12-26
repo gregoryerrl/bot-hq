@@ -135,6 +135,12 @@ describe("relay.css", () => {
     expect(all(".relay .rl-tmeta .rl-proj span")).toMatch(/min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap/);
   });
 
+  it("cuts a document's name on a tile, not the count behind it", () => {
+    expect(all(".relay .rl-tiledoc")).toMatch(/display: flex/);
+    expect(all(".relay .rl-tiledoc span")).toMatch(/flex: none/);
+    expect(all(".relay .rl-tiledoc b")).toMatch(/min-width: 0; overflow: hidden; text-overflow: ellipsis/);
+  });
+
   it("gives the tuned station's pane the most of the radio's height, and a station that is not tuned in no line that is cut without need", () => {
     expect(Number(/max-height: (\d+)%/.exec(all(".relay .rl-standing"))?.[1])).toBeLessThanOrEqual(40);
     expect(all(".relay .rl-untuned .rl-tune span")).toMatch(/flex-wrap: wrap/);
