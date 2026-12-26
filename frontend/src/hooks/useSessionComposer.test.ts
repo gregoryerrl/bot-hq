@@ -93,10 +93,17 @@ describe("useSessionComposer", () => {
   });
 
   it("stages and unstages through the backend's staged response", async () => {
+    const held = { text: "later", picks: [] };
+    let slot: typeof held | null = null;
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "stage_user_response") slot = held;
+      return cmd === "get_staged_response" ? slot : cmd.endsWith("_search") ? [] : null;
+    });
     const { result } = renderHook(() => useSessionComposer("s-one", []), { wrapper });
     await act(async () => {
       await result.current.inputProps.onStage("later");
     });
+    await waitFor(() => expect(result.current.inputProps.staged).toBe(true));
     expect(mockInvoke).toHaveBeenCalledWith("stage_user_response", {
       sessionId: "s-one",
       text: "later",
@@ -104,8 +111,6 @@ describe("useSessionComposer", () => {
       // Written only while nothing else is staged.
       read: { held: null },
     });
-    const held = { text: "later", picks: [] };
-    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "get_staged_response" ? held : null));
     await act(async () => {
       await result.current.inputProps.onUnstage();
     });
@@ -259,10 +264,13 @@ describe("useSessionComposer", () => {
       expect(store()).toEqual({ staged: { "c-1": "Yes" }, held: ["c-1"] });
     });
 
+    const next = { text: "and this", picks: [] };
     it.each([
-      ["before it is read again", "get_staged_response"],
-      ["before it is taken back", "unstage_user_response"],
-    ])("makes no draft of a message that was delivered %s", async (_, at) => {
+      ["before it is read again", "get_staged_response", null],
+      ["before it is taken back", "unstage_user_response", null],
+      ["before it is read again, with another staged since", "get_staged_response", next],
+      ["before it is taken back, with another staged since", "unstage_user_response", next],
+    ])("makes no draft of a message that was delivered %s", async (_, at, since) => {
       slot = { text: "later", picks: [] };
       const key = "bothq:draft:s-one";
       localStorage.removeItem(key);
@@ -270,13 +278,15 @@ describe("useSessionComposer", () => {
       const box = render(createElement(ChatInput, { ...page.current.page.inputProps, draftKey: key, activity: "busy" }));
       const answer = mockInvoke.getMockImplementation()!;
       mockInvoke.mockImplementation(async (cmd, args) => {
-        if (cmd === at) slot = null;
+        if (cmd === at) slot = since;
         return answer(cmd, args);
       });
       fireEvent.click(box.getByRole("button", { name: "Staged" }));
       expect(await box.findByRole("alert")).toBeInTheDocument();
       expect(localStorage.getItem(key)).toBeNull();
-      expect(page.current.page.inputProps.staged).toBe(false);
+      // The one staged since still waits, and the page shows it.
+      expect(slot).toEqual(since);
+      expect(page.current.page.inputProps.stagedText).toBe(since?.text ?? null);
     });
 
     it("takes everything back after a change that is on its way", async () => {
