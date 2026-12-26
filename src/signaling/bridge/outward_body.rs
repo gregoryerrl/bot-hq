@@ -560,6 +560,9 @@ struct Cmd {
     chain: usize,
     /// See [`RunCommand::around`].
     around: Vec<Around>,
+    /// The file its simple command reads its input from: `<file`, before its
+    /// words or behind them.
+    input: Option<Word>,
 }
 
 /// A shell (`sh -c`, `eval`, `ssh`, a quoted command of `parallel`) that a
@@ -759,6 +762,7 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
                 behind: own_texts(&words[primary.min(k)..k]),
                 chain: own_chain,
                 around: around.to_vec(),
+                input: words.iter().rposition(|w| w.op && w.text == "<").and_then(|at| words.get(at + 1)).cloned(),
             });
         }
     }
@@ -1203,15 +1207,16 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
             standing = standing.after_cd(index, leading);
             continue;
         }
-        let args: Vec<&Word> = c.args.iter().filter(|w| !w.op).collect();
+        let args = own_words(&c.args);
         let tool = c.tool.as_str();
         if SHELLS.contains(&tool) || SCRIPT_RUNNERS.contains(&tool) {
             let mut i = 0;
-            let mut file: Option<&Word> = None;
+            // With no file among its words it runs what it reads.
+            let mut file: Option<&Word> = c.input.as_ref();
             while i < args.len() {
                 let a = args[i].text.as_str();
                 if a == "--" {
-                    file = args.get(i + 1).copied();
+                    file = args.get(i + 1).or(file);
                     break;
                 }
                 if a.starts_with('-') {
@@ -1228,7 +1233,7 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
                     i += 1;
                     continue;
                 }
-                file = Some(args[i]);
+                file = Some(&args[i]);
                 break;
             }
             if let Some(w) = file {
@@ -1249,7 +1254,8 @@ pub(crate) fn executed_scripts_split(command: &str) -> (Vec<String>, Vec<String>
     // A `cd` bot-hq cannot follow puts the relative ones after it out of reach.
     let mut standing = Standing::Known;
     for (index, seg) in segments(command).into_iter().enumerate() {
-        let Some(head) = seg.words.iter().find(|w| !w.op && !w.text.contains('=')) else { continue };
+        let own = own_words(&seg.words);
+        let Some(head) = own.iter().find(|w| !w.text.contains('=')) else { continue };
         if head.text == "cd" || head.text == "pushd" {
             standing = standing.after_cd(index, leading);
             continue;
@@ -3165,6 +3171,27 @@ mod tests {
         ] {
             assert!(scripts(none).is_empty(), "{none}: {:?}", scripts(none));
         }
+    }
+
+    /// The script is pinned, and not the file that a redirection beside it names.
+    #[test]
+    fn a_redirection_hides_no_script() {
+        for (command, script) in [
+            ("bash >out.log scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash -o >out.log pipefail scripts/deploy.sh", "scripts/deploy.sh"),
+            ("python3 2>err.log tools/report.py", "tools/report.py"),
+            ("source &>out.log ./env.sh", "./env.sh"),
+            (">/tmp/out.log ./deploy.sh", "./deploy.sh"),
+            ("bash <scripts/deploy.sh", "scripts/deploy.sh"),
+            ("bash 2>err.log <scripts/deploy.sh", "scripts/deploy.sh"),
+            ("<scripts/deploy.sh bash -x", "scripts/deploy.sh"),
+            ("</tmp/deploy.sh bash", "/tmp/deploy.sh"),
+            ("bash scripts/deploy.sh <answers.txt", "scripts/deploy.sh"),
+        ] {
+            assert_eq!(executed_scripts_split(command), (vec![script.to_string()], vec![]), "{command}");
+        }
+        assert_eq!(executed_scripts_split(">log cd sub && ./run.sh"), (vec![], vec!["./run.sh".to_string()]));
+        assert_eq!(executed_scripts_split("bash -c 'true' <answers.txt"), (vec![], vec![]));
     }
 
     /// #213, #220: the one `cd` bot-hq follows, and the forms it does not.
