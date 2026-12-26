@@ -1468,7 +1468,7 @@ describe("the Driver radio", () => {
       fireEvent.click(await alpha.findByRole("button", { name: "Parked 1" }));
       fireEvent.click(await radio().findByRole("button", { name: /beta chore/, expanded: false }));
       expect(await radio().findByText(/^Paused by you since .+ · at rest · its Driver's move$/)).toBeInTheDocument();
-      expect(within(radio().getByRole("region", { name: "Its halt" })).getByText(/^At rest since/)).toBeInTheDocument();
+      expect(radio().getByRole("region", { name: "Its halt" })).toHaveTextContent(/^Since /);
       expect(radio().queryByText(/full lap/)).toBeNull();
     });
 
@@ -1484,6 +1484,7 @@ describe("the Driver radio", () => {
       fireEvent.click(await alpha.findByRole("button", { name: "Parked 1" }));
       fireEvent.click(await radio().findByRole("button", { name: /beta chore/, expanded: false }));
       expect(await radio().findByText(line)).toBeInTheDocument();
+      expect(radio().getByRole("region", { name: "Its halt" })).toHaveTextContent(/^Since /);
     });
 
     it("names the other session of an item on his move, and says that a task leads to its page", async () => {

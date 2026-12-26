@@ -25,13 +25,16 @@ const capitalized = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 export const DOCS_LISTED = 6;
 
 /** A halt as it was declared, whole. One that stands because the session's ring
- *  stopped by itself has no words of anyone's. */
-function HaltWhole({ halt, label }: { halt: OpenSessionHalt; label: (slug: string) => string }) {
+ *  stopped by itself has no words of anyone's; `stateSaid`: the line above says
+ *  "at rest" already. */
+function HaltWhole({ halt, stateSaid, label }: { halt: OpenSessionHalt; stateSaid: boolean; label: (slug: string) => string }) {
   return (
     <section aria-label="Its halt">
       <small>
         {halt.at_rest
-          ? "At rest since "
+          ? stateSaid
+            ? "Since "
+            : "At rest since "
           : heldBy(halt.declared_by)
             ? "Held by its Driver since "
             : `Halted by ${haltAuthor(halt.declared_by, label) || "a participant"} at `}
@@ -120,7 +123,7 @@ export function WorkerDetail({
   return (
     <div className="rl-reply rl-worker" ref={root}>
       <small>{row ? doing(row) : runtimes.isError ? "What it does could not be read" : "Reading what it does…"}</small>
-      {halt && <HaltWhole halt={halt} label={label} />}
+      {halt && <HaltWhole halt={halt} stateSaid={!!row} label={label} />}
       {box}
       {read.isPending && <p className="rl-empty">Reading its last words…</p>}
       {read.isError && (
