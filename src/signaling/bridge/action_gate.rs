@@ -1262,7 +1262,9 @@ impl SignalingBridge {
                     // a changed body is the revision step of feedback #69
                     // (re-posted for the reviewer, the advisory settled); with
                     // the body unchanged this is the plain dedupe.
-                    if let Some(reviewer) = self.queued_reviewer(session_id, agent, named.as_deref()).await {
+                    // Its asker's reviewer, whoever issues it again.
+                    let asker = storage.get_tray_entry(&existing).await?.map_or_else(|| agent.to_string(), |row| row.agent);
+                    if let Some(reviewer) = self.queued_reviewer(session_id, &asker, named.as_deref()).await {
                         if upgraded.is_some() {
                             if let OutwardReview::Refuse(reason) = self.outward_review_check(session_id, agent, command, named.as_deref()).await? {
                                 anyhow::bail!("{reason}");
@@ -5331,6 +5333,24 @@ mod tests {
         two.ask("printf one", "eyes has read it").await.unwrap();
         assert_eq!(two.queued("printf one").await, gate);
         assert!(!two.summoned().contains(&two.first));
+        two.waits_for_the_second(&gate, 1).await;
+    }
+
+    /// Nor does the named reviewer hand it on by issuing the command again with
+    /// another text: who a gate waits for is asked for the one who asked for it.
+    #[tokio::test]
+    async fn a_reissue_by_its_reviewer_leaves_the_gate_with_them() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut two = TwoReviewers::new(&data, &repo).await;
+        let command = format!("gh issue create --title fixture --body-file {}", two.path);
+        two.ask(&command, "eyes-2 has read it").await.unwrap();
+        let gate = two.queued(&command).await;
+        let before = body_row_of(&two.storage, &gate).await;
+        two.summoned();
+        std::fs::write(&two.path, "Another text.").unwrap();
+        two.bridge.park_gated_command("s1", "eyes-2", &command).await.unwrap();
+        assert!(body_row_of(&two.storage, &gate).await > before, "revised");
+        assert_eq!(two.summoned(), vec![two.second]);
         two.waits_for_the_second(&gate, 1).await;
     }
 
