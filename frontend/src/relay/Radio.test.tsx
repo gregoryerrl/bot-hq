@@ -288,10 +288,10 @@ beforeEach(() => {
   });
 });
 
-function renderRelay() {
+function renderRelay(at = "/relay") {
   const router = createMemoryRouter(
     [{ path: "relay/*", element: <RelayApp classicPages={[{ path: "sessions/:id", element: <p>a hosted session</p> }]} /> }],
-    { initialEntries: ["/relay"] },
+    { initialEntries: [at] },
   );
   render(
     <Providers>
@@ -439,6 +439,18 @@ describe("the Driver radio", () => {
     act(() => fire("agent:messages:batch", [halt]));
     await waitFor(() => expect(station).toHaveTextContent("2 open cards · Install is in; watching."));
     expect(station).toHaveTextContent("last said just now");
+  });
+
+  it("shows the card of a row in Standing also beside a Queue that lists the answered ones", async () => {
+    const router = renderRelay("/relay/queue");
+    fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(within(station).getByRole("button", { name: "Yours 2" }));
+    fireEvent.click(await radio().findByRole("button", { name: /Which slice next\?/ }));
+    // Whole and answerable at its station; the page stays as the user left it.
+    expect(within(await radio().findByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/relay/queue");
+    expect(screen.getByRole("button", { name: "Answered" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("stands another project's session under the Driver that instructed it, and says which project", async () => {
