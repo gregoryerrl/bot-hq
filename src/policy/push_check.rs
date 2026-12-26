@@ -57,8 +57,15 @@ const HOOK_MUST_RUN: &str = "NOT RUN: bot-hq's push hook must run, and this comm
     hooks folder, or another git configuration). Push without that. Nothing was parked.";
 
 /// What the card of a held push says ([`PushVerdict::Hold`]): by this it is
-/// known as one when it is answered, whatever the check would say by then.
-pub(crate) const HELD: &str = "whose push hook is not bot-hq's, so it is held for approval";
+/// known as one when it is answered, whatever the check would say by then
+/// ([`card_says_held`]).
+const HELD: &str = "whose push hook is not bot-hq's, so it is held for approval";
+
+/// Whether a card's text says that `command` is held as a push. The reason
+/// stands behind the command, which can hold the same words.
+pub(crate) fn card_says_held(card: &str, command: &str) -> bool {
+    card.split_once(&format!("`{command}`")).map_or(card, |(_, reason)| reason).contains(HELD)
+}
 
 /// Whether `command` can hold a push at all, before anything is asked about it.
 /// The shell joins `pu"sh"` and `pu\sh` to the same word.
@@ -1443,6 +1450,18 @@ mod tests {
             assert_ne!(mark(), before, "{setting}");
         }
         assert_eq!(named(), origin, "a push that names its remote");
+    }
+
+    #[test]
+    fn a_command_that_quotes_a_held_pushs_card_is_none() {
+        let card = |command: &str, reason: &str| format!("Run it?\n\n`{command}`\n\n{reason}.");
+        let reason = format!("this push runs in /x, {HELD}");
+        let quotes = format!("gh issue create -b 'a push, {HELD}'");
+        assert!(!card_says_held(&card(&quotes, "matched `gh`"), &quotes));
+        assert!(card_says_held(&card(&quotes, &reason), &quotes));
+        assert!(card_says_held(&card("git push", &reason), "git push"));
+        // A card that shows the command in another way is read whole.
+        assert!(card_says_held(&card("git push", &reason), "git  push"));
     }
 
     #[test]

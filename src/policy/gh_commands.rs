@@ -110,7 +110,7 @@ pub(super) fn change(run: &RunCommand) -> Option<GhChange> {
     if noun == "auth" && verb == "status" && run.gets_more_words {
         return Some(change);
     }
-    let reads =NOUNS.contains(&noun) && READ_WORDS.contains(&verb);
+    let reads = NOUNS.contains(&noun) && READ_WORDS.contains(&verb);
     (!reads).then_some(change)
 }
 
