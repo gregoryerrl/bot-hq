@@ -158,6 +158,11 @@ impl CardRow {
         )
     }
 
+    /// How much text a card's row holds.
+    pub const BYTES: &'static str = "octet_length(prompt) + COALESCE(octet_length(options_json), 0) + COALESCE(octet_length(command_text), 0) \
+         + COALESCE(octet_length(picked_option), 0) + COALESCE(octet_length(urgent_reason), 0) + COALESCE(octet_length(run_refusal), 0) \
+         + COALESCE(octet_length(decision_actor_json), 0)";
+
     /// The state the index was made from: any field that is shown or that says
     /// who decided changes it.
     pub fn state(&self) -> i64 {

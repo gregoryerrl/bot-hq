@@ -144,6 +144,8 @@ pub struct Indexer {
     sessions: HashMap<String, i64>,
     documents: HashMap<i64, DocState>,
     cards: HashMap<i64, i64>,
+    /// The last card the sweep that runs has passed; 0 between two sweeps.
+    card: i64,
     /// The Library's files by project and path, with the index's number of each.
     files: HashMap<(String, String), (i64, FileState)>,
     pub counts: Counts,
@@ -207,6 +209,7 @@ impl Indexer {
             sessions: HashMap::new(),
             documents: HashMap::new(),
             cards: HashMap::new(),
+            card: 0,
             files: HashMap::new(),
             counts: Counts::default(),
         };
@@ -529,34 +532,48 @@ impl Indexer {
         Ok(true)
     }
 
-    /// Bring up to date the cards that changed: at most one batch. False when
-    /// nothing is left.
+    /// Bring up to date the next cards, in the order of their numbers: one
+    /// batch is read, whether they changed or not, for the table has nothing
+    /// that tells. False after the last ones; the next call begins at the first.
     pub async fn sweep_cards(&mut self) -> Result<bool, Trouble> {
-        let sql = format!("SELECT {} FROM session_tray", CardRow::columns());
-        let rows: Vec<CardRow> = sqlx::query_as(&sql).fetch_all(&mut self.record).await.record("reading cards")?;
+        let step = "reading cards";
+        // The rows' sizes first, so that one batch never holds much text.
+        let sizes = format!("SELECT id, {} FROM session_tray WHERE id > ? ORDER BY id LIMIT {BATCH_ROWS}", CardRow::BYTES);
+        let ahead: Vec<(i64, i64)> = sqlx::query_as(&sizes).bind(self.card).fetch_all(&mut self.record).await.record(step)?;
+        let (mut last, mut bytes, mut taken) = (self.card, 0, 0);
+        for (id, size) in &ahead {
+            if bytes > 0 && bytes + size > BATCH_BYTES {
+                break;
+            }
+            (last, bytes, taken) = (*id, bytes + size, taken + 1);
+        }
+        let ended = taken == ahead.len() && taken < BATCH_ROWS;
+        let sql = format!("SELECT {} FROM session_tray WHERE id > ? AND id <= ?", CardRow::columns());
+        let rows: Vec<CardRow> = sqlx::query_as(&sql).bind(self.card).bind(last).fetch_all(&mut self.record).await.record(step)?;
+        // Behind the last card there is none any more.
         let there: HashSet<i64> = rows.iter().map(|r| r.id).collect();
-        let gone: Vec<i64> = self.cards.keys().filter(|id| !there.contains(id)).copied().collect();
-        let (known, mask) = (std::mem::take(&mut self.cards), self.mask);
-        let (known, made) = off_thread(move || {
+        let passed = |id: i64| id > self.card && (ended || id <= last);
+        let gone: Vec<i64> = self.cards.keys().filter(|id| passed(**id) && !there.contains(id)).copied().collect();
+        let known: Vec<Option<i64>> = rows.iter().map(|r| self.cards.get(&r.id).copied()).collect();
+        let mask = self.mask;
+        let made = off_thread(move || {
             let mut made: Vec<(i64, i64, Entry)> = Vec::new();
-            for row in rows {
+            for (row, known) in rows.into_iter().zip(known) {
                 let state = row.state();
-                if known.get(&row.id) == Some(&state) {
+                if known == Some(state) {
                     continue;
                 }
                 let (text, _) = parts::card(&row, mask);
                 let entry = Entry { row: FIRST_CARD + row.id, who: row.who(), source: Some(row.id), part: 0, at: row.at, text, session: row.session_id };
                 made.push((row.id, state, entry));
-                if made.len() == BATCH_ROWS {
-                    break;
-                }
             }
-            (known, made)
+            made
         })
         .await?;
-        self.cards = known;
+        let next = if ended { 0 } else { last };
         if made.is_empty() && gone.is_empty() {
-            return Ok(false);
+            self.card = next;
+            return Ok(!ended);
         }
         let step = "writing cards";
         let mut tx = self.index.begin().await.index(step)?;
@@ -579,7 +596,8 @@ impl Indexer {
             self.cards.remove(id);
         }
         self.cards.extend(states);
-        Ok(true)
+        self.card = next;
+        Ok(!ended)
     }
 
     /// Bring up to date the Library's files that changed, as the Library's own

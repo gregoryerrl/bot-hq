@@ -337,6 +337,61 @@ async fn a_card_follows_its_answer_and_goes_with_it() {
     assert!(ask(&index, &question("zebra")).await.is_empty());
 }
 
+/// One call reads one batch of the cards, however much they hold together.
+#[tokio::test]
+async fn the_cards_are_read_a_batch_at_a_time() {
+    let f = fixture().await;
+    for n in 0..10 {
+        f.card(&format!("c-{n}"), &format!("zebra {n} {}", "word ".repeat(60_000)), &["yes"]).await;
+    }
+    let mut indexer = f.indexer().await.unwrap();
+    assert!(indexer.sweep_cards().await.unwrap());
+    assert!((1..=4).contains(&indexer.counts.cards), "one call took {} cards", indexer.counts.cards);
+    all(&mut indexer).await;
+    assert_eq!(indexer.counts.cards, 10);
+    all(&mut indexer).await;
+    assert_eq!(indexer.counts.cards, 10, "once is enough");
+}
+
+/// The cards of several batches follow the record: one that changed behind a
+/// batch in which nothing did, and those that went, wherever they stood.
+#[tokio::test]
+async fn the_cards_of_several_batches_are_followed() {
+    let f = fixture().await;
+    for n in 0..1_100 {
+        f.card(&format!("c-{n}"), "zebra?", &["yes"]).await;
+    }
+    let (index, mut indexer) = f.indexed().await;
+    let mut read = read_options(&f.path.with_file_name(FILE_NAME)).connect().await.unwrap();
+    let mut both = async |indexer: &mut Indexer| {
+        all(indexer).await;
+        let there: Vec<i64> = sqlx::query_scalar("SELECT id FROM session_tray ORDER BY id").fetch_all(f.db.pool()).await.unwrap();
+        let held: Vec<i64> = sqlx::query_scalar("SELECT id - ?1 FROM item WHERE id >= ?1 AND id < ?2 ORDER BY id")
+            .bind(FIRST_CARD)
+            .bind(FIRST_LIBRARY)
+            .fetch_all(&mut read)
+            .await
+            .unwrap();
+        assert_eq!(held, there);
+        there.len()
+    };
+    assert_eq!(both(&mut indexer).await, 1_100);
+    f.answer("c-1099", "a lion", None).await;
+    assert_eq!(both(&mut indexer).await, 1_100);
+    assert_eq!(hits(&f, &index, "lion").await.len(), 1);
+    for (gone, left) in [
+        ("choice_id = 'c-0'", 1_099),
+        ("choice_id = 'c-1099'", 1_098),
+        ("id % 7 = 0", 941),
+        ("id BETWEEN 300 AND 900", 426),
+        ("id > 1000", 342),
+        ("1 = 1", 0),
+    ] {
+        sqlx::query(&format!("DELETE FROM session_tray WHERE {gone}")).execute(f.db.pool()).await.unwrap();
+        assert_eq!(both(&mut indexer).await, left, "{gone}");
+    }
+}
+
 /// A file of the Library is found by its text, its headings and its path, in no
 /// session, and follows what the Library's scan makes of it.
 #[tokio::test]
