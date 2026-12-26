@@ -372,29 +372,34 @@ fn has_cargos_mark(tag: &Path) -> bool {
 }
 
 /// How much a file holds, or all in a folder, sealed ([`seal_entry`]); a link
-/// counts as itself. Not past `until`, nor when something in it cannot be
+/// counts as itself. Not when `late` says that the time is over, asked before
+/// each entry and once more behind the last, nor when something in it cannot be
 /// read. The entries are taken in the order of their names, so the order the
 /// disk gives them in is no difference. No file is opened.
-fn extent_of(path: &Path, until: Instant) -> Result<Extent, Unread> {
+fn extent_of(path: &Path, late: &dyn Fn() -> bool) -> Result<Extent, Unread> {
     let failed = |_: std::io::Error| Unread::Failed;
+    let in_time = || if late() { Err(Unread::Late) } else { Ok(()) };
     let mut bytes = 0u64;
     let mut seal = Sha256::new();
     let mut open = vec![path.to_path_buf()];
     while let Some(next) = open.pop() {
-        if Instant::now() >= until {
-            return Err(Unread::Late);
-        }
+        in_time()?;
         let meta = std::fs::symlink_metadata(&next).map_err(failed)?;
         seal_entry(&mut seal, next.strip_prefix(path).unwrap_or(&next), &meta);
         if meta.is_dir() {
-            let inside = std::fs::read_dir(&next).map_err(failed)?;
-            let mut inside = inside.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>().map_err(failed)?;
+            let mut inside = vec![];
+            for entry in std::fs::read_dir(&next).map_err(failed)? {
+                in_time()?;
+                inside.push(entry.map_err(failed)?.path());
+            }
             inside.sort_unstable();
             open.append(&mut inside);
         } else {
             bytes = bytes.saturating_add(meta.len());
         }
     }
+    // The last read may have been the slow one.
+    in_time()?;
     Ok(Extent { bytes, seal: format!("{:x}", seal.finalize()) })
 }
 
@@ -462,7 +467,7 @@ fn named(worktree: &Path, paths: &[PathBuf], until: Instant, unread: fn(Unread) 
         .map(|path| {
             let at = worktree.join(path);
             let folder = std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir());
-            let exact = extent_of(&at, until);
+            let exact = extent_of(&at, &|| Instant::now() >= until);
             let size = exact.as_ref().map_or_else(|why| unread(*why).to_string(), |e| size_text(e.bytes));
             NamedFile { name: shown_name(path, folder), size, exact }
         })
@@ -1175,6 +1180,38 @@ mod tests {
         assert!(!f.wt.exists());
     }
 
+    /// The time can run out in any read, the last one too: a clock that is late
+    /// from its n-th look on gives no seal, for every n it is asked at, and it is
+    /// asked for each name in a wide folder and once behind the last read.
+    #[test]
+    fn a_read_that_ends_late_seals_nothing() {
+        let asked = |path: &Path, late_from: usize| {
+            let looks = std::cell::Cell::new(0);
+            let read = extent_of(path, &|| {
+                looks.set(looks.get() + 1);
+                looks.get() >= late_from
+            });
+            (read, looks.get())
+        };
+        let dir = TempDir::new().unwrap();
+        let (file, empty, wide) = (dir.path().join("file"), dir.path().join("empty"), dir.path().join("wide"));
+        std::fs::write(&file, "x").unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::create_dir(&wide).unwrap();
+        for n in 0..40 {
+            std::fs::write(wide.join(format!("{n}")), "x").unwrap();
+        }
+        // Before the one entry, and behind it; the wide one also at each name.
+        for (path, looks) in [(&file, 2), (&empty, 2), (&wide, 1 + 40 + 40 + 1)] {
+            let (read, all) = asked(path, usize::MAX);
+            assert!(read.is_ok());
+            assert_eq!(all, looks, "{}", path.display());
+            for late_from in 1..=all {
+                assert_eq!(asked(path, late_from), (Err(Unread::Late), late_from), "{}", path.display());
+            }
+        }
+    }
+
     /// Cargo's mark is a regular file. A pipe under its name would hold the
     /// question and the close for ever, and a link is somebody's.
     #[cfg(unix)]
@@ -1230,15 +1267,15 @@ mod tests {
         std::fs::create_dir(dir.path().join("in")).unwrap();
         std::fs::write(dir.path().join("in/a"), vec![0u8; 1536]).unwrap();
         std::fs::write(dir.path().join("b"), vec![0u8; 512]).unwrap();
-        let later = Instant::now() + Duration::from_secs(60);
-        let read = extent_of(dir.path(), later).unwrap();
+        let in_time = || false;
+        let read = extent_of(dir.path(), &in_time).unwrap();
         assert_eq!(size_text(read.bytes), "2.0 KB");
         // Each entry is in the seal, one without a byte too.
         std::fs::write(dir.path().join("in/empty"), "").unwrap();
-        let more = extent_of(dir.path(), later).unwrap();
+        let more = extent_of(dir.path(), &in_time).unwrap();
         assert!(more.bytes == read.bytes && more.seal != read.seal);
-        assert_eq!(extent_of(dir.path(), Instant::now()), Err(Unread::Late));
-        assert_eq!(extent_of(&dir.path().join("none"), later), Err(Unread::Failed));
+        assert_eq!(extent_of(dir.path(), &|| true), Err(Unread::Late));
+        assert_eq!(extent_of(&dir.path().join("none"), &in_time), Err(Unread::Failed));
         let found = Ignored { files: vec![], build: vec!["in".into()] };
         assert_eq!(named_build(dir.path(), &found, Duration::ZERO)[0].size, "size not read");
         assert_eq!(size_text(1023), "1023 bytes");
