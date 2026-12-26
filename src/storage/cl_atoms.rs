@@ -57,7 +57,8 @@ pub struct RetrievedAtom {
 
 impl Storage {
     /// What `cl_rescan` read of one file, in a single transaction: its atoms, its
-    /// index row's description and the time the file had when it was read. The
+    /// index row (a new one for a new file), with the description and the time
+    /// the file had when it was read. The
     /// time says which text the atoms are of. So a rescan that is refused leaves
     /// the former text under its former time, and one that comes late with an
     /// older text writes its older time too: the next finds the file changed.
@@ -71,6 +72,17 @@ impl Storage {
         mtime: &str,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO cl_index (project_id, file_path, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(project_id, file_path) DO NOTHING",
+        )
+        .bind(project_id)
+        .bind(file_path)
+        .bind(description)
+        .bind(now_utc())
+        .bind(mtime)
+        .execute(&mut *tx)
+        .await?;
         Self::replace_atoms_on(&mut tx, project_id, file_path, atoms, mtime).await?;
         Self::refresh_cl_index_description(&mut *tx, project_id, file_path, description, mtime).await?;
         tx.commit().await?;

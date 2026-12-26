@@ -503,8 +503,6 @@ impl SignalingBridge {
             let WalkedFile { mtime, snippet, body } = walked;
             match by_path.get(rel.as_str()) {
                 None => {
-                    storage.upsert_cl_index(project, rel, snippet, None).await?;
-                    // The row has the time of now; the text is of the file's.
                     storage
                         .index_file_text(project, rel, snippet, &atoms_with_code_hash(body, repo_root.as_deref()), mtime)
                         .await?;
@@ -691,7 +689,13 @@ mod tests {
         let storage = Storage::memory().await.unwrap();
         let bridge = SignalingBridge::new_with(None, Some(tmp.path().into()));
         bridge.set_storage(storage.clone()).await;
-        bridge.cl_rescan("_globals").await.unwrap();
+        // A new file has no row without its text: another rescan would take the
+        // row's time for that of what the index holds.
+        sqlx::query("CREATE TRIGGER refuse BEFORE INSERT ON cl_atoms_content BEGIN SELECT RAISE(ABORT, 'refused'); END").execute(storage.pool()).await.unwrap();
+        assert!(bridge.cl_rescan("_globals").await.is_err());
+        sqlx::query("DROP TRIGGER refuse").execute(storage.pool()).await.unwrap();
+        assert!(storage.get_cl_index("_globals", "notes.md").await.unwrap().is_none());
+        assert_eq!(bridge.cl_rescan("_globals").await.unwrap().added, ["notes.md"]);
 
         std::fs::write(&file, "# Notes\nthe present words\n").unwrap();
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
