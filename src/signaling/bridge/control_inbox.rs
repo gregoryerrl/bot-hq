@@ -150,20 +150,25 @@ impl SignalingBridge {
         for taken in scan.listed.iter().take(RENDERED) {
             events.push(self.inbox_event(storage, &taken.event, card(taken.event.ref_id.as_deref())).await?);
         }
-        let cards: Vec<Value> = open
+        let open_cards: Vec<(&str, Value)> = open
             .iter()
             .filter(|c| asked(&c.session_id) && covered(&c.session_id))
-            .filter(|c| !scan.listed.iter().any(|t| t.event.kind == "decision_pending" && t.event.ref_id.as_deref() == Some(&c.choice_id)))
             .map(|c| {
                 let mut shown = json!({"session": c.session_id, "by": c.agent});
                 add_card(&mut shown, c);
-                shown
+                (c.choice_id.as_str(), shown)
             })
             .collect();
+        // Beside the first `shown` events: not a card that one of them shows.
+        let beside = |shown: usize| -> Vec<&Value> {
+            let on_page = |id: &str| scan.listed[..shown].iter().any(|t| t.event.kind == "decision_pending" && t.event.ref_id.as_deref() == Some(id));
+            open_cards.iter().filter(|(id, _)| !on_page(id)).map(|(_, card)| card).collect()
+        };
 
         let truncated = !watches.is_empty() && oldest.is_some_and(|oldest| from.saturating_add(1) < oldest);
         let reply = |shown: usize, cards_shown: usize, by_session: bool| {
             let counts = if by_session { json!(scan.counts) } else { json!(totals(&scan.counts)) };
+            let cards = beside(shown);
             json!({
                 "events": events[..shown],
                 "events_left_out": scan.listed.len() - shown,
@@ -190,7 +195,7 @@ impl SignalingBridge {
             }
             out = reply(shown, 0, by_session);
         }
-        for n in 1..=cards.len() {
+        for n in 1..=beside(shown).len() {
             let wider = reply(shown, n, by_session);
             if size(&wider) > INBOX_MAX_BYTES {
                 break;
@@ -455,6 +460,29 @@ mod tests {
     async fn watch(r: &Rig, id: &str, sessions: Option<&[&str]>, kinds: Option<&[&str]>) {
         let list = |l: Option<&[&str]>| l.map(|l| l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         r.bridge.control_watch_upsert(&r.storage, &r.actor, id, list(sessions), list(kinds), false).await.unwrap();
+    }
+
+    /// A card is on the page once: by its own event, or among the cards beside
+    /// the events (listed or counted) while that event is on a later page.
+    #[tokio::test]
+    async fn a_card_whose_event_does_not_fit_is_listed_or_counted() {
+        let r = rig().await;
+        watch(&r, "all", None, None).await;
+        for n in 0..30 {
+            journal(&r, "t", "halt_declared", None, &format!("{n} {}", "word ".repeat(60))).await;
+        }
+        card(&r, "t", "late", "gh pr view 1").await;
+        for page in 0.. {
+            let read = inbox(&r, None).await;
+            let on_page = ids(&read, "events", "choice_id").contains(&json!("late"));
+            let beside = read["cards"].as_array().unwrap().len() as i64 + read["cards_left_out"].as_i64().unwrap();
+            assert_eq!(beside, i64::from(!on_page), "page {page}: {read}");
+            if on_page {
+                assert!(page > 0, "more than fits on one page");
+                break;
+            }
+            r.bridge.control_watch_ack(&r.storage, &r.actor, "all", read["marks"]["all"].as_i64().unwrap()).await.unwrap();
+        }
     }
 
     fn ids(read: &Value, list: &str, field: &str) -> Vec<Value> {
