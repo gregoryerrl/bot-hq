@@ -180,7 +180,7 @@ describe("Providers — the slot-shaped runtime wire", () => {
     expect(useContextStore.getState().bySession.s1?.hands).toBeUndefined();
   });
 
-  it.each(["newer", "failed", "taken back"])("decides once after the pending change (%s)", async (caseName) => {
+  it.each(["newer", "failed", "taken back", "already editing"])("decides once after the pending change (%s)", async (caseName) => {
     const { useTrayStaging } = await import("./stores/trayStaging");
     let client!: import("@tanstack/react-query").QueryClient;
     function Probe() { client = useQueryClient(); return null; }
@@ -188,7 +188,10 @@ describe("Providers — the slot-shaped runtime wire", () => {
     await waitFor(() => expect(handlers.has("session:stage_delivered")).toBe(true));
     const key = ["get_staged_response", { sessionId: "s2" }];
     const newer = { id: "B", text: "same words", picks: [] };
-    client.setQueryData(key, { ...newer, id: "A" });
+    // Before A's event the user may already have taken B back or typed
+    // after a failed take-back of A. The local draft is theirs either way.
+    client.setQueryData(key, caseName === "already editing" ? null : { ...newer, id: "A" });
+    const tick = useTrayStaging.getState().delivered.s2;
     localStorage.setItem("bothq:draft:s2", newer.text);
     localStorage.setItem("bothq:draft:s2:files", "attached");
     useTrayStaging.getState().stage("s2", "pick", "Yes");
@@ -216,6 +219,7 @@ describe("Providers — the slot-shaped runtime wire", () => {
     expect(localStorage.getItem("bothq:draft:s2")).toBe(caseName === "taken back" ? "now mine" : newer.text);
     expect(localStorage.getItem("bothq:draft:s2:files")).toBe("attached");
     expect(useTrayStaging.getState().staged.s2).toEqual({ pick: "Yes" });
+    expect(useTrayStaging.getState().delivered.s2).toBe(tick);
     localStorage.removeItem("bothq:draft:s2");
     localStorage.removeItem("bothq:draft:s2:files");
     useTrayStaging.getState().clear("s2");

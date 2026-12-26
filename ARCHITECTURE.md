@@ -434,9 +434,11 @@ twice. Editing the second stage does not replenish the first one's retry budget.
 The delivery event carries the session and stage ids. One listener for both
 shells (`StageDeliverySync`) reads the slot in order with changes to it, even
 when the session page is closed. A newer stage stays in view. A failed read
-clears nothing. An empty slot clears the delivered draft, files and picks and
-advances the composer's delivery tick, preserving a draft taken back during the
-wait and picks held for the user's own press. A merge asks for another read.
+clears nothing. If the window already knew the slot was empty when the event
+arrived, the user owns the draft and the read clears nothing. Otherwise an
+empty slot clears the delivered draft, files and picks and advances the composer's
+delivery tick, preserving a draft taken back during the wait and picks held for
+the user's own press. A merge asks for another read.
 A restart restores the stored words as one response. **It loses the staged
 picks. A crash after posting but before clearing the stored text can deliver
 that text twice.** Only a pending card accepts an answer. A failed pick can
