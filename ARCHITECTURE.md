@@ -483,7 +483,9 @@ a participant begins and no model call is made, whatever started the turn.
   signal again to a group that runs, for at most 3 s (`spawn::read_back`). The
   same goes for a runtime that starts under a Pause, whose first moment is the
   likeliest to lose one. A stop never read back is said in the channel and
-  reads `exit_unconfirmed`.
+  reads `exit_unconfirmed`. On Linux a process whose `/proc` entry is there and
+  cannot be read is asked for its group (`getpgid`): in the group in question,
+  or when that cannot be told either, it counts as running.
 - *Agent actions during a Pause.* An MCP call, a Tool Gate hook, a pre-push hook
   or a posture check of a paused session is refused at admission
   (`pause_admission`), and every agent-written effect checks again at its commit
@@ -709,6 +711,11 @@ the round cap ends it.
    is not put back, nor a halt saying that its declarer cannot work
    (`close_learnings::says_unwell`); an app restart in between leaves the generic
    halt.
+
+   **A ring starts under a controller's hold.** It reads the session's stored
+   halt before its first deal and latches on a hold; while that cannot be read it
+   deals nothing and looks again. A halt that an agent of the session declared is
+   not latched there: a message or a wake that comes after the start deals.
 
    **A user message releasing Pause owns the next deal.** The ring replays
    held state changes before that message, preserving gates, vote retractions
@@ -1278,7 +1285,9 @@ counts native tasks by state, and names in `cannot_be_woken` each controller
 bot-hq cannot give a turn by itself (`SignalingBridge::controller_cannot_be_woken`):
 limited, paused, dead, with no runtime, behind a gate or a restart, or halted
 with no watch to wake it. That reads the session's half of the check a watch's
-wake passes (`session_admission`), so the two cannot disagree. A controller with
+wake passes (`session_admission`), so the two cannot disagree. A condition watch
+whose one ending was delivered has no wake left and does not count
+(`has_a_wake_left`). A controller with
 no runtime is not named while a waking condition watch of its will start it
 (`conditions_start_it`). What does not fit is cut, sessions with no runtime first, and counted in `cut`.
 
@@ -1341,7 +1350,9 @@ summaries/choice chunks and the audit. `action_items` lists the `user_action`
 first, 20 a page, `before_id` the last row's id — as `{id, session_id, title,
 slug, updated_at, done, first_line}` (`done` = the 0099 `dismissed_at`, set
 and cleared by the user alone, on Relay's Day page and at the radio's
-stations: no action here does it);
+stations: no action here does it; the mark itself is taken off by the document's
+last writer, whom a save by the user keeps in the `app_settings` row
+`doc_writers:<session>`);
 `document` reads one whole. `answer` uses the existing core/bridge
 resolution path. Its claim holds a database writer transaction, rereads current
 role/snapshot authority, verifies the choice hash and checks the authenticated
@@ -1354,6 +1365,9 @@ wake row say so before a controller tries; `note` works on it as on any card.
 The production shared AppState constructor binds a weak facade reference, also
 used by HTTP integration fixtures. `send` persists a redacted, system-attributed
 message with a source-scoped retry key (0110), then queues existing ring summons.
+Whom it calls is worked out before it is stored and kept, in the same transaction,
+in the `detail` of its audit row (`{"message_id", "called"}`, participant ids); a
+retry writes no second list. A restart that waits for the message waits for these.
 It neither preempts a live turn nor clears Pause/halts nor overwrites human staging;
 a dormant target stays dormant. `message_status` reads actual delivery receipts.
 Retry tombstones survive message retention and refuse to recreate deleted content
@@ -1369,13 +1383,16 @@ stored first, so a refused one starts nothing; a retry whose message was read
 does nothing. Then a dormant target is started, and one that rests under a halt
 or this controller's own Pause is resumed, each through its own function, with
 its own authority check and audit row. A refused step ends the call, and the
-reply says what was done. Never released: a pending approval gate, a Pause that
+reply says what was done, also when the step that failed came after the release.
+The resume clears the very halt that passed the check, or none: when another one
+stands by then it is refused and the message waits. Never released: a pending
+approval gate, a Pause that
 is not this controller's (a held Pause with no row counts as somebody else's), a
 meeting's work hold, another controller's hold, a halt that waits for a restart
 or whose link cannot be read, and a provider limit's halt whose countdown still runs. A
 dormant target under one of these is not started. `kept_at_rest` is shared with
-`hold`. What stands is read again after a start; as with a `resume` by hand, a
-halt declared between that read and the release is released too. The ticket's
+`hold`. What stands is read again after a start. (A `resume` by hand releases
+whatever stands.) The ticket's
 target is renewed only by the start's own receipt (`with_started_target`), its
 controller's half never. A provider limit's halt without a countdown,
 or whose instant has passed while nothing could wake the session, is released, and `released` says that it was one.
@@ -1398,7 +1415,8 @@ rests under a countdown, a provider limit or a restart's halt. The user's messag
 or a `resume` releases it; an answer to a question is recorded and releases
 nothing. Its `decision_resolved` row names the controller that answered as its
 source, when one did, and under the pick who held the session then
-(`answer_detail` / `answer_parts`): the holder's watch without `kinds` takes
+(`answer_detail` / `answer_parts`; read by the statement that settles the card,
+carried by the event's `ChoiceEnd`): the holder's watch without `kinds` takes
 that row unless the holder gave the answer, and no other controller's does. The
 window reads whose move a halt is by the same derivation without the user's
 answers to cards (`Storage::session_led_by`; a row of `session_user_words` is an
@@ -1607,7 +1625,7 @@ migration 0119). `watch` with a `condition` in place of `sessions`/`kinds` —
 `git_ref {repo_path, ref, from?}`,
 `path {path, until: exists|gone|changed}`, `process {pid}` (unix),
 `time {at}` or `disk {path, below_gib}` (met when less than that is free on the
-volume of `path`, at once if it already is; an expiry says what was free) — plus a `deadline` (RFC 3339 UTC, at most 48 h ahead) and
+volume of `path`; when it already is, the watch ends as it is registered; an expiry says what was free) — plus a `deadline` (RFC 3339 UTC, at most 48 h ahead) and
 `every_secs` (default 60; 30–3600, at least 60 for `ci_run`; `wake` defaults to
 true). Registration validates, reads the baseline once (the ref's commit, the
 path's stat, the process's start time, the free space; `ci_run` resolves the GitHub repository
@@ -1641,7 +1659,7 @@ one included, is retried at `every_secs` and counted in `probe_errors`, with
 `condition_failed` after three in a row ("3 consecutive probe errors; last:
 <line>"). Each kind starts the other's count anew, an answer clears both, and
 from the first error to that answer `condition_base.blind` holds since when and
-with what, which an expiry repeats. A probe still running at the deadline, or
+with what, which an expiry repeats, in room kept for it beside a long reading. A probe still running at the deadline, or
 any answer read after it, ends the watch `condition_expired`. The ending is ONE journal row (kinds
 `condition_met` / `condition_expired` / `condition_failed`, session id
 `condition:<request_id>`, `ref_id` `<watch id>:<owner participant id>`,
@@ -1756,8 +1774,8 @@ the released; one that stays cut has `text_bytes` and `halt_id`), which moves no
 mark. `COUNTED_KINDS`, answered cards, and what a covered
 session journaled that no watch takes are numbers in `counts` (by session, or
 over all when that is too long); every other kind is listed, and a test places
-each of `WATCHABLE_KINDS`. `cards` are the other open cards of covered
-sessions, acknowledged or not, urgent first, in the room that is left
+each of `WATCHABLE_KINDS`. `cards` are the open cards of covered
+sessions whose event the reply does not show, acknowledged or not, urgent first, in the room that is left
 (`cards_left_out`); they hold nothing back. `marks {request_id: up_to}` stop
 before the first event a watch takes that is not in the reply
 (`events_left_out`; `events_elsewhere` when `sessions` narrows the read), so
@@ -1800,16 +1818,19 @@ adds its address to a list that only grows (`Storage::note_account_address`, one
 (`keep_recorded_addresses`, also run by every write that clears or replaces
 one, which fails when it does), and an address that cannot be added is left out of
 the notices. The addresses are read again after a call; while they can't be, its
-answer is held back and only says whether the request went through. The pages of a halt, a document and a card, but not of a history, are cut from the masked
-text, so their offsets and `total_bytes` are that text's; a card's `sha256` is
+answer is held back and only says whether the request went through. The pages of a halt, a document, a card and a history are cut from the masked
+text, so their offsets and `total_bytes` are that text's. A history's bodies are
+read whole for it, their sizes first, up to 8 MiB in one answer; one beyond that is
+left out by name (`body_left_out`). `session_history`, a session's read of its own,
+masks nothing. A card's `sha256` is
 still the row's own. `session` lists an account by its
 folder alone. A card's command is masked in the reply as well; what runs and
 what the user sees are not. A card, and a string that is a JSON array or object,
 is masked by what the strings in it say (`in_json`), not by its letters, where
 the `n` of a line break reads as part of a name; a piece of such a text, as a
-history's page or a preview can be, still is read by its letters. When an address
-is recorded while a card is read, the read is refused and says to read it again. Two edges: a short form (a line of `since`, a
-preview) or a page of a history that ends inside an address's name, before the `@`, shows that piece,
+preview can be, still is read by its letters. When an address
+is recorded while a card or a history is read, the read is refused and says to read it again. Two edges: a short form (a line of `since`, a
+preview) that ends inside an address's name, before the `@`, shows that piece,
 and a text that begins with an address whose name is the end of a recorded one
 (same domain) is masked too. The window shows what it showed. The app log
 says of a start which folder it runs in and whether an account was read, not
@@ -3141,7 +3162,9 @@ rows again before each run, so a cancelled one is not run, and holds the
 restart barrier's lease until the result is stored. A gate approved inside its
 window runs at once, in no line. Each runs through the same `maybe_run_gated` (`deferred`, so the start is not
 re-checked while the end is), its output lands as a `[system]` row linked by
-`set_tray_run_result`, and `ChoiceResolved` refreshes the UI. A persisted,
+`set_tray_run_result`, and `ChoiceResolved` refreshes the UI (as
+`ChoiceEnd::Unanswered`, which the journal skips: a run's start and end are no
+answers). A persisted,
 linked result or refusal then queues a non-preempting `Summon` for the
 enabled issuer (or its next active successor). Live work, Pause, declared
 halts and gates retain control of when that turn runs. Closed sessions,
@@ -4403,7 +4426,9 @@ Nothing restores a database automatically. A person chooses it with the recovery
 
 The supervisor runs from the KEPT executable, so a build's own protocol is used at the install after it: the build that adds the second protocol is itself installed by the first.
 
-`restart_status` reports milestones, the running and source revisions, the alarm and each wake receipt. Its `fast_forward` field distinguishes a confirmed target, a claimed move whose result remains unconfirmed, and a move never claimed. `main_now` gives the current observation when available. `failure` (`src/restart/failure.rs`) says why a `build-failed` or `candidate-refused` restart failed: the step, the recorded reason and at most 2 KB of the step's last output, read from the record's build log when it is asked for (colour codes dropped, private values redacted before the cut, the home folder as `~`). The recorded error names the command, `npm ci` or `scripts/build-release.sh`; the lines that script prints before its steps (cycle check, frontend build, stylesheet check, `cargo build`) name the step. An error that is no command's (a withdrawn grant, the deadline, a changed tree) blames no step: it says how far the build was. A failed qualification has its reason only, because the candidate's checks keep no output. The requester's notice carries the same; another woken session's does not. When the new build runs, every notice says that definitions of bot-hq's tools loaded before the restart may still be the old build's (feedback #259): Claude Code reads the new list when it resumes a conversation, so a new tool appears at once, but it keeps the definition of a tool the conversation already holds until a compaction. bot-hq cannot change that from its side. `restart_cancel` works before the stop barrier closes. The caller and optional `also_wake` sessions receive a system notice. A recipient can give its halt tools `restart_id` to associate that particular halt with completion. For an `also_wake` recipient the outcome also releases a plain halt (feedback #257, `restart_wakes.rs::plain_halt`), when the recipient declared it itself after the request, the asking controller still holds its grant and gave the session's newest instruction, no card is open, and nothing stands that `send` with `deliver: "now"` respects. A countdown and a halt held for a watch stand too. This is decided once, before the notice is posted, and stored in the wake debt (`decided`, `no_turn`), so a later pass or a later build releases nothing more. While another holder has the lock of a wake debt of that session (a Resume, another restart's Pause snapshot), whether the halt is linked cannot be told (`HaltLink::Busy`): the pass looks again for about a second and then leaves the wake owed for the next pass (feedback #275). The requester's notice is written last and names every other recipient that got no turn, with the reason; `restart_status` gives it as `no_turn`. A question that stands only in a halt's own words cannot be told from any other halt. Another halt remains the user’s to release. The halt tools' `hold_for` (a watch's request id, see Condition watches) generalizes the hold to any waking watch; it cannot be combined with `restart_id`. An optional independent watch reads Pushover credentials from the local file configured in `restart_alarm_env`. One sender per restart holds a locked claim; a claim left unlocked by a sender that died before posting is taken over, and a supervisor that fails, or sees the app crash during its half-hour monitor, while its watch is gone sends the alarm in the watch's place. Its recovery command uses the kept executable and checks the live databases before launch. A person runs it at a terminal while bot-hq is down, so each refusal says whether anything changed (`NOT DONE, nothing changed`) and what to do next: wait and run it again while the restart's own supervisor or lock is still live or while a build or `./start` runs in the checkout (`cargo`, `rustc`, `npm run`, the frontend's `node` tools, or the launcher itself, working anywhere in the checkout, checked only once no app of the installed executable is running (the `./start` that launched a running app is its parent); one whose directory cannot be read counts unless it is exiting or a zombie; looked for again under startup admission just before the kept executable is put back, a census rather than a lock), look for the window when a copy already runs, or leave everything as it is and get help outside bot-hq, whose Driver cannot answer while it is down. A legacy installer’s `restart38.owner` that a killed installer or recovery left behind refuses the product too. The refusal reads the owner recorded in it (`[word] <pid> <ps start time>`) and shows the command to remove it by hand only when that pid is gone and no legacy restart script, start or relaunch wrapper of this installation (`<local>/start-or-restore-*.sh`, `<checkout>/scripts/relaunch.sh --detached`), installed bot-hq, build or `./start` of the checkout runs; a pid now running under another start time (either locale's form of it counts as the same), an unreadable record or a failed check keeps the wait. Restart admission does not count those wrappers: a running app's own launch chain holds them. Nothing removes it automatically.
+`restart_status` reports milestones, the running and source revisions, the alarm and each wake receipt. Its `fast_forward` field distinguishes a confirmed target, a claimed move whose result remains unconfirmed, and a move never claimed. `main_now` gives the current observation when available. `failure` (`src/restart/failure.rs`) says why a `build-failed` or `candidate-refused` restart failed: the step, the recorded reason and at most 2 KB of the step's last output, read from the record's build log when it is asked for (colour codes dropped, private values redacted before the cut, the home folder as `~`). The recorded error names the command, `npm ci` or `scripts/build-release.sh`; the lines that script prints before its steps (cycle check, frontend build, stylesheet check, `cargo build`) name the step. An error that is no command's (a withdrawn grant, the deadline, a changed tree) blames no step: it says how far the build was. A failed qualification has its reason only, because the candidate's checks keep no output. The requester's notice carries the same; another woken session's does not. When the new build runs, every notice says that definitions of bot-hq's tools loaded before the restart may still be the old build's (feedback #259): Claude Code reads the new list when it resumes a conversation, so a new tool appears at once, but it keeps the definition of a tool the conversation already holds until a compaction. bot-hq cannot change that from its side. `restart_cancel` works before the stop barrier closes. The caller and optional `also_wake` sessions receive a system notice. A recipient can give its halt tools `restart_id` to associate that particular halt with completion. For an `also_wake` recipient the outcome also releases a plain halt (feedback #257, `restart_wakes.rs::plain_halt`), when the recipient declared it itself after the request, the asking controller still holds its grant and gave the session's newest instruction, no card is open, and nothing stands that `send` with `deliver: "now"` respects. A countdown and a halt held for a watch stand too. This is decided once, before the notice is posted, and stored in the wake debt (`decided`, `no_turn`), so a later pass or a later build releases nothing more. A halt linked by that decision, not by its declarer, is marked so in the debt (`on_authority`): the asker's grant and the newest instruction are read again at each pass and by the ring right before the halt is cleared, and when one no longer holds the halt stands and `no_turn` says why. While another holder has the lock of a wake debt of that session (a Resume, another restart's Pause snapshot), whether the halt is linked cannot be told (`HaltLink::Busy`): the pass looks again for about a second and then leaves the wake owed for the next pass (feedback #275). The requester's notice is written last and names every other recipient that got no turn, with the reason; `restart_status` gives it as `no_turn`. A question that stands only in a halt's own words cannot be told from any other halt. Another halt remains the user’s to release. The halt tools' `hold_for` (a watch's request id, see Condition watches) generalizes the hold to any waking watch; it cannot be combined with `restart_id`. An optional independent watch reads Pushover credentials from the local file configured in `restart_alarm_env`. One sender per restart holds a locked claim; a claim left unlocked by a sender that died before posting is taken over, and a supervisor that fails, or sees the app crash during its half-hour monitor, while its watch is gone sends the alarm in the watch's place. Its recovery command uses the kept executable and checks the live databases before launch. A person runs it at a terminal while bot-hq is down, so each refusal says whether anything changed (`NOT DONE, nothing changed`) and what to do next: wait and run it again while the restart's own supervisor or lock is still live or while a build or `./start` runs in the checkout (`cargo`, `rustc`, `npm run`, the frontend's `node` tools, or the launcher itself, working anywhere in the checkout, checked only once no app of the installed executable is running (the `./start` that launched a running app is its parent); one whose directory cannot be read counts unless it is exiting or a zombie; looked for again under startup admission just before the kept executable is put back, a census rather than a lock), look for the window when a copy already runs, or leave everything as it is and get help outside bot-hq, whose Driver cannot answer while it is down. A legacy installer’s `restart38.owner` that a killed installer or recovery left behind refuses the product too. The refusal reads the owner recorded in it (`[word] <pid> <ps start time>`) and shows the command to remove it by hand only when that pid is gone and no legacy restart script, start or relaunch wrapper of this installation (`<local>/start-or-restore-*.sh`, `<checkout>/scripts/relaunch.sh --detached`), installed bot-hq, build or `./start` of the checkout runs; a pid now running under another start time (either locale's form of it counts as the same), an unreadable record or a failed check keeps the wait. Restart admission does not count those wrappers: a running app's own launch chain holds them. Nothing removes it automatically.
+
+The window's critical list (`status::last_trouble`) says first what the restart that launched the running process left it short of (`old-degraded`, `schemas-unexpected`), whatever a newer restart came to, and otherwise how the newest one ended. It knows that from the restart's record: once five newer ones have settled, that of an `old-degraded` restart can be retired, and the warning goes with it.
 
 The app keeps the five newest settled restart records. It also keeps records needed for recovery or delivery, live helpers, retained checkout or cache evidence, and unrecognized contents. `restart_status` shows a retained checkout and the Cargo cache path and return state. A build that is cancelled, fails or is refused gives back what it took as soon as its command group is confirmed gone (within 15 seconds; otherwise it leaves both to the later cleanup below): it removes its private checkout from the main checkout's worktree list (`git worktree remove --force`, bounded and reaped, `checkout-removed`; `build-tree-kept` when Git refuses) once Git's registration of it is known to be through (`checkout-created`; the add runs to its own bounded end even when a cancel arrives, and a checkout whose `git worktree add` may still run or ended with an unknown outcome, as when the app ended during it, stays for inspection). Every removal is recorded before it acts (`checkout-removing`, then again naming its Git process), so a cleanup after an app that ended during a removal starts another only once that process is confirmed ended. The build hands its Cargo cache to the next build (`cache-returned`) when it was cancelled or its commands ended by themselves and the cache is still apart from the installed target, so the next build is not cold. The record gives up its own claim on the cache (`cache-returned`, then its group marker) before the cache is published, so a failure in between leaves the cache unpublished rather than deletable under a later borrower. A build command whose wait failed otherwise (its deadline, a worker it left running) keeps its group named, and its cache is reclaimed as below. The checkout removal at the end of a successful build cannot be interrupted by a cancel arriving then. Cleanup otherwise leaves Git registrations and compiler caches alone, with one exception: a build whose group outlived the app or the 15 seconds above. When the app ended during a build, its build command's process group (announced in `build-group.json` before it is spawned, then named by its leader) keeps running to its own end, since nothing can bind a signal to a process that is no longer the app's child. The record settles as `ended-unfinished` all the same, and once no member of that group remains (a group announced but never named never qualifies), settlement or a later housekeeping pass (which runs only while no restart owns the installation, so nothing is published or removed under a newer build) removes that build's checkout from the main checkout's worktree list and the Cargo cache it borrowed and never returned (`cache-reclaimed`; `restart_status` shows it as reclaimed); a cancelled build's cache is handed back instead when no other cache was returned meanwhile and it is still apart from the installed target. A cleanup that fails is recorded (`reclaim-failed`) and never keeps the record unfinished. A private retirement ticket lets the app finish an interrupted removal on a later pass. Cleanup and the settlement of an ownerless record take the installation lock only between restart requests: a request waits for a pass in progress and later passes skip while it is handled, and neither runs while a legacy installer owns the installation.
 
