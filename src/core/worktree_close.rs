@@ -29,6 +29,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use specta::Type;
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -332,8 +333,7 @@ fn is_build_output(path: &Path) -> bool {
         return name == ".DS_Store" || name.ends_with(".tsbuildinfo");
     }
     match name {
-        "target" => std::fs::read(path.join("CACHEDIR.TAG"))
-            .is_ok_and(|tag| tag.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55")),
+        "target" => has_cargos_mark(&path.join("CACHEDIR.TAG")),
         "vendor" => path.join("autoload.php").is_file(),
         "gen" => std::fs::read_dir(path).is_ok_and(|entries| {
             let names: Vec<_> = entries.map(|e| e.map(|e| e.file_name())).collect();
@@ -341,6 +341,34 @@ fn is_build_output(path: &Path) -> bool {
         }),
         other => BUILD_FOLDERS.contains(&other),
     }
+}
+
+/// Does this file begin as cargo's cache mark does? Anything can stand under
+/// its name: only a regular file is opened, no link is followed, no pipe is
+/// waited for, and no more is read than the mark has.
+fn has_cargos_mark(tag: &Path) -> bool {
+    const MARK: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+    if !std::fs::symlink_metadata(tag).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let mut open = std::fs::File::options();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // For one that took the file's place since.
+        open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // The same there: a link is opened itself, and is no regular file.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        open.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let Ok(file) = open.open(tag) else { return false };
+    let mut read = Vec::with_capacity(MARK.len());
+    file.metadata().is_ok_and(|meta| meta.is_file()) && file.take(MARK.len() as u64).read_to_end(&mut read).is_ok() && read == MARK
 }
 
 /// How much a file holds, or all in a folder, sealed ([`seal_entry`]); a link
@@ -1104,6 +1132,32 @@ mod tests {
         let fate = close_worktree(&f.base, &wt, &DeleteWord::None);
         assert!(matches!(&fate, WorktreeFate::Removed { deleted } if names(deleted) == BUILD), "{fate:?}");
         assert!(!f.wt.exists());
+    }
+
+    /// Cargo's mark is a regular file. A pipe under its name would hold the
+    /// question and the close for ever, and a link is somebody's.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_or_a_link_is_not_cargos_mark() {
+        let elsewhere = TempDir::new().unwrap();
+        std::fs::write(elsewhere.path().join("tag"), CARGO_TAG).unwrap();
+        for case in ["a pipe", "a link", "another text", "too short", "cargo's"] {
+            let f = Fixture::new();
+            f.put("target/plan.md", "p");
+            let tag = f.wt.join("target/CACHEDIR.TAG");
+            match case {
+                "a pipe" => assert!(std::process::Command::new("mkfifo").arg(&tag).status().unwrap().success()),
+                "a link" => link(&elsewhere.path().join("tag"), &tag),
+                "another text" => f.put("target/CACHEDIR.TAG", &CARGO_TAG.replace("8a", "00")),
+                "too short" => f.put("target/CACHEDIR.TAG", "Signature: 8a"),
+                _ => f.put("target/CACHEDIR.TAG", CARGO_TAG),
+            }
+            let (base, wt) = (f.base.clone(), f.wt.clone());
+            let (say, said) = std::sync::mpsc::channel();
+            std::thread::spawn(move || say.send(preview(&base, &wt).unwrap()));
+            let seen = said.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("{case}: the question waits"));
+            assert_eq!(names(&seen.build).contains(&"target/"), case == "cargo's", "{case}: {seen:?}");
+        }
     }
 
     /// A dialog gets every name. A card and a chat row show ten and an answer
