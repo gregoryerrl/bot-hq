@@ -443,6 +443,28 @@ describe("the Driver radio", () => {
     expect(radio().getByText(/^Declared by /)).toBeInTheDocument();
   });
 
+  it("lists an open card above the Driver's halt, whose reason stays whole below", async () => {
+    const reason = Array.from({ length: 40 }, (_, i) => `Part ${i} of what it says.`).join("\n");
+    halts = [{ session_id: "s-drv", declared_by: "driver", reason, declared_at: "2026-12-21T10:00:00Z", wake_at: null }];
+    pending = [tray("s-1", "approval", "Push the branch?")];
+    renderRelay();
+    await radio().findByRole("region", { name: "Driver of alpha" });
+    fireEvent.click(radio().getByRole("tab", { name: "Standing" }));
+    const whole = () => radio().getByText((_, el) => el?.tagName === "P" && el.textContent === reason);
+    const above = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const mine = await radio().findByRole("region", { name: "Your move" });
+    const row = within(mine).getByRole("button", { name: /Push the branch\?/ });
+    expect(above(row, whole())).toBe(true);
+    // The Driver's own row comes after the cards, and the halt before what is watched.
+    expect(above(row, within(mine).getByRole("button", { name: /^alpha driver/ }))).toBe(true);
+    expect(mine).not.toContainElement(whole());
+    expect(above(whole(), radio().getByRole("region", { name: "Watching" }))).toBe(true);
+    // Without a card the halt stands on top.
+    cardless = true;
+    act(() => fire("session:pending_choice", { session_id: "s-drv" }));
+    await waitFor(() => expect(above(whole(), radio().getByRole("region", { name: "Your move" }))).toBe(true));
+  });
+
   it("says an ordinary halt is the user's move once its wake has passed, and counts it", async () => {
     cardless = true;
     halts = [

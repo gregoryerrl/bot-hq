@@ -441,9 +441,7 @@ function Tuned({
       </div>
       {pane === "standing" && (
         <div className="rl-rscroll">
-          {station ? (
-            <DriverRecord station={station} now={now} />
-          ) : (
+          {!station && (
             <p className="rl-note">
               {place.line}. Here stands what no Driver directed yet, or only one that is closed or no longer in control, while its
               project has no Driver open.
@@ -458,6 +456,7 @@ function Tuned({
             docs={docs}
             onDocs={() => onPane("docs")}
             onChat={() => onPane("chat")}
+            record={station && <DriverRecord station={station} now={now} />}
           />
         </div>
       )}
@@ -520,7 +519,9 @@ function DriverRecord({ station, now }: { station: Station; now: number }) {
 
 /** What the counts stand for: what waits on the user by its parts, the cards
  *  first and the documents as one row that leads to Docs, then the items by
- *  move. One of another project than its Driver's says which. */
+ *  move. One of another project than its Driver's says which. The Driver's
+ *  `record` is as long as its halt's words: it stands on top, and under what
+ *  waits on the user while a card does, so that no halt hides a card. */
 function Moves({
   place,
   station,
@@ -530,6 +531,7 @@ function Moves({
   docs,
   onDocs,
   onChat,
+  record,
 }: {
   place: Station | Undriven;
   station: Station | null;
@@ -539,6 +541,7 @@ function Moves({
   docs: StationDocsRead;
   onDocs: () => void;
   onChat: () => void;
+  record: ReactNode;
 }) {
   const navigate = useNavigate();
   // A session opens in place, one at a time, wherever its row stands: it stays
@@ -606,9 +609,11 @@ function Moves({
   const moves = typeof place.project === "string" || place.items.length > 0 ? MOVES : MOVES.slice(0, 1);
   const own = place.yours.docs;
   const unread = docs.failed && !docs.items;
+  const cardsFirst = place.yours.cards.length > 0;
   return (
     <div ref={list}>
-      {moves.map((m) => (
+      {!cardsFirst && record}
+      {moves.map((m) => [
         <section key={m} aria-label={MOVE_LABEL[m]}>
           <h3 className="rl-sect">
             {MOVE_LABEL[m]} · {place.counts[m]}
@@ -620,15 +625,15 @@ function Moves({
           ) : (
             place.counts[m] === 0 && <p className="rl-empty">Nothing here.</p>
           )}
+          {m === "yours" &&
+            place.yours.cards.map((c) => <CardRow key={c.choice_id} card={c} onClick={() => onCard(c.choice_id)} />)}
           {m === "yours" && station?.yours.ownHalt && (
-            // Its reason stands whole above; the chat is where it is answered.
+            // Its reason stands whole in the record; the chat is where it is answered.
             <button type="button" className="rl-rcard rl-opens" onClick={onChat}>
               {station.title}
               <span>{station.haltWords}</span>
             </button>
           )}
-          {m === "yours" &&
-            place.yours.cards.map((c) => <CardRow key={c.choice_id} card={c} onClick={() => onCard(c.choice_id)} />)}
           {m === "yours" && replied && (
             <p className="rl-note" role="status">
               Sent to “{replied}”.
@@ -717,8 +722,9 @@ function Moves({
               </Fragment>
             );
           })}
-        </section>
-      ))}
+        </section>,
+        m === "yours" && cardsFirst && <Fragment key="record">{record}</Fragment>,
+      ])}
       {station && typeof station.project !== "string" && (
         <p className="rl-empty">
           {station.project === null
