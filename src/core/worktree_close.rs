@@ -13,8 +13,8 @@
 //!   list that is another one by then deletes nothing;
 //!   What could not be read in time was not shown for what it is: no word
 //!   deletes it, and the worktree stays with it;
-//! - changed or untracked files, a lock, or a read that failed: nothing is
-//!   touched.
+//! - changed or untracked files, a lock, a read that failed, or a path that is
+//!   not the session's own worktree any more: nothing is touched.
 //!
 //! What is said is names and sizes, never contents. What counts as build
 //! output is a short list of what a tool makes again ([`is_build_output`]);
@@ -234,12 +234,44 @@ fn path_of(bytes: &[u8]) -> Result<PathBuf> {
     }
 }
 
+/// The folder git's answer to `asked` names, as the disk has it.
+fn git_folder(at: &Path, asked: &str) -> Result<PathBuf> {
+    let said = git_out(at, &["rev-parse", asked])?;
+    let folder = at.join(path_of(said.strip_suffix(b"\n").unwrap_or(&said))?);
+    folder.canonicalize().with_context(|| format!("no folder for {asked}"))
+}
+
+/// Why this path is not the worktree that `base_repo` has there, or `None`
+/// when it is. bot-hq deletes files in it itself, where git would have looked:
+/// the path is a stored one, and something else can stand there by now.
+fn not_its_own(base_repo: &Path, worktree: &Path) -> Result<Option<&'static str>> {
+    // The two folders that are the session's. Those above are the data
+    // folder's, which may well stand on another disk.
+    for own in [Some(worktree), worktree.parent()].into_iter().flatten() {
+        if std::fs::symlink_metadata(own)?.is_symlink() {
+            return Ok(Some("its path is a link to another folder"));
+        }
+    }
+    if git_folder(worktree, "--git-common-dir")? != git_folder(base_repo, "--git-common-dir")? {
+        return Ok(Some("a worktree of another repository stands at its path"));
+    }
+    // What git keeps of this worktree names the `.git` file it belongs to.
+    let record = git_folder(worktree, "--git-dir")?;
+    let of = std::fs::read(record.join("gitdir")).context("no worktree's record")?;
+    let of = record.join(path_of(of.trim_ascii_end())?);
+    let of = of.parent().and_then(|folder| folder.canonicalize().ok());
+    Ok((of != Some(worktree.canonicalize()?)).then_some("git has another folder for the worktree at its path"))
+}
+
 /// The ignored entries, or why the worktree is kept whole.
-fn look(worktree: &Path) -> std::result::Result<Ignored, String> {
+fn look(base_repo: &Path, worktree: &Path) -> std::result::Result<Ignored, String> {
     let unread = |e: anyhow::Error| format!("its files could not be read ({e:#})");
     // A main checkout is never a session's own worktree: its `.git` is a folder.
     if !worktree.join(".git").is_file() {
         return Err("it is not a linked worktree".into());
+    }
+    if let Some(why) = not_its_own(base_repo, worktree).map_err(unread)? {
+        return Err(why.into());
     }
     let lock = git_out(worktree, &["rev-parse", "--git-path", "locked"]).map_err(unread)?;
     let lock = path_of(lock.strip_suffix(b"\n").unwrap_or(&lock)).map_err(unread)?;
@@ -443,15 +475,15 @@ fn digest_of(found: &Ignored, files: &[NamedFile]) -> String {
 }
 
 /// What closing would do with this worktree now. `None` when there is none.
-pub fn preview(worktree: &Path) -> Option<WorktreePreview> {
-    preview_within(worktree, SIZING)
+pub fn preview(base_repo: &Path, worktree: &Path) -> Option<WorktreePreview> {
+    preview_within(base_repo, worktree, SIZING)
 }
 
-fn preview_within(worktree: &Path, sizing: Duration) -> Option<WorktreePreview> {
+fn preview_within(base_repo: &Path, worktree: &Path, sizing: Duration) -> Option<WorktreePreview> {
     if !worktree.exists() {
         return None;
     }
-    Some(match look(worktree) {
+    Some(match look(base_repo, worktree) {
         Err(why) => WorktreePreview { kept_whole: Some(why), ..Default::default() },
         Ok(found) => {
             let files = named_files(worktree, &found, sizing);
@@ -495,7 +527,7 @@ fn close_within(base_repo: &Path, worktree: &Path, word: &DeleteWord, sizing: Du
         files,
         deleted,
     };
-    let found = match look(worktree) {
+    let found = match look(base_repo, worktree) {
         Ok(found) => found,
         Err(why) => return kept(why, vec![], vec![]),
     };
@@ -509,7 +541,7 @@ fn close_within(base_repo: &Path, worktree: &Path, word: &DeleteWord, sizing: Du
     // Reading the sizes took its time: is it still that list? What came
     // meanwhile would go with the worktree, and nobody would be told.
     sized();
-    let now = match look(worktree) {
+    let now = match look(base_repo, worktree) {
         Ok(now) => now,
         Err(why) => return kept(why, vec![], vec![]),
     };
@@ -680,7 +712,7 @@ mod tests {
         f.build_output();
         f.put("REPORT.md", "what I found");
         f.put("web/run.log", "a log is somebody's file");
-        let card = preview(&f.wt).unwrap().card_line().unwrap();
+        let card = preview(&f.base, &f.wt).unwrap().card_line().unwrap();
         let fate = f.close(DeleteWord::None);
         let WorktreeFate::Kept { files, deleted, .. } = &fate else { panic!("{fate:?}") };
         assert_eq!(names(files), ["REPORT.md", "web/run.log"]);
@@ -705,7 +737,7 @@ mod tests {
     fn a_worktree_with_only_build_output_is_removed() {
         let f = Fixture::new();
         f.build_output();
-        let card = preview(&f.wt).unwrap().card_line().unwrap();
+        let card = preview(&f.base, &f.wt).unwrap().card_line().unwrap();
         assert!(card.starts_with("Deleted with its worktree, as build output: "), "{card}");
         let fate = f.close(DeleteWord::None);
         let WorktreeFate::Removed { deleted } = &fate else { panic!("{fate:?}") };
@@ -714,12 +746,12 @@ mod tests {
         assert!(fate.row().unwrap().contains("`target/`"));
 
         let f = Fixture::new();
-        assert_eq!(preview(&f.wt).unwrap().card_line(), None, "nothing ignored: nothing to say");
+        assert_eq!(preview(&f.base, &f.wt).unwrap().card_line(), None, "nothing ignored: nothing to say");
         let fate = f.close(DeleteWord::None);
         assert_eq!(fate, WorktreeFate::Removed { deleted: vec![] });
         assert_eq!(fate.row(), None);
         assert_eq!(f.close(DeleteWord::None), WorktreeFate::Gone);
-        assert_eq!(preview(&f.wt), None);
+        assert_eq!(preview(&f.base, &f.wt), None);
     }
 
     /// The word of whoever decides the close: the files go too, and are named.
@@ -765,7 +797,7 @@ mod tests {
                 assert!(reason.starts_with(want), "{case}: {reason}");
                 assert!(files.is_empty() && deleted.is_empty(), "{case}");
                 assert!(f.wt.join("target/debug/app").exists() && f.wt.join("REPORT.md").exists(), "{case}: whole");
-                assert_eq!(preview(&f.wt).unwrap().kept_whole.as_ref(), Some(reason), "{case}: said before too");
+                assert_eq!(preview(&f.base, &f.wt).unwrap().kept_whole.as_ref(), Some(reason), "{case}: said before too");
             }
             if !dot_git.is_empty() {
                 f.put(".git", &dot_git);
@@ -830,7 +862,7 @@ mod tests {
     /// nothing is deleted then, and what is there is named.
     #[test]
     fn the_word_for_a_shown_list_deletes_that_list_only() {
-        let shown = |f: &Fixture| DeleteWord::Shown(preview(&f.wt).unwrap().digest);
+        let shown = |f: &Fixture| DeleteWord::Shown(preview(&f.base, &f.wt).unwrap().digest);
         let fresh = || {
             let f = Fixture::new();
             f.build_output();
@@ -890,8 +922,8 @@ mod tests {
             let f = fresh();
             let a = f.wt.join("notes/deep/a.md");
             dated(&a);
-            let seen = preview(&f.wt).unwrap();
-            assert_eq!(preview(&f.wt).unwrap(), seen, "{case}: read again, the same list");
+            let seen = preview(&f.base, &f.wt).unwrap();
+            assert_eq!(preview(&f.base, &f.wt).unwrap(), seen, "{case}: read again, the same list");
             match case {
                 "renamed" => std::fs::rename(&a, f.wt.join("notes/deep/c.md")).unwrap(),
                 "a file of its own" => f.put("REPORT.md", "REPORT"),
@@ -904,7 +936,7 @@ mod tests {
                 dated(&a);
             }
             let sizes = |p: &WorktreePreview| p.files.iter().map(|f| f.size.clone()).collect::<Vec<_>>();
-            assert_eq!(sizes(&preview(&f.wt).unwrap()), sizes(&seen), "{case}: it looks the same");
+            assert_eq!(sizes(&preview(&f.base, &f.wt).unwrap()), sizes(&seen), "{case}: it looks the same");
             let fate = f.close(DeleteWord::Shown(seen.digest));
             let WorktreeFate::Kept { reason, deleted, .. } = &fate else { panic!("{case}: {fate:?}") };
             assert!(reason.contains("not those that the dialog showed") && deleted.is_empty(), "{case}: {fate:?}");
@@ -921,7 +953,7 @@ mod tests {
             f.build_output();
             f.put("notes/a.md", "a");
             f.put("REPORT.md", "what I found");
-            let seen = preview_within(&f.wt, Duration::ZERO).unwrap();
+            let seen = preview_within(&f.base, &f.wt, Duration::ZERO).unwrap();
             assert!(seen.files.iter().all(|f| f.size == "could not be read in time, kept"), "{seen:?}");
             assert!(seen.card_line().unwrap().contains("`notes/` (could not be read in time, kept)"), "{seen:?}");
             assert_eq!(seen.digest, "", "nothing to offer a word for");
@@ -956,7 +988,7 @@ mod tests {
         if std::fs::read_dir(&closed).is_ok() {
             return mode(0o755); // root reads everything
         }
-        let seen = preview(&f.wt).unwrap();
+        let seen = preview(&f.base, &f.wt).unwrap();
         assert!(!seen.digest.is_empty(), "REPORT.md was read");
         let fate = f.close(DeleteWord::Shown(seen.digest));
         mode(0o755);
@@ -982,7 +1014,7 @@ mod tests {
                 f.put("gen/schemas/desktop.json", "{}");
                 f.put("target/CACHEDIR.TAG", CARGO_TAG);
                 let word = match word {
-                    "shown" => DeleteWord::Shown(preview(&f.wt).unwrap().digest),
+                    "shown" => DeleteWord::Shown(preview(&f.base, &f.wt).unwrap().digest),
                     "unseen" => DeleteWord::Unseen,
                     _ => DeleteWord::None,
                 };
@@ -1000,6 +1032,80 @@ mod tests {
         }
     }
 
+    /// The path is a stored one. When something else stands there by now, a
+    /// link or another worktree, none of its files is this session's to delete.
+    #[test]
+    fn a_path_that_is_not_the_sessions_worktree_any_more_loses_nothing() {
+        for case in ["another repository's", "another session's", "a link", "a link above it"] {
+            if cfg!(windows) && case.starts_with("a link") {
+                continue; // a link there needs a right that a test may not have
+            }
+            let (f, other) = (Fixture::new(), Fixture::new());
+            // The other one holds a report, so its build output would go by itself.
+            let theirs = match case {
+                "another repository's" => other.wt.clone(),
+                _ => {
+                    let theirs = session_worktree_path(f._data.path(), "s-2", &f.base).unwrap();
+                    ensure_worktree(&f.base, &theirs, &branch_for_session("s-2")).unwrap();
+                    theirs
+                }
+            };
+            for (path, text) in [("target/CACHEDIR.TAG", CARGO_TAG), ("REPORT.md", "theirs")] {
+                std::fs::create_dir_all(theirs.join(path).parent().unwrap()).unwrap();
+                std::fs::write(theirs.join(path), text).unwrap();
+            }
+            std::fs::remove_dir_all(&f.wt).unwrap();
+            let above = f.wt.parent().unwrap();
+            let (at, want) = match case {
+                "a link" => {
+                    link(&theirs, &f.wt);
+                    (theirs, "its path is a link")
+                }
+                "a link above it" => {
+                    std::fs::remove_dir(above).unwrap();
+                    link(theirs.parent().unwrap(), above);
+                    (theirs, "its path is a link")
+                }
+                _ => {
+                    std::fs::rename(&theirs, &f.wt).unwrap();
+                    let want = if case.contains("repository") { "a worktree of another repository" } else { "git has another folder" };
+                    (f.wt.clone(), want)
+                }
+            };
+            for word in [DeleteWord::None, DeleteWord::Unseen, DeleteWord::Shown(String::new())] {
+                let fate = f.close(word);
+                let WorktreeFate::Kept { reason, files, deleted, .. } = &fate else { panic!("{case}: {fate:?}") };
+                assert!(reason.contains(want) && files.is_empty() && deleted.is_empty(), "{case}: {fate:?}");
+                assert_eq!(preview(&f.base, &f.wt).unwrap().kept_whole.as_ref(), Some(reason), "{case}: said before too");
+                assert!(at.join("target/CACHEDIR.TAG").exists() && at.join("REPORT.md").exists(), "{case}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn link(to: &Path, at: &Path) {
+        std::os::unix::fs::symlink(to, at).unwrap();
+    }
+    #[cfg(windows)]
+    fn link(to: &Path, at: &Path) {
+        std::os::windows::fs::symlink_dir(to, at).unwrap();
+    }
+
+    /// A data folder that is itself reached by a link is no other place.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_above_the_sessions_folder_is_no_redirection() {
+        let f = Fixture::new();
+        f.build_output();
+        let elsewhere = TempDir::new().unwrap();
+        let data = elsewhere.path().join("data");
+        link(f._data.path(), &data);
+        let wt = session_worktree_path(&data, "s-1", &f.base).unwrap();
+        let fate = close_worktree(&f.base, &wt, &DeleteWord::None);
+        assert!(matches!(&fate, WorktreeFate::Removed { deleted } if names(deleted) == BUILD), "{fate:?}");
+        assert!(!f.wt.exists());
+    }
+
     /// A dialog gets every name. A card and a chat row show ten and an answer
     /// 200, then a count; a name cannot break out of its line.
     #[test]
@@ -1008,7 +1114,7 @@ mod tests {
         for i in 0..203 {
             f.put(&format!("run-{i:03}.log"), "l");
         }
-        let seen = preview(&f.wt).unwrap();
+        let seen = preview(&f.base, &f.wt).unwrap();
         assert_eq!(seen.files.len(), 203);
         assert!(seen.files.iter().all(|f| f.size == "1 bytes"), "each with its size");
         assert!(seen.card_line().unwrap().ends_with(", 193 more."), "{:?}", seen.card_line());

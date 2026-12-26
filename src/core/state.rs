@@ -1706,9 +1706,9 @@ impl AppState {
 
     /// Is `shown` still the list of the ignored files in the session's worktree?
     async fn lists_as_shown(&self, id: &str, shown: &str) -> Result<bool> {
-        let row = self.storage.get_session(id).await?.filter(|row| row.base_repo_path.is_some());
-        let Some(worktree) = row.and_then(|row| row.working_repo_path) else { return Ok(false) };
-        let seen = tokio::task::spawn_blocking(move || crate::core::worktree_close::preview(std::path::Path::new(&worktree)))
+        let row = self.storage.get_session(id).await?;
+        let Some((base, worktree)) = row.and_then(|row| row.base_repo_path.zip(row.working_repo_path)) else { return Ok(false) };
+        let seen = tokio::task::spawn_blocking(move || crate::core::worktree_close::preview(std::path::Path::new(&base), std::path::Path::new(&worktree)))
             .await
             .context("reading the files in the session's worktree")?;
         Ok(seen.is_some_and(|seen| seen.digest == shown))
@@ -4007,7 +4007,7 @@ mod tests {
         sqlx::query("UPDATE sessions SET working_repo_path = ?, base_repo_path = ? WHERE id = 's1'")
             .bind(wt.to_str().unwrap()).bind(base.to_str().unwrap()).execute(storage.pool()).await.unwrap();
         state.epilogue_in_flight.lock().await.insert("s1".into());
-        let shown = || crate::core::worktree_close::preview(&wt).map(|seen| seen.digest);
+        let shown = || crate::core::worktree_close::preview(&base, &wt).map(|seen| seen.digest);
         let fate = state.close_session_by_user("s1", false, shown()).await.unwrap().unwrap();
         assert_eq!(fate, WorktreeFate::Later);
         assert_eq!(fate.json()["state"], "later");
@@ -4028,7 +4028,7 @@ mod tests {
         let (base, wt) = crate::core::worktree_close::worktree_with_a_report(tmp.path(), "s1");
         sqlx::query("UPDATE sessions SET working_repo_path = ?, base_repo_path = ? WHERE id = 's1'")
             .bind(wt.to_str().unwrap()).bind(base.to_str().unwrap()).execute(storage.pool()).await.unwrap();
-        let shown = || Some(crate::core::worktree_close::preview(&wt).unwrap().digest);
+        let shown = || Some(crate::core::worktree_close::preview(&base, &wt).unwrap().digest);
         let seen = shown();
         std::fs::write(wt.join("REPORT.md"), "what I found, and more").unwrap();
         for word in [seen, Some(String::new())] {

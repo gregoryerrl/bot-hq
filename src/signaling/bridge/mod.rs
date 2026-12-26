@@ -2352,9 +2352,9 @@ impl SignalingBridge {
     async fn worktree_at_close(&self, session_id: &str) -> Option<crate::core::worktree_close::WorktreePreview> {
         let storage = self.storage.lock().await.clone()?;
         let row = storage.get_session(session_id).await.ok()??;
-        row.base_repo_path?;
+        let base = std::path::PathBuf::from(row.base_repo_path?);
         let worktree = std::path::PathBuf::from(row.working_repo_path?);
-        tokio::task::spawn_blocking(move || crate::core::worktree_close::preview(&worktree)).await.ok()?
+        tokio::task::spawn_blocking(move || crate::core::worktree_close::preview(&base, &worktree)).await.ok()?
     }
 
     /// The close card's recap (0081): everything the three close nudges used

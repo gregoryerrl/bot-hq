@@ -1293,8 +1293,8 @@ pub async fn check_session_dirty(
 
 async fn session_dirty(storage: &Storage, session_id: &str) -> Result<SessionDirty, AppError> {
     let session = storage.get_session(session_id).await.map_err(|e| AppError::DbError(e.to_string()))?;
-    let Some((path, own)) = session
-        .and_then(|s| Some((s.working_repo_path.filter(|p| !p.is_empty())?, s.base_repo_path.is_some())))
+    let Some((path, base)) =
+        session.and_then(|s| Some((s.working_repo_path.filter(|p| !p.is_empty())?, s.base_repo_path)))
     else {
         return Ok(SessionDirty::default());
     };
@@ -1304,7 +1304,7 @@ async fn session_dirty(storage: &Storage, session_id: &str) -> Result<SessionDir
         SessionDirty {
             has_repo: true,
             dirty_count: crate::core::worktree::working_tree_dirty_count(path),
-            worktree: if own { crate::core::worktree_close::preview(path) } else { None },
+            worktree: base.and_then(|base| crate::core::worktree_close::preview(Path::new(&base), path)),
         }
     })
     .await
