@@ -518,6 +518,30 @@ impl Storage {
         Ok(res.rows_affected() > 0)
     }
 
+    /// [`Self::clear_session_halt_if_owned`] on the authority of a controller:
+    /// in the same transaction it still holds its grant and gave the session's
+    /// newest instruction, or nothing is cleared.
+    #[cfg(unix)]
+    pub(crate) async fn clear_session_halt_for(&self, session_id: &str, halt_id: &str, declared_by: &str, (asker, slug): (&str, &str)) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::controller_actor_on(&mut tx, asker, slug).await?;
+        if Self::session_directed_by_on(&mut tx, session_id).await? != super::DirectedBy::Controller(asker.to_string()) {
+            return Ok(false);
+        }
+        let cleared = sqlx::query(
+            "UPDATE sessions SET halt_declared_by = NULL, halt_reason = NULL, halt_declared_at = NULL, \
+             halt_wake_at = NULL, halt_id = NULL WHERE id = ? AND halt_id = ? AND halt_declared_by = ?",
+        )
+        .bind(session_id)
+        .bind(halt_id)
+        .bind(declared_by)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(cleared > 0)
+    }
+
     pub async fn session_halt(
         &self,
         session_id: &str,

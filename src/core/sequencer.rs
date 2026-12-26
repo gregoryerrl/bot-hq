@@ -1014,7 +1014,9 @@ pub enum SequencerCommand {
     RuntimeIdle { participant_id: i64, report: crate::agents::turn_status::RuntimeIdle },
     CheckStalled { slug: String, epoch: u64 },
     #[cfg(unix)]
-    RestartWake { participant_id:i64, notice:i64, halt:Option<(String,String)> },
+    /// `halt`: the one it releases, by id and declarer. `asker`: the controller
+    /// (session, slug) on whose authority, when the declarer did not link it.
+    RestartWake { participant_id:i64, notice:i64, halt:Option<(String,String)>, asker:Option<(String,String)> },
     /// A temporary halt's countdown has passed (the bridge's timer). The ring
     /// owns the release: it clears the slot — only if it still holds THIS
     /// halt — only when it can deal at once, and deals the declarer's turn as
@@ -2445,7 +2447,7 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             bridge.forget_released_halt(&deps.session_id, None);
         }
         #[cfg(unix)]
-        if let SequencerCommand::RestartWake {participant_id,notice,halt} = cmd {
+        if let SequencerCommand::RestartWake {participant_id,notice,halt,asker} = cmd {
             // The persistent receipt worker retries. Never enqueue multiple
             // summons behind Pause, boot, an occupied turn or a different halt,
             // nor ahead of a staged response that owns this boundary: its turn
@@ -2465,7 +2467,11 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             if let Some(bridge)=&deps.bridge { state.halt_handoff=Some(bridge.begin_halt_handoff(&deps.session_id)); }
             match deps.storage.session_halt_owner(&deps.session_id).await {
                 Ok(Some((Some(current),by))) if halt.as_ref()==Some(&(current.clone(),by.clone())) => {
-                    if !deps.storage.clear_session_halt_if_owned(&deps.session_id,&current,&by).await.unwrap_or(false) {continue;}
+                    let cleared = match &asker {
+                        Some((session,slug)) => deps.storage.clear_session_halt_for(&deps.session_id,&current,&by,(session,slug)).await,
+                        None => deps.storage.clear_session_halt_if_owned(&deps.session_id,&current,&by).await,
+                    };
+                    if !cleared.unwrap_or(false) {continue;}
                     if !matches!(deps.storage.session_halt(&deps.session_id).await,Ok(None)) {continue;}
                     state.halted_pending_user=false;
                     if let Some(bridge)=&deps.bridge {

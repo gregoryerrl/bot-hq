@@ -254,6 +254,91 @@ async fn wake_is_dealt(f: &mut Fixture, r: &crate::restart::record::Record, fini
     assert!(f.state.storage.session_halt("s1").await.unwrap().is_none());
 }
 
+/// The wake is tried until it is received, and each time on the authority that
+/// decided it: one the asker lost since, or a newer instruction from somebody
+/// else, and the halt stands and the record says why. The ring asks once more
+/// in the step that clears the halt.
+#[tokio::test]
+async fn a_restart_wake_asks_again_on_whose_authority_it_releases() {
+    use crate::restart::wake::LockedDebt;
+    let read = async |r: &crate::restart::record::Record, s1: &crate::restart::record::Recipient| {
+        let owed = LockedDebt::get(r, s1).await.unwrap();
+        (owed.debt.on_authority, owed.debt.associated_halt.clone(), owed.debt.no_turn.clone())
+    };
+    // "older": decided by a build that did not write down who linked the halt.
+    for (case, why) in [("grant", Some("holds no grant now")), ("newer", Some("its newest instruction is not from")), ("older", Some("holds no grant now")), ("none", None)] {
+        let mut f = driver_fixture(true).await;
+        other_session(&f, "other", true).await;
+        let (r, s1) = owed_wake(&f).await;
+        let halt = f.state.storage.session_halt_snapshot("s1").await.unwrap().unwrap().halt_id;
+        // The first pass decides and posts, and the ring does not hear of it.
+        let (deaf, heard) = mpsc::channel(1);
+        drop(heard);
+        f.state.bridge.register_session_sequencer("s1".into(), deaf).await;
+        let mut finished = std::collections::HashSet::new();
+        wake_pass(&f, &mut finished).await;
+        assert_eq!(read(&r, &s1).await, (Some(true), halt.clone(), None), "{case}");
+        if case == "older" {
+            let mut owed = LockedDebt::get(&r, &s1).await.unwrap();
+            owed.debt.on_authority = None;
+            owed.save().unwrap();
+        }
+        match case {
+            "grant" | "older" => {
+                sqlx::query("UPDATE session_participants SET capabilities = '[]' WHERE session_id = 'asker'").execute(f.state.storage.pool()).await.unwrap();
+            }
+            "newer" => instruct(&f, "other", "brief-2", "s1").await,
+            _ => {}
+        }
+        f.state.bridge.register_session_sequencer("s1".into(), f.ring.clone()).await;
+        let Some(why) = why else {
+            wake_is_dealt(&mut f, &r, &mut finished).await;
+            f.end().await;
+            continue;
+        };
+        // What the ring was told before the authority went.
+        let notice = LockedDebt::get(&r, &s1).await.unwrap().debt.notice_message_id.unwrap();
+        let asker = Some(("asker".to_string(), "hands".to_string()));
+        let told = SequencerCommand::RestartWake { participant_id: s1.participant, notice, halt: Some((halt.clone().unwrap(), s1.slug.clone())), asker };
+        f.ring.send(told).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(200), f.seats[0].input.recv()).await.is_err(), "{case}: the ring");
+        for _ in 0..2 {
+            wake_pass(&f, &mut finished).await;
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(200), f.seats[0].input.recv()).await.is_err(), "{case}: no turn");
+        assert_eq!(f.state.storage.session_halt_snapshot("s1").await.unwrap().unwrap().halt_id, halt, "{case}");
+        let (on_authority, linked, no_turn) = read(&r, &s1).await;
+        assert_eq!((on_authority, linked), (Some(false), None), "{case}: a halt like any other");
+        assert!(no_turn.as_ref().is_some_and(|no_turn| no_turn.contains(why)), "{case}: {no_turn:?}");
+        assert_eq!(restart_notices(&f, "s1").await.len(), 1, "{case}: the notice waits for its next turn");
+        f.end().await;
+    }
+}
+
+/// The asker's own halt was linked by nobody but itself, also in a record of a
+/// build that did not write that down: its wake is not held back by the check.
+#[tokio::test]
+async fn an_older_record_of_the_askers_own_halt_still_wakes_it() {
+    let mut f = driver_fixture(true).await;
+    let r = restart_wake_record(&f, f.rows[0].id).await;
+    f.state.bridge.halt_for_restart("s1", &f.rows[0].slug, "installing".into(), &r.id, None).await.unwrap();
+    r.mark("gave-up", "").unwrap();
+    let (deaf, heard) = mpsc::channel(1);
+    drop(heard);
+    f.state.bridge.register_session_sequencer("s1".into(), deaf).await;
+    let mut finished = std::collections::HashSet::new();
+    wake_pass(&f, &mut finished).await;
+    let asker = r.request().unwrap().requested_by;
+    let mut owed = crate::restart::wake::LockedDebt::get(&r, &asker).await.unwrap();
+    assert_eq!((owed.debt.decided, owed.debt.on_authority), (true, Some(false)));
+    owed.debt.on_authority = None;
+    owed.save().unwrap();
+    drop(owed);
+    f.state.bridge.register_session_sequencer("s1".into(), f.ring.clone()).await;
+    wake_is_dealt(&mut f, &r, &mut finished).await;
+    f.end().await;
+}
+
 /// Feedback #275: another restart reads whether its recipients are paused, and
 /// holds the debt of each one meanwhile. A wake that is due in that moment is
 /// decided later, not for good on a lock that says nothing about the halt.
