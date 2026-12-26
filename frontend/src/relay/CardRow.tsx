@@ -1,10 +1,29 @@
 import { cardRow, type Card } from "./cards";
 import { once } from "./once";
 
+/** The mark of a card only the user in person may answer (`user_only_reason`),
+ *  on every row that leads to one: a word, so that it does not rest on a
+ *  colour. The row answers nothing; the card says why and where. */
+export const OnlyYouMark = () => <b className="rl-onlymark">only you</b>;
+
+/** What a card is, as every row of it says it, its mark included. */
+export function CardWhat({ card }: { card: Card }) {
+  return (
+    <>
+      {cardRow(card).what}
+      {card.user_only_reason && (
+        <>
+          {" · "}
+          <OnlyYouMark />
+        </>
+      )}
+    </>
+  );
+}
+
 /** One open card as a row of four lines at most; a double click opens it and no
  *  more. `of`: whose it is, where that is not plain. */
 export function CardRow({ card, of, expanded, onClick }: { card: Card; of?: string; expanded?: boolean; onClick: () => void }) {
-  const { what, line } = cardRow(card);
   return (
     <button
       type="button"
@@ -13,11 +32,11 @@ export function CardRow({ card, of, expanded, onClick }: { card: Card; of?: stri
       onClick={once(onClick)}
     >
       <small>
-        {what}
+        <CardWhat card={card} />
         {of && ` · ${of}`}
       </small>
       {/* Its card stands whole under an open row, and where a closed one leads. */}
-      <strong className={expanded ? "rl-clamp2" : "rl-clamp4"}>{line}</strong>
+      <strong className={expanded ? "rl-clamp2" : "rl-clamp4"}>{cardRow(card).line}</strong>
     </button>
   );
 }

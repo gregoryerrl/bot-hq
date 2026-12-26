@@ -376,6 +376,29 @@ describe("the Desk", () => {
     expect(screen.getByText("Nothing here under this filter.")).toBeInTheDocument();
   });
 
+  it("says on each row that leads to it which card only the user may answer", async () => {
+    const marked = { user_only_reason: "it spends money" };
+    cards = [{ ...tray("s-1", "approval"), ...marked }, { ...tray("s-drv", "choice"), ...marked }];
+    renderDesk();
+    await screen.findByRole("heading", { name: "2 cards to answer" });
+    const tile = () => screen.getByRole("article", { name: "fix the parser #7" });
+    expect(within(tile()).getByTitle("approval waiting: p")).toHaveTextContent("only you · p");
+    fireEvent.click(screen.getByRole("button", { name: "Your move" }));
+    expect(screen.getByRole("link", { name: "alpha driver · Question · 2 options · only you p" })).toBeInTheDocument();
+    cleanup();
+    // A tile tells its first card; a marked one behind it is named too.
+    cards = [tray("s-1", "approval"), { ...tray("s-1", "choice"), choice_id: "c-2", ...marked }];
+    renderDesk();
+    await screen.findByRole("heading", { name: "2 cards to answer" });
+    expect(within(tile()).getByText("p")).toHaveTextContent(/^p$/);
+    expect(within(tile()).getByText("Another of its cards:")).toHaveTextContent("Another of its cards: only you");
+    cleanup();
+    cards = [tray("s-1", "approval"), tray("s-drv", "choice")];
+    renderDesk();
+    await screen.findByRole("heading", { name: "2 cards to answer" });
+    expect(screen.queryByText("only you")).toBeNull();
+  });
+
   it("filters by the user's move, opens a member hosted inside Relay, and leads to the item's card", async () => {
     const router = renderDesk();
     await screen.findByRole("heading", { name: "2 cards to answer" });

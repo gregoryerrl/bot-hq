@@ -43,7 +43,7 @@ export interface CriticalInput {
   /** The open sessions. */
   sessions: Pick<SessionInfo, "id" | "title">[];
   /** Every open card, in the queue's order. */
-  cards: Pick<Card, "choice_id" | "session_id" | "urgent_reason">[];
+  cards: Pick<Card, "choice_id" | "session_id" | "urgent_reason" | "user_only_reason">[];
   runtime: Pick<SessionRuntime, "session_id" | "activity" | "slot0_health" | "slot1_health" | "rest_health" | "attention">[];
   drivers: ReadonlySet<string>;
   stuck: StuckDriverView[];
@@ -65,7 +65,10 @@ function ofSession(id: string, title: string, input: CriticalInput): CriticalRow
     step: step ?? { kind: isDriver ? "driver" : "session", id },
   });
   const urgent = input.cards.find((c) => c.session_id === id && c.urgent_reason);
-  if (urgent) return row(`urgent approval: ${urgent.urgent_reason}`, true, { kind: "card", id: urgent.choice_id });
+  if (urgent) {
+    const only = urgent.user_only_reason ? ", only you" : "";
+    return row(`urgent approval${only}: ${urgent.urgent_reason}`, true, { kind: "card", id: urgent.choice_id });
+  }
   const run = input.runtime.find((r) => r.session_id === id);
   // A Pause ends the runtimes itself: a dead one says nothing under it.
   const paused = run?.activity === "paused";

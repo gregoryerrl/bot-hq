@@ -414,6 +414,13 @@ describe("Day", () => {
     expect(router.state.location).toMatchObject({ pathname: "/relay/day", search: "?open=c-drv" });
   });
 
+  it("says on a card's row that only the user may answer it", async () => {
+    tray = [{ ...question("s-1", "c-1", "Which slice next?"), user_only_reason: "it spends money" }];
+    renderDay();
+    const driver = within(await main().findByRole("listitem", { name: "Driver alpha driver" }));
+    expect(driver.getByRole("button", { name: /^Question · 2 options · only you · fix the parser\s*Which slice next\?$/ })).toBeInTheDocument();
+  });
+
   it("counts the card of a session under a Driver as its station does, and names that session", async () => {
     tray = [question("s-1", "c-1", "Which slice next?")];
     renderDay();

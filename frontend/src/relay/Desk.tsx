@@ -1,8 +1,9 @@
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { create } from "zustand";
 import { cardsWords, docsWords, haltStanding } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
+import { CardWhat } from "./CardRow";
 import { cardRow } from "./cards";
 import { CriticalLine } from "./CriticalStrip";
 import { filterItems, type DeskFilter, type WorkItem } from "./model";
@@ -27,8 +28,16 @@ export const useDeskFilter = create<{ kept: DeskFilter; keep: (f: DeskFilter) =>
   keep: (kept) => set({ kept }),
 }));
 
+interface OwedRow {
+  key: string;
+  title: string;
+  what: ReactNode;
+  line: string;
+  to: string;
+}
+
 /** What waits on the user from the Drivers themselves, a row each. */
-function OfDrivers({ label, rows }: { label: string; rows: { key: string; title: string; what: string; line: string; to: string }[] }) {
+function OfDrivers({ label, rows }: { label: string; rows: OwedRow[] }) {
   if (rows.length === 0) return null;
   return (
     <ul className="rl-deskowed" aria-label={label}>
@@ -55,8 +64,8 @@ export function Desk() {
   const taskDriver = useTaskDrivers();
   const said = [...desk.said].sort((a, b) => parseUtcMs(b.said_at!) - parseUtcMs(a.said_at!));
   const navigate = useNavigate();
-  /** An item's first open card in queue order, if any of its sessions has one. */
-  const firstCard = (sessionIds: string[]) => desk.cards.find((c) => sessionIds.includes(c.session_id));
+  /** The open cards of an item's sessions, in queue order. */
+  const cardsIn = (ids: string[]) => desk.cards.filter((c) => ids.includes(c.session_id));
   const { kept, keep } = useDeskFilter();
   // A project still being read is no filter yet.
   const shownProjects = [...new Set(desk.items.map((i) => i.project))].filter((p) => p !== undefined);
@@ -83,9 +92,16 @@ export function Desk() {
   // A Driver is a station, not a tile: what itself waits on the user is counted
   // in the headline and named here, by its cards or else its halt, and by its
   // documents.
-  const asked = (id: string, title: string) => {
-    const own = desk.cards.filter((c) => c.session_id === id);
-    if (own.length > 0) return own.map((c) => ({ key: c.choice_id, title, ...cardRow(c), to: relayCardPath(c.choice_id) }));
+  const asked = (id: string, title: string): OwedRow[] => {
+    const own = cardsIn([id]);
+    if (own.length > 0)
+      return own.map((c) => ({
+        key: c.choice_id,
+        title,
+        what: <CardWhat card={c} />,
+        line: cardRow(c).line,
+        to: relayCardPath(c.choice_id),
+      }));
     if (haltStanding(desk.needs[id], true) !== "yours") return [];
     return [{ key: id, title, what: "Halted", line: "Your move, in its chat", to: relayChatPath(id) }];
   };
@@ -146,7 +162,7 @@ export function Desk() {
                     key={item.key}
                     item={item}
                     tone={toneOf(item.project)}
-                    firstCard={firstCard(ids)}
+                    cards={cardsIn(ids)}
                     docs={docsIn(ids)}
                     forDocs={filter.kind === "yours"}
                     // The newest first.

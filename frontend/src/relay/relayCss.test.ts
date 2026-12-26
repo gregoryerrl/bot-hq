@@ -118,6 +118,11 @@ describe("relay.css", () => {
     expect(body(".relay .rl-files .rl-soft")).toMatch(/white-space: normal/);
   });
 
+  it("keeps the mark of a card only the user may answer in one piece", () => {
+    const body = (selector: string) => rules.find((r) => r.prelude === selector)?.body ?? "";
+    expect(body(".relay .rl-onlymark")).toMatch(/white-space: nowrap/);
+  });
+
   it("keeps the outline of a card's waiting links inside the card's column, and Done to its own height", () => {
     const body = (selector: string) => rules.find((r) => selectorsOf(r.prelude).includes(selector))?.body ?? "";
     const px = (of: string, what: RegExp) => Number(what.exec(of)?.[1]);

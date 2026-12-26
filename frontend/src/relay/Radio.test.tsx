@@ -853,6 +853,17 @@ describe("the Driver radio", () => {
     expect(router.state.location.pathname).toBe("/relay");
   });
 
+  it("says in Standing and in Cards which card only the user may answer", async () => {
+    pending = [tray("s-1", "approval", "Push the branch?"), { ...tray("s-drv", "choice", "Which slice next?"), user_only_reason: "it spends money" }];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    for (const open of [within(station).getByRole("button", { name: "Yours 2" }), radio().getByRole("tab", { name: "Cards 2" })]) {
+      fireEvent.click(open);
+      expect(await radio().findByRole("button", { name: /Which slice next\?/ })).toHaveTextContent(/ · only you/);
+      expect(radio().getByRole("button", { name: /Push the branch\?/ })).not.toHaveTextContent("only you");
+    }
+  });
+
   it("says Sent after an answer and opens nothing by itself, and keeps the open card through a refetch", async () => {
     pending = [tray("s-1", "approval", "Push the branch?")];
     renderRelay();

@@ -5,11 +5,11 @@ import { Link, useSearchParams } from "react-router-dom";
 import { useTauriQuery } from "../hooks/useInvoke";
 import type { SessionInfo, SessionTrayView } from "../lib/bindings";
 import { cn } from "../lib/cn";
+import { CardWhat, OnlyYouMark } from "./CardRow";
 import {
   KIND_LABEL,
   cardKind,
   cardLine,
-  cardRow,
   decidedBy,
   gateQuestion,
   isCanonicalMenu,
@@ -134,7 +134,13 @@ function Receipt({ row: r, titleOf }: { row: SessionTrayView; titleOf: (id: stri
         ))}
       <small>
         {/* A row withdrawn or replaced can carry no time of its own. */}
-        {KIND_LABEL[cardKind(r)]} · {r.answered_at ? "" : "asked "}
+        {KIND_LABEL[cardKind(r)]}
+        {r.user_only_reason && (
+          <>
+            , marked <OnlyYouMark />
+          </>
+        )}{" "}
+        · {r.answered_at ? "" : "asked "}
         <When at={r.answered_at ?? r.asked_at} /> ·{" "}
         <Link to={relaySessionPath(r.session_id)} title={titleOf(r.session_id)}>
           {titleOf(r.session_id)}
@@ -258,7 +264,7 @@ export function Queue() {
                 onClick={() => select(c.choice_id)}
               >
                 <small>
-                  {cardRow(c).what} · <When at={c.asked_at} age />
+                  <CardWhat card={c} /> · <When at={c.asked_at} age />
                 </small>
                 <strong title={cardLine(c)}>{cardLine(c)}</strong>
                 <small>{titleOf(c.session_id)}</small>

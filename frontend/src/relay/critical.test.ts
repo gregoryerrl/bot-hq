@@ -32,7 +32,10 @@ const said = (over: Partial<CriticalInput>) => read(over).map((r) => [r.key, r.c
 
 describe("what is critical", () => {
   it("lists an urgent approval, and no other card", () => {
-    const card = (urgent_reason: string | null) => [{ choice_id: "c", session_id: "w", urgent_reason }];
+    const card = (urgent_reason: string | null, user_only_reason: string | null = null) => [
+      { choice_id: "c", session_id: "w", urgent_reason, user_only_reason },
+    ];
+    expect(read({ cards: card("prod is down", "his call") })[0].what).toBe("urgent approval, only you: prod is down");
     expect(read({ cards: card("prod is down") })).toEqual([
       { key: "w", title: "a worker", what: "urgent approval: prod is down", counted: true, step: { kind: "card", id: "c" } },
     ]);
@@ -99,7 +102,7 @@ describe("what is critical", () => {
   it("names a silent runtime and an idle session after the others, without counting them", () => {
     const rows = read({
       runtime: [run("d", { slot0_health: "stalled" }), run("w", { attention: "idle_unflagged" })],
-      cards: [{ choice_id: "c", session_id: "w", urgent_reason: "now" }],
+      cards: [{ choice_id: "c", session_id: "w", urgent_reason: "now", user_only_reason: null }],
     });
     expect(rows.map((r) => [r.key, r.counted])).toEqual([["w", true], ["d", false]]);
     expect(criticalWords(rows)).toBe("1 critical · 1 to look at");

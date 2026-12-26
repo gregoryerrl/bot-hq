@@ -5,6 +5,7 @@ import { cn } from "../lib/cn";
 import { docPreview } from "../lib/plainLine";
 import { docsWords } from "../lib/standing";
 import { formatShort } from "../lib/time";
+import { OnlyYouMark } from "./CardRow";
 import { cardLine, type Card } from "./cards";
 import { MOVE_LABEL, refLabel, sessionNumbers, type Member, type WorkItem } from "./model";
 import { Icon } from "./Pixels";
@@ -25,8 +26,8 @@ const memberName = (m: Member, n?: number) =>
 const memberHint = (m: Member, n?: number) =>
   `${m.title} — ${m.reason}${m.kind === "session" && n ? ` (opened ${formatShort(m.openedAt)})` : ""}`;
 
-/** One work item on the Desk. `tone` is its project's colour; `firstCard` the
- *  first card it has in the queue; `docs` the open documents for the user of
+/** One work item on the Desk. `tone` is its project's colour; `cards` its open
+ *  cards in the queue's order: the first is told and opened; `docs` the open documents for the user of
  *  its sessions, the newest first; `said` the last message a Driver wrote into
  *  one; `taskDriver` what the Driver of its planner task is called;
  *  `forDocs` where the user asked for what is theirs: an item whose move is
@@ -34,7 +35,7 @@ const memberHint = (m: Member, n?: number) =>
 export function Tile({
   item,
   tone,
-  firstCard,
+  cards,
   docs,
   said,
   taskDriver,
@@ -42,7 +43,7 @@ export function Tile({
 }: {
   item: WorkItem;
   tone: string;
-  firstCard?: Card;
+  cards: Card[];
   docs: ActionItemView[];
   said?: SessionDriverView;
   taskDriver?: string;
@@ -50,6 +51,7 @@ export function Tile({
 }) {
   const navigate = useNavigate();
   const doc = docs[0];
+  const firstCard = cards.at(0);
   // What is needed: the card's question before the count of cards.
   const line = firstCard ? cardLine(firstCard) : item.reason;
   const told = docPreview(said?.said ?? "");
@@ -82,8 +84,19 @@ export function Tile({
         <span className="rl-clamp2">{item.title}</span>
       </button>
       <div className="rl-tileline rl-clamp2" title={firstCard ? `${item.reason}: ${line}` : line}>
+        {firstCard?.user_only_reason && (
+          <>
+            <OnlyYouMark />
+            {" · "}
+          </>
+        )}
         {line}
       </div>
+      {!firstCard?.user_only_reason && cards.some((c) => c.user_only_reason) && (
+        <div className="rl-tilenote">
+          Another of its cards: <OnlyYouMark />
+        </div>
+      )}
       {told && (
         // Two lines: a Driver's message often opens with who writes, and when.
         <div className="rl-tilenote rl-clamp2" title={told}>

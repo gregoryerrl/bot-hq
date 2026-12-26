@@ -602,6 +602,23 @@ describe("the selection", () => {
   });
 });
 
+describe("a card only the user may answer", () => {
+  const marked = { user_only_reason: "it spends money" };
+
+  it("is told from the others in the list, and on its receipt", async () => {
+    pending = [gate(), gate({ choice_id: "c-2", asked_at: "2026-12-21T11:00:00Z", ...marked })];
+    const answered = { status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: "2026-12-21T10:00:00Z" };
+    settled = [card({ choice_id: "a", prompt: "Mine?", ...answered, ...marked }), card({ choice_id: "b", prompt: "Any?", ...answered })];
+    renderQueue();
+    const rows = within(await screen.findByRole("navigation", { name: "Open cards" })).getAllByRole("button");
+    expect(rows[0]).toHaveTextContent(/^Approval · \d/);
+    expect(rows[1]).toHaveTextContent(/^Approval · only you · /);
+    fireEvent.click(screen.getByRole("button", { name: "Answered" }));
+    expect(await screen.findByRole("article", { name: "Mine?" })).toHaveTextContent("Question, marked only you · ");
+    expect(screen.getByRole("article", { name: "Any?" })).not.toHaveTextContent("only you");
+  });
+});
+
 describe("the queue's reads", () => {
   it("shows no cards from a failed tray read", async () => {
     trayFails = true;
