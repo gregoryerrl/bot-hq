@@ -1964,27 +1964,32 @@ impl SignalingBridge {
         }
     }
 
+    /// [`script_hash`] of a script, as `command` writes it.
+    async fn script_hash_of(&self, session_id: &str, command: &str, script: &str) -> ScriptHash {
+        let resolved = self.resolve_body_path(session_id, command, script).await;
+        tokio::task::spawn_blocking(move || script_hash(resolved.as_ref(), SCRIPT_MAX_BYTES)).await.unwrap_or(ScriptHash::Missing)
+    }
+
     /// The scripts `command` runs, split into those readable now — each with
     /// its sha256, the PINNED set — and those not (a file the command itself
-    /// creates, a path only its `cd` resolves): feedback #55 / EYES d8c8c3a4.
+    /// creates, a device or a pipe, a path only its `cd` resolves): feedback
+    /// #55 / EYES d8c8c3a4.
     pub(super) async fn script_pins(
         &self,
         session_id: &str,
         command: &str,
     ) -> (std::collections::BTreeMap<String, String>, Vec<String>) {
-        use sha2::{Digest, Sha256};
         let mut pinned = std::collections::BTreeMap::new();
         // A relative script after a `cd` bot-hq cannot follow resolves against
         // a directory only the command knows: never pinned, even if a
         // same-named file sits where bot-hq would look.
         let (resolvable, mut unpinned) = super::outward_body::executed_scripts_split(command);
         for script in resolvable {
-            let resolved = self.resolve_body_path(session_id, command, &script).await;
-            match std::fs::read(&resolved) {
-                Ok(bytes) => {
-                    pinned.insert(script, format!("{:x}", Sha256::digest(&bytes)));
+            match self.script_hash_of(session_id, command, &script).await {
+                ScriptHash::Is(sha) => {
+                    pinned.insert(script, sha);
                 }
-                Err(_) => unpinned.push(script),
+                ScriptHash::Missing | ScriptHash::NoScript => unpinned.push(script),
             }
         }
         (pinned, unpinned)
@@ -2137,8 +2142,8 @@ impl SignalingBridge {
             .filter(|s| !super::outward_body::is_system_program(s))
             .map(|s| {
                 format!(
-                    "Note: the script `{s}` could not be read when this parked (not yet created, or a \
-                     path only the command resolves), so it was not pinned — it ran as it was at approval."
+                    "Note: the script `{s}` could not be read when this parked (not yet created, no \
+                     regular file or too large, or a path only the command resolves), so it was not pinned — it ran as it was at approval."
                 )
             })
             .collect();
@@ -2152,15 +2157,11 @@ impl SignalingBridge {
         command: &str,
         pinned: &std::collections::BTreeMap<String, String>,
     ) -> Option<(String, BrokenPin)> {
-        use sha2::{Digest, Sha256};
         for (script, then) in pinned {
-            let resolved = self.resolve_body_path(session_id, command, script).await;
-            match std::fs::read(&resolved) {
-                Err(_) => return Some((script.clone(), BrokenPin::Missing)),
-                Ok(bytes) if format!("{:x}", Sha256::digest(&bytes)) != *then => {
-                    return Some((script.clone(), BrokenPin::Changed))
-                }
-                Ok(_) => {}
+            match self.script_hash_of(session_id, command, script).await {
+                ScriptHash::Missing => return Some((script.clone(), BrokenPin::Missing)),
+                ScriptHash::Is(now) if now == *then => {}
+                ScriptHash::Is(_) | ScriptHash::NoScript => return Some((script.clone(), BrokenPin::Changed)),
             }
         }
         None
@@ -2416,6 +2417,52 @@ enum BrokenPin {
     Changed,
 }
 
+/// The largest file that is pinned. A line can run a whole program by its path,
+/// so this is far above any script.
+const SCRIPT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What stands at a script's path.
+#[derive(Debug, PartialEq, Eq)]
+enum ScriptHash {
+    /// A regular file, by its sha256.
+    Is(String),
+    /// Nothing that can be read.
+    Missing,
+    /// No regular file, or a larger one than is read.
+    NoScript,
+}
+
+/// The sha256 of the regular file at `path`, of at most `most` bytes. A device
+/// can be read without end and a pipe waits for its writer: neither is read.
+fn script_hash(path: &std::path::Path, most: u64) -> ScriptHash {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let readable = |found: &std::fs::Metadata| found.is_file() && found.len() <= most;
+    match std::fs::metadata(path) {
+        Ok(found) if readable(&found) => {}
+        Ok(_) => return ScriptHash::NoScript,
+        Err(_) => return ScriptHash::Missing,
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // A pipe that was put there since does not hold the opening up.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(path) else { return ScriptHash::Missing };
+    if !file.metadata().is_ok_and(|found| readable(&found)) {
+        return ScriptHash::NoScript;
+    }
+    let mut hasher = Sha256::new();
+    match std::io::copy(&mut file.take(most + 1), &mut hasher) {
+        Ok(read) if read <= most => ScriptHash::Is(format!("{:x}", hasher.finalize())),
+        Ok(_) => ScriptHash::NoScript,
+        Err(_) => ScriptHash::Missing,
+    }
+}
+
 /// The end of the line a card gets about a pinned script that is missing or
 /// changed. A card that ends with it was told.
 const BROKEN_PIN_TAIL: &str = "While that is so an Approve is refused and nothing runs.";
@@ -2565,8 +2612,8 @@ fn card_extra(
     }
     if !unpinned.is_empty() {
         out.push_str(&format!(
-            "\n\nRuns the script{} {} that could not be read now (not yet created, or a path only the \
-             command resolves), so {} NOT pinned: approving runs whatever {} at run time.",
+            "\n\nRuns the script{} {} that could not be read now (not yet created, no regular file or too \
+             large, or a path only the command resolves), so {} NOT pinned: approving runs whatever {} at run time.",
             if unpinned.len() == 1 { "" } else { "s" },
             unpinned.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", "),
             if unpinned.len() == 1 { "it is" } else { "they are" },
@@ -4762,6 +4809,43 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A pipe or a device in a script's place is not read: it is named as not
+    /// pinned, and one that takes a pinned script's place is a change.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_regular_file_is_read_for_a_pin() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let bridge = bridge_with(data.path(), &[], "s1", repo.path()).await;
+        let at = |name: &str| repo.path().join(name);
+        let pipe = |name: &str| {
+            let made = crate::process::command("mkfifo").arg(at(name)).status().unwrap();
+            assert!(made.success());
+        };
+        pipe("pipe.sh");
+        for name in ["check.sh", "late.sh"] {
+            std::fs::write(at(name), "true\n").unwrap();
+        }
+        let (pinned, unpinned) = bridge.script_pins("s1", "bash 3<./pipe.sh 4</dev/null <./check.sh && bash ./pipe.sh && bash ./late.sh").await;
+        assert_eq!(pinned.keys().collect::<Vec<_>>(), ["./check.sh", "./late.sh"]);
+        assert_eq!(unpinned, ["./pipe.sh", "/dev/null"]);
+        assert_eq!(bridge.broken_script_pin("s1", "", &pinned).await.map(|(script, _)| script), None);
+        std::fs::remove_file(at("late.sh")).unwrap();
+        pipe("late.sh");
+        let broken = bridge.broken_script_pin("s1", "", &pinned).await;
+        assert!(matches!(&broken, Some((script, BrokenPin::Changed)) if script == "./late.sh"));
+    }
+
+    #[test]
+    fn a_script_over_the_bound_is_not_read() {
+        let folder = tempdir().unwrap();
+        let script = folder.path().join("x.sh");
+        assert_eq!(script_hash(&script, 4), ScriptHash::Missing);
+        std::fs::write(&script, "true").unwrap();
+        assert_eq!(script_hash(&script, 4), ScriptHash::Is(sha256_hex("true")));
+        assert_eq!(script_hash(&script, 3), ScriptHash::NoScript);
+        assert_eq!(script_hash(folder.path(), 4), ScriptHash::NoScript);
     }
 
     /// #162: a card that is to wait for the reviewer goes to the reviewer
