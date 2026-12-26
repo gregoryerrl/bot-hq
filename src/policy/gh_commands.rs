@@ -299,6 +299,35 @@ mod tests {
         }
     }
 
+    /// The quoted command of `parallel` is read behind any wrapper, and behind
+    /// any option.
+    #[test]
+    fn the_quoted_command_of_parallel_is_read_wherever_it_stands() {
+        for command in [
+            "parallel 'gh pr merge {}' ::: 1",
+            "timeout 5 parallel 'gh pr merge {}' ::: 1",
+            "nice -n 5 /opt/x/parallel -j4 'gh pr merge {}' ::: 1 2",
+            "parallel --colsep ' ' 'gh pr merge {}' ::: 1",
+            "parallel --env sh 'gh pr merge {}' ::: 1",
+            "timeout 5 parallel 2>out 'gh pr merge {}' ::: 1",
+            "timeout 5 parallel 'gh api repos/o/r/issues' ::: 1",
+        ] {
+            assert!(!changes(command).is_empty(), "{command}");
+        }
+        for command in [
+            "timeout 5 parallel 'gh pr view {}' ::: 1",
+            "echo parallel 'gh pr merge 5'",
+            "grep -rn parallel 'gh pr merge 5'",
+            "timeout 5 make >parallel 'gh pr merge 5'",
+            "parallel 'echo {}' ::: 'gh pr merge 5'",
+        ] {
+            assert_eq!(said(command), Vec::<String>::new(), "{command}");
+        }
+        // One word more is read once, however often the name stands.
+        let line = format!("{}'gh pr merge 5'", "parallel ".repeat(2000));
+        assert_eq!(said(&line).len(), 1);
+    }
+
     /// The words behind `&>file` are gh's too.
     #[test]
     fn both_outputs_in_one_redirection_hide_no_word_of_gh() {

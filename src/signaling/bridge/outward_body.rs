@@ -678,6 +678,19 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
         }
         starts.sort_unstable();
         starts.dedup();
+        // `parallel 'cmd {}' ::: a b` runs its quoted command in a shell; the
+        // shell's own words do not say that they come from `parallel`.
+        if let Some(k) = parallel_at(words, primary).filter(|_| depth < MAX_NESTING) {
+            let shell = Around { words: own_texts(&words[..=k]), floor: *last, chain: own_chain, kind: ShellKind::Child };
+            let around = [around, &[shell]].concat();
+            let own = own_words(&words[k + 1..]);
+            let commands = own.iter().take_while(|w| !w.text.starts_with(":::"));
+            // Which of them is the command, and which an option's value
+            // (`--colsep ' '`), is not told apart.
+            for script in commands.filter(|w| w.text.contains(char::is_whitespace)) {
+                out.extend(chained_commands(&script.text, depth + 1, last, &around));
+            }
+        }
         for (n, &k) in starts.iter().enumerate() {
             let end = starts.get(n + 1).copied().unwrap_or(words.len());
             let tool = basename(&words[k].text).to_string();
@@ -714,17 +727,6 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
                             out.extend(chained_commands(&s, depth + 1, last, &within(*last, ShellKind::Remote)));
                         }
                     }
-                    "parallel" => {
-                        // `parallel 'cmd {}' ::: a b` — one quoted word is the
-                        // whole command, run in a shell; the shell's own words
-                        // do not say that they come from `parallel`.
-                        let own = own_words(&args);
-                        let template = own.iter().take_while(|w| !w.text.starts_with(":::"));
-                        if let Some(script) = template.into_iter().find(|w| w.text.contains(char::is_whitespace)) {
-                            let shell = Around { words: own_texts(&words[..=k]), floor: *last, chain: own_chain, kind: ShellKind::Child };
-                            out.extend(chained_commands(&script.text, depth + 1, last, &[around, &[shell]].concat()));
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -743,6 +745,17 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
         }
     }
     out
+}
+
+/// Where `parallel` runs among a simple command's words, whatever wrapper
+/// stands before it. Only the first counts: each would read the same words
+/// again. `primary` is the simple command's own program; what a tool prints or
+/// looks at runs nothing.
+fn parallel_at(words: &[Word], primary: usize) -> Option<usize> {
+    let k = own_positions(words).into_iter().find(|&k| basename(&words[k].text) == "parallel")?;
+    let program = basename(&words.get(primary)?.text);
+    let is_text = k > primary && (GATE_DATA_TOOLS.contains(&program) || READ_ONLY_TOOLS.contains(&program));
+    (!is_text).then_some(k)
 }
 
 enum ShellScript {
