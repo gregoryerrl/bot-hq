@@ -112,6 +112,21 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   const standing = useRef<HTMLDivElement>(null);
   const at = place?.sessionId;
   const nth = places.findIndex((p) => p === place);
+  // Where the panes begin: whatever comes, goes, wraps or is renamed above them
+  // moves it, and an answer or a Pause can come under a mouse that stands still.
+  // Measured before anything else runs after a drawing here, and by the panes'
+  // own height for what draws by itself: they have what is left of the radio.
+  const [panes, setPanes] = useState<HTMLElement | null>(null);
+  const [above, setAbove] = useState(0);
+  const measure = () => panes && setAbove(Math.round(panes.getBoundingClientRect().top));
+  useLayoutEffect(() => void measure());
+  useEffect(() => {
+    if (!panes || typeof ResizeObserver === "undefined") return;
+    const seen = new ResizeObserver(measure);
+    seen.observe(panes.parentElement!);
+    return () => seen.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panes]);
   useLayoutEffect(() => {
     if (!folded) paneTo(standing.current?.querySelector(".rl-tunedst"), standing.current);
   }, [at, folded, places.length, nth]);
@@ -292,15 +307,9 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
               tune(place.sessionId, "cards", id);
             },
             picked,
-            // Each of these adds or takes height above the panes.
-            above: [
-              failed,
-              driverless,
-              // The words of a station that is not tuned in wrap: it grows with them.
-              folded ? 0 : places.map((p) => (p === place ? "tuned" : `${p.yours.cards.length} ${"state" in p ? stands(p) : ""}`)).join("/"),
-              gone,
-            ].join(" "),
+            above: `${above}`,
           }}
+          panes={setPanes}
           docs={docs}
           link={link}
           desk={desk}
@@ -410,7 +419,7 @@ interface OpenCard {
   onOpen: (choiceId: string | null) => void;
   /** The card the user picked and whose focus is still owed. */
   picked: MutableRefObject<string | null>;
-  /** What the radio draws above its panes, which moves a card when it changes. */
+  /** Where the panes begin: a card moves with it. */
   above: string;
 }
 
@@ -425,6 +434,7 @@ function Tuned({
   desk,
   now,
   named,
+  panes,
 }: {
   place: Station | Undriven;
   /** The same as a Driver's; `null` for what stands under none. */
@@ -439,6 +449,8 @@ function Tuned({
   now: number;
   /** Say its name here: the stations, which say it, are put away. */
   named: boolean;
+  /** Told the row of tabs, under which the panes begin. */
+  panes: (el: HTMLElement | null) => void;
 }) {
   // The place can be as it last stood; the cards that are open are known.
   const open = card.all.filter((c) => place.yours.cards.some((y) => y.choice_id === c.choice_id));
@@ -465,7 +477,7 @@ function Tuned({
           <small>{station?.project === null ? "No project" : place.title}</small>
         </div>
       )}
-      <div className="rl-rtabs" role="tablist" aria-label="Driver panes">
+      <div className="rl-rtabs" role="tablist" aria-label="Driver panes" ref={panes}>
         {tabs.filter(([p]) => drawn(p)).map(([p, label]) => (
           <button key={p} type="button" role="tab" aria-selected={p === pane} onClick={() => p !== pane && onPane(p)}>
             {label}

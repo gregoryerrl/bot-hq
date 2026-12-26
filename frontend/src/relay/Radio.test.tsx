@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type Event, type EventCallback } from "@tauri-apps/api/event";
 import { Providers } from "../Providers";
@@ -294,6 +294,48 @@ function renderRelay() {
   );
   return router;
 }
+
+/** A layout where jsdom has none: the panes begin the lower, the more is written
+ *  above them (as if every character took a pixel), and `grow` is what grows by
+ *  itself, as a font that arrives does. */
+function laidOut() {
+  let more = 0;
+  const seen = new Set<() => void>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private run: () => void) {}
+      observe(el: Element) {
+        if (el.matches(".rl-tuned")) seen.add(this.run);
+      }
+      unobserve() {}
+      disconnect() {
+        seen.delete(this.run);
+      }
+    },
+  );
+  const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (!this.matches(".rl-rtabs")) return { top: 0, bottom: 0, height: 0 } as DOMRect;
+    const above = [...this.closest(".rl-radio")!.children].filter((el) => !el.contains(this));
+    const top = more + above.reduce((n, el) => n + (el.textContent?.length ?? 0), 0);
+    return { top, bottom: top + 30, height: 30 } as DOMRect;
+  });
+  layout = () => {
+    box.mockRestore();
+    vi.unstubAllGlobals();
+  };
+  return {
+    grow: (px: number) => {
+      more += px;
+      seen.forEach((run) => run());
+    },
+  };
+}
+let layout: (() => void) | null = null;
+afterEach(() => {
+  layout?.();
+  layout = null;
+});
 
 const radio = () => within(screen.getByRole("complementary", { name: "Project Drivers" }));
 const calls = (command: string) => mockInvoke.mock.calls.filter(([c]) => c === command);
@@ -1079,6 +1121,7 @@ describe("the Driver radio", () => {
   // A short card's pane has nothing to scroll, so whatever comes or goes above
   // the card moves its answers under a mouse that has not.
   it("takes no answer by a still mouse once something above the open card has come or gone", async () => {
+    laidOut();
     const question = tray("s-1", "choice", "Which slice next?");
     const approval = tray("s-drv", "approval", "Push the branch?");
     pending = [question];
@@ -1351,6 +1394,7 @@ describe("the Driver radio", () => {
   });
 
   it("takes no still click on Done or Pause once what stands above the panes has changed", async () => {
+    laidOut();
     forYou = [forYouDoc(9, "s-1", "deploy-command")];
     renderRelay();
     const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
@@ -1377,6 +1421,7 @@ describe("the Driver radio", () => {
   }, 10_000);
 
   it("takes no still click on Pause once another station's words have changed, which wrap", async () => {
+    laidOut();
     created = [session("s-new", "gamma driver", "x")];
     controllers = [...controllers, { session_id: "s-new", slugs: ["driver"], last: [] }];
     projectOfNew = Promise.resolve({ project: "gamma", provenance: "explicit" });
@@ -1392,6 +1437,58 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(gamma).toHaveTextContent(/halted — your move/));
     click(pause());
     expect(calls("cancel_session_turn")).toHaveLength(0);
+  });
+
+  it.each<[string, (grow: (px: number) => void) => void, RegExp]>([
+    [
+      // Two of one project are named by their titles.
+      "another station has another name",
+      () => {
+        created = [session("s-new", "gamma driver with a name that wraps", "x")];
+        fire("session:created", { session_id: "s-new" });
+      },
+      /a name that wraps/,
+    ],
+    [
+      "the tuned station's own line has other words",
+      () => {
+        controllers = [{ session_id: "s-drv", slugs: ["driver"], last: [msg(2, "driver", "text", "one of the two builds is red")] }, controllers[1]];
+        fire("session:created", { session_id: "s-new" });
+      },
+      /one of the two builds is red/,
+    ],
+    [
+      "another station's line is older",
+      () => {
+        controllers = [controllers[0], { session_id: "s-new", slugs: ["driver"], last: [{ ...msg(5, "driver", "text", "Two builds are green."), session_id: "s-new", created_at: "2026-12-20T10:00:00Z" }] }];
+        fire("session:created", { session_id: "s-new" });
+      },
+      /last said Dec 20|last said \d+[dh] ago/,
+    ],
+    ["it grew by itself", (grow) => grow(17), /gamma/],
+  ])("takes no still click on Pause once %s, above the panes", async (_, change, says) => {
+    const { grow } = laidOut();
+    created = [session("s-new", "gamma driver", "x")];
+    controllers = [...controllers, { session_id: "s-new", slugs: ["driver"], last: [{ ...msg(5, "driver", "text", "Two builds are green."), session_id: "s-new", created_at: new Date().toISOString() }] }];
+    projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
+    renderRelay();
+    await waitFor(() => expect(radio().getAllByRole("region", { name: "Driver of alpha" })).toHaveLength(2));
+    click(radio().getByRole("tab", { name: "Control" }));
+    await settled();
+    moveMouse();
+    const pause = () => radio().getByRole("button", { name: "Pause" });
+    expect(pause()).not.toHaveClass("rl-unaimed");
+    if (says.source !== "gamma") expect(radio().getByLabelText("Standing lines")).not.toHaveTextContent(says);
+    act(() => {
+      change(grow);
+    });
+    await waitFor(() => expect(radio().getByLabelText("Standing lines")).toHaveTextContent(says));
+    click(pause());
+    expect(calls("cancel_session_turn")).toHaveLength(0);
+    // The mouse that has moved is taken at its word again.
+    moveMouse();
+    click(pause());
+    await waitFor(() => expect(calls("cancel_session_turn")).toHaveLength(1));
   });
 
   it("keeps the tuned station in view when the stations change places, their number the same", async () => {
