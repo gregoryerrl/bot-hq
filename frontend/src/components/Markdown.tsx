@@ -1,6 +1,7 @@
 import { memo, useContext, useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { rehypePartFrom } from "../lib/appendedPart";
 import { cn } from "../lib/cn";
 import { GateChipsContext, looksLikeGateId } from "../lib/gateChips";
 import { rehypeMarkRanges, type MarkRange } from "../lib/markRanges";
@@ -14,6 +15,9 @@ interface MarkdownProps {
   /** Ranges of the source to mark in what is drawn (Relay's Find in record),
    *  in order; none leaves everything as it is. */
   marks?: readonly MarkRange[];
+  /** Where in the source a part begins that is drawn in a `<div data-part>` of
+   *  its own; the source is read as one all the same. */
+  partFrom?: number;
 }
 
 /**
@@ -60,8 +64,15 @@ export const Markdown = memo(function Markdown({
   children,
   className,
   marks,
+  partFrom,
 }: MarkdownProps) {
-  const plugins = useMemo(() => (marks?.length ? [rehypeMarkRanges(children, marks)] : undefined), [children, marks]);
+  const plugins = useMemo(
+    () => [
+      ...(marks?.length ? [rehypeMarkRanges(children, marks)] : []),
+      ...(partFrom === undefined ? [] : [rehypePartFrom(partFrom)]),
+    ],
+    [children, marks, partFrom],
+  );
   return (
     <div className={cn("prose-tight break-words font-body-md text-body-md text-on-surface", className)}>
       <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={plugins} components={markdownComponents}>
@@ -72,6 +83,16 @@ export const Markdown = memo(function Markdown({
 });
 
 const markdownComponents: Components = {
+  // Keyed: with the nodes of the part before reused for a new one, Chromium's
+  // scroll anchoring follows them to the end.
+  div: ({ node, children }) => {
+    const part = String(node?.properties["dataPart"]);
+    return (
+      <div key={part} data-part={part}>
+        {children}
+      </div>
+    );
+  },
   p: ({ children }) => (
     <p className="mb-2 whitespace-pre-wrap leading-relaxed last:mb-0">
       {children}

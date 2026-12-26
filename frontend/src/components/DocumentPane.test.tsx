@@ -292,6 +292,20 @@ describe("opening on the newest document (openNewest)", () => {
     expect(screen.queryByText(/the session has gone on/)).toBeNull();
   });
 
+  it("finds a link's address in the other part of the document", async () => {
+    const body = [
+      "See [the list][list].\n\n[plan]: https://example.com/plan",
+      "---\n_appended 2026-07-09T00:00:00Z_",
+      "As [the plan][plan] says.\n\n[list]: https://example.com/list",
+    ].join("\n\n");
+    open([{ ...doc("apply", "apply", 9), body }]);
+    expect(await screen.findByRole("link", { name: "the list" })).toHaveAttribute("href", "https://example.com/list");
+    const later = screen.getByRole("link", { name: "the plan" });
+    expect(later).toHaveAttribute("href", "https://example.com/plan");
+    // Drawn apart all the same, from its rule on.
+    expect(later.closest("[data-part]")).toHaveTextContent(/^appended 2026-07-09T00:00:00Z As the plan says\.$/);
+  });
+
   it("chooses once the documents are read, not when their read has failed", async () => {
     const pane = open(DOCS);
     const answer = mockInvoke.getMockImplementation()!;

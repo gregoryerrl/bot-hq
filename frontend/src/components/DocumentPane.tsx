@@ -562,11 +562,11 @@ function DocArticle({
   const editable = !!onSave;
   const apart = newest ? appendedPart(doc.body) : null;
   const article = useRef<HTMLElement>(null);
-  const part = useRef<HTMLDivElement>(null);
+  const part = () => article.current?.querySelector<HTMLElement>("[data-part]") ?? null;
   const land = !!newest?.land;
   // As it comes to view: what is appended while it is read moves nobody.
   useLayoutEffect(() => {
-    if (land) toTop(part.current ?? article.current);
+    if (land) toTop(part() ?? article.current);
   }, [land]);
   return (
     <article className="mb-6" ref={article}>
@@ -579,7 +579,7 @@ function DocArticle({
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => toTop(part.current)}
+              onClick={() => toTop(part())}
               title={`Go to the part appended last, ${formatTimestamp(apart.at)}`}
             >
               Newest part
@@ -656,17 +656,8 @@ function DocArticle({
             </Button>
           </div>
         </div>
-      ) : apart ? (
-        <>
-          <Markdown>{apart.before}</Markdown>
-          {/* key: with the nodes of the part before reused for a new one,
-              Chromium's scroll anchoring follows them to the end. */}
-          <div key={apart.at} ref={part}>
-            <Markdown>{apart.part}</Markdown>
-          </div>
-        </>
       ) : (
-        <Markdown>{doc.body}</Markdown>
+        <Markdown partFrom={apart?.from}>{doc.body}</Markdown>
       )}
     </article>
   );
