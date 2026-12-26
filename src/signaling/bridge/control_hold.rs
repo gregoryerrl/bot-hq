@@ -44,6 +44,8 @@ pub struct HaltDriver {
 }
 
 const MAX_REASON_BYTES: usize = 4_000;
+/// Said on a running session by its ring, and on a dormant one here.
+pub(crate) const STAGED_IS_DUE: &str = "the user's staged message is about to be delivered; it is not held back";
 /// How long the caller waits for the ring's answer.
 const RING_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -91,6 +93,9 @@ impl SignalingBridge {
 
         let mut tx = self.begin_session_control(claim, session).await?;
         ensure!(Storage::session_is_open_on(&mut tx, session).await?, "the session is closed");
+        // The next start delivers it, and with it releases any halt.
+        let staged: bool = sqlx::query_scalar("SELECT COALESCE(staged_message, '') <> '' FROM sessions WHERE id = ?").bind(session).fetch_one(&mut *tx).await?;
+        ensure!(!staged, STAGED_IS_DUE);
         ensure!(
             !Storage::session_holds_controller_on(&mut tx, session).await?,
             "the session holds a controller of its own; a controller is not held by another"

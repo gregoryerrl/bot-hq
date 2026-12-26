@@ -3628,7 +3628,7 @@ async fn hold_session(
         anyhow::bail!("an approval gate is pending in the session; it is answered first");
     }
     if state.staged_pending.queued || state.staged_pending.delivering() {
-        anyhow::bail!("the user's staged message is about to be delivered; it is not held back");
+        anyhow::bail!(crate::signaling::STAGED_IS_DUE);
     }
     if state.boot_hold || state.has_live_turn() || state.winding_down.is_some() || state.boundary.is_some()
         || state.pause_releases_pending != 0 || bridge.restart_barrier.deals_parked()
