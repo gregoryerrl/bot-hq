@@ -953,7 +953,7 @@ sessions and planner tasks its Driver was the last to instruct,
 `list_session_drivers` and `list_task_drivers` (from the control audit's newest
 200,000 rows), whatever their project, then its project's that no open Driver
 instructed, and what stands under none has a last entry, "No Driver"; its Pause and halt as
-recorded — a Driver whose ring stopped by itself, on consensus, a full lap of
+recorded, under what waits on the user while a card does — a Driver whose ring stopped by itself, on consensus, a full lap of
 passes or the round cap, reads "at rest" and counts only for its cards
 (`OpenSessionHalt.at_rest`; the same mark, from the one rule
 `core::sequencer::halt_is_at_rest`, is on `get_session_halt`, on the event

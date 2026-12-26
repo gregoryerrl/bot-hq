@@ -45,6 +45,16 @@ and in `docs/rebuild-archive/`.
 
 **A reviewer's git changes are refused in every spelling.** A role that may not edit files was refused `git push`, `git commit` and the like only where the command began with them; `git -C folder push` or `sh -c 'git commit …'` went through on Claude Code. They are refused now however they are written, as on Codex. Lists of tags (`git -C folder tag --contains …`) still pass.
 
+**Relay: a Driver's Chat has room.** Between the stations and the message box about four lines of it stood in view. A station you are not tuned to is one line now, with its name, its state and "Yours", and all of the tuned one stays in view. At 1400 by 900 the Chat shows twice as much as before, and in a smaller window more than that. "Yours" is yellow only while something waits on you.
+
+**Relay: no halt hides a card.** In a station's Standing the Driver's halt stood first, and a long one pushed your cards out of view. While a card is open the cards stand first, and the halt stands whole under what waits on you. On a session's page an open card has its full height where the window has room for it, and the lines of the chat give way first; before, it scrolled by a few pixels.
+
+**Relay: Agents says how a session stands before anything it wrote.** Where a session halted with a long reason, whether anything of it ran stood behind that reason, out of view. It comes first now. A session's row and the line over its page also say "only you" of its cards, or of how many of them, that nobody but you may answer.
+
+**Relay: one name for one thing.** A planner task whose session is gone read "In progress" on its page and "Started, nothing running now" in Agents, and a hold was "On hold" in one place and "Held" in the other: Agents' words stand everywhere in Relay now. The line over a session's documents gives the age of the document it names; before, it could be read as the age of the newest one. At a station, an opened session says once that it is at rest, its title does not stand twice, two sessions of one work item are called "Session 1" and "Session 2" as on the Desk, and the versions that a rewrite of a document put away are not listed or counted.
+
+**Relay: the Desk's tiles line up.** A project's long name took two lines and pushed that tile's title down. It is cut now, and stands whole when the mouse rests on it. Where a tile names a document for you, a long name is cut and not the count behind it. A paused session's tile says "paused" at its foot too.
+
 **Relay: every row says which card is yours alone.** The words "only you" stood on the opened card only. They stand now on each row that leads to one: at a station, in the Queue's list, on Day, on a session's page and on the Desk, and in the critical line. A tile also says when another of its cards carries them, and an answered card that it did.
 
 **Relay: a session says one thing about itself in Agents.** A session that rests stood under "Its Driver's move" with the words "at rest; not running". It stands under "At rest" now, also when nothing of it runs. A station and its Control say that the Driver is working whenever the message box under its Chat does. Yellow at a station is only for what waits on you: a halt that wakes by itself is not yellow any more.
