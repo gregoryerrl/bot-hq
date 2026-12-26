@@ -112,7 +112,12 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   const make = (state: AgentState, ...notes: (string | null)[]): AgentRow => ({
     session,
     state,
-    note: notes.filter(Boolean).join("; ") || null,
+    note:
+      notes
+        .filter((n) => n !== null && n !== "")
+        // A reason is a sentence: its own full stop goes where the row goes on.
+        .map((n, i, all) => (i < all.length - 1 ? n!.replace(/(?<!\.)\.$/, "") : n))
+        .join("; ") || null,
     said: null,
     driver,
   });

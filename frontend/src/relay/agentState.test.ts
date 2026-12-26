@@ -111,6 +111,11 @@ describe("agentRow", () => {
   it("keeps a dormant session's recorded halt: ordinary and overdue are the user's, one ahead keeps its wake time", () => {
     const s = session("a");
     expect(agentRow(s, inputs({ halts: [halt("a")] }))).toMatchObject({ state: "yours", note: "r; not running" });
+    // The reason's own full stop goes where the row goes on, and only there.
+    const says = (reason: string, over: Over = {}) => agentRow(s, inputs({ halts: [{ ...halt("a"), reason }], ...over })).note;
+    expect(says("All done.")).toBe("All done; not running");
+    expect(says("All done...")).toBe("All done...; not running");
+    expect(says("All done.", { runtime: [live("a", "idle")] })).toBe("All done.");
     expect(agentRow(s, inputs({ halts: [halt("a", EARLIER)] }))).toMatchObject({
       state: "yours",
       note: "r (its wake time has passed); not running",
