@@ -154,7 +154,9 @@ mod tests {
         let log = log.text();
         let told: Vec<_> = log.lines().filter(|line| line.contains("slow waits for a database connection")).collect();
         assert_eq!(told.len(), 1, "{log}");
-        assert!(told[0].contains("pool=\"the first\" connections=1 waits=3 longest_secs=0."), "{log}");
+        assert!(told[0].contains("pool=\"the first\" connections=1 waits=3 longest_secs="), "{log}");
+        let longest = told[0].split("longest_secs=").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap();
+        assert!(longest.parse::<f64>().unwrap() >= 0.05, "{log}");
         assert_eq!(log.matches("exceeded slow threshold").count(), 3, "sqlx's own lines stay: {log}");
     }
 }
