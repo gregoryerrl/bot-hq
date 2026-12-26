@@ -435,9 +435,11 @@ impl ControlEventJournal {
                 ref_id: slug.clone(),
                 ..Default::default()
             },
-            SignalingEvent::FindingsChanged { session_id } => NewControlEvent {
+            SignalingEvent::FindingsChanged { session_id, finding_uid, operation } => NewControlEvent {
                 session_id: session_id.clone(),
                 kind: "findings_changed".into(),
+                ref_id: Some(finding_uid.clone()),
+                detail: Some((*operation).into()),
                 ..Default::default()
             },
             SignalingEvent::AgentAdvancePhase { session_id, agent, target } => NewControlEvent {
@@ -1165,7 +1167,7 @@ mod tests {
         journal.record(&SignalingEvent::GateUrgent { session_id: "t".into(), choice_id: "g1".into(), agent: "hands".into(), reason: "prod".into(), command: "rm".into(), under_review: false }).await;
         journal.record(&SignalingEvent::ParticipantChanged { session_id: "t".into(), agent: "eyes".into(), context_reset: true }).await;
         journal.record(&SignalingEvent::DocChanged { session_id: "t".into(), slug: Some("plan".into()) }).await;
-        journal.record(&SignalingEvent::FindingsChanged { session_id: "t".into() }).await;
+        journal.record(&SignalingEvent::FindingsChanged { session_id: "t".into(), finding_uid: "f".into(), operation: "filed" }).await;
         journal.record(&SignalingEvent::AgentAdvancePhase { session_id: "t".into(), agent: "hands".into(), target: "Verify".into() }).await;
         journal.record(&SignalingEvent::SessionClosed { session_id: "t".into() }).await;
         for quiet in [

@@ -12,6 +12,12 @@ use crate::storage::{Finding, FindingSeverity, FindingStatus};
 use uuid::Uuid;
 
 impl SignalingBridge {
+    pub(super) fn finding_changed(&self, session: &str, uid: &str, operation: &'static str) {
+        let _ = self.event_tx.send(SignalingEvent::FindingsChanged {
+            session_id: session.into(), finding_uid: uid.into(), operation,
+        });
+    }
+
     /// Storage handle or a descriptive error (test bridges may have none).
     async fn findings_storage(&self) -> Result<Storage> {
         self.storage
@@ -81,11 +87,8 @@ impl SignalingBridge {
                 .has_message_from_other_participant_since(&session_id, &agent, &existing.updated_at)
                 .await
                 .unwrap_or(false);
-            if peer_acted {
-                storage.increment_raise_count(&existing.finding_uid).await?;
-                let _ = self
-                    .event_tx
-                    .send(SignalingEvent::FindingsChanged { session_id });
+            if peer_acted && storage.increment_raise_count(&existing.finding_uid).await? != 0 {
+                self.finding_changed(&session_id, &existing.finding_uid, "raised");
             }
             // Either way return the existing finding's id — no duplicate row.
             return Ok(existing.finding_uid);
@@ -137,9 +140,7 @@ impl SignalingBridge {
             )
             .await;
         }
-        let _ = self
-            .event_tx
-            .send(SignalingEvent::FindingsChanged { session_id });
+        self.finding_changed(&session_id, &uid, "filed");
         Ok(uid)
     }
 
@@ -239,13 +240,7 @@ impl SignalingBridge {
         if affected == 0 {
             return Ok(format!("no-op: finding '{finding_uid}' not found"));
         }
-        if let Ok(Some(f)) = storage.get_finding(&finding_uid).await {
-            let _ = self
-                .event_tx
-                .send(SignalingEvent::FindingsChanged {
-                    session_id: f.session_id,
-                });
-        }
+        self.finding_changed(&session_id, &finding_uid, "approved");
         Ok(format!(
             "finding '{finding_uid}' approved by EYES — escalation cleared"
         ))
@@ -278,13 +273,7 @@ impl SignalingBridge {
                 "no-op: finding '{finding_uid}' is not open (already resolved)"
             ));
         }
-        // Refresh the banner — the disposed finding stops gating, so the count
-        // drops. Look up its session_id from the (still-present) row.
-        if let Ok(Some(f)) = storage.get_finding(&finding_uid).await {
-            let _ = self
-                .event_tx
-                .send(SignalingEvent::FindingsChanged { session_id: f.session_id });
-        }
+        self.finding_changed(&session_id, &finding_uid, status.as_str());
         Ok(format!("finding '{finding_uid}' marked {}", status.as_str()))
     }
 

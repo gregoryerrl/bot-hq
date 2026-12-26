@@ -10,8 +10,9 @@
 //! journaled after it is in. So with a document: it is listed when a
 //! `doc_changed` row in range names it (its `ref_id` is the slug; feedback
 //! #278), and also when its own time is the mark's or later, for a row that
-//! names none (an older build's) or was lost in a journal gap. Findings are
-//! read by their times alone; the journal counts are exact.
+//! names none (an older build's) or was lost in a journal gap. Findings use
+//! the same union by id, separately for filings and later operations (#279).
+//! The journal counts are exact. Open findings reflect current state.
 //! What was written in the mark's own millisecond may stand on either side of
 //! it, and nothing says which: it is told, so it can be told twice, and is
 //! not left out for that (feedback #276).
@@ -313,13 +314,19 @@ impl SignalingBridge {
         // too once anything was done to it: its filing may have been told
         // before, and its change must not go untold for that.
         let (opened, changed, open): (i64, i64, i64) = sqlx::query_as(
-            "SELECT COALESCE(SUM(?1 IS NULL OR created_at >= ?1), 0), \
-             COALESCE(SUM(?1 IS NOT NULL AND created_at <= ?1 AND updated_at >= ?1 \
-               AND (updated_at > created_at OR status <> 'open' OR raise_count > 1 OR reviewer_approved <> 0)), 0), \
-             COALESCE(SUM(status = 'open'), 0) FROM findings WHERE session_id = ?2",
+            "WITH named AS (SELECT ref_id, MAX(detail = 'filed') AS filed, \
+               MAX(detail IN ('raised', 'approved', 'fixed', 'rebutted')) AS changed \
+               FROM control_events WHERE session_id = ?2 AND kind = 'findings_changed' \
+               AND id > ?3 AND id <= ?4 AND ref_id IS NOT NULL GROUP BY ref_id) \
+             SELECT COALESCE(SUM(n.filed OR ?1 IS NULL OR created_at >= ?1), 0), \
+             COALESCE(SUM(n.changed OR (?1 IS NOT NULL AND created_at <= ?1 AND updated_at >= ?1 \
+               AND (updated_at > created_at OR status <> 'open' OR raise_count > 1 OR reviewer_approved <> 0))), 0), \
+             COALESCE(SUM(status = 'open'), 0) FROM findings LEFT JOIN named n ON n.ref_id = finding_uid WHERE session_id = ?2",
         )
         .bind(mark_at)
         .bind(session_id)
+        .bind(mark)
+        .bind(frontier)
         .fetch_one(storage.pool())
         .await?;
         reply["findings"] = json!({"opened": opened, "changed": changed, "open": open});
@@ -603,6 +610,45 @@ mod tests {
         assert!(r.bridge.control_since(&r.storage, &r.actor, "nope", SinceFrom::Default).await.unwrap_err().to_string().contains("does not exist"));
         assert!(r.bridge.control_since(&r.storage, &r.actor, "t", SinceFrom::Id(1 << 40)).await.unwrap_err().to_string().contains("since_id must be"));
         assert!(r.bridge.control_since(&r.storage, &r.actor, "condition:x", SinceFrom::Default).await.unwrap_err().to_string().contains("read with events"));
+    }
+
+    #[tokio::test]
+    async fn late_finding_events_count_each_finding_once_per_operation_group() {
+        use crate::storage::{FindingSeverity, FindingStatus};
+        let r = rig().await;
+        let mut events = r.bridge.subscribe();
+        let uid = r.bridge.eyes_flag("t".into(), "eyes".into(), FindingSeverity::Advisory, "private detail".into(), None).await.unwrap();
+        for _ in 0..2 {
+            r.bridge.disposition_finding("t".into(), uid.clone(), FindingStatus::Fixed, "done".into(), "hands".into()).await.unwrap();
+        }
+        r.bridge.approve_finding("t".into(), uid.clone()).await.unwrap();
+        // All writes predate the mark. Their broadcasts reach the journal later.
+        sqlx::query("UPDATE findings SET created_at = '2000-01-01', updated_at = '2000-01-02' WHERE finding_uid = ?")
+            .bind(&uid).execute(r.storage.pool()).await.unwrap();
+        let mark = journal(&r, "t", "activity", None).await;
+        let log = r.bridge.control_event_journal_for_tests();
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, SignalingEvent::FindingsChanged { .. }) {
+                log.record(&event).await;
+            }
+        }
+        let rows = r.storage.control_events_after(mark, 10).await.unwrap();
+        assert_eq!(rows.iter().map(|e| e.detail.as_deref()).collect::<Vec<_>>(),
+                   [Some("filed"), Some("fixed"), Some("approved")], "no event for a no-op");
+        assert!(rows.iter().all(|e| e.ref_id.as_deref() == Some(uid.as_str())));
+        let first = r.bridge.since_upto(&r.storage, &r.actor, "t", SinceFrom::Id(mark), rows[0].id).await.unwrap();
+        assert_eq!(first["findings"], json!({"opened":1,"changed":0,"open":0}));
+        for op in ["raised", "raised"] {
+            r.storage.insert_control_event(&NewControlEvent {
+                session_id: "t".into(), kind: "findings_changed".into(), ref_id: Some(uid.clone()),
+                detail: Some(op.into()), ..Default::default()
+            }).await.unwrap();
+        }
+        let all = since(&r, "t", SinceFrom::Id(mark)).await;
+        assert_eq!(all["events"]["findings_changed"], 5);
+        assert_eq!(all["findings"], json!({"opened":1,"changed":1,"open":0}));
+        let later = since(&r, "t", SinceFrom::Id(rows[2].id)).await;
+        assert_eq!(later["findings"], json!({"opened":0,"changed":1,"open":0}));
     }
 
     /// Feedback #276: what was written in the mark's own millisecond is told.

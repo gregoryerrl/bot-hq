@@ -148,7 +148,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
                 serde_json::to_value(&payload).unwrap_or(Value::Null),
             );
         }
-        SignalingEvent::FindingsChanged { session_id } => {
+        SignalingEvent::FindingsChanged { session_id, .. } => {
             let payload = FindingsChangedEvent { session_id };
             emit_event(
                 FindingsChangedEvent::EVENT_NAME,

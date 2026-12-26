@@ -3554,14 +3554,15 @@ impl SignalingBridge {
                     "the body was revised and re-posted for review (re-issued by {agent}, message {})",
                     posted.message_id()
                 );
-                if let Err(e) = storage
+                match storage
                     .disposition_finding(session_id, &f.finding_uid, crate::storage::FindingStatus::Fixed, Some(&reason), agent)
                     .await
                 {
-                    tracing::warn!(finding = %f.finding_uid, error = %e, "could not settle a revise finding");
+                    Ok(0) => {}
+                    Ok(_) => self.finding_changed(session_id, &f.finding_uid, "fixed"),
+                    Err(e) => tracing::warn!(finding = %f.finding_uid, error = %e, "could not settle a revise finding"),
                 }
             }
-            let _ = self.event_tx.send(SignalingEvent::FindingsChanged { session_id: session_id.to_string() });
         }
         self.summon_participant(session_id, reviewer_id).await;
         Ok(())

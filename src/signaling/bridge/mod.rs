@@ -410,6 +410,8 @@ pub enum SignalingEvent {
     /// The UI refetches the per-session findings banner so the ⚠ count is live.
     FindingsChanged {
         session_id: String,
+        finding_uid: String,
+        operation: &'static str,
     },
     /// A session finished closing (after `core.close_session`). The UI
     /// navigates away from a now-closed session and refreshes its lists.
