@@ -42,9 +42,11 @@ let busyDone = false;
 let cards: unknown[];
 let haltDriver: unknown = null;
 let openDocs = 0;
+let moreTasks: unknown[] = [];
 
 beforeEach(() => {
   openDocs = 0;
+  moreTasks = [];
   cards = [];
   haltDriver = null;
   runtimeFails = false;
@@ -102,6 +104,7 @@ beforeEach(() => {
                 { id: 33, number: 5, title: "a finished one", status: "done", hold: false, archived_at: null, run: null },
                 { id: 34, number: 6, title: "a finished, held one", status: "done", hold: true, archived_at: null, run: { session: "y", sight: "working", refused: [] } },
                 { id: 32, number: 4, title: "an archived one", status: "done", hold: false, archived_at: "2026-12-20T10:00:00Z", run: null },
+                ...moreTasks,
               ],
             }
           : null;
@@ -228,6 +231,17 @@ describe("Agents", () => {
     expect(done.queryByRole("link")).toBeNull();
     fireEvent.click(head);
     expect(done.getByRole("link", { name: /a finished one/ })).toHaveAttribute("href", "/relay/tasks/alpha/33");
+  });
+
+  it("counts a finished task whose run waits for the user, and folds it away in no count", async () => {
+    const run = { session: "z", sight: "waiting", refused: [], waiting_for: "a permission" };
+    moreTasks = [{ id: 35, number: 7, title: "a finished one that asks", status: "done", hold: false, archived_at: null, run }];
+    renderAgents();
+    expect(await main().findByText(/\b1 task asks\b/)).toBeInTheDocument();
+    const tasks = within(main().getByRole("region", { name: "Tasks of alpha" }));
+    expect(tasks.getByRole("heading", { name: "Done, waits for you 1" })).toBeInTheDocument();
+    expect(tasks.getByRole("link", { name: /a finished one that asks/ })).toHaveAttribute("href", "/relay/tasks/alpha/35");
+    expect(tasks.getByRole("button", { name: "Done 2 tasks · 1 still working · 1 held" })).toBeInTheDocument();
   });
 
   it("draws no state from a runtime read that failed", async () => {

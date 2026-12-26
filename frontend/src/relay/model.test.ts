@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { NeedsYou } from "../lib/attention";
 import type { HaltDriver, TaskView } from "../lib/bindings";
-import { filterItems, onDesk, parseRef, sessionMember, taskGroups, taskMember, workItems, type Member } from "./model";
+import { filterItems, onDesk, parseRef, sessionMember, taskGroups, taskMember, waitsForUser, workItems, type Member } from "./model";
 
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const none: NeedsYou = { questions: 0, approvals: 0, urgent: 0, halt: null, held: null, wakesAt: null };
@@ -163,6 +163,18 @@ describe("a task", () => {
     expect(onDesk(task(1, "a", { status: "done" }))).toBe(false);
     expect(onDesk(task(1, "a", { run: null }))).toBe(false);
     expect(onDesk(task(1, "a", { archived_at: "2026-12-20T00:00:00Z" }))).toBe(false);
+  });
+
+  it("is on the Desk while its run waits for the user, whatever its status, and not for a question of a run that ended", () => {
+    const asking = JSON.stringify({ asked: [{ question: "Which branch?", options: [] }] });
+    const run = (sight: string, over = {}) => ({ session: "x", refused: [], sight, asking: null, ...over }) as never;
+    for (const status of ["agreed", "done", "dropped"]) {
+      expect(onDesk(task(1, "a", { status, run: run("waiting") }))).toBe(true);
+      expect(waitsForUser(task(1, "a", { status, run: run("idle", { asking }) }))).toBe(true);
+      expect(onDesk(task(1, "a", { status, run: run("working") }))).toBe(false);
+      expect(onDesk(task(1, "a", { status, run: run("retired", { asking }) }))).toBe(false);
+    }
+    expect(waitsForUser(task(1, "a", { archived_at: "2026-12-20T00:00:00Z", run: run("waiting") }))).toBe(false);
   });
 
   it("is parked, not watched, when no process works on it, with its last line kept", () => {

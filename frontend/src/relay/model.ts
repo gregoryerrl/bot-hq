@@ -168,8 +168,16 @@ function lastLine(text: string | null): string {
 /** A task's hold, by one name wherever Relay says it. */
 export const HELD = "Held";
 
-/** Is a task on the Desk: it has a run and is running or held. */
-export const onDesk = (t: TaskView) => !t.archived_at && !!t.run && (t.status === "running" || t.hold);
+/** Is a task on the Desk: it has a run and is running or held, or, whatever
+ *  its status says, that run lives and waits for the user. (One that ended
+ *  keeps its last question on record.) */
+export const onDesk = (t: TaskView): boolean =>
+  !t.archived_at && !!t.run && (t.status === "running" || t.hold || (runIsLive(t.run) && asksUser(t)));
+
+/** Does a task on the Desk wait for the user. */
+export const waitsForUser = (t: TaskView): boolean => onDesk(t) && asksUser(t);
+
+const asksUser = (t: TaskView) => taskMember("", t).move === "yours";
 
 /** Is there something to watch: the run's session was last seen with a
  *  process, or its start has not been seen to arrive yet. Asleep, gone,

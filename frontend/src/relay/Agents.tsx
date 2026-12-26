@@ -7,7 +7,7 @@ import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
 import { OnlyYouMark } from "./CardRow";
 import { onlyYouWords, queueOrder, type Card } from "./cards";
 import { Fold } from "./Fold";
-import { asLine, HELD, taskGroups } from "./model";
+import { asLine, HELD, taskGroups, waitsForUser } from "./model";
 import { pauseWords } from "./pauseWords";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
 import { ownRows } from "./stations";
@@ -86,6 +86,30 @@ function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {
         );
       })}
     </ul>
+  );
+}
+
+/** Finished work: a count, its rows one click away. One whose run still waits
+ *  for the user stands above it, in no fold. */
+function Finished({ project, heading, tasks }: { project: string; heading: string; tasks: TaskView[] }) {
+  const waiting = tasks.filter(waitsForUser);
+  const rest = tasks.filter((t) => !waiting.includes(t));
+  return (
+    <>
+      {waiting.length > 0 && (
+        <div className="rl-agroup">
+          <h4>
+            {heading}, waits for you <b>{waiting.length}</b>
+          </h4>
+          <TaskRows project={project} tasks={waiting} />
+        </div>
+      )}
+      {rest.length > 0 && (
+        <Fold name={heading} holds={finishedWords(rest)} label={`${heading} in ${project}`}>
+          <TaskRows project={project} tasks={rest} />
+        </Fold>
+      )}
+    </>
   );
 }
 
@@ -210,15 +234,7 @@ export function Agents() {
             <h3>{b.project}</h3>
             {b.groups.map((g) =>
               FINISHED.has(g.status) ? (
-                // Finished work is a count here, its rows one click away.
-                <Fold
-                  key={g.status}
-                  name={g.heading}
-                  holds={finishedWords(g.tasks)}
-                  label={`${g.heading} in ${b.project}`}
-                >
-                  <TaskRows project={b.project} tasks={g.tasks} />
-                </Fold>
+                <Finished key={g.status} project={b.project} heading={g.heading} tasks={g.tasks} />
               ) : (
                 <div key={g.status} className="rl-agroup" data-state={g.status}>
                   <h4>
