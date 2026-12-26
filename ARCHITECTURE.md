@@ -3738,7 +3738,8 @@ Schema at `migrations/0001_init.sql` + subsequent migration files.
   it was read are one transaction, `index_file_text`, so a rescan that is
   refused, or ends late with an older text, is made good by the next; atoms of
   an older text under a row that has the file's time are replaced alone, and the
-  row keeps its description); FTS5 column adds
+  row keeps its description; atoms without a row, which two rescans at once can
+  leave of a file that is gone, go at the end of each); FTS5 column adds
   drop+recreate the table and the boot rescan repopulates.
 - `retrieval_events` (id PK, session_id/agent nullable audit, project_id,
   query, atom/token/stale counts, returned_atoms JSON; migration 0028,

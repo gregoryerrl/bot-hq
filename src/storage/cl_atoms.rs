@@ -145,6 +145,22 @@ impl Storage {
         Ok(res.rows_affected())
     }
 
+    /// Delete the atoms of `project_id` whose file has no row in the index, and
+    /// say how many went. Two rescans at once leave such: one purges a file,
+    /// atoms and row, while the other still writes the atoms of the text it read.
+    /// Nothing that goes by the rows finds them, and retrieval would serve a
+    /// file that is gone. One statement, so no file is caught between its row and
+    /// its atoms; it is asked first, since a rescan rarely finds any and the
+    /// delete alone takes the writer's place.
+    pub async fn delete_atoms_without_a_row(&self, project_id: &str) -> Result<u64> {
+        const STRAY: &str = "FROM cl_atoms WHERE project_id = ?1 AND file_path NOT IN (SELECT file_path FROM cl_index WHERE project_id = ?1)";
+        let any: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 {STRAY})")).bind(project_id).fetch_one(&self.pool).await?;
+        if !any {
+            return Ok(0);
+        }
+        Ok(sqlx::query(&format!("DELETE {STRAY}")).bind(project_id).execute(&self.pool).await?.rows_affected())
+    }
+
     /// The files of `project_id` that have at least one atom, each with the time
     /// its text had when it was split. `cl_rescan` replaces the atoms of a file
     /// that has none (a `cl_index` row that predates `cl_atoms`, migration 0024)

@@ -563,6 +563,11 @@ impl SignalingBridge {
                 report.orphaned.push(path.clone());
             }
         }
+        // What a rescan beside this one left of a file that is gone.
+        let stray = storage.delete_atoms_without_a_row(project).await?;
+        if stray > 0 {
+            tracing::info!(project, stray, "atoms of files without an index row are gone");
+        }
         Ok(report)
     }
 }
@@ -796,6 +801,34 @@ mod tests {
         assert_eq!(bridge.cl_rescan("_globals").await.unwrap().touched, ["notes.md"]);
         let now = row().await;
         assert_eq!((now.description, now.updated_at), (saved.description, saved.updated_at));
+    }
+
+    /// Atoms that a rescan wrote after another had purged their file are gone
+    /// with the next look and are served no more. Another project's stay, and so
+    /// do those of a file that is there.
+    #[tokio::test]
+    async fn atoms_without_a_row_are_gone_after_a_rescan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("library/notes.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "# Notes\nlodestone kept\n").unwrap();
+        let storage = Storage::memory().await.unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(tmp.path().into()));
+        bridge.set_storage(storage.clone()).await;
+        bridge.cl_rescan("_globals").await.unwrap();
+        let left = [crate::storage::Atom { heading_path: "Gone".into(), body: "lodestone gone".into(), code_hash: None }];
+        for project in ["_globals", "other"] {
+            storage.replace_atoms_for_file(project, "gone.md", &left, "2026-12-26T00:00:00+00:00").await.unwrap();
+        }
+        let served = |project: &'static str| {
+            let storage = storage.clone();
+            async move { storage.cl_retrieve(project, "lodestone", None, 1000, false).await.unwrap().into_iter().map(|atom| atom.file_path).collect::<Vec<_>>() }
+        };
+        assert_eq!(served("_globals").await.len(), 2, "a file without a row is served");
+        let report = bridge.cl_rescan("_globals").await.unwrap();
+        assert!(report.orphaned.is_empty() && report.added.is_empty(), "{report:?}");
+        assert_eq!((served("_globals").await, served("other").await), (vec!["notes.md".to_string()], vec!["gone.md".to_string()]));
+        assert_eq!(storage.delete_atoms_without_a_row("_globals").await.unwrap(), 0);
     }
 
     /// Only a held lock is worth another try.
