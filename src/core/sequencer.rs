@@ -788,6 +788,10 @@ pub const DEFAULT_ROUND_CAP_LAPS: u32 = 500;
 /// lifts.
 const HALT_WIND_DOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How soon an idle ring asks again whether a controller's hold stands, when
+/// that could not be read.
+const HOLD_READ_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The cap in force for this session RIGHT NOW, in laps.
 ///
 /// Re-read at each lap boundary rather than snapshotted into
@@ -1683,6 +1687,15 @@ struct RingState {
     /// Neither is readable without the other: a caller that reads the set and not
     /// this flag is reading "no gates" from "I could not tell".
     gate_seed_failed: bool,
+    /// Whether a controller's hold stands could not be read, at the ring's start
+    /// or at a release: no turn is dealt until it is known. Read again by
+    /// [`reseed_gates_if_needed`] with the gates, and by the loop's own clock.
+    hold_unread: bool,
+    /// The release that waits for that reading. The loop replays it, and until
+    /// then it owns the next deal.
+    unread_release: Option<HeldRelease>,
+    /// A deal was refused for that reason alone; the loop makes it later.
+    deal_owed: bool,
     /// The session's work is HELD for a meeting ([`SequencerCommand::WorkHold`]).
     /// Seeded at ring start from the meeting state file; an unreadable file
     /// seeds it ON (only Resume work releases a hold). Read through
@@ -1812,6 +1825,7 @@ impl RingState {
         if self.boundary.is_none()
             && !self.paused
             && self.pending_answer.is_none()
+            && self.unread_release.is_none()
             && self.pause_releases_pending == 0
             && !deps.activity.as_ref().is_some_and(|a| a.is_paused())
         {
@@ -1972,7 +1986,7 @@ impl RingState {
                 } else {
                     self.passed_this_lap.insert(participant_id);
                 }
-                if self.pause_releases_pending != 0 || self.pending_answer.is_some() {
+                if self.pause_releases_pending != 0 || self.pending_answer.is_some() || self.unread_release.is_some() {
                     record_turn_ending(deps, participant_id, ending).await;
                     // The old turn finished; duplicate completions and joins
                     // must not act on it while the release is still replaying.
@@ -2196,9 +2210,17 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
             std::collections::HashSet::new()
         }
     };
+    // A controller's hold outlives the ring: placed on a dormant session, or on
+    // the runtime before this one, it keeps this one at rest too.
+    let hold = controllers_hold_stands(&deps).await;
+    if let Err(e) = &hold {
+        warn!(session = %deps.session_id, error = %e, "sequencer: whether a controller holds the session could not be read; no turn is dealt before it is");
+    }
     let mut state = RingState {
         open_gates,
         gate_seed_failed,
+        halted_pending_user: matches!(hold, Ok(true)),
+        hold_unread: hold.is_err(),
         boot_hold: deps.boots,
         ..Default::default()
     };
@@ -2256,6 +2278,22 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
         // re-arm the full grace; cleared while paused and re-armed in full
         // when the pause lifts.
         let tracker_paused = deps.activity.as_ref().is_some_and(|a| a.is_paused());
+        let settled = state.boundary.is_none() && !state.paused && !tracker_paused
+            && state.pause_releases_pending == 0 && state.winding_down.is_none() && !state.boot_hold;
+        // Not ahead of what the ring was already told: a stop, a Pause or a halt
+        // that waits in the channel is read first.
+        if settled && !state.hold_unread && state.deferred.is_empty() && rx.is_empty() && !rx.is_closed() {
+            if let Some(held) = state.unread_release.take() {
+                debug!(session = %deps.session_id, "sequencer: no hold is unread any more; replaying the release that waited");
+                replay_held_release(&deps, &mut rx, &mut state, held).await;
+                continue;
+            }
+            if state.deal_owed && state.holder.is_none() && !state.staged_pending.delivering() {
+                state.deal_owed = false;
+                advance_turn(&deps, &mut rx, &mut state, false, false).await;
+                continue;
+            }
+        }
         let bounded = state.boundary.is_none()
             && state.stashed_release.is_some() && !state.paused && !tracker_paused;
         if !bounded {
@@ -2285,6 +2323,14 @@ pub async fn run_sequencer(mut deps: SequencerDeps, mut rx: mpsc::Receiver<Seque
                     match tokio::time::timeout(std::time::Duration::from_millis(25), rx.recv()).await {
                         Ok(command) => Ok(command),
                         Err(_) => continue,
+                    }
+                } else if state.hold_unread && settled {
+                    match tokio::time::timeout(HOLD_READ_AGAIN, rx.recv()).await {
+                        Ok(command) => Ok(command),
+                        Err(_) => {
+                            state.reseed_gates_if_needed(&deps).await;
+                            continue;
+                        }
                     }
                 } else {
                     Ok(rx.recv().await)
@@ -3315,6 +3361,14 @@ fn release_held(
     replayed
 }
 
+/// Whether the session's stored halt is a controller's hold. Another halt is
+/// not asked about: a session started under an agent's halt takes a turn as
+/// before.
+async fn controllers_hold_stands(deps: &SequencerDeps) -> anyhow::Result<bool> {
+    let owner = deps.storage.session_halt_owner(&deps.session_id).await?;
+    Ok(owner.is_some_and(|(_, by)| crate::storage::held_by(&by).is_some()))
+}
+
 /// **The user spoke: release the ring** — the body of the `UserMessage` arm,
 /// shared with the replay of a release held back for a halted holder's
 /// completion (round 10, B1) so the two releases cannot drift.
@@ -3419,7 +3473,20 @@ async fn release_ring(
         state.pause_release_askers.extend(answers_for);
         return;
     }
-    if let Some(earlier) = state.pending_answer.take() {
+    // The release cleared the stored halt before it was sent, so a controller's
+    // hold that stands now was placed since, and stays. Unread is not "none":
+    // the release waits for the reading, the user's too.
+    let held = match controllers_hold_stands(deps).await {
+        Ok(stands) => stands,
+        Err(e) => {
+            warn!(session = %deps.session_id, error = %e, "sequencer: whether a controller holds the session could not be read; the release waits for it");
+            state.hold_unread = true;
+            HeldRelease::fold_into(&mut state.unread_release, mentions, restarts_rotation, answers_for);
+            return;
+        }
+    };
+    state.hold_unread = false;
+    for earlier in [state.unread_release.take(), state.pending_answer.take()].into_iter().flatten() {
         let mut merged = earlier.mentions;
         merged.append(&mut mentions);
         mentions = merged;
@@ -3443,8 +3510,9 @@ async fn release_ring(
     // The user spoke, so nobody is waiting on them any more (rc3
     // D22). Cleared BEFORE the ring is stepped, or the restart would
     // land on a participant this set still calls blocked and halt on
-    // the spot — the release re-halting itself.
-    state.halted_pending_user = false;
+    // the spot — the release re-halting itself. Only a controller's hold,
+    // read above, keeps it.
+    state.halted_pending_user = held;
     // The user's own output is substantive, so it resets the tally —
     // but the reset is NOT written here. It rides the restart itself,
     // in `advance_turn`; see the comment there for why this arm is
@@ -3874,6 +3942,9 @@ async fn advance_turn(
         passed_this_lap,
         halted_pending_user,
         open_gates,
+        hold_unread,
+        unread_release,
+        deal_owed,
         staged_pending,
         held_for_orienting,
         oriented_next,
@@ -3905,11 +3976,14 @@ async fn advance_turn(
     // The meeting work hold: the tracker's latch when there is one (it is
     // authoritative — see `work_held`), else the ring's own copy.
     let work_held = deps.activity.as_ref().map_or(*work_hold, |a| a.is_work_held());
-    if *halted_pending_user || !open_gates.is_empty() || paused_latch || work_held {
+    let stopped = *halted_pending_user || !open_gates.is_empty() || paused_latch || work_held;
+    *deal_owed = *hold_unread && !stopped;
+    if stopped || *hold_unread || unread_release.is_some() {
         debug!(
             session = %deps.session_id,
             work_held,
             halted_pending_user = *halted_pending_user,
+            hold_unread = *hold_unread,
             // Still the COUNT in the log line, not the set: the field kept its
             // meaning across the conversion so a log grep written against the
             // old shape still reads.
@@ -4581,6 +4655,15 @@ async fn unwind_wedged_turn(
 /// On `&mut self` there is no call site that can hand over one without the other.
 impl RingState {
     async fn reseed_gates_if_needed(&mut self, deps: &SequencerDeps) {
+        if self.hold_unread {
+            match controllers_hold_stands(deps).await {
+                Ok(stands) => {
+                    self.halted_pending_user |= stands;
+                    self.hold_unread = false;
+                }
+                Err(e) => warn!(session = %deps.session_id, error = %e, "sequencer: whether a controller holds the session still cannot be read; no turn is dealt"),
+            }
+        }
         if !self.gate_seed_failed {
             return;
         }
@@ -15709,6 +15792,114 @@ mod tests {
             vec!["go"],
             "the seeded latch lifts exactly like a live one"
         );
+        drop(tx);
+        assert!(exited(task).await);
+    }
+
+    /// A controller's hold outlives the ring: one placed before this ring
+    /// started keeps it at rest, also when the start could not read it at first,
+    /// and a release that finds it standing does not lift it. Another halt that
+    /// stands at a start holds no summons back, as before.
+    #[tokio::test]
+    async fn a_controllers_hold_is_put_back_when_the_ring_starts() {
+        for (by, unread) in [("controller:driver/hands", false), ("controller:driver/hands", true), ("a", false), ("a", true)] {
+            let (deps, storage, mut seats) = ring(&[("a", "active")]).await;
+            storage.declare_session_halt("s1", by, "at rest").await.unwrap();
+            post(&storage, "user", None, "go").await;
+            let rename = async |change: &str| {
+                sqlx::query(&format!("ALTER TABLE sessions RENAME COLUMN {change}")).execute(storage.pool()).await.unwrap();
+            };
+            if unread {
+                rename("halt_id TO hidden").await;
+            }
+            let (tx, rx) = mpsc::channel(8);
+            let task = tokio::spawn(run_sequencer(deps, rx));
+            let [first, second] = [seats[0].id; 2].map(|participant_id| SequencerCommand::Summon { participant_id });
+            if unread {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                send(&tx, first).await;
+                seats[0].quiet().await;
+                rename("hidden TO halt_id").await;
+            } else {
+                send(&tx, first).await;
+            }
+            if by == "a" {
+                // Unread at first: the refused deal is made once it is read,
+                // and nothing else has to happen.
+                assert_eq!(seats[0].expect(1).await, vec!["go"], "an agent's halt, unread {unread}");
+            } else {
+                send(&tx, second).await;
+                send(&tx, user_message()).await;
+                seats[0].quiet().await;
+                storage.clear_session_halt("s1").await.unwrap();
+                send(&tx, user_message()).await;
+                assert_eq!(seats[0].expect(1).await, vec!["go"], "unread {unread}: the release deals");
+            }
+            drop(tx);
+            assert!(exited(task).await);
+        }
+    }
+
+    /// A release that finds the halt slot unreadable waits, the user's too: a
+    /// hold stored before its notice reached the ring stands when it is read,
+    /// and with none the release deals without another command.
+    #[tokio::test]
+    async fn a_release_waits_until_it_is_known_whether_a_hold_stands() {
+        for hold in [false, true] {
+            let (deps, storage, mut seats) = ring(&[("a", "active"), ("b", "active")]).await;
+            let rename = async |change: &str| {
+                sqlx::query(&format!("ALTER TABLE sessions RENAME COLUMN {change}")).execute(storage.pool()).await.unwrap();
+            };
+            let (tx, rx) = mpsc::channel(8);
+            let b = seats[1].id;
+            let task = tokio::spawn(run_sequencer(deps, rx));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            post(&storage, "user", None, "go").await;
+            if hold {
+                storage.declare_session_halt("s1", "controller:driver/hands", "at rest").await.unwrap();
+            }
+            rename("halt_id TO hidden").await;
+            send(&tx, SequencerCommand::UserMessage { mentions: vec![b], restarts_rotation: true, answers_for: Vec::new() }).await;
+            seats[1].quiet().await;
+            rename("hidden TO halt_id").await;
+            if hold {
+                tokio::time::sleep(HOLD_READ_AGAIN).await;
+                seats[1].quiet().await;
+                // The user's next message releases it, and the first one's
+                // mention is not lost.
+                storage.clear_session_halt("s1").await.unwrap();
+                send(&tx, user_message()).await;
+            }
+            assert_eq!(seats[1].expect(1).await, vec!["go"], "hold {hold}: whom the first message named");
+            seats[0].quiet().await;
+            drop(tx);
+            assert!(exited(task).await);
+        }
+    }
+
+    /// The release that waited does not go ahead of a command that waits too:
+    /// the summons makes the ring read again, and the gate is next in line.
+    #[tokio::test]
+    async fn a_release_that_waited_is_dealt_after_the_commands_before_it() {
+        let (deps, storage, mut seats) = ring(&[("a", "active")]).await;
+        let rename = async |change: &str| {
+            sqlx::query(&format!("ALTER TABLE sessions RENAME COLUMN {change}")).execute(storage.pool()).await.unwrap();
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let task = tokio::spawn(run_sequencer(deps, rx));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        post(&storage, "user", None, "go").await;
+        rename("halt_id TO hidden").await;
+        send(&tx, user_message()).await;
+        seats[0].quiet().await;
+        park_gate(&storage, "c-gate").await;
+        rename("hidden TO halt_id").await;
+        tx.try_send(SequencerCommand::Summon { participant_id: seats[0].id }).unwrap();
+        tx.try_send(gate_opened("c-gate")).unwrap();
+        seats[0].quiet().await;
+        storage.answer_tray_entry("c-gate", "Approve").await.unwrap();
+        send(&tx, gate_resolved("c-gate")).await;
+        assert_eq!(seats[0].expect(1).await, vec!["go"], "the answer deals what waited");
         drop(tx);
         assert!(exited(task).await);
     }
