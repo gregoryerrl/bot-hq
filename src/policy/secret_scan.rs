@@ -594,7 +594,8 @@ mod tests {
     /// CL writes, violations, retrieval queries, a
     /// plugin's text, a library push's words, a relayed peer message, a
     /// task's report, last words, messages and fields, what its session is
-    /// started with, review on call).
+    /// started with, review on call; a push line that a hook would note is not
+    /// written down with one).
     /// Kept verbatim on purpose: what the user types (`post_to_channel_
     /// verbatim`) and a follow-up the user typed for a task (a controller's
     /// or a review's is stored and handed over redacted: `native::
@@ -665,7 +666,7 @@ mod tests {
             ("native/tasks.rs", 2),
             ("native/tools.rs", 3),
             ("native/transcript.rs", 1),
-            ("policy/hooks.rs", 1),
+            ("policy/hooks.rs", 2),
             ("policy/violations.rs", 1),
             ("restart/failure.rs", 1),
             ("restart/preflight.rs", 1),

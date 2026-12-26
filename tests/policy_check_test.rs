@@ -622,8 +622,10 @@ async fn both_native_hooks_queue_auto_publications_and_the_host_runs_them_once()
 
 /// The pre-push hook's own answer to "is this push the whole line" (#166): the
 /// word of the host for a line that bot-hq runs, else the note that the shell
-/// hook left for the participant's line, else no. Both real hooks run; the card
-/// they lead to carries a command only when a late Approve may push again.
+/// hook left for the participant's line, else no. Both real hooks run, the
+/// second one below a shell that runs the line as Claude Code has it run; the
+/// card they lead to carries a command only when a late Approve may push again,
+/// and that names the push's folder. Off unix no process tells its line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_push_hook_says_whether_its_push_is_the_whole_line() {
     use bot_hq::{paths::Paths, policy::ViolationsLog, signaling::{SignalingBridge, start_signaling_server}, storage::Storage};
@@ -648,14 +650,42 @@ async fn the_push_hook_says_whether_its_push_is_the_whole_line() {
     bridge.set_storage(storage.clone()).await;
     let server = start_signaling_server(bridge.clone()).await.unwrap();
     paths.write_signaling_addr(server.local_addr).unwrap();
-    let run_hook = |sub: &'static str, host: Option<&'static str>, stdin: String| {
+    // In git's place on the line: a push starts the hook, everything else is git.
+    let programs = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    for (name, body) in [
+        ("git", format!(
+            "if [ \"$1\" = push ]; then '{}' policy-check pre-push --data-dir '{}' --project pilot origin; exit; fi\nPATH=\"${{PATH#*:}}\" exec git \"$@\"",
+            env!("CARGO_BIN_EXE_bot-hq"),
+            data.path().display()
+        )),
+        ("release", "git push origin x\nexit".to_string()),
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let path = programs.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run_hook = |sub: &'static str, host: Option<&'static str>, typed: Option<&'static str>, stdin: String| {
         let (data, repo) = (data.path().to_path_buf(), repo.path().to_path_buf());
+        let path = format!("{}:{}", programs.path().display(), std::env::var("PATH").unwrap());
         tokio::task::spawn_blocking(move || {
-            let mut hook = Command::new(env!("CARGO_BIN_EXE_bot-hq"));
-            hook.current_dir(repo).args(["policy-check", sub, "--data-dir", data.to_str().unwrap(), "--project", "pilot"]);
-            if sub == "pre-push" {
-                hook.arg("origin");
-            }
+            let mut hook = match typed.filter(|_| cfg!(unix)) {
+                Some(line) => {
+                    let mut shell = Command::new("/bin/sh");
+                    shell.args(["-c", &format!("true && eval '{line}' && pwd > /dev/null")]).env("PATH", path);
+                    shell
+                }
+                None => {
+                    let mut hook = Command::new(env!("CARGO_BIN_EXE_bot-hq"));
+                    hook.args(["policy-check", sub, "--data-dir", data.to_str().unwrap(), "--project", "pilot"]);
+                    if sub == "pre-push" {
+                        hook.arg("origin");
+                    }
+                    hook
+                }
+            };
+            hook.current_dir(repo);
             hook.env("BOT_HQ_SESSION_ID", "s-push").env("BOT_HQ_AGENT", "hands").env("BOT_HQ_DATA_DIR", &data)
                 .env_remove("BOT_HQ_PROJECT").env_remove("BOT_HQ_PUSH_NONCE").env_remove("BOT_HQ_LINE_IS_ONE_PUSH")
                 .env("SHELL", "/bin/bash").env_remove("CLAUDE_CODE_SHELL")
@@ -679,23 +709,33 @@ async fn the_push_hook_says_whether_its_push_is_the_whole_line() {
         })
     };
     let refs = format!("refs/heads/x {} refs/heads/x {}\n", "1".repeat(40), "0".repeat(40));
-    for (line, host, whole) in [
-        (None, None, false),
-        (None, Some("1"), true),
-        (Some("git push origin x"), None, true),
+    let folder = bot_hq::policy::push_check::rerun_folder(repo.path()).unwrap();
+    let unix = cfg!(unix);
+    // The line that the shell hook saw last, the host's word, and the line that
+    // the push runs in.
+    for (line, host, typed, whole) in [
+        (None, None, None, false),
+        (None, Some("1"), None, true),
+        (Some("git push origin x"), None, Some("git push origin x"), unix),
         // That note was taken by its push.
-        (None, None, false),
-        (Some("git push origin x && echo done"), None, false),
+        (None, None, Some("git push origin x"), false),
+        (Some("git push origin x && echo done"), None, Some("git push origin x && echo done"), false),
+        // The push of a script or of a longer line does not take the note of
+        // one that stands alone.
+        (Some("git push origin x"), None, Some("release"), false),
+        (None, None, Some("git push origin x && echo done"), false),
+        (None, None, None, false),
+        (None, None, Some("git push origin x"), unix),
         // The host's word stands above a note.
-        (Some("git push origin x"), Some("0"), false),
+        (Some("git push origin x"), Some("0"), Some("git push origin x"), false),
     ] {
-        let case = format!("{line:?} {host:?}");
+        let case = format!("{line:?} {host:?} {typed:?}");
         if let Some(line) = line {
             let payload = serde_json::json!({"tool_name": "Bash", "tool_input": {"command": line}});
-            let out = run_hook("tool-gate", None, payload.to_string()).await.unwrap();
+            let out = run_hook("tool-gate", None, None, payload.to_string()).await.unwrap();
             assert_eq!(out.status.code(), Some(0), "{case}: {}", String::from_utf8_lossy(&out.stderr));
         }
-        let push = run_hook("pre-push", host, refs.clone());
+        let push = run_hook("pre-push", host, typed, refs.clone());
         let card = loop {
             let ended = push.is_finished();
             let rows = storage.tray_entries_for_session("s-push").await.unwrap();
@@ -712,7 +752,7 @@ async fn the_push_hook_says_whether_its_push_is_the_whole_line() {
         let out = push.await.unwrap();
         let said = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{case}: {said}");
-        let again = format!("git push origin {}:refs/heads/x", "1".repeat(40));
+        let again = format!("git -C \"{folder}\" push origin {}:refs/heads/x", "1".repeat(40));
         assert_eq!(card.command_text, whole.then_some(again), "{case}");
         assert_eq!(card.prompt.contains("Approve pushes nothing"), !whole, "{case}: {}", card.prompt);
         assert_eq!(said.contains("the approval still runs the push"), whole, "{case}: {said}");

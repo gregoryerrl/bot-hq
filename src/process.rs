@@ -102,6 +102,22 @@ pub fn descendants_named(pid: u32) -> Option<Vec<Descendant>> {
     )
 }
 
+/// Every process by its pid: its parent and its whole command line, as `ps`
+/// prints it (the arguments joined by spaces, without their quotes). `None`
+/// when `ps` cannot tell, and on Windows.
+pub fn command_lines() -> Option<std::collections::HashMap<u32, (u32, String)>> {
+    if cfg!(windows) {
+        return None;
+    }
+    let out = command("ps").args(["-axww", "-o", "pid=,ppid=,command="]).output().ok().filter(|out| out.status.success())?;
+    let of = |line: &str| {
+        let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+        let (parent, line) = rest.trim_start().split_once(char::is_whitespace)?;
+        Some((pid.parse().ok()?, (parent.parse().ok()?, line.trim().to_string())))
+    };
+    Some(String::from_utf8_lossy(&out.stdout).lines().filter_map(of).collect())
+}
+
 /// The program (first word of the command line) of one pid, when `ps` can
 /// tell.
 #[cfg(unix)]
