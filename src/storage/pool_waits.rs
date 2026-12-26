@@ -6,7 +6,9 @@
 //! hands a connection out. sqlx 0.8.6 writes its warning right after that, in
 //! the same poll, so [`SlowWaits`], a layer of the log, reads whose it is there.
 //! It gathers for a second and writes ONE line; sqlx's own lines stay. What it
-//! counts are waits past sqlx's threshold (two seconds), not everyone in line.
+//! counts are waits past sqlx's threshold (two seconds) that ended with a
+//! connection: not everyone in line, and none that timed out. `connections` is
+//! how many the pool may have, not how many it had.
 use sqlx::sqlite::SqlitePoolOptions;
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};

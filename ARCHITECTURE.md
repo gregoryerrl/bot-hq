@@ -3432,10 +3432,14 @@ session and instruct it.
   stays with the rest. When nothing could be read the second button is not
   there. After the sizes are read, right before anything is deleted, what the
   word names is read a second time and the ignored files are listed once more:
-  with a change or a new one among them everything stays. (On Windows a file
-  put back with the same size and its old time is not noticed.) And all of it happens only in the session's own worktree: the folder
-  and the session's folder over it are no links, it belongs to the same
-  repository, and git's record of it names this path (`not_its_own`). The card, both dialogs, the
+  with a change or a new one among them everything stays, in a session that is
+  closed by then. What this can't see: a change in a named file or folder after
+  its second read, which includes the time of that last listing; a new file
+  after the listing; anything while the deletion runs; and on Windows a file put
+  back with the same size and its old time. And all of it happens only in the
+  session's own worktree: the folder and the session's folder over it are no
+  links, it belongs to the same repository, and git's record of it names this
+  path (`not_its_own`). The card, both dialogs, the
   controller's answer (up to 200 names) and a row in the session's chat name
   what stays and what goes, by name and size only. The session branch always
   survives.
