@@ -168,7 +168,13 @@ fn is_only_named(run: &RunCommand) -> bool {
     if looked_up {
         return true;
     }
-    let mut words = run.behind.as_slice();
+    only_names(&run.behind)
+}
+
+/// Whether a program behind `words` is only named: what runs there is a tool
+/// whose words are text or names, whatever wrappers stand before it.
+pub(super) fn only_names(words: &[String]) -> bool {
+    let mut words = words;
     for _ in 0..4 {
         let Some((first, rest)) = words.split_first() else { return false };
         let tool = basename(first);

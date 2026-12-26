@@ -142,9 +142,11 @@ fn judge(command: &str, place: &PushPlace, held_in: &mut Vec<PathBuf>) -> Option
     let asks = place.policy.is_none_or(|p| p.push_gate == PushGateMode::Ask);
     let no_force = place.policy.is_none_or(|p| p.force_push == ForcePushMode::Blocked);
     let runs = commands_run(command);
+    // `cp` may be anything on a line that makes a function or an alias.
+    let redefines = ["()", "( )", "function", "alias"].iter().any(|made| command.contains(made));
     let mut held = None;
     for (at, run) in runs.iter().enumerate() {
-        let Some(push) = Push::of(run, &runs[..at]) else { continue };
+        let Some(push) = Push::of(run, &runs[..at], !redefines) else { continue };
         // Under `auto` a push goes through whatever its hook is, but for what
         // is refused under both settings.
         let refusable = push.skips_hook || !push.overrides.is_empty() || (no_force && push.forced.is_some());
@@ -260,8 +262,8 @@ impl Settings {
 
 impl Push {
     /// The push `run` makes, if it makes one; `before` are the line's commands
-    /// in front of it.
-    fn of(run: &RunCommand, before: &[RunCommand]) -> Option<Self> {
+    /// in front of it. `known`: a program's name says what it is.
+    fn of(run: &RunCommand, before: &[RunCommand], known: bool) -> Option<Self> {
         let words = run.words.as_slice();
         // Behind a wrapper bot-hq need not know: `timeout 5 git push`. A
         // program the shell computes is taken for git: `$g -C inner push`.
@@ -272,6 +274,14 @@ impl Push {
             _ if DATA_TOOLS.contains(&run.tool.as_str()) => return None,
             named => named? + 1,
         };
+        // `cp bin/git push` names a file.
+        if git > 0 && known {
+            let texts = words[..git - 1].iter().map(|w| &w.text);
+            let front: Vec<String> = run.behind.iter().chain([&run.program]).chain(texts).cloned().collect();
+            if super::gh_commands::only_names(&front) {
+                return None;
+            }
+        }
         let mut push = Push::default();
         let mut rest = words[git..].iter();
         let verb = loop {
@@ -297,6 +307,7 @@ impl Push {
             return None;
         }
         push.forced = push.overrides.args.iter().find(|setting| forces(setting)).cloned();
+        push.overrides.args.retain(|setting| config_env(setting).is_none_or(|(name, _)| !leaves_hooks(name)));
         let rest = rest.as_slice();
         let pushes = |words: &[Word]| words.iter().any(|w| w.text == "push");
         match verb.text.as_str() {
@@ -352,6 +363,9 @@ impl Push {
     /// `NAME=value` in front of the command; the answer is the folders of
     /// `env -C <folder>`.
     fn read_environment(&mut self, words: Vec<&str>) -> Vec<Option<PathBuf>> {
+        // The variables that git's own `--config-env` reads.
+        let named: Vec<String> =
+            self.overrides.args.iter().filter_map(|setting| Some(config_env(setting)?.1.to_string())).collect();
         let mut moves = Vec::new();
         let mut in_env = false;
         let mut words = words.into_iter();
@@ -369,7 +383,7 @@ impl Push {
             let settings = match name {
                 "GIT_DIR" | "GIT_WORK_TREE" | "GIT_COMMON_DIR" | "GIT_NAMESPACE" => &mut self.location,
                 "HOME" | "XDG_CONFIG_HOME" => &mut self.overrides,
-                _ if name.starts_with("GIT_CONFIG") => &mut self.overrides,
+                _ if name.starts_with("GIT_CONFIG") || named.iter().any(|n| n == name) => &mut self.overrides,
                 _ => continue,
             };
             if value.contains(['$', '`']) {
@@ -504,6 +518,23 @@ impl Push {
         let hooks = hooks.trim_end_matches(['\n', '\r']);
         !hooks.is_empty() && super::hooks::is_own_push_hook(&folder.join(hooks).join("pre-push"), data_dir)
     }
+}
+
+/// The setting and the variable of a `--config-env=<name>=<variable>`.
+fn config_env(setting: &str) -> Option<(&str, &str)> {
+    setting.strip_prefix("--config-env=")?.rsplit_once('=')
+}
+
+/// Whether a setting has no part in where git finds a repository and its hooks,
+/// so that git need not be asked with it: its value need not be on the line.
+fn leaves_hooks(name: &str) -> bool {
+    const SECTIONS: &[&str] = &[
+        "http", "credential", "url", "remote", "branch", "push", "user", "author", "committer", "gpg", "commit", "tag",
+        "color", "protocol", "pack", "ssh",
+    ];
+    let name = name.to_ascii_lowercase();
+    let section = name.split('.').next().unwrap_or(&name);
+    SECTIONS.contains(&section) || matches!(name.as_str(), "core.sshcommand" | "core.askpass")
 }
 
 /// An option's value as text. A computed one leaves the push's folder unknown.
@@ -1009,6 +1040,72 @@ mod tests {
             format!("cd {inner} && git push > /dev/null; echo done"),
         ] {
             held(at.judge_from(&at.root, &asks(), &line), &line);
+        }
+    }
+
+    /// A setting whose value stands in a variable is git's own way to keep it
+    /// off the command line: the push's hook is asked for as git finds it.
+    #[test]
+    fn a_setting_that_a_variable_gives_does_not_hide_the_hook() {
+        let at = place();
+        for command in [
+            "TOKEN=x git --config-env=http.extraHeader=TOKEN push",
+            "TOKEN=x git --config-env http.extraHeader=TOKEN push origin main",
+            "TOKEN=\"$OTHER\" git --config-env=http.https://example.invalid/.extraHeader=TOKEN push",
+            "export TOKEN=x && git --config-env=http.extraHeader=TOKEN push",
+            "git --config-env=http.extraHeader=TOKEN push",
+            "TOKEN=x sh -c 'git --config-env=http.extraHeader=TOKEN push'",
+            "PAGE=cat git --config-env=core.pager=PAGE push",
+            "export PAGE=cat && git --config-env=core.pager=PAGE push",
+        ] {
+            assert_eq!(at.judge(&asks(), command), None, "{command}: its own hook asks");
+        }
+        for command in ["TOKEN=x git -C inner --config-env=http.extraHeader=TOKEN push", "PAGE=cat git -C inner --config-env=core.pager=PAGE push"] {
+            held(at.judge(&asks(), command), command);
+        }
+        // One that says where the hooks lie does count, and so does its value.
+        for command in [
+            "HOOKS=/dev/null git --config-env=core.hooksPath=HOOKS push",
+            "HOOKS=/dev/null git --config-env CORE.HOOKSPATH=HOOKS push",
+            "export HOOKS=/dev/null && git --config-env=core.hooksPath=HOOKS push",
+            "HOOKS=/dev/null sh -c 'git --config-env=core.hooksPath=HOOKS push'",
+            "git --config-env=core.hooksPath=HOOKS push",
+            "TOKEN=x HOOKS=/dev/null git --config-env=http.extraHeader=TOKEN --config-env=core.hooksPath=HOOKS push",
+        ] {
+            assert_eq!(refused(at.judge(&asks(), command), command), HOOK_MUST_RUN, "{command}");
+        }
+        let command = "HOOKS=\"$x\" git --config-env=core.hooksPath=HOOKS push";
+        assert_eq!(refused(at.judge(&asks(), command), command), WRITE_IT_OUT);
+    }
+
+    /// A program that takes names of files is not one that runs git.
+    #[test]
+    fn a_file_named_git_is_not_a_push() {
+        let at = place();
+        for command in [
+            "cp /usr/bin/git push",
+            "cp -p vendor/git push/",
+            "mv git push",
+            "ln -s /usr/bin/git push",
+            "chmod +x bin/git push.sh push",
+            "timeout 5 cp git push",
+            "ls | xargs cp git push",
+            "touch git push",
+        ] {
+            assert_eq!(at.judge_from(&at.own.join("inner"), &asks(), command), None, "{command}");
+        }
+        for command in [
+            "timeout 5 git -C inner push",
+            "mytool git -C inner push",
+            "ls | xargs git -C inner push",
+            "sudo -u cp git -C inner push",
+            "nice cp; git -C inner push",
+            "cp a b && git -C inner push",
+            "find . -name cp -exec git -C /srv push \\;",
+            "cp() { \"$@\"; }; cp git -C inner push",
+            "alias cp=env; cp git -C inner push",
+        ] {
+            assert!(at.judge(&asks(), command).is_some(), "{command}");
         }
     }
 
