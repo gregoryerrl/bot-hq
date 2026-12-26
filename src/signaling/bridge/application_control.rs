@@ -457,7 +457,7 @@ impl SignalingBridge {
             AppControlRequest::Hold { session_id, reason } => self.control_hold(&session_id, reason, claim.as_ref().unwrap()).await,
             // A start's futures stay out of the stack frame of every RPC.
             AppControlRequest::Send { session_id, request_id, text, deliver: Some(super::control_deliver::Deliver::Now) } => {
-                Box::pin(self.control_send_now(&storage, &session_id, &request_id, &text, claim.as_ref().unwrap())).await
+                Box::pin(self.control_send_now(&storage, &session_id, &request_id, &text, claim.as_ref().unwrap(), audit)).await
             }
             AppControlRequest::Send {
                 session_id,
@@ -471,6 +471,7 @@ impl SignalingBridge {
                     &request_id,
                     &text,
                     claim.as_ref().unwrap(),
+                    audit,
                 )
                 .await
             }
@@ -826,11 +827,13 @@ impl SignalingBridge {
         request_id: &str,
         text: &str,
         claim: &super::control_claim::ControlClaim,
+        audit: i64,
     ) -> Result<Value> {
-        let id = self
-            .persist_controlled_message(storage, claim, request_id, text)
+        let super::control_claim::Sent { id, called } = self
+            .persist_controlled_message(storage, claim, audit, request_id, text)
             .await?;
-        let wake_requested = self.summon_for_message(storage, session, id, text).await?;
+        self.notify_message_persisted(Arc::from(session), id);
+        let wake_requested = self.summon(storage, session, id, &called).await?;
         Ok(
             json!({"status":"queued", "message_id":id, "wake_requested":wake_requested,
             "note":"Delivery waits behind active turns, gates, Pause and declared halts; dormant sessions must be started. Read message_status for actual receipts."}),

@@ -145,6 +145,19 @@ impl Storage {
             .fetch_optional(&self.pool).await?)
     }
 
+    /// The participants a controller's `send` called, from the audit row of the
+    /// call that stored `message`. `None`: none was written down, as before
+    /// December 2026; an empty list is a message that called nobody.
+    pub async fn called_by_send(&self, source: &str, participant: i64, target: &str, message: i64) -> Result<Option<Vec<i64>>> {
+        // By the target's index: a session is sent less than a controller sends.
+        let called: Option<String> = sqlx::query_scalar("SELECT json_extract(detail, '$.called') FROM application_control_audit \
+            WHERE target_session = ? AND +source_session = ? AND source_participant = ? AND operation = 'send' \
+              AND CASE WHEN json_valid(detail) AND json_type(detail, '$.called') = 'array' THEN json_extract(detail, '$.message_id') END = ? \
+            ORDER BY id LIMIT 1")
+            .bind(target).bind(source).bind(participant).bind(message).fetch_optional(&self.pool).await?;
+        Ok(called.map(|list| serde_json::from_str(&list)).transpose()?)
+    }
+
     pub async fn control_audit_page(
         &self,
         session: Option<&str>,

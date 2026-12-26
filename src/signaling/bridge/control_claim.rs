@@ -40,6 +40,14 @@ impl StartedRuntime {
     }
 }
 
+/// A controller's stored message.
+pub(crate) struct Sent {
+    pub id: i64,
+    /// The participants it calls, as they were when it was stored; none is an
+    /// answer too.
+    pub called: Vec<i64>,
+}
+
 impl ControlClaim {
     /// The session the claim acts on.
     pub(crate) fn target(&self) -> &str {
@@ -366,13 +374,18 @@ impl SignalingBridge {
         Ok(count)
     }
 
+    /// Store a controller's message once under `request_id`, with whom it calls
+    /// in the call's own audit row, in one transaction: who is waited for later
+    /// is that list, whatever the roster has become. A repeat answers with the
+    /// first one's.
     pub(crate) async fn persist_controlled_message(
         &self,
         storage: &Storage,
         claim: &ControlClaim,
+        audit: i64,
         request_id: &str,
         text: &str,
-    ) -> Result<i64> {
+    ) -> Result<Sent> {
         use sha2::{Digest, Sha256};
         anyhow::ensure!(
             !request_id.is_empty()
@@ -387,6 +400,7 @@ impl SignalingBridge {
             "message must be non-empty and at most 64 KB"
         );
         let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let called = super::application_control::called_by_message(storage, &claim.target_session, text).await?;
         let mut tx = storage.pool().begin_with("BEGIN IMMEDIATE").await?;
         let actor =
             Storage::controller_actor_on(&mut tx, &claim.actor.session_id, &claim.actor.slug)
@@ -418,7 +432,10 @@ impl SignalingBridge {
                 "the original message is no longer retained; use a new request_id to send again"
             );
             claim.check(self)?;
-            return Ok(id);
+            tx.rollback().await?;
+            // A send of an earlier build wrote none down.
+            let first = storage.called_by_send(&actor.session_id, actor.participant_id, &target, id).await?;
+            return Ok(Sent { id, called: first.unwrap_or(called) });
         }
         let body = crate::policy::secret_scan::redact_string(format!(
             "Delegated message from {} of {}:\n{}",
@@ -428,8 +445,11 @@ impl SignalingBridge {
             .bind(&claim.target_session).bind(body).bind(crate::storage::now_utc()).execute(&mut *tx).await?.last_insert_rowid();
         sqlx::query("INSERT INTO delegated_messages (source_session, source_participant, request_id, target_session, content_sha256, message_id) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(&actor.session_id).bind(actor.participant_id).bind(request_id).bind(&claim.target_session).bind(digest).bind(id).execute(&mut *tx).await?;
+        let noted = sqlx::query("UPDATE application_control_audit SET detail = ? WHERE id = ? AND operation = 'send' AND outcome = 'started'")
+            .bind(serde_json::json!({"message_id": id, "called": called}).to_string()).bind(audit).execute(&mut *tx).await?;
+        anyhow::ensure!(noted.rows_affected() == 1, "whom the message calls could not be recorded");
         claim.check(self)?;
         tx.commit().await?;
-        Ok(id)
+        Ok(Sent { id, called })
     }
 }

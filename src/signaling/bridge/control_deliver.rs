@@ -4,7 +4,7 @@
 //! read first, and [`SignalingBridge::what_stands`] says what is never
 //! released this way.
 use super::application_control::{called_by_message, unread_by};
-use super::control_claim::{ControlClaim, StartedRuntime};
+use super::control_claim::{ControlClaim, Sent, StartedRuntime};
 use super::control_since::{line, HALT_REASON_BYTES};
 use super::*;
 use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
@@ -38,11 +38,10 @@ struct Done {
 }
 
 impl SignalingBridge {
-    pub(super) async fn control_send_now(&self, storage: &Storage, session: &str, request_id: &str, text: &str, claim: &ControlClaim) -> Result<Value> {
+    pub(super) async fn control_send_now(&self, storage: &Storage, session: &str, request_id: &str, text: &str, claim: &ControlClaim, audit: i64) -> Result<Value> {
         let core = self.app_state.get().and_then(Weak::upgrade).context("application control is not connected to the runtime")?;
-        let id = self.persist_controlled_message(storage, claim, request_id, text).await?;
+        let Sent { id, called } = self.persist_controlled_message(storage, claim, audit, request_id, text).await?;
         self.notify_message_persisted(Arc::from(session), id);
-        let called = called_by_message(storage, session, text).await?;
         let done = if called.is_empty() {
             Done { why: Some("no participant of the session takes a turn by itself; name one with @".into()), ..Done::default() }
         } else if unread_by(storage, id, &called).await?.is_empty() {

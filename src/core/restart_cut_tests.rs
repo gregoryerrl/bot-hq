@@ -79,6 +79,63 @@ async fn the_dry_run_names_messages_nobody_they_call_has_read() {
     h.f.end().await;
 }
 
+/// Whom a restart waits for is whom the send called then: neither one who
+/// joined later or was renamed into the message, nor nobody when that one left.
+#[tokio::test]
+async fn a_message_is_waited_for_from_those_it_called() {
+    let h = Held::new().await;
+    h.room("w").await;
+    let (s, bridge) = (&h.f.state.storage, &h.f.state.bridge);
+    let actor = bridge.controller_authority("driver", "hands").await.unwrap();
+    let state = async |id: &str| {
+        let awaited = bridge.awaited_sends(s, &actor, &[id.to_string()]).await.unwrap();
+        let opts = json!({"action": "restart", "commit": "a".repeat(40), "branch": "candidate", "review": "fixture", "dry_run": true, "after_delivered": [id]});
+        let shown = h.rpc(opts).await.unwrap()["result"]["quiet_now"].clone();
+        let line = bridge.restart_wait_line(s, &actor, &bridge.restart_quiet(s).await.unwrap(), Some(&awaited)).await;
+        (shown["after_delivered"][0]["state"].as_str().unwrap().to_string(), awaited[0].unread(), line, shown["after_delivered_note"].to_string())
+    };
+    let (hands, eyes) = (h.seat("w", "hands").await, h.seat("w", "eyes").await);
+    let brief = h.sent("w", "to-hands", "read the plan").await;
+    let audit = s.called_by_send("driver", actor.participant_id, "w", brief).await.unwrap();
+    assert_eq!(audit, Some(vec![hands]));
+    let both = h.sent("w", "to-both", "@hands and @eyes, stop here").await;
+    assert_eq!(s.called_by_send("driver", actor.participant_id, "w", both).await.unwrap(), Some(vec![hands, eyes]));
+    // Eyes has read the brief and hands has not; then hands leaves. Today the
+    // words would call eyes, who has it.
+    s.commit_delivery(eyes, &[(brief, None)]).await.unwrap();
+    s.commit_delivery(hands, &[(both, None)]).await.unwrap();
+    assert_eq!(state("to-hands").await.0, "unread");
+    h.sql(&format!("UPDATE session_participants SET enabled = 0 WHERE id = {hands}")).await;
+    let (now, waits, line, note) = state("to-hands").await;
+    assert_eq!((now.as_str(), waits), ("no_reader", true), "{line}");
+    assert!(line.contains("your message to-hands, which nobody it called in w can read any more"), "{line}");
+    assert!(note.contains("under a new request_id"), "{note}");
+    assert!(!ids(&h.quiet_now().await).contains(&"to-hands"), "no start and no resume brings it to anyone");
+    // Hands had this one before it left, so only eyes is waited for.
+    assert_eq!(state("to-both").await.0, "unread");
+    s.commit_delivery(eyes, &[(both, None)]).await.unwrap();
+    assert_eq!((state("to-both").await.0.as_str(), state("to-both").await.1), ("delivered", false));
+
+    // A repeat calls whom the first call did, and writes no list of its own.
+    let again = h.sent("w", "to-hands", "read the plan").await;
+    assert_eq!(again, brief);
+    let lists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM application_control_audit WHERE CASE WHEN json_valid(detail) THEN json_extract(detail, '$.message_id') END = ?").bind(brief).fetch_one(s.pool()).await.unwrap();
+    assert_eq!(lists, 1);
+
+    // Nobody to call is written down too, and is not "read".
+    h.sql(&format!("UPDATE session_participants SET enabled = 0 WHERE id = {eyes}")).await;
+    let none = h.sent("w", "to-nobody", "is anyone there").await;
+    assert_eq!(s.called_by_send("driver", actor.participant_id, "w", none).await.unwrap(), Some(vec![]));
+    h.sql(&format!("UPDATE session_participants SET enabled = 1 WHERE id IN ({hands}, {eyes})")).await;
+    assert_eq!(state("to-nobody").await.0, "no_reader", "nobody was called then");
+    // A send of an earlier build wrote no list: its words, and today's roster.
+    h.sql("UPDATE application_control_audit SET detail = NULL WHERE operation = 'send'").await;
+    assert_eq!(state("to-nobody").await.0, "unread");
+    h.sql(&format!("UPDATE session_participants SET enabled = 0 WHERE id IN ({hands}, {eyes})")).await;
+    assert_eq!(state("to-nobody").await.0, "no_reader", "an empty roster read nothing");
+    h.f.end().await;
+}
+
 /// What an unread message waits behind is listed whole, says whose Pause or
 /// halt it is, and names the start and the resume it needs.
 #[tokio::test]
