@@ -340,13 +340,18 @@ impl SignalingBridge {
         // could not be shown.
         let storage = self.storage_handle().await.context("storage is unavailable")?;
         let before = super::account_mask::AccountMask::read(&storage).await?;
-        let of_a_card = matches!(request, AppControlRequest::Choice { .. });
+        // Whose pages are cut from a text masked whole.
+        let paged = match request {
+            AppControlRequest::Choice { .. } => Some("card"),
+            AppControlRequest::History { .. } => Some("history"),
+            _ => None,
+        };
         // Boxed: a request's futures stay out of this frame.
         let result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
         // And again: a start in between may have read an address and named it.
         let after = super::account_mask::AccountMask::read(&storage).await;
-        if of_a_card {
-            return super::account_mask::masked_card(result, &before, after);
+        if let Some(of) = paged {
+            return super::account_mask::masked_pages(result, &before, after, of);
         }
         super::account_mask::masked(result, after)
     }
@@ -703,7 +708,8 @@ impl SignalingBridge {
                     "accepts_relay": storage.session_accepts_relay(&session_id).await?})
             }
             History { session_id, query } => {
-                serde_json::to_value(storage.read_session_history(&session_id, &query).await?)?
+                let mask = super::account_mask::AccountMask::read(storage).await?;
+                serde_json::to_value(storage.read_session_history_as(&session_id, &query, &|body| mask.string(body)).await?)?
             }
             Tray {
                 session_id,
