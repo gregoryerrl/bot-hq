@@ -126,8 +126,8 @@ impl Standing {
         use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
         match event.kind.as_str() {
             "decision_pending" => {
-                let Some(cards) = &self.cards else { return WakeDue::Now };
-                let Some((session, asked)) = event.ref_id.as_ref().and_then(|id| cards.get(id)) else { return WakeDue::Gone };
+                let (Some(cards), Some(id)) = (&self.cards, &event.ref_id) else { return WakeDue::Now };
+                let Some((session, asked)) = cards.get(id) else { return WakeDue::Gone };
                 if session != &event.session_id {
                     return WakeDue::Gone;
                 }
@@ -1303,6 +1303,7 @@ mod tests {
         let halt = ControlEvent { ref_id: Some("h".into()), ..ev("t", "halt_declared") };
         let mut look = Standing::default();
         look.cards = Some(HashMap::from([("q".into(), ("t".into(), at.into()))]));
+        assert_eq!(look.due(&ev("t", "decision_pending"), now), WakeDue::Now);
         let ms = chrono::Duration::milliseconds;
         assert_eq!(look.due(&halt, now), WakeDue::Now);
         assert_eq!(look.due(&card, now + ms(4999)), WakeDue::Later);
