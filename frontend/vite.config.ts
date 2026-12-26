@@ -1,10 +1,24 @@
 /// <reference types="vitest/config" />
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { rmSync } from "fs";
 import path from "path";
 
+/** Vitest hands its workers each module it has transformed as a file, in a
+ *  folder of the run's own under the system's temp folder, and does not remove
+ *  it (feedback #297: 4.5 GiB of them in two days). It goes with the run. Which
+ *  folder it is, vitest keeps to itself: `vite.config.test.ts` fails when
+ *  another version keeps it elsewhere. */
+const removeTestRunFolder: Plugin = {
+  name: "remove-test-run-folder",
+  configureVitest({ vitest }) {
+    const folder = (vitest as unknown as { _tmpDir?: string })._tmpDir;
+    if (folder) process.once("exit", () => rmSync(folder, { recursive: true, force: true }));
+  },
+};
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), removeTestRunFolder],
   // Tauri serves the bundled frontend from a non-root origin; absolute
   // asset URLs (`/assets/...`) fail with "Could not connect to the server"
   // in the production webview. Relative paths resolve correctly.
