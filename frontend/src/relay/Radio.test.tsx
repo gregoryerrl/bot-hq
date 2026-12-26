@@ -1491,14 +1491,45 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(calls("cancel_session_turn")).toHaveLength(1));
   });
 
-  it("keeps the tuned station in view when the stations change places, their number the same", async () => {
-    // The stations' pane shows one and a half of them, 100 px each.
-    const box = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+  /** The stations' pane is `room` px high; each station 100, or 150 with
+   *  "tall" in its title. */
+  const stationsIn = (room: number) =>
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       const pane = this.closest(".rl-standing");
-      const nth = [...(pane?.querySelectorAll(".rl-station") ?? [])].indexOf(this);
-      const top = nth < 0 ? 0 : nth * 100 - pane!.scrollTop;
-      return { top, bottom: top + (nth < 0 ? 150 : 100), height: nth < 0 ? 150 : 100 } as DOMRect;
+      const all = [...(pane?.querySelectorAll(".rl-station") ?? [])];
+      const high = (el: Element) => (/tall/.test(el.textContent!) ? 150 : 100);
+      const nth = all.indexOf(this);
+      const top = nth < 0 ? 0 : all.slice(0, nth).reduce((sum, el) => sum + high(el), 0) - pane!.scrollTop;
+      const height = nth < 0 ? room : high(this);
+      return { top, bottom: top + height, height } as DOMRect;
     });
+
+  it("keeps the tuned station in view when a taller one takes the place above it", async () => {
+    const box = stationsIn(200);
+    try {
+      created = [session("s-new", "a driver", "x"), session("s-c", "tall driver", "x")];
+      controllers = [...controllers, ...["s-new", "s-c"].map((session_id) => ({ session_id, slugs: ["driver"], last: [] }))];
+      projectOfNew = Promise.resolve({ project: "alpha", provenance: "explicit" });
+      renderRelay();
+      const stations = () => radio().getAllByRole("region", { name: "Driver of alpha" });
+      await waitFor(() => expect(stations()).toHaveLength(3));
+      const pane = radio().getByLabelText("Standing lines");
+      fireEvent.click(within(stations()[1]!).getByRole("button", { name: /alpha driver/ }));
+      expect(stations()[1]).toHaveClass("rl-tunedst");
+      expect(pane.scrollTop).toBe(0);
+      // The two others change places: the tuned one is the second still.
+      created = [session("s-new", "z driver", "x"), session("s-c", "a tall driver", "x")];
+      act(() => fire("session:created", { session_id: "s-new" }));
+      await waitFor(() => expect(stations()[0]).toHaveTextContent(/a tall driver/));
+      expect(stations()[1]).toHaveClass("rl-tunedst");
+      expect(pane.scrollTop).toBe(50);
+    } finally {
+      box.mockRestore();
+    }
+  });
+
+  it("keeps the tuned station in view when the stations change places, their number the same", async () => {
+    const box = stationsIn(150);
     try {
       created = [session("s-new", "night driver", "x")];
       controllers = [...controllers, { session_id: "s-new", slugs: ["driver"], last: [] }];

@@ -107,11 +107,11 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
     if (answered) setSpread(true);
   }, [answered]);
   // Of more stations than there is room for, the tuned one stays in view, also
-  // when they change places: they stand by project and title, and a session can
-  // be renamed.
+  // when they change places: they stand by project and title, a session can be
+  // renamed, and another one above it can be taller.
   const standing = useRef<HTMLDivElement>(null);
   const at = place?.sessionId;
-  const nth = places.findIndex((p) => p === place);
+  const order = places.map((p) => p.sessionId).join(" ");
   // Where the panes begin: whatever comes, goes, wraps or is renamed above them
   // moves it, and an answer or a Pause can come under a mouse that stands still.
   // Measured before anything else runs after a drawing here, and by the panes'
@@ -129,7 +129,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
   }, [panes]);
   useLayoutEffect(() => {
     if (!folded) paneTo(standing.current?.querySelector(".rl-tunedst"), standing.current);
-  }, [at, folded, places.length, nth]);
+  }, [at, folded, order]);
   /** How a station the user is not tuned to stands, in a few words; `null`
    *  where nothing of it does. */
   const stands = (s: Station) => (s.state === "paused" ? "paused" : working(s.sessionId) ? "working now" : s.haltWords);
