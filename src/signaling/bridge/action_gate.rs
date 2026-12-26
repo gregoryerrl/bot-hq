@@ -1904,14 +1904,8 @@ impl SignalingBridge {
             )
         })?;
 
-        // The child carries the session's identity (round 12): the git hooks
-        // inside a gated `git commit` / `git push` read `BOT_HQ_SESSION_ID`.
-        let session = tool_gate::session_envs(session_id);
-        let mut envs: Vec<(&str, &str)> = session.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        // A push inside this command asks through its hook, which cannot see
-        // the line it is part of (feedback #166).
-        let one_push = if crate::policy::push_is_whole_line(command) { "1" } else { "0" };
-        envs.push((crate::policy::hooks::HOST_LINE_ENV, one_push));
+        let host = host_run_envs(session_id, command);
+        let mut envs: Vec<(&str, &str)> = host.iter().map(|(k, v)| (*k, v.as_str())).collect();
         envs.extend_from_slice(extra_envs);
         // The values known before the run as well as after it: a command can
         // print a value and then change or remove the file that held it.
@@ -4246,6 +4240,18 @@ pub(super) struct GatedRun {
     /// The command's own stdout, apart from its stderr: a publish's read-back
     /// takes the object's URL from it (gh prints its other lines to stderr).
     pub(super) stdout: String,
+}
+
+/// What bot-hq says to every command line it runs for a session, gated or
+/// direct. The child carries the session's identity (round 12): the git hooks
+/// inside a `git commit` or a `git push` read `BOT_HQ_SESSION_ID`. And a push
+/// asks through its hook, which cannot see the line it is part of (feedback
+/// #166), so it is told whether it is the whole of it.
+pub(super) fn host_run_envs(session_id: &str, command: &str) -> Vec<(&'static str, String)> {
+    let mut envs = tool_gate::session_envs(session_id);
+    let one_push = if crate::policy::push_is_whole_line(command) { "1" } else { "0" };
+    envs.push((crate::policy::hooks::HOST_LINE_ENV, one_push.to_string()));
+    envs
 }
 
 /// Format combined output roughly the way the agent would have seen it from its

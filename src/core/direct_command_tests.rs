@@ -94,6 +94,41 @@ async fn a_direct_run_replaces_a_value_printed_before_its_file_moved() {
     assert!(result.to_string().contains("[redacted: a private value]"), "{result}");
 }
 
+/// A push asks through its own hook, which cannot see the line it is part of:
+/// bot-hq says to a direct run, as to a gated one, whether the push is the whole
+/// of it (R113-F5).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_direct_push_is_told_whether_it_is_the_whole_line() {
+    let f = gate_fixture().await;
+    let repo = f._temp.path();
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.arg("-C").arg(repo).args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args);
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            git.env_remove(name);
+        }
+        let out = git.output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::create_dir(repo.join("asks")).unwrap();
+    let hook = repo.join("asks/pre-push");
+    std::fs::write(&hook, "#!/bin/sh\necho \"said ${BOT_HQ_LINE_IS_ONE_PUSH-nothing}\" >> said\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    git(&["config", "core.hooksPath", "asks"]);
+    git(&["commit", "-q", "--no-verify", "--allow-empty", "-m", "one"]);
+    git(&["init", "-q", "--bare", "there.git"]);
+    git(&["remote", "add", "origin", "./there.git"]);
+    let mut replies = Vec::new();
+    for command in ["git push -q origin HEAD:refs/heads/one", "git push -q origin HEAD:refs/heads/two && echo done"] {
+        replies.push(rpc(&f.state, "token-hands", command, false).await.to_string());
+    }
+    let said = std::fs::read_to_string(repo.join("said")).unwrap_or_default();
+    f.end().await;
+    assert_eq!(said, "said 1\nsaid 0\n", "{replies:#?}");
+}
+
 #[tokio::test]
 async fn routine_direct_output_is_not_rebroadcast_to_the_channel() {
     let f = gate_fixture().await;

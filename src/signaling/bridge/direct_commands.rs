@@ -225,7 +225,7 @@ impl SignalingBridge {
                     .session_working_repo(&context.session)
                     .await
                     .context("session has no working repository; NOT RUN")?;
-                let envs = tool_gate::session_envs(&context.session);
+                let envs = super::action_gate::host_run_envs(&context.session, &command);
                 let envs: Vec<_> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 // Known before the run as well as after it (see `execute_gated_with`).
                 let before = super::action_gate::known_values_of_run(&cwd, &envs);
