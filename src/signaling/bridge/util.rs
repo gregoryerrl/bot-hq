@@ -273,7 +273,9 @@ pub(super) fn split_into_atoms(content: &str) -> Vec<Atom> {
             while stack.last().is_some_and(|(l, _)| *l >= level) {
                 stack.pop();
             }
-            stack.push((level, text.to_string()));
+            // Every atom under a heading carries it: of an endless line only the
+            // beginning, by the bound Find in record keeps headings by.
+            stack.push((level, crate::storage::record_index::parts::bounded_heading(text)));
             path = Some(stack.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" > "));
         } else {
             body.push(line);
@@ -901,6 +903,23 @@ mod tests {
                 ("Title > Section B", "content B"),
             ]
         );
+    }
+
+    /// A heading can be one endless line, and every atom under it carries its
+    /// path: the path holds the beginning of it, the bodies stay whole.
+    #[test]
+    fn split_into_atoms_bounds_an_endless_heading_in_the_path() {
+        let title = "é🔔".repeat(50_000);
+        let entry = "- an entry that is long enough to fill an atom with only a few of its kind beside it in the list\n";
+        let md = format!("# {title}\n\nunder it\n\n## Section\n\n{}", entry.repeat(400));
+        let atoms = split_into_atoms(&md);
+        assert!(atoms.len() > 40, "{}", atoms.len());
+        let kept: usize = atoms.iter().map(|a| a.heading_path.len()).sum();
+        assert!(kept < 100_000, "the paths of {} atoms hold {kept} bytes", atoms.len());
+        let shown = format!("{}…", "é🔔".repeat(100));
+        assert_eq!((atoms[0].heading_path.as_str(), atoms[0].body.as_str()), (shown.as_str(), "under it"));
+        assert!(atoms[1..].iter().all(|a| a.heading_path == format!("{shown} > Section")));
+        assert_eq!(atoms[1..].iter().map(|a| a.body.matches("- an entry").count()).sum::<usize>(), 400);
     }
 
     #[test]
