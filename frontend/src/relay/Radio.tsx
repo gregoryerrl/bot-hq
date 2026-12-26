@@ -16,7 +16,7 @@ import type { CriticalStep } from "./critical";
 import { StationDocs } from "./ForYouDocs";
 import { paneTo, useRowStays } from "./inView";
 import { MessageBox } from "./MessageBox";
-import { MOVE_LABEL, refLabel, type Member, type Move } from "./model";
+import { MOVE_LABEL, refLabel, sessionNumbers, type Member, type Move } from "./model";
 import { Icon, Sprite } from "./Pixels";
 import { once } from "./once";
 import { CardAfter, QueueCard } from "./QueueCard";
@@ -699,6 +699,7 @@ function Moves({
           )}
           {rowsOf(m).map((i) => {
             const sessions = i.members.filter((who) => who.kind === "session");
+            const numbers = sessionNumbers(i.members);
             const line = <span className={cn("rl-clamp2", m === "watching" && "rl-live")}>{i.reason}</span>;
             const isOpen = !open?.answering && sessions.some((who) => who.id === open?.id);
             const lead = sessions.find((who) => who.move === m) ?? sessions[0];
@@ -712,12 +713,17 @@ function Moves({
                   {!isOpen && line}
                 </button>
                 {isOpen &&
-                  sessions.map((who) => (
-                    <Fragment key={who.id}>
-                      {i.members.length > 1 && <h4 className="rl-which">{who.title}</h4>}
-                      {detail(who)}
-                    </Fragment>
-                  ))}
+                  sessions.map((who) => {
+                    // By the Desk's number, with a title the row above does not say already.
+                    const n = numbers.get(who.id);
+                    const which = [n && `Session ${n}`, who.title !== i.title && who.title].filter(Boolean).join(" · ");
+                    return (
+                      <Fragment key={who.id}>
+                        {which && i.members.length > 1 && <h4 className="rl-which">{which}</h4>}
+                        {detail(who)}
+                      </Fragment>
+                    );
+                  })}
                 {isOpen && i.members.filter((who) => who.kind === "task").map((who) => taskRow(who, <span>{who.reason}</span>))}
               </Fragment>
             );

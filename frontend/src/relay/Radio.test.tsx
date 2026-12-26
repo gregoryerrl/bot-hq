@@ -1487,6 +1487,21 @@ describe("the Driver radio", () => {
       expect(radio().getByRole("region", { name: "Its halt" })).toHaveTextContent(/^Since /);
     });
 
+    it("tells the two sessions of an opened item apart without repeating the row's title", async () => {
+      cardless = true;
+      created = [session("s-2", "review the parser #7", "reading the diff")];
+      renderRelay();
+      const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+      fireEvent.click(await alpha.findByRole("button", { name: /^Watching [1-9]/ }));
+      fireEvent.click(await radio().findByRole("button", { name: /^fix the parser #7/, expanded: false }));
+      const watching = within(radio().getByRole("region", { name: "Watching" }));
+      expect(watching.getAllByRole("heading", { level: 4 }).map((h) => h.textContent)).toEqual([
+        "Session 1",
+        "Session 2 · review the parser #7",
+      ]);
+      expect(watching.getAllByText(/fix the parser #7/)).toHaveLength(1);
+    });
+
     it("names the other session of an item on his move, and says that a task leads to its page", async () => {
       created = [session("s-2", "review the parser #7", "reading the diff")];
       tasks = [{ id: 30, number: 3, title: "sort the shelf", status: "running", hold: false, archived_at: null, run: { sight: "working", asking: null, last_line: "sorting" } }];
