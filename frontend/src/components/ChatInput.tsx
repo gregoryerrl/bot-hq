@@ -219,7 +219,8 @@ interface ChatInputProps {
   staged?: boolean;
   /** The staged text, for rehydrating the box after a reload. */
   stagedText?: string | null;
-  /** Increments each time a staged response DELIVERS — clears the draft. */
+  /** Increments each time a staged response DELIVERS, or is found gone when it
+   *  is taken back — clears the box and the draft. */
   deliveredTick?: number;
   onStage?: (text: string) => Promise<void> | void;
   onUnstage?: () => Promise<void> | void;

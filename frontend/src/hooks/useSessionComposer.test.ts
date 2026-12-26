@@ -267,19 +267,24 @@ describe("useSessionComposer", () => {
     it.each([
       ["and nothing since", null],
       ["and another since", { text: "and this", picks: [] }],
-    ])("makes no draft of a message that was delivered, %s", async (_, since) => {
+    ])("neither keeps nor drafts a message that was delivered, %s", async (_, since) => {
       slot = { text: "later", picks: [] };
       const key = "bothq:draft:s-one";
       localStorage.removeItem(key);
-      const page = await both();
-      const box = render(createElement(ChatInput, { ...page.current.page.inputProps, draftKey: key, activity: "busy" }));
+      await both();
+      const Page = () => createElement(ChatInput, { ...useSessionComposer("s-one", []).inputProps, activity: "busy" });
+      const page = render(createElement(Page), { wrapper });
+      await waitFor(() => expect(page.getByRole("textbox")).toHaveValue("later"));
       slot = since;
-      fireEvent.click(box.getByRole("button", { name: "Staged" }));
-      expect(await box.findByRole("alert")).toBeInTheDocument();
-      expect(localStorage.getItem(key)).toBeNull();
-      // The one staged since still waits, and the page shows it.
+      fireEvent.click(page.getByRole("button", { name: "Staged" }));
+      expect(await page.findByRole("alert")).toBeInTheDocument();
+      await settled();
+      // The one staged since still waits, and the box shows it, not to be edited.
       expect(slot).toEqual(since);
-      expect(page.current.page.inputProps.stagedText).toBe(since?.text ?? null);
+      const box = page.getByRole("textbox") as HTMLTextAreaElement;
+      expect([box.value, box.readOnly]).toEqual(since ? [since.text, true] : ["", false]);
+      expect(page.getByRole("alert")).toBeInTheDocument();
+      expect(localStorage.getItem(key)).toBeNull();
     });
 
     it.each([

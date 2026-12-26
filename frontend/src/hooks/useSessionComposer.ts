@@ -287,7 +287,11 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
             await invoke("unstage_user_response", { sessionId, read: { held: stagedResp } });
           } catch (e) {
             const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
-            throw now ? e : new Error("nothing is staged any more: it was delivered, or taken back elsewhere");
+            if (now) throw e;
+            // The words the box shows have left it, as at a delivery: editable
+            // again, they would be sent a second time.
+            setDeliveredTick((t) => t + 1);
+            throw new Error("nothing is staged any more: it was delivered, or taken back elsewhere");
           }
           // Those another page staged meanwhile too.
           const mine = stagedFor(useTrayStaging.getState().staged, sessionId);
