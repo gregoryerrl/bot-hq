@@ -539,12 +539,12 @@ fn delete(path: &Path) -> std::io::Result<()> {
 /// Close the worktree: see the module's text. What is there is read here
 /// again, whatever a card or a dialog showed before.
 pub fn close_worktree(base_repo: &Path, worktree: &Path, word: &DeleteWord) -> WorktreeFate {
-    close_within(base_repo, worktree, word, SIZING, || ())
+    close_within(base_repo, worktree, word, SIZING, |_| ())
 }
 
-/// `sized` runs when the sizes are read and nothing is decided yet: a test
-/// stands there what happens in that time.
-fn close_within(base_repo: &Path, worktree: &Path, word: &DeleteWord, sizing: Duration, sized: impl FnOnce()) -> WorktreeFate {
+/// `meanwhile` runs when the sizes are read (1) and when what is to go was read
+/// a second time (2): a test stands there what happens in that time.
+fn close_within(base_repo: &Path, worktree: &Path, word: &DeleteWord, sizing: Duration, meanwhile: impl Fn(u8)) -> WorktreeFate {
     if !worktree.exists() {
         remove_worktree_if_clean(base_repo, worktree); // prunes git's record of it
         return WorktreeFate::Gone;
@@ -566,9 +566,26 @@ fn close_within(base_repo: &Path, worktree: &Path, word: &DeleteWord, sizing: Du
         let there = files.into_iter().chain(build).collect();
         return kept("the files git ignores in it are not those that the dialog showed, so none was deleted".into(), there, vec![]);
     }
+    let stays = |file: &NamedFile| *word == DeleteWord::None || file.exact.is_err();
+    meanwhile(1);
+    // git names a folder that is ignored whole by its own name alone, whatever
+    // comes into it: those are read a second time. Before git's list, because
+    // this too can take seconds.
+    let going = found.files.iter().zip(&files).filter(|(_, said)| !stays(said));
+    let (paths, sealed): (Vec<_>, Vec<_>) = going.map(|(path, said)| (path.clone(), &said.exact)).unzip();
+    let going = Ignored { files: paths, build: vec![] };
+    if named_files(worktree, &going, sizing).iter().map(|said| &said.exact).ne(sealed) {
+        let mut there = named_files(worktree, &found, sizing);
+        there.extend(build);
+        return kept(
+            "files that git ignores changed, or could not be read again, right before the deletion, so none was deleted".into(),
+            there,
+            vec![],
+        );
+    }
     // Reading the sizes took its time: is it still that list? What came
     // meanwhile would go with the worktree, and nobody would be told.
-    sized();
+    meanwhile(2);
     let now = match look(base_repo, worktree) {
         Ok(now) => now,
         Err(why) => return kept(why, vec![], vec![]),
@@ -581,7 +598,6 @@ fn close_within(base_repo: &Path, worktree: &Path, word: &DeleteWord, sizing: Du
         there.extend(files.into_iter().chain(build).filter(|f| !first.contains(&f.name)));
         return kept("files that git ignores came into it while it was read, so none was deleted".into(), there, vec![]);
     }
-    let stays = |file: &NamedFile| *word == DeleteWord::None || file.exact.is_err();
     if files.iter().any(stays) {
         // git would take the whole worktree: what goes is deleted here, one by one.
         let (mut there, mut deleted) = (vec![], vec![]);
@@ -991,7 +1007,7 @@ mod tests {
                 "unseen" => DeleteWord::Unseen,
                 _ => DeleteWord::None,
             };
-            let fate = close_within(&f.base, &f.wt, &word, Duration::ZERO, || ());
+            let fate = close_within(&f.base, &f.wt, &word, Duration::ZERO, |_| ());
             let WorktreeFate::Kept { files, deleted, .. } = &fate else { panic!("{word:?}: {fate:?}") };
             assert_eq!((names(files), names(deleted)), (vec!["REPORT.md", "notes/"], BUILD.to_vec()), "{word:?}");
             for there in ["notes/a.md", "notes/late.md", "REPORT.md"] {
@@ -1037,7 +1053,8 @@ mod tests {
             ("build output that is none any more", "gen/mine.txt", "came into it while it was read"),
             ("a file git does not ignore", "new.rs", "1 uncommitted change"),
         ] {
-            for word in ["shown", "unseen", "none"] {
+            // While they are read first, and while they are read again.
+            for (word, when) in ["shown", "unseen", "none"].into_iter().flat_map(|word| [(word, 1), (word, 2)]) {
                 let f = Fixture::new();
                 f.put("gen/schemas/desktop.json", "{}");
                 f.put("target/CACHEDIR.TAG", CARGO_TAG);
@@ -1046,7 +1063,7 @@ mod tests {
                     "unseen" => DeleteWord::Unseen,
                     _ => DeleteWord::None,
                 };
-                let fate = close_within(&f.base, &f.wt, &word, SIZING, || f.put(path, "came late"));
+                let fate = close_within(&f.base, &f.wt, &word, SIZING, |now| if now == when { f.put(path, "came late") });
                 let WorktreeFate::Kept { reason: said, files, deleted, .. } = &fate else { panic!("{case}, {word:?}: {fate:?}") };
                 assert!(said.contains(reason) && deleted.is_empty(), "{case}, {word:?}: {fate:?}");
                 assert_eq!(std::fs::read_to_string(f.wt.join(path)).unwrap(), "came late");
@@ -1056,6 +1073,30 @@ mod tests {
                     assert_eq!(files[0].name.trim_end_matches('/'), first, "{case}, {word:?}: {files:?}");
                     assert!(names(files).contains(&"target/"), "{case}: {files:?}");
                 }
+            }
+        }
+    }
+
+    /// What comes into a folder that is in the list, or changes there, while the
+    /// sizes are read, is under a name that git has given already.
+    #[test]
+    fn what_changes_in_a_listed_folder_while_the_sizes_are_read_is_not_deleted() {
+        for (case, path) in [("another file", "notes/deep/late.md"), ("other content", "notes/deep/a.md")] {
+            for word in ["shown", "unseen"] {
+                let f = Fixture::new();
+                f.build_output();
+                f.put("notes/deep/a.md", "first");
+                f.put("REPORT.md", "what I found");
+                let word = match word {
+                    "shown" => DeleteWord::Shown(preview(&f.base, &f.wt).unwrap().digest),
+                    _ => DeleteWord::Unseen,
+                };
+                let fate = close_within(&f.base, &f.wt, &word, SIZING, |at| if at == 1 { f.put(path, "came late") });
+                let WorktreeFate::Kept { reason, files, deleted, .. } = &fate else { panic!("{case}, {word:?}: {fate:?}") };
+                assert!(reason.contains("right before the deletion") && deleted.is_empty(), "{case}, {word:?}: {fate:?}");
+                assert!(names(files).contains(&"notes/") && names(files).contains(&"REPORT.md"), "{fate:?}");
+                assert_eq!(std::fs::read_to_string(f.wt.join(path)).unwrap(), "came late");
+                assert!(f.wt.join("target").exists() && f.wt.join("REPORT.md").exists());
             }
         }
     }
