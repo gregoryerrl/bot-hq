@@ -58,6 +58,15 @@ export function queueOrder(rows: readonly Card[]): Card[] {
     .map(({ r }) => r);
 }
 
+/** How a line that counts a session's open cards marks those that only the user
+ *  in person may answer (`user_only_reason`): "only you" when all of them are,
+ *  "1 only you" when some are; `null` when none is. */
+export function onlyYouWords(rows: readonly Card[], sessionId: string): string | null {
+  const cards = queueOrder(rows).filter((c) => c.session_id === sessionId);
+  const marked = cards.filter((c) => c.user_only_reason).length;
+  return marked === 0 ? null : marked === cards.length ? "only you" : `${marked} only you`;
+}
+
 /** The host's own gate menu: one-click Approve / Reject. Anything else on a
  *  gate is shown as its own buttons. */
 export const isCanonicalMenu = (options: readonly string[]) =>

@@ -3,8 +3,9 @@ import { once } from "./once";
 
 /** The mark of a card only the user in person may answer (`user_only_reason`),
  *  on every row that leads to one: a word, so that it does not rest on a
- *  colour. The row answers nothing; the card says why and where. */
-export const OnlyYouMark = () => <b className="rl-onlymark">only you</b>;
+ *  colour. The row answers nothing; the card says why and where. `words`: where
+ *  a line counts cards, how many of them (`onlyYouWords`). */
+export const OnlyYouMark = ({ words = "only you" }: { words?: string }) => <b className="rl-onlymark">{words}</b>;
 
 /** What a card is, as every row of it says it, its mark included. */
 export function CardWhat({ card }: { card: Card }) {

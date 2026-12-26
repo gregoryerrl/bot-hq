@@ -168,6 +168,23 @@ describe("Agents", () => {
     expect(await main().findByText("1 card to answer · 2 documents for you")).toBeInTheDocument();
   });
 
+  it("says on a session's row how many of its cards are the user's alone", async () => {
+    const card = (id: number, session_id: string, over: object = {}) => ({
+      id, session_id, choice_id: `c-${id}`, agent: "hands", kind: "choice", prompt: "p", options: ["A"], status: "pending", asked_at: "2026-12-21T10:00:00Z", ...over,
+    });
+    const marked = { user_only_reason: "it spends money" };
+    cards = [card(1, "s-halt", marked), card(2, "s-busy", marked), card(3, "s-busy"), card(4, "s-rest")];
+    renderAgents();
+    const mine = within(await main().findByRole("region", { name: "Your move" }));
+    // The row's words start with the mark; what the row waits on follows it.
+    const note = (title: string) => mine.getByText(title).closest("li")?.querySelector(".rl-anote");
+    expect(note("review the cache")).toHaveTextContent(/^only you · 1 question · halted/);
+    expect(note("review the cache")).toHaveAttribute("title", expect.stringMatching(/^only you · 1 question/));
+    expect(note("fix the parser")).toHaveTextContent(/^1 only you · 2 questions/);
+    // A card anyone may answer is not marked.
+    expect(note("a paused one")).toHaveTextContent(/^1 question/);
+  });
+
   it("lists every open session under its state, the Driver marked", async () => {
     renderAgents();
     const group = async (name: string) => within(await main().findByRole("region", { name }));

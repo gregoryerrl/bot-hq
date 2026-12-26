@@ -916,6 +916,12 @@ describe("the Driver radio", () => {
       expect(await radio().findByRole("button", { name: /Which slice next\?/ })).toHaveTextContent(/ · only you/);
       expect(radio().getByRole("button", { name: /Push the branch\?/ })).not.toHaveTextContent("only you");
     }
+    // Control's state line, a session page's own, counts its own session's cards.
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    expect(await radio().findByRole("heading", { name: /^1 open card \(only you\) waits for you\./ })).toBeInTheDocument();
+    pending = [...pending, { ...tray("s-drv", "choice", "Which day?"), choice_id: "c-day" }];
+    act(() => fire("session:pending_choice", { session_id: "s-drv" }));
+    expect(await radio().findByRole("heading", { name: /^2 open cards \(1 only you\) wait for you\./ })).toBeInTheDocument();
   });
 
   it("says Sent after an answer and opens nothing by itself, and keeps the open card through a refetch", async () => {

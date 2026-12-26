@@ -29,7 +29,7 @@ import type {
 import { useActivityStore } from "../stores/activity";
 import { useHealthStore } from "../stores/health";
 import type { SessionRuntime } from "../stores/runtime";
-import { queueOrder, type Card } from "./cards";
+import { onlyYouWords, queueOrder, type Card } from "./cards";
 import { criticalRows, unreadDrivers, type Critical } from "./critical";
 import { onDesk, sessionMember, taskMember, workItems, type Member, type WorkItem } from "./model";
 import { pauseWords } from "./pauseWords";
@@ -214,13 +214,14 @@ export function useTaskDrivers(): (project: string, task: number) => { id: strin
 
 /** Whose move one session is, by the derivation every Relay surface reads. */
 export function useStanding(sessionId: string) {
-  const { bySession, now } = useNeeds();
+  const { bySession, now, pending } = useNeeds();
   const { controllers } = useControllers();
   const needs = bySession[sessionId];
   const isDriver = controllers.some((c) => c.session_id === sessionId);
   return {
     standing: haltStanding(needs, isDriver),
     cards: openCards(needs),
+    onlyYou: onlyYouWords(pending, sessionId),
     halt: haltWords(needs, isDriver, now),
   };
 }

@@ -4,7 +4,8 @@ import type { SessionInfo, TaskView } from "../lib/bindings";
 import { sightWords } from "../lib/nativeTasks";
 import { waitingOf, waitingWords } from "../lib/standing";
 import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
-import { queueOrder } from "./cards";
+import { OnlyYouMark } from "./CardRow";
+import { onlyYouWords, queueOrder, type Card } from "./cards";
 import { Fold } from "./Fold";
 import { asLine, taskGroups } from "./model";
 import { pauseWords } from "./pauseWords";
@@ -45,6 +46,19 @@ function finishedWords(tasks: TaskView[]): string {
   say("waiting", (t) => t.run?.sight === "waiting");
   say("held", (t) => t.hold);
   return parts.join(" · ");
+}
+
+/** Before what a session waits on: how many of its cards are the user's alone. */
+function OnlyYouOf({ rows, sessionId }: { rows: Card[]; sessionId: string }) {
+  const words = onlyYouWords(rows, sessionId);
+  return (
+    words && (
+      <>
+        <OnlyYouMark words={words} />
+        {" · "}
+      </>
+    )
+  );
 }
 
 function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {
@@ -157,7 +171,11 @@ export function Agents() {
                     <span className="rl-atitle">{r.session.title || "Untitled session"}</span>
                     <span className="rl-aproj">{projectWords(projectOf[r.session.id])}</span>
                     <span>{r.driver && <span className="rl-achip">Driver</span>}</span>
-                    <span className="rl-anote" title={[r.note, r.said?.text].filter(Boolean).join(" · ") || undefined}>
+                    <span
+                      className="rl-anote"
+                      title={[onlyYouWords(needs.pending, r.session.id), r.note, r.said?.text].filter(Boolean).join(" · ") || undefined}
+                    >
+                      <OnlyYouOf rows={needs.pending} sessionId={r.session.id} />
                       {r.note}
                       {r.note && r.said && " · "}
                       {r.said?.at && (

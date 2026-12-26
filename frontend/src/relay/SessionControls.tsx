@@ -23,9 +23,10 @@ export function useSessionStateLine(sessionId: string) {
   const paused = activity === "paused";
   const working = useWorking(sessionId);
   const pause = useTauriQuery<SessionPause | null>("get_session_pause", { sessionId }, { enabled: paused });
-  const { cards, halt } = useStanding(sessionId);
+  const { cards, onlyYou, halt } = useStanding(sessionId);
+  const only = onlyYou ? ` (${onlyYou})` : "";
   const waits = [
-    ...(cards > 0 ? [`${cards === 1 ? "1 open card waits" : `${cards} open cards wait`} for you.`] : []),
+    ...(cards > 0 ? [`${cards === 1 ? `1 open card${only} waits` : `${cards} open cards${only} wait`} for you.`] : []),
     ...(halt ? [sentence(halt)] : []),
   ];
   const runs = paused
