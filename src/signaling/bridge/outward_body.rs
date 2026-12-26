@@ -285,8 +285,17 @@ fn segments(command: &str) -> Vec<Segment> {
                 i = consume_balanced(&chars, i + 1, &mut cur, '(', ')');
             }
             '<' | '>' => {
-                // A leading fd number (`2>`) was a separate word already; the
-                // operator itself becomes an `op` word.
+                // The number of `2>` belongs to the operator, which becomes an
+                // `op` word without it.
+                let number = started && !cur.is_empty() && cur.bytes().all(|b| b.is_ascii_digit()) && {
+                    let from = i - cur.len();
+                    chars[from..i].iter().copied().eq(cur.chars())
+                        && (from == 0 || matches!(chars[from - 1], ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')'))
+                };
+                if number {
+                    cur.clear();
+                    started = false;
+                }
                 finish(&mut cur, &mut word, &mut started, &mut seg);
                 let mut op = String::new();
                 op.push(c);
@@ -460,7 +469,7 @@ fn skips_to_command(words: &[Word]) -> usize {
         let w = &words[i];
         if w.op {
             // `> out gh …` is legal shell; skip the operator and its target.
-            i += 2;
+            i += w.operator_width();
             continue;
         }
         let t = w.text.as_str();
@@ -612,7 +621,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
         // Every word, not only those after `primary`: a mis-read wrapper flag
         // must not hide the command word it swallowed (EYES 7cc26d55).
         for (k, w) in words.iter().enumerate() {
-            if w.op || k == primary || (k > 0 && words[k - 1].op) {
+            if w.op || k == primary || (k > 0 && words[k - 1].op && words[k - 1].operator_width() > 1) {
                 continue;
             }
             let b = basename(&w.text);
@@ -640,13 +649,14 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize) -> Vec<Cmd> {
                         if args.iter().any(|w| w.dynamic) {
                             opaque = true;
                         } else {
-                            let s = args.iter().filter(|w| !w.op).map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+                            let s = own_words(&args).iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
                             out.extend(chained_commands(&s, depth + 1, last));
                         }
                     }
                     "ssh" => {
                         // `ssh [opts] host [command…]` — the remote command.
-                        let rest: Vec<&Word> = args.iter().filter(|w| !w.op && !w.text.starts_with('-')).skip(1).collect();
+                        let own = own_words(&args);
+                        let rest: Vec<&Word> = own.iter().filter(|w| !w.text.starts_with('-')).skip(1).collect();
                         if rest.iter().any(|w| w.dynamic) {
                             opaque = true;
                         } else if !rest.is_empty() {
@@ -695,12 +705,12 @@ fn shell_script(args: &[Word], seg: &Segment, idx: usize, segs: &[Segment]) -> S
             if w.text == "<<<" {
                 herestring = args.get(i + 1);
             }
-            i += 2;
+            i += w.operator_width();
             continue;
         }
         let t = w.text.as_str();
         if t.starts_with('-') && !t.starts_with("--") && t.len() > 1 && t.contains('c') {
-            return match args.get(i + 1) {
+            return match own_words(&args[i + 1..]).first() {
                 Some(s) if s.dynamic => ShellScript::Opaque,
                 Some(s) => ShellScript::Text(s.text.clone()),
                 None => ShellScript::None,
@@ -1438,7 +1448,7 @@ fn extract_one(tool: &str, args: &[Word], out: &mut OutwardBodies) -> Result<(),
     while i < args.len() {
         let w = &args[i];
         if w.op {
-            i += 2; // a redirection and its target
+            i += w.operator_width(); // a redirection and its target
             continue;
         }
         let text = w.text.as_str();
@@ -1806,10 +1816,6 @@ fn own_words(words: &[Word]) -> Vec<Word> {
         if !w.op {
             out.push(w.clone());
             continue;
-        }
-        // `2>` is the word `2` and the operator; `&>` takes no number.
-        if !w.is_both_outputs() && out.last().is_some_and(|last| last.text.len() == 1 && last.text.as_bytes()[0].is_ascii_digit()) {
-            out.pop();
         }
         i += w.operator_width() - 1;
     }
@@ -2564,7 +2570,7 @@ pub(crate) fn gh_publish(command: &str) -> Result<GhPublish, String> {
     while i < args.len() {
         let w = &args[i];
         if w.op {
-            i += 2;
+            i += w.operator_width();
             continue;
         }
         let text = w.text.as_str();
@@ -2694,6 +2700,42 @@ mod tests {
         assert_eq!(tools, ["tool", "other"]);
         let ends: Vec<SegmentEnd> = segments("a &>x b & c").iter().map(|s| s.end).collect();
         assert_eq!(ends, [SegmentEnd::Background, SegmentEnd::Other]);
+    }
+
+    /// The number of `2>` is no word of the command, and `2>&1` takes none.
+    #[test]
+    fn a_redirection_takes_its_number_and_its_target_only() {
+        for (command, words) in [
+            ("tool a 2>&1 b", vec!["a", "b"]),
+            ("tool a 2>&- 3>out b", vec!["a", "b"]),
+            ("tool 5 >out b", vec!["5", "b"]),
+            ("tool 5 2>out b", vec!["5", "b"]),
+            ("tool 12>out b", vec!["b"]),
+            ("tool a2>out b", vec!["a2", "b"]),
+            ("tool '2'>out b", vec!["2", "b"]),
+            ("tool >&2 a", vec!["a"]),
+        ] {
+            let runs = commands_run(command);
+            assert_eq!(runs.len(), 1, "{command}");
+            let own: Vec<&str> = runs[0].words.iter().map(|w| w.text.as_str()).collect();
+            assert_eq!((runs[0].tool.as_str(), own), ("tool", words), "{command}");
+        }
+        for command in [
+            "2>&1 gh pr merge 5",
+            ">&2 gh pr merge 5",
+            "2>out gh pr merge 5",
+            "xargs 2>&1 gh pr merge",
+            "sh 2>&1 -c 'gh pr merge 5'",
+            "sh -c 2>out 'gh pr merge 5'",
+            "eval 2>out gh pr merge 5",
+            "ssh >out host gh pr merge 5",
+        ] {
+            let found = commands_run(command).iter().any(|run| run.tool == "gh" && run.args.starts_with(&["pr".into(), "merge".into()]));
+            assert!(found, "{command}");
+        }
+        // The option behind `2>&1` is read.
+        assert_eq!(extract("gh issue comment 5 2>&1 --body-file notes.md").unwrap().files, ["notes.md"]);
+        assert_eq!(extract("gh issue comment 5 2>&1 -b text").unwrap().inline, ["text"]);
     }
 
     /// The publication check reads the whole call, and knows a file that such
