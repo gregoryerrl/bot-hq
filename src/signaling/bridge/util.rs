@@ -262,8 +262,9 @@ pub(super) fn split_into_atoms(content: &str) -> Vec<Atom> {
         }
     }
 
-    // Readers mask what they take from here, and masking knows a private value
-    // only while it is whole: a text with a heading to cut is masked before.
+    // Find in record masks what it takes from here, and masking knows a private
+    // value only while it is whole: a text with a heading to cut is masked
+    // before. `cl_retrieve` masks nothing.
     let masked;
     let cuts = |line: &str| heading_level(line).is_some_and(|(_, text)| bounded_heading(text) != text);
     let content = if content.lines().any(cuts) {
@@ -970,7 +971,7 @@ mod tests {
             let atoms = split_into_atoms(&md);
             assert!(atoms.iter().any(|a| a.body.contains("under it")));
             for atom in &atoms {
-                let shown = redact(&format!("{}\n{}", atom.heading_path, atom.body)).into_owned();
+                let shown = format!("{}\n{}", atom.heading_path, atom.body);
                 assert!(!shown.contains(left), "{shown}");
             }
             let sections: Vec<(String, String)> = atoms.into_iter().map(|a| (a.heading_path, a.body)).collect();

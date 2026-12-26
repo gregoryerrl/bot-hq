@@ -3924,8 +3924,8 @@ the source of truth; SQLite carries two DERIVED, disposable layers on top:
   description-aware discovery via `cl_index_search`. Descriptions
   re-derive when a file's body changes on disk (rescan), so the TOC can't
   freeze at first-index. A derived one is masked before it is stored, because
-  `cl_index_search`, the prompt's list of files, the window and plugins show it
-  as it stands, some of them cut once more.
+  `cl_index_search`, the prompt's list of files and plugins get it as it stands,
+  the first two cut once more.
 - **Atom index** (`cl_atoms`, FTS5): each file split at headings into
   ~≤200-token *atoms* (oversized sections sub-split at bullet/paragraph
   boundaries, code fences kept whole — `util::split_into_atoms`). An atom's
@@ -3933,7 +3933,8 @@ the source of truth; SQLite carries two DERIVED, disposable layers on top:
   neither searched nor returned. A file with a longer heading is masked whole
   before it is cut, so its atoms hold masked text: a private value that the cut
   went through, or that lost its beginning to it, would not be known as one by
-  what masks the atoms later. A file's atoms are made again only when it
+  Find in record, which masks what it takes from the atoms. `cl_retrieve`
+  returns them as they stand. A file's atoms are made again only when it
   changes, so the ones from before this bound stay until then.
   `cl_retrieve` runs ranked BM25 retrieval over them and returns atom
   BODIES inline under a token budget that counts each heading and staleness
