@@ -693,15 +693,21 @@ impl SignalingBridge {
                     .get_session(&session_id)
                     .await?
                     .context("session does not exist")?;
-                let runtime = self.session_activity.lock().await.get(&session_id).and_then(Weak::upgrade)
-                    .map(|a| {
-                        // #216 A4: how the Pause stands (pause, paused_at,
-                        // turn_in_flight, usage_after_pause) beside the rest.
-                        let mut runtime = a.pause_reading();
-                        runtime["activity"] = json!(a.current().as_str());
-                        runtime["work_held"] = json!(a.is_work_held());
-                        runtime
-                    });
+                let core = self.app_state.get().and_then(Weak::upgrade);
+                let activity = self.session_activity.lock().await.get(&session_id).and_then(Weak::upgrade);
+                let progress = match (&core, &activity) {
+                    (Some(core), Some(activity)) => core.session_progress(&session_id, activity).await,
+                    _ => None,
+                };
+                let runtime = activity.map(|a| {
+                    // #216 A4: how the Pause stands (pause, paused_at,
+                    // turn_in_flight, usage_after_pause) beside the rest.
+                    let mut runtime = a.pause_reading();
+                    runtime["activity"] = json!(a.current().as_str());
+                    runtime["work_held"] = json!(a.is_work_held());
+                    runtime["progress"] = json!(progress);
+                    runtime
+                });
                 // #199: who paused it and whether it outlived a relaunch; a
                 // session paused with no runtime reads as paused, at rest.
                 let runtime = match (runtime, storage.pause_of(&session_id).await?) {
@@ -726,7 +732,6 @@ impl SignalingBridge {
                     // The account's folder says which account it is.
                     participant.remove("account_email_at_spawn");
                 }
-                let core = self.app_state.get().and_then(Weak::upgrade);
                 let controls = crate::tauri_cmd::participant_changes::controls_with_runtime(storage, &session_id, core.as_deref()).await?;
                 let halt = storage.session_halt(&session_id).await?;
                 let held_by = halt.as_ref().and_then(|(by, ..)| crate::storage::held_by(by)).map(|(session, slug)| json!({"session": session, "slug": slug}));

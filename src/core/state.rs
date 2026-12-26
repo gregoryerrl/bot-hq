@@ -1459,6 +1459,25 @@ impl AppState {
         Ok(paused)
     }
 
+    /// The current roster's pump clocks (#241). A replacement cannot lend
+    /// its readings to a snapshot of the previous runtime.
+    pub(crate) async fn session_progress(&self, session_id: &str, activity: &Arc<ActivityTracker>) -> Option<serde_json::Value> {
+        let sessions = self.sessions.lock().await;
+        let handle = sessions.get(session_id)?;
+        if !Arc::ptr_eq(&handle.activity, activity) {
+            return None;
+        }
+        let readings = handle.agents().map(|agent| {
+            let (signal, visible) = handle.liveness.iter()
+                .find(|(slug, _)| slug == &agent.slug)
+                .and_then(|(_, weak)| weak.upgrade())
+                .map(|live| live.progress_ages_ms())
+                .unwrap_or_default();
+            serde_json::json!({"slug":agent.slug, "signal_age_ms":signal, "visible_age_ms":visible})
+        }).collect();
+        Some(serde_json::Value::Array(readings))
+    }
+
     /// What the turn in flight is doing right now (feedback #44(2)). The holder
     /// is the BUSY participant — the activity tracker's view, the one the
     /// turn-status line shows. `None` when nobody is mid-turn, the session is

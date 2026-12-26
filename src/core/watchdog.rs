@@ -34,6 +34,8 @@ pub const IDLE_GRACE: Duration = Duration::from_secs(90);
 /// sync path between awaits.
 pub struct AgentLiveness {
     last_event: Mutex<Instant>,
+    /// Separate from the stall timer, which starts even before the first event.
+    progress: Mutex<Progress>,
     tools_in_flight: AtomicU32,
     /// When the turn in flight opened (its first event), `None` between turns
     /// — the long-turn notice's clock (feedback #44/#45).
@@ -47,6 +49,12 @@ pub struct AgentLiveness {
     /// when a turn opens and when one ends, so a Pause early in a turn never
     /// names the previous turn's tool (EYES P7).
     last_tool: Mutex<Option<(String, Instant)>>,
+}
+
+#[derive(Default)]
+struct Progress {
+    signal: Option<Instant>,
+    visible: Option<Instant>,
 }
 
 /// What a participant's turn was doing at one instant (feedback #44(2)) — read
@@ -74,6 +82,7 @@ impl AgentLiveness {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             last_event: Mutex::new(Instant::now()),
+            progress: Mutex::default(),
             tools_in_flight: AtomicU32::new(0),
             turn_started: Mutex::new(None),
             turn_tools: AtomicU32::new(0),
@@ -125,6 +134,24 @@ impl AgentLiveness {
     /// Any event from the agent → it's alive; reset the silence timer.
     pub fn touch(&self) {
         *self.last_event.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+    }
+
+    pub(super) fn signal(&self) {
+        self.progress.lock().unwrap_or_else(|p| p.into_inner()).signal = Some(Instant::now());
+    }
+
+    /// The pump processes one event at a time. Use its arrival instant
+    /// once its text or tool row is stored, regardless of storage latency.
+    pub(super) fn visible(&self) {
+        let mut progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        progress.visible = progress.signal;
+    }
+
+    pub(super) fn progress_ages_ms(&self) -> (Option<u64>, Option<u64>) {
+        let progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let age = |at| now.duration_since(at).as_millis() as u64;
+        (progress.signal.map(age), progress.visible.map(age))
     }
 
     /// A tool call started (ToolUse). While > 0, stall detection is suppressed —

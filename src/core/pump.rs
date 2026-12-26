@@ -1523,6 +1523,9 @@ pub async fn pump_agent(
         // A wake carries no event: applying the retirement was its work.
         let Some(event) = event else { continue };
         let Some(event) = event else { break };
+        if let Some(liveness) = &cfg.liveness {
+            liveness.signal();
+        }
         if let AgentEvent::RuntimeIdle(report) = event {
             if let (Some(tx), Some(participant_id)) = (&cfg.sequencer_tx, cfg.participant_id) {
                 let command = crate::core::sequencer::SequencerCommand::RuntimeIdle { participant_id, report };
@@ -2084,7 +2087,12 @@ pub async fn pump_agent(
                     )
                     .await
                 {
-                    Ok(m) => cfg.notify_persisted(m.message_id()),
+                    Ok(m) => {
+                        if !text.trim().is_empty() {
+                            if let Some(liveness) = &cfg.liveness { liveness.visible(); }
+                        }
+                        cfg.notify_persisted(m.message_id());
+                    }
                     Err(e) => warn!(?e, "persisting text"),
                 }
                 if limit_line.is_none() {
@@ -2244,7 +2252,10 @@ pub async fn pump_agent(
                         )
                     .await
                 {
-                    Ok(m) => cfg.notify_persisted(m.message_id()),
+                    Ok(m) => {
+                        if let Some(liveness) = &cfg.liveness { liveness.visible(); }
+                        cfg.notify_persisted(m.message_id());
+                    }
                     Err(e) => warn!(?e, "persisting tool_use"),
                 }
             }
@@ -2302,7 +2313,10 @@ pub async fn pump_agent(
                         )
                     .await
                 {
-                    Ok(m) => cfg.notify_persisted(m.message_id()),
+                    Ok(m) => {
+                        if let Some(liveness) = &cfg.liveness { liveness.visible(); }
+                        cfg.notify_persisted(m.message_id());
+                    }
                     Err(e) => warn!(?e, "persisting tool_result"),
                 }
             }
@@ -4291,7 +4305,10 @@ mod tests {
     async fn a_tool_result_is_stored_redacted_and_still_parses_as_json() {
         let (storage, state) = setup().await;
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
-        let task = tokio::spawn(pump_agent(fast_cfg("hands"), ev_rx, storage.clone(), state.clone()));
+        let mut cfg = fast_cfg("hands");
+        let lv = crate::core::watchdog::AgentLiveness::new();
+        cfg.liveness = Some(lv.clone());
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
         let head = format!("{}{}", "-----BEGIN RSA ", "PRIVATE KEY-----");
         let token = format!("{}{}", "4412|AbCdEfGhIjKlMnOpQrSt", "UvWxYz01234567890abc0a1b2c3d");
         // B4: an assignment canary on its own line, and one printed as JSON.
@@ -4305,6 +4322,9 @@ mod tests {
             .unwrap();
         drop(ev_tx);
         task.await.unwrap();
+        let (signal, visible) = lv.progress_ages_ms();
+        assert!(visible.is_some());
+        assert_eq!(signal, visible);
         let row = storage
             .messages_for_session("s1", None)
             .await
@@ -4331,7 +4351,10 @@ mod tests {
     async fn a_tool_use_input_is_stored_with_every_nested_secret_redacted() {
         let (storage, state) = setup().await;
         let (ev_tx, ev_rx) = mpsc::channel::<AgentEvent>(8);
-        let task = tokio::spawn(pump_agent(fast_cfg("hands"), ev_rx, storage.clone(), state.clone()));
+        let mut cfg = fast_cfg("hands");
+        let lv = crate::core::watchdog::AgentLiveness::new();
+        cfg.liveness = Some(lv.clone());
+        let task = tokio::spawn(pump_agent(cfg, ev_rx, storage.clone(), state.clone()));
         let token = format!("{}{}", "ghp_", "1234567890abcdefghijABCDEF");
         let input = serde_json::json!({
             "command": format!("curl -H 'Authorization: Bearer {token}' https://api.example.com"),
@@ -4346,6 +4369,9 @@ mod tests {
             .unwrap();
         drop(ev_tx);
         task.await.unwrap();
+        let (signal, visible) = lv.progress_ages_ms();
+        assert!(visible.is_some());
+        assert_eq!(signal, visible);
         let row = storage
             .messages_for_session("s1", None)
             .await

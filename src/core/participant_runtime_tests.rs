@@ -1634,6 +1634,50 @@ async fn unconfirmed_effort_stops_the_runtime_and_clears_the_confirmation_badge(
 }
 
 #[tokio::test]
+async fn session_separates_visible_progress_from_runtime_signals() {
+    use crate::core::pump::{pump_agent, PumpConfig};
+    use crate::core::watchdog::AgentLiveness;
+    let f = driver_fixture(false).await;
+    let lv = AgentLiveness::new();
+    let (mut cfg, phase) = {
+        let mut sessions = f.state.sessions.lock().await;
+        let h = sessions.get_mut("s1").unwrap();
+        h.liveness = vec![("hands".into(), Arc::downgrade(&lv))];
+        let agent = &h.participants[0].handle;
+        (PumpConfig::new("s1", "hands", agent.interrupted_epoch(), agent.incarnation(), agent.input().recovered_epoch()), h.ipav.clone())
+    };
+    cfg.liveness = Some(lv.clone());
+    let read = |brief: bool| driver_rpc(&f.state, serde_json::json!({"action":"session","session_id":"s1","brief":brief}));
+    let initial = read(true).await.unwrap();
+    let hands = &initial["result"]["runtime"]["progress"][0];
+    assert_eq!(hands["slug"], "hands");
+    assert!(hands["signal_age_ms"].is_null() && hands["visible_age_ms"].is_null());
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(pump_agent(cfg, rx, f.state.storage.clone(), phase));
+    tx.send(AgentEvent::Text("visible".into())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !f.state.storage.messages_for_session("s1", None).await.unwrap().iter().any(|m| m.content == "visible") {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tx.send(AgentEvent::AssistantUsage { used_tokens: 7 }).await.unwrap();
+    tx.send(AgentEvent::Text("  ".into())).await.unwrap();
+    drop(tx);
+    task.await.unwrap();
+    for brief in [false, true] {
+        let answer = read(brief).await.unwrap();
+        let hands = &answer["result"]["runtime"]["progress"][0];
+        assert!(hands["visible_age_ms"].as_u64().unwrap() > hands["signal_age_ms"].as_u64().unwrap(), "{hands}");
+    }
+    let fresh = AgentLiveness::new();
+    f.state.sessions.lock().await.get_mut("s1").unwrap().liveness = vec![("hands".into(), Arc::downgrade(&fresh))];
+    let replaced = read(true).await.unwrap();
+    assert!(replaced["result"]["runtime"]["progress"][0]["visible_age_ms"].is_null());
+    f.end().await;
+}
+
+#[tokio::test]
 async fn driver_effort_change_and_session_read_share_the_confirmed_runtime_state() {
     let f = driver_fixture(false).await; install_effort_fixture(&f, "normal").await;
     let revision = f.state.storage.roster_revision("s1").await.unwrap();
