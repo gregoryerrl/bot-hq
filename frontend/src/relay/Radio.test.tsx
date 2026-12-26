@@ -1129,11 +1129,11 @@ describe("the Driver radio", () => {
     renderRelay();
     await radio().findByRole("region", { name: "Driver of alpha" });
     fireEvent.click(radio().getByRole("tab", { name: "Cards 1" }));
-    fireEvent.click(await radio().findByRole("button", { name: /Which slice next\?/ }), { detail: 1 });
+    fireEvent.click(await radio().findByRole("button", { name: /Which slice next\?/ }), { detail: 1, clientX: 300, clientY: 400 });
     const yes = () => within(radio().getByRole("region", { name: /^Question from/ })).getByRole("button", { name: /Yes/ });
     // A later single click, with the mouse where it was: also after the move
     // the browser reports because the page changed under it, and a small one.
-    fireEvent.click(yes(), { detail: 1 });
+    fireEvent.click(yes(), { detail: 1, clientX: 300, clientY: 400 });
     fireEvent.mouseMove(window, { clientX: 300, clientY: 400 });
     fireEvent.mouseMove(window, { clientX: 303, clientY: 404 });
     fireEvent.click(yes(), { detail: 1 });

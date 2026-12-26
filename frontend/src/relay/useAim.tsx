@@ -3,11 +3,34 @@ import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
 /** How far the mouse goes before what has just come takes its clicks. */
 const AIMED_PX = 10;
 
+type Place = { x: number; y: number };
+
+/** Where the mouse's last click was, for as long as the mouse is known to
+ *  stand there: until it moves on or another window comes to the front. */
+let clickedAt: Place | null = null;
+window.addEventListener(
+  "click",
+  (e) => {
+    // A click the keyboard makes has no place.
+    if (e.detail > 0) clickedAt = { x: e.clientX, y: e.clientY };
+  },
+  true,
+);
+window.addEventListener(
+  "mousemove",
+  (e) => {
+    if (e.clientX !== clickedAt?.x || e.clientY !== clickedAt.y) clickedAt = null;
+  },
+  true,
+);
+window.addEventListener("blur", () => (clickedAt = null));
+
 /**
  * True until the mouse has moved or its wheel has turned. What has just come,
  * or has just moved, under a mouse that stood still was aimed at by nobody. (A
  * browser also reports a move when only the page under the mouse changed, so
- * the distance counts, not the event.)
+ * the distance counts, not the event.) The distance is from the click that
+ * brought it, else from the first move reported since.
  *
  * `standing` names what stands there and above it: when it changes, a button
  * can have moved under the mouse, and the wait starts again. `afterClick`: so
@@ -22,7 +45,7 @@ function useUnaimed(standing: string, afterClick: boolean): boolean {
   }
   useEffect(() => {
     if (!unaimed) return;
-    let from: { x: number; y: number } | null = null;
+    let from = clickedAt;
     const moved = (e: globalThis.MouseEvent) => {
       from ??= { x: e.clientX, y: e.clientY };
       if (Math.hypot(e.clientX - from.x, e.clientY - from.y) > AIMED_PX) setUnaimed(false);
@@ -65,7 +88,7 @@ function useUnaimed(standing: string, afterClick: boolean): boolean {
  */
 export function useAim(standing: string, { afterClick = false } = {}) {
   const unaimed = useUnaimed(standing, afterClick);
-  const [missed, setMissed] = useState<{ x: number; y: number } | null>(null);
+  const [missed, setMissed] = useState<Place | null>(null);
   useEffect(() => {
     if (!unaimed) setMissed(null);
   }, [unaimed]);

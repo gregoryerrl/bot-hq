@@ -298,11 +298,11 @@ describe("Relay's session page", () => {
     fireEvent.mouseMove(window, { clientX: 300, clientY: 700 });
     // The approval goes; the question comes down to where Approve was.
     rows = rows.slice(0, 1);
-    fireEvent.click(within(approval).getByRole("button", { name: /^Approve/ }), { detail: 1 });
+    fireEvent.click(within(approval).getByRole("button", { name: /^Approve/ }), { detail: 1, clientX: 300, clientY: 700 });
     await waitFor(() => expect(screen.queryByRole("region", { name: /^Approval from/ })).toBeNull());
     expect(calls("resolve_choice")).toHaveLength(1);
     const yes = within(question).getByRole("button", { name: /Yes/ });
-    fireEvent.click(yes, { detail: 1 });
+    fireEvent.click(yes, { detail: 1, clientX: 300, clientY: 700 });
     fireEvent.mouseMove(window, { clientX: 303, clientY: 702 });
     fireEvent.click(yes, { detail: 1 });
     expect(calls("send_user_response")).toHaveLength(0);
@@ -398,11 +398,12 @@ describe("Relay's session page", () => {
   });
 
   it("pauses and closes nothing for a mouse that has not moved, as at the station", async () => {
+    fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
     renderPage();
     const head = within(document.querySelector<HTMLElement>(".rl-sess")!);
     const pause = await head.findByRole("button", { name: "Pause" });
     fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
-    fireEvent.click(pause, { detail: 1 });
+    fireEvent.click(pause, { detail: 1, clientX: 10, clientY: 10 });
     expect(screen.getByText("Move the mouse first")).toBeInTheDocument();
     expect(calls("cancel_session_turn")).toHaveLength(0);
     // What stands beside them does not wait.
@@ -411,10 +412,10 @@ describe("Relay's session page", () => {
     // Moved, they act; and the question waits again after the click that asked it.
     fireEvent.mouseMove(window, { clientX: 10, clientY: 10 });
     fireEvent.mouseMove(window, { clientX: 200, clientY: 40 });
-    fireEvent.click(head.getByRole("button", { name: "Close…" }), { detail: 1 });
+    fireEvent.click(head.getByRole("button", { name: "Close…" }), { detail: 1, clientX: 200, clientY: 40 });
     const close = within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Close it" });
     await act(() => new Promise((r) => setTimeout(r)));
-    fireEvent.click(close, { detail: 1 });
+    fireEvent.click(close, { detail: 1, clientX: 200, clientY: 40 });
     expect(calls("close_session")).toHaveLength(0);
     fireEvent.mouseMove(window, { clientX: 200, clientY: 40 });
     fireEvent.mouseMove(window, { clientX: 200, clientY: 90 });
