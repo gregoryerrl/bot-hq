@@ -446,7 +446,8 @@ async fn a_late_controller_answer_names_the_withdrawal_without_answering() {
     let decision = &card["result"]["explained"]["decision"];
     assert_eq!(decision["status"], "superseded");
     assert!(decision["replacement"].as_str().unwrap().ends_with(" by hands: changed command"));
-    assert!(driver_rpc(&f.state, args).await.unwrap_err().to_string().contains("choice replaced by a newer one"));
+    let late = driver_rpc(&f.state, args).await.unwrap_err().to_string();
+    assert!(late.contains("choice replaced by a newer one") && late.contains(decision["replacement"].as_str().unwrap()), "{late}");
     assert_eq!(s.get_tray_entry("new").await.unwrap().unwrap().status, "pending");
     f.end().await;
 }

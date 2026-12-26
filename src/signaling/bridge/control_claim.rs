@@ -373,7 +373,10 @@ impl SignalingBridge {
                     .and_then(|d| d.ok()).unwrap_or_else(|| "an unknown actor".into());
                 anyhow::bail!("choice answered at {} by {by}", row.answered_at.as_deref().unwrap_or("an unrecorded time"));
             }
-            "superseded" => anyhow::bail!("choice replaced by a newer one"),
+            "superseded" => match row.replacement() {
+                Some(receipt) => anyhow::bail!("choice replaced by a newer one ({receipt})"),
+                None => anyhow::bail!("choice replaced by a newer one"),
+            },
             _ => anyhow::bail!("choice is no longer pending in the expected session"),
         }
         super::user_only::refuse_controller(&row)?;
