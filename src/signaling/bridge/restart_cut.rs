@@ -10,6 +10,10 @@ use anyhow::Context;
 use serde_json::{json, Value};
 use std::sync::Weak;
 
+/// Whether a message was read is known only while its receipts are kept; a day
+/// less, since a restart may wait for hours.
+const RECEIPT_DAYS: i64 = crate::storage::GC_RETENTION_DAYS - 1;
+
 /// How many unread messages the dry run names; the rest are counted.
 const UNREAD_SHOWN: usize = 10;
 
@@ -42,6 +46,8 @@ pub(crate) struct Awaited {
     request_id: String,
     session: String,
     state: AwaitedState,
+    /// Its receipts may be gone, or it is itself: how it stands is a guess.
+    too_old: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +60,9 @@ enum AwaitedState {
     /// called was turned off or replaced. That is not "read", so the restart
     /// waits, and says so.
     NoReader,
+    /// The message is not kept any more, and its receipts do not show that
+    /// those it called had read it: not known, so the restart waits.
+    Gone,
 }
 
 /// How far a message got with the participants it called.
@@ -66,7 +75,7 @@ enum Reading {
 
 impl Awaited {
     pub(crate) fn unread(&self) -> bool {
-        matches!(self.state, AwaitedState::Unread(_) | AwaitedState::NoReader)
+        matches!(self.state, AwaitedState::Unread(_) | AwaitedState::NoReader | AwaitedState::Gone)
     }
 
     fn shown(&self) -> Value {
@@ -79,6 +88,7 @@ impl Awaited {
                 shown
             }
             AwaitedState::NoReader => json!({"request_id": self.request_id, "session": self.session, "state": "no_reader"}),
+            AwaitedState::Gone => json!({"request_id": self.request_id, "session": self.session, "state": "message_gone"}),
         }
     }
 
@@ -88,6 +98,7 @@ impl Awaited {
             AwaitedState::Closed => Some(format!("{} was closed before your message {} was read: not waited for", self.session, self.request_id)),
             AwaitedState::Unread(u) => Some(format!("waits for your message {} to be read in {}{}", u.request_id, u.session, u.behind_line())),
             AwaitedState::NoReader => Some(format!("waits for your message {}, which nobody it called in {} can read any more", self.request_id, self.session)),
+            AwaitedState::Gone => Some(format!("waits for your message {} in {}, which is not kept any more: whether it was read is not known", self.request_id, self.session)),
         }
     }
 }
@@ -194,10 +205,16 @@ impl SignalingBridge {
             .await?;
             let (session, message_id, closed, sent_at, text) =
                 row.with_context(|| format!("after_delivered: `{request_id}` is not the request_id of a message you sent"))?;
+            let oldest = crate::storage::cutoff_days_ago(RECEIPT_DAYS);
+            let too_old = !closed && sent_at.as_ref().is_none_or(|at| *at < oldest);
             let state = match (closed, sent_at.zip(text)) {
                 (true, _) => AwaitedState::Closed,
-                // Swept with old messages: long past waiting for.
-                (false, None) => AwaitedState::Delivered,
+                // Gone since the restart was asked for (a request that names one
+                // is refused). Its receipts outlive it.
+                (false, None) => match storage.called_by_send(&actor.session_id, actor.participant_id, &session, message_id).await? {
+                    Some(called) if reading_of(storage, called, &session, message_id).await? == Reading::Done => AwaitedState::Delivered,
+                    _ => AwaitedState::Gone,
+                },
                 (false, Some((sent_at, text))) => match reading(storage, (&actor.session_id, actor.participant_id), &session, message_id, &text).await? {
                     Reading::Done => AwaitedState::Delivered,
                     Reading::NoReader => AwaitedState::NoReader,
@@ -207,7 +224,7 @@ impl SignalingBridge {
                     }
                 },
             };
-            awaited.push(Awaited { request_id: request_id.clone(), session, state });
+            awaited.push(Awaited { request_id: request_id.clone(), session, state, too_old });
         }
         Ok(awaited)
     }
@@ -321,6 +338,10 @@ async fn reading(storage: &Storage, (source, participant): (&str, i64), session:
         Some(called) => called,
         None => super::application_control::called_by_message(storage, session, text).await?,
     };
+    reading_of(storage, called, session, message_id).await
+}
+
+async fn reading_of(storage: &Storage, called: Vec<i64>, session: &str, message_id: i64) -> Result<Reading> {
     let mut reading = if called.is_empty() { Reading::NoReader } else { Reading::Done };
     for id in called {
         if storage.wake_notice_delivered(id, message_id).await? {
@@ -332,6 +353,18 @@ async fn reading(storage: &Storage, (source, participant): (&str, i64), session:
         reading = Reading::NoReader;
     }
     Ok(reading)
+}
+
+/// A restart is not asked to wait for a message whose reading is not known any
+/// more. Asked at the request alone: a wait that began goes on.
+pub(super) fn refuse_too_old(awaited: &[Awaited]) -> Result<()> {
+    match awaited.iter().find(|a| a.too_old) {
+        Some(old) => anyhow::bail!(
+            "after_delivered: whether `{}` was read is not known any more (it was sent more than {RECEIPT_DAYS} days ago, or is no longer kept); leave it out, or send it again under a new request_id",
+            old.request_id
+        ),
+        None => Ok(()),
+    }
 }
 
 /// How the messages a restart waits for stand, added to a dry run's or a
@@ -347,6 +380,9 @@ pub(super) fn add_awaited(answer: &mut Value, awaited: &[Awaited]) {
         );
         if awaited.iter().any(|a| a.state == AwaitedState::NoReader) {
             note.push_str(" A message with state no_reader is read by nobody: it called nobody, or whom it called was turned off or replaced. Send it again under a new request_id and wait for that one.");
+        }
+        if awaited.iter().any(|a| a.state == AwaitedState::Gone) {
+            note.push_str(" A message with state message_gone is not kept any more, and whether it was read is not known.");
         }
         answer["after_delivered_note"] = json!(note);
     }

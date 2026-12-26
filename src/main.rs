@@ -14,7 +14,7 @@ use bot_hq::plugins::Heartbeat;
 use bot_hq::plugins::PluginRegistry;
 use bot_hq::policy::{hooks, ViolationsLog};
 use bot_hq::signaling::{start_signaling_server, SignalingBridge};
-use bot_hq::storage::Storage;
+use bot_hq::storage::{GC_RETENTION_DAYS, Storage};
 use bot_hq::tauri_events;
 use bot_hq::tauri_events::types::AgentMessage;
 use serde_json::Value;
@@ -1281,13 +1281,6 @@ fn plugin_asset_error(status: u16) -> tauri::http::Response<Vec<u8>> {
         .body(Vec::new())
         .expect("static status-only response")
 }
-
-/// Boot-time GC horizon for the append-only runtime tables — `session_tray`
-/// resolved rows, `activity_events`, and (round 10) `participant_deliveries`,
-/// `context_readings`, `retrieval_events`, `cancel_events`, `cl_reads`
-/// (`storage/gc.rs`): rows older than this many days are purged at startup.
-/// One number, spelled once (round 9).
-const GC_RETENTION_DAYS: i64 = 90;
 
 /// How long the record's index waits after the window's setup.
 const RECORD_INDEX_STARTS_AFTER: std::time::Duration = std::time::Duration::from_secs(5);

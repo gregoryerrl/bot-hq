@@ -6,7 +6,7 @@
 //! (one per completed turn), `retrieval_events` (one per `cl_retrieve`),
 //! `cancel_events` (one per Stop) and `cl_reads` (one per `cl_register_read`).
 //! Each purge below deletes rows older than the caller's horizon — the same
-//! `GC_RETENTION_DAYS` main.rs hands the other two — and nothing else: no
+//! [`GC_RETENTION_DAYS`] main.rs hands the other two — and nothing else: no
 //! table is read back after that horizon by anything in the tree
 //! (`scripts/turn-latency.py` reads deliveries for recent sessions; the
 //! context meter reads the latest reading per participant).
@@ -18,6 +18,13 @@
 use anyhow::{Context, Result};
 
 use super::Storage;
+
+/// Boot-time GC horizon for the append-only runtime tables — `session_tray`
+/// resolved rows, `activity_events`, and (round 10) `participant_deliveries`,
+/// `context_readings`, `retrieval_events`, `cancel_events`, `cl_reads`
+/// (`storage/gc.rs`): rows older than this many days are purged at startup.
+/// One number, spelled once (round 9).
+pub const GC_RETENTION_DAYS: i64 = 90;
 
 impl Storage {
     /// Delivery receipts older than `retention_days`. A withheld row carries no
