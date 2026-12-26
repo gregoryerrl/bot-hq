@@ -51,7 +51,7 @@ impl SignalingBridge {
         let wakes = covering.iter().any(|w| w.pending_since == Some(event.id) || w.woke_for == Some(event.id));
         let note = if wakes {
             "A watch of that Driver covers it: it is woken once it is free, at most once a minute. You go on; no answer is promised."
-        } else if !covering.is_empty() {
+        } else if covering.iter().any(|w| w.pending_since.is_some_and(|waits| waits < event.id)) {
             "A watch of that Driver covers it, but an earlier event there still waits: this line does not wake it by itself, and it reads both together. If you need it now, halt."
         } else {
             "No watch of that Driver wakes it for this line: it reads it when it next looks. If you need it now, halt."
@@ -196,6 +196,12 @@ mod tests {
         r.storage.ack_control_watch(watching.id, newest, newest).await.unwrap();
         later(&r, 61).await;
         assert_eq!(tell(&r, "third").await.unwrap()["wakes_it"], json!(true));
+        // Read already, up to behind the next line: nothing waits there.
+        r.storage.ack_control_watch(watching.id, i64::MAX, i64::MAX).await.unwrap();
+        later(&r, 61).await;
+        let read = tell(&r, "fourth").await.unwrap();
+        assert_eq!(read["wakes_it"], json!(false));
+        assert!(read["note"].as_str().unwrap().starts_with("No watch of that Driver wakes it"), "{read}");
     }
 
     /// Another Driver takes the session over while a line is on its way: the
