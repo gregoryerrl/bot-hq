@@ -970,7 +970,8 @@ added to what the slot holds (one message, one answer a card; a change names
 what it `read`, and is refused when the slot was delivered or changed since)
 and never while
 the session's own composer keeps an unsent draft; over the stations, what is
-critical (`relay/critical.ts`, from the tray, `get_session_runtime`,
+critical (`relay/critical.ts`, from the tray, `get_session_runtime` — a runtime
+that lives and is silent only after ten minutes of it —,
 `list_stuck_drivers` — the reasons of `cannot_be_woken` with their kind — and
 `get_restart_trouble`, the newest restart record's outcome in words, needing
 the user only in the process that restart launched), in one line that is always

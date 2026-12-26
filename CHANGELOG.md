@@ -67,6 +67,16 @@ and in `docs/rebuild-archive/`.
 
 **Relay: the wait for the mouse counts from your click.** After a click that opened a card, the first movement of the mouse only marked where it started, so a hand that went straight to the answer could be asked to move again. The distance counts from the click now. It is the same distance, and it is still needed. Done at a document for you also waits again when the text under it has just been drawn or has changed.
 
+**Relay: a model that thinks no longer calls you.** The critical line named a session as silent after 90 seconds without output, and long thinking looks the same. It names one only after ten minutes now, and says for how long. Before that the session's own row in Agents says "silent for 3m: thinking, or stuck". A silence that began before the window opened has no known length and stands in Agents only. A stopped runtime stands in the critical line at once, as before.
+
+**Relay: Done acts on the text you have read.** A document for you that was written again while you had it open could be taken off the list with its new text unseen. Done waits until you have read it again, and a line says so.
+
+**Relay: a finished task that asks you something is counted.** A planner task that is agreed, done or dropped can still have a session that waits for you. The Desk and Agents said "Nothing waits on you" then. It is counted now, stands on the Desk, and in Agents above the folded finished ones.
+
+**Relay: words that say what is true.** A session's page said "Halted · its Driver's move" beside a card that waits for you; it says "Halted" there. The last entry of the Driver radio says how many tasks no open Driver directs and of which projects, not that no Driver directs a project's tasks. While a Driver's turn runs, the words of its last halt, which has ended, begin with "before this turn:" at its station and in Agents.
+
+**Relay: small things from the eleventh look.** A halted session's row in Agents begins with how long ago it halted. A session's row in Control says "only you" before its reason, as the other rows do. Where only one kind of thing waits at a station, Standing says its number once. In a session's chat a participant's change of model or effort is drawn calm and by the participant's name, with its list behind "show the whole notice". A long log that is cut inside a code block marked with `~~~` is drawn right.
+
 **Relay: five small words and places.** "Show the whole document" in Find in record goes to the match you were at, not to the first of its part. A card that was withdrawn no longer says that it waits for the reviewer. An answered request lists the option you did not pick. The log says when the usage during a Pause was reported.
 
 **Relay: a Driver's Chat has room.** Between the stations and the message box about four lines of it stood in view. A station you are not tuned to takes one line now, or a few where its words are long: its name, whether a card is open there, its state and "Yours". All of the tuned one stays in view. At 1400 by 900 the Chat shows twice as much as before, and in a smaller window more than that. "Yours" is yellow only while something waits on you.
