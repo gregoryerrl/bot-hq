@@ -165,6 +165,33 @@ describe("ChatPane", () => {
     expect(screen.queryByText(/the end/)).toBeNull();
   });
 
+  it("draws a participant's change of model calm, named and folded, only where notices are folded", async () => {
+    const change =
+      'eyes now uses Model 6.2 (codex). Capabilities: ["read_channel","run_bash"]. This starts a fresh runtime with bounded session excerpts; saved history remains available.';
+    const effort = "hands now uses high effort in the same conversation.";
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "get_session_messages")
+        return Promise.resolve([msg(1, change, "system_notice", "user"), msg(2, effort, "system_notice", "user"), msg(3, "⚠ a limit", "system_notice", "user")]);
+      return defaultInvoke(cmd);
+    });
+    // The classic interface: whole, by its slug, and in the notice's yellow.
+    const { unmount } = renderPane();
+    for (const text of [change, effort]) expect(await screen.findByText(text)).toHaveClass("text-warning");
+    expect(screen.queryByRole("button", { name: /notice/ })).toBeNull();
+    unmount();
+
+    renderPane({ foldNotices: true });
+    const line = await screen.findByText("EYES · DeepSeek R2 now uses Model 6.2 (codex).");
+    expect(line).not.toHaveClass("text-warning");
+    expect(line.querySelector("svg")).toBeNull();
+    expect(screen.getByText("HANDS · Claude Opus 5 now uses high effort in the same conversation.")).not.toHaveClass("text-warning");
+    // What is no such change stays as it is drawn.
+    expect(screen.getByText("a limit")).toHaveClass("text-warning");
+    // The one with more to read opens; the short one has nothing behind it.
+    fireEvent.click(screen.getByRole("button", { name: "show the whole notice" }));
+    expect(screen.getByText(change)).not.toHaveClass("text-warning");
+  });
+
   it.each([
     ["Delegated message from driver of s-drv:\n\nbuild the parser\nthen stop", "From a Driver: build the parser"],
     ["Delegated answer by driver of s-drv.\nYes, both", "Answered by a Driver: Yes, both"],

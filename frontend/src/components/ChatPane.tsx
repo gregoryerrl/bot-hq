@@ -50,6 +50,16 @@ function noticeLine(m: AgentMessage): string | null {
   const line = firstLine(m.content, NOTICE_MAX);
   return line === m.content.trim() ? null : line;
 }
+/** bot-hq's word that a participant's model or effort changed: its slug, what
+ *  changed, and a list for machines after it (`participant_runtime.rs`,
+ *  `participant_effort.rs`). */
+const CHANGED = /^(\S+) (now uses .*?\.)(?: Capabilities: .*)?$/s;
+/** Such a notice in one line, by the name the page has for the participant, and
+ *  whether it says more than that; null for any other row. */
+function changeLine(m: AgentMessage, labels: Record<string, string>): { line: string; more: boolean } | null {
+  const [whole, slug, what] = (m.kind === "system_notice" && CHANGED.exec(m.content)) || [];
+  return slug && what ? { line: `${authorLabel(slug, labels)} ${what}`, more: whole!.length > slug.length + 1 + what.length } : null;
+}
 /** How long after a burst is opened or closed its resize counts as the
  *  user's own (it is measured within a frame or two). */
 const TOGGLE_SETTLE_MS = 1000;
@@ -77,8 +87,9 @@ export function ChatPane({
   sessionId: string;
   /** Opens a file named by a tool call in the session's file viewer (round 8). */
   onViewFile?: (path: string) => void;
-  /** Draw a long notice of bot-hq as its first line, with a way to open it
-   *  (Relay's session page). */
+  /** Draw a long notice of bot-hq as its first line, with a way to open it, and
+   *  a participant's change of model or effort by its name and in no warning's
+   *  colour (Relay's session page). */
   foldNotices?: boolean;
 }) {
   // The mount read is the TAIL, not the whole history (round 8, N2): the
@@ -332,8 +343,10 @@ export function ChatPane({
               );
             }
             const m = row.message;
-            const short = foldNotices ? noticeLine(m) : null;
-            const open = short !== null && expandedIds.has(row.key);
+            const change = foldNotices ? changeLine(m, labels) : null;
+            const short = foldNotices ? (change?.line ?? noticeLine(m)) : null;
+            const more = change ? change.more : short !== null;
+            const open = more && expandedIds.has(row.key);
             return (
               <div
                 key={vi.key}
@@ -347,8 +360,9 @@ export function ChatPane({
                   authorLabel={authorLabel(m.author, labels)}
                   authorHues={hues}
                   groupedWithPrev={!HOST_ROWS.has(m.kind) && prevAuthor === m.author}
+                  calm={change !== null}
                 />
-                {short !== null && (
+                {more && (
                   <div className="-mt-3 mb-4 text-center">
                     <Button
                       variant="link"

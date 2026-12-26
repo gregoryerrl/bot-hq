@@ -20,6 +20,8 @@ interface ChatMessageProps {
   authorLabel?: string;
   /** Roster slot -> hue (rc3 D20). */
   authorHues?: Record<string, string>;
+  /** A notice that warns of nothing: no icon and no warning colour. */
+  calm?: boolean;
 }
 
 /**
@@ -67,6 +69,7 @@ export const ChatMessage = memo(function ChatMessage({
   groupedWithPrev,
   authorLabel,
   authorHues,
+  calm,
 }: ChatMessageProps) {
   if (message.kind === "phase_change") {
     return (
@@ -85,8 +88,13 @@ export const ChatMessage = memo(function ChatMessage({
     // bot-hq writes many notices with their own leading "⚠ "; the icon is
     // the mark, so the glyph is dropped rather than shown twice.
     return (
-      <div className="mx-auto my-4 max-w-[90%] break-words text-center font-code-sm text-code-sm text-warning">
-        <WarnIcon className="mr-1 inline-block size-3 align-middle" />
+      <div
+        className={cn(
+          "mx-auto my-4 max-w-[90%] break-words text-center font-code-sm text-code-sm",
+          calm ? "text-muted" : "text-warning",
+        )}
+      >
+        {!calm && <WarnIcon className="mr-1 inline-block size-3 align-middle" />}
         {message.content.replace(LEADING_WARNING, "")}
       </div>
     );
