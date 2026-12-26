@@ -512,7 +512,9 @@ async fn a_carried_pause_fires_the_wake_of_the_halt_that_was_checked() {
 /// halt had fired either way, so the ring is told and its declarer summoned.
 #[tokio::test]
 async fn a_resume_that_fails_late_says_what_it_did() {
-    for after_the_ring in [false, true] {
+    // The step after the ring's release is the restart tool's: Unix only.
+    let steps: &[bool] = if cfg!(unix) { &[false, true] } else { &[false] };
+    for &after_the_ring in steps {
         let history: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> = Arc::default();
         let inner = history.clone();
         // Its own start is under way: what it reads of restarts is gone by the
