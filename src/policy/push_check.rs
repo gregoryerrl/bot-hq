@@ -985,6 +985,32 @@ mod tests {
         }
     }
 
+    /// The file a redirection names sets no variable and no folder.
+    #[test]
+    fn the_name_of_a_redirections_file_says_nothing_about_a_push() {
+        let at = place();
+        let inner = at.own.join("inner").display().to_string();
+        for op in [">", "2>>", "&>"] {
+            for command in [
+                format!("export GIT_DIR=inner/.git; {op}GIT_DIR=.git sh -c 'git push'"),
+                format!("export GIT_DIR=inner/.git && {op}GIT_DIR=.git git push"),
+                format!("GIT_DIR=inner/.git {op}GIT_DIR=.git git push"),
+                format!("env -C {op}sub inner git push"),
+                format!("env -C {op}sub inner sh -c 'git push'"),
+            ] {
+                let why = held(at.judge(&asks(), &command), &command);
+                assert!(why.contains(&inner), "{command}: {why}");
+            }
+            for command in [
+                format!("{op}GIT_DIR=inner/.git git push"),
+                format!("{op}GIT_DIR=inner/.git sh -c 'git push'"),
+                format!("env -C {op}inner sub git push"),
+            ] {
+                assert_eq!(at.judge(&asks(), &command), None, "{command}");
+            }
+        }
+    }
+
     #[test]
     fn a_submodule_and_a_worktree_of_another_repository_are_held() {
         let at = place();

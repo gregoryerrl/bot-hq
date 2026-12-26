@@ -247,7 +247,7 @@ fn denials(command: &str, for_claude: bool) -> Vec<Denial> {
     let redefined = gh_commands::is_redefined(command, &runs);
     let judge = |run: RunCommand| {
         let change = gh_commands::change(&run);
-        let rule = rule_for(&run.tool, &run.args, 0).or_else(|| change.as_ref().map(|c| c.said.clone()))?;
+        let rule = rule_for(&run.tool, &run.args_and_targets, 0).or_else(|| change.as_ref().map(|c| c.said.clone()))?;
         let hint = match rule.as_str() {
             "gh api" => match gh_api_read(command) {
                 Some(call) if is_repository_read(&call) => return None,
@@ -262,9 +262,9 @@ fn denials(command: &str, for_claude: bool) -> Vec<Denial> {
             _ if for_claude && run.tool == "gh" && change.is_none() => return None,
             _ => change.map(|c| gh_hint(&c.said)),
         };
-        let mut words = run.prefix;
+        let mut words = run.prefix_and_targets;
         words.push(run.tool);
-        words.extend(run.args);
+        words.extend(run.args_and_targets);
         Some(Denial { command: words.join(" "), rule, hint })
     };
     let mut found: Vec<Denial> = runs.into_iter().filter_map(judge).collect();
@@ -370,7 +370,7 @@ fn git_read(run: &RunCommand) -> Result<(), String> {
     if !matches!(run.program.as_str(), "git" | "/bin/git" | "/usr/bin/git") {
         return Err(run.program.clone());
     }
-    if let Some(before) = run.prefix.first() {
+    if let Some(before) = run.prefix_and_targets.first() {
         return Err(before.clone());
     }
     let Some(args) = &run.written_args else {

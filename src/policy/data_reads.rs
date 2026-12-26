@@ -77,13 +77,14 @@ fn entry_matches(entry: &str, run: &crate::signaling::RunCommand) -> bool {
     let Some((last, middle)) = rest.split_last() else {
         return true; // the tool alone
     };
-    let mut args = run.args.iter();
+    // Every name on the line counts, a redirection's file too.
+    let mut args = run.args_and_targets.iter();
     for word in middle {
         if !args.any(|a| a == word) {
             return false;
         }
     }
-    run.args.iter().chain(run.prefix.iter()).any(|w| w.contains(last))
+    run.args_and_targets.iter().chain(run.prefix_and_targets.iter()).any(|w| w.contains(last))
 }
 
 #[cfg(test)]

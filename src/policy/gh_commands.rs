@@ -282,6 +282,23 @@ mod tests {
         }
     }
 
+    /// A redirection's file neither looks a program up nor names a tool that
+    /// only prints.
+    #[test]
+    fn the_name_of_a_redirections_file_hides_no_gh() {
+        for command in [
+            "time >command -v gh pr merge 5",
+            "timeout 5 >echo gh pr merge 5",
+            "xargs 2>grep gh pr merge",
+            "xargs &>echo gh pr merge",
+        ] {
+            assert!(!changes(command).is_empty(), "{command}");
+        }
+        for command in ["command >out -v gh pr merge", "echo >xargs gh pr merge 5", ">log gh pr view 5"] {
+            assert!(changes(command).is_empty(), "{command}");
+        }
+    }
+
     /// The words behind `&>file` are gh's too.
     #[test]
     fn both_outputs_in_one_redirection_hide_no_word_of_gh() {

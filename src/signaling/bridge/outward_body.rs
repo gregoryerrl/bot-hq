@@ -464,15 +464,11 @@ fn substitution_bodies(text: &str) -> Vec<String> {
 /// their flags. Other wrappers (`timeout 30 gh`, `xargs gh`, `nice gh`,
 /// `find -exec gh`) are caught by [`simple_commands`]' any-position rule.
 fn skips_to_command(words: &[Word]) -> usize {
+    // `> out gh …` is legal shell, and so is `env -C > out folder gh …`.
+    let own = own_positions(words);
     let mut i = 0;
-    while i < words.len() {
-        let w = &words[i];
-        if w.op {
-            // `> out gh …` is legal shell; skip the operator and its target.
-            i += w.operator_width();
-            continue;
-        }
-        let t = w.text.as_str();
+    while i < own.len() {
+        let t = words[own[i]].text.as_str();
         if matches!(
             t,
             "!" | "{" | "}" | "if" | "then" | "else" | "elif" | "fi" | "do" | "done" | "while"
@@ -501,15 +497,15 @@ fn skips_to_command(words: &[Word]) -> usize {
         };
         if let Some(value_flags) = value_flags {
             i += 1;
-            while i < words.len() && words[i].text.starts_with('-') && !words[i].op {
-                let takes_value = value_flags.contains(&words[i].text.as_str());
+            while i < own.len() && words[own[i]].text.starts_with('-') {
+                let takes_value = value_flags.contains(&words[own[i]].text.as_str());
                 i += if takes_value { 2 } else { 1 };
             }
             continue;
         }
         break;
     }
-    i
+    own.get(i).copied().unwrap_or(words.len())
 }
 
 /// The basename of a command word: `/opt/homebrew/bin/gh` → `gh`.
@@ -544,9 +540,10 @@ struct Cmd {
     program: String,
     args: Vec<Word>,
     opaque: bool,
-    /// The segment's words before this command's own (assignments like
-    /// `PGHOST=…`, wrappers) — where a data-read entry's host may sit.
+    /// See [`RunCommand::prefix`].
     prefix: Vec<String>,
+    /// See [`RunCommand::prefix_and_targets`].
+    prefix_and_targets: Vec<String>,
     /// See [`RunCommand::words`].
     words: Vec<Word>,
     /// See [`RunCommand::behind`].
@@ -652,7 +649,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
         // that names an outward tool, a shell, `eval` or `ssh`.
         let primary = skips_to_command(words);
         let mut starts: Vec<usize> = Vec::new();
-        if primary < words.len() && !words[primary].op {
+        if primary < words.len() {
             starts.push(primary);
         }
         // Every word, not only those after `primary`: a mis-read wrapper flag
@@ -673,9 +670,8 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
             let tool = basename(&words[k].text).to_string();
             let args: Vec<Word> = words[k + 1..end].to_vec();
             let mut opaque = false;
-            let texts = |words: &[Word]| -> Vec<String> { words.iter().filter(|w| !w.op).map(|w| w.text.clone()).collect() };
             let within = |floor: usize, kind: ShellKind| {
-                [around, &[Around { words: texts(&words[..k]), floor, chain: own_chain, kind }]].concat()
+                [around, &[Around { words: own_texts(&words[..k]), floor, chain: own_chain, kind }]].concat()
             };
             if depth < MAX_NESTING {
                 match tool.as_str() {
@@ -712,7 +708,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
                         let own = own_words(&args);
                         let template = own.iter().take_while(|w| !w.text.starts_with(":::"));
                         if let Some(script) = template.into_iter().find(|w| w.text.contains(char::is_whitespace)) {
-                            let shell = Around { words: texts(&words[..=k]), floor: *last, chain: own_chain, kind: ShellKind::Child };
+                            let shell = Around { words: own_texts(&words[..=k]), floor: *last, chain: own_chain, kind: ShellKind::Child };
                             out.extend(chained_commands(&script.text, depth + 1, last, &[around, &[shell]].concat()));
                         }
                     }
@@ -724,9 +720,10 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
                 program: words[k].text.clone(),
                 args,
                 opaque,
-                prefix: texts(&words[..k]),
+                prefix: own_texts(&words[..k]),
+                prefix_and_targets: texts_and_targets(&words[..k]),
                 words: own_words(&words[k + 1..]),
-                behind: texts(&words[primary.min(k)..k]),
+                behind: own_texts(&words[primary.min(k)..k]),
                 chain: own_chain,
                 around: around.to_vec(),
             });
@@ -1793,11 +1790,11 @@ pub(crate) fn gate_surface(command: &str) -> GateSurface {
     let commands = cmds
         .iter()
         .flat_map(|c| {
-            let line = |args: Vec<String>| [c.prefix.clone(), vec![c.tool.clone()], args].concat();
-            let all = c.args.iter().filter(|w| !w.op).map(|w| w.text.clone()).collect();
+            let line = |prefix: &[String], args: Vec<String>| [prefix.to_vec(), vec![c.tool.clone()], args].concat();
             // A redirection's target does not come between a keyword's words.
-            let own = c.args.iter().any(|w| w.op).then(|| own_words(&c.args).into_iter().map(|w| w.text).collect());
-            [Some(line(all)), own.map(line)]
+            let redirects = c.args.iter().any(|w| w.op) || c.prefix.len() != c.prefix_and_targets.len();
+            let own = redirects.then(|| line(&c.prefix, own_texts(&c.args)));
+            [Some(line(&c.prefix_and_targets, texts_and_targets(&c.args))), own]
         })
         .flatten()
         .collect();
@@ -1840,7 +1837,7 @@ fn relaxable(command: &str, cmds: &[Cmd]) -> bool {
     cmds.iter().all(|c| {
         !c.opaque
             && GATE_DATA_TOOLS.contains(&c.tool.as_str())
-            && c.prefix.iter().all(|p| {
+            && c.prefix_and_targets.iter().all(|p| {
                 p.split_once('=')
                     .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
             })
@@ -1849,7 +1846,10 @@ fn relaxable(command: &str, cmds: &[Cmd]) -> bool {
 }
 
 /// One command a line runs, as the shell would run it: the tool's basename,
-/// its argument words, and the segment's words before it.
+/// its argument words, and the segment's words before it. The file a
+/// redirection names is a word of neither; only the two `…_and_targets` hold
+/// it, for a reader that looks for a name wherever it stands and never takes a
+/// word for less than it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RunCommand {
     pub tool: String,
@@ -1859,7 +1859,13 @@ pub(crate) struct RunCommand {
     /// The words the program itself is given, redirections left out; `None`
     /// when the shell computes one of them (a value, a glob, a brace, `~`).
     pub written_args: Option<Vec<String>>,
+    /// `args` with the files that redirections among them name.
+    pub args_and_targets: Vec<String>,
+    /// The words of its simple command before this command's own: assignments
+    /// like `PGHOST=…`, wrappers.
     pub prefix: Vec<String>,
+    /// `prefix` with the files that redirections among them name.
+    pub prefix_and_targets: Vec<String>,
     /// Every word behind the program to the end of its simple command,
     /// redirections left out. `args` ends at the next word that names a shell
     /// or an outward tool, so `cd x/gh` has no `args`.
@@ -1879,19 +1885,33 @@ pub(crate) struct RunCommand {
     pub gets_more_words: bool,
 }
 
-/// `words` without the redirections and their targets.
-fn own_words(words: &[Word]) -> Vec<Word> {
-    let mut out: Vec<Word> = Vec::new();
+/// Where the words of `words` stand that are no redirection and no file that
+/// one names.
+fn own_positions(words: &[Word]) -> Vec<usize> {
+    let mut out = Vec::new();
     let mut i = 0;
     while let Some(w) = words.get(i) {
-        i += 1;
         if !w.op {
-            out.push(w.clone());
-            continue;
+            out.push(i);
         }
-        i += w.operator_width() - 1;
+        i += if w.op { w.operator_width() } else { 1 };
     }
     out
+}
+
+/// `words` without the redirections and their targets.
+fn own_words(words: &[Word]) -> Vec<Word> {
+    own_positions(words).into_iter().map(|at| words[at].clone()).collect()
+}
+
+/// [`own_words`] as texts.
+fn own_texts(words: &[Word]) -> Vec<String> {
+    own_positions(words).into_iter().map(|at| words[at].text.clone()).collect()
+}
+
+/// `words` as texts, without the redirections' operators only.
+fn texts_and_targets(words: &[Word]) -> Vec<String> {
+    words.iter().filter(|w| !w.op).map(|w| w.text.clone()).collect()
 }
 
 /// [`RunCommand::written_args`] of a command's words.
@@ -1916,8 +1936,10 @@ pub(crate) fn commands_run(command: &str) -> Vec<RunCommand> {
             tool: c.tool,
             program: c.program,
             written_args: written_args(&c.args),
-            args: c.args.iter().filter(|w| !w.op).map(|w| w.text.clone()).collect(),
+            args: own_texts(&c.args),
+            args_and_targets: texts_and_targets(&c.args),
             prefix: c.prefix,
+            prefix_and_targets: c.prefix_and_targets,
         })
         .collect()
 }
@@ -2864,6 +2886,34 @@ mod tests {
                 assert!(!is_outward(&command), "{command}");
             }
         }
+    }
+
+    /// The file a redirection names starts nothing, sets nothing and wraps
+    /// nothing, wherever it stands.
+    #[test]
+    fn the_name_of_a_redirections_file_is_no_word_in_front_of_a_command() {
+        for (command, prefix, behind) in [
+            (">env gh pr view 5", vec![], vec![]),
+            (">A=1 B=2 gh pr view 5", vec!["B=2"], vec![]),
+            ("env -C >out folder gh pr view 5", vec!["env", "-C", "folder"], vec![]),
+            ("timeout 5 2>echo gh pr view 5", vec!["timeout", "5"], vec!["timeout", "5"]),
+            ("&>xargs nohup gh pr view 5", vec!["nohup"], vec![]),
+        ] {
+            let runs = commands_run(command);
+            let run = runs.iter().find(|run| run.tool == "gh").unwrap();
+            assert_eq!((&run.prefix, &run.behind), (&prefix.iter().map(|w| w.to_string()).collect(), &behind.iter().map(|w| w.to_string()).collect()), "{command}");
+            assert_eq!(run.args, ["pr", "view", "5"], "{command}");
+        }
+        let shell = &commands_run(">A=1 B=2 sh -c 'gh pr view 5'")[0].around[0];
+        assert_eq!(shell.words, ["B=2"]);
+        // A shell that `xargs` starts gives its `gh api` more words.
+        assert!(is_outward(">cat xargs sh -c 'gh api repos/o/r/issues'"));
+        assert!(!is_outward(">xargs sh -c 'gh api repos/o/r/issues'"));
+        // The Tool Gate finds a keyword around it, and in it.
+        let lines = |command: &str| gate_surface(command).commands;
+        assert_eq!(lines("sudo >log rm -r x"), [vec!["sudo", "log", "rm", "-r", "x"], vec!["sudo", "rm", "-r", "x"]]);
+        assert_eq!(lines("<prod.list cat"), [vec!["prod.list", "cat"], vec!["cat"]]);
+        assert!(!gate_surface("<prod.list cat").relaxable);
     }
 
     /// Feedback #260: every edit that carries a body, whatever stands around
