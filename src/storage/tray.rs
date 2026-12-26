@@ -36,6 +36,33 @@ pub const TRAY_STATUS_QUEUED: &str = "queued";
 /// cannot drift apart (a drift would silently re-open the re-issue bypass).
 pub const FINDING_WITHDRAWAL_REASON: &str = "withdrawn: the reviewer filed a blocking finding";
 
+/// Record attribution in the transition itself. A queued gate has an
+/// existing reason used verbatim for re-review. Keep it and put its dated
+/// explanation under a distinct, non-answer key in the actor column.
+/// SQLite evaluates 'now' at the write, after any wait for the writer.
+const WITHDRAW: &str = "UPDATE session_tray SET status = 'withdrawn', \
+    picked_option = COALESCE(?1, 'withdrawn at ' || strftime('%Y-%m-%dT%H:%M:%fZ','now') || ' by ' || ?2 || ': ' || ?3), \
+    decision_actor_json = CASE WHEN ?1 IS NOT NULL THEN json_object('withdrawal', \
+        'withdrawn at ' || strftime('%Y-%m-%dT%H:%M:%fZ','now') || ' by ' || ?2 || ': ' || ?3) END";
+
+impl SessionTrayEntry {
+    /// Never infer the actor or time of a legacy withdrawal from its asker.
+    pub(crate) fn withdrawal(&self) -> Option<String> {
+        if self.status != "withdrawn" { return None; }
+        if let Some(text) = self.picked_option.as_ref().filter(|s| s.starts_with("withdrawn at ")) {
+            return Some(text.clone());
+        }
+        let record: serde_json::Value = serde_json::from_str(self.decision_actor_json.as_deref()?).ok()?;
+        record["withdrawal"].as_str().map(str::to_owned)
+    }
+
+    pub(crate) fn replacement(&self) -> Option<String> {
+        if self.status != "superseded" { return None; }
+        let record: serde_json::Value = serde_json::from_str(self.decision_actor_json.as_deref()?).ok()?;
+        record["replacement"].as_str().map(str::to_owned)
+    }
+}
+
 /// The statuses [`Storage::tray_entries_for_session`] returns — the rows the
 /// UI may render. An explicit allow-list, in SQL, so "a queued row is
 /// invisible" is a guarantee of the read and not of eight frontend filters
@@ -321,7 +348,14 @@ impl Storage {
         // #216 A3: a card parked for a paused session never appears.
         let mut tx = self.fenced_writer().await?;
         if let (true, Some(stale)) = (retire, supersedes_id) {
-            let retired = sqlx::query("UPDATE session_tray SET status = 'superseded' WHERE id = ? AND status = 'pending'")
+            let retired = sqlx::query(
+                "UPDATE session_tray SET status = 'superseded', decision_actor_json = json_object('replacement', \
+                    'replaced at ' || strftime('%Y-%m-%dT%H:%M:%fZ','now') || ' by ' || ? || \
+                    CASE WHEN command_text IS NOT NULL AND command_text IS NOT ? THEN ': changed command' ELSE ': newer card' END) \
+                 WHERE id = ? AND status = 'pending'",
+            )
+                .bind(agent)
+                .bind(command_text)
                 .bind(stale)
                 .execute(&mut *tx)
                 .await
@@ -367,16 +401,16 @@ impl Storage {
 
     /// Mark a tray entry as withdrawn (agent abandons it; never to be answered).
     pub async fn withdraw_tray_entry(&self, choice_id: &str) -> Result<u64> {
-        // #216 A3: fenced — an agent's withdrawal admitted before a Pause
-        // takes no effect after it (the user's Discard is not fenced).
-        let res = self.fenced_execute(sqlx::query(
-            "UPDATE session_tray \
-             SET status = 'withdrawn' \
-             WHERE choice_id = ? AND status = 'pending'",
-        )
-        .bind(choice_id))
-        .await
-        .with_context(|| format!("withdrawing tray entry {choice_id}"))?;
+        self.withdraw_card_as(choice_id, None, "bot-hq", "the pending request was cancelled").await
+    }
+
+    /// The expected state and the withdrawal receipt are one fenced write.
+    pub(crate) async fn withdraw_card_as(&self, choice_id: &str, queued_reason: Option<&str>, who: &str, why: &str) -> Result<u64> {
+        let sql = format!("{WITHDRAW} WHERE choice_id = ?4 AND status = ?5");
+        let res = self.fenced_execute(sqlx::query(&sql)
+            .bind(queued_reason).bind(who).bind(why).bind(choice_id)
+            .bind(if queued_reason.is_some() { "queued" } else { "pending" }))
+            .await.with_context(|| format!("withdrawing tray entry {choice_id}"))?;
         Ok(res.rows_affected())
     }
 
@@ -800,15 +834,8 @@ impl Storage {
     /// Withdraw a queued gate (the reviewer filed a blocking finding, or the
     /// session closed). `picked_option` carries the reason for `gate_status`.
     pub async fn withdraw_queued_gate(&self, choice_id: &str, reason: &str) -> Result<u64> {
-        let res = self.fenced_execute(sqlx::query(
-            "UPDATE session_tray SET status = 'withdrawn', picked_option = ? \
-             WHERE choice_id = ? AND status = 'queued'",
-        )
-        .bind(reason)
-        .bind(choice_id))
-        .await
-        .with_context(|| format!("withdrawing queued gate {choice_id}"))?;
-        Ok(res.rows_affected())
+        let why = reason.strip_prefix("withdrawn: ").unwrap_or(reason);
+        self.withdraw_card_as(choice_id, Some(reason), "bot-hq", why).await
     }
 
     /// bot-hq's line that says why it withdrew this queued gate.
@@ -1470,10 +1497,9 @@ impl Storage {
         // session as a live row. The caller posts the "dropped at close" rows
         // from `queued_gates_for_session` BEFORE this sweep, which is why the
         // sweep itself stays silent.
-        let res = sqlx::query(
-            "UPDATE session_tray SET status = 'withdrawn' \
-             WHERE session_id = ? AND status IN ('pending', 'queued')",
-        )
+        let sql = format!("{WITHDRAW} WHERE session_id = ?4 AND status IN ('pending', 'queued')");
+        let res = sqlx::query(&sql)
+        .bind(None::<&str>).bind("bot-hq").bind("the session closed")
         .bind(session_id)
         .execute(&self.pool)
         .await
@@ -1492,12 +1518,11 @@ impl Storage {
     /// self-heals: it clears the existing backlog AND any future close-path
     /// miss. Returns the number of rows withdrawn (0 on a clean DB).
     pub async fn withdraw_pending_tray_for_closed_or_orphaned(&self) -> Result<u64> {
-        let res = sqlx::query(
-            "UPDATE session_tray SET status = 'withdrawn' \
-             WHERE status IN ('pending', 'queued') \
-               AND (session_id NOT IN (SELECT id FROM sessions) \
-                    OR session_id IN (SELECT id FROM sessions WHERE closed_at IS NOT NULL))",
-        )
+        let sql = format!("{WITHDRAW} WHERE status IN ('pending', 'queued') \
+            AND (session_id NOT IN (SELECT id FROM sessions) \
+                 OR session_id IN (SELECT id FROM sessions WHERE closed_at IS NOT NULL))");
+        let res = sqlx::query(&sql)
+        .bind(None::<&str>).bind("bot-hq").bind("the session was closed or missing at startup")
         .execute(&self.pool)
         .await
         .context("withdrawing pending tray for closed/orphaned sessions")?;
@@ -1977,6 +2002,7 @@ mod tests {
             .unwrap();
         assert_eq!(s.withdraw_pending_tray_for_session("s-1").await.unwrap(), 1);
         assert_eq!(s.get_tray_entry("q-2").await.unwrap().unwrap().status, "withdrawn");
+        assert!(s.get_tray_entry("q-2").await.unwrap().unwrap().withdrawal().unwrap().ends_with(" by bot-hq: the session closed"));
         assert!(!s.has_pending_tray("s-1").await.unwrap());
         s.create_session("s-closed", "C", None).await.unwrap();
         s.insert_queued_gate("s-closed", "q-3", "hands", "Run gated command?", "gh pr merge 2")
@@ -1985,6 +2011,7 @@ mod tests {
         s.close_session("s-closed", false).await.unwrap();
         assert_eq!(s.withdraw_pending_tray_for_closed_or_orphaned().await.unwrap(), 1);
         assert_eq!(s.get_tray_entry("q-3").await.unwrap().unwrap().status, "withdrawn");
+        assert!(s.get_tray_entry("q-3").await.unwrap().unwrap().withdrawal().unwrap().ends_with(" by bot-hq: the session was closed or missing at startup"));
         // A withdrawn queued row carries its reason for gate_status.
         s.insert_queued_gate("s-1", "q-4", "hands", "Run gated command?", "gh pr merge 3")
             .await
@@ -1993,6 +2020,7 @@ mod tests {
         let w = s.get_tray_entry("q-4").await.unwrap().unwrap();
         assert_eq!(w.status, "withdrawn");
         assert_eq!(w.picked_option.as_deref(), Some("withdrawn: blocking finding"));
+        assert!(w.withdrawal().unwrap().ends_with(" by bot-hq: blocking finding"));
     }
 
     #[tokio::test]

@@ -46,12 +46,12 @@ const FIELDS: Record<FindField, string> = {
   refusal: "Why it did not run",
 };
 
-function Section({ field, body, plain }: { field: FindField | null; body: FindText; plain: boolean }) {
+function Section({ field, body, plain, withdrawn }: { field: FindField | null; body: FindText; plain: boolean; withdrawn: boolean }) {
   if (field === null && !plain) return <RelayMarkdown text={body.text} marks={body.marks} />;
   const text = <Marked of={body} />;
   return (
     <>
-      {field && <h4>{FIELDS[field]}</h4>}
+      {field && <h4>{withdrawn && field === "pick" ? "Withdrawal" : FIELDS[field]}</h4>}
       {field === "command" ? <code className="rl-findtext">{text}</code> : <div className="rl-findtext">{text}</div>}
     </>
   );
@@ -194,7 +194,7 @@ export function FindReader({
           )}
           {read.data.sections.map((s, i) => (
             <div key={i} data-section={i}>
-              <Section field={s.field} body={s.body} plain={asWritten} />
+              <Section field={s.field} body={s.body} plain={asWritten} withdrawn={place.kind === "card" && place.status === "withdrawn"} />
             </div>
           ))}
         </div>

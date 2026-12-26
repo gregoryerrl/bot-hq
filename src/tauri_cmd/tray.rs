@@ -367,6 +367,7 @@ async fn tray_views(
 impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
     fn from(e: crate::storage::SessionTrayEntry) -> Self {
         let options = e.options().unwrap_or_default();
+        let withdrawal = e.withdrawal();
         let scheduled = crate::signaling::is_scheduled(&e);
         let review_state = crate::storage::review_state(&e).as_str().to_string();
         let (decided_by, decided_by_unknown) =
@@ -384,7 +385,7 @@ impl From<crate::storage::SessionTrayEntry> for SessionTrayView {
             prompt: e.prompt,
             options,
             status: e.status,
-            picked_option: e.picked_option,
+            picked_option: withdrawal.or(e.picked_option),
             command_text: e.command_text,
             asked_at: e.asked_at,
             answered_at: e.answered_at,
@@ -639,11 +640,14 @@ mod tests {
         let rows = bridge.list_questions_for_session("s1").await.unwrap();
         let row = rows.iter().find(|r| r.choice_id == cid).expect("row exists");
         assert_eq!(row.status, "withdrawn");
-        assert!(
-            row.picked_option.is_none(),
-            "a discard records no pick: {:?}",
-            row.picked_option
-        );
+        // The reason now occupies the same column as a queued withdrawal.
+        // It is neither a choice of an option nor a human answer.
+        let reason = row.withdrawal().unwrap();
+        assert!(reason.ends_with(" by the window: Discard"), "{reason}");
+        assert_eq!(row.picked_option.as_deref(), Some(reason.as_str()));
+        assert!(!row.options().unwrap().contains(&reason));
+        let shown = SessionTrayView::from(row.clone());
+        assert!(shown.answered_at.is_none() && shown.decided_by.is_none());
     }
 
     #[tokio::test]

@@ -533,7 +533,7 @@ impl SignalingBridge {
         match storage.settled_unread_cards().await {
             Ok(cards) => {
                 for card in cards {
-                    self.withdraw_question(&card, None).await;
+                    self.withdraw_for_host(&card, "the gate was shown again or no longer awaits review").await;
                 }
             }
             Err(error) => tracing::warn!(%error, "the cards about unread gates could not be read"),

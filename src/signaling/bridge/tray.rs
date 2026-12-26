@@ -63,7 +63,7 @@ impl Drop for WithdrawOnDrop {
         let (Some(choice_id), Some(bridge)) = (self.choice_id.take(), self.bridge.upgrade()) else { return };
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
-                bridge.withdraw_question_for(&choice_id, None).await;
+                bridge.withdraw_for_host(&choice_id, "the waiting request ended").await;
             });
         }
     }
@@ -994,7 +994,7 @@ impl SignalingBridge {
                     if !still_valid() {
                         // Unfenced: the fence this park ran under has fallen
                         // with the asker, and must not refuse its cleanup.
-                        crate::storage::without_commit_fence(self.withdraw_question_for(&choice_id, None)).await;
+                        crate::storage::without_commit_fence(self.withdraw_for_host(&choice_id, "the asker was retired")).await;
                         withdraw_guard.choice_id = None;
                         return Err(anyhow::anyhow!("the asker was retired while its card waited; the card was withdrawn"));
                     }
@@ -1098,7 +1098,7 @@ impl SignalingBridge {
     /// (A4). Without it any participant could clear any other's question out of
     /// the user's tray — including a review-only one, which has no way to ask a
     /// question of its own and therefore no reason to be retracting one. `None`
-    /// means the host is withdrawing (teardown, tray GC), which is not scoped.
+    /// means a window discard. Automatic withdrawals use `withdraw_for_host`.
     ///
     /// A mismatch is a no-op reported as "not yours", not an error: the caller
     /// asked for a state that already holds — that row is not theirs to worry
@@ -1115,6 +1115,18 @@ impl SignalingBridge {
     /// "not pending" (round 9) — that told the caller a state that does not
     /// hold, when the bridge knew exactly why it refused.
     pub async fn withdraw_question_for(&self, choice_id: &str, asker: Option<&str>) -> Withdrawal {
+        let (who, why) = match asker {
+            Some(slug) => (slug, "withdraw_question"),
+            None => ("the window", "Discard"),
+        };
+        self.withdraw_as(choice_id, asker, who, why).await
+    }
+
+    pub(super) async fn withdraw_for_host(&self, choice_id: &str, why: &'static str) -> Withdrawal {
+        self.withdraw_as(choice_id, None, "bot-hq", why).await
+    }
+
+    async fn withdraw_as(&self, choice_id: &str, asker: Option<&str>, who: &str, why: &str) -> Withdrawal {
         // ONE read of the row serves both questions asked of it (round 11 —
         // it used to be read twice, across three storage locks): whose is it,
         // and is it a gate. No storage at all (tests / bootstrap) reads as
@@ -1179,7 +1191,7 @@ impl SignalingBridge {
         // not the ring latch.
         let mut withdrew_row = false;
         if let Some(storage) = storage {
-            match storage.withdraw_tray_entry(choice_id).await {
+            match storage.withdraw_card_as(choice_id, None, who, why).await {
                 Ok(rows) => withdrew_row = rows > 0,
                 Err(e) if crate::storage::is_fenced_out(&e) => return Withdrawal::Paused,
                 Err(e) => {
@@ -1194,7 +1206,8 @@ impl SignalingBridge {
             // The asker check above already ran: only the issuer gets here
             // (EYES, plan point 7 — a reviewer's lever stays the finding).
             if !withdrew_row && row.as_ref().is_some_and(|r| r.status == crate::storage::TRAY_STATUS_QUEUED) {
-                match storage.withdraw_queued_gate(choice_id, ISSUER_WITHDRAWAL_REASON).await {
+                let reason = if asker.is_some() { ISSUER_WITHDRAWAL_REASON } else { why };
+                match storage.withdraw_card_as(choice_id, Some(reason), who, why).await {
                     Ok(rows) => withdrew_row = rows > 0,
                     Err(e) if crate::storage::is_fenced_out(&e) => return Withdrawal::Paused,
                     Err(e) => {

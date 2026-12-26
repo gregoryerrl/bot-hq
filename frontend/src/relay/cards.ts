@@ -173,11 +173,11 @@ export function ledgerWords(c: Card, titleOf: (sessionId: string) => string): st
       return `${who.charAt(0).toUpperCase()}${who.slice(1)} answered${answer}`;
     }
     case "withdrawn": {
+      if (c.picked_option?.startsWith("withdrawn at ")) {
+        return `Withdrawn${c.picked_option.slice("withdrawn".length)} — nobody answered it`;
+      }
       const why = c.picked_option?.replace(/^withdrawn\b[\s:—-]*/i, "").trim();
-      // The asker, the user's Discard, the session's close and a reviewer's
-      // finding all withdraw a card; the row names none of them, so neither
-      // does the ledger. A queued gate's withdrawal keeps its reason in
-      // `picked_option` (as `gate_status` reads it).
+      // Older rows can have a reason but no attribution.
       return `${why ? `Withdrawn: ${why}` : "Withdrawn"} — nobody answered it; who withdrew it is not recorded`;
     }
     case "superseded":

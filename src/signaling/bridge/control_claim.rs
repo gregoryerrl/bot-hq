@@ -355,9 +355,27 @@ impl SignalingBridge {
                 .await?
                 .context("choice does not exist")?;
         anyhow::ensure!(
-            row.session_id == claim.target_session && row.status == "pending",
+            row.session_id == claim.target_session,
             "choice is no longer pending in the expected session"
         );
+        claim.check(self)?;
+        match row.status.as_str() {
+            "pending" => {}
+            "withdrawn" => match row.withdrawal() {
+                Some(reason) => anyhow::bail!("choice {reason}"),
+                None => match row.picked_option.as_deref() {
+                    Some(reason) => anyhow::bail!("choice withdrawn: {reason}"),
+                    None => anyhow::bail!("choice withdrawn; who and when were not recorded"),
+                },
+            },
+            "answered" => {
+                let by = crate::storage::tray_decider(&row.status, Ok(Some(row.decision_actor_json.clone())))
+                    .and_then(|d| d.ok()).unwrap_or_else(|| "an unknown actor".into());
+                anyhow::bail!("choice answered at {} by {by}", row.answered_at.as_deref().unwrap_or("an unrecorded time"));
+            }
+            "superseded" => anyhow::bail!("choice replaced by a newer one"),
+            _ => anyhow::bail!("choice is no longer pending in the expected session"),
+        }
         super::user_only::refuse_controller(&row)?;
         let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&row)?));
         anyhow::ensure!(

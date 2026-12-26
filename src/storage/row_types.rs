@@ -437,8 +437,9 @@ pub struct SessionTrayEntry {
     #[sqlx(default)]
     pub close_archive: bool,
     /// A delegated controller's answer (0109): the actor record the claim
-    /// wrote, as JSON; NULL when the user answered through the UI (or the row
-    /// is unanswered). Read by [`super::tray::tray_decider`]; kept off the
+    /// wrote, as JSON. NULL when the user answered through the UI. On
+    /// non-answers only, a tagged withdrawal or replacement can stand here.
+    /// Read by [`super::tray::tray_decider`]; kept off the
     /// serialized row so events and replies carry what they carried before.
     #[serde(default, skip_serializing)]
     #[sqlx(default)]

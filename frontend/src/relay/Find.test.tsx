@@ -380,6 +380,20 @@ describe("the list and the reader", () => {
     await waitFor(() => expect(where()).toBe("/relay?open=c-9"));
   });
 
+  it("labels the stored reason for a withdrawal without presenting it as a pick", async () => {
+    const place = { kind: "card" as const, status: "withdrawn", picked: null, decided_by: null, decided_by_unknown: null };
+    const row = 2 ** 41 + 9;
+    hits = [message(row, { session: session("s-c"), place })];
+    whole[row] = { source: hits[0]!.source, sections: [
+      { field: "question", body: { text: "zebra?", marks: [{ from: 0, to: 5 }] } },
+      { field: "pick", body: { text: "withdrawn by bot-hq", marks: [] } },
+    ] };
+    draw();
+    await search("zebra");
+    expect(await screen.findByRole("heading", { name: "Withdrawal" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Picked" })).toBeNull();
+  });
+
   it("shows a file of the Library, which stands in no session", async () => {
     const place = { kind: "library" as const, file: 4, path: "ui/keys.md", part: 1, parts: 2, heading: "Keys" };
     hits = [

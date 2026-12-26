@@ -124,6 +124,8 @@ describe("the ledger", () => {
     expect(withdrawn("withdrawn: blocking finding")).toBe(`Withdrawn: blocking finding${nobody}`);
     expect(withdrawn("withdrawn")).toBe(`Withdrawn${nobody}`);
     expect(withdrawn("the asker took it back")).toBe(`Withdrawn: the asker took it back${nobody}`);
+    expect(withdrawn("withdrawn at 2026-12-26T19:41:02.000Z by hands: withdraw_question"))
+      .toBe("Withdrawn at 2026-12-26T19:41:02.000Z by hands: withdraw_question — nobody answered it");
   });
 
   it("says what an allowed run did: refused, ran with its exit, or not known", () => {

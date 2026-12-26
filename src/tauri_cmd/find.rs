@@ -233,6 +233,7 @@ fn place(place: Place) -> FindPlace {
         Place::Message => FindPlace::Message,
         Place::Document { document, slug, part, parts, heading } => FindPlace::Document { document, slug, part, parts, heading },
         Place::Card { status, picked, actor } => {
+            let picked = picked.filter(|_| status == "answered");
             let (decided_by, decided_by_unknown) = match tray_decider(&status, Ok(Some(actor))) {
                 None => (None, None),
                 Some(Ok(by)) => (Some(by), None),

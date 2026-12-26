@@ -416,6 +416,42 @@ async fn decision_args(f: &Fixture, id: &str, picked: &str) -> serde_json::Value
 }
 
 #[tokio::test]
+async fn a_late_controller_answer_names_the_withdrawal_without_answering() {
+    let f = driver_fixture(false).await;
+    let s = &f.state.storage;
+    for (id, issuer, expected) in [
+        ("issuer", Some("hands"), " by hands: withdraw_question"),
+        ("discard", None, " by the window: Discard"),
+    ] {
+        s.insert_tray_entry("s1", id, "hands", crate::storage::QuestionKind::Choice, "Next?", Some(&["Yes".into()]), None, None).await.unwrap();
+        let args = decision_args(&f, id, "Yes").await;
+        assert!(f.state.bridge.withdraw_question(id, issuer).await);
+        let card = driver_rpc(&f.state, serde_json::json!({"action":"choice","choice_id":id})).await.unwrap();
+        let detail = &card["result"]["explained"]["decision"];
+        let reason = detail["withdrawn_reason"].as_str().unwrap();
+        assert!(reason.starts_with("withdrawn at ") && reason.ends_with(expected), "{reason}");
+        assert!(detail["picked"].is_null() && detail["decided_by"].is_null());
+        let refused = driver_rpc(&f.state, args).await.unwrap_err().to_string();
+        assert!(refused.contains(reason), "{refused}");
+        let row = s.get_tray_entry(id).await.unwrap().unwrap();
+        assert_eq!(row.status, "withdrawn");
+        assert!(row.answered_at.is_none());
+    }
+    let old = s.insert_tray_entry("s1", "old", "hands", crate::storage::QuestionKind::Approval,
+        "Run?", None, None, Some("first")).await.unwrap();
+    let args = decision_args(&f, "old", "Approve").await;
+    s.insert_tray_entry_replacing("s1", "new", "hands", crate::storage::QuestionKind::Approval,
+        "Run?", None, Some(old), Some("different"), None, true, None).await.unwrap();
+    let card = driver_rpc(&f.state, serde_json::json!({"action":"choice","choice_id":"old"})).await.unwrap();
+    let decision = &card["result"]["explained"]["decision"];
+    assert_eq!(decision["status"], "superseded");
+    assert!(decision["replacement"].as_str().unwrap().ends_with(" by hands: changed command"));
+    assert!(driver_rpc(&f.state, args).await.unwrap_err().to_string().contains("choice replaced by a newer one"));
+    assert_eq!(s.get_tray_entry("new").await.unwrap().unwrap().status, "pending");
+    f.end().await;
+}
+
+#[tokio::test]
 async fn driver_answers_through_http_without_impersonating_human_or_running_twice() {
     let f = driver_fixture(false).await;
     let s = &f.state.storage;
@@ -435,7 +471,8 @@ async fn driver_answers_through_http_without_impersonating_human_or_running_twic
     assert_eq!(human, 0);
     let recorded: String = sqlx::query_scalar("SELECT decision_actor_json FROM session_tray WHERE choice_id = 'question'").fetch_one(s.pool()).await.unwrap();
     assert_eq!(serde_json::from_str::<serde_json::Value>(&recorded).unwrap()["participant_id"], f.rows[0].id);
-    assert!(driver_rpc(&f.state, args).await.is_err());
+    let late = driver_rpc(&f.state, args).await.unwrap_err().to_string();
+    assert!(late.contains("choice answered at ") && late.contains(" by hands of s1 (delegated controller)"), "{late}");
 
     let ran = f._temp.path().join("once.txt");
     let command = format!("printf x >> '{}'", ran.display());
@@ -552,6 +589,8 @@ async fn driver_choice_read_attributes_only_answers_it_can_attribute() {
     assert!(d["decided_by"].is_null(), "a withdrawal is nobody's answer: {d}");
     assert!(d["picked"].is_null(), "the host's reason is not a pick: {d}");
     assert_eq!(d["withdrawn_reason"], crate::storage::FINDING_WITHDRAWAL_REASON, "{d}");
+    let late = driver_rpc(&f.state, decision_args(&f, "vetoed", "Approve").await).await.unwrap_err().to_string();
+    assert!(late.contains("withdrawn at ") && late.contains(" by bot-hq: the reviewer filed a blocking finding"), "{late}");
 
     // The human UI's answer: no actor written, read back as NULL.
     s.insert_tray_entry("s1", "human", "hands", crate::storage::QuestionKind::Choice, "Human?", Some(&["Yes".into()]), None, None).await.unwrap();

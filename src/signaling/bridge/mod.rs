@@ -3213,7 +3213,7 @@ impl SignalingBridge {
                                 choice_id = %cid,
                                 "reviewer recovered; withdrawing the parked override request"
                             );
-                            let _ = bridge.withdraw_question(&cid, None).await;
+                            bridge.withdraw_for_host(&cid, "the reviewer recovered").await;
                         }
                     });
                 }

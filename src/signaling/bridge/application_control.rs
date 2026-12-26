@@ -1049,7 +1049,13 @@ impl SignalingBridge {
                 .map_err(|e| e.to_string()),
             None => Err("storage is not connected".to_string()),
         };
-        let decision = decision_explained(&row.status, row.picked_option.as_deref(), row.answered_at.as_deref(), actor);
+        let mut decision = decision_explained(&row.status, row.picked_option.as_deref(), row.answered_at.as_deref(), actor);
+        if let Some(receipt) = row.withdrawal() {
+            decision["withdrawal"] = json!(receipt);
+        }
+        if let Some(receipt) = row.replacement() {
+            decision["replacement"] = json!(receipt);
+        }
         json!({"review": review, "body_files": body_files, "live_body": live_body, "decision": decision})
     }
 
@@ -1078,7 +1084,7 @@ fn decision_explained(status: &str, picked: Option<&str>, answered_at: Option<&s
             }
         }
         "withdrawn" => json!({"status": status, "picked": null, "decided_by": null, "withdrawn_reason": picked,
-            "note": "withdrawn by bot-hq or the asker, not answered: `withdrawn_reason` is the host's reason when one was recorded"}),
+            "note": "Nobody answered this card. The withdrawal names when, by whom and why where recorded."}),
         _ => json!({"status": status, "picked": null, "decided_by": null, "answered_at": answered_at, "note": note}),
     }
 }
