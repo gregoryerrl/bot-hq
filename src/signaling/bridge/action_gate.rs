@@ -2510,16 +2510,13 @@ enum ScriptHash {
     NoScript,
 }
 
-/// The sha256 of the regular file at `path`, of at most `most` bytes. A device
-/// can be read without end and a pipe waits for its writer: neither is read.
-fn script_hash(path: &std::path::Path, most: u64) -> ScriptHash {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let readable = |found: &std::fs::Metadata| found.is_file() && found.len() <= most;
-    match std::fs::metadata(path) {
-        Ok(found) if readable(&found) => {}
-        Ok(_) => return ScriptHash::NoScript,
-        Err(_) => return ScriptHash::Missing,
+/// The regular file at `path`, open for reading; `None` for anything else that
+/// can stand there.
+fn open_regular_file(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    // Before it is opened, which can already do something to a device; and what
+    // was opened, because the path may name something else by then.
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(None);
     }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -2529,8 +2526,21 @@ fn script_hash(path: &std::path::Path, most: u64) -> ScriptHash {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let Ok(file) = options.open(path) else { return ScriptHash::Missing };
-    if !file.metadata().is_ok_and(|found| readable(&found)) {
+    let file = options.open(path)?;
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// The sha256 of the regular file at `path`, of at most `most` bytes. A device
+/// can be read without end and a pipe waits for its writer: neither is read.
+fn script_hash(path: &std::path::Path, most: u64) -> ScriptHash {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let file = match open_regular_file(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return ScriptHash::NoScript,
+        Err(_) => return ScriptHash::Missing,
+    };
+    if !file.metadata().is_ok_and(|found| found.len() <= most) {
         return ScriptHash::NoScript;
     }
     let mut hasher = Sha256::new();
@@ -2758,16 +2768,7 @@ const SCANNED_BODY_MAX: u64 = 8 * 1024 * 1024;
 fn read_regular_file(path: &std::path::Path, most: u64) -> std::result::Result<Vec<u8>, String> {
     use std::io::Read;
     let said = |e: std::io::Error| e.to_string();
-    let regular = |is: std::fs::Metadata| if is.is_file() { Ok(()) } else { Err("it is not a regular file".to_string()) };
-    // Before it is opened, which can already do something to a device; and what
-    // was opened, because the path may name something else by then.
-    regular(std::fs::metadata(path).map_err(said)?)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(path).map_err(said)?;
-    regular(file.metadata().map_err(said)?)?;
+    let file = open_regular_file(path).map_err(said)?.ok_or("it is not a regular file")?;
     let mut bytes = Vec::new();
     file.take(most + 1).read_to_end(&mut bytes).map_err(said)?;
     if bytes.len() as u64 > most {
