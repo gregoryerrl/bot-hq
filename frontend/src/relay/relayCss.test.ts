@@ -135,6 +135,14 @@ describe("relay.css", () => {
     expect(all(".relay .rl-tmeta .rl-proj span")).toMatch(/min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap/);
   });
 
+  it("lets a session page's chat give way before an open card scrolls, and scrolls for no margin", () => {
+    // The chat shrinks first, to its least height; only then does what waits.
+    expect(all(".relay .rl-sesslog")).toMatch(/flex: 1 1000 120px; min-height: 88px/);
+    expect(all(".relay .rl-sessfoot > .rl-sesswaits")).toMatch(/flex: 0 1 auto/);
+    expect(all(".relay .rl-sesscards")).not.toMatch(/margin-bottom/);
+    expect(all(".relay .rl-sesscards:not(:last-child)")).toMatch(/margin-bottom/);
+  });
+
   it("cuts a document's name on a tile, not the count behind it", () => {
     expect(all(".relay .rl-tiledoc")).toMatch(/display: flex/);
     expect(all(".relay .rl-tiledoc span")).toMatch(/flex: none/);

@@ -866,7 +866,8 @@
 .relay .rl-sessline { margin: 0; font-size: 12px; color: var(--mute); }
 .relay .rl-sessbody { flex: 1; min-height: 0; display: flex; }
 .relay .rl-sesschat { flex: 3 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.relay .rl-sesslog { flex: 1 0 120px; min-height: 0; display: flex; flex-direction: column; }
+/* It gives way first, down to a few lines, before an open card has to scroll. */
+.relay .rl-sesslog { flex: 1 1000 120px; min-height: 88px; display: flex; flex-direction: column; }
 /* What stands under the chat never leaves the window: the open cards and the
    halt give way and scroll, the composer stays whole. */
 .relay .rl-sessfoot { flex: 0 1 auto; min-height: 0; padding: 0 12px 10px; display: flex; flex-direction: column; gap: 8px; }
@@ -879,7 +880,8 @@
 .relay .rl-sessfoot .turn-worker > [data-testid="running-tool"] { flex: 0 1 auto; }
 .relay .rl-sessfoot > .rl-sesswaits { flex: 0 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; }
 .relay .rl-sesswaits:empty { display: none; }
-.relay .rl-sesscards { margin-bottom: 8px; }
+/* Room above the halt only: under the last card it would be scrolled for. */
+.relay .rl-sesscards:not(:last-child) { margin-bottom: 8px; }
 .relay .rl-sessdocs { flex: 2 1 0; min-width: 0; min-height: 0; border-left: 1px solid var(--line); }
 .relay .rl-sesshead .rl-confirm { margin-top: 0; }
 .relay .rl-sesstray p { margin: 0 0 6px; }
