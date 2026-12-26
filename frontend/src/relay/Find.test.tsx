@@ -441,6 +441,32 @@ describe("the list and the reader", () => {
     await waitFor(() => expect(where()).toBe("/relay/classic/cl?project=alpha&file=notes%2Fthe-real-name.md"));
   });
 
+  it("goes nowhere when another hit was picked, or the dialog closed, before the source was found", async () => {
+    const part = { part: 0, parts: 1, heading: null };
+    hits = [message(2 ** 42 + 1, { session: null, place: { kind: "library", file: 4, path: "notes.md", ...part } }), message(1)];
+    const found = [{ id: 4, project_id: "alpha", file_path: "notes.md" }];
+    draw();
+    await search("zebra");
+    const late = async (meanwhile: () => void) => {
+      let answer!: (files: unknown) => void;
+      const answers = vi.mocked(invoke).getMockImplementation()!;
+      vi.mocked(invoke).mockImplementation((command, args) =>
+        command === "cl_index_search" ? new Promise((r) => (answer = r)) : answers(command, args),
+      );
+      fireEvent.click(listed()[0]!);
+      fireEvent.click(screen.getByRole("button", { name: "Open source →" }));
+      await waitFor(() => expect(answer).toBeTypeOf("function"));
+      meanwhile();
+      await act(async () => answer(found));
+      vi.mocked(invoke).mockImplementation(answers);
+    };
+    await late(() => fireEvent.click(listed()[1]!));
+    expect(where()).toBe("/relay");
+    expect(screen.getByRole("dialog", { name: "Find in record" })).toBeInTheDocument();
+    await late(() => fireEvent.click(screen.getByRole("button", { name: /^Close/ })));
+    expect(where()).toBe("/relay");
+  });
+
   it("says so when the source has changed, and when a match is not drawn", async () => {
     hits = [message(1), message(2)];
     whole[1] = null;

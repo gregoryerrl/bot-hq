@@ -108,6 +108,16 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
     list.current?.querySelector('[aria-current="true"]')?.scrollIntoView?.({ block: "nearest" });
   }, [picked, found?.question]);
 
+  // The hit whose source is being looked up. Once he picked another one, asked
+  // anew or closed the dialog, what is found takes him nowhere.
+  const opening = useRef<FindHit | null>(null);
+  useEffect(
+    () => () => {
+      opening.current = null;
+    },
+    [hit, asking],
+  );
+
   const move = (by: 1 | -1) => {
     const next = picked + by;
     if (next >= 0 && next < hits.length) setPicked(next);
@@ -117,8 +127,10 @@ function FindDialog({ find, onClose }: { find: ReturnType<typeof useFind>; onClo
     // The list still shows the question before while a newer one is asked.
     if (!hit || asking !== "answered") return;
     setOpenError(null);
+    opening.current = hit;
     try {
       const [path, state] = await placeOf(hit.source);
+      if (opening.current !== hit) return;
       onClose();
       navigate(path, { state });
     } catch (e) {
