@@ -631,16 +631,20 @@ impl Storage {
         Ok(res.rows_affected() == 1)
     }
 
-    /// [`Self::begin_queued_gate_revision`] for another text. It also loses to an
-    /// open blocking finding that names the gate, which holds the text of now.
-    pub async fn begin_queued_gate_new_text(&self, choice_id: &str, body_row_id: i64) -> Result<bool> {
+    /// [`Self::begin_queued_gate_revision`] for another text, with the hash
+    /// `body_sha` and, where the gate has none yet, that of the `live` one. It
+    /// also loses to an open blocking finding that names the gate. The finding is
+    /// held against the gate's hash, so both are one write: a finding is there
+    /// before the new hash, and the old text stays, or it finds the new one.
+    pub async fn begin_queued_gate_new_text(&self, choice_id: &str, body_row_id: Option<i64>, body_sha: &str, live: Option<&str>) -> Result<bool> {
         let res = sqlx::query(
-            "UPDATE session_tray SET body_row_id = NULL, reviewed_at = NULL, reviewed_by = NULL \
-             WHERE choice_id = ? AND body_row_id = ? AND status = 'queued' AND run_started_at IS NULL \
+            "UPDATE session_tray SET body_row_id = NULL, reviewed_at = NULL, reviewed_by = NULL, body_sha256 = ?, \
+               live_body_sha256 = COALESCE(live_body_sha256, ?) \
+             WHERE choice_id = ? AND body_row_id IS ? AND status = 'queued' AND run_started_at IS NULL \
                AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.session_id = session_tray.session_id \
                    AND f.gate_id = session_tray.choice_id AND f.status = 'open' AND f.severity = 'blocking')",
-        ).bind(choice_id).bind(body_row_id).execute(&self.pool).await
-            .context("revoking queued gate review before another text")?;
+        ).bind(body_sha).bind(live).bind(choice_id).bind(body_row_id).execute(&self.pool).await
+            .context("giving a queued gate another text")?;
         Ok(res.rows_affected() == 1)
     }
 
@@ -1641,11 +1645,22 @@ mod tests {
         for (uid, severity, gate) in [("f1", FindingSeverity::Blocking, None), ("f2", FindingSeverity::Advisory, Some("auto")), ("f3", FindingSeverity::Blocking, Some("auto"))] {
             s.insert_finding_for_gate("s-auto", uid, "eyes", severity, uid, None, gate).await.unwrap();
         }
-        assert!(!s.begin_queued_gate_new_text("auto", body).await.unwrap());
-        assert_eq!(s.get_tray_entry("auto").await.unwrap().unwrap().body_row_id, Some(body), "it keeps its text");
+        let begin = |row, sha, live| s.begin_queued_gate_new_text("auto", row, sha, live);
+        let held = || async {
+            let gate = s.get_tray_entry("auto").await.unwrap().unwrap();
+            (gate.body_row_id, gate.body_sha256, gate.live_body_sha256)
+        };
+        let before = held().await;
+        assert_eq!(before.0, Some(body));
+        assert!(!begin(Some(body), "new", Some("live")).await.unwrap());
+        assert_eq!(held().await, before, "it keeps its text");
         s.disposition_finding("s-auto", "f3", FindingStatus::Fixed, Some("answered"), "hands").await.unwrap();
-        assert!(s.begin_queued_gate_new_text("auto", body).await.unwrap(), "the other two hold nothing here");
-        assert!(!s.begin_queued_gate_new_text("auto", body).await.unwrap(), "one revision wins");
+        assert!(begin(Some(body), "new", Some("live")).await.unwrap(), "the other two hold nothing here");
+        assert!(!begin(Some(body), "newer", None).await.unwrap(), "one revision wins");
+        assert_eq!(held().await, (None, Some("new".into()), Some("live".into())));
+        // Its notice was never written: the next text is taken without one.
+        assert!(begin(None, "newer", Some("another")).await.unwrap());
+        assert_eq!(held().await, (None, Some("newer".into()), Some("live".into())), "the first live text stays");
     }
 
     #[tokio::test]

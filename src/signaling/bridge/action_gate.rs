@@ -3491,23 +3491,16 @@ impl SignalingBridge {
             .await;
             return Ok(());
         }
-        if let Some(old_body) = row.body_row_id {
-            if !storage.begin_queued_gate_new_text(gate_id, old_body).await.unwrap_or(false) {
-                return refuse_a_named_gate(storage, session_id, command, gate_id).await;
-            }
-        }
         // Before the notice: a revision whose live text is not on record is not
         // shown, because its approval would check nothing.
-        let first_live = live_edit.as_ref().and_then(|edit| edit.live_sha.as_deref()).filter(|_| row.live_body_sha256.is_none());
-        if let Some(sha) = first_live {
-            if let Err(e) = storage.set_tray_live_body_sha(gate_id, sha).await {
-                tracing::warn!(%gate_id, error = %e, "could not record the live body's hash of a revision");
+        let live = live_edit.as_ref().and_then(|edit| edit.live_sha.as_deref());
+        match storage.begin_queued_gate_new_text(gate_id, row.body_row_id, &now_sha, live).await {
+            Ok(true) => {}
+            Ok(false) => return refuse_a_named_gate(storage, session_id, command, gate_id).await,
+            Err(e) => {
+                tracing::warn!(%gate_id, error = %e, "could not record the hashes of a revision");
                 return Ok(());
             }
-        }
-        if let Err(e) = storage.set_tray_body_sha(gate_id, &now_sha).await {
-            tracing::warn!(%gate_id, error = %e, "could not record the revised body's hash");
-            return Ok(());
         }
         let Some(posted) = crate::core::post_system_notice(
             storage,
@@ -10444,6 +10437,28 @@ mod tests {
             let withdrawn = issue().await.err().map(|e| e.to_string()).expect("the withdrawn text stays refused");
             assert!(withdrawn.contains("vetoed this exact") && withdrawn.contains(&finding[..8]), "{withdrawn}");
         }
+    }
+
+    /// What a finding is held against is the text its gate had when it was filed:
+    /// one that comes in at the moment a revision begins finds the new one there
+    /// already, never the old one that is then written over.
+    #[tokio::test]
+    async fn a_finding_never_loses_the_text_it_was_filed_against_to_a_revision() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let cmd = format!("gh issue comment 5 --body-file {path}");
+        let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+        // Its summary is the hash the gate has at that moment.
+        sqlx::query(
+            "CREATE TRIGGER a_finding_then AFTER UPDATE OF body_row_id ON session_tray WHEN NEW.body_row_id IS NULL BEGIN \
+             INSERT INTO findings (session_id, finding_uid, agent, severity, summary, status, created_at, updated_at, gate_id) \
+             VALUES (NEW.session_id, 'f1', 'eyes', 'blocking', NEW.body_sha256, 'open', '', '', NEW.choice_id); END",
+        ).execute(storage.pool()).await.unwrap();
+        std::fs::write(&path, "The corrected claim.").unwrap();
+        queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+        let filed_against: String = sqlx::query_scalar("SELECT summary FROM findings WHERE finding_uid = 'f1'").fetch_one(storage.pool()).await.unwrap();
+        assert_eq!(storage.get_tray_entry(&gate).await.unwrap().unwrap().body_sha256, Some(filed_against));
     }
 
     /// Two texts of one command were withdrawn: each stays refused, not only the
