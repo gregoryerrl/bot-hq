@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -41,9 +41,11 @@ let closedCount: number;
 let focusOfAlpha: string;
 let journalCalls: Record<string, unknown>[];
 let drivers: unknown[];
+let directed: unknown[];
 
 beforeEach(() => {
   drivers = [];
+  directed = [];
   closedCount = 2;
   focusOfAlpha = FOCUS;
   journalCalls = [];
@@ -70,6 +72,8 @@ beforeEach(() => {
         return { project: a["sessionId"] === "s-c0" ? "alpha" : a["sessionId"] === "s-drv" ? "gamma" : null, provenance: "explicit" };
       case "list_controller_sessions":
         return drivers;
+      case "list_session_drivers":
+        return directed;
       case "native_projects":
         return [{ project: "alpha" }];
       case "native_tasks":
@@ -235,6 +239,15 @@ describe("Records", () => {
     drivers = [{ session_id: "s-drv", slugs: ["driver"], last: [] }];
     renderRecords();
     expect(await order()).toBe("gamma, alpha");
+  });
+
+  it("counts the project of a session that a Driver directs as one with an open Driver", async () => {
+    // The Driver's own project is another.
+    directed = [{ session_id: "s-drv", driver: "s-other", said: null, said_at: null }];
+    renderRecords();
+    const alpha = await main().findByRole("region", { name: "Project alpha" });
+    const gamma = await main().findByRole("alert", {}, { timeout: 4000 });
+    await waitFor(() => expect(gamma.compareDocumentPosition(alpha) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy());
   });
 
   it("lists the dated entries under the scopes they can replace, the last of the file first", async () => {

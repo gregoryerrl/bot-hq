@@ -182,7 +182,7 @@ export function useStationDocs(): StationDocsRead {
  *  planner's changes, and both on the halts' clock: for a grant taken away, and
  *  for a call written down after the change it made. */
 function useDirection() {
-  const read = useTauriQuery<SessionDriverView[]>("list_session_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
+  const read = useSessionDirection();
   const taskRead = useTaskDirection();
   const driverOf: DriverOf = Object.fromEntries([
     ...(read.data ?? []).map((d) => [d.session_id, d.driver]),
@@ -191,6 +191,12 @@ function useDirection() {
   const said = (read.data ?? []).filter((d) => d.said && d.said_at);
   return { driverOf, said, read, taskRead };
 }
+
+const useSessionDirection = () =>
+  useTauriQuery<SessionDriverView[]>("list_session_drivers", {}, { refetchInterval: HALT_REFRESH_MS });
+
+/** The open sessions that an open Driver directs, by their ids. */
+export const useDirectedSessions = (): string[] => (useSessionDirection().data ?? []).map((d) => d.session_id);
 
 const useTaskDirection = () =>
   useTauriQuery<TaskDriverView[]>("list_task_drivers", {}, { refetchInterval: HALT_REFRESH_MS });

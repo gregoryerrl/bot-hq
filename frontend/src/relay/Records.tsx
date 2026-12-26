@@ -12,7 +12,7 @@ import { JournalView, useJournal } from "./Journal";
 import { taskGroups } from "./model";
 import { NEWEST_CHARS, RelayMarkdown } from "./RelayMarkdown";
 import { HOSTED_BASE, relaySessionPath, relayTaskPath } from "./shellSetting";
-import { projectWords, readState, useControllers, useNativeBoards, useSessionProjects } from "./useRelayData";
+import { projectWords, readState, useControllers, useDirectedSessions, useNativeBoards, useSessionProjects } from "./useRelayData";
 import { When } from "./When";
 
 /** Closed sessions drawn at a time (the read itself is whole). */
@@ -157,7 +157,9 @@ export function Records({ onFind }: { onFind?: (event: Event) => void }) {
 
 function Projects() {
   const projects = useTauriQuery<ProjectView[]>("list_projects", {});
-  const ids = useControllers().controllers.map((c) => c.session_id);
+  const drivers = useControllers().controllers.map((c) => c.session_id);
+  // A Driver works in the projects of the sessions it directs too.
+  const ids = [...new Set([...drivers, ...useDirectedSessions()])];
   const { projectOf } = useSessionProjects(ids);
   const driven = new Set(ids.map((id) => projectOf[id]));
   // The library's own root is listed beside the projects; it is none, and has no scopes.
