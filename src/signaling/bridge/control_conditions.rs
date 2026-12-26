@@ -417,8 +417,12 @@ fn too_little_free(path: &str, below_gib: u64, free: u64) -> Option<String> {
 }
 
 fn cut(text: &str) -> String {
+    cut_to(text, DETAIL_BYTES)
+}
+
+fn cut_to(text: &str, bytes: usize) -> String {
     let redacted = crate::policy::secret_scan::redact(text);
-    let end = crate::text::floor_char_boundary(&redacted, DETAIL_BYTES.min(redacted.len()));
+    let end = crate::text::floor_char_boundary(&redacted, bytes.min(redacted.len()));
     redacted[..end].to_string()
 }
 
@@ -699,8 +703,11 @@ impl SignalingBridge {
                     Some(last) => format!("the deadline {} passed without the condition; at the check of {}: {}", stamp(deadline), last.at, last.saw),
                     None => format!("the deadline {} passed without the condition (last look {})", stamp(deadline), stamp(now)),
                 };
+                // Long words of the last look must not push this out of the event.
                 if let Some(blind) = &base.blind {
-                    detail.push_str(&format!("; nothing could be read since {}, so whether it came is not known; the last error: {}", blind.since, blind.error));
+                    let error = cut_to(&blind.error, DETAIL_BYTES / 2);
+                    let notice = format!("; nothing could be read since {}, so whether it came is not known; the last error: {error}", blind.since);
+                    detail = cut_to(&detail, DETAIL_BYTES.saturating_sub(notice.len())) + &notice;
                 }
                 self.end_condition(storage, &watch, &actor, &base, "expired", &detail).await
             }
@@ -1730,6 +1737,30 @@ pub(crate) mod tests {
         assert_eq!(ended.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(), ["condition_expired"]);
         let detail = ended[0].detail.as_deref().unwrap();
         assert!(detail.ends_with(&format!("; nothing could be read since {since}, so whether it came is not known; the last error: gh run view failed: HTTP 503: down")), "{detail}");
+    }
+
+    /// However long the last look's words and the error are, the event of a
+    /// watch that expired blind says that nothing is known.
+    #[tokio::test]
+    async fn an_expiry_keeps_room_to_say_that_it_was_blind() {
+        for (saw, error) in [("word ".repeat(400), "down".to_string()), ("not yet".to_string(), "down ".repeat(400)), ("word ".repeat(400), "down ".repeat(400))] {
+            let r = rig().await;
+            r.probe.revs.lock().unwrap().insert("main".into(), "aaa".into());
+            register(&r, "ref", json!({"kind": "git_ref", "repo_path": r.repo, "ref": "main"}), &ahead(&r, 300), None, true).await.unwrap();
+            let stored = watch(&r, "ref").await.unwrap();
+            let mut base: Baseline = serde_json::from_value(stored.condition_base.unwrap()).unwrap();
+            base.last = Some(LastLook { at: stamp(r.bridge.condition_now()), saw: cut(&saw) });
+            r.storage.reschedule_condition_watch(stored.id, &stored.next_check_at.unwrap(), 0, Some(&serde_json::to_string(&base).unwrap())).await.unwrap();
+            *r.probe.away.lock().unwrap() = Some(format!("gh run view failed: HTTP 503: {error}"));
+            r.bridge.run_condition_pass().await;
+            let since = blind(&r, "ref").await.unwrap().since;
+            shift(&r, 301);
+            r.bridge.run_condition_pass().await;
+            let ended = endings(&r).await;
+            let detail = ended[0].detail.as_deref().unwrap();
+            assert!(detail.len() <= DETAIL_BYTES, "{} bytes", detail.len());
+            assert!(detail.starts_with("the deadline ") && detail.contains(&format!("; nothing could be read since {since}, so whether it came is not known; the last error: gh run view failed: HTTP 503: down")), "{detail}");
+        }
     }
 
     /// Three errors in a row that cannot heal still end a watch, and one that
