@@ -319,10 +319,18 @@ const OPEN: char = '\u{2}';
 const CLOSE: char = '\u{3}';
 
 impl RecordIndex {
-    /// Ask. A question asked while another one runs stops it.
-    pub async fn ask(&self, question: &Question, older: Older) -> Result<Asked, Trouble> {
-        let mine = self.newest.fetch_add(1, Ordering::Relaxed) + 1;
+    /// The number of a question that is asked now, before anything is read for
+    /// it: the order of the numbers is the order of the questions.
+    pub fn number(&self) -> u64 {
+        self.newest.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Ask under the number the question took. A newer one stops it.
+    pub async fn ask(&self, mine: u64, question: &Question, older: Older) -> Result<Asked, Trouble> {
         let readers = self.readers.read().await;
+        if self.newest.load(Ordering::Relaxed) != mine {
+            return Ok(Asked::Replaced);
+        }
         let Some(readers) = readers.as_ref() else { return Ok(Asked::NotYet) };
         let mut search = readers.search.lock().await;
         if self.newest.load(Ordering::Relaxed) != mine {

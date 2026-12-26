@@ -134,7 +134,7 @@ fn question(typed: &str) -> Question {
 }
 
 async fn ask(index: &RecordIndex, question: &Question) -> Vec<i64> {
-    match index.ask(question, Older::default()).await.unwrap() {
+    match index.ask(index.number(),question, Older::default()).await.unwrap() {
         Asked::Found(found) => found.rows,
         other => panic!("{other:?}"),
     }
@@ -684,14 +684,14 @@ async fn the_task_makes_a_damaged_file_again_and_follows() {
     f.row("s1", "participant", "text", "zebra").await;
     let index = f.index();
     assert_eq!(index.state(), State::Starting);
-    assert_eq!(index.ask(&question("zebra"), Older::default()).await.unwrap(), Asked::NotYet);
+    assert_eq!(index.ask(index.number(),&question("zebra"), Older::default()).await.unwrap(), Asked::NotYet);
     std::fs::write(index.file(), "no database, and long enough to be looked at as one ".repeat(40)).unwrap();
     let task = tokio::spawn(Arc::clone(&index).run());
     let found = |typed: &'static str| {
         let index = Arc::clone(&index);
         async move {
             for _ in 0..400 {
-                if let Asked::Found(found) = index.ask(&question(typed), Older::default()).await.unwrap() {
+                if let Asked::Found(found) = index.ask(index.number(),&question(typed), Older::default()).await.unwrap() {
                     if !found.rows.is_empty() {
                         return true;
                     }
@@ -732,14 +732,14 @@ async fn nothing_is_written_while_the_disk_is_short() {
         }
         panic!("{what}: {:?}", index.state());
     };
-    let rows = async |typed: &str| match index.ask(&question(typed), Older::default()).await.unwrap() {
+    let rows = async |typed: &str| match index.ask(index.number(),&question(typed), Older::default()).await.unwrap() {
         Asked::Found(found) => found.rows.len(),
         other => panic!("{other:?}"),
     };
 
     until("not begun", &|s| s == State::LowDisk { free: LEAST_FREE - 1, needed: LEAST_FREE }).await;
     assert!(!index.file().exists());
-    assert_eq!(index.ask(&question("zebra"), Older::default()).await.unwrap(), Asked::NotYet);
+    assert_eq!(index.ask(index.number(),&question("zebra"), Older::default()).await.unwrap(), Asked::NotYet);
 
     // Enough for a batch, and not for writing the whole of it once more.
     free.store(LEAST_FREE, Ordering::Relaxed);
@@ -840,7 +840,7 @@ async fn the_filters_and_both_orders() {
     q.order = Order::Newest;
     let (mut seen, mut older) = (Vec::new(), Some(Older::default()));
     while let Some(from) = older {
-        let Asked::Found(found) = index.ask(&q, from).await.unwrap() else { panic!() };
+        let Asked::Found(found) = index.ask(index.number(),&q, from).await.unwrap() else { panic!() };
         assert!(found.rows.len() <= PAGE);
         seen.extend(found.rows);
         older = found.older;
@@ -929,7 +929,7 @@ async fn a_newer_question_stops_the_one_that_runs() {
     let alone = began.elapsed();
     let first = tokio::spawn({
         let (index, slow) = (Arc::clone(&index), slow.clone());
-        async move { index.ask(&slow, Older::default()).await.unwrap() }
+        async move { index.ask(index.number(),&slow, Older::default()).await.unwrap() }
     });
     tokio::time::sleep(alone / 10).await;
     let rows = ask(&index, &question("zebra")).await;

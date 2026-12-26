@@ -291,6 +291,9 @@ fn source(row: i64, session: String, at: i64, by: Who, stands: Place, facts: &Ha
 
 async fn asked(storage: &Storage, index: &RecordIndex, question: FindQuestion, older: Option<FindOlder>) -> Result<FindAnswer, AppError> {
     let Some(words) = Words::parse(&question.typed) else { return Ok(FindAnswer::Nothing) };
+    // Taken before the first wait: a newer question has a higher one, however
+    // long this one reads which sessions it is about.
+    let number = index.number();
     let among = if question.project.is_some() || question.open.is_some() {
         let mut facts = session_facts(storage, None).await?;
         facts.retain(|id, s| {
@@ -329,7 +332,7 @@ async fn asked(storage: &Storage, index: &RecordIndex, question: FindQuestion, o
         },
     };
     let older = older.map_or(Older::default(), |o| Older { message: o.message, other: (o.other_at, o.other) });
-    Ok(match index.ask(&question, older).await? {
+    Ok(match index.ask(number, &question, older).await? {
         Asked::NotYet => FindAnswer::NotYet,
         Asked::Replaced => FindAnswer::Replaced,
         Asked::Found(found) => FindAnswer::Found {
@@ -562,6 +565,45 @@ mod tests {
         let then = around(&storage, &index, "s2".into(), RecordSpot::Moment { at: message.at }).await.unwrap();
         assert_eq!(then.lines[0].id, message.row);
         assert!(around(&storage, &index, "s2".into(), RecordSpot::Moment { at: i64::MAX }).await.is_err());
+    }
+
+    /// The index over what `storage` holds, once it is complete.
+    async fn complete(path: &Path) -> (Arc<RecordIndex>, tokio::task::JoinHandle<()>) {
+        let index = RecordIndex::new(path, crate::policy::secret_scan::redact, |_| None);
+        let task = tokio::spawn(Arc::clone(&index).run());
+        for _ in 0..400 {
+            if index.state() == State::Complete {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(index.state(), State::Complete);
+        (index, task)
+    }
+
+    /// Questions stand in the order they were asked: one that first reads which
+    /// sessions it is about does not take the place of a later one.
+    #[tokio::test]
+    async fn an_older_question_never_replaces_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot-hq.db");
+        let storage = Storage::open(&path).await.unwrap();
+        storage.create_session("s1", "one", None).await.unwrap();
+        storage.post_to_channel("s1", "participant", Some("hands"), "text", "a zebra", None).await.unwrap();
+        let (index, task) = complete(&path).await;
+        let mut older = Box::pin(asked(&storage, &index, FindQuestion { open: Some(true), ..typed("zebra") }, None));
+        assert!(futures::poll!(&mut older).is_pending());
+        assert_eq!(rows(&storage, &index, typed("zebra")).await.len(), 1);
+        assert!(matches!(older.await.unwrap(), FindAnswer::Replaced));
+        // Asked alone it is answered.
+        assert_eq!(rows(&storage, &index, FindQuestion { open: Some(true), ..typed("zebra") }).await.len(), 1);
+        task.abort();
+        // And so before the index is open.
+        let index = RecordIndex::new(&path, crate::policy::secret_scan::redact, |_| None);
+        let mut older = Box::pin(asked(&storage, &index, FindQuestion { open: Some(true), ..typed("zebra") }, None));
+        assert!(futures::poll!(&mut older).is_pending());
+        assert!(matches!(asked(&storage, &index, typed("zebra"), None).await.unwrap(), FindAnswer::NotYet));
+        assert!(matches!(older.await.unwrap(), FindAnswer::Replaced));
     }
 
     /// Neither an agent nor a plugin reaches the search: the commands are named
