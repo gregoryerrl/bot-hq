@@ -8,7 +8,7 @@ import { draftKeyFor } from "../components/ChatInput";
 import { isApproval, isTrayItem, type TrayRow } from "../components/HaltBanner";
 import { useTrayStaging, stagedFor } from "../stores/trayStaging";
 import type { StagedResponseView } from "../lib/bindings";
-import { inTurn, picksDiffer, stagedKey } from "../lib/staging";
+import { inTurn, picksDiffer, picksOver, stagedKey } from "../lib/staging";
 
 /** A staged answer as the backend records it (rc3 D34). */
 interface StagedPick {
@@ -87,13 +87,12 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
   const clearStaged = useTrayStaging((s) => s.clear);
   const handOver = useTrayStaging((s) => s.handOver);
   const currentPicks = useCallback(
-    (): StagedPick[] =>
+    (from: Record<string, string> = stagedMap): StagedPick[] =>
       trayRows
         .filter(
-          (r) =>
-            r.status === "pending" && isTrayItem(r) && stagedMap[r.choice_id],
+          (r) => r.status === "pending" && isTrayItem(r) && from[r.choice_id],
         )
-        .map((r) => ({ choice_id: r.choice_id, picked: stagedMap[r.choice_id]! })),
+        .map((r) => ({ choice_id: r.choice_id, picked: from[r.choice_id]! })),
     [trayRows, stagedMap],
   );
   const stagedCount = useMemo(() => currentPicks().length, [currentPicks]);
@@ -176,11 +175,14 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
   // is not staged anew, and the pick stays.
   const stagedBeforeRef = useRef<Record<string, string>>({});
   const joiningRef = useRef(new Set<string>());
+  // The picks undone here that the staged response can still hold.
+  const undoneRef = useRef(new Set<string>());
   // What stands when a session's page opens was not picked just now. The page
   // can go from one session to another and stay.
   useEffect(() => {
     stagedBeforeRef.current = stagedMap;
     joiningRef.current.clear();
+    undoneRef.current.clear();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
   useEffect(() => {
@@ -189,36 +191,31 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
     const justDelivered = deliveredAtRef.current !== deliveredTick;
     deliveredAtRef.current = deliveredTick;
     const joining = joiningRef.current;
+    const undone = undoneRef.current;
+    for (const id of Object.keys(before)) undone.add(id);
+    if (justDelivered) undone.clear();
+    for (const id of Object.keys(stagedMap)) undone.delete(id);
     if (justDelivered || !stagedResp) joining.clear();
     if (justDelivered) return;
     if (!stagedResp) return;
-    const held = useTrayStaging.getState().held[sessionId] ?? [];
-    const current = currentPicks().filter((p) => {
-      if (!held.includes(p.choice_id)) return true;
-      if (before[p.choice_id] !== p.picked) joining.add(p.choice_id);
-      return joining.has(p.choice_id);
-    });
-    const own = (p: StagedPick) => trayRows.some((r) => r.choice_id === p.choice_id && r.user_only_reason);
-    if (joining.size > 0 || current.some(own) || stagedResp.picks.some(own)) {
-      void inTurn(sessionId, async () => {
-        const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
-        if (!now) return;
-        if (picksDiffer(current, now.picks)) {
-          await invoke("stage_user_response", { sessionId, text: now.text, picks: current, read: { held: now } });
-        }
-        handOver(sessionId, current.map((p) => p.choice_id));
-      })
-        .catch(() => {})
-        .then(() => refetchStaged());
-      return;
-    }
-    if (picksDiffer(current, stagedResp.picks)) {
-      void invoke("stage_user_response", {
-        sessionId,
-        text: stagedResp.text,
-        picks: current,
-      }).then(() => refetchStaged());
-    }
+    for (const p of currentPicks()) if (before[p.choice_id] !== p.picked) joining.add(p.choice_id);
+    // The picks are read when it is this change's turn: another page of the
+    // session can have staged an answer or taken one back since.
+    void inTurn(sessionId, async () => {
+      const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+      if (!now) return;
+      const { staged, held } = useTrayStaging.getState();
+      const mine = stagedFor(staged, sessionId);
+      const joins = currentPicks(mine).filter((p) => !held[sessionId]?.includes(p.choice_id) || joining.has(p.choice_id));
+      const settled = (id: string) => trayRows.some((r) => r.choice_id === id && r.status !== "pending");
+      const picks = picksOver(now.picks, joins, (id) => settled(id) || (undone.has(id) && !(id in mine)));
+      if (picksDiffer(picks, now.picks)) {
+        await invoke("stage_user_response", { sessionId, text: now.text, picks, read: { held: now } });
+      }
+      handOver(sessionId, joins.map((p) => p.choice_id));
+    })
+      .catch(() => {})
+      .then(() => refetchStaged());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stagedPicksKey, deliveredTick]);
 
@@ -248,15 +245,27 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
       const picks = currentPicks();
       handOver(sessionId, picks.map((p) => p.choice_id));
       try {
-        await invoke("stage_user_response", { sessionId, text, picks });
+        await inTurn(sessionId, async () => {
+          const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+          // Staged from another page of the session since this one read it.
+          if (text && now?.text.trim()) throw new Error("a message is staged already");
+          await invoke("stage_user_response", {
+            sessionId,
+            text: text || (now?.text ?? ""),
+            picks: picksOver(now?.picks ?? [], picks),
+            read: { held: now },
+          });
+        });
       } catch (e) {
         handOver(sessionId, onlyYouIds, false);
+        await refetchStaged();
         throw e;
       }
       await refetchStaged();
     },
     onUnstage: async () => {
-      await invoke("unstage_user_response", { sessionId });
+      // After a change that is on its way, which would come back after it.
+      await inTurn(sessionId, () => invoke("unstage_user_response", { sessionId }));
       handOver(sessionId, onlyYouIds, false);
       joiningRef.current.clear();
       await refetchStaged();

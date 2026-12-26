@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useSessionComposer } from "./useSessionComposer";
+import type { StagedRead, StagedResponseView } from "../lib/bindings";
+import { useStaged } from "../relay/useStaged";
 import { useTrayStaging } from "../stores/trayStaging";
 import type { TrayRow } from "../components/HaltBanner";
 
@@ -41,7 +43,7 @@ beforeEach(() => {
   });
   mockListen.mockReset();
   mockListen.mockImplementation(async () => () => {});
-  useTrayStaging.setState({ staged: {} });
+  useTrayStaging.setState({ staged: {}, held: {} });
 });
 
 describe("useSessionComposer", () => {
@@ -98,10 +100,113 @@ describe("useSessionComposer", () => {
       sessionId: "s-one",
       text: "later",
       picks: [],
+      // Written only while nothing else is staged.
+      read: { held: null },
     });
     await act(async () => {
       await result.current.inputProps.onUnstage();
     });
     expect(mockInvoke).toHaveBeenCalledWith("unstage_user_response", { sessionId: "s-one" });
+  });
+
+  // The radio beside a session's page stages in the same slot (`useStaged`).
+  describe("beside a card of the same session in the radio", () => {
+    let slot: StagedResponseView | null;
+    const pick = (choice_id: string, picked = "Yes") => ({ choice_id, picked });
+    const settled = () => act(() => new Promise((r) => setTimeout(r, 60)));
+    const both = async () => {
+      mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+        const { text, picks, read } = args as StagedResponseView & { read?: StagedRead };
+        if (cmd === "session_doc_search" || cmd === "cl_index_search") return [];
+        const change = cmd === "stage_user_response" || cmd === "unstage_user_response";
+        // Every call takes a while, and the backend compares as it writes.
+        await new Promise((r) => setTimeout(r, 3));
+        if (cmd === "get_staged_response") return slot;
+        if (!change) return null;
+        if (read && JSON.stringify(read.held) !== JSON.stringify(slot)) throw new Error("what is staged has changed");
+        slot = cmd === "unstage_user_response" ? null : { text, picks };
+        return null;
+      });
+      const { result } = renderHook(
+        () => ({ page: useSessionComposer("s-one", [row("c-1", "question"), row("c-2", "question")]), radio: useStaged("s-one") }),
+        { wrapper },
+      );
+      await waitFor(() => expect(result.current.radio.known).toBe(true));
+      return result;
+    };
+    const tray = (choice: string, held = false) => useTrayStaging.getState().stage("s-one", choice, "No", held);
+
+    it.each([false, true])("keeps the answer that is on its way there when one is picked here (only you: %s)", async (held) => {
+      slot = { text: "later", picks: [] };
+      const at = await both();
+      // After each write: a delivery can come at any of them.
+      const seen: unknown[] = [];
+      const answer = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (cmd, args) => {
+        const out = await answer(cmd, args);
+        if (cmd === "stage_user_response") seen.push(slot!.picks.map((p) => p.choice_id));
+        return out;
+      });
+      await act(async () => {
+        const there = at.current.radio.stage("", [pick("c-2")]);
+        tray("c-1", held);
+        await there;
+      });
+      await settled();
+      expect(seen).toEqual([["c-2"], ["c-2", "c-1"]]);
+      expect(slot).toEqual({ text: "later", picks: [pick("c-2"), pick("c-1", "No")] });
+    });
+
+    it("does not put back the answer that is taken back there", async () => {
+      slot = { text: "later", picks: [] };
+      const at = await both();
+      await act(() => at.current.radio.stage("", [pick("c-2")]));
+      await settled();
+      await act(async () => {
+        const there = at.current.radio.takeBack("c-2");
+        tray("c-1");
+        await there;
+      });
+      await settled();
+      expect(mockInvoke.mock.calls.filter(([c]) => c === "stage_user_response").map(([, a]) => (a as StagedResponseView).picks)).toEqual([
+        [pick("c-2")],
+        [],
+        [pick("c-1", "No")],
+      ]);
+      expect(slot).toEqual({ text: "later", picks: [pick("c-1", "No")] });
+    });
+
+    it("takes a pick undone here out, and leaves the other", async () => {
+      slot = { text: "later", picks: [] };
+      const at = await both();
+      await act(() => at.current.radio.stage("", [pick("c-2")]));
+      act(() => tray("c-1"));
+      await settled();
+      act(() => useTrayStaging.getState().unstage("s-one", "c-1"));
+      await settled();
+      expect(slot).toEqual({ text: "later", picks: [pick("c-2")] });
+    });
+
+    it("stages a message with the answer that came there first, and replaces no message", async () => {
+      slot = null;
+      const at = await both();
+      await act(async () => {
+        await Promise.all([at.current.radio.stage("", [pick("c-2")]), at.current.page.inputProps.onStage("later")]);
+      });
+      expect(slot).toEqual({ text: "later", picks: [pick("c-2")] });
+      await expect(act(async () => at.current.page.inputProps.onStage("another"))).rejects.toThrow("a message is staged already");
+      expect(slot).toEqual({ text: "later", picks: [pick("c-2")] });
+    });
+
+    it("takes everything back after a change that is on its way", async () => {
+      slot = { text: "later", picks: [] };
+      const at = await both();
+      await act(async () => {
+        const there = at.current.radio.stage("", [pick("c-2")]);
+        await Promise.allSettled([there, at.current.page.inputProps.onUnstage()]);
+      });
+      await settled();
+      expect(slot).toBeNull();
+    });
   });
 });

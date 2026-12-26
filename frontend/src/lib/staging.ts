@@ -31,6 +31,20 @@ export function picksDiffer(
   );
 }
 
+/** What is staged with one page's picks laid over it: an answer that another
+ *  page of the session staged stays, `gone` leaves. */
+export function picksOver(
+  staged: readonly StagedPick[],
+  mine: readonly StagedPick[],
+  gone: (choiceId: string) => boolean = () => false,
+): StagedPick[] {
+  const kept = staged.filter((p) => !gone(p.choice_id));
+  return [
+    ...kept.map((p) => mine.find((m) => m.choice_id === p.choice_id) ?? p),
+    ...mine.filter((m) => !kept.some((p) => p.choice_id === m.choice_id)),
+  ];
+}
+
 const last = new Map<string, Promise<unknown>>();
 
 /** Runs `change` once the changes of this session's staged response that were

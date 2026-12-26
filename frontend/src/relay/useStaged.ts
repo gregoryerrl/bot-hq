@@ -44,15 +44,15 @@ export function useStaged(sessionId: string) {
   // The slot is shown as it stands first, and the picks that left it go once
   // every reader has seen that: the session page's composer puts back what it
   // still sees staged when the picks change, and would stage a delivered
-  // message anew.
+  // message anew. A change that waits its turn begins after both.
   const show = (slot: StagedResponseView | null, dropPicks: () => void) => {
     queryClient.setQueryData(key, slot);
-    setTimeout(dropPicks, 0);
+    return new Promise<void>((done) => setTimeout(() => done(dropPicks()), 0));
   };
   useTauriEvent<{ session_id: string }>(
     "session:stage_delivered",
     (payload) => {
-      if (payload.session_id === sessionId) show(null, () => useTrayStaging.getState().clear(sessionId));
+      if (payload.session_id === sessionId) void show(null, () => useTrayStaging.getState().clear(sessionId));
     },
     [sessionId, queryClient],
   );
@@ -94,7 +94,7 @@ export function useStaged(sessionId: string) {
         const empty = !left.text.trim() && left.picks.length === 0;
         if (empty) await change("unstage_user_response", {}, now);
         else await change("stage_user_response", { text: left.text, picks: left.picks }, now);
-        show(empty ? null : left, () => {
+        await show(empty ? null : left, () => {
           if (choiceId !== null) useTrayStaging.getState().unstage(sessionId, choiceId);
         });
         return words;

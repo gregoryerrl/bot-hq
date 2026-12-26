@@ -383,7 +383,7 @@ describe("the last step on a card for the user alone, in both interfaces", () =>
       expect(screen.getByText("+1 answer")).toBeInTheDocument();
       hand = true;
       go(label);
-      await waitFor(() => expect(calls(command)).toEqual([{ sessionId: "s-1", text: "and this", picks: [{ choice_id: "c-1", picked: "Yes" }] }]));
+      await waitFor(() => expect(calls(command)).toMatchObject([{ sessionId: "s-1", text: "and this", picks: [{ choice_id: "c-1", picked: "Yes" }] }]));
       expect(refusal()).toBeNull();
     });
 
