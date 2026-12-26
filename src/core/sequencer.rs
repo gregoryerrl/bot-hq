@@ -5489,7 +5489,7 @@ async fn deliver_backlog(
             let parts: Vec<String> = crate::agents::turn_cut::text(&cuts)
                 .into_iter()
                 .chain(digest.iter().map(|d| d.text.clone()))
-                .chain(unposted.map(crate::agents::handoff::unposted_text))
+                .chain(unposted.as_ref().map(|count| crate::agents::handoff::unposted_text(count.chars)))
                 .collect();
             (!parts.is_empty()).then(|| parts.join(crate::storage::WIRE_JOIN))
         };
@@ -5625,7 +5625,7 @@ async fn deliver_backlog(
                     if !cuts.is_empty() {
                         deps.storage.settle_turn_cuts(&deps.session_id, &to.slug, &cuts);
                     }
-                    if let Some(told) = unposted {
+                    if let Some(told) = &unposted {
                         deps.storage.settle_unposted(&deps.session_id, &to.slug, told);
                     }
                     if let (Some(digest), Some(bridge)) = (digest.clone(), deps.bridge.as_ref()) {
@@ -11214,6 +11214,43 @@ mod tests {
         seats[0].expect_raw(2).await;
         drop(tx);
         assert!(exited(task).await);
+    }
+
+    /// Between a page and its settlement the participant can call a tool, whose
+    /// hook takes the count the page has told, and write more that is not
+    /// posted. That is another count, and it stays whole, fewer characters or
+    /// more (R131-F2). A count that only grew has the told part taken off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_takes_off_only_the_count_it_told() {
+        use crate::agents::handoff::{claim_unposted, unposted_path, unposted_text};
+        let mut left = Vec::new();
+        for (claimed, more) in [(true, 150), (true, 300), (false, 150)] {
+            let (mut deps, storage, mut seats) = ring(&[("hands", "active"), ("eyes", "active")]).await;
+            let bridge = SignalingBridge::new();
+            bridge.set_storage(storage.clone()).await;
+            deps.bridge = Some(Arc::clone(&bridge));
+            let dir = tempdir().unwrap();
+            let handoffs = storage.clone().with_handoff_dir(dir.path().to_path_buf());
+            deps.storage = handoffs.clone();
+            handoffs.add_unposted("s1", "hands", 200);
+            let path = unposted_path(dir.path(), "s1", "hands").unwrap();
+            let count = path.clone();
+            bridge.at("handed over", move || {
+                if claimed {
+                    assert_eq!(claim_unposted(&count), Some(200), "the hook tells it");
+                }
+                handoffs.add_unposted("s1", "hands", more);
+            });
+            post(&storage, "user", None, "go").await;
+            let (tx, rx) = mpsc::channel(8);
+            let task = tokio::spawn(run_sequencer(deps, rx));
+            send(&tx, user_message()).await;
+            assert!(seats[0].expect_raw(1).await[0].starts_with(&unposted_text(200)));
+            drop(tx);
+            assert!(exited(task).await);
+            left.push((claimed, more, claim_unposted(&path)));
+        }
+        assert_eq!(left, [(true, 150, Some(150)), (true, 300, Some(300)), (false, 150, Some(150))]);
     }
 
     /// Feedback #244: what a participant wrote and nobody was shown is told in

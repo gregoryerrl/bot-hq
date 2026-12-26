@@ -437,9 +437,36 @@ pub fn unposted_path(handoff_dir: &Path, session_id: &str, participant: &str) ->
         .then(|| handoff_dir.join(session_id).join(format!("{participant}.unposted")))
 }
 
-fn read_unposted(path: &Path) -> Option<u64> {
+/// A count nobody has told yet. `id` stays while the count grows and is another
+/// one after a claim, so that what is taken off is taken off the count that was
+/// told. Empty for a file from before counts had one: a bare number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unposted {
+    pub chars: u64,
+    id: String,
+}
+
+impl Unposted {
+    fn new(chars: u64) -> Self {
+        Self { chars, id: uuid::Uuid::new_v4().to_string() }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let (chars, id) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
+        let chars = chars.parse().ok().filter(|n| *n > 0)?;
+        (id.is_empty() || uuid::Uuid::parse_str(id).is_ok()).then(|| Self { chars, id: id.to_string() })
+    }
+
+    fn write(&self, path: &Path) {
+        if let Err(e) = write_file(path, format!("{} {}", self.chars, self.id).trim_end()) {
+            tracing::warn!(?e, path = %path.display(), "writing an unposted count");
+        }
+    }
+}
+
+fn read_unposted(path: &Path) -> Option<Unposted> {
     match std::fs::read_to_string(path) {
-        Ok(text) => text.trim().parse().ok().filter(|n| *n > 0),
+        Ok(text) => Unposted::parse(&text),
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(?e, path = %path.display(), "reading an unposted count");
@@ -451,9 +478,13 @@ fn read_unposted(path: &Path) -> Option<u64> {
 
 /// The count as it stands, left in place; `None` for none, or for a file that
 /// cannot be read as one.
-pub fn peek_unposted(path: &Path) -> Option<u64> {
+pub fn peek_unposted(path: &Path) -> Option<Unposted> {
     read_unposted(path)
 }
+
+/// Held while a count is taken, changed and put back. The pump and the ring do
+/// that, both in this process; the hook only claims.
+static PUTTING_BACK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Take the count, so that of two claims at once only one gets it: the file is
 /// renamed away first, and the count is the claim's that then REMOVES its own
@@ -462,6 +493,10 @@ pub fn peek_unposted(path: &Path) -> Option<u64> {
 /// it again, away from the first. `None` for none; a file that holds no count
 /// is dropped.
 pub fn claim_unposted(path: &Path) -> Option<u64> {
+    take_unposted(path).map(|count| count.chars)
+}
+
+fn take_unposted(path: &Path) -> Option<Unposted> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mine = path.with_extension(format!("claimed-{}-{n}", std::process::id()));
@@ -487,20 +522,22 @@ pub fn claim_unposted(path: &Path) -> Option<u64> {
 /// first, so a reader that takes the count meanwhile is never followed by a
 /// file that counts the same characters again.
 pub fn add_unposted(path: &Path, chars: u64) {
-    let total = claim_unposted(path).unwrap_or(0).saturating_add(chars);
-    if total == 0 {
-        return;
-    }
-    if let Err(e) = write_file(path, &total.to_string()) {
-        tracing::warn!(?e, path = %path.display(), "writing an unposted count");
+    let _one = PUTTING_BACK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut count = take_unposted(path).unwrap_or_else(|| Unposted::new(0));
+    count.chars = count.chars.saturating_add(chars);
+    if count.chars > 0 {
+        count.write(path);
     }
 }
 
-/// `told` of the count reached the participant: the rest, if more came since,
-/// stays for the next reader.
-pub fn settle_unposted(path: &Path, told: u64) {
-    if let Some(rest) = claim_unposted(path).map(|n| n.saturating_sub(told)).filter(|n| *n > 0) {
-        add_unposted(path, rest);
+/// `told` reached the participant: if more came since, the rest stays for the
+/// next reader. A count that began after `told` was claimed stays whole.
+pub fn settle_unposted(path: &Path, told: &Unposted) {
+    let _one = PUTTING_BACK.lock().unwrap_or_else(|p| p.into_inner());
+    match take_unposted(path) {
+        Some(other) if other.id != told.id => other.write(path),
+        Some(count) if count.chars > told.chars => Unposted::new(count.chars - told.chars).write(path),
+        _ => {}
     }
 }
 
@@ -678,20 +715,38 @@ mod tests {
         assert_eq!(unposted_path(tmp.path(), "../s-1", "hands"), None);
         // Missing, directory and all.
         assert_eq!((peek_unposted(&path), claim_unposted(&path)), (None, None));
-        settle_unposted(&path, 5);
+        settle_unposted(&path, &Unposted::new(5));
         assert!(!path.exists());
         add_unposted(&path, 0);
         assert!(!path.exists(), "nothing to tell is no file");
         add_unposted(&path, 200);
         add_unposted(&path, 13);
-        assert_eq!(peek_unposted(&path), Some(213));
+        let told = peek_unposted(&path).unwrap();
+        assert_eq!(told.chars, 213);
         assert!(unposted_text(213).starts_with("[bot-hq] 213 characters you wrote arrived as thinking and were NOT posted"));
         // More came between the telling and the landing: the rest stays.
         add_unposted(&path, 7);
-        settle_unposted(&path, 213);
-        assert_eq!(peek_unposted(&path), Some(7));
-        settle_unposted(&path, 7);
+        settle_unposted(&path, &told);
+        let rest = peek_unposted(&path).unwrap();
+        assert_eq!(rest.chars, 7);
+        settle_unposted(&path, &told);
+        assert_eq!(peek_unposted(&path), Some(rest.clone()), "told once, taken off once");
+        settle_unposted(&path, &rest);
         assert!(!path.exists());
+        // One from before counts had an id is a count like the others.
+        for text in ["200", "200\n"] {
+            write_file(&path, text).unwrap();
+            let told = peek_unposted(&path).unwrap();
+            assert_eq!(told.chars, 200);
+            add_unposted(&path, 13);
+            settle_unposted(&path, &told);
+            assert_eq!(claim_unposted(&path), Some(13));
+            write_file(&path, text).unwrap();
+            assert_eq!(claim_unposted(&path), Some(200));
+            add_unposted(&path, 5);
+            settle_unposted(&path, &told);
+            assert_eq!(claim_unposted(&path), Some(5));
+        }
         // Claims at once: one gets it.
         for _ in 0..20 {
             add_unposted(&path, 99);
@@ -720,7 +775,7 @@ mod tests {
         let blocked = unposted_path(tmp.path(), "s-2", "hands").unwrap();
         std::fs::write(tmp.path().join("s-2"), "not a folder").unwrap();
         add_unposted(&blocked, 9);
-        settle_unposted(&blocked, 9);
+        settle_unposted(&blocked, &Unposted::new(9));
         assert_eq!((peek_unposted(&blocked), claim_unposted(&blocked)), (None, None));
     }
 

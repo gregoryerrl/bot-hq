@@ -407,12 +407,12 @@ impl Storage {
     }
 
     /// The count not told yet, left in place until a page that tells it lands.
-    pub fn unposted(&self, session_id: &str, participant: &str) -> Option<u64> {
+    pub fn unposted(&self, session_id: &str, participant: &str) -> Option<crate::agents::handoff::Unposted> {
         crate::agents::handoff::peek_unposted(&self.unposted_path(session_id, participant)?)
     }
 
-    /// That page landed: `told` characters are off the count.
-    pub fn settle_unposted(&self, session_id: &str, participant: &str, told: u64) {
+    /// That page landed: what it told is off the count it told of.
+    pub fn settle_unposted(&self, session_id: &str, participant: &str, told: &crate::agents::handoff::Unposted) {
         if let Some(path) = self.unposted_path(session_id, participant) {
             crate::agents::handoff::settle_unposted(&path, told);
         }

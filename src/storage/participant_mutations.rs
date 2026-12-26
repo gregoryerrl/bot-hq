@@ -535,7 +535,8 @@ mod tests {
         let s = s.with_handoff_dir(dir.path().to_path_buf());
         for peer in &peers { s.add_unposted("s1", &peer.slug, 40); }
         assert!(s.publish_participant_spawn("s1", "retry", peers[0].id, &metadata).await.unwrap());
-        assert_eq!((s.unposted("s1", &peers[0].slug), s.unposted("s1", &peers[1].slug)), (None, Some(40)));
+        let count = |slug: &str| s.unposted("s1", slug).map(|count| count.chars);
+        assert_eq!((count(&peers[0].slug), count(&peers[1].slug)), (None, Some(40)));
         assert_eq!(s.participant_change("s1", "retry").await.unwrap().unwrap().status, "applied");
         assert_eq!(s.participant_by_id(peers[1].id).await.unwrap().unwrap(), peers[1]);
         let prompt: String = sqlx::query_scalar("SELECT prompt FROM session_participants WHERE id = ?")

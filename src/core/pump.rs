@@ -5821,7 +5821,7 @@ mod tests {
             ev_tx.send(AgentEvent::Text("the closing line".into())).await.unwrap();
             drop(ev_tx);
             task.await.unwrap();
-            assert_eq!(storage.unposted("s1", "hands"), writable.then_some(213));
+            assert_eq!(storage.unposted("s1", "hands").map(|count| count.chars), writable.then_some(213));
             let rows = storage.messages_for_session("s1", None).await.unwrap();
             let said: Vec<&str> = rows.iter().filter(|m| m.kind == "text").map(|m| m.content.as_str()).collect();
             assert_eq!(said, ["the closing line"]);

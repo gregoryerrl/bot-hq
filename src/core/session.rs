@@ -5881,7 +5881,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(spawn_cfg.resume_session_id.is_some(), resumed);
-            assert_eq!(s.unposted("s1", "hands"), resumed.then_some(40));
+            assert_eq!(s.unposted("s1", "hands").map(|count| count.chars), resumed.then_some(40));
             // Why its turns were cut goes the same way.
             assert_eq!(s.turn_cuts("s1", "hands"), if resumed { vec![cut] } else { vec![] });
         }
