@@ -18,4 +18,13 @@ describe("newestPart", () => {
     // Past the block's end nothing is opened.
     expect(newestPart(body, 8).text).toBe("after");
   });
+
+  it("opens it again with its own fence, so that its end still closes it", () => {
+    expect(newestPart("~~~sh\nfirst\n\nsecond\n~~~\nafter", 20).text).toBe("~~~\nsecond\n~~~\nafter");
+    // A longer fence holds a shorter one, and one of tildes holds backticks.
+    expect(newestPart("````md\n```\nin it\n\nsecond\n````\nafter", 21).text).toBe("````\nsecond\n````\nafter");
+    expect(newestPart("~~~\n```\nin it\n~~~\n\nafter all", 10).text).toBe("after all");
+    // Backticks around words on one line open nothing.
+    expect(newestPart("```not a block```\n\nthe last words", 16).text).toBe("the last words");
+  });
 });
