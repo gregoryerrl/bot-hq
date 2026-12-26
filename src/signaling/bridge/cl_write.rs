@@ -152,6 +152,19 @@ fn lines_of(body: &str, offsets: &[usize]) -> Vec<usize> {
     lines
 }
 
+/// The bytes a body has when `places` of `old` in it became `new`, as sent.
+fn edited_len(body: usize, old: usize, new: usize, places: usize) -> usize {
+    places.saturating_mul(new).saturating_add(body.saturating_sub(places.saturating_mul(old)))
+}
+
+/// The refusal of a write whose result is over the cap; `grown` says how.
+fn over_the_cap(grown: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{grown} — the CL write cap is 1 MiB. CL files are high-signal study \
+         notes; prune first"
+    )
+}
+
 impl SignalingBridge {
     /// Create or replace `file_path` under `project`'s CL root with `content`.
     /// Missing parent folders are created; the write is atomic (tmp+rename in
@@ -488,6 +501,16 @@ impl SignalingBridge {
                 }
                 (WriteOp::Replace(content), true, _) => (Done::Replaced, content),
                 (WriteOp::Edit { old, new, expect }, true, Some(existing)) => {
+                    // Before anything of it is built: a long text at many
+                    // places is a thousand times the file, and this holds the
+                    // lock of every library write. A count that is not the
+                    // expected one is refused below, and builds nothing.
+                    if existing.matches(old.as_str()).count() == expect {
+                        let grown = edited_len(existing.len(), old.len(), new.len(), expect);
+                        if grown > MAX_WRITE_BYTES {
+                            return Err(over_the_cap(&format!("the edit would grow '{fp}' to {grown} bytes")));
+                        }
+                    }
                     // The exact-replace core is shared with `session_doc_edit`
                     // (`util::replace_exactly`), hint text included.
                     let edited = replace_exactly(existing, old.as_str(), new.as_str(), expect)
@@ -566,10 +589,7 @@ impl SignalingBridge {
                     Done::Edited { .. } => format!("the edit would grow '{fp}' to {bytes} bytes"),
                     Done::Created | Done::Replaced => format!("'{fp}' would be {bytes} bytes"),
                 };
-                anyhow::bail!(
-                    "{grown} — the CL write cap is 1 MiB. CL files are high-signal study \
-                     notes; prune first"
-                );
+                return Err(over_the_cap(&grown));
             }
             // An edit that deletes more than half the file is the same accident
             // shape as a partial replace, and takes the same flag to confirm.
@@ -3089,6 +3109,22 @@ mod tests {
         let err = edit(&bridge, "big.md", "ANCHOR", &"z".repeat(200)).await.unwrap_err();
         assert!(err.to_string().contains("1 MiB"), "got: {err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+
+        // Many places: refused by what it would build, though most of that would
+        // be stored as a marker. A wrong count still gets its own answer.
+        let path = proj.join("many.md");
+        std::fs::write(&path, "HERE\nHERE\nHERE\n").unwrap();
+        let line = "canary0001".repeat(6);
+        let block = key_block(&vec![line.as_str(); 400 * 1024 / 61]);
+        let many = |expect| bridge.cl_edit_file("s1".into(), "hands".into(), "bot-hq".into(), "many.md".into(), "HERE".into(), block.clone(), expect, true);
+        let err = many(3).await.unwrap_err().to_string();
+        let raw = 3 * block.len() + 3;
+        assert!(raw > MAX_WRITE_BYTES && err.starts_with(&format!("the edit would grow 'many.md' to {raw} bytes — the CL write cap is 1 MiB")), "got: {err}");
+        let err = many(2).await.unwrap_err().to_string();
+        assert!(err.contains("found 3 occurrence(s)"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "HERE\nHERE\nHERE\n");
+        assert_eq!(edited_len(10, 2, 3, 4), 14);
+        assert_eq!(edited_len(MAX_WRITE_BYTES, 1, MAX_WRITE_BYTES, MAX_WRITE_BYTES), 1 << 40);
 
         // Status-flip lint: an evidence-free PENDING → RESOLVED edit lands,
         // and the reply carries the advisory.
