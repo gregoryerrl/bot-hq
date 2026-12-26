@@ -3,6 +3,7 @@
 //! isn't wired (test bridges built via `new()`).
 
 use super::*;
+use crate::storage::MarkRetired;
 
 /// Resolve the storage slug for a doc write. Phase-tagged docs are keyed by
 /// their phase, so there is exactly ONE rewritable doc per IPAV phase: an
@@ -310,6 +311,8 @@ pub struct DocEdit {
     pub bytes_after: usize,
     /// Where the body as it was before the edit is kept (`<slug>@<n>`).
     pub archived_as: Option<String>,
+    /// The edit took the document's FOR YOU mark off.
+    pub retired: bool,
 }
 
 /// How the "review notes landed" row opens, for `who` and one co-doc. The
@@ -356,6 +359,11 @@ async fn codoc_noticed_this_run(
 
 /// The writer a user's save in the doc's tab is stamped with (0094).
 pub const USER_WRITER: &str = "user";
+
+/// Why a FOR YOU mark stays: `last` wrote the document last.
+fn not_its_to_retire(slug: &str, last: &str) -> String {
+    format!("`{slug}` was last written by {last}, so taking it off the user's list is {last}'s — say in the channel that it is settled")
+}
 
 /// What a participant has seen of a session doc (feedback #102): the version,
 /// and how many leading lines of it were read in ranges — `usize::MAX` once it
@@ -537,13 +545,65 @@ impl SignalingBridge {
         phase: Option<&str>,
         append: bool,
     ) -> Result<(i64, Option<String>)> {
+        self.write_doc(session_id, writer, slug, body, phase, append, false).await.map(|(id, previous, _)| (id, previous))
+    }
+
+    /// The same, taking the FOR YOU mark off in the step that stores the body
+    /// (`kind: "none"`). The third says whether the document had one.
+    pub(crate) async fn session_doc_write_and_retire(
+        &self,
+        session_id: &str,
+        writer: &str,
+        slug: &str,
+        body: &str,
+        phase: Option<&str>,
+        append: bool,
+    ) -> Result<(i64, Option<String>, bool)> {
+        self.write_doc(session_id, writer, slug, body, phase, append, true).await
+    }
+
+    /// Store an agent's body, and with `retire` take the mark off: the row's
+    /// id, and whether a mark went.
+    #[allow(clippy::too_many_arguments)]
+    async fn store_agent_doc(
+        &self,
+        storage: &crate::storage::Storage,
+        session_id: &str,
+        slug: &str,
+        body: &str,
+        phase: Option<&str>,
+        writer: &str,
+        retire: bool,
+    ) -> Result<(i64, bool)> {
+        if !retire {
+            let writer = Some(writer).filter(|w| !w.is_empty());
+            return Ok((storage.write_session_document(session_id, slug, body, phase, writer).await?, false));
+        }
+        match storage.write_session_document_and_retire(session_id, slug, body, phase, writer, USER_WRITER).await? {
+            MarkRetired::Done { id, marked } => Ok((id, marked)),
+            MarkRetired::Refused { last } => anyhow::bail!("{}. Nothing was changed.", not_its_to_retire(slug, &last)),
+            MarkRetired::NoDocument => anyhow::bail!("no session doc `{slug}`"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_doc(
+        &self,
+        session_id: &str,
+        writer: &str,
+        slug: &str,
+        body: &str,
+        phase: Option<&str>,
+        append: bool,
+        retire: bool,
+    ) -> Result<(i64, Option<String>, bool)> {
         // **F10: what an AGENT writes is redacted, before anything else sees it**
         // — before an append composes `{prev}` + new (so a prefix the user
         // typed into a custom doc stays as written) and before the archive
         // step. The user's own save, `session_doc_save_custom`, is not.
         let body = crate::policy::secret_scan::redact(body);
         let body: &str = &body;
-        let (id, stored) = {
+        let (id, previous, retired, stored) = {
             let Some(storage) = self.storage.lock().await.clone() else {
                 return Err(anyhow::anyhow!("storage not configured"));
             };
@@ -634,20 +694,21 @@ impl SignalingBridge {
                 let cap = if phase.is_some() { MAX_DOC_ARCHIVES } else { MAX_UNTAGGED_DOC_ARCHIVES };
                 Self::archive_superseded_doc(&storage, session_id, key, body, cap).await
             };
-            let id = storage
-                .upsert_session_document(session_id, key, body, phase)
-                .await?;
-            if !writer.is_empty() {
-                self.stamp_doc_writer(&storage, session_id, key, writer, mark_seen).await;
+            let (id, retired) = self.store_agent_doc(&storage, session_id, key, body, phase, writer, retire).await?;
+            if !writer.is_empty() && mark_seen {
+                self.note_own_write_seen(&storage, session_id, key, writer).await;
             }
-            ((id, previous), key.to_string())
+            (id, previous, retired, key.to_string())
         };
         // Notify the UI so the doc pane refreshes without a manual tab-switch.
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
-            slug: Some(stored),
+            slug: Some(stored.clone()),
         });
-        Ok(id)
+        if retired {
+            self.tell_user_action(session_id, &stored, writer, UserActionChange::Retired);
+        }
+        Ok((id, previous, retired))
     }
 
     /// Tell controllers that a `user_action` document was written (Stage B
@@ -693,9 +754,8 @@ impl SignalingBridge {
         if let Some(phase) = doc.phase {
             return Ok(Some(format!("`{slug}` is the {phase} phase's document, never one of the user's action items")));
         }
-        Ok(doc.last_writer.filter(|last| last != writer && last != USER_WRITER).map(|last| {
-            format!("`{slug}` was last written by {last}, so taking it off the user's list is {last}'s — say in the channel that it is settled")
-        }))
+        let last = storage.session_document_participant_writer(session_id, slug, USER_WRITER).await?;
+        Ok(last.filter(|last| last != writer).map(|last| not_its_to_retire(slug, &last)))
     }
 
     /// [`Self::retire_refusal`] as an error, for a write that asks for
@@ -714,16 +774,17 @@ impl SignalingBridge {
     pub(crate) async fn retire_user_action(&self, session_id: &str, writer: &str, slug: &str) -> Result<(i64, bool)> {
         self.ensure_may_retire(session_id, writer, slug).await?;
         let Some(storage) = self.storage.lock().await.clone() else { anyhow::bail!("storage not configured") };
-        let Some(doc) = storage.session_document_by_slug(session_id, slug).await? else {
-            anyhow::bail!("no session doc `{slug}`");
-        };
-        let marked = doc.kind.is_some();
-        if marked {
-            storage.set_session_document_kind(session_id, slug, None).await?;
-            self.notify_doc_changed(session_id, None);
-            self.tell_user_action(session_id, slug, writer, UserActionChange::Retired);
+        match storage.retire_session_document_mark(session_id, slug, writer, USER_WRITER).await? {
+            MarkRetired::NoDocument => anyhow::bail!("no session doc `{slug}`"),
+            MarkRetired::Refused { last } => anyhow::bail!("{}", not_its_to_retire(slug, &last)),
+            MarkRetired::Done { id, marked } => {
+                if marked {
+                    self.notify_doc_changed(session_id, None);
+                    self.tell_user_action(session_id, slug, writer, UserActionChange::Retired);
+                }
+                Ok((id, marked))
+            }
         }
-        Ok((doc.id, marked))
     }
 
     /// The USER's Done, or Not done, on a FOR YOU document (Relay's Day);
@@ -807,24 +868,10 @@ impl SignalingBridge {
         ))
     }
 
-    /// Stamp `slug` with its writer and, when `mark_seen`, mark the writer's
-    /// view of the new version current — true for a write of the whole body
-    /// or of a version the writer had seen whole; false for a blind append or
-    /// edit, which leaves the writer's view where it was.
-    async fn stamp_doc_writer(
-        &self,
-        storage: &crate::storage::Storage,
-        session_id: &str,
-        slug: &str,
-        writer: &str,
-        mark_seen: bool,
-    ) {
-        if let Err(e) = storage.set_session_document_writer(session_id, slug, writer).await {
-            tracing::warn!(?e, session_id, slug, "stamping a session doc's writer");
-        }
-        if !mark_seen {
-            return;
-        }
+    /// Mark the writer's view of the version it just wrote current: for a write
+    /// of the whole body or of a version the writer had seen whole. A blind
+    /// append or edit leaves the writer's view where it was.
+    async fn note_own_write_seen(&self, storage: &crate::storage::Storage, session_id: &str, slug: &str, writer: &str) {
         if let Ok(Some(doc)) = storage.session_document_by_slug(session_id, slug).await {
             self.note_doc_seen_whole(session_id, writer, &doc).await;
         }
@@ -1017,15 +1064,9 @@ impl SignalingBridge {
                     );
                 }
             }
-            let id = storage
-                .upsert_session_document(session_id, slug, body, None)
-                .await?;
             // The user's save (feedback #102): the next agent replace must
             // read this version first.
-            if let Err(e) = storage.set_session_document_writer(session_id, slug, USER_WRITER).await {
-                tracing::warn!(?e, session_id, slug, "stamping the user's save");
-            }
-            id
+            storage.save_session_document_as_user(session_id, slug, body, USER_WRITER).await?
         };
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
@@ -1142,9 +1183,11 @@ impl SignalingBridge {
                 Self::archive_superseded_doc(&storage, session_id, &slug, &composed, MAX_DOC_ARCHIVES).await
             };
             let id = storage
-                .upsert_session_document(session_id, &slug, &composed, Some(phase))
+                .write_session_document(session_id, &slug, &composed, Some(phase), Some(author_slug))
                 .await?;
-            self.stamp_doc_writer(&storage, session_id, &slug, author_slug, mark_seen).await;
+            if mark_seen {
+                self.note_own_write_seen(&storage, session_id, &slug, author_slug).await;
+            }
             (id, previous, storage)
         };
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
@@ -1251,6 +1294,22 @@ impl SignalingBridge {
         new: &str,
         expect: usize,
     ) -> Result<DocEdit> {
+        self.edit_doc(session_id, writer, slug, old, new, expect, false).await
+    }
+
+    /// [`Self::session_doc_edit`]; with `retire` it takes the FOR YOU mark off
+    /// in the step that stores the edited body.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn edit_doc(
+        &self,
+        session_id: &str,
+        writer: &str,
+        slug: &str,
+        old: &str,
+        new: &str,
+        expect: usize,
+        retire: bool,
+    ) -> Result<DocEdit> {
         if old.is_empty() {
             anyhow::bail!("old_string is empty — give the exact text to replace");
         }
@@ -1264,7 +1323,7 @@ impl SignalingBridge {
             anyhow::bail!("`{slug}` is an archived version — it is the record of an earlier body and is not edited");
         }
         let new = crate::policy::secret_scan::redact(new);
-        let (id, doc_phase, before, after, archived_as) = {
+        let (id, doc_phase, before, after, archived_as, retired) = {
             let Some(storage) = self.storage.lock().await.clone() else {
                 return Err(anyhow::anyhow!("storage not configured"));
             };
@@ -1286,19 +1345,19 @@ impl SignalingBridge {
             // An edit of a version the writer had seen whole keeps its view
             // current; a blind edit does not (EYES 85ae55a4).
             let mark_seen = self.doc_seen_version(session_id, writer, slug).await == Some(doc_version(&doc));
-            let id = storage
-                .upsert_session_document(session_id, slug, &edited, doc.phase.as_deref())
-                .await?;
-            if !writer.is_empty() {
-                self.stamp_doc_writer(&storage, session_id, slug, writer, mark_seen).await;
+            let (id, retired) = self.store_agent_doc(&storage, session_id, slug, &edited, doc.phase.as_deref(), writer, retire).await?;
+            if !writer.is_empty() && mark_seen {
+                self.note_own_write_seen(&storage, session_id, slug, writer).await;
             }
-            (id, doc.phase, doc.body.len(), edited.len(), archived_as)
+            (id, doc.phase, doc.body.len(), edited.len(), archived_as, retired)
         };
         let _ = self.event_tx.send(SignalingEvent::DocChanged {
             session_id: session_id.to_string(),
             slug: Some(slug.to_string()),
         });
-        if !writer.is_empty() {
+        if retired {
+            self.tell_user_action(session_id, slug, writer, UserActionChange::Retired);
+        } else if !writer.is_empty() {
             self.note_user_action_write(session_id, slug, writer).await;
         }
         Ok(DocEdit {
@@ -1309,6 +1368,7 @@ impl SignalingBridge {
             bytes_before: before,
             bytes_after: after,
             archived_as,
+            retired,
         })
     }
 

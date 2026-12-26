@@ -35,6 +35,21 @@ pub fn phase_doc_slug(slug: &str) -> Option<&'static str> {
 const DOCUMENT_COLUMNS: &str =
     "id, session_id, slug, body, created_at, updated_at, phase, last_writer, promoted_to, promoted_at, kind";
 
+/// The `app_settings` row that keeps, for the documents of a session that the
+/// user has saved, the participant that wrote each last.
+fn participant_writers_key(session_id: &str) -> String {
+    format!("doc_writers:{session_id}")
+}
+
+/// What became of a document's FOR YOU mark (`retire_session_document_mark`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkRetired {
+    NoDocument,
+    /// `last` wrote it last, so the mark is that participant's to take off.
+    Refused { last: String },
+    Done { id: i64, marked: bool },
+}
+
 /// The one document kind besides "ordinary" (0099, feedback #89).
 pub const DOC_KIND_USER_ACTION: &str = "user_action";
 
@@ -55,6 +70,36 @@ impl Storage {
         body: &str,
         phase: Option<&str>,
     ) -> Result<i64> {
+        self.write_session_document(session_id, slug, body, phase, None).await
+    }
+
+    /// The same, with who wrote it (0094, feedback #102): the replace guard
+    /// reads that against the writer's last whole read, and a FOR YOU mark is
+    /// its last writer's to take off. `None` leaves the recorded one.
+    pub async fn write_session_document(
+        &self,
+        session_id: &str,
+        slug: &str,
+        body: &str,
+        phase: Option<&str>,
+        writer: Option<&str>,
+    ) -> Result<i64> {
+        // #216 A3: a document written for a paused session never lands.
+        let mut tx = self.fenced_writer().await?;
+        let id = Self::upsert_document_on(&mut tx, session_id, slug, body, phase, writer).await?;
+        tx.commit().await?;
+        self.sync_handoff_file(session_id, slug).await;
+        Ok(id)
+    }
+
+    async fn upsert_document_on(
+        conn: &mut sqlx::SqliteConnection,
+        session_id: &str,
+        slug: &str,
+        body: &str,
+        phase: Option<&str>,
+        writer: Option<&str>,
+    ) -> Result<i64> {
         // Project standard: RFC3339-Z via now_utc() (matches every other write
         // site + the time.rs baseline), not chrono's `+00:00` offset form.
         let now = now_utc();
@@ -64,13 +109,14 @@ impl Storage {
         // bumped AUTOINCREMENT value of the attempted-but-unused insert rowid
         // instead of the real row id (observed in prod: a rewrite returned a
         // five-digit id while actually updating the existing low-id row).
-        let row = sqlx::query_as::<_, (i64,)>(
-            "INSERT INTO session_documents (session_id, slug, body, created_at, updated_at, phase) \
-             VALUES (?, ?, ?, ?, ?, ?) \
+        sqlx::query_scalar(
+            "INSERT INTO session_documents (session_id, slug, body, created_at, updated_at, phase, last_writer) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(session_id, slug) DO UPDATE SET \
                body = excluded.body, \
                updated_at = excluded.updated_at, \
-               phase = excluded.phase \
+               phase = excluded.phase, \
+               last_writer = COALESCE(excluded.last_writer, last_writer) \
              RETURNING id",
         )
         .bind(session_id)
@@ -78,16 +124,11 @@ impl Storage {
         .bind(body)
         .bind(&now)
         .bind(&now)
-        .bind(phase);
-        // #216 A3: a document written for a paused session never lands.
-        let mut tx = self.fenced_writer().await?;
-        let row: (i64,) = row
-            .fetch_one(&mut *tx)
-            .await
-            .with_context(|| format!("upsert session_documents session={session_id} slug={slug}"))?;
-        tx.commit().await?;
-        self.sync_handoff_file(session_id, slug).await;
-        Ok(row.0)
+        .bind(phase)
+        .bind(writer)
+        .fetch_one(&mut *conn)
+        .await
+        .with_context(|| format!("upsert session_documents session={session_id} slug={slug}"))
     }
 
     /// Write an UNTAGGED document only if it is still what the caller last saw
@@ -130,18 +171,123 @@ impl Storage {
         Ok(written)
     }
 
-    /// Record who last changed a document (0094, feedback #102): a participant's
-    /// slug, or `user`. Set right after the write that changed it; the replace
-    /// guard reads it against the writer's last whole read.
-    pub async fn set_session_document_writer(&self, session_id: &str, slug: &str, writer: &str) -> Result<()> {
-        sqlx::query("UPDATE session_documents SET last_writer = ? WHERE session_id = ? AND slug = ?")
-            .bind(writer)
+    /// The user's save of a document, whole: its body, `user` (the name a save
+    /// of theirs is recorded under) as its last writer, and beside them the
+    /// participant that had written it last, since a save does not make the
+    /// document the user's. That is kept as long as the document is; one that
+    /// nobody but the user has written has none.
+    pub async fn save_session_document_as_user(&self, session_id: &str, slug: &str, body: &str, user: &str) -> Result<i64> {
+        let mut tx = self.fenced_writer().await?;
+        let last = sqlx::query_scalar::<_, Option<String>>("SELECT last_writer FROM session_documents WHERE session_id = ? AND slug = ?")
             .bind(session_id)
             .bind(slug)
-            .execute(&self.pool)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+        // At an earlier save of the user's the participant was kept already;
+        // a new document inherits none from a deleted one of its name.
+        if last.as_deref() != Some(user) {
+            let mut writers = Self::participant_writers_on(&mut tx, session_id).await?;
+            let before = writers.clone();
+            match last {
+                Some(writer) => writers.insert(slug.to_string(), writer),
+                None => writers.remove(slug),
+            };
+            if writers != before {
+                Self::set_setting_on(&mut tx, &participant_writers_key(session_id), &serde_json::to_string(&writers)?).await?;
+            }
+        }
+        let id = Self::upsert_document_on(&mut tx, session_id, slug, body, None, Some(user)).await?;
+        tx.commit().await?;
+        self.sync_handoff_file(session_id, slug).await;
+        Ok(id)
+    }
+
+    /// Take a document's FOR YOU mark off for `writer`, in one step with the
+    /// check that it is the participant that wrote it last (`user`: see
+    /// [`Self::save_session_document_as_user`]): a write in between would have
+    /// made the mark another's.
+    pub async fn retire_session_document_mark(&self, session_id: &str, slug: &str, writer: &str, user: &str) -> Result<MarkRetired> {
+        let mut tx = self.fenced_writer().await?;
+        let row: Option<(i64, Option<String>)> = sqlx::query_as("SELECT id, kind FROM session_documents WHERE session_id = ? AND slug = ?")
+            .bind(session_id)
+            .bind(slug)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some((id, kind)) = row else { return Ok(MarkRetired::NoDocument) };
+        if let Some(last) = Self::participant_writer_on(&mut tx, session_id, slug, user).await?.filter(|last| last != writer) {
+            return Ok(MarkRetired::Refused { last });
+        }
+        if kind.is_some() {
+            sqlx::query("UPDATE session_documents SET kind = NULL, dismissed_at = NULL WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("taking the mark off session doc {session_id}/{slug}"))?;
+        }
+        tx.commit().await?;
+        Ok(MarkRetired::Done { id, marked: kind.is_some() })
+    }
+
+    /// A write of `writer`'s that takes the FOR YOU mark off as well: who wrote
+    /// the document last is asked before the body replaces that answer, and
+    /// all of it is one step. Refused, nothing is written.
+    pub async fn write_session_document_and_retire(
+        &self,
+        session_id: &str,
+        slug: &str,
+        body: &str,
+        phase: Option<&str>,
+        writer: &str,
+        user: &str,
+    ) -> Result<MarkRetired> {
+        let mut tx = self.fenced_writer().await?;
+        if let Some(last) = Self::participant_writer_on(&mut tx, session_id, slug, user).await?.filter(|last| last != writer) {
+            return Ok(MarkRetired::Refused { last });
+        }
+        let id = Self::upsert_document_on(&mut tx, session_id, slug, body, phase, Some(writer)).await?;
+        let marked = sqlx::query("UPDATE session_documents SET kind = NULL, dismissed_at = NULL WHERE id = ? AND kind IS NOT NULL")
+            .bind(id)
+            .execute(&mut *tx)
             .await
-            .with_context(|| format!("recording the writer of session doc {session_id}/{slug}"))?;
-        Ok(())
+            .with_context(|| format!("taking the mark off session doc {session_id}/{slug}"))?
+            .rows_affected()
+            > 0;
+        tx.commit().await?;
+        self.sync_handoff_file(session_id, slug).await;
+        Ok(MarkRetired::Done { id, marked })
+    }
+
+    /// The participant that wrote the document last, also when the user has
+    /// saved it since. `None`: nobody is recorded, nobody but the user wrote
+    /// it, or that save is from before the participant was kept beside it.
+    pub async fn session_document_participant_writer(&self, session_id: &str, slug: &str, user: &str) -> Result<Option<String>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::participant_writer_on(&mut conn, session_id, slug, user).await
+    }
+
+    async fn participant_writer_on(conn: &mut sqlx::SqliteConnection, session_id: &str, slug: &str, user: &str) -> Result<Option<String>> {
+        let last = sqlx::query_scalar::<_, Option<String>>("SELECT last_writer FROM session_documents WHERE session_id = ? AND slug = ?")
+            .bind(session_id)
+            .bind(slug)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+        match last {
+            Some(last) if last == user => Ok(Self::participant_writers_on(conn, session_id).await?.remove(slug)),
+            last => Ok(last),
+        }
+    }
+
+    async fn participant_writers_on(conn: &mut sqlx::SqliteConnection, session_id: &str) -> Result<std::collections::BTreeMap<String, String>> {
+        let kept: Option<String> = sqlx::query_scalar("SELECT value FROM app_settings WHERE key = ?")
+            .bind(participant_writers_key(session_id))
+            .fetch_optional(&mut *conn)
+            .await?;
+        match kept {
+            Some(kept) => serde_json::from_str(&kept).context("who wrote the session's documents last can't be read"),
+            None => Ok(Default::default()),
+        }
     }
 
     /// Mark a document as one of the user's action items (0099, feedback
