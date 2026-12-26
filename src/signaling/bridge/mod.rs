@@ -347,6 +347,7 @@ pub enum SignalingEvent {
     StageDelivered {
         session_id: String,
         id: String,
+        choice_ids: Vec<String>,
     },
     /// A failed delivery restored a response, possibly joined with a newer
     /// one. Re-read the slot without
@@ -1726,11 +1727,12 @@ impl SignalingBridge {
     }
 
     /// A staged response was posted + released — the UI clears its toggle,
-    /// draft, and staged tray picks.
-    pub fn notify_stage_delivered(&self, session_id: &str, id: String) {
+    /// draft, and just the picks for cards answered by this response.
+    pub fn notify_stage_delivered(&self, session_id: &str, id: String, choice_ids: Vec<String>) {
         let _ = self.event_tx.send(SignalingEvent::StageDelivered {
             session_id: session_id.to_string(),
             id,
+            choice_ids,
         });
     }
 

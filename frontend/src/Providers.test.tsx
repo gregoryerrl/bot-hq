@@ -234,7 +234,7 @@ describe("Providers — the slot-shaped runtime wire", () => {
       const key = ["get_staged_response", { sessionId }];
       const draft = "bothq:draft:fast";
       const files = draft + ":files";
-      const fire = () => emit("session:stage_delivered", { session_id: sessionId, id: "A" });
+      const fire = () => emit("session:stage_delivered", { session_id: sessionId, id: "A", choice_ids: ["q"] });
       const held = { id: "A", text: "queued", picks: [] };
       let slot: typeof held | null = null;
       let client!: import("@tanstack/react-query").QueryClient;
@@ -324,10 +324,10 @@ describe("Providers — the slot-shaped runtime wire", () => {
   // DELIVERED text), and the surviving trayStaging picks beside answered rows
   // made SessionView's re-stage effect RESEND the message. This handler is the
   // only one that always hears the delivery, so it clears all of it.
-  it("drops the delivered session's staged cache and tray picks, no view mounted", async () => {
+  it.each([true, false])("drops only picks delivered with the stage, no view mounted (answers: %s)", async (answers) => {
     const { useTrayStaging } = await import("./stores/trayStaging");
     useTrayStaging.setState({
-      staged: { s2: { "choice-a": "Yes" }, s1: { "choice-b": "No" } },
+      staged: { s2: {}, s1: { "choice-b": "No" } },
     });
     let client: import("@tanstack/react-query").QueryClient | null = null;
     function Probe() {
@@ -342,18 +342,24 @@ describe("Providers — the slot-shaped runtime wire", () => {
     await waitFor(() => expect(handlers.has("session:stage_delivered")).toBe(true));
     client!.setQueryData(["get_staged_response", { sessionId: "s2" }], {
       text: "already sent",
-      picks: [{ choice_id: "choice-a", picked: "Yes" }],
+      picks: answers ? [{ choice_id: "choice-a", picked: "Yes" }] : [],
     });
 
-    emit("session:stage_delivered", { session_id: "s2" });
+    const store = useTrayStaging.getState();
+    const tick = store.delivered.s2 ?? 0;
+    store.stage("s2", "during", "Yes");
+    if (answers) store.stage("s2", "choice-a", "No");
+    emit("session:stage_delivered", { session_id: "s2", id: "A", choice_ids: answers ? ["choice-a"] : [] });
+    store.stage("s2", "after", "No");
 
     await inTurn("s2", async () => {});
     // The stale response is nulled — nothing left to re-mark the box staged…
     expect(
       client!.getQueryData(["get_staged_response", { sessionId: "s2" }]),
     ).toBeNull();
-    // …and the picks are consumed — nothing left for the re-stage effect.
-    expect(useTrayStaging.getState().staged["s2"]).toBeUndefined();
+    // Even a changed pick for an answered card goes. Other cards still wait.
+    expect(useTrayStaging.getState().staged.s2).toEqual({ during: "Yes", after: "No" });
+    expect(useTrayStaging.getState().delivered.s2).toBe(tick + 1);
     // Another session's staging is untouched.
     expect(useTrayStaging.getState().staged["s1"]).toEqual({ "choice-b": "No" });
     useTrayStaging.setState({ staged: {} });

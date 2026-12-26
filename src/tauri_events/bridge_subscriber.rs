@@ -181,10 +181,10 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
             // Internal plumbing: main.rs routes this to AppState::stray_turn,
             // whose notice row is what the UI shows.
         }
-        SignalingEvent::StageDelivered { session_id, id } => {
+        SignalingEvent::StageDelivered { session_id, id, choice_ids } => {
             emit_event(
                 SESSION_STAGE_DELIVERED,
-                serde_json::json!({ "session_id": session_id, "id": id }),
+                serde_json::json!({ "session_id": session_id, "id": id, "choice_ids": choice_ids }),
             );
         }
         SignalingEvent::StageMerged { session_id } => {

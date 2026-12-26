@@ -56,7 +56,7 @@ export function Providers({ children }: { children: ReactNode }) {
  * Decide from the backend after earlier slot changes, never a cached id. */
 export function StageDeliverySync() {
   const client = useQueryClient();
-  const refresh = (sessionId: string, delivered: boolean) => {
+  const refresh = (sessionId: string, delivered?: readonly string[]) => {
     const draft = () => localStorage.getItem(draftKeyFor(sessionId));
     const files = () => localStorage.getItem(draftFilesKeyFor(sessionId));
     const returned = () => useTrayStaging.getState().returned[sessionId];
@@ -79,12 +79,12 @@ export function StageDeliverySync() {
       if (words !== current && !(ours && current === null)) return;
       localStorage.removeItem(draftKeyFor(sessionId));
       localStorage.removeItem(draftFilesKeyFor(sessionId));
-      useTrayStaging.getState().clear(sessionId, true);
+      useTrayStaging.getState().clear(sessionId, delivered);
       void client.invalidateQueries({ queryKey: ["list_session_tray", { sessionId }] });
     }).catch(() => {}); // A failed read authorizes no cleanup.
   };
-  useTauriEvent<{ session_id: string }>("session:stage_delivered", (p) => refresh(p.session_id, true), [client]);
-  useTauriEvent<{ session_id: string }>("session:stage_merged", (p) => refresh(p.session_id, false), [client]);
+  useTauriEvent<{ session_id: string; choice_ids: string[] }>("session:stage_delivered", (p) => refresh(p.session_id, p.choice_ids ?? []), [client]);
+  useTauriEvent<{ session_id: string }>("session:stage_merged", (p) => refresh(p.session_id), [client]);
   return null;
 }
 

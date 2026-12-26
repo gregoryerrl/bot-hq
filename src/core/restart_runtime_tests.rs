@@ -805,6 +805,28 @@ async fn a_failed_stage_write_allows_taking_back_and_restaging_picks_alone() {
     f.end().await;
 }
 
+#[tokio::test]
+async fn stage_delivery_names_only_the_cards_that_were_answered() {
+    let f = driver_fixture(true).await;
+    let state = &f.state;
+    state.storage.insert_tray_entry("s1", "answered", "hands", crate::storage::QuestionKind::Choice,
+        "Next?", Some(&["Yes".into(), "No".into()]), None, None).await.unwrap();
+    let mut events = state.bridge.subscribe();
+    let picks = vec![("answered".into(), "Yes".into()), ("absent".into(), "No".into())];
+    state.stage_user_response("s1", "words", picks, None).await.unwrap();
+    let finished = next_staged_delivery(&mut events).await;
+    state.deliver_staged("s1").await;
+    let mut delivered = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let crate::signaling::SignalingEvent::StageDelivered { choice_ids, .. } = event {
+            delivered.push(choice_ids);
+        }
+    }
+    assert_eq!(delivered, vec![vec!["answered".to_string()]]);
+    state.bridge.finish_staged_delivery("s1", finished).await;
+    f.end().await;
+}
+
 /// Hold the first send at its lookup of the live roster, after it took the
 /// slot. The worker never holds the stage lock across that lookup.
 #[tokio::test]
@@ -856,8 +878,9 @@ async fn a_second_stage_survives_both_endings_of_the_first_send() {
         let mut refreshes = 0;
         while let Ok(event) = delivered.try_recv() {
             match event {
-                crate::signaling::SignalingEvent::StageDelivered { session_id, id } => {
+                crate::signaling::SignalingEvent::StageDelivered { session_id, id, choice_ids } => {
                     assert_eq!(session_id, "s1");
+                    assert!(choice_ids.is_empty(), "none of the fixture's cards exists");
                     ids.push(id);
                 }
                 crate::signaling::SignalingEvent::StageMerged { session_id } if session_id == "s1" => refreshes += 1,

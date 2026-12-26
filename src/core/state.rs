@@ -3238,6 +3238,18 @@ impl AppState {
         let result = self
             .send_user_response(session_id, &staged.text, staged.picks.clone(), UserSend::Staged)
             .await;
+        // A successful message can still leave a pick pending. Only a
+        // recorded answer consumes the window's pick, including on retry.
+        let mut choice_ids = Vec::new();
+        if result.is_ok() {
+            for (choice, _) in &staged.picks {
+                if matches!(self.storage.get_tray_entry(choice).await, Ok(Some(row))
+                    if row.session_id == session_id && row.status == "answered")
+                {
+                    choice_ids.push(choice.clone());
+                }
+            }
+        }
         let mut stages = self.staged_responses.lock().await;
         if !stages.taken.get(session_id).is_some_and(|a| a.id == staged.id) {
             return; // Closed, or already a different lifetime of the session.
@@ -3253,7 +3265,7 @@ impl AppState {
                     a.remove(session_id);
                 }
                 if let Some(id) = staged.id {
-                    self.bridge.notify_stage_delivered(session_id, id);
+                    self.bridge.notify_stage_delivered(session_id, id, choice_ids);
                 }
                 self.bridge.notify_ring_stage(session_id, next.is_some()).await;
             }

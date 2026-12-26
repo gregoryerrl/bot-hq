@@ -32,9 +32,9 @@ interface TrayStagingStore {
   unstage: (sessionId: string, choiceId: string) => void;
   /** The user's own press sent or staged these, or (`false`) took them back. */
   handOver: (sessionId: string, choiceIds: readonly string[], over?: boolean) => void;
-  /** Drop a session's staging, except what is held — called after a
-   *  successful Send and after the delivery of a staged response. */
-  clear: (sessionId: string, delivered?: boolean) => void;
+  /** Send clears unheld picks. A stage delivery consumes only the named
+   *  answers, even when a later press changed the pick for that card. */
+  clear: (sessionId: string, delivered?: readonly string[]) => void;
   delivered: Record<string, number>;
   /** The session composer staged its box, even if delivery beat the refetch. */
   stagedBox: Record<string, boolean>;
@@ -82,15 +82,18 @@ export const useTrayStaging = create<TrayStagingStore>((set) => ({
     set((s) => ({
       held: { ...s.held, [sessionId]: [...without(s.held[sessionId], choiceIds), ...(over ? [] : choiceIds)] },
     })),
-  clear: (sessionId, delivered = false) =>
+  clear: (sessionId, delivered) =>
     set((s) => {
       if (!s.staged[sessionId] && !delivered) return s;
       const staged = { ...s.staged };
-      const kept = Object.entries(s.staged[sessionId] ?? {}).filter(([id]) => s.held[sessionId]?.includes(id));
+      const kept = Object.entries(s.staged[sessionId] ?? {}).filter(([id]) =>
+        delivered ? !delivered.includes(id) : s.held[sessionId]?.includes(id),
+      );
       if (kept.length > 0) staged[sessionId] = Object.fromEntries(kept);
       else delete staged[sessionId];
       // Advance the live composer's tick together with clearing the picks.
-      return { staged, delivered: delivered
+      const held = delivered ? { ...s.held, [sessionId]: without(s.held[sessionId], delivered) } : s.held;
+      return { staged, held, delivered: delivered
         ? { ...s.delivered, [sessionId]: (s.delivered[sessionId] ?? 0) + 1 }
         : s.delivered };
     }),
