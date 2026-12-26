@@ -793,21 +793,13 @@ enum ShellScript {
 /// else, with no script-file operand, stdin — a herestring, its own heredoc,
 /// or a literal producer piped into it.
 fn shell_script(args: &[Word], seg: &Segment, idx: usize, segs: &[Segment]) -> ShellScript {
+    let args = own_words(args);
     let mut i = 0;
     let mut script_file = false;
-    let mut herestring: Option<&Word> = None;
     while i < args.len() {
-        let w = &args[i];
-        if w.op {
-            if w.text == "<<<" {
-                herestring = args.get(i + 1);
-            }
-            i += w.operator_width();
-            continue;
-        }
-        let t = w.text.as_str();
+        let t = args[i].text.as_str();
         if t.starts_with('-') && !t.starts_with("--") && t.len() > 1 && t.contains('c') {
-            return match own_words(&args[i + 1..]).first() {
+            return match args.get(i + 1) {
                 Some(s) if s.dynamic => ShellScript::Opaque,
                 Some(s) => ShellScript::Text(s.text.clone()),
                 None => ShellScript::None,
@@ -833,7 +825,9 @@ fn shell_script(args: &[Word], seg: &Segment, idx: usize, segs: &[Segment]) -> S
     if script_file {
         return ShellScript::None;
     }
-    if let Some(h) = herestring {
+    // Before the shell's own words or behind them.
+    let herestring = seg.words.iter().rposition(|w| w.op && w.text == "<<<");
+    if let Some(h) = herestring.and_then(|at| seg.words.get(at + 1)) {
         return if h.dynamic { ShellScript::Opaque } else { ShellScript::Text(h.text.clone()) };
     }
     if !seg.heredocs.is_empty() {
@@ -845,7 +839,7 @@ fn shell_script(args: &[Word], seg: &Segment, idx: usize, segs: &[Segment]) -> S
         };
         let start = skips_to_command(&prev.words);
         let producer = prev.words.get(start).map(|w| basename(&w.text)).unwrap_or("");
-        let rest: Vec<&Word> = prev.words.iter().skip(start + 1).filter(|w| !w.op).collect();
+        let rest = own_words(prev.words.get(start + 1..).unwrap_or_default());
         return match producer {
             "cat" if !prev.heredocs.is_empty() => ShellScript::Text(prev.heredocs.join("\n")),
             "echo" | "printf" if rest.iter().all(|w| !w.dynamic) => ShellScript::Text(
@@ -2988,6 +2982,22 @@ mod tests {
             "cat 2>&1 notes.md && gh issue comment 5 --body-file notes.md",
         ] {
             assert_eq!(files(command), ["notes.md"], "{command}");
+        }
+    }
+
+    /// What a shell runs is found beside any redirection.
+    #[test]
+    fn a_redirection_hides_no_script_text() {
+        for command in [
+            "bash -o >out pipefail -c 'gh pr merge 5'",
+            "bash -c >out 'gh pr merge 5'",
+            "<<<'gh pr merge 5' bash",
+            "bash <<<'gh pr merge 5'",
+            "printf 2>'#' 'gh pr merge 5' | sh",
+            "echo 'gh pr merge 5' 2>/dev/null | sh",
+        ] {
+            let runs = commands_run(command);
+            assert!(runs.iter().any(|run| run.tool == "gh" && run.args == ["pr", "merge", "5"]), "{command}: {runs:?}");
         }
     }
 
