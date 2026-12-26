@@ -101,6 +101,8 @@ and in `docs/rebuild-archive/`.
 
 **The search index keeps up with less work.** It read every card at once each time it looked for changes; it reads them in small batches now. A document or a file with an endless heading no longer makes the index many times its size: a heading is kept up to 200 characters. The same holds for the headings that an agent gets with a section of the Context Library: words behind the first 200 characters of a heading are not searched there, and the section's text is unchanged, except that a file with such a heading is masked before it is indexed and not only when it is read. A file that is already indexed keeps its headings until it changes.
 
+**A Library file's description holds no private value.** bot-hq makes a file's description of its title or its first line, and agents, the window and plugins see it in the list of files. A password or a key in that line was shown as it stands. It is masked now before the description is stored. A file that is already in the list keeps its description until it changes.
+
 **Relay: a watch says when and with what it ended.** In the Driver radio's Watches an ended watch said only that it had happened. It gives the time and what was seen.
 
 **Relay: a session opened at a station counts its open cards.** Where the session had also halted, only the halt was named and the card that waits for you was not.

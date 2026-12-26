@@ -3923,7 +3923,9 @@ the source of truth; SQLite carries two DERIVED, disposable layers on top:
 - **File index** (`cl_index`): one row per file (description, tags) for
   description-aware discovery via `cl_index_search`. Descriptions
   re-derive when a file's body changes on disk (rescan), so the TOC can't
-  freeze at first-index.
+  freeze at first-index. A derived one is masked before it is stored, because
+  `cl_index_search`, the prompt's list of files, the window and plugins show it
+  as it stands, some of them cut once more.
 - **Atom index** (`cl_atoms`, FTS5): each file split at headings into
   ~≤200-token *atoms* (oversized sections sub-split at bullet/paragraph
   boundaries, code fences kept whole — `util::split_into_atoms`). An atom's

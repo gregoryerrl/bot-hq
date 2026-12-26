@@ -199,24 +199,24 @@ pub(super) fn walk_cl_dir(
 /// to 80 chars. Used to seed `cl_index.description` when an entry is auto-
 /// added during a rescan. Takes the already-read file `content` so
 /// [`walk_cl_dir`] reads each file only once. User can edit later via the UI.
+///
+/// Masked before it is cut, here and at each reader's own length: no reader
+/// masks it, and none could know what is left of a private value. The text
+/// before the line is masked with it, for a value can begin there.
 fn extract_description(content: &str) -> String {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("# ") {
-            return rest.trim().to_string();
-        }
+    let mut lines = content.lines();
+    let title = lines.clone().find(|line| line.trim().starts_with("# "));
+    let Some(line) = title.or_else(|| lines.find(|line| !line.trim().is_empty())) else {
+        return "(empty file)".to_string();
+    };
+    let end = line.as_ptr() as usize - content.as_ptr() as usize + line.len();
+    let masked = crate::policy::secret_scan::redact(&content[..end]);
+    let shown = masked.lines().last().unwrap_or_default().trim();
+    match shown.strip_prefix("# ") {
+        Some(rest) => rest.trim().to_string(),
+        None if shown.chars().count() <= 80 => shown.to_string(),
+        None => shown.chars().take(80).collect::<String>() + "…",
     }
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.chars().count() <= 80 {
-            return trimmed.to_string();
-        }
-        return trimmed.chars().take(80).collect::<String>() + "…";
-    }
-    "(empty file)".to_string()
 }
 
 /// A line-start ATX heading (`#`/`##`/`###` then a space/tab then text). Returns
@@ -932,6 +932,26 @@ mod tests {
         assert_eq!((atoms[0].heading_path.as_str(), atoms[0].body.as_str()), (shown.as_str(), "under it"));
         assert!(atoms[1..].iter().all(|a| a.heading_path == format!("{shown} > Section")));
         assert_eq!(atoms[1..].iter().map(|a| a.body.matches("- an entry").count()).sum::<usize>(), 400);
+    }
+
+    /// A file's description is cut, here and by those that show it, and none of
+    /// them masks it: nothing of a private value may stand in it.
+    #[test]
+    fn a_files_description_holds_nothing_of_a_private_value() {
+        use super::extract_description;
+        // Of a shape the masking knows, made here: it was never one.
+        let value = format!("gh{}_{}", "p", "A1b2C3d4E5f6".repeat(3));
+        let across = format!("{} {value} and more\n\ntext\n", "x".repeat(65));
+        let title = format!("a line\n\n# Notes on {value}\n\ntext\n");
+        for content in [across, title] {
+            let shown = extract_description(&content);
+            assert!(!shown.contains("A1b2"), "{shown}");
+        }
+        // Without one the words are the file's.
+        assert_eq!(extract_description("a line\n\n  # Notes on it \n\ntext"), "Notes on it");
+        assert_eq!(extract_description("\n one line \n"), "one line");
+        assert_eq!(extract_description(&"é".repeat(90)), format!("{}…", "é".repeat(80)));
+        assert_eq!(extract_description(" \n"), "(empty file)");
     }
 
     /// A private value that a heading's bound would cut, and one that begins
