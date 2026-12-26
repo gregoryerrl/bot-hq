@@ -93,27 +93,33 @@ struct Standing {
 }
 
 impl Standing {
-    async fn read(storage: &Storage, cards: bool, halts: bool) -> Self {
+    // Live arm and claim need only one row. A replay (None) reads the
+    // two sets once for the entire scan, however many pages it crosses.
+    async fn read(storage: &Storage, event: Option<&ControlEvent>) -> Self {
         let mut standing = Self::default();
-        if cards {
-            let rows = sqlx::query_as::<_, (String, String, String)>(
+        if event.is_none_or(|e| e.kind == "decision_pending") {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "SELECT t.choice_id, t.session_id, t.asked_at FROM session_tray t JOIN sessions s ON s.id = t.session_id \
                  WHERE t.status = 'pending' AND s.closed_at IS NULL",
-            ).fetch_all(storage.pool()).await;
+            );
+            if let Some(e) = event {
+                query.push(" AND t.choice_id = ").push_bind(e.ref_id.as_deref());
+            }
+            let rows = query.build_query_as::<(String, String, String)>().fetch_all(storage.pool()).await;
             standing.cards = rows.ok().map(|rows| rows.into_iter().map(|(id, session, at)| (id, (session, at))).collect());
         }
-        if halts {
-            let rows = sqlx::query_as::<_, StandingHalt>(
+        if event.is_none_or(|e| e.kind == "halt_declared") {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "SELECT id, halt_id, halt_wake_at, COALESCE(halt_reason, '') AS halt_reason FROM sessions \
                  WHERE halt_declared_by IS NOT NULL AND closed_at IS NULL",
-            ).fetch_all(storage.pool()).await;
+            );
+            if let Some(e) = event {
+                query.push(" AND id = ").push_bind(&e.session_id);
+            }
+            let rows = query.build_query_as::<StandingHalt>().fetch_all(storage.pool()).await;
             standing.halts = rows.ok().map(|rows| rows.into_iter().map(|row| (row.id.clone(), row)).collect());
         }
         standing
-    }
-
-    async fn for_event(storage: &Storage, event: &ControlEvent) -> Self {
-        Self::read(storage, event.kind == "decision_pending", event.kind == "halt_declared").await
     }
 
     fn due(&self, event: &ControlEvent, now: chrono::DateTime<chrono::Utc>) -> WakeDue {
@@ -394,7 +400,7 @@ impl WatchEngine {
         if !watches.is_empty() {
             let controllers = self.controller_sessions(storage).await;
             let due = if watches.iter().any(|w| w.wake && w.pending_since.is_none() && watch_matches(w, event, &controllers)) {
-                Standing::for_event(storage, event).await.due(event, chrono::Utc::now())
+                Standing::read(storage, Some(event)).await.due(event, chrono::Utc::now())
             } else {
                 WakeDue::Now
             };
@@ -497,7 +503,7 @@ impl WatchEngine {
         loop {
             let page = storage.control_events_after(from, REARM_PAGE).await?;
             if watch.wake && standing.is_none() && page.iter().any(|e| matches!(e.kind.as_str(), "decision_pending" | "halt_declared")) {
-                standing = Some(Standing::read(storage, true, true).await);
+                standing = Some(Standing::read(storage, None).await);
             }
             let now = chrono::Utc::now();
             if let Some(first) = page.iter().find(|e| {
@@ -631,7 +637,7 @@ impl WatchEngine {
             Ok(Some(event)) => {
                 let controllers = self.controller_sessions(storage).await;
                 watch_matches(&watch, &event, &controllers)
-                    && Standing::for_event(storage, &event).await.due(&event, chrono::Utc::now()) == WakeDue::Now
+                    && Standing::read(storage, Some(&event)).await.due(&event, chrono::Utc::now()) == WakeDue::Now
             }
             Ok(None) => !(watch.kinds.is_none() && watch.pending_kind.as_deref() == Some("health")),
             Err(_) => return FireOutcome::Deferred("pending event read failed"),
@@ -1473,6 +1479,26 @@ mod tests {
         assert_eq!(armed.cursor, w.cursor);
         assert!(armed.pending_since.unwrap() > first);
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, w.id, armed.pending_since.unwrap())]);
+    }
+
+    #[tokio::test]
+    async fn a_surviving_card_wakes_once_on_the_tick_without_a_new_event() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let w = r.bridge.control_watch_upsert(&r.storage, &actor, "cards", None, Some(vec!["decision_pending".into()]), true).await.unwrap();
+        r.storage.insert_tray_entry("t", "stays", "hands", QuestionKind::Choice, "Deploy?", None, None, None).await.unwrap();
+        r.journal.record(&decision("t", "stays")).await;
+        let event = r.storage.max_control_event_id().await.unwrap();
+        assert_eq!(r.storage.control_watch_by_id(w.id).await.unwrap().unwrap().pending_since, None);
+        assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
+        sqlx::query("UPDATE session_tray SET asked_at = datetime('now', '-6 seconds') WHERE choice_id = 'stays'")
+            .execute(r.storage.pool()).await.unwrap();
+        assert_eq!(r.storage.max_control_event_id().await.unwrap(), event);
+        r.bridge.scheduler_tick().await;
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, w.id, event)]);
+        r.bridge.scheduler_tick().await;
+        assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
+        assert_eq!(r.storage.control_watch_by_id(w.id).await.unwrap().unwrap().cursor, w.cursor);
     }
 
     #[tokio::test]
