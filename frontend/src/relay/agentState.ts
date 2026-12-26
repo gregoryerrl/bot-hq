@@ -2,6 +2,7 @@ import type { NeedsYou } from "../lib/attention";
 import type { SessionInfo } from "../lib/bindings";
 import { plainLine } from "../lib/plainLine";
 import { haltStanding, openCards, OVERDUE, standingWords, stoppedWord, usersMove, wakeTime, wakingWords } from "../lib/standing";
+import { parseUtcMs } from "../lib/time";
 import type { AgentHealth } from "../stores/health";
 import { anyHealth, type SessionRuntime } from "../stores/runtime";
 import { newestLine, type NewestLine } from "./model";
@@ -89,6 +90,8 @@ export interface AgentInputs {
   /** Each Driver's own newest line (`list_controller_sessions`): its session's
    *  newest can be a peer's. */
   driverSaid?: Record<string, NewestLine>;
+  /** When each session's halt was declared (`list_session_halts`). */
+  haltedAt?: Record<string, string>;
   /** The Pause of each paused session, in words (`pauseWords`). */
   paused?: Record<string, string>;
   /** Since when a session's runtime is silent, where that is known. */
@@ -130,9 +133,12 @@ export function agentRow(session: SessionInfo, input: AgentInputs): AgentRow {
   });
   const said = input.driverSaid?.[session.id] ?? newestLine(session);
   const reason = plainLine((needs?.halt ?? needs?.held)?.reason ?? "");
-  /** A declared halt's row: every word about its state, then its reason. */
+  /** A declared halt's row: every word about its state, since when first, then
+   *  its reason. */
   const halted = (state: AgentState, how: string | null): AgentRow => {
-    const row = make(state, how, runs);
+    const since = input.haltedAt?.[session.id];
+    const age = since && `$& ${span(Math.max(0, input.now - parseUtcMs(since)))} ago`;
+    const row = make(state, (age && how?.replace(/^halted/, age)) || how, runs);
     return { ...row, note: [row.note, reason].filter(Boolean).join(" — ") };
   };
   // Whose move a halt is stands in its group's name.

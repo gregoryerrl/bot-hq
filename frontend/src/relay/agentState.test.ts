@@ -131,6 +131,20 @@ describe("agentRow", () => {
     expect(agentRow(s, inputs())).toMatchObject({ state: "dormant", note: "a message starts it" });
   });
 
+  it("begins a halted row with how long ago the halt was declared", () => {
+    const s = session("a");
+    const haltedAt = { a: "2026-12-18T10:00:00Z" };
+    const note = (over: Over) => agentRow(s, inputs({ haltedAt, ...over })).note;
+    expect(note({ halts: [halt("a")] })).toBe("halted 3d ago; not running — r");
+    expect(note({ halts: [halt("a", EARLIER)] })).toBe("halted 3d ago (its wake time has passed); not running — r");
+    const driver = { session_id: "d", held: false, cannot_be_woken: null };
+    expect(note({ runtime: [live("a", "idle")], halts: [{ ...halt("a"), driver }] })).toBe("halted 3d ago — r");
+    expect(note({ halts: [{ ...halt("a"), driver: { ...driver, cannot_be_woken: "paused" } }] })).toMatch(/^halted 3d ago — its Driver cannot be woken: paused; /);
+    // Beside a card the row is the card's, and at rest its newest line has an age.
+    expect(note({ asked: ["a"], halts: [halt("a")] })).toMatch(/^1 question · halted/);
+    expect(note({ halts: [{ ...halt("a"), at_rest: true }] })).toBe("at rest; not running");
+  });
+
   it("keeps the user's move first whatever the runtime does, and says that beside it", () => {
     const s = session("a");
     const mine = (row: SessionRuntime, over: Over) => agentRow(s, inputs({ runtime: [row], ...over }));

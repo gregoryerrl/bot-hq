@@ -4,8 +4,8 @@ import type { SessionInfo, TaskView } from "../lib/bindings";
 import { sightWords } from "../lib/nativeTasks";
 import { waitingOf, waitingWords } from "../lib/standing";
 import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
-import { OnlyYouMark } from "./CardRow";
-import { onlyYouWords, queueOrder, type Card } from "./cards";
+import { OnlyYouOf } from "./CardRow";
+import { onlyYouWords, queueOrder } from "./cards";
 import { Fold } from "./Fold";
 import { asLine, HELD, taskGroups, waitsForUser } from "./model";
 import { pauseWords } from "./pauseWords";
@@ -48,19 +48,6 @@ function finishedWords(tasks: TaskView[]): string {
   say("waiting", (t) => t.run?.sight === "waiting");
   say(HELD.toLowerCase(), (t) => t.hold);
   return parts.join(" · ");
-}
-
-/** Before what a session waits on: how many of its cards are the user's alone. */
-function OnlyYouOf({ rows, sessionId }: { rows: Card[]; sessionId: string }) {
-  const words = onlyYouWords(rows, sessionId);
-  return (
-    words && (
-      <>
-        <OnlyYouMark words={words} />
-        {" · "}
-      </>
-    )
-  );
 }
 
 function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {
@@ -159,6 +146,7 @@ export function Agents() {
               return [c.session_id, asLine(own?.text, own?.at)];
             }),
           ),
+          haltedAt: Object.fromEntries(needs.halts.map((h) => [h.session_id, h.declared_at])),
           paused: Object.fromEntries([...pauses].map(([id, p]) => [id, pauseWords(p, titleOf, needs.now)])),
           silent,
         })
