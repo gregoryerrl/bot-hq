@@ -704,12 +704,8 @@ fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Arou
         if let Some(k) = parallel_at(words, primary).filter(|_| depth < MAX_NESTING) {
             let shell = Around { words: own_texts(&words[..=k]), floor: walk.last_chain, chain: own_chain, kind: ShellKind::Child };
             let around = [around, &[shell]].concat();
-            let own = own_words(&words[k + 1..]);
-            let commands = own.iter().take_while(|w| !w.text.starts_with(":::"));
-            // Which of them is the command, and which an option's value
-            // (`--colsep ' '`), is not told apart.
-            for script in commands.filter(|w| w.text.contains(char::is_whitespace)) {
-                out.extend(chained_commands(&script.text, depth + 1, walk, &around));
+            for script in parallel_scripts(&own_texts(&words[k + 1..])) {
+                out.extend(chained_commands(script, depth + 1, walk, &around));
             }
         }
         for (n, &k) in starts.iter().enumerate() {
@@ -778,6 +774,33 @@ fn parallel_at(words: &[Word], primary: usize) -> Option<usize> {
     let program = basename(&words.get(primary)?.text);
     let is_text = k > primary && (GATE_DATA_TOOLS.contains(&program) || READ_ONLY_TOOLS.contains(&program));
     (!is_text).then_some(k)
+}
+
+/// The words `parallel` may hand to a shell as they are, of all that stand
+/// behind it: its quoted command, or with none in front of the first `:::` each
+/// word behind one. Which word is the command and which an option's value
+/// (`--colsep ' '`) is not told apart.
+fn parallel_scripts(own: &[String]) -> Vec<&str> {
+    const WITH_VALUE: &[&str] = &[
+        "-j", "-P", "-a", "-S", "-N", "-n", "-L", "-l", "-I", "-C", "-d", "-E", "-s", "--jobs", "--arg-file", "--sshlogin",
+        "--max-args", "--max-lines", "--colsep", "--delimiter", "--delay", "--timeout", "--retries", "--joblog", "--results",
+        "--tagstring", "--workdir", "--wd", "--env", "--load", "--memfree", "--halt", "--tmpdir", "--shuf-n", "--block",
+        "--nice", "--basefile",
+    ];
+    let inputs = own.iter().position(|w| w.starts_with(":::")).unwrap_or(own.len());
+    let (front, inputs) = own.split_at(inputs);
+    let is_value = |at: usize| at > 0 && WITH_VALUE.contains(&front[at - 1].as_str());
+    let has_command = front.iter().enumerate().any(|(at, w)| !w.starts_with('-') && !is_value(at));
+    let mut listed = false;
+    let inputs = inputs.iter().filter(|w| {
+        // Behind `::::` stand names of files.
+        if w.starts_with(":::") {
+            listed = !w.starts_with("::::");
+        }
+        listed && !has_command
+    });
+    let scripts: Vec<&str> = front.iter().chain(inputs).map(String::as_str).collect();
+    scripts.into_iter().filter(|w| w.contains(char::is_whitespace)).collect()
 }
 
 enum ShellScript {

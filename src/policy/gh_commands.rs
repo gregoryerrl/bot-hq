@@ -311,6 +311,11 @@ mod tests {
             "parallel --env sh 'gh pr merge {}' ::: 1",
             "timeout 5 parallel 2>out 'gh pr merge {}' ::: 1",
             "timeout 5 parallel 'gh api repos/o/r/issues' ::: 1",
+            // With no command of its own it runs what stands behind `:::`.
+            "parallel ::: 'gh pr merge 5'",
+            "timeout 5 parallel -j 4 --bar ::: 'gh pr view 5' 'gh pr merge 5'",
+            "parallel :::: list ::: 'gh pr merge 5'",
+            "parallel ::: gh ::: pr ::: merge",
         ] {
             assert!(!changes(command).is_empty(), "{command}");
         }
@@ -320,6 +325,9 @@ mod tests {
             "grep -rn parallel 'gh pr merge 5'",
             "timeout 5 make >parallel 'gh pr merge 5'",
             "parallel 'echo {}' ::: 'gh pr merge 5'",
+            "parallel echo ::: 'gh pr merge 5'",
+            "parallel -j 4 echo {} ::: 'gh pr merge 5'",
+            "parallel ::: 'gh pr view 5' 'echo x'",
         ] {
             assert_eq!(said(command), Vec::<String>::new(), "{command}");
         }
