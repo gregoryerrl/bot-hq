@@ -16,4 +16,14 @@ describe("appendedPart", () => {
     expect(appendedPart(`An example:\n\n\`\`\`md\nOne.${sep("2026-12-24T08:00:00Z")}Two.\n\`\`\``)).toBeNull();
     expect(appendedPart(`\`\`\`sh\nls\n\`\`\`${sep("2026-12-24T08:00:00Z")}Two.`)).not.toBeNull();
   });
+
+  it("knows a code block's end by its own fence", () => {
+    const at = sep("2026-12-24T08:00:00Z");
+    // Inside the block another fence, or a shorter one, is text.
+    expect(appendedPart(`~~~md\n\`\`\`${at}Two.\n~~~`)).toBeNull();
+    expect(appendedPart(`\`\`\`\`md\n\`\`\`sh${at}Two.\n\`\`\`\``)).toBeNull();
+    // Closed, whatever stands in it: the part is found.
+    expect(appendedPart(`~~~md\n\`\`\`\n~~~${at}Two.`)).not.toBeNull();
+    expect(appendedPart(`\`\`\`one line\`\`\` of code.${at}Two.`)).not.toBeNull();
+  });
 });

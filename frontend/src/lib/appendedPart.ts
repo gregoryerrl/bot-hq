@@ -1,4 +1,5 @@
 import type { Element, ElementContent, Root } from "hast";
+import { openFence } from "./openFence";
 
 /** What `session_doc_write` puts between a document and a part appended to it
  *  (`src/signaling/bridge/session_docs.rs`). A plain `---` is the writer's own. */
@@ -10,8 +11,7 @@ const SEPARATOR = /\n\n---\n_appended (\d{4}-\d{2}-\d{2}T[\d:.]+Z)_\n\n/g;
 export function appendedPart(body: string): { from: number; at: string } | null {
   const last = [...body.matchAll(SEPARATOR)].pop();
   if (!last) return null;
-  const before = body.slice(0, last.index);
-  if ((before.match(/^\s*(```|~~~)/gm)?.length ?? 0) % 2 === 1) return null;
+  if (openFence(body.slice(0, last.index))) return null;
   return { from: last.index + 2, at: last[1] };
 }
 

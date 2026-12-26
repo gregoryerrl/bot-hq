@@ -1,6 +1,7 @@
 import { Markdown } from "../components/Markdown";
 import { cn } from "../lib/cn";
 import type { MarkRange } from "../lib/markRanges";
+import { openFence } from "../lib/openFence";
 
 /** Text written in Markdown, drawn by the classic renderer in Relay's palette
  *  (`rl-skin`), at the size of what surrounds it. */
@@ -37,15 +38,4 @@ export function newestPart(body: string, max = NEWEST_CHARS): { text: string; cu
   const at = [body.indexOf("\n\n", from) + 2, body.indexOf("\n", from) + 1].find((i) => i > from && i < body.length) ?? from;
   const fence = openFence(body.slice(0, at));
   return { text: (fence && `${fence}\n`) + body.slice(at), cut: true };
-}
-
-/** The fence of the code block that `text` ends inside; empty outside one. Only
- *  the same character, at least as often and alone on its line, closes it. */
-function openFence(text: string): string {
-  let open = "";
-  for (const [, mark, rest] of text.matchAll(/^[ \t]*(`{3,}|~{3,})(.*)$/gm)) {
-    if (!open) open = mark[0] === "`" && rest.includes("`") ? "" : mark;
-    else if (mark[0] === open[0] && mark.length >= open.length && !rest.trim()) open = "";
-  }
-  return open;
 }
