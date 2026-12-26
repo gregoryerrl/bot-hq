@@ -460,7 +460,8 @@ function SessionPageOf({ sessionId }: { sessionId: string }) {
                   halt={halt}
                   // This read can answer before the list the standing rests on.
                   standing={standing === "none" && driverMoves(halt?.driver) ? "driver" : standing}
-                  rows={trayRows}
+                  // With no halt it would only count the cards that stand above it.
+                  rows={halt ? trayRows : []}
                   label={(agent) => authorLabel(agent, labels)}
                   hues={hues}
                   onOpenTray={openTray}
