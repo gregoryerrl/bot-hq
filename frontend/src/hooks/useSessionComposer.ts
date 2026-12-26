@@ -277,15 +277,22 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
       }
     },
     onUnstage: async () => {
-      // After a change that is on its way, which would come back after it.
-      await inTurn(sessionId, async () => {
-        await invoke("unstage_user_response", { sessionId });
-        // Those another page staged meanwhile too.
-        const mine = stagedFor(useTrayStaging.getState().staged, sessionId);
-        handOver(sessionId, trayRows.filter((r) => r.user_only_reason && mine[r.choice_id]).map((r) => r.choice_id), false);
-      });
-      joiningRef.current.clear();
-      await refetchStaged();
+      try {
+        // After a change that is on its way, which would come back after it.
+        await inTurn(sessionId, async () => {
+          const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+          // The box takes its words for a draft again when this ends well: words
+          // that were delivered would be sent twice.
+          if (!now) throw new Error("nothing is staged any more: it was delivered, or taken back elsewhere");
+          await invoke("unstage_user_response", { sessionId, read: { held: now } });
+          // Those another page staged meanwhile too.
+          const mine = stagedFor(useTrayStaging.getState().staged, sessionId);
+          handOver(sessionId, trayRows.filter((r) => r.user_only_reason && mine[r.choice_id]).map((r) => r.choice_id), false);
+        });
+        joiningRef.current.clear();
+      } finally {
+        await refetchStaged();
+      }
     },
     onSend: async (text: string) => {
       // rc3 D34: staged answers travel WITH the message as one user response

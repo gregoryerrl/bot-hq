@@ -1,9 +1,10 @@
 import { createElement, type ReactNode } from "react";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { ChatInput } from "../components/ChatInput";
 import { useSessionComposer } from "./useSessionComposer";
 import type { StagedRead, StagedResponseView } from "../lib/bindings";
 import { useStaged } from "../relay/useStaged";
@@ -103,10 +104,13 @@ describe("useSessionComposer", () => {
       // Written only while nothing else is staged.
       read: { held: null },
     });
+    const held = { text: "later", picks: [] };
+    mockInvoke.mockImplementation(async (cmd: string) => (cmd === "get_staged_response" ? held : null));
     await act(async () => {
       await result.current.inputProps.onUnstage();
     });
-    expect(mockInvoke).toHaveBeenCalledWith("unstage_user_response", { sessionId: "s-one" });
+    // Taken back only while it still stands as it was read.
+    expect(mockInvoke).toHaveBeenCalledWith("unstage_user_response", { sessionId: "s-one", read: { held } });
   });
 
   // The radio beside a session's page stages in the same slot (`useStaged`).
@@ -253,6 +257,26 @@ describe("useSessionComposer", () => {
         await there;
       });
       expect(store()).toEqual({ staged: { "c-1": "Yes" }, held: ["c-1"] });
+    });
+
+    it.each([
+      ["before it is read again", "get_staged_response"],
+      ["before it is taken back", "unstage_user_response"],
+    ])("makes no draft of a message that was delivered %s", async (_, at) => {
+      slot = { text: "later", picks: [] };
+      const key = "bothq:draft:s-one";
+      localStorage.removeItem(key);
+      const page = await both();
+      const box = render(createElement(ChatInput, { ...page.current.page.inputProps, draftKey: key, activity: "busy" }));
+      const answer = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (cmd, args) => {
+        if (cmd === at) slot = null;
+        return answer(cmd, args);
+      });
+      fireEvent.click(box.getByRole("button", { name: "Staged" }));
+      expect(await box.findByRole("alert")).toBeInTheDocument();
+      expect(localStorage.getItem(key)).toBeNull();
+      expect(page.current.page.inputProps.staged).toBe(false);
     });
 
     it("takes everything back after a change that is on its way", async () => {
