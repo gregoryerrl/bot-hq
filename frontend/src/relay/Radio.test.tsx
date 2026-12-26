@@ -1608,6 +1608,15 @@ describe("the Driver radio", () => {
       expect(router.state.location.pathname).toBe("/relay");
     });
 
+    it("shows its Driver's new instruction as it comes", async () => {
+      lastWords = wordsIn("The parser is done.", "Do the parser.");
+      await openRow();
+      expect(await radio().findByText("Do the parser.")).toBeInTheDocument();
+      lastWords = wordsIn("The parser is done.", "Now the printer.");
+      act(() => fire("agent:messages:batch", [{ ...msg(30, "user", "system_notice", "Delegated message from driver of s-drv:\nNow the printer."), session_id: "s-b" }]));
+      expect(await radio().findByText("Now the printer.")).toBeInTheDocument();
+    });
+
     it("stays open with its document when its move changes, and says its halt once", async () => {
       lastWords = wordsIn("Waiting for the build.", "Go on.");
       workerDocs = [doc("plan", "2026-12-21T09:00:00Z")];

@@ -92,7 +92,11 @@ export function WorkerDetail({
     waited.current = false;
     rowToTop(root.current?.closest(".rl-rscroll")?.querySelector('.rl-rcard[aria-expanded="true"]'));
   }, [read.isPending]);
-  const spoke = useCallback((batch: AgentMessage[]) => batch.some((m) => m.session_id === who.id && saysSomething(m)), [who.id]);
+  // A Driver's message to it is a notice of the host's.
+  const spoke = useCallback(
+    (batch: AgentMessage[]) => batch.some((m) => m.session_id === who.id && (saysSomething(m) || m.kind === "system_notice")),
+    [who.id],
+  );
   useBatchRefresh(read.refetch, spoke);
 
   const session = desk.sessions.find((s) => s.id === who.id);
