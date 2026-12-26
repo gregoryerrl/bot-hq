@@ -982,8 +982,10 @@ Driver participant's context meter and handoff document, and does the same for
 each session under the station, whose approved gates that wait for their window
 (`list_scheduled_gates`) stand there with the classic Cancel), an Agents page
 (every open session in one state — the user's move, runtime stopped, paused,
-busy, its Driver's move, halted until a time ahead, dormant when
-`get_session_runtime` does not list it, idle — and the planner's tasks by status with their run), "+ Session" (the hosted
+busy, at rest where its ring stopped by itself (with or without a runtime), its
+Driver's move, halted until a time ahead, dormant when
+`get_session_runtime` does not list it, idle, which the page also calls at
+rest — and the planner's tasks by status with their run), "+ Session" (the hosted
 Dashboard's own new-session dialog), since slice 3 a Day page (the FOR YOU documents,
 `list_action_items`, each opened in place through `read_action_item`, as in the
 radio's Docs pane at the station its session stands under; the open cards of each station and a link that tunes the radio
