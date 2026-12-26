@@ -64,6 +64,7 @@ mod participant_changes;
 mod participant_mutations;
 mod plugin_kv;
 mod plugins;
+pub mod pool_waits;
 mod exact_text;
 pub use exact_text::{row_begins, text_facts, ExactText};
 mod projects;
@@ -373,8 +374,7 @@ impl Storage {
             // it. Reverting means opening the file once with `journal_mode` back
             // to delete; nothing in a migration can express it.
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(8)
+        let pool = pool_waits::named(SqlitePoolOptions::new().max_connections(8), "classic")
             .connect_with(opts)
             .await
             .with_context(|| format!("opening sqlite at {}", db_path.display()))?;

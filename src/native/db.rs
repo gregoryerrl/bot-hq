@@ -895,6 +895,12 @@ impl NativeDb {
     /// Open the database at `path`, creating its directory, the file and the
     /// schema when missing.
     pub async fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, |pool| pool).await
+    }
+
+    /// [`Self::open`], where `watched` may add to the pool what the app watches
+    /// it by: this area does not know of it.
+    pub async fn open_with(path: &Path, watched: impl FnOnce(SqlitePoolOptions) -> SqlitePoolOptions) -> Result<Self> {
         let dir = path.parent().context("the native database path has no directory")?;
         private_dir(dir)?;
         // An existing file is judged through a connection that cannot write,
@@ -913,8 +919,7 @@ impl NativeDb {
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
+        let pool = watched(SqlitePoolOptions::new().max_connections(4))
             .connect_with(opts)
             .await
             .with_context(|| format!("opening the native database at {}", path.display()))?;

@@ -183,6 +183,7 @@ impl Live {
                 let reads = library.clone();
                 Config {
                     local_dir: dir.join("local"),
+                    watched_pool: |pool| pool,
                     exe,
                     home: dir.join("home"),
                     files: Arc::new(library),

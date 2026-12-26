@@ -1341,6 +1341,7 @@ fn init_logging(paths: &Paths) -> tracing_appender::non_blocking::WorkerGuard {
                 .with_ansi(false)
                 .with_writer(file_writer),
         )
+        .with(bot_hq::storage::pool_waits::SlowWaits::default())
         .init();
     guard
 }

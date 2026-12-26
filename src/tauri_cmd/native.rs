@@ -449,6 +449,7 @@ pub fn start(native: &Arc<NativeHandle>, core: &Arc<CoreAppState>, emit: impl Fn
             Box::pin(async move { strict.journal_codex(said).await })
         }));
         // A pass of the check of whether the API answers again that bot-hq may not act on, likewise.
+        config.watched_pool = |pool| crate::storage::pool_waits::named(pool, "planner");
         config.api_answers = Some(Arc::new(move |seen| answers.native_api_answers(seen)));
         // Where a project's policy is: its registered Context Library folder, as for its classic sessions.
         let (roots, data_dir) = (storage.clone(), config.local_dir.parent().map(std::path::Path::to_path_buf).unwrap_or_else(|| config.local_dir.clone()));

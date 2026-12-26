@@ -78,6 +78,8 @@ pub struct Config {
     /// The app's `.local` folder: the area's own files are under `native/`
     /// in it.
     pub local_dir: PathBuf,
+    /// What the app adds to the database's pool to watch it by.
+    pub watched_pool: fn(sqlx::sqlite::SqlitePoolOptions) -> sqlx::sqlite::SqlitePoolOptions,
     /// The bot-hq program, for the turn-end hook's command.
     pub exe: PathBuf,
     /// The user's home folder: Claude Code keeps its sessions' records
@@ -215,6 +217,7 @@ impl Config {
         let reads = Arc::clone(&library);
         Self {
             local_dir,
+            watched_pool: |pool| pool,
             exe,
             home,
             files: library,
@@ -350,7 +353,7 @@ impl Native {
     pub async fn bring_up(config: Config, wanted: Wanted) -> Result<Self, String> {
         let said = |failed: anyhow::Error| format!("{failed:#}");
         let dir = native_dir(&config.local_dir);
-        let db = NativeDb::open(&NativeDb::file_under(&config.local_dir)).await.map_err(said)?;
+        let db = NativeDb::open_with(&NativeDb::file_under(&config.local_dir), config.watched_pool).await.map_err(said)?;
         let follow_ups = FollowUps::new(db.clone()).holding_for(config.watch_pace.turn_ends_held);
         if let Some(told) = config.api_answers.clone() {
             follow_ups.api_checks().tell_with(told);
@@ -1707,6 +1710,7 @@ mod tests {
         fn config(&self) -> Config {
             Config {
                 local_dir: self.local(),
+                watched_pool: |pool| pool,
                 exe: PathBuf::from("/Applications/bot-hq"),
                 home: self.dir.path().join("home"),
                 files: self.shelf.clone(),

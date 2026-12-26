@@ -165,6 +165,7 @@ async fn world() -> World {
     let handle = NativeHandle::new();
     let config = Config {
         local_dir: root.join("local"),
+        watched_pool: |pool| pool,
         exe: PathBuf::from("/Applications/bot-hq"),
         home: root.join("home"),
         files: Arc::new(library.clone()),
