@@ -10,6 +10,7 @@ import { useActivityStore } from "../stores/activity";
 import { PAUSE_DETAIL_WORDS } from "./agentState";
 import { useAim } from "./useAim";
 import { useStanding } from "./useRelayData";
+import { useWorking } from "./useStaged";
 
 const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}.`;
 
@@ -20,6 +21,7 @@ export function useSessionStateLine(sessionId: string) {
   const activity = useActivityStore((s) => s.bySession[sessionId]);
   const detail = useActivityStore((s) => s.pauseDetailBySession[sessionId]);
   const paused = activity === "paused";
+  const working = useWorking(sessionId);
   const pause = useTauriQuery<SessionPause | null>("get_session_pause", { sessionId }, { enabled: paused });
   const { cards, halt } = useStanding(sessionId);
   const waits = [
@@ -28,7 +30,7 @@ export function useSessionStateLine(sessionId: string) {
   ];
   const runs = paused
     ? `Paused${pause.data ? ` ${pausedByLine(pause.data, formatShort)}` : ""}${detail ? ` — ${PAUSE_DETAIL_WORDS[detail] ?? detail}` : ""}.`
-    : activity === "busy" || activity === "cancelling"
+    : working
       ? "A turn is running."
       : waits.length > 0
         ? null

@@ -326,6 +326,20 @@ describe("the Driver radio", () => {
     await waitFor(() => expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent("working now · tuned in · last said 20m ago"));
   });
 
+  it("says at the station and in Control that a Driver works while its box does, though its halt is on record", async () => {
+    // One word for the session ranks the halt over the turn that still ends.
+    runtime = [
+      { session_id: "s-drv", activity: "awaiting_user", slot0_busy: true, slot1_busy: false, busy_slots: ["driver"], slot0_health: null, slot1_health: null, attention: null },
+    ];
+    renderRelay();
+    const station = await radio().findByRole("region", { name: "Driver of alpha" });
+    await waitFor(() => expect(station).toHaveTextContent("working now · tuned in"));
+    expect(station).toHaveClass("rl-busy");
+    expect(await radio().findByText(/^This Driver is working/)).toBeInTheDocument();
+    fireEvent.click(radio().getByRole("tab", { name: "Control" }));
+    expect(await radio().findByRole("heading", { name: /A turn is running\.$/ })).toBeInTheDocument();
+  });
+
   it("reads its line again when the Driver halts, and not at its other tool calls", async () => {
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });

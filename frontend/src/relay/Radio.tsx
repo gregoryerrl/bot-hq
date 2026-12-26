@@ -62,7 +62,7 @@ const stationName = (s: Station) => (s.project === null ? s.title : projectName(
 export function Radio({ onTuned }: { onTuned?: (project: string | null) => void }) {
   const desk = useDesk();
   const critical = useCritical(desk);
-  const { state, stood, list, rest, docs, activity, now } = useStations(desk);
+  const { state, stood, list, rest, docs, working, now } = useStations(desk);
   const [tuned, setTuned] = useState<string | null>(null);
   const [pane, setPane] = useState<Pane>("chat");
   // A station asked for by a link: while it is set, the radio shows that
@@ -184,7 +184,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
               "rl-station",
               s === place && "rl-tunedst",
               `rl-st-${s.state}`,
-              activity[s.sessionId] === "busy" && "rl-busy",
+              working(s.sessionId) && "rl-busy",
             )}
             aria-label={s.project === null ? `${s.title}, a Driver without a project` : `Driver of ${projectName(s.project)}`}
           >
@@ -202,7 +202,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
                 <PlaceLine place={s} />
                 {/* What the two rings mean, in words. */}
                 <small className="rl-ringwords">
-                  {activity[s.sessionId] === "busy" && <b>working now · </b>}
+                  {working(s.sessionId) && <b>working now · </b>}
                   {s === place && "tuned in · "}
                   {s.project === null && "no project · "}
                   {s.saidAt ? (
