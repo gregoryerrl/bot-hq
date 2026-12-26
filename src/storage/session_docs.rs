@@ -1056,9 +1056,30 @@ pub struct UserActionDoc {
     pub slug: String,
     pub updated_at: String,
     pub done: bool,
-    /// The body's first 4,096 characters: enough for its first line. The whole
+    /// The body's first 4,096 characters: enough for its first line. Of a
+    /// script whose first command comes later, that command alone. The whole
     /// is [`Storage::user_action_body`].
     pub body: String,
+}
+
+/// How many characters of a document's body the FOR YOU list reads.
+const OPENING_CHARS: usize = 4096;
+
+/// How a document opens: its first line that says something and, when it is a
+/// script (it opens with `#!` or a code fence), its first command, which is
+/// `Some(None)` when it has none.
+fn opening(body: &str) -> (&str, Option<Option<&str>>) {
+    let fence = |l: &str| l.starts_with("```") || l.starts_with("~~~");
+    let mut lines = body.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+    let fenced = lines.next_if(|l| fence(l)).is_some_and(|l| !matches!(l[3..].trim(), "md" | "markdown"));
+    let first = lines.peek().copied().unwrap_or("");
+    let command = (fenced || first.starts_with("#!")).then(|| lines.find(|l| !(l.starts_with('#') || l.starts_with("set -") || fence(l))));
+    (first, command)
+}
+
+/// `line`, cut at 200 bytes on a character boundary.
+fn list_line(line: &str) -> &str {
+    &line[..crate::text::floor_char_boundary(line, 200)]
 }
 
 impl UserActionDoc {
@@ -1068,15 +1089,15 @@ impl UserActionDoc {
     /// the shebang, comments and `set -…` are passed over, unless there is
     /// nothing else.
     pub fn first_line(&self) -> &str {
-        let fence = |l: &str| l.starts_with("```") || l.starts_with("~~~");
-        let mut lines = self.body.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
-        let fenced = lines.next_if(|l| fence(l)).is_some_and(|l| !matches!(l[3..].trim(), "md" | "markdown"));
-        let first = lines.peek().copied().unwrap_or("");
-        let command = (fenced || first.starts_with("#!"))
-            .then(|| lines.find(|l| !(l.starts_with('#') || l.starts_with("set -") || fence(l))))
-            .flatten();
-        let first = command.unwrap_or(first);
-        &first[..crate::text::floor_char_boundary(first, 200)]
+        let (first, command) = opening(&self.body);
+        list_line(command.flatten().unwrap_or(first))
+    }
+
+    /// Whether `body` was cut before its script's first command, or in it.
+    fn cut_before_its_command(&self) -> bool {
+        let (_, command) = opening(&self.body);
+        command.is_some_and(|command| command.is_none_or(|command| self.body.trim_end().ends_with(command)))
+            && self.body.chars().count() >= OPENING_CHARS
     }
 }
 
@@ -1110,9 +1131,9 @@ impl Storage {
                 row.map(|(_, id)| id),
             ),
         };
-        Ok(sqlx::query_as(&format!(
+        let mut docs: Vec<UserActionDoc> = sqlx::query_as(&format!(
             "SELECT d.id, d.session_id, s.title, d.slug, d.updated_at, d.dismissed_at IS NOT NULL AS done, \
-                    substr(d.body, 1, 4096) AS body \
+                    substr(d.body, 1, {OPENING_CHARS}) AS body \
              FROM session_documents d JOIN sessions s ON s.id = d.session_id \
              WHERE d.kind = ?1 AND s.closed_at IS NULL AND s.archived = 0 AND ({after}) \
                AND (?4 IS NULL OR (d.dismissed_at IS NOT NULL) = ?4) \
@@ -1125,7 +1146,14 @@ impl Storage {
         .bind(limit)
         .fetch_all(&self.pool)
         .await
-        .context("read the user_action documents")?)
+        .context("read the user_action documents")?;
+        for doc in docs.iter_mut().filter(|doc| doc.cut_before_its_command()) {
+            let Some((_, whole)) = self.user_action_body(doc.id).await? else { continue };
+            if let (_, Some(Some(command))) = opening(&whole) {
+                doc.body = list_line(command).to_string();
+            }
+        }
+        Ok(docs)
     }
 
     /// One FOR YOU document of an open, unarchived session, whole:
@@ -1158,7 +1186,31 @@ impl Storage {
 
 #[cfg(test)]
 mod first_line_tests {
-    use super::UserActionDoc;
+    use super::{UserActionDoc, UserActionPage, DOC_KIND_USER_ACTION, OPENING_CHARS};
+    use crate::storage::Storage;
+
+    /// A script shows its first command also behind a header longer than what
+    /// the list reads of a document, and whole when that cut falls in it.
+    #[tokio::test]
+    async fn a_script_with_a_long_header_shows_its_first_command() {
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s1", "one", None).await.unwrap();
+        let header = |chars: usize| format!("#!/bin/sh\n# {}\n", "x".repeat(chars - 13));
+        assert_eq!(header(100).chars().count(), 100);
+        let command = "git push origin main";
+        for (slug, body) in [
+            ("in-it", format!("{}{command}\necho done", header(OPENING_CHARS - 8))),
+            ("before-it", format!("{}set -e\n{command}\necho done", header(OPENING_CHARS * 2))),
+            ("none", header(OPENING_CHARS * 2)),
+            ("prose", format!("{command}\n{}", "x".repeat(OPENING_CHARS * 2))),
+        ] {
+            s.upsert_session_document("s1", slug, &body, None).await.unwrap();
+            s.set_session_document_kind("s1", slug, Some(DOC_KIND_USER_ACTION)).await.unwrap();
+        }
+        let listed = s.user_action_docs_page(UserActionPage::ById(None), None, 10).await.unwrap();
+        let shown: Vec<_> = listed.iter().map(|d| (d.slug.as_str(), d.first_line())).collect();
+        assert_eq!(shown, [("prose", command), ("none", "#!/bin/sh"), ("before-it", command), ("in-it", command)]);
+    }
 
     #[test]
     fn a_documents_first_line_is_what_it_says_and_a_scripts_its_first_command() {
