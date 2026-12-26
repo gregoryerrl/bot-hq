@@ -1256,6 +1256,8 @@ impl SignalingBridge {
                 other => other,
             }
         };
+        self.reached("reviewed");
+        let mut read_sha = None;
         let (note, covered, live_sha) = match review {
             OutwardReview::Refuse(text) => return Err(anyhow::anyhow!(text)),
             OutwardReview::Queued { reviewer_id } => {
@@ -1301,7 +1303,8 @@ impl SignalingBridge {
                 ));
                 (None, None, None)
             }
-            OutwardReview::Covered { reviewer, rows, read_at, live_sha } => {
+            OutwardReview::Covered { reviewer, rows, read_at, body_sha, live_sha } => {
+                read_sha = body_sha;
                 let cited = covered_rows_text(&rows);
                 // #256: the card says it too; until then only the agent and
                 // the channel were told, and the card named no read at all.
@@ -1322,7 +1325,7 @@ impl SignalingBridge {
         // (The body hash, and the live text's for an edit, are recorded as the
         // row is written — `persist_question` — before the card is visible.)
         let (gate_id, existing) = PARK_LIVE_SHA
-            .scope(live_sha, self.park_reviewed_command(session_id, agent, command, &card_extra))
+            .scope(live_sha, self.park_reviewed_command(session_id, agent, command, &card_extra, read_sha))
             .await?;
         // Feedback #40: a publish that parks on PRIOR review used to leave no
         // row at all — the reviewer could not tell it had gone to the user.
@@ -1359,6 +1362,8 @@ impl SignalingBridge {
         agent: &str,
         command: &str,
         card_extra: &str,
+        // The hash of the body files as the reviewer read them, when it did.
+        read_sha: Option<String>,
     ) -> Result<(String, bool)> {
         // Duplicate suppression: an identical command already awaiting
         // approval gets the existing gate back instead of stacking a
@@ -1373,15 +1378,19 @@ impl SignalingBridge {
                 return Ok((existing, true));
             }
         }
-        let files = self.body_files_note(session_id, command, None).await;
+        // What the card pins: the text that was read; for one nobody read, the
+        // text the card names.
+        let now = self.body_files_snapshot(session_id, command).await;
+        let files = body_files_line(command, now.as_ref(), read_sha.as_deref());
+        let pinned = read_sha.or_else(|| Some(now?.ok()?.0));
         let prompt = self.gate_card_prompt(session_id, command, &format!("{files}{card_extra}")).await;
         // Park and return IMMEDIATELY (same contract as ask_user_choice). The
         // old design held the RPC open and the MCP client timed out at ~60s
         // while the human was still deciding — the agent saw "The operation
         // timed out" and could not tell queued from failed (six such ghosts in
         // the archive study).
-        let parked = self
-            .ask_user_choice_inner(
+        let parked = PARK_BODY_SHA
+            .scope(pinned, self.ask_user_choice_inner(
                 session_id.to_string(),
                 agent.to_string(),
                 prompt,
@@ -1395,7 +1404,7 @@ impl SignalingBridge {
                 None,
                 false,
                 true,
-            )
+            ))
             .await?;
         let gate_id = serde_json::from_str::<serde_json::Value>(&parked)
             .ok()
@@ -1928,31 +1937,37 @@ impl SignalingBridge {
         session_id: &str,
         command: &str,
     ) -> Option<Result<(String, Vec<(String, Vec<u8>)>), String>> {
-        use sha2::{Digest, Sha256};
-        let files = super::outward_body::extract(command).ok()?.files;
-        if files.is_empty() {
-            return None;
-        }
-        let mut hasher = Sha256::new();
-        let mut read = Vec::with_capacity(files.len());
-        for p in &files {
-            let resolved = self.resolve_body_path(session_id, command, p).await;
-            match std::fs::read(&resolved) {
-                Ok(bytes) => {
-                    hasher.update(p.as_bytes());
-                    hasher.update([0u8]);
-                    hasher.update(&bytes);
-                    hasher.update([0u8]);
-                    read.push((p.clone(), bytes));
-                }
-                Err(_) => return Some(Err(p.clone())),
-            }
-        }
-        Some(Ok((format!("{:x}", hasher.finalize()), read)))
+        let files = self.read_body_files(session_id, command).await;
+        let sha = body_files_sha(&files)?;
+        Some(sha.map(|sha| (sha, files.into_iter().filter_map(|(path, bytes)| Some((path, bytes.ok()?))).collect())))
     }
 
-    /// Record the body hash on a freshly parked or queued gate (0084), and the
-    /// pins of the scripts it runs (0096).
+    /// Every body file of `command`, read once: what is judged, shown and
+    /// pinned of a text comes from ONE such reading, so that a file which
+    /// changes meanwhile is never taken for the one that was read.
+    /// The first that cannot be read is the last one read.
+    pub(super) async fn read_body_files(&self, session_id: &str, command: &str) -> Vec<BodyFile> {
+        self.read_body_files_until(session_id, command, |read| read.is_err()).await
+    }
+
+    /// [`Self::read_body_files`] up to and with the first one `ends` says ends it.
+    async fn read_body_files_until(&self, session_id: &str, command: &str, ends: impl Fn(&std::result::Result<Vec<u8>, String>) -> bool) -> Vec<BodyFile> {
+        let mut read = Vec::new();
+        for path in super::outward_body::extract(command).unwrap_or_default().files {
+            let resolved = self.resolve_body_path(session_id, command, &path).await;
+            let bytes = std::fs::read(&resolved).map_err(|e| e.to_string());
+            let last = ends(&bytes);
+            read.push((path, bytes));
+            if last {
+                break;
+            }
+        }
+        read
+    }
+
+    /// Record the body hash on a gate a test wrote itself (0084), and the pins
+    /// of the scripts it runs (0096).
+    #[cfg(test)]
     async fn record_body_digest(&self, session_id: &str, gate_id: &str, command: &str) {
         self.record_script_pins(session_id, gate_id, command).await;
         let Some(Ok(sha)) = self.body_files_digest(session_id, command).await else { return };
@@ -2343,9 +2358,10 @@ pub(crate) enum OutwardReview {
     /// says so in the channel (feedback #40: a publish that parked on prior
     /// review left no trace the reviewer could see). `live_sha`: for an edit,
     /// the hash of the live text the delivered diff was made against and that
-    /// still stands (feedback #260); the gate records this one, never a later
-    /// read of it.
-    Covered { reviewer: String, rows: Vec<i64>, read_at: String, live_sha: Option<String> },
+    /// still stands (feedback #260). `body_sha`: the hash of the body files as
+    /// they were judged here, for a command that publishes files. The gate
+    /// records these two, never a later read of either.
+    Covered { reviewer: String, rows: Vec<i64>, read_at: String, body_sha: Option<String>, live_sha: Option<String> },
 }
 
 /// Who takes a fresh read now (`fresh_reader`): see the function.
@@ -2655,6 +2671,78 @@ fn shown_path(p: &str) -> String {
     }
 }
 
+/// A body file as its command names it, and its bytes or why they could not be
+/// read.
+pub(super) type BodyFile = (String, std::result::Result<Vec<u8>, String>);
+
+/// The text of a file's bytes, or why there is none.
+pub(super) fn body_text(bytes: &std::result::Result<Vec<u8>, String>) -> std::result::Result<&str, String> {
+    let bytes = bytes.as_ref().map_err(Clone::clone)?;
+    std::str::from_utf8(bytes).map_err(|_| "stream did not contain valid UTF-8".to_string())
+}
+
+/// Whether a body file is a text the coverage check can compare.
+fn can_be_covered(bytes: &std::result::Result<Vec<u8>, String>) -> bool {
+    body_text(bytes).is_ok_and(|text| text.len() <= 256 * 1024)
+}
+
+/// The digest of [`SignalingBridge::body_files_digest`] over one reading, or the
+/// first file that could not be read. `None` for no file.
+fn body_files_sha(files: &[BodyFile]) -> Option<std::result::Result<String, String>> {
+    use sha2::{Digest, Sha256};
+    if files.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    for (path, bytes) in files {
+        let Ok(bytes) = bytes else { return Some(Err(path.clone())) };
+        hasher.update(path.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(bytes);
+        hasher.update([0u8]);
+    }
+    Some(Ok(format!("{:x}", hasher.finalize())))
+}
+
+/// [`SignalingBridge::body_files_note`] over a reading of its files
+/// ([`SignalingBridge::body_files_snapshot`]).
+#[allow(clippy::type_complexity)]
+fn body_files_line(
+    command: &str,
+    now: Option<&std::result::Result<(String, Vec<(String, Vec<u8>)>), String>>,
+    read: Option<&str>,
+) -> String {
+    if !outward_command(command) {
+        return String::new();
+    }
+    let (digest, files) = match now {
+        None => return String::new(),
+        Some(Ok(read_now)) => read_now,
+        Some(Err(missing)) => {
+            return format!(
+                "\n\n⚠ The body file {} cannot be read now; an Approve is refused while that is so.",
+                shown_path(missing)
+            )
+        }
+    };
+    let named: Vec<String> = files
+        .iter()
+        .map(|(path, bytes)| {
+            let facts = match std::str::from_utf8(bytes) {
+                Ok(text) => crate::storage::text_facts(text),
+                Err(_) => format!("{} bytes, not text", bytes.len()),
+            };
+            format!("{} ({facts})", shown_path(path))
+        })
+        .collect();
+    let changed = if read.is_some_and(|then| then != digest) {
+        " ⚠ This changed since the reviewer read it; an Approve is refused while that is so."
+    } else {
+        ""
+    };
+    format!("\n\nPublishes {}.{changed}", named.join(", "))
+}
+
 /// A builder for the blocks of a row that shows `command` and `bodies`.
 fn exact_text_for(command: &str, bodies: &[(String, std::result::Result<String, String>)]) -> crate::storage::ExactText {
     let mut texts = vec![command];
@@ -2817,10 +2905,12 @@ impl SignalingBridge {
             Err(why) => return Ok(OutwardReview::Refuse(format!("outward publish held: {why}"))),
         };
         let mut bodies = extracted.inline;
-        for p in extracted.files {
-            let resolved = self.resolve_body_path(session_id, command, &p).await;
-            match std::fs::read_to_string(&resolved) {
-                Ok(s) if s.len() <= 256 * 1024 => bodies.push(s),
+        // One reading: what covers the text, what tells a revision, and what the
+        // card pins are the same bytes. It ends at the first file refused below.
+        let files = self.read_body_files_until(session_id, command, |read| !can_be_covered(read)).await;
+        for (p, bytes) in &files {
+            match body_text(bytes) {
+                Ok(s) if can_be_covered(bytes) => bodies.push(s.to_string()),
                 Ok(_) => {
                     return Ok(OutwardReview::Refuse(format!(
                         "outward publish held: {p} is too large to coverage-check — \
@@ -2873,11 +2963,9 @@ impl SignalingBridge {
         let veto = storage.open_targeted_veto_for_command(session_id, command).await?;
         // A body FILE that changed since the vetoed version is new content —
         // it goes to a fresh review instead (0084).
+        let body_sha = body_files_sha(&files).and_then(Result::ok);
         let body_changed = match veto.as_ref().and_then(|(_, _, sha)| sha.as_deref()) {
-            Some(vetoed_sha) => matches!(
-                self.body_files_digest(session_id, command).await,
-                Some(Ok(now)) if now != vetoed_sha
-            ),
+            Some(vetoed_sha) => body_sha.as_deref().is_some_and(|now| now != vetoed_sha),
             None => false,
         };
         let veto = if body_changed { None } else { veto };
@@ -2970,11 +3058,6 @@ impl SignalingBridge {
         if super::outward_body::replaces_a_body(command) {
             let queued = OutwardReview::Queued { reviewer_id: reviewer.id };
             let Ok(Some(live)) = self.live_body_sha(session_id, command).await else { return Ok(queued) };
-            let body_sha = match self.body_files_digest(session_id, command).await {
-                None => None,
-                Some(Ok(sha)) => Some(sha),
-                Some(Err(_)) => return Ok(queued),
-            };
             let shown = storage.edit_diff_rows(session_id, command, body_sha.as_deref(), &live, cursor).await?;
             if !shown.iter().any(|row| self.review_reads_of(session_id, |reads| {
                 reads.diff_against(*row) == Some(live.as_str())
@@ -2984,24 +3067,21 @@ impl SignalingBridge {
             }
             live_sha = Some(live);
         }
-        Ok(OutwardReview::Covered { reviewer: reviewer_slug.clone(), rows: covering, read_at, live_sha })
+        Ok(OutwardReview::Covered { reviewer: reviewer_slug.clone(), rows: covering, read_at, body_sha, live_sha })
     }
 
     /// The texts a queued outward command carries, as the reviewer should read
-    /// them, each with what it is: every body file (resolved as the command
-    /// will read it) and every inline body, byte for byte. A file that cannot
-    /// be read is a note rather than an error: the check above already refused
-    /// unreadable and oversized files before we got here.
-    async fn queued_bodies(&self, session_id: &str, command: &str) -> Vec<(String, std::result::Result<String, String>)> {
+    /// them, each with what it is: every body file, as `files` read it
+    /// ([`Self::read_body_files`]), and every inline body, byte for byte. A
+    /// file that could not be read is a note rather than an error: the check
+    /// above already refused unreadable and oversized files.
+    fn queued_bodies(command: &str, files: &[BodyFile]) -> Vec<(String, std::result::Result<String, String>)> {
         // The check above already refused every form `extract` rejects; an
         // error here degrades to the command line, which is still content.
-        let super::outward_body::OutwardBodies { files, inline } =
-            super::outward_body::extract(command).unwrap_or_default();
+        let inline = super::outward_body::extract(command).unwrap_or_default().inline;
         let mut bodies = Vec::with_capacity(files.len() + inline.len());
-        for p in files {
-            let resolved = self.resolve_body_path(session_id, command, &p).await;
-            let text = std::fs::read_to_string(&resolved).map_err(|e| e.to_string());
-            bodies.push((format!("the file {}", shown_path(&p)), text));
+        for (p, bytes) in files {
+            bodies.push((format!("the file {}", shown_path(p)), body_text(bytes).map(str::to_string)));
         }
         bodies.extend(inline.into_iter().map(|text| ("an inline body".to_string(), Ok(text))));
         bodies
@@ -3013,35 +3093,7 @@ impl SignalingBridge {
     /// ([`Self::body_files_digest`]): a file that changed since is said, and
     /// what an Approve will then do. Empty when the command publishes no file.
     async fn body_files_note(&self, session_id: &str, command: &str, read: Option<&str>) -> String {
-        if !outward_command(command) {
-            return String::new();
-        }
-        let (digest, files) = match self.body_files_snapshot(session_id, command).await {
-            None => return String::new(),
-            Some(Ok(read_now)) => read_now,
-            Some(Err(missing)) => {
-                return format!(
-                    "\n\n⚠ The body file {} cannot be read now; an Approve is refused while that is so.",
-                    shown_path(&missing)
-                )
-            }
-        };
-        let named: Vec<String> = files
-            .iter()
-            .map(|(path, bytes)| {
-                let facts = match std::str::from_utf8(bytes) {
-                    Ok(text) => crate::storage::text_facts(text),
-                    Err(_) => format!("{} bytes, not text", bytes.len()),
-                };
-                format!("{} ({facts})", shown_path(path))
-            })
-            .collect();
-        let changed = if read.is_some_and(|then| then != digest) {
-            " ⚠ This changed since the reviewer read it; an Approve is refused while that is so."
-        } else {
-            ""
-        };
-        format!("\n\nPublishes {}.{changed}", named.join(", "))
+        body_files_line(command, self.body_files_snapshot(session_id, command).await.as_ref(), read)
     }
 
     /// Queue an outward park (0080): ONE durable row, in this order, each step
@@ -3083,7 +3135,14 @@ impl SignalingBridge {
         // The same card text a direct park builds — so a promoted queued card
         // also says why it was gated and whether it was rejected before.
         let prompt = self.gate_card_prompt(session_id, command, card_extra).await;
-        let bodies = self.queued_bodies(session_id, command).await;
+        let files = self.read_body_files(session_id, command).await;
+        if let Some((path, why)) = files.iter().find_map(|(path, read)| Some((path, read.as_ref().err()?))).filter(|_| outward_command(command)) {
+            // It went away after the check. Queued, it would show no text and
+            // record no hash, and whatever stands there at approval would run.
+            anyhow::bail!("outward publish held: cannot read {path} ({why}). Nothing was queued; re-issue the command once the file is there.");
+        }
+        let bodies = Self::queued_bodies(command, &files);
+        self.reached("read");
         let mut exact = exact_text_for(command, &bodies);
         let shown = exact.command(command);
         let mut body = shown_bodies(&mut exact, &bodies);
@@ -3091,7 +3150,7 @@ impl SignalingBridge {
         // against the live body, not only the full new text (that diff is what
         // caught an undisclosed change, finding 79aa827f) — and the live body's
         // hash is re-checked before the approved edit runs (EYES, s-3158eb35).
-        let live_edit = self.live_edit_section(session_id, command).await;
+        let live_edit = self.live_edit_section(session_id, command, &files).await;
         if let Some(edit) = &live_edit {
             body.push_str("\n\n");
             body.push_str(&edit.section);
@@ -3187,7 +3246,12 @@ impl SignalingBridge {
             .insert_queued_gate_typed(session_id, &gate_id, agent, &prompt, command, approval_required, park_kind(), user_only.as_deref())
             .await?;
         if let Some(secs) = run_timeout_secs { storage.set_tray_run_timeout_secs(&gate_id, secs).await?; }
-        self.record_body_digest(session_id, &gate_id, command).await;
+        self.record_script_pins(session_id, &gate_id, command).await;
+        if let Some(Ok(sha)) = body_files_sha(&files) {
+            if let Err(e) = storage.set_tray_body_sha(&gate_id, &sha).await {
+                tracing::warn!(%gate_id, error = %e, "could not record the gate's body hash");
+            }
+        }
         if let Some(sha) = live_edit.as_ref().and_then(|edit| edit.live_sha.as_deref()) {
             if let Err(e) = storage.set_tray_live_body_sha(&gate_id, sha).await {
                 tracing::warn!(%gate_id, error = %e, "could not record the live body's hash");
@@ -3233,7 +3297,8 @@ impl SignalingBridge {
     ) {
         let Ok(Some(row)) = storage.get_tray_entry(gate_id).await else { return };
         if row.status != "queued" || row.run_started_at.is_some() { return; }
-        let revised = match self.body_files_digest(session_id, command).await {
+        let files = self.read_body_files(session_id, command).await;
+        let revised = match body_files_sha(&files) {
             Some(Ok(now)) if row.body_sha256.as_deref() != Some(now.as_str()) || row.body_row_id.is_none() => Some(now),
             _ => None,
         };
@@ -3243,7 +3308,8 @@ impl SignalingBridge {
             self.show_again_on_request(storage, session_id, &row, agent, reviewer_id).await;
             return;
         };
-        let bodies = self.queued_bodies(session_id, command).await;
+        self.reached("read");
+        let bodies = Self::queued_bodies(command, &files);
         let mut exact = exact_text_for(command, &bodies);
         let shown = exact.command(command);
         let mut body = shown_bodies(&mut exact, &bodies);
@@ -3251,7 +3317,7 @@ impl SignalingBridge {
         // gate keeps the live text it was queued against: a text that moved
         // since is refused at approval, whatever this notice shows. A gate
         // whose first notice could not read it records the one shown here.
-        let live_edit = self.live_edit_section(session_id, command).await;
+        let live_edit = self.live_edit_section(session_id, command, &files).await;
         if let Some(edit) = &live_edit {
             body.push_str("\n\n");
             body.push_str(&edit.section);
@@ -4132,6 +4198,27 @@ pub(super) fn format_command_output(out: &tool_gate::CommandOutput, known: &[Str
     s
 }
 
+/// What a test does when a park reaches the point it names, once.
+#[cfg(test)]
+pub(super) type AtPoint = (&'static str, Box<dyn FnOnce() + Send>);
+
+impl SignalingBridge {
+    /// A point of a park at which a test can change what the park read.
+    #[cfg(not(test))]
+    fn reached(&self, _point: &'static str) {}
+
+    #[cfg(test)]
+    fn reached(&self, point: &'static str) {
+        let act = {
+            let mut at = self.at_point.lock().unwrap();
+            if at.as_ref().is_some_and(|(of, _)| *of == point) { at.take() } else { None }
+        };
+        if let Some((_, act)) = act {
+            act();
+        }
+    }
+}
+
 tokio::task_local! {
     /// The `exec_kind` the park running in THIS request's future writes its
     /// row with (`prod_read`, `prod_read_configure`) — scoped to the typed
@@ -4141,6 +4228,14 @@ tokio::task_local! {
     /// The hash of the live text the edit parked in THIS request's future
     /// replaces, as the coverage check read it (feedback #260).
     static PARK_LIVE_SHA: Option<String>;
+    /// The hash of the body files the card parked in THIS request's future
+    /// publishes: as they were read, never as they are when the row is written.
+    static PARK_BODY_SHA: Option<String>;
+}
+
+/// The body files' hash for the row this future writes ([`PARK_BODY_SHA`]).
+pub(super) fn park_body_sha() -> Option<String> {
+    PARK_BODY_SHA.try_with(Clone::clone).ok().flatten()
 }
 
 /// The live text's hash for the row this future writes ([`PARK_LIVE_SHA`]).
@@ -7832,7 +7927,7 @@ mod tests {
         let note = bridge.body_files_note("s1", &cmd, None).await;
         assert!(note.contains(&format!("sha256 {} of the text with its secret-shaped values masked", sha(&shown))), "{note}");
         assert!(!note.contains(&sha(&text)), "{note}");
-        let bodies = bridge.queued_bodies("s1", &cmd).await;
+        let bodies = SignalingBridge::queued_bodies(&cmd, &bridge.read_body_files("s1", &cmd).await);
         let mut exact = exact_text_for(&cmd, &bodies);
         let block = shown_bodies(&mut exact, &bodies);
         assert!(block.contains(&sha(&shown)) && !block.contains(&sha(&text)), "{block}");
@@ -10082,6 +10177,135 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             edit.bridge.run_reviewed_auto_publications().await;
             assert_eq!(edit.repo.path().join("published").exists(), runs, "{last}");
         }
+    }
+
+    /// At `point` of the next park, write `text` into `file`, or remove it.
+    fn file_changes_at(bridge: &SignalingBridge, point: &'static str, file: &std::path::Path, text: Option<&str>) {
+        let (file, text) = (file.to_path_buf(), text.map(str::to_string));
+        *bridge.at_point.lock().unwrap() = Some((point, Box::new(move || match text {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        })));
+    }
+
+    /// The card of a text that was read before holds the hash of the text that
+    /// was read. A file that changes between the two is refused at approval.
+    #[tokio::test]
+    async fn a_file_changed_after_its_coverage_is_not_pinned_as_read() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, body) = outward_fixture(&data, &repo).await;
+        let marker = repo.path().join("ran.txt");
+        file_changes_at(&bridge, "reviewed", &repo.path().join("draft.md"), Some("Nobody read this."));
+        let gate = covered_curl_park(&bridge, &storage, eyes, &path, &body, &marker).await;
+        assert!(bridge.at_point.lock().unwrap().is_none(), "the file changed");
+        let card = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        assert_eq!(card.status, "pending");
+        let out = approve_oob(&bridge, &gate).await;
+        assert!(out.contains("NOT RUN: a body file of this command changed after it was reviewed"), "{out}");
+        assert!(!marker.exists(), "nothing ran");
+        assert!(card.prompt.contains("This changed since the reviewer read it"), "{}", card.prompt);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_edits_file_changed_after_its_coverage_is_not_pinned_as_read() {
+        let mut edit = QueuedEdit::against("Text A.").await;
+        edit.read(1).await;
+        edit.rejected().await;
+        file_changes_at(&edit.bridge, "reviewed", &edit.draft, Some("Nobody read this."));
+        edit.gate = parked(edit.bridge.park_gated_command("s1", "hands", &edit.command).await.unwrap()).0;
+        assert!(edit.bridge.at_point.lock().unwrap().is_none(), "the file changed");
+        let out = approve_oob(&edit.bridge, &edit.gate).await;
+        assert!(out.contains("NOT RUN: a body file of this command changed after it was reviewed"), "{out}");
+        assert!(!edit.repo.path().join("published").exists(), "the edit did not run");
+    }
+
+    /// The notice, its diff and the recorded hash are one reading of the file:
+    /// a change (`then`, `None`: the file is gone) while a gate is queued, or
+    /// revised, is in none of them, and is refused at approval.
+    #[cfg(unix)]
+    async fn a_notice_is_one_reading(revised: bool, then: Option<&str>) {
+        let mut edit = QueuedEdit::against("Text A.").await;
+        if !revised {
+            edit.bridge.withdraw_question(&edit.gate, None).await;
+        }
+        std::fs::write(&edit.draft, "The text as read.").unwrap();
+        file_changes_at(&edit.bridge, "read", &edit.draft, then);
+        edit.gate = edit.issued_and_queued().await;
+        assert!(edit.bridge.at_point.lock().unwrap().is_none(), "the file changed");
+        let notice = edit.notice().await;
+        assert!(notice.contains("+The text as read.") && !notice.contains("Nobody read this."), "{notice}");
+        assert_eq!(notice.matches("The text as read.").count(), 2, "whole, and in the diff: {notice}");
+        let row = edit.storage.get_tray_entry(&edit.gate).await.unwrap().unwrap();
+        edit.read(1).await;
+        std::fs::write(&edit.draft, "Nobody read this.").unwrap();
+        let out = approve_oob(&edit.bridge, &edit.gate).await;
+        assert!(out.contains("NOT RUN: a body file of this command changed after it was reviewed"), "{out}");
+        assert!(!edit.repo.path().join("published").exists(), "the edit did not run");
+        std::fs::write(&edit.draft, "The text as read.").unwrap();
+        let now = edit.bridge.body_files_digest("s1", &edit.command).await.unwrap().unwrap();
+        assert_eq!(row.body_sha256.as_deref(), Some(now.as_str()), "the hash is of the text shown");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_queued_notice_is_one_reading_of_a_file_that_changes() {
+        a_notice_is_one_reading(false, Some("Nobody read this.")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_queued_notice_is_one_reading_of_a_file_that_goes_away() {
+        a_notice_is_one_reading(false, None).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revised_notice_is_one_reading_of_a_file_that_changes() {
+        a_notice_is_one_reading(true, Some("Nobody read this.")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revised_notice_is_one_reading_of_a_file_that_goes_away() {
+        a_notice_is_one_reading(true, None).await;
+    }
+
+    /// A file that cannot be read ends the reading: what stands behind it, a
+    /// large one or a pipe, is not waited for.
+    #[tokio::test]
+    async fn the_first_file_that_cannot_be_read_ends_the_reading() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, _storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let two = |first: &str| format!("gh issue comment 5 --body-file {first}; gh issue comment 6 --body-file {path}");
+        assert_eq!(bridge.read_body_files("s1", &two(&path)).await.len(), 2);
+        let read = bridge.read_body_files("s1", &two(&posix_path(&repo.path().join("gone.md")))).await;
+        assert!(read.len() == 1 && read[0].1.is_err(), "{read:?}");
+        // The coverage check ends at the first file it refuses.
+        for (name, bytes, why) in [("bytes.md", vec![0xff], "cannot read"), ("large.md", vec![b'a'; 256 * 1024 + 1], "is too large")] {
+            let first = repo.path().join(name);
+            std::fs::write(&first, bytes).unwrap();
+            let command = two(&posix_path(&first));
+            assert_eq!(bridge.read_body_files_until("s1", &command, |read| !can_be_covered(read)).await.len(), 1, "{name}");
+            let OutwardReview::Refuse(said) = bridge.outward_review_check("s1", "hands", &command).await.unwrap() else { panic!("{name}") };
+            assert!(said.contains(why) && said.contains(name), "{said}");
+        }
+    }
+
+    /// A file that is gone when the notice is built queues nothing: a gate
+    /// without its text, and without its hash, could run with any other.
+    #[tokio::test]
+    async fn a_publish_whose_file_is_gone_is_not_queued() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        file_changes_at(&bridge, "reviewed", &repo.path().join("draft.md"), None);
+        let refused = bridge.park_gated_command("s1", "hands", &format!("gh issue comment 5 --body-file {path}")).await;
+        assert!(refused.is_err_and(|e| e.to_string().contains("outward publish held: cannot read")));
+        assert!(storage.queued_gates_for_session("s1").await.unwrap().is_empty());
     }
 
     /// A notice posted again, after a pass or for a changed roster, shows the

@@ -536,12 +536,13 @@ impl SignalingBridge {
 
     /// For a queued EDIT (feedback #60's first point): the section the
     /// reviewer's message gains — the diff of the approved body against the
-    /// live one — with the live body's hash. `None` for anything that is not
-    /// such an edit.
+    /// live one — with the live body's hash. `files`: the command's body files
+    /// as the message shows them. `None` for anything that is not such an edit.
     pub(super) async fn live_edit_section(
         &self,
         session_id: &str,
         command: &str,
+        files: &[super::action_gate::BodyFile],
     ) -> Option<LiveEdit> {
         let publish = gh_publish(command).ok()?;
         if !matches!(publish.kind, GhPublishKind::IssueEdit | GhPublishKind::PrEdit) {
@@ -550,8 +551,8 @@ impl SignalingBridge {
         let approved = match &publish.body {
             PublishedBody::Inline(text) => text.clone(),
             PublishedBody::File(path) => {
-                let resolved = self.resolve_body_path(session_id, command, path).await;
-                std::fs::read_to_string(&resolved).ok()?
+                let (_, bytes) = files.iter().find(|(file, _)| file == path)?;
+                super::action_gate::body_text(bytes).ok()?.to_string()
             }
         };
         match self.live_body(session_id, command).await {

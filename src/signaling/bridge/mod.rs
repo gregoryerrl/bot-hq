@@ -770,6 +770,9 @@ pub struct SignalingBridge {
     webview_eval_override: std::sync::Mutex<Option<crate::signaling::webview_js::EvalOverride>>,
     #[cfg(test)]
     direct_spawn_barrier: std::sync::Mutex<Option<Arc<direct_commands::SpawnBarrier>>>,
+    /// What a test does at a named point of a park (`action_gate.rs`, `reached`).
+    #[cfg(test)]
+    at_point: std::sync::Mutex<Option<action_gate::AtPoint>>,
     /// The `gh` an approved publish is read back with (`readback`, feedback
     /// #57 #60 #97): unset, the gate shell's own `gh`; a test sets a fake.
     gh_program: std::sync::OnceLock<PathBuf>,
@@ -1073,6 +1076,8 @@ impl SignalingBridge {
             webview_eval_override: std::sync::Mutex::new(None),
             #[cfg(test)]
             direct_spawn_barrier: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            at_point: Default::default(),
             gh_program: std::sync::OnceLock::new(),
             terminals: std::sync::OnceLock::new(),
             session_close_gate: Mutex::new(HashMap::new()),

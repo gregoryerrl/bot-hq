@@ -993,7 +993,11 @@ impl SignalingBridge {
         // card's event goes out — so an approval can never land on a row
         // that has no hash yet (EYES 16629ec7 nit).
         if let Some(command) = command_text {
-            if let Some(Ok(sha)) = self.body_files_digest(session_id, command).await {
+            let sha = match super::action_gate::park_body_sha() {
+                Some(sha) => Some(sha),
+                None => self.body_files_digest(session_id, command).await.and_then(Result::ok),
+            };
+            if let Some(sha) = sha {
                 if let Err(e) = storage.set_tray_body_sha(choice_id, &sha).await {
                     tracing::warn!(?e, choice_id, "could not record the gate's body hash");
                 }
