@@ -583,6 +583,22 @@ mod tests {
         (index, task)
     }
 
+    /// Asks about the open sessions and stops where it has to read which those
+    /// are: every connection is taken, so no answer can be there however fast
+    /// one would come. They are free again when this returns.
+    async fn stopped_at_the_sessions<'a>(
+        storage: &'a Storage,
+        index: &'a RecordIndex,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<FindAnswer, AppError>> + use<'a>>> {
+        let mut taken = Vec::new();
+        for _ in 0..storage.pool().options().get_max_connections() {
+            taken.push(storage.pool().acquire().await.unwrap());
+        }
+        let mut question = Box::pin(asked(storage, index, FindQuestion { open: Some(true), ..typed("zebra") }, None));
+        assert!(futures::poll!(&mut question).is_pending());
+        question
+    }
+
     /// Questions stand in the order they were asked: one that first reads which
     /// sessions it is about does not take the place of a later one.
     #[tokio::test]
@@ -593,17 +609,22 @@ mod tests {
         storage.create_session("s1", "one", None).await.unwrap();
         storage.post_to_channel("s1", "participant", Some("hands"), "text", "a zebra", None).await.unwrap();
         let (index, task) = complete(&path).await;
-        let mut older = Box::pin(asked(&storage, &index, FindQuestion { open: Some(true), ..typed("zebra") }, None));
-        assert!(futures::poll!(&mut older).is_pending());
+        let older = stopped_at_the_sessions(&storage, &index).await;
         assert_eq!(rows(&storage, &index, typed("zebra")).await.len(), 1);
         assert!(matches!(older.await.unwrap(), FindAnswer::Replaced));
         // Asked alone it is answered.
         assert_eq!(rows(&storage, &index, FindQuestion { open: Some(true), ..typed("zebra") }).await.len(), 1);
         task.abort();
-        // And so before the index is open.
+    }
+
+    /// And so before the index is open.
+    #[tokio::test]
+    async fn an_older_question_never_replaces_a_newer_one_before_the_index_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bot-hq.db");
+        let storage = Storage::open(&path).await.unwrap();
         let index = RecordIndex::new(&path, crate::policy::secret_scan::redact, |_| None);
-        let mut older = Box::pin(asked(&storage, &index, FindQuestion { open: Some(true), ..typed("zebra") }, None));
-        assert!(futures::poll!(&mut older).is_pending());
+        let older = stopped_at_the_sessions(&storage, &index).await;
         assert!(matches!(asked(&storage, &index, typed("zebra"), None).await.unwrap(), FindAnswer::NotYet));
         assert!(matches!(older.await.unwrap(), FindAnswer::Replaced));
     }

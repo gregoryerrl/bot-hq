@@ -358,6 +358,7 @@ async fn the_cards_are_read_a_batch_at_a_time() {
 /// in turn and the cards grow there.
 #[tokio::test]
 async fn cards_that_grow_while_they_are_read_stay_a_batch() {
+    let mut stopped = 0;
     for waits in 1..60 {
         let f = fixture().await;
         for n in 0..10 {
@@ -383,12 +384,15 @@ async fn cards_that_grow_while_they_are_read_stay_a_batch() {
             ended
         };
         assert!(indexer.counts.text_bytes < 1_100_000, "stopped at wait {waits}, one batch held {} bytes", indexer.counts.text_bytes);
-        if ended {
-            // Every wait had its turn.
-            return assert!(waits > 2, "{waits}");
+        // An answer can be there before it is waited for, so a round can end
+        // early: the last one comes after enough were stopped.
+        if !ended {
+            stopped += 1;
+        } else if stopped >= 2 {
+            return;
         }
     }
-    panic!("it never came to an end");
+    panic!("it never came to an end, or only {stopped} rounds were stopped");
 }
 
 /// A sweep ends at the last card there was when it began, however fast others
@@ -508,6 +512,7 @@ async fn a_file_written_anew_while_it_is_read_is_no_trouble() {
     f.file(0, "alpha", "a.md", &[("A", "zebra")]).await;
     let (index, mut indexer) = f.indexed().await;
     let zebra = question("zebra");
+    let mut stopped = 0;
     for waits in 1..60 {
         // The newest file's number is given again when it goes, so another one
         // is written after it: then its number is gone with it.
@@ -526,13 +531,20 @@ async fn a_file_written_anew_while_it_is_read_is_no_trouble() {
         }
         f.file(waits, "alpha", "a.md", &[("A", "zebra")]).await;
         while indexer.sweep_library().await.unwrap() {}
+        let ended = read.is_some();
         match read {
-            // Every wait had its turn.
-            Some(whole) => return assert!(whole.unwrap().is_some() && waits > 4, "{waits}"),
+            Some(whole) => assert!(whole.unwrap().is_some(), "{waits}"),
             None => assert!(reading.await.is_ok(), "stopped at wait {waits}"),
         }
+        // An answer can be there before it is waited for, so a round can end
+        // early: the last one comes after enough were stopped.
+        if !ended {
+            stopped += 1;
+        } else if stopped >= 4 {
+            return;
+        }
     }
-    panic!("it never came to an end");
+    panic!("it never came to an end, or only {stopped} rounds were stopped");
 }
 
 /// The number that opens a file is of the same moment as the text that is shown:
@@ -544,6 +556,7 @@ async fn a_hit_never_gets_the_number_of_the_file_that_took_its_place() {
     let (index, mut indexer) = f.indexed().await;
     let zebra = question("zebra");
     let mut listed = f.db.upsert_cl_index("alpha", "a.md", "", None).await.unwrap();
+    let mut stopped = 0;
     for waits in 1..60 {
         f.file(waits, "alpha", "a.md", &[("A", "zebra")]).await;
         while indexer.sweep_library().await.unwrap() {}
@@ -571,13 +584,16 @@ async fn a_hit_never_gets_the_number_of_the_file_that_took_its_place() {
             let Place::Library { file, .. } = whole.place else { panic!("{:?}", whole.place) };
             assert_eq!(file, Some(listed), "stopped at wait {waits}");
         }
-        if ended {
-            // Every wait had its turn.
-            return assert!(waits > 4, "{waits}");
+        // An answer can be there before it is waited for, so a round can end
+        // early: the last one comes after enough were stopped.
+        if !ended {
+            stopped += 1;
+        } else if stopped >= 4 {
+            return;
         }
         listed = next;
     }
-    panic!("it never came to an end");
+    panic!("it never came to an end, or only {stopped} rounds were stopped");
 }
 
 /// The index gives a file's number again once the file with the highest one is
@@ -590,6 +606,7 @@ async fn a_hit_is_never_read_from_the_file_that_got_its_files_number() {
     let zebra = question("zebra");
     let mut numbers = read_options(&f.path.with_file_name(FILE_NAME)).connect().await.unwrap();
     let mut number = async || -> i64 { sqlx::query_scalar("SELECT id FROM file").fetch_one(&mut numbers).await.unwrap() };
+    let mut stopped = 0;
     for waits in 1..60 {
         f.file(0, "alpha", "b.md", &[]).await;
         f.file(waits, "alpha", "a.md", &[("A", "zebra")]).await;
@@ -617,12 +634,15 @@ async fn a_hit_is_never_read_from_the_file_that_got_its_files_number() {
         if let Some(whole) = whole.unwrap() {
             assert!(whole.sections[0].1.text.contains("zebra"), "stopped at wait {waits}: {:?}", whole.place);
         }
-        if ended {
-            // Every wait had its turn.
-            return assert!(waits > 4, "{waits}");
+        // An answer can be there before it is waited for, so a round can end
+        // early: the last one comes after enough were stopped.
+        if !ended {
+            stopped += 1;
+        } else if stopped >= 4 {
+            return;
         }
     }
-    panic!("it never came to an end");
+    panic!("it never came to an end, or only {stopped} rounds were stopped");
 }
 
 /// A file of the Library is found by its text, its headings and its path, in no
