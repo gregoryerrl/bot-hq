@@ -9356,6 +9356,44 @@ mod tests {
         assert_eq!(status_of(&storage, &gate).await, "pending", "read, so it goes on to the user");
     }
 
+    /// #281: a cut-off does not prove that the limit ended. The outside
+    /// message that caused that showing has still done its work for each gate.
+    #[tokio::test]
+    async fn one_outside_message_shows_each_gate_at_the_limit_once() {
+        use super::super::TurnEnd;
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _) = outward_fixture(&data, &repo).await;
+        let mut ring = ring_for(&bridge).await;
+        let (proof, _running) = controller_beside(&bridge, &storage).await;
+        let (a, b, _) = two_queued_and_read(&bridge, &storage, eyes, &repo, &path).await;
+        let bodies = async || [body_row_of(&storage, &a).await, body_row_of(&storage, &b).await];
+        let mut shown = bodies().await;
+        bridge.note_rows_dealt("s1", eyes, 1, shown);
+        bridge.reviewer_turn_ended("s1", eyes, 1, TurnEnd::AtLimit, false).await;
+        for (epoch, request) in [(2, "first"), (3, "later")] {
+            control(&bridge, &proof, serde_json::json!({
+                "action":"send","session_id":"s1","request_id":request,"text":"go on"
+            })).await;
+            in_one_millisecond(&bridge, &storage, eyes).await;
+            bridge.show_idle_reviews_again().await;
+            let next = bodies().await;
+            assert!(next[0] > shown[0] && next[1] > shown[1], "{shown:?} -> {next:?}");
+            shown = next;
+            for row in shown {
+                deal(&bridge, &storage, eyes, row, epoch).await;
+            }
+            bridge.reviewer_turn_ended("s1", eyes, epoch, TurnEnd::CutOff, false).await;
+            drain(&mut ring);
+            for _ in 0..3 {
+                bridge.show_idle_reviews_again().await;
+            }
+            assert_eq!(bodies().await, shown, "the same message cannot trigger another showing");
+            assert!(summons_in(&drain(&mut ring)).is_empty());
+            assert!(storage.pending_gate_ids("s1").await.unwrap().is_empty());
+        }
+    }
+
     /// A message from before the stop asks for nothing: however often the
     /// background pass looks, the stop stands, the gate stays among those the
     /// watchdog names, and nobody is summoned.

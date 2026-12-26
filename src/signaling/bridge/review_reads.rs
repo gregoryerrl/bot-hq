@@ -83,6 +83,9 @@ struct Tries {
     stopped: Option<Stopped>,
     /// The body row a background pass found without a live reader.
     idle: Option<i64>,
+    /// The outside message that last caused a new showing of THIS gate.
+    /// Cutting that turn off leaves the provider limit standing (#281).
+    last_request: i64,
     /// The first notice of the text the gate has now. What the turn of an
     /// earlier one did is not counted here.
     text_from: i64,
@@ -265,13 +268,14 @@ impl ReviewReads {
     /// starts over. False when it had not stopped.
     pub(super) fn start_over(&mut self, gate: &str) -> bool {
         let Some(tries) = self.tries.get_mut(gate).filter(|tries| tries.stopped.is_some()) else { return false };
-        *tries = Tries { text_from: tries.text_from, ..Tries::default() };
+        *tries = Tries { text_from: tries.text_from, last_request: tries.last_request, ..Tries::default() };
         true
     }
 
     /// `gate` has another text, shown to nobody yet: its first notice is `row`.
     pub(super) fn new_text(&mut self, gate: &str, row: i64) {
-        self.tries.insert(gate.to_string(), Tries { text_from: row, ..Tries::default() });
+        let tries = self.tries.entry(gate.to_string()).or_default();
+        *tries = Tries { text_from: row, last_request: tries.last_request, ..Tries::default() };
     }
 
     /// A background pass found `gate`'s body unread and nobody reading it.
@@ -444,7 +448,7 @@ impl SignalingBridge {
         }
         match self.review_reads_of(session_id, |reads| reads.not_read(gate, body_row, end, newest)) {
             Next::ShowAgain => {
-                self.show_again(storage, session_id, gate, body_row, &shown_again_because(gate, end), reviewer.id, summon).await;
+                self.show_again(storage, session_id, gate, body_row, &shown_again_because(gate, end), reviewer.id, summon, None).await;
             }
             Next::Stopped | Next::Old => {}
             Next::Stop { passes } => {
@@ -491,13 +495,15 @@ impl SignalingBridge {
     /// Whether a gate that waits is shown again now, because somebody asked for
     /// it: the user's or a controller's answer to its card, or a message of
     /// either into the session since it stopped, or since its reviewer met the
-    /// provider's limit. Returns the line the notice begins with.
-    async fn asked_to_show_again(&self, storage: &Storage, row: &SessionTrayEntry, reviewer: &Participant) -> Option<String> {
+    /// provider's limit. Keep the triggering message id across the write:
+    /// a later message can arrive while the notice is being posted.
+    async fn asked_to_show_again(&self, storage: &Storage, row: &SessionTrayEntry, reviewer: &Participant) -> Option<(String, Option<i64>)> {
         let (session, gate) = (row.session_id.as_str(), &row.choice_id);
         let (stopped, limited) = self.review_reads_of(session, |reads| {
             (reads.stopped(gate).cloned(), reads.at_limit_after(reviewer.id))
         });
         let mut lead = None;
+        let mut outside = None;
         if let Some(stopped) = &stopped {
             let card = storage.get_tray_entry(&crate::storage::unread_card_id(gate, row.body_row_id?)).await.ok()?;
             let Some(card) = card else {
@@ -519,12 +525,18 @@ impl SignalingBridge {
             // turn met it changes nothing.
             let after = stopped.map(|s| s.after).max(limited)?;
             let newest = storage.newest_message_from_outside(session).await.ok()??;
-            lead = (newest > after).then_some("a message reached this session");
+            if newest <= after || self.review_reads_of(session, |r| r.tries.get(gate).is_some_and(|t| newest <= t.last_request)) {
+                return None;
+            }
+            outside = Some(newest);
+            lead = Some("a message reached this session");
         }
         // Nobody asked: the stop stands, and with it what names the gate.
         let why = lead?;
-        self.review_reads_of(session, |reads| reads.start_over(gate));
-        Some(format!("{SHOWN_AGAIN} {gate} is still queued, and {why}. One line that says you read it is enough; a pass is not a read."))
+        if outside.is_none() {
+            self.review_reads_of(session, |reads| reads.start_over(gate));
+        }
+        Some((format!("{SHOWN_AGAIN} {gate} is still queued, and {why}. One line that says you read it is enough; a pass is not a read."), outside))
     }
 
     /// Withdraw the cards about gates that were shown again since, or that
@@ -559,7 +571,7 @@ impl SignalingBridge {
             "{SHOWN_AGAIN} {gate} is still queued, and {agent} issued it again. One line that says you read \
              it is enough; a pass is not a read."
         );
-        self.show_again(storage, session_id, gate, body_row, &lead, reviewer_id, true).await;
+        self.show_again(storage, session_id, gate, body_row, &lead, reviewer_id, true, None).await;
     }
 
     /// The session's close was asked for again while its recap is queued.
@@ -585,8 +597,14 @@ impl SignalingBridge {
         lead: &str,
         reviewer_id: i64,
         summon: bool,
+        outside: Option<i64>,
     ) {
         let _one = self.showing_again.lock().await;
+        if let Some(id) = outside {
+            if self.review_reads_of(session_id, |r| r.tries.get(gate).is_some_and(|t| id <= t.last_request)) {
+                return;
+            }
+        }
         let waits = matches!(storage.get_tray_entry(gate).await, Ok(Some(row))
             if row.status == crate::storage::TRAY_STATUS_QUEUED && row.run_started_at.is_none() && row.body_row_id == Some(body_row));
         if !waits {
@@ -618,7 +636,12 @@ impl SignalingBridge {
         };
         self.review_reads_of(session_id, |reads| reads.same_diff(body_row, posted.message_id()));
         match storage.move_queued_body_row(gate, body_row, posted.message_id()).await {
-            Ok(true) => {}
+            Ok(true) => if let Some(id) = outside {
+                self.review_reads_of(session_id, |reads| {
+                    reads.start_over(gate);
+                    reads.tries.entry(gate.into()).or_default().last_request = id;
+                });
+            },
             Ok(false) => return,
             Err(e) => {
                 tracing::warn!(%gate, error = %e, "could not point a queued gate at its body shown again");
@@ -691,8 +714,8 @@ impl SignalingBridge {
         let dealt = storage.cursor_for(reviewer.id).await.is_ok_and(|cursor| body_row <= cursor);
         let seen = self.review_reads_of(session, |reads| reads.seen(reviewer.id, body_row));
         if dealt && !matches!(seen, Seen::Read { .. } | Seen::Open) {
-            if let Some(lead) = self.asked_to_show_again(storage, row, &reviewer).await {
-                self.show_again(storage, session, &row.choice_id, body_row, &lead, reviewer.id, true).await;
+            if let Some((lead, outside)) = self.asked_to_show_again(storage, row, &reviewer).await {
+                self.show_again(storage, session, &row.choice_id, body_row, &lead, reviewer.id, true, outside).await;
                 return;
             }
         }
