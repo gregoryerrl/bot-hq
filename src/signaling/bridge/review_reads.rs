@@ -81,6 +81,9 @@ struct Tries {
     stopped: Option<Stopped>,
     /// The body row a background pass found without a live reader.
     idle: Option<i64>,
+    /// The first notice of the text the gate has now. What the turn of an
+    /// earlier one did is not counted here.
+    text_from: i64,
 }
 
 /// Since when a gate is not shown any more, and after what. `after`: the newest
@@ -102,6 +105,8 @@ pub(super) enum Next {
     Stop { passes: bool },
     /// That was said before.
     Stopped,
+    /// The gate has a later notice: nothing follows from this one.
+    Old,
 }
 
 /// One session's record.
@@ -235,6 +240,9 @@ impl ReviewReads {
         if tries.stopped.is_some() {
             return Next::Stopped;
         }
+        if row < tries.text_from || tries.counted.is_some_and(|counted| row < counted) {
+            return Next::Old;
+        }
         if tries.counted != Some(row) {
             tries.counted = Some(row);
             match end {
@@ -254,11 +262,14 @@ impl ReviewReads {
     /// A gate that had stopped being shown is to be shown again: its count
     /// starts over. False when it had not stopped.
     pub(super) fn start_over(&mut self, gate: &str) -> bool {
-        if !self.tries.get(gate).is_some_and(|tries| tries.stopped.is_some()) {
-            return false;
-        }
-        self.tries.remove(gate);
+        let Some(tries) = self.tries.get_mut(gate).filter(|tries| tries.stopped.is_some()) else { return false };
+        *tries = Tries { text_from: tries.text_from, ..Tries::default() };
         true
+    }
+
+    /// `gate` has another text, shown to nobody yet: its first notice is `row`.
+    pub(super) fn new_text(&mut self, gate: &str, row: i64) {
+        self.tries.insert(gate.to_string(), Tries { text_from: row, ..Tries::default() });
     }
 
     /// A background pass found `gate`'s body unread and nobody reading it.
@@ -278,9 +289,16 @@ impl ReviewReads {
         }
     }
 
-    /// Drop the counts of gates that wait no longer.
-    pub(super) fn keep_gates(&mut self, waiting: &HashSet<String>) {
-        self.tries.retain(|gate, _| waiting.contains(gate));
+    #[cfg(test)]
+    pub(super) fn counted_gates(&self) -> Vec<String> {
+        self.tries.keys().cloned().collect()
+    }
+
+    /// Drop the counts of the gates among `counted` that are not `queued`.
+    /// `counted` was taken before `queued` was read, so a count that began
+    /// after that reading stays.
+    fn drop_settled(&mut self, counted: &HashSet<String>, queued: &HashSet<String>) {
+        self.tries.retain(|gate, _| queued.contains(gate) || !counted.contains(gate));
     }
 }
 
@@ -420,7 +438,7 @@ impl SignalingBridge {
             Next::ShowAgain => {
                 self.show_again(storage, session_id, gate, body_row, &shown_again_because(gate, end), reviewer.id, summon).await;
             }
-            Next::Stopped => {}
+            Next::Stopped | Next::Old => {}
             Next::Stop { passes } => {
                 let why = unread_because(&reviewer.slug, passes);
                 let again = asked_again_by(&row.kind);
@@ -604,6 +622,26 @@ impl SignalingBridge {
         }
     }
 
+    /// Drop the counts of gates that wait no longer. A gate waits while it is
+    /// queued, also while its text is replaced and it points at no notice.
+    async fn drop_settled_counts(&self, storage: &Storage) {
+        let counted: HashSet<String> = {
+            let sessions = self.review_reads.lock().unwrap_or_else(|p| p.into_inner());
+            sessions.values().flat_map(|reads| reads.tries.keys().cloned()).collect()
+        };
+        let queued = match storage.queued_gate_ids().await {
+            Ok(queued) => queued.into_iter().collect(),
+            Err(error) => {
+                tracing::warn!(%error, "the queued gates could not be read; every count stays");
+                return;
+            }
+        };
+        self.reached("gates read");
+        for reads in self.review_reads.lock().unwrap_or_else(|p| p.into_inner()).values_mut() {
+            reads.drop_settled(&counted, &queued);
+        }
+    }
+
     /// The background pass: a gate whose body was dealt and not read, and whose
     /// reviewer holds no turn. That is a turn whose ending never came (its
     /// process died, the ring released it) and nobody else would notice. It also
@@ -612,6 +650,7 @@ impl SignalingBridge {
     pub(super) async fn show_idle_reviews_again(&self) {
         let Some(storage) = self.storage.lock().await.clone() else { return };
         self.withdraw_settled_unread_cards(&storage).await;
+        self.drop_settled_counts(&storage).await;
         let waiting = match storage.gates_waiting_for_a_read().await {
             Ok(waiting) => waiting,
             Err(error) => {
@@ -619,10 +658,6 @@ impl SignalingBridge {
                 return;
             }
         };
-        let gates: HashSet<String> = waiting.iter().map(|row| row.choice_id.clone()).collect();
-        for reads in self.review_reads.lock().unwrap_or_else(|p| p.into_inner()).values_mut() {
-            reads.keep_gates(&gates);
-        }
         for row in waiting {
             let session = row.session_id.as_str();
             // No ring: nobody can be dealt a turn, and the ring's start looks
@@ -838,8 +873,18 @@ mod tests {
         assert_eq!(reads.not_read("h", 3, None, 9), Next::ShowAgain, "nothing known of the turn counts as neither");
         assert_eq!(reads.not_read("h", 4, Some(TurnEnd::Failed), 9), Next::ShowAgain);
         assert_eq!(reads.not_read("h", 5, Some(TurnEnd::CutOff), 9), Next::Stop { passes: false });
-        reads.keep_gates(&Default::default());
+        reads.drop_settled(&HashSet::from(["h".to_string()]), &HashSet::new());
         assert!(!reads.start_over("h"));
+
+        // A notice the gate has left behind says nothing, in whatever order.
+        assert_eq!(reads.not_read("n", 5, Some(TurnEnd::Passed), 9), Next::ShowAgain);
+        assert_eq!(reads.not_read("n", 4, Some(TurnEnd::Passed), 9), Next::Old);
+        reads.new_text("n", 7);
+        assert_eq!(reads.not_read("n", 5, Some(TurnEnd::Passed), 9), Next::Old);
+        assert_eq!(reads.not_read("n", 7, Some(TurnEnd::Passed), 9), Next::ShowAgain);
+        assert_eq!(reads.not_read("n", 8, Some(TurnEnd::Passed), 9), Next::Stop { passes: true });
+        assert!(reads.start_over("n"));
+        assert_eq!(reads.not_read("n", 5, Some(TurnEnd::Passed), 9), Next::Old);
 
         for row in 1..=9 {
             assert_eq!(reads.not_read("l", row, Some(TurnEnd::AtLimit), 9), Next::ShowAgain, "a provider's limit is no try");

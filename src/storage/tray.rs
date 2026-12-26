@@ -589,6 +589,13 @@ impl Storage {
         )).fetch_all(&self.pool).await.context("reading the gates that wait for a read")
     }
 
+    /// Every queued gate, also one that points at no notice because its text is
+    /// being replaced.
+    pub(crate) async fn queued_gate_ids(&self) -> Result<Vec<String>> {
+        sqlx::query_scalar("SELECT choice_id FROM session_tray WHERE status = 'queued'")
+            .fetch_all(&self.pool).await.context("reading the queued gates")
+    }
+
     /// The open cards about an unread gate ([`unread_card_id`]) that say what
     /// is true no longer: the gate was shown again, or waits for no read.
     pub async fn settled_unread_cards(&self) -> Result<Vec<String>> {

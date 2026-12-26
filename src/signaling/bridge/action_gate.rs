@@ -3431,13 +3431,16 @@ impl SignalingBridge {
             return;
         };
         self.note_diff_shown(session_id, posted.message_id(), live_edit.as_ref().and_then(|edit| edit.shown_against()));
+        // Another text: how often the old one was shown says nothing about it.
+        // Before the gate points at it, so that no settlement finds the old count.
+        self.review_reads_of(session_id, |reads| reads.new_text(gate_id, posted.message_id()));
+        self.reached("new text");
         match storage.set_tray_body_row(gate_id, posted.message_id()).await {
             Ok(1) => {}
             Ok(_) => return,
             Err(e) => { tracing::warn!(%gate_id, error = %e, "could not point the queued gate at its revised body"); return; }
         }
-        // Another text: how often the old one was shown says nothing about it.
-        self.review_reads_of(session_id, |reads| reads.start_over(gate_id));
+        self.reached("revised");
         // The advisories that asked for the revision are answered by it.
         if let Ok(findings) = storage.findings_for_session(session_id).await {
             for f in findings.iter().filter(|f| revises_queued_gate(f, &row)) {
@@ -8560,6 +8563,150 @@ mod tests {
             bridge.reviewer_turn_ended("s1", eyes, 60, TurnEnd::Completed, false).await;
             assert_eq!(status_of(&storage, &gate).await, "pending");
         }
+    }
+
+    /// A revised text is a new one: the turns that did not read the old one use up
+    /// none of its showings. The same text issued again keeps its count.
+    #[tokio::test]
+    async fn a_revised_text_begins_with_all_its_showings() {
+        use super::super::TurnEnd::{CutOff, Failed, Passed};
+        for (before, end) in [(vec![CutOff, Failed], CutOff), (vec![Passed], Passed)] {
+            for revised in [true, false] {
+                let case = format!("{before:?}, revised: {revised}");
+                let data = tempdir().unwrap();
+                let repo = tempdir().unwrap();
+                let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+                let mut ring = ring_for(&bridge).await;
+                let cmd = format!("gh issue comment 5 --body-file {path}");
+                let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+                let mut epoch = 0;
+                for end in &before {
+                    epoch += 1;
+                    deal(&bridge, &storage, eyes, body_row_of(&storage, &gate).await, epoch).await;
+                    bridge.reviewer_turn_ended("s1", eyes, epoch, *end, false).await;
+                }
+                if revised {
+                    std::fs::write(&path, "Another text.").unwrap();
+                }
+                queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+                let shown = body_row_of(&storage, &gate).await;
+                deal(&bridge, &storage, eyes, shown, 9).await;
+                drain(&mut ring);
+                bridge.reviewer_turn_ended("s1", eyes, 9, end, false).await;
+                assert_eq!(body_row_of(&storage, &gate).await > shown, revised, "{case}: shown again");
+                assert_eq!(summons_in(&drain(&mut ring)).len(), usize::from(revised), "{case}");
+                assert_eq!(bridge.unread_gates("s1").is_empty(), revised, "{case}");
+                let cards = storage.tray_entries_for_session("s1").await.unwrap();
+                assert_eq!(cards.iter().filter(|card| card.status == "pending").count(), usize::from(!revised), "{case}: the card about an unread gate");
+            }
+        }
+    }
+
+    /// A gate whose text two turns received that were cut off, and the command
+    /// that revises it.
+    async fn cut_off_twice(data: &tempfile::TempDir, repo: &tempfile::TempDir) -> (Arc<SignalingBridge>, crate::storage::Storage, i64, String, String) {
+        let (bridge, storage, eyes, path, _body) = outward_fixture(data, repo).await;
+        let cmd = format!("gh issue comment 5 --body-file {path}");
+        let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+        for epoch in [1, 2] {
+            deal(&bridge, &storage, eyes, body_row_of(&storage, &gate).await, epoch).await;
+            bridge.reviewer_turn_ended("s1", eyes, epoch, super::super::TurnEnd::CutOff, false).await;
+        }
+        std::fs::write(&path, "Another text.").unwrap();
+        (bridge, storage, eyes, gate, cmd)
+    }
+
+    /// The settlement of a turn that received the old text can be under way while
+    /// the text is revised. It uses up no showing of the new one, whenever it
+    /// comes.
+    #[tokio::test]
+    async fn a_late_settlement_of_the_old_text_counts_nothing_for_the_new_one() {
+        use super::super::TurnEnd::CutOff;
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, eyes, gate, cmd) = cut_off_twice(&data, &repo).await;
+        // What that settlement has read of the gate, and of its reviewer.
+        let old = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+        let reviewer = storage.participant_by_id(eyes).await.unwrap().unwrap();
+        queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+        for epoch in [3, 4] {
+            bridge.shown_and_not_read(&storage, &old, &reviewer, Some(CutOff), 0, true).await;
+            let shown = body_row_of(&storage, &gate).await;
+            deal(&bridge, &storage, eyes, shown, epoch).await;
+            bridge.reviewer_turn_ended("s1", eyes, epoch, CutOff, false).await;
+            bridge.shown_and_not_read(&storage, &old, &reviewer, Some(CutOff), 0, true).await;
+            assert!(body_row_of(&storage, &gate).await > shown, "turn {epoch}: shown again");
+        }
+        assert!(bridge.unread_gates("s1").is_empty());
+    }
+
+    /// From the moment a turn of the new text can be settled, the old count is
+    /// gone.
+    #[tokio::test]
+    async fn a_revised_text_is_never_met_with_the_old_count() {
+        use super::super::review_reads::Next;
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, _storage, _eyes, gate, cmd) = cut_off_twice(&data, &repo).await;
+        let (told, first) = std::sync::mpsc::channel();
+        let there = Arc::downgrade(&bridge);
+        bridge.at("revised", move || {
+            let end = Some(super::super::TurnEnd::CutOff);
+            told.send(there.upgrade().unwrap().review_reads_of("s1", |reads| reads.not_read(&gate, i64::MAX, end, 0))).unwrap();
+        });
+        queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+        assert_eq!(first.recv().unwrap(), Next::ShowAgain);
+    }
+
+    /// Run `it` to its end at a point that a test stopped at.
+    fn meanwhile<R>(it: impl std::future::Future<Output = R>) -> R {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(it))
+    }
+
+    /// What follows when the turn that received the notice `row` is settled now.
+    fn settled_late(bridge: &SignalingBridge, gate: &str, row: i64) -> super::super::review_reads::Next {
+        bridge.review_reads_of("s1", |reads| reads.not_read(gate, row, Some(super::super::TurnEnd::CutOff), 0))
+    }
+
+    /// The background pass drops the counts of gates that wait no longer. A gate
+    /// between two texts still waits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_background_pass_leaves_the_count_of_a_text_that_is_being_revised() {
+        use super::super::review_reads::Next;
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, _eyes, gate, cmd) = cut_off_twice(&data, &repo).await;
+        let old = body_row_of(&storage, &gate).await;
+        let there = Arc::downgrade(&bridge);
+        bridge.at("new text", move || meanwhile(there.upgrade().unwrap().show_idle_reviews_again()));
+        queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+        assert_eq!(settled_late(&bridge, &gate, old), Next::Old);
+    }
+
+    /// Nor does it drop a count that began after it had read which gates wait.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_background_pass_leaves_a_count_that_is_newer_than_its_reading() {
+        use super::super::review_reads::Next;
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let (told, after) = std::sync::mpsc::channel();
+        let there = Arc::downgrade(&bridge);
+        bridge.at("gates read", move || meanwhile(async {
+            let bridge = there.upgrade().unwrap();
+            let cmd = format!("gh issue comment 5 --body-file {path}");
+            let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+            let old = body_row_of(&storage, &gate).await;
+            std::fs::write(&path, "Another text.").unwrap();
+            queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+            told.send((gate, old)).unwrap();
+        }));
+        bridge.show_idle_reviews_again().await;
+        let (gate, old) = after.recv().unwrap();
+        assert_eq!(settled_late(&bridge, &gate, old), Next::Old);
+
+        // What it is for: the count of a gate that waits no longer goes.
+        let counts = |bridge: &SignalingBridge| bridge.review_reads_of("s1", |reads| reads.counted_gates());
+        assert_eq!(counts(&bridge), vec![gate.clone()]);
+        assert!(bridge.withdraw_question(&gate, Some("hands")).await);
+        bridge.show_idle_reviews_again().await;
+        assert!(counts(&bridge).is_empty());
     }
 
     /// A turn that met the provider's limit uses up no showing, however often
