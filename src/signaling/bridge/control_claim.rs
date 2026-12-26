@@ -339,7 +339,7 @@ impl SignalingBridge {
         choice_id: &str,
         picked: &str,
         claim: &ControlClaim,
-    ) -> Result<u64> {
+    ) -> Result<Option<crate::storage::SettledCard>> {
         use sha2::{Digest, Sha256};
         // The role can be edited while this waits. Validate on THIS connection
         // once we own the writer lock, rather than reusing the earlier read.
@@ -365,13 +365,21 @@ impl SignalingBridge {
             "choice changed since it was read; read the choice again before answering"
         );
         claim.check(self)?;
-        let count = sqlx::query("UPDATE session_tray SET status = 'answered', picked_option = ?, answered_at = ?, decision_actor_json = ? WHERE choice_id = ? AND status = 'pending'")
-            .bind(picked).bind(crate::storage::now_utc()).bind(serde_json::to_string(&claim.actor)?)
-            .bind(choice_id).execute(&mut *tx).await?.rows_affected();
+        let halted_by = sqlx::query_scalar::<_, Option<String>>(&format!(
+            "UPDATE session_tray SET status = 'answered', picked_option = ?, answered_at = ?, decision_actor_json = ? \
+             WHERE choice_id = ? AND status = 'pending' RETURNING {}",
+            crate::storage::CARD_HALTED_BY,
+        ))
+        .bind(picked)
+        .bind(crate::storage::now_utc())
+        .bind(serde_json::to_string(&claim.actor)?)
+        .bind(choice_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         // A Pause during the database write rolls this tentative answer back.
         claim.check(self)?;
         tx.commit().await?;
-        Ok(count)
+        Ok(halted_by.map(|halted_by| crate::storage::SettledCard { halted_by }))
     }
 
     /// Store a controller's message once under `request_id`, with whom it calls

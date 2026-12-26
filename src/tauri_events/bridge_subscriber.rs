@@ -99,7 +99,7 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
                 serde_json::to_value(&payload).unwrap_or(Value::Null),
             );
         }
-        SignalingEvent::ChoiceResolved { choice_id, picked } => {
+        SignalingEvent::ChoiceResolved { choice_id, picked, .. } => {
             let payload = ChoiceResolvedEvent { choice_id, picked };
             emit_event(
                 ChoiceResolvedEvent::EVENT_NAME,

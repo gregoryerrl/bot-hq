@@ -1377,7 +1377,11 @@ mod tests {
                 park_decision(&storage, "t", id).await;
                 sqlx::query("UPDATE session_tray SET status = ?, picked_option = 'yes', answered_at = 'now', decision_actor_json = ? WHERE choice_id = ?")
                     .bind(status).bind(actor).bind(id).execute(storage.pool()).await.unwrap();
-                journal.record(&SignalingEvent::ChoiceResolved { choice_id: id.into(), picked: "yes".into() }).await;
+                let end = match status {
+                    "answered" => ChoiceEnd::Answered { halted_by: held.then_some(owner) },
+                    _ => ChoiceEnd::Retired,
+                };
+                journal.record(&SignalingEvent::ChoiceResolved { choice_id: id.into(), picked: "yes".into(), end }).await;
                 storage.clear_session_halt("t").await.unwrap();
                 bridge.retry_all_watches().await;
                 let mut holds = Vec::new();
@@ -1412,7 +1416,7 @@ mod tests {
         r.storage.declare_session_halt("t", &owner, "at rest").await.unwrap();
         let cancel = "cancelled by the user before the scheduled run";
         r.storage.set_tray_run_refusal("own", cancel).await.unwrap();
-        r.journal.record(&SignalingEvent::ChoiceResolved { choice_id: "own".into(), picked: cancel.into() }).await;
+        r.journal.record(&SignalingEvent::ChoiceResolved { choice_id: "own".into(), picked: cancel.into(), end: ChoiceEnd::Cancelled { halted_by: Some(owner.clone()) } }).await;
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);
         let read = r.bridge.control_inbox(&r.storage, &holder, None).await.unwrap();
         assert_eq!((&read["events"][1]["choice_id"], &read["events"][1]["text"]), (&json!("own"), &json!(cancel)), "{read}");
@@ -1866,7 +1870,7 @@ mod tests {
         sqlx::query("UPDATE session_tray SET status = 'answered' WHERE choice_id = 'g1'").execute(r.storage.pool()).await.unwrap();
         // The gate resolving is a change in the controller's own session: the
         // journal row for it retries the pending watch, which now fires.
-        r.journal.record(&SignalingEvent::ChoiceResolved { choice_id: "g1".into(), picked: "Approve".into() }).await;
+        r.journal.record(&SignalingEvent::ChoiceResolved { choice_id: "g1".into(), picked: "Approve".into(), end: ChoiceEnd::Answered { halted_by: None } }).await;
         let w = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap();
         assert_eq!(w.woke_for, w.pending_since, "fired once the gate was answered: {w:?}");
         assert_eq!(pump(&r.bridge, "c", &mut r.rx).await.len(), 1);

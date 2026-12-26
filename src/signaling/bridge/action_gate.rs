@@ -3923,6 +3923,7 @@ impl SignalingBridge {
         let _ = self.event_tx.send(SignalingEvent::ChoiceResolved {
             choice_id: row.choice_id.clone(),
             picked: "(withdrawn)".to_string(),
+            end: super::ChoiceEnd::Retired,
         });
     }
 
@@ -7557,7 +7558,7 @@ mod tests {
         assert!(storage.has_pending_tray("s1").await.unwrap());
         assert!(bridge.gate_status(&gate_id).await.unwrap().starts_with("queued"));
         // And it cannot be answered while queued: the flip is pending-only.
-        assert_eq!(storage.answer_tray_entry(&gate_id, "Approve").await.unwrap(), 0);
+        assert_eq!(storage.answer_tray_entry(&gate_id, "Approve").await.unwrap(), None);
     }
 
     /// E1's guard: delivery alone never settles. The body row DELIVERED but
@@ -7662,6 +7663,42 @@ mod tests {
         assert!(err(None, "2026-10-14T01:00:01Z").contains("at most 24 h ahead"));
         assert!(err(None, "tomorrow at 9").contains("RFC3339"));
         assert_eq!(window_time("2026-10-13T01:18:00.000Z"), "01:18Z (Oct 13)");
+    }
+
+    /// What a run does after the answer, or without one, is no answer: the
+    /// window is told of it, controllers are not.
+    #[tokio::test]
+    async fn a_gates_run_is_not_journaled_as_an_answer() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, reviewer, body_row, marker, _body) = automatic_publish_fixture(&data, &repo).await;
+        let mut events = bridge.subscribe();
+        // One approved for later, and run when its time came.
+        let at = |mins: i64| (chrono::Utc::now() + chrono::Duration::minutes(mins)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let later = GateRequest { command: "printf 'later\\n'".into(), run_window: Some(RunWindow { not_before: at(30), not_after: at(36) }), ..GateRequest::default() };
+        bridge.action_gate_request("s1".into(), "hands".into(), later).await.unwrap();
+        let timed = storage.pending_gate_ids("s1").await.unwrap().pop().unwrap();
+        bridge.resolve_choice(&timed, "Approve".into()).await.unwrap();
+        sqlx::query("UPDATE session_tray SET run_not_before = ? WHERE choice_id = ?").bind(at(-1)).bind(&timed).execute(storage.pool()).await.unwrap();
+        assert_eq!(bridge.run_due_scheduled_gates().await, 1);
+        // One that nobody is asked about.
+        storage.commit_delivery(reviewer, &[(body_row, None)]).await.unwrap();
+        bridge.settle_after_a_read("s1", reviewer).await;
+        assert_eq!(bridge.run_reviewed_auto_publications().await, 1);
+        assert!(marker.exists());
+
+        let journal = bridge.control_event_journal_for_tests();
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let SignalingEvent::ChoiceResolved { choice_id, .. } = &event {
+                told.push(choice_id.clone());
+            }
+            journal.record(&event).await;
+        }
+        assert_eq!(told, [timed.as_str(), timed.as_str(), "auto-publish", "auto-publish"], "the window hears of each");
+        let answers = storage.control_events_page(0, None, None, 1000).await.unwrap().events;
+        let answers: Vec<_> = answers.iter().filter(|e| e.kind == "decision_resolved").map(|e| (e.ref_id.as_deref(), e.detail.as_deref())).collect();
+        assert_eq!(answers, [(Some(timed.as_str()), Some("Approve"))]);
     }
 
     /// Feedback #66a, end to end: a windowed gate approved BEFORE its window
@@ -11764,7 +11801,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let mut resolved = Vec::new();
         while let Ok(event) = events.try_recv() {
             match event {
-                SignalingEvent::ChoiceResolved { choice_id, picked } if choice_id == id => resolved.push(picked),
+                SignalingEvent::ChoiceResolved { choice_id, picked, .. } if choice_id == id => resolved.push(picked),
                 SignalingEvent::PendingChoice(p) if p.choice_id == id => panic!("a vetoed request must not park"),
                 SignalingEvent::GateUrgent { choice_id, .. } if choice_id == id => panic!("a vetoed request must not re-notify"),
                 _ => {}

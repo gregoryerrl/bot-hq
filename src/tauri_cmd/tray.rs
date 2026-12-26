@@ -630,7 +630,7 @@ mod tests {
         }
         assert_eq!(events.len(), 1, "exactly the UI refresh: {events:?}");
         match &events[0] {
-            crate::signaling::SignalingEvent::ChoiceResolved { choice_id, picked } => {
+            crate::signaling::SignalingEvent::ChoiceResolved { choice_id, picked, .. } => {
                 assert_eq!(choice_id, &cid);
                 assert_eq!(picked, "(withdrawn)", "a marker, not a pick");
             }
