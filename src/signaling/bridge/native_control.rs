@@ -343,8 +343,12 @@ fn made(answer: &Value, into: &mut Map<String, Value>) {
 /// Whether a call's record says that the change was made: the tools' own
 /// word first, then a message sent again, then an operation's state, then a
 /// message dropped. A record with none of them is of an operation that
-/// answers only when it has done what was asked.
+/// answers only when it has done what was asked. A `task_write` of what the
+/// task's file holds already is answered as done and has written nothing.
 fn was_made(recorded: &Value) -> bool {
+    if recorded["saved"] == false {
+        return false;
+    }
     if let Some(did) = recorded["did"].as_bool() {
         return did;
     }
@@ -1037,6 +1041,8 @@ mod tests {
             (json!({"operation": "task_stop", "op": 7, "state": "unknown", "code": "stop_not_confirmed"}), false),
             (json!({"operation": "task_remove", "op": 8, "state": "failed", "code": "remove_refused"}), false),
             (json!({"operation": "task_start", "did": false, "state": "waiting", "request": 3}), false),
+            (json!({"operation": "task_write", "did": true, "saved": true, "task": 4}), true),
+            (json!({"operation": "task_write", "did": true, "saved": false, "task": 4}), false),
             // The tools' word goes first: a message that was saved is saved, whatever became of sending it on.
             (json!({"operation": "task_follow_up", "did": true, "state": "nothing_to_do", "tag": "fu-0123456789ab"}), true),
             (json!({"operation": "message_cancel", "dropped": false}), false),
@@ -1065,6 +1071,7 @@ mod tests {
         let rows = vec![
             row("second", true, json!({"operation": "task_start", "project": "p", "task": 1, "did": false, "state": "waiting"})),
             row("second", true, json!({"operation": "task_follow_up", "project": "p", "task": 1, "request_id": "r", "repeat_of": 3})),
+            row("second", true, json!({"operation": "task_write", "project": "p", "task": 1, "did": true, "saved": false})),
             row("first", true, of("p", 1)),
             row("gone", false, of("p", 2)),
             row("first", true, of("p", 2)),
