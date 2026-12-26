@@ -339,11 +339,23 @@ impl SignalingBridge {
         // Read first: while it can't be read, nothing is begun whose answer
         // could not be shown.
         let storage = self.storage_handle().await.context("storage is unavailable")?;
-        super::account_mask::AccountMask::read(&storage).await?;
+        let before = super::account_mask::AccountMask::read(&storage).await?;
+        let of_a_card = matches!(request, AppControlRequest::Choice { .. });
         // Boxed: a request's futures stay out of this frame.
-        let result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
+        let mut result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
         // And again: a start in between may have read an address and named it.
-        super::account_mask::masked(result, super::account_mask::AccountMask::read(&storage).await)
+        let after = super::account_mask::AccountMask::read(&storage).await;
+        // A card's page is a piece of a JSON text that was masked by what its
+        // strings say. Read by its letters it would lose some of its escapes.
+        let page = match (&mut result, &after) {
+            (Ok(reply), Ok(after)) if of_a_card && *after == before => reply.pointer_mut("/result/body").map(Value::take),
+            _ => None,
+        };
+        let mut reply = super::account_mask::masked(result, after)?;
+        if let Some(page) = page {
+            reply["result"]["body"] = page;
+        }
+        Ok(reply)
     }
 
     async fn app_control_unmasked(
@@ -722,7 +734,7 @@ impl SignalingBridge {
                 use sha2::{Digest, Sha256};
                 // Of the row as it is: what the answer claim recomputes.
                 let sha256 = format!("{:x}", Sha256::digest(body.as_bytes()));
-                let body = super::account_mask::without_addresses(storage, body).await?;
+                let body = super::account_mask::AccountMask::read(storage).await?.in_json(&body);
                 anyhow::ensure!(
                     offset_bytes <= body.len() && body.is_char_boundary(offset_bytes),
                     "offset_bytes must be a UTF-8 boundary in this choice"

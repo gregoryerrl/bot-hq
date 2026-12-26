@@ -342,27 +342,34 @@ mod tests {
         }
     }
 
-    /// A card is read as the text of a JSON value, where a line break and a tab
-    /// are letters, and its options are such a text inside it.
+    /// A card is read as the text of a JSON value, where a line break is two
+    /// letters, and its options are such a text inside it. The pages make that
+    /// text whole again, also where another's address stands behind a line break
+    /// whose `n` would make it one of ours.
     #[tokio::test]
     async fn an_address_at_a_lines_start_is_in_no_card_that_is_read() {
         let r = rig().await;
-        let address = "first.last@example.com";
+        let address = "name@example.com";
         let roster = r.storage.participants_for_session("t").await.unwrap();
         r.storage.set_account_at_spawn(roster[0].id, "/accounts/two", Some(address), None).await.unwrap();
-        let text = format!("Signed in:\n{address}\t{address}\r\n{address}");
-        let options = [text.clone()];
-        r.storage.insert_tray_entry("t", "q", "hands", crate::storage::QuestionKind::Choice, &text, Some(&options), None, None).await.unwrap();
-        let page = control(&r, json!({"action": "choice", "choice_id": "q"})).await.unwrap();
-        let shown: Value = serde_json::from_str(page["body"].as_str().unwrap()).unwrap();
-        let masked = "Signed in:\n[address]\t[address]\r\n[address]";
-        assert_eq!(shown["prompt"], masked);
-        assert_eq!(shown["options_json"], serde_json::to_string(&[masked]).unwrap());
-        assert!(!page.to_string().contains("first"), "{page}");
-        // The hash is the card's own, which an answer must name.
-        let row = serde_json::to_string(&r.storage.get_tray_entry("q").await.unwrap().unwrap()).unwrap();
-        use sha2::Digest;
-        assert_eq!(page["sha256"], format!("{:x}", sha2::Sha256::digest(row.as_bytes())));
+        for long in [0, PAGE_BYTES] {
+            let lines = |address: &str| format!("Signed in:\n{address}\t{address}\r\n{address}\name@example.com{}", " w".repeat(long / 2));
+            let (card, text) = (format!("q{long}"), lines(address));
+            r.storage.insert_tray_entry("t", &card, "hands", crate::storage::QuestionKind::Choice, &text, Some(&[text.clone()]), None, None).await.unwrap();
+            let row = serde_json::to_string(&r.storage.get_tray_entry(&card).await.unwrap().unwrap()).unwrap();
+            let (mut said, mut offset) = (String::new(), json!(0));
+            while !offset.is_null() {
+                let page = control(&r, json!({"action": "choice", "choice_id": card, "offset_bytes": offset})).await.unwrap();
+                // The hash is the card's own, which an answer must name.
+                use sha2::Digest;
+                assert_eq!(page["sha256"], format!("{:x}", sha2::Sha256::digest(row.as_bytes())));
+                said += page["body"].as_str().unwrap();
+                offset = page["next_offset_bytes"].clone();
+            }
+            let shown: Value = serde_json::from_str(&said).unwrap();
+            assert_eq!(shown["prompt"], lines("[address]"));
+            assert_eq!(shown["options_json"], serde_json::to_string(&[lines("[address]")]).unwrap());
+        }
     }
 
     /// Whatever quotes a recorded address, no reply and no wake row has it.

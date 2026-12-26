@@ -11,6 +11,7 @@ use serde_json::Value;
 const MASK: &str = "[address]";
 
 /// The recorded addresses, in ASCII lower case, the longest first.
+#[derive(PartialEq)]
 pub(super) struct AccountMask(Vec<String>);
 
 impl AccountMask {
@@ -41,11 +42,43 @@ impl AccountMask {
         (from > 0).then(|| masked + &text[from..])
     }
 
+    /// `text` as a string of a reply: when it is a JSON array or object, by the
+    /// strings in it. In its own letters a line break is `\n`, and that `n`
+    /// reads as the first letter of the name behind it.
+    fn string(&self, text: &str) -> Option<String> {
+        let nested = !self.0.is_empty() && text.trim_start().starts_with(['[', '{']) && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok();
+        if !nested {
+            return self.text(text);
+        }
+        let masked = self.in_json(text);
+        (masked != text).then_some(masked)
+    }
+
+    /// The strings of `json`, which is valid JSON, masked as what they say, the
+    /// names of its fields too. All else of it stays as it is written.
+    pub(super) fn in_json(&self, json: &str) -> String {
+        let (mut masked, mut rest) = (String::new(), json);
+        while let Some(open) = rest.find('"') {
+            let mut end = open + 1;
+            while rest.as_bytes()[end] != b'"' {
+                end += if rest.as_bytes()[end] == b'\\' { 2 } else { 1 };
+            }
+            let literal = &rest[open..=end];
+            masked.push_str(&rest[..open]);
+            match serde_json::from_str::<String>(literal).ok().and_then(|text| self.string(&text)) {
+                Some(text) => masked.push_str(&Value::from(text).to_string()),
+                None => masked.push_str(literal),
+            }
+            rest = &rest[end + 1..];
+        }
+        masked + rest
+    }
+
     /// Every string of `value`, masked in place. Names of fields stay.
     pub(super) fn value(&self, value: &mut Value) {
         match value {
             Value::String(text) => {
-                if let Some(masked) = self.text(text) {
+                if let Some(masked) = self.string(text) {
                     *text = masked;
                 }
             }
@@ -84,7 +117,7 @@ pub(super) fn masked(result: Result<Value>, mask: Result<AccountMask>) -> Result
 /// `text` for a controller, before it is cut into pages: a page that ends
 /// inside an address shows a half that no mask knows.
 pub(super) async fn without_addresses(storage: &Storage, text: String) -> Result<String> {
-    Ok(AccountMask::read(storage).await?.text(&text).unwrap_or(text))
+    Ok(AccountMask::read(storage).await?.string(&text).unwrap_or(text))
 }
 
 /// Where `address` stands in `low` around the `@` at `at`: whole, or cut by
@@ -100,7 +133,7 @@ fn around(low: &str, at: usize, address: &str) -> Option<(usize, usize)> {
     } else {
         return None;
     };
-    if in_a_name(&before[..start]) {
+    if before[..start].bytes().next_back().is_some_and(in_a_name) {
         return None;
     }
     let shown = after.strip_suffix('…').unwrap_or(after);
@@ -120,16 +153,8 @@ fn around(low: &str, at: usize, address: &str) -> Option<(usize, usize)> {
     (!longer).then_some((start, end))
 }
 
-/// Whether what follows `before` goes on with a name. The letter of an escape
-/// does not count: in the text of a JSON value a line break is `\n`, and the
-/// address that begins the next line stands right behind the `n`.
-fn in_a_name(before: &str) -> bool {
-    let escape = match before.as_bytes() {
-        [.., b'\\', b'b' | b'f' | b'n' | b'r' | b't'] => true,
-        [.., b'\\', b'u', a, b, c, d] => [a, b, c, d].iter().all(|x| x.is_ascii_hexdigit()),
-        _ => false,
-    };
-    !escape && before.bytes().next_back().is_some_and(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
+fn in_a_name(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"._%+-".contains(&b)
 }
 
 #[cfg(test)]
@@ -145,10 +170,6 @@ mod tests {
             ("signed in as Me@Example.com; it was first.last@example.com when", format!("signed in as {MASK}; it was {MASK} when")),
             ("<me@example.com>. Then ü me@example.com", format!("<{MASK}>. Then ü {MASK}")),
             ("bills me@example.com.", format!("bills {MASK}.")),
-            // Behind an escape in the text of a JSON value, once or twice over.
-            (r"a\nme@example.com\tme@example.com\u001bme@example.com", format!(r"a\n{MASK}\t{MASK}\u001b{MASK}")),
-            (r"a\\nme@example.com", format!(r"a\\n{MASK}")),
-            ("nme@example.com, u001bme@example.com", "nme@example.com, u001bme@example.com".into()),
             // Another's address, a longer one, one that only contains it.
             ("you@example.com", "you@example.com".into()),
             ("some@example.com", "some@example.com".into()),
@@ -170,6 +191,27 @@ mod tests {
         let mut value = json!({"a": ["me@example.com", 4, null], "b": {"c": "[\"me@example.com\"]"}});
         mask.value(&mut value);
         assert_eq!(value, json!({"a": [MASK, 4, null], "b": {"c": format!("[\"{MASK}\"]")}}));
+    }
+
+    /// In a JSON text the strings are read as what they say, at any depth, and
+    /// what is no address of ours keeps every letter, a line break's `n` too.
+    #[test]
+    fn a_json_text_is_masked_by_what_its_strings_say() {
+        let mask = AccountMask(vec!["name@example.com".into(), "me@example.com".into()]);
+        let inner = |line: &str| json!({"b": 1, "a": [format!("x\nme@example.com\t\"\\{line}")]}).to_string();
+        let masked_inner = |line: &str| json!({"b": 1, "a": [format!("x\n{MASK}\t\"\\{line}")]}).to_string();
+        for (line, shown) in [("me@example.com", MASK), ("name@example.com", MASK), ("ame@example.com", "ame@example.com")] {
+            let row = json!({"z": format!("x\n{line}"), "me@example.com": "y", "nested": inner(&format!("\n{line}"))}).to_string();
+            let expected = json!({"z": format!("x\n{shown}"), (MASK): "y", "nested": masked_inner(&format!("\n{shown}"))});
+            assert_eq!(serde_json::from_str::<Value>(&mask.in_json(&row)).unwrap(), expected);
+            let mut value = json!({"row": row, "half": "[\"me@example.com"});
+            mask.value(&mut value);
+            assert_eq!(serde_json::from_str::<Value>(value["row"].as_str().unwrap()).unwrap(), expected);
+            assert_eq!(value["half"], format!("[\"{MASK}"));
+        }
+        // Order, spaces and escapes of the rest are kept.
+        let text = r#"{ "z" : "\u00fc\/\n", "a":[1.50, "me@example.com"] }"#;
+        assert_eq!(mask.in_json(text), text.replace("me@example.com", MASK));
     }
 
     /// An answer whose mask can't be read is held back, and a change that went

@@ -1783,8 +1783,10 @@ answer is held back and only says whether the request went through. The pages of
 text, so their offsets and `total_bytes` are that text's; a card's `sha256` is
 still the row's own. `session` lists an account by its
 folder alone. A card's command is masked in the reply as well; what runs and
-what the user sees are not. In a text that is a JSON value's, the letter of an
-escape (`\n`, `\t`) before an address is not read as part of its name. Two edges: a short form (a line of `since`, a
+what the user sees are not. A card, and a string that is a JSON array or object,
+is masked by what the strings in it say (`in_json`), not by its letters, where
+the `n` of a line break reads as part of a name; a piece of such a text, as a
+history's page or a preview can be, still is read by its letters. Two edges: a short form (a line of `since`, a
 preview) or a page of a history that ends inside an address's name, before the `@`, shows that piece,
 and a text that begins with an address whose name is the end of a recorded one
 (same domain) is masked too. The window shows what it showed. The app log
