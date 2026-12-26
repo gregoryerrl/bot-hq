@@ -82,6 +82,8 @@ let docs: unknown[] = [];
 /** The documents of every session that is no Driver's, and its last words. */
 let workerDocs: unknown[] = [];
 let lastWords: unknown;
+/** What the read of a FOR YOU document waits for. */
+let docRead: Promise<void> | null;
 /** A halt as the Driver's own call of it is stored. */
 const haltCall = (id: number, reason: string, { at }: { at: string }) => ({
   ...msg(id, "driver", "tool_use", JSON.stringify({ input: { reason }, name: "mcp__bot-hq-signaling__mark_awaiting_user", tool_use_id: `t${id}` })),
@@ -160,6 +162,7 @@ beforeEach(() => {
   docs = [];
   workerDocs = [];
   lastWords = { own: [], driver: null };
+  docRead = null;
   forYou = [];
   forYouFail = false;
   stuck = [];
@@ -250,6 +253,7 @@ beforeEach(() => {
         if (forYouFail) throw { kind: "DbError", message: "unreadable" };
         return { items: forYou.filter((d) => !d.done), next: null, open_count: 0, done_count: 0 };
       case "read_action_item": {
+        await docRead;
         const d = forYou.find((x) => x.id === a["id"]);
         return d ? { updated_at: d.updated_at, body: d.body } : null;
       }
@@ -1369,6 +1373,33 @@ describe("the Driver radio", () => {
     // The keyboard's click is on what holds the focus.
     click(doneOf("a-note"), 0);
     await waitFor(() => expect(marked()).toEqual([8, 7]));
+  });
+
+  it("marks no document done by a mouse that stood still while another one's text came, or its rewrite was told", async () => {
+    let come = () => {};
+    docRead = new Promise((done) => (come = done));
+    forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-1", "a-draft")];
+    renderRelay();
+    const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+    click(await alpha.findByRole("button", { name: "Docs 2" }));
+    const done = () => radio().getByRole("button", { name: "Done: a-draft" });
+    click(radio().getByRole("button", { name: /^deploy-command/ }));
+    await settled();
+    moveMouse();
+    expect(done()).not.toHaveClass("rl-unaimed");
+    come();
+    expect(await radio().findByText("the whole of deploy-command")).toBeInTheDocument();
+    click(done());
+    expect(calls("set_action_item_done")).toEqual([]);
+    moveMouse();
+    forYou = [{ ...forYouDoc(9, "s-1", "deploy-command"), updated_at: "2026-12-21T23:00:00Z" }, forYou[1]!];
+    act(() => fire("session:doc_changed", { session_id: "s-1", slug: "deploy-command" }));
+    await radio().findByRole("button", { name: "Read it again" });
+    click(done());
+    expect(calls("set_action_item_done")).toEqual([]);
+    moveMouse();
+    click(done());
+    await waitFor(() => expect(calls("set_action_item_done")).toHaveLength(1));
   });
 
   it("pauses no session by the click that opened its row", async () => {

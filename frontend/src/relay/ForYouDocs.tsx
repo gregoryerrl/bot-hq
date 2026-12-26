@@ -45,7 +45,8 @@ export function DocRows({
   const marked = mark.isSuccess && mark.variables.done ? mark.variables.doc : null;
   // Done acts at one click, and what opens, closes, comes or goes here moves
   // the rows: it waits for the mouse as an open card does.
-  const aim = useAim([above, mark.isError, ...items.map((d) => d.id)].join(" "), { afterClick: true });
+  const [shown, setShown] = useState("");
+  const aim = useAim([above, mark.isError, shown, ...items.map((d) => d.id)].join(" "), { afterClick: true });
   const waits = cn("rl-soft", aim.unaimed && "rl-unaimed");
   return (
     <>
@@ -99,7 +100,7 @@ export function DocRows({
             </li>
             {d.id === openId && (
               <li>
-                <DocText item={d} />
+                <DocText item={d} onShown={setShown} />
               </li>
             )}
           </Fragment>
@@ -112,7 +113,7 @@ export function DocRows({
 /** One document, whole, as it stood when it was opened: a rewrite is said and
  *  read on the user's click, never put in place of what is being read. It is
  *  shown from its row on, at the top of the pane, like a card that opens. */
-function DocText({ item }: { item: ActionItemView }) {
+function DocText({ item, onShown }: { item: ActionItemView; onShown: (what: string) => void }) {
   const read = useTauriQuery<ActionItemBodyView | null>(
     "read_action_item",
     { id: item.id },
@@ -123,6 +124,9 @@ function DocText({ item }: { item: ActionItemView }) {
   // Again once its text stands there: under a last row there was nothing yet
   // to scroll to.
   useLayoutEffect(() => rowToTop(text.current?.closest("li")?.previousElementSibling), [read.isPending]);
+  // What it shows moves the rows under it: told each time that changes.
+  const rewritten = !!doc && item.updated_at > doc.updated_at;
+  useLayoutEffect(() => onShown(`${read.status} ${read.dataUpdatedAt} ${rewritten}`), [onShown, read.status, read.dataUpdatedAt, rewritten]);
   return (
     <section className="rl-doc" aria-label={item.slug} ref={text}>
       {read.isPending && <p className="rl-empty">Reading the document…</p>}
@@ -134,7 +138,7 @@ function DocText({ item }: { item: ActionItemView }) {
       {doc === null && <p className="rl-empty">It is not a document for you any more.</p>}
       {doc && (
         <>
-          {item.updated_at > doc.updated_at && (
+          {rewritten && (
             <p className="rl-changed" role="status">
               It was written again at <When at={item.updated_at} />, after you opened it.{" "}
               <button type="button" className="rl-soft" disabled={read.isFetching} onClick={() => void read.refetch()}>
