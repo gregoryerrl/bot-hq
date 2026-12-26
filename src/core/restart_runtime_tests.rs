@@ -1255,6 +1255,9 @@ async fn watch_target(f: &Fixture, choice: &str) -> crate::signaling::SignalingE
         .insert_tray_entry("t", choice, "hands", crate::storage::QuestionKind::Choice, "Deploy?", Some(&yes_no), None, None)
         .await
         .unwrap();
+    // This fixture exercises wake delivery after the five-second grace.
+    sqlx::query("UPDATE session_tray SET asked_at = datetime('now', '-1 minute') WHERE choice_id = ?")
+        .bind(choice).execute(storage.pool()).await.unwrap();
     crate::signaling::SignalingEvent::PendingChoice(crate::signaling::PendingChoice {
         choice_id: choice.into(),
         session_id: "t".into(),

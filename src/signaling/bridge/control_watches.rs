@@ -68,6 +68,86 @@ const REARM_PAGE: usize = 500;
 /// periodic retry fires it after the gap.
 pub const WAKE_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(60);
 
+#[derive(Debug, PartialEq, Eq)]
+enum WakeDue {
+    Now,
+    Later,
+    Gone,
+}
+
+#[derive(sqlx::FromRow)]
+struct StandingHalt {
+    id: String,
+    halt_id: Option<String>,
+    halt_wake_at: Option<String>,
+    halt_reason: String,
+}
+
+/// A look at the two kinds of attention that can end before a wake. Only
+/// the wake engine uses it: history, inbox and passive tracking stay intact.
+/// A failed read leaves that kind unfiltered, independently of the other.
+#[derive(Default)]
+struct Standing {
+    cards: Option<HashMap<String, (String, String)>>,
+    halts: Option<HashMap<String, StandingHalt>>,
+}
+
+impl Standing {
+    async fn read(storage: &Storage, cards: bool, halts: bool) -> Self {
+        let mut standing = Self::default();
+        if cards {
+            let rows = sqlx::query_as::<_, (String, String, String)>(
+                "SELECT t.choice_id, t.session_id, t.asked_at FROM session_tray t JOIN sessions s ON s.id = t.session_id \
+                 WHERE t.status = 'pending' AND s.closed_at IS NULL",
+            ).fetch_all(storage.pool()).await;
+            standing.cards = rows.ok().map(|rows| rows.into_iter().map(|(id, session, at)| (id, (session, at))).collect());
+        }
+        if halts {
+            let rows = sqlx::query_as::<_, StandingHalt>(
+                "SELECT id, halt_id, halt_wake_at, COALESCE(halt_reason, '') AS halt_reason FROM sessions \
+                 WHERE halt_declared_by IS NOT NULL AND closed_at IS NULL",
+            ).fetch_all(storage.pool()).await;
+            standing.halts = rows.ok().map(|rows| rows.into_iter().map(|row| (row.id.clone(), row)).collect());
+        }
+        standing
+    }
+
+    async fn for_event(storage: &Storage, event: &ControlEvent) -> Self {
+        Self::read(storage, event.kind == "decision_pending", event.kind == "halt_declared").await
+    }
+
+    fn due(&self, event: &ControlEvent, now: chrono::DateTime<chrono::Utc>) -> WakeDue {
+        use crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX;
+        match event.kind.as_str() {
+            "decision_pending" => {
+                let Some(cards) = &self.cards else { return WakeDue::Now };
+                let Some((session, asked)) = event.ref_id.as_ref().and_then(|id| cards.get(id)) else { return WakeDue::Gone };
+                if session != &event.session_id {
+                    return WakeDue::Gone;
+                }
+                if super::util::parse_tray_ts(asked).is_some_and(|at| now - at < chrono::Duration::seconds(5)) {
+                    return WakeDue::Later;
+                }
+            }
+            "halt_declared" => {
+                // A failed slot write has no id and must still be heard.
+                let (Some(halts), Some(id)) = (&self.halts, &event.ref_id) else { return WakeDue::Now };
+                let Some(halt) = halts.get(&event.session_id) else { return WakeDue::Gone };
+                if halt.halt_id.as_ref() != Some(id) {
+                    return WakeDue::Gone;
+                }
+                if !halt.halt_reason.starts_with(PROVIDER_LIMIT_HALT_PREFIX)
+                    && halt.halt_wake_at.as_deref().and_then(super::util::parse_tray_ts).is_some_and(|at| now - at < chrono::Duration::minutes(2))
+                {
+                    return WakeDue::Later;
+                }
+            }
+            _ => {}
+        }
+        WakeDue::Now
+    }
+}
+
 /// What kind of reason keeps bot-hq from giving a controller a turn by itself
 /// ([`SignalingBridge::controller_stuck`]); the words beside it say the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
@@ -313,8 +393,13 @@ impl WatchEngine {
         };
         if !watches.is_empty() {
             let controllers = self.controller_sessions(storage).await;
+            let due = if watches.iter().any(|w| w.wake && w.pending_since.is_none() && watch_matches(w, event, &controllers)) {
+                Standing::for_event(storage, event).await.due(event, chrono::Utc::now())
+            } else {
+                WakeDue::Now
+            };
             for watch in watches.iter().filter(|w| w.pending_since.is_none()) {
-                if watch_matches(watch, event, &controllers) {
+                if (!watch.wake || due == WakeDue::Now) && watch_matches(watch, event, &controllers) {
                     // A passive watch has no fire to check its grant: it is
                     // checked here, before tracking.
                     if !watch.wake && !self.passive_may_track(storage, watch).await {
@@ -408,11 +493,18 @@ impl WatchEngine {
         }
         let controllers = self.controller_sessions(storage).await;
         let mut from = watch.cursor;
+        let mut standing = None;
         loop {
             let page = storage.control_events_after(from, REARM_PAGE).await?;
-            if let Some(first) = page.iter().find(|e| watch_matches(&watch, e, &controllers)) {
+            if watch.wake && standing.is_none() && page.iter().any(|e| matches!(e.kind.as_str(), "decision_pending" | "halt_declared")) {
+                standing = Some(Standing::read(storage, true, true).await);
+            }
+            let now = chrono::Utc::now();
+            if let Some(first) = page.iter().find(|e| {
+                watch_matches(&watch, e, &controllers) && standing.as_ref().is_none_or(|look| look.due(e, now) == WakeDue::Now)
+            }) {
                 if storage.arm_control_watch(watch.id, first.id, &first.kind).await? && watch.wake {
-                    self.try_fire(bridge, storage, watch.id).await;
+                    self.try_fire_inner(bridge, storage, watch.id, false).await;
                 }
                 break;
             }
@@ -477,6 +569,10 @@ impl WatchEngine {
     /// The wake: claim (or resume an undelivered claim), write the notice
     /// once, recheck everything at the release boundary, then release.
     pub async fn try_fire(&self, bridge: &SignalingBridge, storage: &Storage, watch_id: i64) -> FireOutcome {
+        self.try_fire_inner(bridge, storage, watch_id, true).await
+    }
+
+    async fn try_fire_inner(&self, bridge: &SignalingBridge, storage: &Storage, watch_id: i64, rearm: bool) -> FireOutcome {
         let Ok(_admission) = bridge.restart_barrier.admit() else {return FireOutcome::Deferred("application restart");};
         let watch = match storage.control_watch_by_id(watch_id).await {
             Ok(Some(w)) => w,
@@ -535,6 +631,7 @@ impl WatchEngine {
             Ok(Some(event)) => {
                 let controllers = self.controller_sessions(storage).await;
                 watch_matches(&watch, &event, &controllers)
+                    && Standing::for_event(storage, &event).await.due(&event, chrono::Utc::now()) == WakeDue::Now
             }
             Ok(None) => !(watch.kinds.is_none() && watch.pending_kind.as_deref() == Some("health")),
             Err(_) => return FireOutcome::Deferred("pending event read failed"),
@@ -548,12 +645,12 @@ impl WatchEngine {
             match dropped {
                 Ok(true) => {
                     tracing::info!(watch = watch.id, pending, claimed = resuming, "watch pending event no longer matches its filter; dropped");
-                    // Boxed: the re-arm fires the next match through this
-                    // same function, a recursion the future's size cannot
-                    // hold inline. It ends: a re-arm arms only an event
-                    // that matches, and a matching pending never disarms.
-                    if let Err(e) = Box::pin(self.rearm_from_cursor(bridge, storage, watch.id)).await {
-                        tracing::warn!(?e, watch = watch.id, "re-arm after disarming failed");
+                    // Bound re-entry if the snapshot changes between a scan
+                    // and its claim. The scheduler retries from the cursor.
+                    if rearm {
+                        if let Err(e) = Box::pin(self.rearm_from_cursor(bridge, storage, watch.id)).await {
+                            tracing::warn!(?e, watch = watch.id, "re-arm after disarming failed");
+                        }
                     }
                 }
                 // The claim's lease is live (or the claim moved on): that
@@ -1192,6 +1289,29 @@ mod tests {
         assert!(watch_matches(&default, &ev("t", "decision_pending"), &controllers));
         assert!(watch_matches(&default, &ev("t", "halt_declared"), &controllers));
         assert!(watch_matches(&default, &ev("t", "gate_urgent"), &controllers));
+        // Eligibility is separate from visibility. A failed read of one
+        // source leaves the other source's decision intact.
+        let at = "2026-01-01T00:00:00Z";
+        let now = super::super::util::parse_tray_ts(at).unwrap();
+        let card = ControlEvent { ref_id: Some("q".into()), ..ev("t", "decision_pending") };
+        let halt = ControlEvent { ref_id: Some("h".into()), ..ev("t", "halt_declared") };
+        let mut look = Standing::default();
+        look.cards = Some(HashMap::from([("q".into(), ("t".into(), at.into()))]));
+        let ms = chrono::Duration::milliseconds;
+        assert_eq!(look.due(&halt, now), WakeDue::Now);
+        assert_eq!(look.due(&card, now + ms(4999)), WakeDue::Later);
+        assert_eq!(look.due(&card, now + ms(5000)), WakeDue::Now);
+        look.cards = None;
+        let slot = |reason: &str| StandingHalt {
+            id: "t".into(), halt_id: Some("h".into()), halt_wake_at: Some(at.into()), halt_reason: reason.into(),
+        };
+        look.halts = Some(HashMap::from([("t".into(), slot("building"))]));
+        assert_eq!(look.due(&card, now), WakeDue::Now);
+        assert_eq!(look.due(&ev("t", "halt_declared"), now), WakeDue::Now);
+        assert_eq!(look.due(&halt, now + ms(119999)), WakeDue::Later);
+        assert_eq!(look.due(&halt, now + ms(120000)), WakeDue::Now);
+        look.halts = Some(HashMap::from([("t".into(), slot(crate::core::close_learnings::PROVIDER_LIMIT_HALT_PREFIX))]));
+        assert_eq!(look.due(&halt, now), WakeDue::Now);
         // Feedback #144: by default, health wakes only for a runtime that
         // DIED. The stall watchdog flips running↔stalled at 90 s without a
         // tool event — a slow reasoning model crosses that routinely, and
@@ -1308,6 +1428,9 @@ mod tests {
     async fn park_decision(storage: &Storage, session: &str, choice: &str) {
         let yes_no = ["yes".to_string(), "no".to_string()];
         storage.insert_tray_entry(session, choice, "hands", QuestionKind::Choice, "Deploy?", Some(&yes_no), None, None).await.unwrap();
+        // Existing delivery tests start after the card's grace period.
+        sqlx::query("UPDATE session_tray SET asked_at = datetime('now', '-1 minute') WHERE choice_id = ?")
+            .bind(choice).execute(storage.pool()).await.unwrap();
     }
 
     fn decision(session: &str, choice: &str) -> SignalingEvent {
@@ -1319,6 +1442,74 @@ mod tests {
             options: vec!["yes".into(), "no".into()],
             approval: None,
         })
+    }
+
+    #[tokio::test]
+    async fn countdowns_stay_visible_but_only_a_standing_overdue_one_wakes() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let kinds = Some(vec!["halt_declared".into(), "health".into()]);
+        let w = r.bridge.control_watch_upsert(&r.storage, &actor, "named", None, kinds, true).await.unwrap();
+        let quiet = r.bridge.control_watch_upsert(&r.storage, &actor, "quiet", None, None, false).await.unwrap();
+        let wake = "2099-01-01T00:00:00Z";
+        let id = r.storage.declare_temporary_session_halt_stamped("t", "hands", "building", wake).await.unwrap().unwrap();
+        r.journal.record(&SignalingEvent::AwaitingUser {
+            session_id: "t".into(), agent: "hands".into(), reason: "building".into(), halt_id: Some(id.clone()),
+        }).await;
+        let first = r.storage.max_control_event_id().await.unwrap();
+        r.journal.start().await;
+        assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
+        assert_eq!(r.storage.control_watch_by_id(quiet.id).await.unwrap().unwrap().pending_since, Some(first));
+        let inbox = r.bridge.control_inbox(&r.storage, &actor, None).await.unwrap();
+        assert_eq!(inbox["events"][0]["wakes_at"], wake);
+        assert_eq!(inbox["events"][0]["id"], first);
+        // The timer was replaced. The original event cannot wake even when
+        // the replacement's countdown is overdue.
+        r.storage.declare_temporary_session_halt("t", "hands", "another", "2000-01-01T00:00:00Z").await.unwrap();
+        r.bridge.retry_all_watches().await;
+        assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
+        r.journal.gap(1).await;
+        let armed = r.storage.control_watch_by_id(w.id).await.unwrap().unwrap();
+        assert_eq!(armed.cursor, w.cursor);
+        assert!(armed.pending_since.unwrap() > first);
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, w.id, armed.pending_since.unwrap())]);
+    }
+
+    #[tokio::test]
+    async fn young_and_gone_cards_do_not_hold_up_a_later_wake() {
+        let mut r = rig().await;
+        let actor = r.storage.controller_actor("c", "hands").await.unwrap();
+        let w = r.bridge.control_watch_upsert(&r.storage, &actor, "all", None, None, true).await.unwrap();
+        park_decision(&r.storage, "t", "young").await;
+        sqlx::query("UPDATE session_tray SET asked_at = '2099-01-01T00:00:00Z' WHERE choice_id = 'young'")
+            .execute(r.storage.pool()).await.unwrap();
+        r.journal.record(&decision("t", "young")).await;
+        let card = r.storage.max_control_event_id().await.unwrap();
+        assert!(pump(&r.bridge, "c", &mut r.rx).await.is_empty());
+        let id = r.storage.declare_session_halt_stamped("t", "hands", "ready").await.unwrap();
+        r.journal.gap(1).await;
+        let wakes = pump(&r.bridge, "c", &mut r.rx).await;
+        assert_eq!(wakes.len(), 1);
+        let row = r.storage.control_event_by_id(wakes[0].2).await.unwrap().unwrap();
+        assert_eq!((row.kind.as_str(), row.ref_id), ("halt_declared", id));
+        assert_eq!(r.storage.control_watch_by_id(w.id).await.unwrap().unwrap().cursor, w.cursor);
+        r.bridge.control_watch_ack(&r.storage, &actor, "all", row.id).await.unwrap();
+        assert!(row.id > card);
+
+        // A paused controller has an armed card that disappears before
+        // release. Revalidate and re-arm, leaving the cursor alone.
+        r.tracker.set_paused(true);
+        park_decision(&r.storage, "t", "gone").await;
+        r.journal.record(&decision("t", "gone")).await;
+        let gone = r.storage.max_control_event_id().await.unwrap();
+        assert_eq!(r.storage.control_watch_by_id(w.id).await.unwrap().unwrap().pending_since, Some(gone));
+        r.storage.withdraw_tray_entry("gone").await.unwrap();
+        let dead = r.storage.insert_control_event(&NewControlEvent {
+            session_id: "t".into(), kind: "health".into(), detail: Some("dead".into()), ..Default::default()
+        }).await.unwrap();
+        r.tracker.set_paused(false);
+        r.bridge.retry_all_watches().await;
+        assert_eq!(pump(&r.bridge, "c", &mut r.rx).await, [(r.hands, w.id, dead)]);
     }
 
     /// #132/#135: omitted targets means every matching non-controller
@@ -2139,6 +2330,7 @@ mod tests {
         let w = r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap();
         let engine = r.journal.watches();
         // "Crash after the claim": arm and claim by hand, deliver nothing.
+        park_decision(&r.storage, "t", "q1").await;
         let e1 = r.storage.insert_control_event(&NewControlEvent { session_id: "t".into(), kind: "decision_pending".into(), agent: Some("hands".into()), ref_id: Some("q1".into()), detail: Some("Deploy?".into()), ..Default::default() }).await.unwrap();
         assert!(r.storage.arm_control_watch(w.id, e1, "decision_pending").await.unwrap());
         assert!(r.storage.claim_control_watch_wake(w.id, e1).await.unwrap());
@@ -2204,6 +2396,7 @@ mod tests {
         for _ in 0..600 {
             r.storage.insert_control_event(&NewControlEvent { session_id: "t".into(), kind: "activity".into(), detail: Some("busy".into()), ..Default::default() }).await.unwrap();
         }
+        park_decision(&r.storage, "t", "far").await;
         let far = r.storage.insert_control_event(&NewControlEvent { session_id: "t".into(), kind: "decision_pending".into(), agent: Some("hands".into()), ref_id: Some("far".into()), detail: Some("Far?".into()), ..Default::default() }).await.unwrap();
         assert_eq!(r.storage.control_watch(r.hands, "w1").await.unwrap().unwrap().pending_since, None, "unarmed: the engine never saw them");
         r.bridge.retry_all_watches().await;
@@ -2372,7 +2565,8 @@ mod tests {
         r.bridge.halt_for_watch("c", "hands", "waiting on t's health".into(), "h", None).await.unwrap();
         drain(&mut r.rx);
         let event = |kind: &str, detail: Option<&str>| NewControlEvent { session_id: "t".into(), kind: kind.into(), detail: detail.map(Into::into), ..Default::default() };
-        r.storage.insert_control_event(&event("decision_pending", None)).await.unwrap();
+        park_decision(&r.storage, "t", "waiting").await;
+        r.storage.insert_control_event(&NewControlEvent { ref_id: Some("waiting".into()), ..event("decision_pending", None) }).await.unwrap();
         r.bridge.retry_all_watches().await;
         let e = r.storage.control_watch(r.hands, "e").await.unwrap().unwrap();
         assert!(e.pending_since.is_some() && e.woke_for.is_none(), "held: e waits: {e:?}");
