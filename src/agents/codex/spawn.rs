@@ -1011,6 +1011,9 @@ impl Driver {
                     // turn that ignores the interrupt must not run on.
                     if gate_hook_failed(&inc) {
                         self.interrupt(active_turn.as_deref());
+                        if deadline.is_none() {
+                            self.note_hook_interrupt(&inc, active_turn.as_deref());
+                        }
                         if active_turn.is_some() {
                             let atomic = atomic_in_flight(&running);
                             arm_deadline(&mut deadline, atomic, &self.deadlines);
@@ -1215,6 +1218,20 @@ impl Driver {
                 warn!(agent = %name, %e, "turn/interrupt failed");
             }
         });
+    }
+
+    // A late notification is not evidence about this turn. The interrupt
+    // itself remains unconditional on hook failure.
+    fn note_hook_interrupt(&self, inc: &Incoming, active: Option<&str>) {
+        use crate::agents::{handoff, turn_cut};
+        let (Some(turn), Incoming::Notification(n)) = (active, inc) else { return };
+        if n.params["threadId"] != self.thread_id || n.params["turnId"].as_str().is_some_and(|id| id != turn) {
+            return;
+        }
+        let local = crate::paths::Paths::for_data_dir(self.data_dir.clone()).local_dir;
+        if let Some(path) = turn_cut::path(&handoff::dir_under(&local), &self.session_id, &self.agent_name) {
+            turn_cut::note(&path, turn_cut::TurnCut::GateHookFailed);
+        }
     }
 
     /// Where a FAILED gate hook's time went (feedback #121): the breadcrumb
@@ -1627,6 +1644,16 @@ mod tests {
 
     fn harness() -> Harness {
         harness_with_timeout(std::time::Duration::from_millis(400))
+    }
+
+    fn harness_with_cut_file(data: &Path) -> (Harness, std::path::PathBuf) {
+        let local = crate::paths::Paths::for_data_dir(data.to_owned()).local_dir;
+        let dir = crate::agents::handoff::dir_under(&local);
+        let path = crate::agents::turn_cut::path(&dir, "s-test", "eyes").unwrap();
+        DATA_DIR.with(|d| *d.borrow_mut() = Some(data.to_owned()));
+        let h = harness();
+        DATA_DIR.with(|d| *d.borrow_mut() = None);
+        (h, path)
     }
 
     fn harness_with_timeout(timeout: std::time::Duration) -> Harness {
@@ -2105,7 +2132,8 @@ mod tests {
     /// its deadline so nothing is reaped.
     #[tokio::test]
     async fn a_failed_gate_hook_run_interrupts_and_stalls() {
-        let mut h = harness();
+        let data = tempfile::tempdir().unwrap();
+        let (mut h, file) = harness_with_cut_file(data.path());
         h.input.send(OutgoingUserMessage::text("run it")).await.unwrap();
         h.fake.hooks_armed().await;
         let start = h.fake.read().await;
@@ -2113,21 +2141,57 @@ mod tests {
         // A hook that BLOCKED is the gate working: nothing happens.
         h.fake.write(json!({"method": "hook/completed", "params": {"threadId": "thr", "run": {"eventName": "preToolUse", "status": "blocked", "sourcePath": "/h/hooks.json"}}})).await;
         h.fake.silent_for(std::time::Duration::from_millis(300)).await;
+        assert!(!file.exists(), "a blocked call is not an interrupt");
         // A hook that FAILED: the turn is interrupted, the participant stalled.
         h.fake.write(json!({"method": "hook/completed", "params": {"threadId": "thr", "run": {"eventName": "preToolUse", "status": "failed", "sourcePath": "/h/hooks.json", "entries": [{"kind": "stderr", "text": "No such file or directory"}]}}})).await;
         let req = h.fake.read().await;
         h.fake.answer_interrupt(&req, "t1").await;
         assert!(matches!(next_event(&mut h).await, AgentEvent::Health(AgentHealth::Stalled)));
-        // No breadcrumb record anywhere (the harness's data dir does not
-        // exist): the notice says the phase is unknown rather than guessing.
+        // No breadcrumb record: the notice says the phase is unknown.
         assert!(matches!(next_event(&mut h).await, AgentEvent::Notice(n) if n.contains("FAILED") && n.contains("stalled phase is unknown")));
         // The turn ends in time: the deadline is cleared, the driver lives on.
         h.fake.turn_interrupted("t1").await;
         assert!(matches!(next_event(&mut h).await, AgentEvent::TurnComplete { stop_reason: Some(s), .. } if s == "interrupted"));
+        let cuts = crate::agents::turn_cut::peek(&file);
+        let page = crate::agents::turn_cut::text(&cuts).unwrap();
+        assert!(page.contains("requested an interrupt of your turn because the Codex tool gate hook failed to run."), "{page}");
+        crate::agents::turn_cut::settle(&file, &cuts);
+        assert!(!file.exists());
         assert!(tokio::time::timeout(std::time::Duration::from_millis(900), h.events.recv()).await.is_err(), "nothing is reaped after a completion");
         h.input.send(OutgoingUserMessage::text("again")).await.unwrap();
         h.fake.hooks_armed().await;
         assert_eq!(h.fake.read().await["method"], "turn/start");
+    }
+
+    #[tokio::test]
+    async fn only_the_first_hook_interrupt_of_the_active_turn_writes_a_note() {
+        use crate::agents::turn_cut;
+        let failed = |id: &str| json!({"method": "hook/completed", "params": {
+            "threadId": "thr", "turnId": id, "run": {"eventName": "preToolUse", "status": "failed", "entries": []}
+        }});
+        let data = tempfile::tempdir().unwrap();
+        let (mut h, file) = harness_with_cut_file(data.path());
+        h.fake.write(failed("old")).await;
+        assert!(matches!(next_event(&mut h).await, AgentEvent::Health(AgentHealth::Stalled)));
+        assert!(!file.exists(), "idle");
+
+        for (id, reported) in [("first", "old"), ("second", "second")] {
+            let (mut h, file) = harness_with_cut_file(data.path());
+            h.input.send(OutgoingUserMessage::text("start")).await.unwrap();
+            h.fake.hooks_armed().await;
+            let start = h.fake.read().await;
+            h.fake.answer(&start, json!({"turn": {"id": id, "status": "inProgress", "items": []}})).await;
+            h.fake.write(failed(reported)).await;
+            let req = h.fake.read().await;
+            h.fake.answer_interrupt(&req, id).await;
+            assert_eq!(turn_cut::peek(&file).len(), usize::from(reported == id));
+            turn_cut::clear(&file);
+            h.fake.write(failed(id)).await;
+            let req = h.fake.read().await;
+            h.fake.answer_interrupt(&req, id).await;
+            assert!(!file.exists(), "an interrupt was already in flight");
+            h.fake.turn_interrupted(id).await;
+        }
     }
 
     /// Feedback #121: the hook left its breadcrumb record (killed mid-phase,
@@ -2189,7 +2253,8 @@ mod tests {
     /// instead of running on unguarded.
     #[tokio::test]
     async fn a_failed_gate_hook_whose_turn_does_not_end_reaches_the_deadline() {
-        let mut h = harness();
+        let data = tempfile::tempdir().unwrap();
+        let (mut h, file) = harness_with_cut_file(data.path());
         h.input.send(OutgoingUserMessage::text("run it")).await.unwrap();
         h.fake.hooks_armed().await;
         let start = h.fake.read().await;
@@ -2199,6 +2264,7 @@ mod tests {
         h.fake.answer_interrupt(&req, "t1").await;
         assert!(matches!(next_event(&mut h).await, AgentEvent::Health(AgentHealth::Stalled)));
         assert!(reaped_then_closed(&mut h).await, "the deadline fired and the driver ended");
+        assert_eq!(crate::agents::turn_cut::peek(&file).len(), 1);
     }
 
     /// Drain the events until the driver ends; whether the reaped notice was

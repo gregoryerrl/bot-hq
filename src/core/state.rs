@@ -868,12 +868,10 @@ impl AppState {
                 anyhow::ensure!((claim.is_none() && recheck.is_none()) || allow_paused_restart || !handle.activity.is_paused(), "paused runtime needs an explicit resume; start will not clear Pause");
                 // Evict the stale (crashed) handle before re-spawning. Killing
                 // already-dead agents is a no-op.
-                if let Some(mut stale) = sessions.remove(session_id) {
+                if let Some(stale) = sessions.remove(session_id) {
                     start_paused |= stale.activity.is_paused();
                     if let Some(run) = &stale.change_run { run.cancel(); }
-                    for agent in stale.agents_mut() {
-                        agent.handle.kill();
-                    }
+                    self.stop_roster_for_restart(&stale, TurnCut::StaleRuntime);
                     retired_handle = Some(stale);
                     tracing::info!(session_id, "evicted stale session handle; re-spawning");
                 }
@@ -1105,6 +1103,21 @@ impl AppState {
         Ok((true, started.err().map(|error| error.to_string())))
     }
 
+    /// Only a live participant can lose a turn to this stop. A Pause,
+    /// preemption or halt may already have interrupted this very epoch.
+    fn stop_roster_for_restart(&self, handle: &SessionHandle, why: TurnCut) {
+        for agent in handle.agents() {
+            let interrupted = agent.turn_epoch.as_ref().is_some_and(|epoch| {
+                let stamp = agent.handle.interrupted_epoch().load(Ordering::Acquire);
+                stamp != crate::agents::NO_INTERRUPT_EPOCH && stamp == epoch.load(Ordering::Acquire)
+            });
+            if !interrupted && agent.handle.incarnation().is_active() && !agent.handle.input().is_closed() {
+                self.note_cut(&handle.id, &agent.slug, turn_cut_by(handle, &agent.slug, why));
+            }
+            agent.handle.stop_control().kill();
+        }
+    }
+
     /// Force-restart a session's roster: evict the live handle (killing every
     /// agent) and re-spawn from the CURRENT config. Agent overrides + the
     /// inherited Claude config are read at spawn, so this is how a running
@@ -1118,11 +1131,9 @@ impl AppState {
         {
             let mut sessions = self.sessions.lock().await;
             anyhow::ensure!(!self.is_closing(session_id), "session is closing");
-            if let Some(mut handle) = sessions.remove(session_id) {
+            if let Some(handle) = sessions.remove(session_id) {
                 if let Some(run) = &handle.change_run { run.cancel(); }
-                for agent in handle.agents_mut() {
-                    agent.handle.kill();
-                }
+                self.stop_roster_for_restart(&handle, TurnCut::SessionRestart);
                 retired_handle = Some(handle);
                 tracing::info!(session_id, "restarting session to apply config change");
             }
@@ -5444,6 +5455,64 @@ mod tests {
         assert_eq!(control_rx.try_recv().unwrap().request_id, crate::agents::protocol::TEMPORARY_HALT_INTERRUPT);
         state.halt_declared("s1", "hands", None, true, false).await;
         assert_eq!(control_rx.try_recv().unwrap().request_id, "halt-self-declared");
+    }
+
+    #[tokio::test]
+    async fn replacing_the_roster_explains_only_the_turns_it_stops() {
+        use crate::core::session::stub_session_for_tests;
+        for (stale, busy, stray, interrupted, expected) in [
+            (false, true, false, false, Some("restart this session’s agents after a configuration change")),
+            (false, false, false, false, None),
+            (true, true, false, false, Some("replacing this session’s stale runtime")),
+            (true, false, true, false, Some("replacing this session’s stale runtime")),
+            (true, false, false, false, None),
+            (true, true, false, true, Some("the session was paused")),
+        ] {
+            let (mut state, storage, tmp) = state_with_stub().await;
+            state.storage = storage.with_handoff_dir(tmp.path().join("handoffs"));
+            let (mut handle, _input) = stub_session_for_tests("s1", &state.bridge).await;
+            let agent = &mut handle.participants[0];
+            agent.turn_epoch = Some(Arc::new(std::sync::atomic::AtomicU64::new(7)));
+            if interrupted {
+                agent.handle.interrupted_epoch().store(7, Ordering::Release);
+                state.storage.note_turn_cut("s1", "hands", TurnCut::Pause);
+            }
+            handle.activity.set_busy_slug("hands", busy);
+            if stray {
+                handle.activity.stray_started("hands", 7);
+            }
+            if stale {
+                // A dead peer makes the whole roster stale. Even a lingering
+                // busy bit for that peer does not make this kill its cause.
+                let (mut other, input) = stub_session_for_tests("s1", &state.bridge).await;
+                drop(input);
+                let mut peer = other.participants.remove(0);
+                peer.slug = "peer".into();
+                handle.participants.push(peer);
+                handle.activity.stray_started("peer", 8);
+            }
+            assert_eq!(handle.is_stale(), stale);
+            state.sessions.lock().await.insert("s1".into(), handle);
+            let bridge = state.bridge.clone();
+            state.set_session_starter(Arc::new(move |id| {
+                let bridge = bridge.clone();
+                Box::pin(async move { Ok(stub_session_for_tests(&id, &bridge).await.0) })
+            }));
+            if stale {
+                state.ensure_session_started("s1").await.unwrap();
+            } else {
+                state.restart_session("s1").await.unwrap();
+            }
+            assert!(state.storage.turn_cuts("s1", "peer").is_empty());
+            let cuts = state.storage.turn_cuts("s1", "hands");
+            assert_eq!(cuts.len(), usize::from(expected.is_some()), "{cuts:?}");
+            if let Some(reason) = expected {
+                let page = crate::agents::turn_cut::text(&cuts).unwrap();
+                assert!(page.contains(reason), "{page}");
+                state.storage.settle_turn_cuts("s1", "hands", &cuts);
+                assert!(state.storage.turn_cuts("s1", "hands").is_empty());
+            }
+        }
     }
 
     /// Every way bot-hq ends a turn notes why, and an interrupt that meets a

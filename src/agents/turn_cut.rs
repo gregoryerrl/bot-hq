@@ -32,10 +32,16 @@ pub enum TurnCut {
     PausedStray,
     /// bot-hq's own process ended.
     HostStopped,
+    /// A configuration change required restarting the roster.
+    SessionRestart,
+    /// A stale session handle took a still-running peer with it.
+    StaleRuntime,
+    /// The Codex connector requested an interrupt after a hook failed.
+    GateHookFailed,
 }
 
 impl TurnCut {
-    const ALL: [TurnCut; 7] = [
+    const ALL: [TurnCut; 10] = [
         TurnCut::OwnHalt,
         TurnCut::HostHalt,
         TurnCut::Pause,
@@ -43,6 +49,9 @@ impl TurnCut {
         TurnCut::Stray,
         TurnCut::PausedStray,
         TurnCut::HostStopped,
+        TurnCut::SessionRestart,
+        TurnCut::StaleRuntime,
+        TurnCut::GateHookFailed,
     ];
 
     /// Its line in the file.
@@ -55,6 +64,9 @@ impl TurnCut {
             TurnCut::Stray => "stray",
             TurnCut::PausedStray => "paused-stray",
             TurnCut::HostStopped => "host-stopped",
+            TurnCut::SessionRestart => "session-restart",
+            TurnCut::StaleRuntime => "stale-runtime",
+            TurnCut::GateHookFailed => "gate-hook-failed",
         }
     }
 
@@ -73,13 +85,16 @@ impl TurnCut {
                  was paused."
             }
             TurnCut::HostStopped => "Your last turn was cut because bot-hq itself stopped or restarted.",
+            TurnCut::SessionRestart => "bot-hq stopped your running turn to restart this session’s agents after a configuration change.",
+            TurnCut::StaleRuntime => "bot-hq stopped your running turn while replacing this session’s stale runtime.",
+            TurnCut::GateHookFailed => "bot-hq requested an interrupt of your turn because the Codex tool gate hook failed to run.",
         }
     }
 
     /// Someone pressed Pause or sent a message, perhaps because of what the
     /// turn was doing: the text must not say that nothing was meant by it.
     fn by_someones_act(self) -> bool {
-        matches!(self, TurnCut::Pause | TurnCut::NewerMessage)
+        matches!(self, TurnCut::Pause | TurnCut::NewerMessage | TurnCut::SessionRestart)
     }
 }
 
@@ -128,9 +143,15 @@ pub fn peek(path: &Path) -> Vec<TurnCut> {
     }
 }
 
+// The Codex connector can now note a hook failure at the same time as
+// the host notes a Pause or settles a page. Serialize the short file
+// updates, including the read before a rewrite, so neither loses the other.
+static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Note one more; one that already waits to be told is told once, as the
 /// newest.
 pub fn note(path: &Path, cut: TurnCut) {
+    let _guard = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut cuts = peek(path);
     cuts.retain(|c| *c != cut);
     cuts.push(cut);
@@ -139,6 +160,7 @@ pub fn note(path: &Path, cut: TurnCut) {
 
 /// `told` reached the participant: what came since stays for the next page.
 pub fn settle(path: &Path, told: &[TurnCut]) {
+    let _guard = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut cuts = peek(path);
     cuts.retain(|c| !told.contains(c));
     write(path, &cuts);
@@ -146,6 +168,7 @@ pub fn settle(path: &Path, told: &[TurnCut]) {
 
 /// Drop the note.
 pub fn clear(path: &Path) {
+    let _guard = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
     write(path, &[]);
 }
 
@@ -197,6 +220,9 @@ mod tests {
                 REFUSED_NOTHING,
             ),
             (TurnCut::HostStopped, "Your last turn was cut because bot-hq itself stopped or restarted.", REFUSED_NOTHING),
+            (TurnCut::SessionRestart, "bot-hq stopped your running turn to restart this session’s agents after a configuration change.", SOMEONES_ACT),
+            (TurnCut::StaleRuntime, "bot-hq stopped your running turn while replacing this session’s stale runtime.", REFUSED_NOTHING),
+            (TurnCut::GateHookFailed, "bot-hq requested an interrupt of your turn because the Codex tool gate hook failed to run.", REFUSED_NOTHING),
         ] {
             assert_eq!(text(&[cut]).unwrap(), format!("[bot-hq] {reason}{end}"));
         }
@@ -224,7 +250,8 @@ mod tests {
         settle(&file, &told);
         assert_eq!(
             peek(&file),
-            vec![TurnCut::HostHalt, TurnCut::NewerMessage, TurnCut::Stray, TurnCut::PausedStray, TurnCut::HostStopped]
+            vec![TurnCut::HostHalt, TurnCut::NewerMessage, TurnCut::Stray, TurnCut::PausedStray, TurnCut::HostStopped,
+                 TurnCut::SessionRestart, TurnCut::StaleRuntime, TurnCut::GateHookFailed]
         );
         clear(&file);
         assert!(!file.exists());
