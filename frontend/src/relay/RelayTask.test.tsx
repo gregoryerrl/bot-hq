@@ -141,8 +141,17 @@ describe("Relay's task page", () => {
     current = task({ hold: true, archived_at: "2026-11-12T02:00:00Z" });
     renderTask();
     const head = await screen.findByRole("banner");
-    expect(await within(head).findByText("On hold")).toBeInTheDocument();
+    // Agents' word for it.
+    expect(await within(head).findByText("Held")).toBeInTheDocument();
     expect(within(head).getByText("Archived")).toBeInTheDocument();
+  });
+
+  it("names a task whose session is gone as Agents does, not in progress", async () => {
+    current = task({ run: { ...run, sight: "no_process" } });
+    renderTask();
+    const head = await screen.findByRole("banner");
+    expect(await within(head).findByText("Started, nothing running now")).toBeInTheDocument();
+    expect(within(head).queryByText("In progress")).toBeNull();
   });
 
   it("puts the session, the status and the file before the terminal and the messages", async () => {

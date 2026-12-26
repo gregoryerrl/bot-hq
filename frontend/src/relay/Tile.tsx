@@ -6,7 +6,7 @@ import { docPreview } from "../lib/plainLine";
 import { formatShort } from "../lib/time";
 import { OnlyYouMark } from "./CardRow";
 import { cardLine, type Card } from "./cards";
-import { MOVE_LABEL, refLabel, sessionNumbers, type Member, type WorkItem } from "./model";
+import { HELD, MOVE_LABEL, refLabel, sessionNumbers, type Member, type WorkItem } from "./model";
 import { Icon } from "./Pixels";
 import { relayCardPath, relaySessionPath, relayStationDocPath, relayTaskPath } from "./shellSetting";
 import { When } from "./When";
@@ -20,7 +20,7 @@ export function memberPath(m: Member): string {
 const memberName = (m: Member, n?: number) =>
   m.kind === "session"
     ? `Session${n ? ` ${n}` : ""}${m.stopped ? ` · ${m.stopped}` : ""}`
-    : `Task ${m.number}${m.held ? " · on hold" : ""}`;
+    : `Task ${m.number}${m.held ? ` · ${HELD.toLowerCase()}` : ""}`;
 
 const memberHint = (m: Member, n?: number) =>
   `${m.title} — ${m.reason}${m.kind === "session" && n ? ` (opened ${formatShort(m.openedAt)})` : ""}`;

@@ -200,9 +200,9 @@ describe("a task", () => {
   it("is yours when its run asks, parked when held, watched otherwise", () => {
     const asking = JSON.stringify({ asked: [{ question: "Which branch?", options: ["a", "b"] }] });
     expect(taskMember("p", task(3, "t", { run: { asking } }))).toMatchObject({ move: "yours", reason: "asks: Which branch?" });
-    expect(taskMember("p", task(3, "t", { hold: true }))).toMatchObject({ move: "parked", reason: "on hold" });
+    expect(taskMember("p", task(3, "t", { hold: true }))).toMatchObject({ move: "parked", reason: "held" });
     // A finished one says that it is finished.
-    expect(taskMember("p", task(3, "t", { hold: true, status: "done" })).reason).toBe("done · on hold");
+    expect(taskMember("p", task(3, "t", { hold: true, status: "done" })).reason).toBe("done · held");
     expect(taskMember("p", task(3, "t", { run: { last_line: "built it" } }))).toMatchObject({ move: "watching", reason: "built it" });
     expect(taskMember("p", task(3, "t")).reason).toBe("Working");
   });

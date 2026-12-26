@@ -13,7 +13,7 @@
  */
 import { yourMoveWords, type NeedsYou } from "../lib/attention";
 import type { SessionInfo, TaskView } from "../lib/bindings";
-import { askingWords, hasSession, sightWords, tasksByStatus, type Asked, type TaskGroup } from "../lib/nativeTasks";
+import { askingWords, hasSession, sightWords, statusWord, tasksByStatus,type Asked, type TaskGroup } from "../lib/nativeTasks";
 import { plainLine } from "../lib/plainLine";
 import { haltStanding, openCards, standingWords, stoppedWord, usersMove } from "../lib/standing";
 import { parseUtcMs } from "../lib/time";
@@ -165,6 +165,9 @@ function lastLine(text: string | null): string {
   return !line || /\p{L}/u.test(line) ? line : `its last line: ${line}`;
 }
 
+/** A task's hold, by one name wherever Relay says it. */
+export const HELD = "Held";
+
 /** Is a task on the Desk: it has a run and is running or held. */
 export const onDesk = (t: TaskView) => !t.archived_at && !!t.run && (t.status === "running" || t.hold);
 
@@ -187,22 +190,31 @@ export function taskMember(project: string, t: TaskView): Member {
     return { ...base, move: "yours", reason: `waits for you: ${t.run.waiting_for || "its session asks its user"}` };
   }
   // The planner keeps no name with a hold, so none is said.
-  if (t.hold) return { ...base, move: "parked", reason: t.status === "running" ? "on hold" : `${t.status} · on hold` };
+  const held = HELD.toLowerCase();
+  if (t.hold) return { ...base, move: "parked", reason: t.status === "running" ? held : `${t.status} · ${held}` };
   const seen = t.run ? sightWords(t.run).label : "Not known";
   const line = lastLine(t.run?.last_line ?? null);
   if (!runIsLive(t.run)) return { ...base, move: "parked", reason: line ? `${seen} · ${line}` : seen };
   return { ...base, move: "watching", reason: line || seen };
 }
 
-/** The planner's groups as Relay lists them: a task marked running whose
- *  session has no process is not in progress, so it stands apart. */
+/** The name of a task's state, one for every page of Relay: the planner's word,
+ *  but a task marked running whose session has no process is not in progress. A
+ *  hold stands beside it (`HELD`). */
+export function taskStateWord(t: Pick<TaskView, "status" | "run">): string {
+  return t.status === "running" && !runIsLive(t.run) ? "Started, nothing running now" : statusWord(t.status).label;
+}
+
+/** The planner's groups as Relay lists them, the running ones by their state's
+ *  name: what is in progress, and apart from it what nothing runs for. */
 export function taskGroups(tasks: TaskView[]): TaskGroup[] {
   return tasksByStatus(tasks).flatMap((g) => {
     if (g.status !== "running") return [g];
+    const part = (status: string, of: TaskView[]) => (of.length > 0 ? [{ status, heading: taskStateWord(of[0]), tasks: of }] : []);
     return [
-      { ...g, tasks: g.tasks.filter((t) => runIsLive(t.run)) },
-      { status: "asleep", heading: "Started, nothing running now", tasks: g.tasks.filter((t) => !runIsLive(t.run)) },
-    ].filter((part) => part.tasks.length > 0);
+      ...part(g.status, g.tasks.filter((t) => runIsLive(t.run))),
+      ...part("asleep", g.tasks.filter((t) => !runIsLive(t.run))),
+    ];
   });
 }
 

@@ -1,8 +1,9 @@
 import { Link, useParams } from "react-router-dom";
 import { TaskPage } from "../app/TaskPage";
 import type { TaskView } from "../lib/bindings";
-import { sightWords, statusWord } from "../lib/nativeTasks";
+import { sightWords } from "../lib/nativeTasks";
 import { BackLink } from "./BackLink";
+import { HELD, taskStateWord } from "./model";
 import { HOSTED_BASE, relayChatPath } from "./shellSetting";
 import { useTaskDrivers } from "./useRelayData";
 
@@ -20,8 +21,8 @@ function RelayTaskHeader({ row, project, task }: { row: TaskView | null; project
       <div className="rl-sesstitle">
         <h2>{row ? `#${row.number} ${row.title}` : `Task ${task}`}</h2>
         <span className="rl-achip">{project}</span>
-        {row && <span className="rl-achip">{statusWord(row.status).label}</span>}
-        {row?.hold && <span className="rl-achip">On hold</span>}
+        {row && <span className="rl-achip">{taskStateWord(row)}</span>}
+        {row?.hold && <span className="rl-achip">{HELD}</span>}
         {row?.archived_at && <span className="rl-achip">Archived</span>}
         <Link className="rl-sessclassic" to={classicTaskPath(project, task)}>
           Open the classic page

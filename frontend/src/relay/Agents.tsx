@@ -7,7 +7,7 @@ import { AGENT_STATE_LABEL, agentGroups } from "./agentState";
 import { OnlyYouMark } from "./CardRow";
 import { onlyYouWords, queueOrder, type Card } from "./cards";
 import { Fold } from "./Fold";
-import { asLine, taskGroups } from "./model";
+import { asLine, HELD, taskGroups } from "./model";
 import { pauseWords } from "./pauseWords";
 import { relaySessionPath, relayTaskPath } from "./shellSetting";
 import { ownRows } from "./stations";
@@ -44,7 +44,7 @@ function finishedWords(tasks: TaskView[]): string {
   };
   say("still working", (t) => t.run?.sight === "working");
   say("waiting", (t) => t.run?.sight === "waiting");
-  say("held", (t) => t.hold);
+  say(HELD.toLowerCase(), (t) => t.hold);
   return parts.join(" · ");
 }
 
@@ -73,7 +73,7 @@ function TaskRows({ project, tasks }: { project: string; tasks: TaskView[] }) {
             <Link to={taskPath(project, t)} className="rl-arow rl-trow" data-rl-item>
               <span className="rl-anum">#{t.number}</span>
               <span className="rl-atitle">{t.title}</span>
-              <span>{t.hold && <span className="rl-achip">Held</span>}</span>
+              <span>{t.hold && <span className="rl-achip">{HELD}</span>}</span>
               <span className="rl-anote">
                 {sight?.label}
                 {sight?.detail ? ` — ${sight.detail}` : ""}
