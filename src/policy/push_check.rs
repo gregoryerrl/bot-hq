@@ -126,6 +126,9 @@ fn forcing(word: &str) -> String {
     format!("`{word}` forces it, deletes a branch, or hides which branch it pushes")
 }
 
+/// The folders one push may have: git is asked in each of them.
+const MOST_FOLDERS: usize = 32;
+
 /// One `git push` as the line writes it.
 #[derive(Default)]
 struct Push {
@@ -301,7 +304,8 @@ impl Push {
     }
 
     /// Every folder the push may run in when the line starts in `shell`, or
-    /// `None` when the shell computes one. A `cd` that the push stands behind
+    /// `None` when the shell computes one or they are more than
+    /// [`MOST_FOLDERS`]. A `cd` that the push stands behind
     /// with `&&` alone has surely happened; after any other the push may run
     /// where the line was before.
     fn folders(&self, run: &RunCommand, before: &[RunCommand], shell: &Path) -> Option<Vec<PathBuf>> {
@@ -316,6 +320,12 @@ impl Push {
                         folders = there;
                     } else {
                         folders.extend(there);
+                    }
+                    // Each such step can double the list.
+                    folders.sort();
+                    folders.dedup();
+                    if folders.len() > MOST_FOLDERS {
+                        return None;
                     }
                 }
                 "popd" => return None,
@@ -507,6 +517,22 @@ mod tests {
             Some(PushVerdict::Refuse(text)) => text,
             other => panic!("{command}: {other:?}"),
         }
+    }
+
+    /// Steps that may or may not have happened double the folders: past a
+    /// bound the line does not say where the push runs.
+    #[test]
+    fn many_folder_steps_before_a_push_end_at_a_bound() {
+        let at = place();
+        let steps = |n: usize| (0..n).map(|i| format!("cd step{i}; ")).collect::<String>();
+        let command = format!("{}git push", steps(10));
+        assert_eq!(refused(at.judge(&asks(), &command), &command), WRITE_IT_OUT);
+        let command = format!("{}git push", steps(3));
+        held(at.judge(&asks(), &command), &command);
+        // The same folder again and again stays two folders. (Without the
+        // bound this line takes more memory than any machine has.)
+        let again = format!("cd {}; ", at.own.join("sub").display()).repeat(300);
+        assert_eq!(at.judge(&asks(), &format!("{again}git push")), None);
     }
 
     /// A push is the same push with `&>file` in the middle of it.
