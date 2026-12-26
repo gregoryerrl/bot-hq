@@ -27,9 +27,9 @@
 //! read-only-gate`); a participant whose Claude Code cannot be trusted to stop
 //! a call when that hook fails keeps the whole bans.
 //!
-//! Of `gh` every command is refused that is no plain read (`gh_commands`), but
-//! for `gh search`. The bans name the usual writing verbs; the rest, and what a
-//! wrapper hides from a ban, is the hooks' on both connectors.
+//! Of `gh` every command is refused that is no plain read (`gh_commands`). The
+//! bans name the usual writing verbs; the rest, and what a wrapper hides from a
+//! ban, is the hooks' on both connectors.
 
 use super::gh_commands;
 use crate::signaling::{commands_run, gh_api_read, GhApiGet, RunCommand};
@@ -246,7 +246,7 @@ fn denials(command: &str, for_claude: bool) -> Vec<Denial> {
     let runs = commands_run(command);
     let redefined = gh_commands::is_redefined(command, &runs);
     let judge = |run: RunCommand| {
-        let change = gh_commands::change(&run).filter(|c| !c.is_open_to_a_reader());
+        let change = gh_commands::change(&run);
         let rule = rule_for(&run.tool, &run.args, 0).or_else(|| change.as_ref().map(|c| c.said.clone()))?;
         let hint = match rule.as_str() {
             "gh api" => match gh_api_read(command) {
@@ -289,9 +289,9 @@ const GH_API_HINT: &str = "`gh api` is open to you only as a read of a repositor
 
 fn gh_hint(said: &str) -> String {
     format!(
-        "`{said}` is not one of the reads your role may run ({}, search). Ask the participant that may edit: there it \
+        "`{said}` is not one of the reads your role may run ({}). Ask the participant that may edit: there it \
          becomes a card.",
-        gh_commands::READ_WORDS.join(", ")
+        gh_commands::READS_SAID
     )
 }
 

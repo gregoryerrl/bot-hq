@@ -2638,9 +2638,9 @@ three stays refused, and so does every form the check does not know.
   beginning, so `git -C x push` or `sh -c 'git commit …'` is nothing to them. The
   same hook refuses every form of the list by the matcher the Codex hook uses
   (`read_only_rules::claude_denial`), and with it every other `gh` command that
-  is no plain read (below), `gh search` excepted. One thing it lets go on that
-  Codex refuses: a `git tag` that only lists (`--contains`, `--points-at`, `-l`
-  and the like), a read reviewers use behind `-C`.
+  is no plain read (below). One thing it lets go on that Codex refuses: a `git
+  tag` that only lists (`--contains`, `--points-at`, `-l` and the like), a read
+  reviewers use behind `-C`.
 - A participant that keeps the whole bans gets this check from its `shell-lint`
   hook (`--read-only`), which lets the call go on when it stalls, as all of that
   hook does.
@@ -2664,12 +2664,13 @@ three stays refused, and so does every form the check does not know.
   conflict.
 - **`gh` commands are held without a keyword** (`policy/gh_commands.rs`; the
   user's pick of 2026-12-25) unless the verb is `view`, `list`, `status`,
-  `checks` or `diff`, or the call is a `gh api` GET. That is a list of reads, not
-  of writes, so a verb nobody thought of waits. An `auto_allow` keyword lets a
-  command through only when it names it from its beginning in whole words (`gh`,
-  `gh pr`, `gh pr comment`); a line with several is held for the first that no
-  keyword names. Not seen: a `gh` inside a script file or an interpreter's text,
-  and a program that gh itself starts (a pager, an extension).
+  `checks` or `diff`, the command is `gh search` (his pick of 2026-12-26), or
+  the call is a `gh api` GET. That is a list of reads, not of writes, so a verb
+  nobody thought of waits. An `auto_allow` keyword lets a command through only
+  when it names it from its beginning in whole words (`gh`, `gh pr`, `gh pr
+  comment`); a line with several is held for the first that no keyword names.
+  Not seen: a `gh` inside a script file or an interpreter's text, and a program
+  that gh itself starts (a pager, an extension).
 - **Pushes past the hook** (`policy/push_check.rs`; same date). The push gate is
   a git hook, and a repository inside the session's folder has none of bot-hq's.
   Before a line with a push runs, git is asked which hooks each push in it uses

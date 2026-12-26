@@ -509,7 +509,7 @@ impl GateReason {
             GateReason::Keyword(hit) => hit.describe(),
             GateReason::GhChange(said) => format!(
                 "`{said}` is not one of the plain reads ({}), so it is held by default",
-                gh_commands::READ_WORDS.join(", ")
+                gh_commands::READS_SAID
             ),
             GateReason::Push(why) => why.clone(),
         }
@@ -1024,21 +1024,28 @@ mod tests {
         for command in [
             "gh issue comment 5 --body x",
             "gh workflow run x.yml",
-            "gh search prs x",
+            "gh run watch 1",
+            "gh auth token",
             "gh pr view 5 && gh pr merge 5",
             "gh api -X POST repos/o/r/issues",
         ] {
             assert_eq!(match_keyword("Bash", command, &[]), Some(GateMode::Gate), "{command}");
         }
-        for command in ["gh pr view 5", "gh run list", "gh api repos/o/r/pulls && gh pr list", "echo gh pr merge"] {
+        for command in ["gh pr view 5", "gh run list", "gh search prs x", "gh api repos/o/r/pulls && gh pr list", "echo gh pr merge"] {
             assert_eq!(match_keyword("Bash", command, &[]), None, "{command}");
             assert_eq!(gate_reason("Bash", command, &[]), None, "{command}");
         }
         assert_eq!(match_keyword("Edit", "gh pr merge 5", &[]), None, "another tool's text is no command");
         assert_eq!(
             gate_reason("Bash", "gh pr view 5 && gh workflow run x.yml", &[]).unwrap().describe(),
-            "`gh workflow run` is not one of the plain reads (view, list, status, checks, diff), so it is held by default"
+            "`gh workflow run` is not one of the plain reads (view, list, status, checks, diff, search), so it is held by default"
         );
+        // A keyword that names a read decides over it: `gh search` as `gh pr list`.
+        for (command, word) in [("gh search prs x", "gh search"), ("gh pr list", "gh pr list")] {
+            for mode in [GateMode::Gate, GateMode::AutoAllow] {
+                assert_eq!(match_keyword("Bash", command, &[kw(word, mode)]), Some(mode), "{command}");
+            }
+        }
         // His keyword is the reason when there is one.
         let kws = [kw("gh pr merge", GateMode::Gate)];
         assert_eq!(

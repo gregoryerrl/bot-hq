@@ -318,9 +318,9 @@ fn the_lint_judges_the_deny_list_only_when_it_is_told_to() {
 fn the_tool_gate_hook_stops_a_gh_change_without_a_keyword() {
     let (code, out, err) = hook("tool-gate", "/bin/bash", "gh workflow run x.yml");
     assert_eq!((code, out.as_str()), (2, ""), "{err}");
-    assert!(err.contains("`gh workflow run` is not one of the plain reads (view, list, status, checks, diff)"), "{err}");
+    assert!(err.contains("`gh workflow run` is not one of the plain reads (view, list, status, checks, diff, search)"), "{err}");
     assert!(err.contains("Call the `action_gate` MCP tool"), "{err}");
-    for read in ["gh pr view 5", "gh pr list --search x", "gh api repos/o/r/pulls", "gh --version"] {
+    for read in ["gh pr view 5", "gh search prs x", "gh pr list --search x", "gh api repos/o/r/pulls", "gh --version"] {
         assert_eq!(hook("tool-gate", "/bin/bash", read), (0, String::new(), String::new()), "{read}");
     }
 }

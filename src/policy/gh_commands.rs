@@ -16,10 +16,13 @@ use crate::signaling::{commands_run, RunCommand, Word};
 
 /// The words that make a read of a known noun: `gh pr view`. The whole list;
 /// one more read is one more word here.
-pub const READ_WORDS: &[&str] = &["view", "list", "status", "checks", "diff"];
+const READ_WORDS: &[&str] = &["view", "list", "status", "checks", "diff"];
 
-/// What a role that may not edit reads beside them: it has no card to wait for.
-const READER_NOUN: &str = "search";
+/// gh's own commands that read whatever follows them.
+const READ_NOUNS: &[&str] = &["status", "search"];
+
+/// The plain reads, as every text names them.
+pub const READS_SAID: &str = "view, list, status, checks, diff, search";
 
 /// gh's own nouns that have such a read. A word that is none of them can be an
 /// extension or an alias, which can do anything.
@@ -44,7 +47,6 @@ const NAME_TOOLS: &[&str] = &[
 pub struct GhChange {
     /// `gh pr merge`, for the texts.
     pub said: String,
-    noun: String,
     /// `gh`, the noun, the verb and what follows, lower case, without the
     /// options in front of the verb.
     words: Vec<String>,
@@ -57,7 +59,7 @@ impl GhChange {
         if !verb.is_empty() {
             words.extend(rest.iter().map(|w| w.text.to_lowercase()));
         }
-        Self { said: shown.join(" "), noun: noun.to_string(), words }
+        Self { said: shown.join(" "), words }
     }
 
     /// Whether `keyword` names this very command, as `gh`, `gh pr` and `gh pr
@@ -66,11 +68,6 @@ impl GhChange {
     pub fn is_named_by(&self, keyword: &str) -> bool {
         let named: Vec<String> = keyword.split_whitespace().map(str::to_lowercase).collect();
         !named.is_empty() && self.words.starts_with(&named)
-    }
-
-    /// Whether a role that may not edit runs it all the same.
-    pub fn is_open_to_a_reader(&self) -> bool {
-        self.noun == READER_NOUN
     }
 }
 
@@ -97,8 +94,7 @@ pub(super) fn change(run: &RunCommand) -> Option<GhChange> {
         Next::Unclear(word) => return Some(GhChange::new(word, "", &[])),
         Next::End => return adds_words.then(|| GhChange::new("", "", &[])),
     };
-    // gh's own command, which has no verb.
-    if noun == "status" {
+    if READ_NOUNS.contains(&noun) {
         return None;
     }
     let (verb, rest) = match next_word(words) {
@@ -221,6 +217,14 @@ mod tests {
     }
 
     #[test]
+    fn the_texts_name_every_read() {
+        for word in READ_WORDS.iter().chain(READ_NOUNS) {
+            assert!(READS_SAID.split(", ").any(|said| said == *word), "{word}");
+        }
+        assert_eq!(READS_SAID.split(", ").count(), 6);
+    }
+
+    #[test]
     fn a_plain_read_is_no_change() {
         for command in [
             "gh pr view 5",
@@ -230,6 +234,9 @@ mod tests {
             "gh pr diff 5 | head -40",
             "gh pr status",
             "gh status",
+            "gh search prs x",
+            "gh search code x --repo o/r | head -5",
+            "gh search issues \"$q\" --json url",
             "gh run view 1 --log-failed 2>&1 | tail -20",
             "gh release list",
             "gh repo view o/r --web",
@@ -317,6 +324,11 @@ mod tests {
             ("gh diff", "gh diff"),
             ("gh checks", "gh checks"),
             ("gh foo list", "gh foo list"),
+            // Only gh's own command `search`.
+            ("gh pr search x", "gh pr search"),
+            ("gh extension search x", "gh extension search"),
+            ("gh pr edit 5 --title search", "gh pr edit"),
+            ("gh searches prs", "gh searches prs"),
             // Three words deep, and look-alikes.
             ("gh repo deploy-key add k.pub", "gh repo deploy-key"),
             ("gh repo deploy-key list", "gh repo deploy-key"),
@@ -346,7 +358,7 @@ mod tests {
             "gh alias import f", "gh extension install o/x", "gh extension upgrade --all", "gh extension remove x",
             "gh extension exec x", "gh codespace create", "gh codespace delete", "gh codespace ssh",
             "gh project create", "gh project item-add 1", "gh project delete 1", "gh org set x", "gh browse",
-            "gh search prs x", "gh search code x", "gh repo clone o/r", "gh repo fork o/r", "gh repo set-default o/r",
+            "gh repo clone o/r", "gh repo fork o/r", "gh repo set-default o/r",
             "gh repo sync", "gh repo edit", "gh release download v1", "gh release upload v1 f",
             "gh attestation verify x", "gh help", "gh pr create --help", "gh pr", "gh pr --help", "gh copilot suggest x",
             "gh -- pr view 5",

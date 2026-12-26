@@ -5357,7 +5357,7 @@ mod tests {
         assert_eq!(tool_gate_exit("cargo publish", &[], None), (0, None));
         let (code, msg) = tool_gate_exit("gh issue comment 1", &[], None);
         assert_eq!(code, 2);
-        assert!(msg.unwrap().contains("(`gh issue comment` is not one of the plain reads (view, list, status, checks, diff), so it is held by default)"));
+        assert!(msg.unwrap().contains("(`gh issue comment` is not one of the plain reads (view, list, status, checks, diff, search), so it is held by default)"));
     }
 
     #[test]

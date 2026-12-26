@@ -4122,7 +4122,7 @@ mod tests {
         let gate = storage.pending_gate_ids("s1").await.unwrap().pop().unwrap();
         let card = storage.get_tray_entry(&gate).await.unwrap().unwrap().prompt;
         assert!(
-            card.contains("`gh workflow run` is not one of the plain reads (view, list, status, checks, diff), so it is held by default."),
+            card.contains("`gh workflow run` is not one of the plain reads (view, list, status, checks, diff, search), so it is held by default."),
             "{card}"
         );
     }
