@@ -8,7 +8,7 @@
 use super::build::{millis, off_thread, sections_of, FileState};
 use super::parts::{self, CardRow, Field};
 use super::*;
-use sqlx::QueryBuilder;
+use sqlx::{FromRow, QueryBuilder, Row};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -461,20 +461,19 @@ impl RecordIndex {
                 Ok(Some(Source { row, session, at, who, place, sections: vec![(None, own..text.len())], text }))
             }
             (Kind::Library, Some(id)) => {
-                let known: Option<(String, String)> = sqlx::query_as("SELECT project, path FROM file WHERE id = ?")
+                // Its name and its state in ONE statement: the indexer can write
+                // the file anew between two.
+                let known = sqlx::query("SELECT project, path, first, last, sections, bytes, changed FROM file WHERE id = ?")
                     .bind(id)
                     .fetch_optional(&mut *index)
                     .await
                     .map_err(|e| self.trouble(reading, &e))?;
-                let Some((project, path)) = known else { return Ok(None) };
+                let Some(known) = known else { return Ok(None) };
+                let (project, path): (String, String) = (known.get("project"), known.get("path"));
+                let state = FileState::from_row(&known).map_err(|e| self.trouble(reading, &e))?;
                 let made = match pile.documents.get(&(Kind::Library, id)).cloned() {
                     Some(made) => made,
                     None => {
-                        let state: FileState = sqlx::query_as("SELECT first, last, sections, bytes, changed FROM file WHERE id = ?")
-                            .bind(id)
-                            .fetch_one(&mut *index)
-                            .await
-                            .map_err(|e| self.trouble(reading, &e))?;
                         let Some(sections) = sections_of(record, &project, &path, &state).await.record(reading)? else { return Ok(None) };
                         let made = Arc::new(off_thread(move || parts::document(&parts::library(&sections), mask)).await?);
                         pile.bytes += made.0.len();

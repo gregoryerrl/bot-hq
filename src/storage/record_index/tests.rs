@@ -412,6 +412,42 @@ async fn all_of_a_hit_marks_what_its_first_part_marks() {
     }
 }
 
+/// The indexer can write a file anew between any two looks of a reader. Its hit
+/// is then left out, and nothing fails: the reading is stopped at each of its
+/// waits in turn, the file written anew there, and the reading ended.
+#[tokio::test]
+async fn a_file_written_anew_while_it_is_read_is_no_trouble() {
+    let f = fixture().await;
+    f.file(0, "alpha", "a.md", &[("A", "zebra")]).await;
+    let (index, mut indexer) = f.indexed().await;
+    let zebra = question("zebra");
+    for waits in 1..60 {
+        // The newest file's number is given again when it goes, so another one
+        // is written after it: then its number is gone with it.
+        f.file(waits, "alpha", "b.md", &[("B", "lion")]).await;
+        while indexer.sweep_library().await.unwrap() {}
+        let row = ask(&index, &zebra).await[0];
+        let mut reading = Box::pin(index.whole(f.db.pool(), &zebra.words, row, true));
+        let mut read = None;
+        for _ in 0..waits {
+            if let std::task::Poll::Ready(whole) = futures::poll!(&mut reading) {
+                read = Some(whole);
+                break;
+            }
+            // What it waits for is there when it goes on.
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        f.file(waits, "alpha", "a.md", &[("A", "zebra")]).await;
+        while indexer.sweep_library().await.unwrap() {}
+        match read {
+            // Every wait had its turn.
+            Some(whole) => return assert!(whole.unwrap().is_some() && waits > 4, "{waits}"),
+            None => assert!(reading.await.is_ok(), "stopped at wait {waits}"),
+        }
+    }
+    panic!("it never came to an end");
+}
+
 /// A file of the Library is found by its text, its headings and its path, in no
 /// session, and follows what the Library's scan makes of it.
 #[tokio::test]
