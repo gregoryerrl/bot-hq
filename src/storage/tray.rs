@@ -631,6 +631,19 @@ impl Storage {
         Ok(res.rows_affected() == 1)
     }
 
+    /// [`Self::begin_queued_gate_revision`] for another text. It also loses to an
+    /// open blocking finding that names the gate, which holds the text of now.
+    pub async fn begin_queued_gate_new_text(&self, choice_id: &str, body_row_id: i64) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE session_tray SET body_row_id = NULL, reviewed_at = NULL, reviewed_by = NULL \
+             WHERE choice_id = ? AND body_row_id = ? AND status = 'queued' AND run_started_at IS NULL \
+               AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.session_id = session_tray.session_id \
+                   AND f.gate_id = session_tray.choice_id AND f.status = 'open' AND f.severity = 'blocking')",
+        ).bind(choice_id).bind(body_row_id).execute(&self.pool).await
+            .context("revoking queued gate review before another text")?;
+        Ok(res.rows_affected() == 1)
+    }
+
     /// Record review of exactly the body that the caller checked. A concurrent
     /// revision, stronger approval requirement or second settlement loses.
     pub async fn mark_auto_gate_reviewed(&self, choice_id: &str, body_row_id: i64) -> Result<bool> {
@@ -1617,6 +1630,22 @@ mod tests {
         assert!(old_row.approval_required, "old serialized rows fail closed too");
         assert!(!s.mark_auto_gate_reviewed("old", 1).await.unwrap());
         assert!(s.reviewed_auto_gates().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_text_loses_to_an_open_blocking_finding_that_names_the_gate() {
+        use crate::storage::{FindingSeverity, FindingStatus};
+        let s = Storage::memory().await.unwrap();
+        s.create_session("s-auto", "fixture", None).await.unwrap();
+        let body = automatic_gate(&s, "auto").await;
+        for (uid, severity, gate) in [("f1", FindingSeverity::Blocking, None), ("f2", FindingSeverity::Advisory, Some("auto")), ("f3", FindingSeverity::Blocking, Some("auto"))] {
+            s.insert_finding_for_gate("s-auto", uid, "eyes", severity, uid, None, gate).await.unwrap();
+        }
+        assert!(!s.begin_queued_gate_new_text("auto", body).await.unwrap());
+        assert_eq!(s.get_tray_entry("auto").await.unwrap().unwrap().body_row_id, Some(body), "it keeps its text");
+        s.disposition_finding("s-auto", "f3", FindingStatus::Fixed, Some("answered"), "hands").await.unwrap();
+        assert!(s.begin_queued_gate_new_text("auto", body).await.unwrap(), "the other two hold nothing here");
+        assert!(!s.begin_queued_gate_new_text("auto", body).await.unwrap(), "one revision wins");
     }
 
     #[tokio::test]

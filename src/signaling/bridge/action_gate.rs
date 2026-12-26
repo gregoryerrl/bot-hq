@@ -2810,6 +2810,21 @@ fn veto_text(what: &str, finding: &str, gate: &str) -> String {
     )
 }
 
+/// An error while an open blocking finding names the queued `gate`. The finding
+/// holds the text the gate has: with another one there it would hold that, and
+/// let the text through that it was filed against.
+async fn refuse_a_named_gate(storage: &crate::storage::Storage, session_id: &str, command: &str, gate: &str) -> Result<()> {
+    let vetoes = storage.open_targeted_vetoes_for_command(session_id, command).await?;
+    let Some((finding, ..)) = vetoes.iter().find(|(_, named, _)| named == gate) else { return Ok(()) };
+    anyhow::bail!(
+        "outward publish held: open blocking finding {} names gate {}, which keeps the text it has and is withdrawn \
+         when the reviewer's turn ends. Re-issue the command after that, or once the finding is answered: the new \
+         text goes to a fresh review.",
+        &finding[..finding.len().min(8)],
+        &gate[..gate.len().min(8)]
+    )
+}
+
 /// Whether body files with the hash `now` hold another text than those with the
 /// hash `read`. A file that cannot be read has none, and does not show that.
 fn is_another_body(read: Option<&str>, now: Option<&str>) -> bool {
@@ -3384,7 +3399,8 @@ impl SignalingBridge {
     /// agent, with the reason on the record), and summon the reviewer.
     /// Nothing happens when the body is unchanged or has no files. `by_name` as
     /// in [`Self::queue_outward_park`]. An error when a finding withdrew the new
-    /// text, or a file holds none: the gate keeps the one it has.
+    /// text or names the gate, or a file holds no text: the gate keeps the one it
+    /// has.
     #[allow(clippy::too_many_arguments)]
     async fn repost_revised_body(
         &self,
@@ -3413,6 +3429,7 @@ impl SignalingBridge {
             return Ok(());
         };
         self.refuse_if_withdrawn(session_id, command, OUTWARD_PUBLISH, Some(&now_sha)).await?;
+        refuse_a_named_gate(storage, session_id, command, gate_id).await?;
         self.reached("read");
         let bodies = Self::queued_bodies(command, &files);
         let mut exact = exact_text_for(command, &bodies);
@@ -3470,7 +3487,9 @@ impl SignalingBridge {
             return Ok(());
         }
         if let Some(old_body) = row.body_row_id {
-            if !storage.begin_queued_gate_revision(gate_id, old_body).await.unwrap_or(false) { return Ok(()); }
+            if !storage.begin_queued_gate_new_text(gate_id, old_body).await.unwrap_or(false) {
+                return refuse_a_named_gate(storage, session_id, command, gate_id).await;
+            }
         }
         // Before the notice: a revision whose live text is not on record is not
         // shown, because its approval would check nothing.
@@ -10374,6 +10393,47 @@ mod tests {
             std::fs::write(&path, "A third text.").unwrap();
             queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
             assert!(body_row_of(&storage, &other).await > before.body_row_id.unwrap(), "{approval}: a third text is a revision");
+        }
+    }
+
+    /// A finding holds the text it was filed against. While its gate is still
+    /// queued, because the reviewer's turn goes on, the gate takes no other one:
+    /// the corrected text gets a gate of its own once this one is withdrawn, or
+    /// this one's place once the finding is answered.
+    #[tokio::test]
+    async fn a_gate_that_a_blocking_finding_names_takes_no_other_text() {
+        for answered in [false, true] {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let (bridge, storage, eyes, path, body) = outward_fixture(&data, &repo).await;
+            let _ring = ring_for(&bridge).await;
+            let cmd = format!("gh issue comment 5 --body-file {path}");
+            let issue = || bridge.park_gated_command("s1", "hands", &cmd);
+            let (gate, _) = queued(issue().await.unwrap());
+            let before = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+            let blocking = crate::storage::FindingSeverity::Blocking;
+            let finding = bridge.eyes_flag_for_gate("s1".into(), "eyes".into(), blocking, "wrong".into(), None, Some(gate.clone())).await.unwrap();
+
+            std::fs::write(&path, "The corrected claim.").unwrap();
+            let refused = issue().await.err().map(|e| e.to_string());
+            let after = storage.get_tray_entry(&gate).await.unwrap().unwrap();
+            assert_eq!((after.body_row_id, &after.body_sha256, after.status.as_str()), (before.body_row_id, &before.body_sha256, "queued"));
+            let refused = refused.expect("the asker is told");
+            assert!(refused.contains(&finding[..8]) && refused.contains(&gate[..8]), "{refused}");
+
+            if answered {
+                let fixed = crate::storage::FindingStatus::Fixed;
+                storage.disposition_finding("s1", &finding, fixed, Some("answered"), "hands").await.unwrap();
+                assert_eq!(queued(issue().await.unwrap()), (gate.clone(), true));
+                assert!(body_row_of(&storage, &gate).await > before.body_row_id.unwrap(), "revised");
+                continue;
+            }
+            storage.commit_delivery(eyes, &[(before.body_row_id.unwrap(), None)]).await.unwrap();
+            bridge.settle_after_a_read("s1", eyes).await;
+            assert_eq!(status_of(&storage, &gate).await, "withdrawn");
+            assert_ne!(queued(issue().await.unwrap()).0, gate);
+            std::fs::write(&path, &body).unwrap();
+            let withdrawn = issue().await.err().map(|e| e.to_string()).expect("the withdrawn text stays refused");
+            assert!(withdrawn.contains("vetoed this exact") && withdrawn.contains(&finding[..8]), "{withdrawn}");
         }
     }
 
