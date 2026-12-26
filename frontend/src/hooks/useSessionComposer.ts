@@ -84,6 +84,7 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
   // must not be re-answered by a stale stage.
   const stagedMap = useTrayStaging((s) => stagedFor(s.staged, sessionId));
   const clearStaged = useTrayStaging((s) => s.clear);
+  const handOver = useTrayStaging((s) => s.handOver);
   const currentPicks = useCallback(
     (): StagedPick[] =>
       trayRows
@@ -95,6 +96,11 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
     [trayRows, stagedMap],
   );
   const stagedCount = useMemo(() => currentPicks().length, [currentPicks]);
+  // Those on cards which only the user in person may answer (#151).
+  const onlyYou = trayRows.filter(
+    (r) => r.user_only_reason && currentPicks().some((p) => p.choice_id === r.choice_id),
+  );
+  const onlyYouIds = onlyYou.map((r) => r.choice_id);
 
   // The Stage toggle (2026-08-15): the backend holds the staged response;
   // this query is the toggle's source of truth (reload-safe). Delivery fires
@@ -161,13 +167,24 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
   // `picksDiffer` is the comparison (`lib/staging.ts`, tested).
   const stagedPicksKey = stagedKey(stagedMap);
   const deliveredAtRef = useRef(deliveredTick);
+  // **Nobody pressed anything here**, so a pick on a card for the user alone
+  // joins the staged response only by the press that made it just now. One they
+  // left standing before waits for their own Send: another pick, or this page
+  // opened again, does not take it along.
+  const stagedBeforeRef = useRef<Record<string, string> | null>(null);
   useEffect(() => {
+    const before = stagedBeforeRef.current;
+    stagedBeforeRef.current = stagedMap;
     const justDelivered = deliveredAtRef.current !== deliveredTick;
     deliveredAtRef.current = deliveredTick;
     if (justDelivered) return;
     if (!stagedResp) return;
-    const current = currentPicks();
+    const held = useTrayStaging.getState().held[sessionId] ?? [];
+    const current = currentPicks().filter(
+      (p) => !held.includes(p.choice_id) || (before !== null && before[p.choice_id] !== p.picked),
+    );
     if (picksDiffer(current, stagedResp.picks)) {
+      handOver(sessionId, current.map((p) => p.choice_id));
       void invoke("stage_user_response", {
         sessionId,
         text: stagedResp.text,
@@ -192,6 +209,7 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
         ext,
       }),
     stagedAnswers: stagedCount,
+    onlyYou: onlyYou[0],
     staged: !!stagedResp,
     stagedText: stagedResp?.text ?? null,
     deliveredTick,
@@ -199,15 +217,19 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
       // Snapshot the currently staged tray picks with the message — the same
       // set a Send would carry (rc3 D34); the effect above re-stages if the
       // set changes while staged.
-      await invoke("stage_user_response", {
-        sessionId,
-        text,
-        picks: currentPicks(),
-      });
+      const picks = currentPicks();
+      handOver(sessionId, picks.map((p) => p.choice_id));
+      try {
+        await invoke("stage_user_response", { sessionId, text, picks });
+      } catch (e) {
+        handOver(sessionId, onlyYouIds, false);
+        throw e;
+      }
       await refetchStaged();
     },
     onUnstage: async () => {
       await invoke("unstage_user_response", { sessionId });
+      handOver(sessionId, onlyYouIds, false);
       await refetchStaged();
     },
     onSend: async (text: string) => {
@@ -216,6 +238,7 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
       const picks = currentPicks();
       if (picks.length > 0) {
         await invoke("send_user_response", { sessionId, text, picks });
+        handOver(sessionId, picks.map((p) => p.choice_id));
         clearStaged(sessionId);
         await queryClient.invalidateQueries({
           queryKey: ["list_session_tray", { sessionId }],

@@ -1,4 +1,4 @@
-import { type ReactNode } from "react";
+import { type MouseEvent, type ReactNode } from "react";
 import { Button } from "./ui/Button";
 import { Dialog } from "./ui/Dialog";
 
@@ -13,7 +13,7 @@ interface ConfirmDialogProps {
   confirmVariant?: "primary" | "danger";
   /** A second way to go ahead, between the two buttons. */
   also?: { label: string; onClick: () => void };
-  onConfirm: () => void;
+  onConfirm: (e: MouseEvent) => void;
   onCancel: () => void;
 }
 

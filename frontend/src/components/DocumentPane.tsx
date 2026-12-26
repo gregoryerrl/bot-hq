@@ -6,7 +6,7 @@ import { PhasePillRow, type Phase } from "./PhasePill";
 import { docSlugsIn, docTabTarget } from "../lib/docLinks";
 import { downOf, headingOf, type DocPlace } from "../lib/docPlace";
 import { CardNotes } from "./CardNotes";
-import { OnlyYou } from "./OnlyYou";
+import { CardConfirm, OnlyYou } from "./OnlyYou";
 import { useOnlyYou } from "../relay/onlyYou";
 import { isTrayItem } from "./HaltBanner";
 import { useTrayStaging, stagedFor } from "../stores/trayStaging";
@@ -908,31 +908,32 @@ function TrayList({
           className="mb-3"
         />
       )}
-      <ConfirmDialog
-        open={discardTarget !== null}
-        title="Discard this card?"
-        message={
-          <>
-            <p className="mb-2">
-              It's removed from your tray and <strong>nothing is sent to the
-              agent</strong> — no answer, no rejection. It won't be asked again
-              unless the agent re-raises it.
-            </p>
-            {discardTarget?.command_text && (
-              <p className="rounded border border-error/40 bg-error-container/20 px-2 py-1">
-                This is an approval gate. Discarding it counts as{" "}
-                <strong>not approved</strong>, so the command will not run.
+      {discardTarget && (
+        <CardConfirm
+          key={discardTarget.choice_id}
+          card={discardTarget}
+          title="Discard this card?"
+          message={
+            <>
+              <p className="mb-2">
+                It's removed from your tray and <strong>nothing is sent to the
+                agent</strong> — no answer, no rejection. It won't be asked again
+                unless the agent re-raises it.
               </p>
-            )}
-          </>
-        }
-        confirmLabel="Discard"
-        confirmVariant="danger"
-        onConfirm={() =>
-          discardTarget && onDiscardConfirmed(discardTarget.choice_id)
-        }
-        onCancel={() => setDiscardTarget(null)}
-      />
+              {discardTarget.command_text && (
+                <p className="rounded border border-error/40 bg-error-container/20 px-2 py-1">
+                  This is an approval gate. Discarding it counts as{" "}
+                  <strong>not approved</strong>, so the command will not run.
+                </p>
+              )}
+            </>
+          }
+          confirmLabel="Discard"
+          confirmVariant="danger"
+          onConfirm={() => onDiscardConfirmed(discardTarget.choice_id)}
+          onCancel={() => setDiscardTarget(null)}
+        />
+      )}
       <FileViewerDialog
         target={viewFile}
         inlineTitle={viewInline?.title}
@@ -949,7 +950,7 @@ function TrayList({
             entry={e}
             askedByLabel={authorLabel(e.agent, labels)}
             stagedOption={staged[e.choice_id]}
-            onStage={(choiceId, picked) => stage(sessionId, choiceId, picked)}
+            onStage={(choiceId, picked) => stage(sessionId, choiceId, picked, !!e.user_only_reason)}
             onUnstage={() => unstage(sessionId, e.choice_id)}
             onDiscard={() => setDiscardTarget(e)}
             onViewFile={(path) => setViewFile({ sessionId, path })}

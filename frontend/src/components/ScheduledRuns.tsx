@@ -6,8 +6,8 @@ import { parseUtcMs } from "../lib/time";
 import type { TrayRow } from "./HaltBanner";
 import { errorMessage } from "../hooks/useInvoke";
 import { CodeText } from "./CodeText";
-import { ConfirmDialog } from "./ConfirmDialog";
 import { ClockIcon } from "./icons";
+import { CardConfirm } from "./OnlyYou";
 import { ONLY_YOU_REFUSED, useOnlyYou } from "../relay/onlyYou";
 
 /**
@@ -93,11 +93,12 @@ export function ScheduledRuns({
         );
       })}
       {error && <p className="mt-1 font-code-sm text-code-sm text-error">{error}</p>}
-      <ConfirmDialog
-        open={confirming !== null}
-        title="Cancel this scheduled run?"
-        message={
-          confirming ? (
+      {confirming && (
+        <CardConfirm
+          key={confirming.choice_id}
+          card={confirming}
+          title="Cancel this scheduled run?"
+          message={
             <>
               <p>
                 The approval is taken back and the command will not run. The agent is told the
@@ -107,16 +108,14 @@ export function ScheduledRuns({
                 <CodeText text={confirming.command_text ?? ""} />
               </pre>
             </>
-          ) : null
-        }
-        confirmLabel="Cancel run"
-        cancelLabel="Keep it scheduled"
-        confirmVariant="danger"
-        onConfirm={() => {
-          if (confirming) void cancel(confirming);
-        }}
-        onCancel={() => setConfirming(null)}
-      />
+          }
+          confirmLabel="Cancel run"
+          cancelLabel="Keep it scheduled"
+          confirmVariant="danger"
+          onConfirm={() => void cancel(confirming)}
+          onCancel={() => setConfirming(null)}
+        />
+      )}
     </div>
   );
 }

@@ -1,13 +1,15 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { ApprovalGate } from "./ApprovalGate";
+import { ChatInput } from "./ChatInput";
 import { DocumentPane } from "./DocumentPane";
 import type { TrayRow } from "./HaltBanner";
 import { ScheduledRuns } from "./ScheduledRuns";
+import { useSessionComposer } from "../hooks/useSessionComposer";
 import { useActivityStore } from "../stores/activity";
 import { useTrayStaging } from "../stores/trayStaging";
 import type { Card } from "../relay/cards";
@@ -18,7 +20,9 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) })
 // No event made in a test is trusted. `hand` says whether the next ones count
 // as the user's own; false is what the window tools' presses are.
 let hand: boolean;
-vi.mock("../relay/byHand", () => ({ byHand: () => hand }));
+// `true`: each event is judged by its own `isTrusted`, as in the app.
+let judged: boolean;
+vi.mock("../relay/byHand", () => ({ byHand: (e: Event) => (judged ? e.isTrusted : hand) }));
 
 const mockInvoke = vi.mocked(invoke);
 const REASON = "it moves money";
@@ -52,19 +56,27 @@ const gate = (over: Partial<Card> = {}) =>
   });
 
 let tray: Card[];
+let slot: { text: string; picks: unknown[] } | null;
 let resolveReply: () => unknown;
 beforeEach(() => {
   hand = false;
+  judged = false;
   tray = [];
+  slot = null;
   resolveReply = () => ({ kind: "resolved" });
   useActivityStore.setState({ bySession: {}, busyBySession: {}, pauseDetailBySession: {} });
-  useTrayStaging.setState({ staged: {} });
+  useTrayStaging.setState({ staged: {}, held: {} });
+  localStorage.clear();
   mockInvoke.mockReset();
-  mockInvoke.mockImplementation(async (command: string) => {
+  mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
+    const { text, picks } = (args ?? {}) as { text: string; picks: unknown[] };
+    if (command === "get_staged_response") return slot;
+    if (command === "stage_user_response") slot = { text, picks };
+    if (command === "unstage_user_response") slot = null;
     if (command === "resolve_choice") return resolveReply();
     if (command === "discard_choice") return true;
     if (command === "list_session_tray") return tray;
-    if (command.startsWith("list_") || command === "session_doc_search") return [];
+    if (command.startsWith("list_") || ["session_doc_search", "cl_index_search"].includes(command)) return [];
     return null;
   });
 });
@@ -156,6 +168,18 @@ describe("a card for the user alone, in Relay", () => {
     hand = true;
     press("Discard it");
     await waitFor(() => expect(sent()).toEqual(["resolve_choice", "discard_choice"]));
+  });
+
+  it("stages an answer for the end of the turn by the user's own click alone", async () => {
+    useActivityStore.setState({ bySession: { "s-1": "busy" } });
+    show(row());
+    await waitFor(() => expect(screen.getByRole("button", { name: /Yes/ })).toBeEnabled());
+    press(/Yes/);
+    expect(refusal()).toBeInTheDocument();
+    expect(sent()).toEqual([]);
+    hand = true;
+    press(/Yes/);
+    await waitFor(() => expect(sent()).toEqual(["stage_user_response"]));
   });
 
   it("leaves a card without the mark as it was: a script's press answers it", async () => {
@@ -265,5 +289,204 @@ describe("a card for the user alone, in the classic interface", () => {
     expect(screen.queryByTestId("card-only-you")).toBeNull();
     press("Yes");
     expect(await screen.findByText(/staged: Yes/)).toBeInTheDocument();
+  });
+});
+
+/** What the user began with their own press ends with it too. */
+describe("the last step on a card for the user alone, in both interfaces", () => {
+  const scheduledRun = (over: Partial<Card> = {}) => {
+    const onCancel = vi.fn().mockResolvedValue(undefined);
+    render(<ScheduledRuns rows={[gate({ status: "answered", scheduled: true, ...over }) as TrayRow]} onCancel={onCancel} />);
+    return () => onCancel.mock.calls.length;
+  };
+  const discard = async (over: Partial<Card> = {}) => {
+    tray = [row(over)];
+    inClient(<DocumentPane sessionId="s-1" sessionPhase="apply" />);
+    fireEvent.click(await screen.findByRole("tab", { name: /tray/i }));
+    await screen.findByText("Which one?");
+    return () => sent().length;
+  };
+  const DIALOGS: [string, (over?: Partial<Card>) => Promise<() => number> | (() => number), RegExp, string, string][] = [
+    ["cancels a scheduled run", scheduledRun, /^Cancel run$/, "Cancel this scheduled run?", "Cancel run"],
+    ["discards a card", discard, /discard this card without answering/i, "Discard this card?", "Discard"],
+  ];
+
+  it.each(DIALOGS)("%s once the user's own press confirms it", async (_, open, begin, title, confirm) => {
+    const done = await open();
+    hand = true;
+    press(begin);
+    const dialog = within(screen.getByRole("dialog", { name: title }));
+    hand = false;
+    fireEvent.click(dialog.getByRole("button", { name: confirm }));
+    expect(dialog.getByRole("alert")).toHaveTextContent(/^Not taken: only your own press answers this card/);
+    expect(done()).toBe(0);
+    // Asked anew, it says nothing of the press before.
+    fireEvent.click(dialog.getAllByRole("button").find((b) => /^(Keep|Cancel$)/.test(b.textContent ?? ""))!);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    hand = true;
+    press(begin);
+    const again = within(screen.getByRole("dialog", { name: title }));
+    expect(again.queryByRole("alert")).toBeNull();
+    fireEvent.click(again.getByRole("button", { name: confirm }));
+    await waitFor(() => expect(done()).toBe(1));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it.each(DIALOGS)("without the mark, %s at a script's press as before", async (_, open, begin, title, confirm) => {
+    const done = await open({ user_only_reason: null });
+    press(begin);
+    fireEvent.click(within(screen.getByRole("dialog", { name: title })).getByRole("button", { name: confirm }));
+    await waitFor(() => expect(done()).toBe(1));
+  });
+
+  /** The composer of both session pages, over the store the tray stages in. */
+  function Composer({ rows, working }: { rows: Card[]; working: boolean }) {
+    const { inputProps } = useSessionComposer("s-1", rows as TrayRow[]);
+    return <ChatInput {...inputProps} activity={working ? "busy" : "idle"} />;
+  }
+  const other = row({ id: 2, choice_id: "c-2", prompt: "And then?", user_only_reason: null });
+  const compose = ({ rows = [row(), other], working = false }: { rows?: Card[]; working?: boolean } = {}) =>
+    inClient(<Composer rows={rows} working={working} />);
+  const stage = (choice: string, picked: string, held: boolean) => act(() => useTrayStaging.getState().stage("s-1", choice, picked, held));
+  const box = () => screen.getByRole("textbox");
+  const write = (value: string) => fireEvent.change(box(), { target: { value } });
+  const calls = (command: string) => mockInvoke.mock.calls.filter(([c]) => c === command).map(([, a]) => a);
+  const picks = (command: string) => calls(command).map((a) => (a as { picks: { choice_id: string }[] }).picks.map((p) => p.choice_id));
+
+  const WAYS: [string, (label: string) => void][] = [
+    ["the button", (label) => press(label)],
+    ["Enter", () => fireEvent.keyDown(box(), { key: "Enter" })],
+    ["Command-Enter", () => fireEvent.keyDown(box(), { key: "Enter", metaKey: true })],
+  ];
+  const STEPS: [string, boolean, string][] = [
+    ["Send", false, "send_user_response"],
+    ["Stage", true, "stage_user_response"],
+  ];
+  for (const [label, working, command] of STEPS) {
+    it.each(WAYS)(`${label}s an answer at the user's own press on %s alone, and keeps it and the message until then`, async (_, go) => {
+      compose({ working });
+      stage("c-1", "Yes", true);
+      write("and this");
+      await waitFor(() => expect(screen.getByRole("button", { name: label })).toBeEnabled());
+      go(label);
+      expect(refusal()).toHaveAttribute("role", "alert");
+      expect(sent()).toEqual([]);
+      expect(box()).toHaveValue("and this");
+      expect(screen.getByText("+1 answer")).toBeInTheDocument();
+      hand = true;
+      go(label);
+      await waitFor(() => expect(calls(command)).toEqual([{ sessionId: "s-1", text: "and this", picks: [{ choice_id: "c-1", picked: "Yes" }] }]));
+      expect(refusal()).toBeNull();
+    });
+
+    it(`${label}s an answer without a message at the user's own press alone`, async () => {
+      compose({ working });
+      stage("c-1", "Yes", true);
+      await waitFor(() => expect(screen.getByRole("button", { name: label })).toBeEnabled());
+      press(label);
+      expect(refusal()).toBeInTheDocument();
+      expect(sent()).toEqual([]);
+      hand = true;
+      press(label);
+      await waitFor(() => expect(picks(command)).toEqual([["c-1"]]));
+    });
+
+    it(`${label}s at a script's press, as before, what holds no such answer`, async () => {
+      compose({ working });
+      stage("c-2", "No", false);
+      write("and this");
+      press(label);
+      await waitFor(() => expect(picks(command)).toEqual([["c-2"]]));
+      expect(refusal()).toBeNull();
+    });
+  }
+
+  it("sends a plain message at a script's press, as before", async () => {
+    compose();
+    write("and this");
+    fireEvent.keyDown(box(), { key: "Enter" });
+    await waitFor(() => expect(calls("broadcast_message")).toHaveLength(1));
+  });
+
+  it.each<[string, () => void]>([
+    ["a script's click on Send", () => screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).click()],
+    ["a submit a script asked for", () => box().closest("form")!.requestSubmit()],
+    ["one asked for in the button's name", () => box().closest("form")!.requestSubmit(screen.getByRole("button", { name: "Send" }))],
+  ])("does not take the browser's own submit for a press: %s", async (_, go) => {
+    judged = true;
+    compose();
+    stage("c-1", "Yes", true);
+    // The browser trusts it, whoever began it.
+    const trusted: boolean[] = [];
+    box().closest("form")!.addEventListener("submit", (e) => trusted.push(e.isTrusted));
+    act(go);
+    expect(trusted.every(Boolean)).toBe(true);
+    expect(refusal()).toBeInTheDocument();
+    expect(sent()).toEqual([]);
+  });
+
+  describe("an answer that nobody pressed Send for", () => {
+    const queue = () => {
+      slot = { text: "later", picks: [] };
+    };
+
+    it("joins the staged message by the press that made it", async () => {
+      queue();
+      compose({ working: true });
+      await screen.findByTestId("staged-caption");
+      stage("c-1", "Yes", true);
+      await waitFor(() => expect(picks("stage_user_response")).toEqual([["c-1"]]));
+      // It is part of what is staged now, and stays with the next pick.
+      stage("c-2", "No", false);
+      await waitFor(() => expect(picks("stage_user_response")).toEqual([["c-1"], ["c-1", "c-2"]]));
+    });
+
+    it("is not taken along by another pick, nor by the page opened again, and outlives the delivery", async () => {
+      stage("c-1", "Yes", true);
+      queue();
+      const { unmount } = compose({ working: true });
+      await screen.findByTestId("staged-caption");
+      expect(sent()).toEqual([]);
+      stage("c-2", "No", false);
+      await waitFor(() => expect(picks("stage_user_response")).toEqual([["c-2"]]));
+      unmount();
+      compose({ working: true });
+      await screen.findByTestId("staged-caption");
+      stage("c-2", "Yes", false);
+      await waitFor(() => expect(picks("stage_user_response")).toEqual([["c-2"], ["c-2"]]));
+      act(() => useTrayStaging.getState().clear("s-1"));
+      expect(useTrayStaging.getState().staged["s-1"]).toEqual({ "c-1": "Yes" });
+    });
+
+    it("waits for the user's press again once what they staged was taken back", async () => {
+      compose({ working: true });
+      // The slot has been read: empty.
+      await act(() => new Promise((r) => setTimeout(r)));
+      stage("c-1", "Yes", true);
+      hand = true;
+      press("Stage");
+      await screen.findByTestId("staged-caption");
+      expect(picks("stage_user_response")).toEqual([["c-1"]]);
+      hand = false;
+      press(/^Staged/);
+      await waitFor(() => expect(calls("unstage_user_response")).toHaveLength(1));
+      await waitFor(() => expect(screen.queryByTestId("staged-caption")).toBeNull());
+      expect(useTrayStaging.getState().held["s-1"]).toEqual(["c-1"]);
+      press("Stage");
+      expect(refusal()).toBeInTheDocument();
+      expect(picks("stage_user_response")).toHaveLength(1);
+    });
+  });
+
+  it("holds what the tray staged by the user's press until they send it", async () => {
+    tray = [row()];
+    hand = true;
+    inClient(<DocumentPane sessionId="s-1" sessionPhase="apply" />);
+    fireEvent.click(await screen.findByRole("tab", { name: /tray/i }));
+    await screen.findByText("Which one?");
+    press("Yes");
+    expect(useTrayStaging.getState().held["s-1"]).toEqual(["c-1"]);
+    press("undo");
+    expect(useTrayStaging.getState().held["s-1"]).toEqual([]);
   });
 });

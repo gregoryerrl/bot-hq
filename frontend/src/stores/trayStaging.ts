@@ -24,22 +24,34 @@ import { create } from "zustand";
 interface TrayStagingStore {
   /** session_id -> choice_id -> picked option. */
   staged: Record<string, Record<string, string>>;
-  stage: (sessionId: string, choiceId: string, picked: string) => void;
+  /** session_id -> the picks on cards for the user alone (`user_only_reason`)
+   *  which no press of theirs has sent or staged yet. Nothing else takes them
+   *  along, and the delivery of another response leaves them staged. */
+  held: Record<string, readonly string[]>;
+  stage: (sessionId: string, choiceId: string, picked: string, held?: boolean) => void;
   unstage: (sessionId: string, choiceId: string) => void;
-  /** Drop a whole session's staging — called after a successful Send. */
+  /** The user's own press sent or staged these, or (`false`) took them back. */
+  handOver: (sessionId: string, choiceIds: readonly string[], over?: boolean) => void;
+  /** Drop a session's staging, except what is held — called after a
+   *  successful Send and after the delivery of a staged response. */
   clear: (sessionId: string) => void;
 }
 
 const NO_PICKS: Record<string, string> = {};
 
+const without = (held: readonly string[] | undefined, ids: readonly string[]) =>
+  (held ?? []).filter((id) => !ids.includes(id));
+
 export const useTrayStaging = create<TrayStagingStore>((set) => ({
   staged: {},
-  stage: (sessionId, choiceId, picked) =>
+  held: {},
+  stage: (sessionId, choiceId, picked, held = false) =>
     set((s) => ({
       staged: {
         ...s.staged,
         [sessionId]: { ...(s.staged[sessionId] ?? {}), [choiceId]: picked },
       },
+      held: { ...s.held, [sessionId]: [...without(s.held[sessionId], [choiceId]), ...(held ? [choiceId] : [])] },
     })),
   unstage: (sessionId, choiceId) =>
     set((s) => {
@@ -47,13 +59,22 @@ export const useTrayStaging = create<TrayStagingStore>((set) => ({
       if (!forSession || !(choiceId in forSession)) return s;
       const next = { ...forSession };
       delete next[choiceId];
-      return { staged: { ...s.staged, [sessionId]: next } };
+      return {
+        staged: { ...s.staged, [sessionId]: next },
+        held: { ...s.held, [sessionId]: without(s.held[sessionId], [choiceId]) },
+      };
     }),
+  handOver: (sessionId, choiceIds, over = true) =>
+    set((s) => ({
+      held: { ...s.held, [sessionId]: [...without(s.held[sessionId], choiceIds), ...(over ? [] : choiceIds)] },
+    })),
   clear: (sessionId) =>
     set((s) => {
       if (!s.staged[sessionId]) return s;
       const staged = { ...s.staged };
-      delete staged[sessionId];
+      const kept = Object.entries(s.staged[sessionId]).filter(([id]) => s.held[sessionId]?.includes(id));
+      if (kept.length > 0) staged[sessionId] = Object.fromEntries(kept);
+      else delete staged[sessionId];
       return { staged };
     }),
 }));

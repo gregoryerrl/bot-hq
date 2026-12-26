@@ -23,6 +23,7 @@ import {
 } from "../lib/tokenExpand";
 import { CheckIcon, PauseIcon } from "./icons";
 import { Chip } from "./ui/Chip";
+import { ONLY_YOU_REFUSED, useOnlyYou } from "../relay/onlyYou";
 
 /** One participant the `@` picker can insert (rc3 D17). */
 type Mentionable = {
@@ -166,6 +167,9 @@ interface ChatInputProps {
    *  > 0, Send is enabled with an empty box — answering without commentary is
    *  a complete response — and a chip says what rides along. */
   stagedAnswers?: number;
+  /** One of those cards that only the user in person may answer, if any is:
+   *  then Send and Stage, which hand the answer over, take only their press. */
+  onlyYou?: Parameters<typeof useOnlyYou>[0];
   /** Busy-map key -> what to PRINT for it (rc3 D10: `ROLE · Model`, never an
    *  agent name). `SessionView` resolves it through the session's roster.
    *  Without it the status line has no roster to consult and says so, rather
@@ -276,6 +280,7 @@ export function ChatInput({
   activity,
   busy,
   stagedAnswers = 0,
+  onlyYou,
   busyLabel,
   busySlug,
   authorHues,
@@ -383,6 +388,7 @@ export function ChatInput({
   useEffect(() => {
     if (!locked) setCancelling(false);
   }, [locked]);
+  const { refuse, refused } = useOnlyYou(onlyYou);
   const [staging, setStaging] = useState(false);
   // A staged delivery consumed the message: clear the draft. Ref-guarded so
   // the mount value never wipes a draft.
@@ -710,6 +716,21 @@ export function ChatInput({
     }
   };
 
+  // The browser makes a form's `submit` itself and calls it trusted, also when
+  // a script clicked the button or asked for it. So with an answer staged that
+  // only the user may give, the press is judged at the button (and at Enter),
+  // and a `submit` that comes by itself is a script's.
+  const pressSubmit = (e: React.MouseEvent) => {
+    if (!onlyYou) return;
+    e.preventDefault();
+    if (!refuse(e)) void handleSubmit(e);
+  };
+  const submitted = (e: React.FormEvent) => {
+    if (!onlyYou) return void handleSubmit(e);
+    e.preventDefault();
+    refuse({ nativeEvent: new Event("submit") } as React.SyntheticEvent);
+  };
+
   return (
     <>
       {error && (
@@ -761,7 +782,7 @@ export function ChatInput({
           textarea (2 → 8 rows) left a blank column above them that grew as the
           user typed, and the locked state spent a third row on the status
           line alone. */}
-      <form onSubmit={handleSubmit} className="flex flex-col gap-1.5 p-3">
+      <form onSubmit={submitted} className="flex flex-col gap-1.5 p-3">
         {/* `min-w-0`: a flex/grid child defaults to `min-width:auto` and a
             textarea's min-content is ~20 characters, so at the narrow end of
             the split the row overflowed the pane (round 11). */}
@@ -914,7 +935,7 @@ export function ChatInput({
                 !e.nativeEvent.isComposing
               ) {
                 e.preventDefault();
-                handleSubmit(e);
+                if (!refuse(e)) handleSubmit(e);
               }
             }}
             disabled={sending || activity === "cancelling"}
@@ -926,6 +947,11 @@ export function ChatInput({
             )}
           />
         </div>
+        {refused && (
+          <p role="alert" className="font-code-sm text-code-sm text-error">
+            {ONLY_YOU_REFUSED}
+          </p>
+        )}
         <div className="flex items-center gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 font-code-sm text-code-sm text-muted">
             {locked ? (
@@ -968,6 +994,7 @@ export function ChatInput({
             ) : (
               <Button
                 type="submit"
+                onClick={pressSubmit}
                 variant="primary"
                 disabled={
                   (!value.trim() && stagedAnswers === 0) ||
@@ -984,6 +1011,7 @@ export function ChatInput({
           ) : (
             <Button
               type="submit"
+              onClick={pressSubmit}
               variant="primary"
               disabled={(!value.trim() && stagedAnswers === 0) || sending}
               // Fixed min-width so the label cycle (Send → Sending… → Send)
