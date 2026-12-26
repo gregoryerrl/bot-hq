@@ -454,6 +454,7 @@ impl ControlEventJournal {
             SignalingEvent::AgentContext { .. }
             | SignalingEvent::SessionAttention { .. }
             | SignalingEvent::StageDelivered { .. }
+            | SignalingEvent::StageMerged { .. }
             | SignalingEvent::StagedDeliveryDue { .. }
             | SignalingEvent::HaltAcked { .. }
             | SignalingEvent::StrayTurn { .. }
@@ -1171,7 +1172,8 @@ mod tests {
             SignalingEvent::ConfigurationChanged,
             SignalingEvent::AgentContext { session_id: "t".into(), agent: "hands".into(), used_tokens: 1, context_window: 2 },
             SignalingEvent::SessionAttention { session_id: "t".into(), state: None },
-            SignalingEvent::StageDelivered { session_id: "t".into() },
+            SignalingEvent::StageDelivered { session_id: "t".into(), id: "first".into() },
+            SignalingEvent::StageMerged { session_id: "t".into() },
             SignalingEvent::PauseStored { session_id: "t".into() },
             SignalingEvent::CardNoted { session_id: "t".into() },
             SignalingEvent::StagedDeliveryDue { session_id: "t".into(), finished: Default::default() },

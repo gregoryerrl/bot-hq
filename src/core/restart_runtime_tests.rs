@@ -770,6 +770,146 @@ async fn a_start_leaves_a_staged_message_the_one_that_was_read() {
     f.end().await;
 }
 
+/// Hold the first send at its lookup of the live roster, after it took the
+/// slot. The worker never holds the stage lock across that lookup.
+#[tokio::test]
+async fn a_second_stage_survives_both_endings_of_the_first_send() {
+    for (second, fails, unstage) in [
+        ("new", false, false), ("first", false, false),
+        ("new", true, false), ("first", true, false),
+        ("new", false, true), ("new", true, true),
+    ] {
+        let mut f = driver_fixture(true).await;
+        let state = &f.state;
+        let storage = &state.storage;
+        if fails {
+            sqlx::query("CREATE TRIGGER refuse_send BEFORE INSERT ON messages WHEN NEW.origin = 'user' AND NEW.kind = 'text' \
+                         BEGIN SELECT RAISE(ABORT, 'send failed'); END").execute(storage.pool()).await.unwrap();
+        }
+        let mut events = state.bridge.subscribe();
+        let pick = |id: &str, value: &str| (id.to_owned(), value.to_owned());
+        state.stage_user_response("s1", "first", vec![pick("one", "A"), pick("both", "old")], None).await.unwrap();
+        let finished = next_staged_delivery(&mut events).await;
+        let first = state.staged_response("s1").await.unwrap();
+        assert_eq!(storage.staged_message("s1").await.unwrap().as_deref(), Some("first"));
+        let hold = state.sessions.lock().await;
+        let send = tokio::spawn({
+            let state = state.clone();
+            async move { state.deliver_staged("s1").await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.staged_response("s1").await.is_some() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert_eq!(storage.staged_message("s1").await.unwrap().as_deref(), Some("first"));
+        state.stage_user_response("s1", second, vec![pick("both", "new"), pick("two", "B")], Some(None)).await.unwrap();
+        let newer = state.staged_response("s1").await.unwrap();
+        let joined = format!("first\n\n{second}");
+        assert_eq!(storage.staged_message("s1").await.unwrap().as_deref(), Some(joined.as_str()));
+        let too_big = "a".repeat(crate::storage::WIRE_BODY_CLAMP_BYTES - "first".len() - 1);
+        let error = state.stage_user_response("s1", &too_big, vec![], Some(Some(newer.clone()))).await.unwrap_err();
+        assert!(error.to_string().contains("try again in a moment"), "{error}");
+        assert_eq!(state.staged_response("s1").await.as_ref(), Some(&newer));
+        assert_eq!(storage.staged_message("s1").await.unwrap().as_deref(), Some(joined.as_str()));
+        if unstage {
+            state.unstage_user_response("s1", Some(Some(newer.clone()))).await.unwrap();
+            assert_eq!(storage.staged_message("s1").await.unwrap().as_deref(), Some("first"));
+        }
+        let mut delivered = state.bridge.subscribe();
+        drop(hold);
+        send.await.unwrap();
+        let mut ids = Vec::new();
+        let mut merges = 0;
+        while let Ok(event) = delivered.try_recv() {
+            match event {
+                crate::signaling::SignalingEvent::StageDelivered { session_id, id } => {
+                    assert_eq!(session_id, "s1");
+                    ids.push(id);
+                }
+                crate::signaling::SignalingEvent::StageMerged { session_id } if session_id == "s1" => merges += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(merges, i32::from(fails && !unstage));
+        assert_eq!(ids, if fails { vec![] } else { vec![first.id.clone().unwrap()] });
+        state.bridge.finish_staged_delivery("s1", finished).await;
+        let slot = state.staged_response("s1").await;
+        assert_eq!(storage.staged_message("s1").await.unwrap(), slot.as_ref().map(|s| s.text.clone()));
+        let retry_text = slot.as_ref().map(|s| s.text.clone());
+        match (fails, unstage) {
+            (false, false) => assert_eq!(slot, Some(newer)),
+            (false, true) => assert!(slot.is_none()),
+            (true, true) => assert_eq!(slot, Some(first)),
+            (true, false) => {
+                let merged = slot.unwrap();
+                assert!(merged.id.is_some() && merged.id != first.id && merged.id != newer.id);
+                assert_eq!(merged.text, joined);
+                assert_eq!(merged.picks, [pick("one", "A"), pick("both", "new"), pick("two", "B")]);
+            }
+        }
+        let mut expected = Vec::new();
+        if fails {
+            sqlx::query("DROP TRIGGER refuse_send").execute(storage.pool()).await.unwrap();
+        } else {
+            let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
+            assert!(turn.message.content.contains("first"));
+            expected.push("first".to_string());
+            let epoch = {
+                let sessions = state.sessions.lock().await;
+                sessions["s1"].activity.set_busy_slug(&f.rows[0].slug, false);
+                sessions["s1"].participants[0].turn_epoch.as_ref().unwrap().load(Ordering::Acquire)
+            };
+            f.ring.send(SequencerCommand::TurnComplete {
+                participant_id: f.rows[0].id, epoch, ending: crate::core::sequencer::TurnEnding::Passed,
+            }).await.unwrap();
+        }
+        if let Some(words) = retry_text {
+            let finished = next_staged_delivery(&mut events).await;
+            state.deliver_staged("s1").await;
+            state.bridge.finish_staged_delivery("s1", finished).await;
+            let turn = tokio::time::timeout(Duration::from_secs(3), f.seats[0].input.recv()).await.unwrap().unwrap();
+            assert!(turn.message.content.contains(&words), "{:?}", turn.message.content);
+            expected.push(words);
+            assert!(state.staged_response("s1").await.is_none());
+            assert!(storage.staged_message("s1").await.unwrap().is_none());
+        }
+        let posted: Vec<String> = sqlx::query_scalar(
+            "SELECT content FROM messages WHERE session_id = 's1' AND origin = 'user' AND kind = 'text' ORDER BY id"
+        ).fetch_all(storage.pool()).await.unwrap();
+        assert_eq!(posted, expected);
+        f.end().await;
+    }
+}
+
+#[tokio::test]
+async fn changing_the_next_slot_does_not_reset_a_failing_sends_retry_limit() {
+    let f = driver_fixture(true).await;
+    let s = &f.state;
+    sqlx::query("CREATE TRIGGER refuse_send BEFORE INSERT ON messages WHEN NEW.origin = 'user' AND NEW.kind = 'text' \
+                 BEGIN SELECT RAISE(ABORT, 'send failed'); END").execute(s.storage.pool()).await.unwrap();
+    let mut events = s.bridge.subscribe();
+    s.stage_user_response("s1", "first", vec![], None).await.unwrap();
+    for i in 0..crate::core::state::STAGED_DELIVERY_MAX_ATTEMPTS {
+        let finished = next_staged_delivery(&mut events).await;
+        let hold = s.sessions.lock().await;
+        let state = Arc::clone(s);
+        let send = tokio::spawn(async move { state.deliver_staged("s1").await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while s.staged_response("s1").await.is_some() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        s.stage_user_response("s1", "next", vec![], Some(None)).await.unwrap();
+        if i % 2 == 0 {
+            s.unstage_user_response("s1", None).await.unwrap();
+        }
+        drop(hold);
+        send.await.unwrap();
+        s.bridge.finish_staged_delivery("s1", finished).await;
+    }
+    let messages = s.storage.messages_for_session("s1", None).await.unwrap();
+    assert_eq!(messages.iter().filter(|m| m.content.contains("your staged message could not be delivered")).count(), 1);
+    assert_eq!(s.staged_response("s1").await.unwrap().text, "first\n\nnext");
+    f.end().await;
+}
+
 /// A delivery that failed puts back the response it took, not another one: what
 /// was read before it still takes it back.
 #[tokio::test]

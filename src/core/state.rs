@@ -220,6 +220,31 @@ impl StagedResponse {
     }
 }
 
+/// A send owns its response until it settles. The editable slot can
+/// already hold the next one, even one with identical words.
+#[derive(Default)]
+struct Stages {
+    slots: HashMap<String, StagedResponse>,
+    taken: HashMap<String, StagedResponse>,
+}
+
+fn joined_stage_text(first: &str, second: &str) -> String {
+    match (first.is_empty(), second.is_empty()) {
+        (true, _) => second.to_owned(),
+        (_, true) => first.to_owned(),
+        _ => format!("{first}\n\n{second}"),
+    }
+}
+
+impl StagedResponse {
+    fn followed_by(mut self, newer: Self) -> Self {
+        let replaced: HashSet<_> = newer.picks.iter().map(|(id, _)| id.as_str()).collect();
+        self.picks.retain(|(id, _)| !replaced.contains(id.as_str()));
+        self.picks.extend(newer.picks);
+        Self::new(joined_stage_text(&self.text, &newer.text), self.picks)
+    }
+}
+
 /// Refuses a change of the stage slot when it no longer holds what the caller
 /// `read`; one that read nothing replaces as it always did.
 fn still_as_read(slots: &HashMap<String, StagedResponse>, session_id: &str, read: Option<&Option<StagedResponse>>) -> Result<()> {
@@ -456,7 +481,7 @@ pub struct AppState {
     /// reaches a boundary. The SEQUENCER holds only a flag; the content
     /// lives here so a reloaded frontend can rehydrate its toggle and an
     /// unstage is a plain remove.
-    staged_responses: Mutex<std::collections::HashMap<String, StagedResponse>>,
+    staged_responses: Mutex<Stages>,
     /// The app's PTY terminals, by key: native task terminals and the
     /// checkout's setup terminal (the session's own Terminal subtab was
     /// removed 2026-12). Shared as an `Arc` so the signaling bridge's
@@ -668,7 +693,7 @@ impl AppState {
             fs_watcher: std::sync::OnceLock::new(),
             pending_reconcile: Mutex::new(HashSet::new()),
             pause_records,
-            staged_responses: Mutex::new(std::collections::HashMap::new()),
+            staged_responses: Mutex::new(Stages::default()),
             staged_attempts: std::sync::Mutex::new(HashMap::new()),
             terminals: Arc::new(crate::core::TerminalRegistry::new()),
             meetings,
@@ -2212,9 +2237,13 @@ impl AppState {
         // A stage the user left on this session can never deliver now — drop
         // the content and clear the durable slot, so a relaunch does not
         // rehydrate a message for a session that no longer exists.
-        self.staged_responses.lock().await.remove(id);
-        if let Err(e) = self.storage.set_staged_message(id, None).await {
-            tracing::warn!(?e, session_id = %id, "clearing the closed session's staged message failed");
+        {
+            let mut stages = self.staged_responses.lock().await;
+            stages.slots.remove(id);
+            stages.taken.remove(id);
+            if let Err(e) = self.storage.set_staged_message(id, None).await {
+                tracing::warn!(?e, session_id = %id, "clearing the closed session's staged message failed");
+            }
         }
         // End its meeting's Codex process, if a meeting is running. The
         // work hold and the transcript stay on disk with the session.
@@ -3046,29 +3075,23 @@ impl AppState {
     /// restart rebuilds neither, so before this the durable row would have sat
     /// there with nothing watching it.
     ///
-    /// The picks are deliberately not restored: they are durable tray rows, and
-    /// `send_user_response` re-derives them at delivery — which is also what
-    /// keeps a pick staged after the message from being lost.
+    /// The stored text has no picks. On a same-process respawn keep the
+    /// original slot and its picks. A live sender settles its own taken text.
     pub(super) async fn rehydrate_stage(&self, session_id: &str) {
-        let text = match self.storage.staged_message(session_id).await {
-            Ok(Some(text)) => text,
-            Ok(None) => return,
-            Err(e) => {
-                tracing::warn!(?e, session_id, "reading the staged message failed");
-                return;
-            }
-        };
-        tracing::debug!(
-            session_id,
-            bytes = text.len(),
-            "restoring a staged message across the restart"
-        );
-        {
-            let mut slots = self.staged_responses.lock().await;
-            // A session started again within one run of the app still has its
-            // slot: what stands there unchanged stays the one that was read.
-            if !slots.get(session_id).is_some_and(|held| held.text == text && held.picks.is_empty()) {
-                slots.insert(session_id.to_string(), StagedResponse::new(text, Vec::new()));
+        let mut stages = self.staged_responses.lock().await;
+        if stages.taken.contains_key(session_id) {
+            return;
+        }
+        if !stages.slots.contains_key(session_id) {
+            match self.storage.staged_message(session_id).await {
+                Ok(Some(text)) => {
+                    stages.slots.insert(session_id.to_string(), StagedResponse::new(text, Vec::new()));
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    tracing::warn!(?e, session_id, "reading the staged message failed");
+                    return;
+                }
             }
         }
         self.bridge.notify_ring_stage(session_id, true).await;
@@ -3092,37 +3115,31 @@ impl AppState {
         read: Option<Option<StagedResponse>>,
     ) -> Result<()> {
         let _admission = self.bridge.restart_barrier.admit()?;
-        // The paste gate applies at STAGE time so the user hears the refusal
-        // immediately, not minutes later at a boundary they aren't watching.
         if let Some(refusal) = Self::oversized_message_refusal(text.len()) {
             anyhow::bail!(refusal);
         }
         if text.trim().is_empty() && picks.is_empty() {
             anyhow::bail!("nothing to stage: empty message and no staged answers");
         }
-        {
-            let mut slots = self.staged_responses.lock().await;
-            still_as_read(&slots, session_id, read.as_ref())?;
-            slots.insert(session_id.to_string(), StagedResponse::new(text.to_string(), picks));
+        let mut stages = self.staged_responses.lock().await;
+        still_as_read(&stages.slots, session_id, read.as_ref())?;
+        let taken = stages.taken.get(session_id);
+        let delivering = taken.is_some();
+        let pending = joined_stage_text(taken.map_or("", |a| a.text.as_str()), text);
+        if pending.len() > crate::storage::WIRE_BODY_CLAMP_BYTES {
+            anyhow::bail!("The previous staged message is being delivered. Together the messages exceed the paste limit. Please try again in a moment.");
         }
-        // A fresh stage is a fresh set of delivery attempts.
-        if let Ok(mut a) = self.staged_attempts.lock() {
-            a.remove(session_id);
+        self.storage.set_staged_message(session_id, Some(&pending)).await?;
+        stages.slots.insert(session_id.to_string(), StagedResponse::new(text.to_string(), picks));
+        // The sender flags any successor after its own send. A second
+        // delivery request now could overtake the first at an idle boundary.
+        // Changing that successor must not replenish the sender's retries.
+        if !delivering {
+            if let Ok(mut a) = self.staged_attempts.lock() {
+                a.remove(session_id);
+            }
+            self.bridge.notify_ring_stage(session_id, true).await;
         }
-        // **And durably.** The slot used to be process memory only, so a
-        // relaunch mid-stage dropped what the user had typed — silently, while
-        // the composer rehydrated to "Staged ✓" from the same empty map. The
-        // picks are not persisted with it: they are already durable tray rows,
-        // and re-deriving them at delivery is what keeps the snapshot equal to
-        // the tray.
-        if let Err(e) = self.storage.set_staged_message(session_id, Some(text)).await {
-            tracing::warn!(
-                ?e,
-                session_id,
-                "the staged message was not persisted; it will be lost if the app restarts"
-            );
-        }
-        self.bridge.notify_ring_stage(session_id, true).await;
         Ok(())
     }
 
@@ -3133,18 +3150,18 @@ impl AppState {
     /// [`Self::stage_user_response`]: a caller that hands the words back must
     /// not do so for words just delivered.
     pub async fn unstage_user_response(&self, session_id: &str, read: Option<Option<StagedResponse>>) -> Result<()> {
-        {
-            let mut slots = self.staged_responses.lock().await;
-            still_as_read(&slots, session_id, read.as_ref())?;
-            slots.remove(session_id);
+        let mut stages = self.staged_responses.lock().await;
+        still_as_read(&stages.slots, session_id, read.as_ref())?;
+        let taken = stages.taken.get(session_id);
+        let delivering = taken.is_some();
+        self.storage.set_staged_message(session_id, taken.map(|a| a.text.as_str())).await?;
+        stages.slots.remove(session_id);
+        if !delivering {
+            if let Ok(mut a) = self.staged_attempts.lock() {
+                a.remove(session_id);
+            }
+            self.bridge.notify_ring_stage(session_id, false).await;
         }
-        if let Ok(mut a) = self.staged_attempts.lock() {
-            a.remove(session_id);
-        }
-        if let Err(e) = self.storage.set_staged_message(session_id, None).await {
-            tracing::warn!(?e, session_id, "the staged message was not cleared");
-        }
-        self.bridge.notify_ring_stage(session_id, false).await;
         Ok(())
     }
 
@@ -3154,7 +3171,7 @@ impl AppState {
         &self,
         session_id: &str,
     ) -> Option<StagedResponse> {
-        self.staged_responses.lock().await.get(session_id).cloned()
+        self.staged_responses.lock().await.slots.get(session_id).cloned()
     }
 
     /// The ring reached a boundary with a stage pending
@@ -3166,30 +3183,53 @@ impl AppState {
     /// message survives to the next boundary instead of vanishing.
     pub async fn deliver_staged(&self, session_id: &str) {
         let Ok(_admission) = self.bridge.restart_barrier.admit() else {return;};
-        let Some(staged) = self.staged_responses.lock().await.remove(session_id) else {
-            return;
+        let staged = {
+            let mut stages = self.staged_responses.lock().await;
+            if stages.taken.contains_key(session_id) {
+                return;
+            }
+            let Some(staged) = stages.slots.remove(session_id) else { return };
+            stages.taken.insert(session_id.to_string(), staged.clone());
+            // Moving from slot to taken leaves the pending text unchanged.
+            if let Err(e) = self.storage.set_staged_message(session_id, Some(&staged.text)).await {
+                tracing::warn!(?e, session_id, "refreshing the staged message failed");
+            }
+            staged
         };
-        // `Staged` is the whole point of this path: the user queued this message
-        // so it would NOT cut a turn. See [`UserSend`].
-        match self
+        let result = self
             .send_user_response(session_id, &staged.text, staged.picks.clone(), UserSend::Staged)
-            .await
-        {
+            .await;
+        let mut stages = self.staged_responses.lock().await;
+        if !stages.taken.get(session_id).is_some_and(|a| a.id == staged.id) {
+            return; // Closed, or already a different lifetime of the session.
+        }
+        stages.taken.remove(session_id);
+        match result {
             Ok(()) => {
-                // Delivered: the slot is empty again, in memory and on the row.
-                if let Err(e) = self.storage.set_staged_message(session_id, None).await {
-                    tracing::warn!(
-                        ?e,
-                        session_id,
-                        "the delivered stage was not cleared; a restart would re-stage it"
-                    );
+                let next = stages.slots.get(session_id).map(|b| b.text.as_str());
+                if let Err(e) = self.storage.set_staged_message(session_id, next).await {
+                    tracing::warn!(?e, session_id, "a restart could replay the delivered message");
                 }
                 if let Ok(mut a) = self.staged_attempts.lock() {
                     a.remove(session_id);
                 }
-                self.bridge.notify_stage_delivered(session_id);
+                if let Some(id) = staged.id {
+                    self.bridge.notify_stage_delivered(session_id, id);
+                }
+                self.bridge.notify_ring_stage(session_id, next.is_some()).await;
             }
             Err(e) => {
+                let (restored, merged) = match stages.slots.remove(session_id) {
+                    None => (staged, false),
+                    Some(newer) => (staged.followed_by(newer), true),
+                };
+                if let Err(error) = self.storage.set_staged_message(session_id, Some(&restored.text)).await {
+                    tracing::warn!(?error, session_id, "refreshing the restored stage failed");
+                }
+                stages.slots.insert(session_id.to_string(), restored);
+                if merged {
+                    self.bridge.notify_stage_merged(session_id);
+                }
                 let attempts = match self.staged_attempts.lock() {
                     Ok(mut a) => {
                         let n = a.entry(session_id.to_string()).or_insert(0);
@@ -3198,12 +3238,6 @@ impl AppState {
                     }
                     Err(_) => 1,
                 };
-                // The content survives either way — the user's message must not
-                // vanish on a send failure — so the next boundary can retry…
-                self.staged_responses
-                    .lock()
-                    .await
-                    .insert(session_id.to_string(), staged);
                 if attempts < STAGED_DELIVERY_MAX_ATTEMPTS {
                     tracing::warn!(
                         ?e,
@@ -3223,6 +3257,7 @@ impl AppState {
                         "staged delivery failed repeatedly; the stage stays but the ring is \
                          no longer re-armed for it"
                     );
+                    drop(stages);
                     crate::core::post_system_notice(
                         &self.storage,
                         Some(&self.bridge),

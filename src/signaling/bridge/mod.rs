@@ -343,10 +343,14 @@ pub enum SignalingEvent {
         finished: Arc<AtomicBool>,
     },
     /// A staged user response was delivered (posted + released). The UI
-    /// clears its Stage toggle, drops the draft, and un-stages tray picks.
+    /// may already be showing a different staging of the same words.
     StageDelivered {
         session_id: String,
+        id: String,
     },
+    /// A failed delivery joined two responses. Re-read the slot without
+    /// clearing the draft or transferring the words through the event.
+    StageMerged { session_id: String },
     /// The declarer's own stream showed the tool RESULT of its `halt` /
     /// `mark_awaiting_user` call (round 8, A1b). Routed by main.rs to
     /// `AppState::halt_declared`, which interrupts that participant's residual
@@ -1720,10 +1724,15 @@ impl SignalingBridge {
 
     /// A staged response was posted + released — the UI clears its toggle,
     /// draft, and staged tray picks.
-    pub fn notify_stage_delivered(&self, session_id: &str) {
+    pub fn notify_stage_delivered(&self, session_id: &str, id: String) {
         let _ = self.event_tx.send(SignalingEvent::StageDelivered {
             session_id: session_id.to_string(),
+            id,
         });
+    }
+
+    pub fn notify_stage_merged(&self, session_id: &str) {
+        let _ = self.event_tx.send(SignalingEvent::StageMerged { session_id: session_id.to_string() });
     }
 
     /// Tell the ring a STAGED user response now exists (or was withdrawn) —

@@ -350,8 +350,10 @@ pub const SESSION_RESYNC: &str = "session:resync";
 /// next message); the tray/bell refetch. `{ session_id }`.
 pub const SESSION_HALT_CLEARED: &str = "session:halt_cleared";
 /// `session:stage_delivered` — a staged user message landed at the turn
-/// boundary; `{ session_id }`.
+/// boundary. `{ session_id, id }` names the delivered staging.
 pub const SESSION_STAGE_DELIVERED: &str = "session:stage_delivered";
+/// A failed delivery joined two responses. The window re-reads the slot.
+pub const SESSION_STAGE_MERGED: &str = "session:stage_merged";
 /// `meeting:hold` — a session's meeting work hold turned on or off (the
 /// banner refetches its view); [`MeetingHoldEvent`].
 pub const MEETING_HOLD: &str = "meeting:hold";
@@ -419,6 +421,7 @@ mod tests {
         assert_eq!(SESSION_RESYNC, "session:resync");
         assert_eq!(SESSION_HALT_CLEARED, "session:halt_cleared");
         assert_eq!(SESSION_STAGE_DELIVERED, "session:stage_delivered");
+        assert_eq!(SESSION_STAGE_MERGED, "session:stage_merged");
     }
 
     #[test]

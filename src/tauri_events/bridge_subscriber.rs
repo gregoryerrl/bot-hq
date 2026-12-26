@@ -23,7 +23,7 @@ use crate::tauri_events::types::{
     AgentContextEvent, AgentHealthEvent, AwaitingUser, CardNotedEvent, ChoiceResolvedEvent, DocChangedEvent, ParticipantChangedEvent, PauseStoredEvent,
     FindingsChangedEvent, GateUrgentEvent, PendingChoiceEvent, PhaseChangedEvent,
     SessionActivityEvent, SessionAttentionEvent, SessionClosedEvent, SESSION_HALT_CLEARED,
-    SESSION_RESYNC, SESSION_STAGE_DELIVERED,
+    SESSION_RESYNC, SESSION_STAGE_DELIVERED, SESSION_STAGE_MERGED,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -181,13 +181,14 @@ fn route<EB: EmitFn + ?Sized>(ev: SignalingEvent, emitter: &BatchEmitter, emit_e
             // Internal plumbing: main.rs routes this to AppState::stray_turn,
             // whose notice row is what the UI shows.
         }
-        SignalingEvent::StageDelivered { session_id } => {
-            // The staged response landed: the composer clears its Stage
-            // toggle + draft and the staged tray picks are consumed.
+        SignalingEvent::StageDelivered { session_id, id } => {
             emit_event(
                 SESSION_STAGE_DELIVERED,
-                serde_json::json!({ "session_id": session_id }),
+                serde_json::json!({ "session_id": session_id, "id": id }),
             );
+        }
+        SignalingEvent::StageMerged { session_id } => {
+            emit_event(SESSION_STAGE_MERGED, serde_json::json!({ "session_id": session_id }));
         }
         SignalingEvent::AgentHealth {
             session_id,
