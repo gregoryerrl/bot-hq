@@ -138,6 +138,40 @@ function sentOptions() {
   return (call?.[1] as { options: Record<string, unknown> }).options;
 }
 
+describe("New session dialog — the worktree box", () => {
+  beforeEach(() => mockInvoke.mockReset());
+  const box = () => screen.findByRole("checkbox", { name: /isolated git worktree/i });
+
+  it("takes the default when it is read, until the user has set the box, and again in the next dialog", async () => {
+    let land = () => {};
+    const read = new Promise<string>((done) => (land = () => done("0")));
+    mockBackend();
+    const answer = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd, args) => {
+      if (cmd === "list_projects") return Promise.resolve([{ name: "alpha", working_repo_path: "/repo" }]);
+      if (cmd === "get_app_setting" && JSON.stringify(args).includes("worktree_default")) return read;
+      return answer(cmd, args);
+    });
+    await openDialog();
+    const pick = async () => {
+      await screen.findByRole("option", { name: "alpha" });
+      fireEvent.change(screen.getByRole("combobox", { name: /project/i }), { target: { value: "alpha" } });
+    };
+    await pick();
+    // Off and on again: the user wants the worktree.
+    fireEvent.click(await box());
+    fireEvent.click(await box());
+    land();
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(await box()).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: /new session/i }));
+    await screen.findByRole("dialog", { name: /new session/i });
+    await pick();
+    expect(await box()).not.toBeChecked();
+  });
+});
+
 describe("New session dialog — participants", () => {
   beforeEach(() => mockInvoke.mockReset());
 

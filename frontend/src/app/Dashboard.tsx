@@ -499,6 +499,8 @@ export function Dashboard({
   ]);
   // Worktree isolation for this session (seeded from the app default).
   const [useWorktree, setUseWorktree] = useState(true);
+  // The user has set it in this dialog: no default moves it any more.
+  const worktreeSet = useRef(false);
 
   // Case-insensitive substring filter on session title. In-memory so no
   // debounce needed — the list isn't a paginated query.
@@ -514,6 +516,7 @@ export function Dashboard({
     if (!creating) return;
     setCreateError(null);
     setParticipants([emptyParticipant()]);
+    worktreeSet.current = false;
     setUseWorktree(worktreeDefault !== "0");
     setSelectedProject(dialogOnly?.project ?? "");
     setAdHocRepo("");
@@ -525,7 +528,7 @@ export function Dashboard({
   // A dialog that opens with its page (`dialogOnly`, `?new=1`) is reset before
   // the worktree default has been read: take it when it lands.
   useEffect(() => {
-    if (worktreeDefault !== undefined) setUseWorktree(worktreeDefault !== "0");
+    if (worktreeDefault !== undefined && !worktreeSet.current) setUseWorktree(worktreeDefault !== "0");
   }, [worktreeDefault]);
 
   // Every row has a role. Until then Create is disabled — a participant with no
@@ -837,7 +840,10 @@ export function Dashboard({
                 <input
                   type="checkbox"
                   checked={useWorktree}
-                  onChange={(e) => setUseWorktree(e.target.checked)}
+                  onChange={(e) => {
+                    worktreeSet.current = true;
+                    setUseWorktree(e.target.checked);
+                  }}
                   className="size-4 accent-primary"
                 />
                 <span className="font-body-md text-body-md text-on-surface">
