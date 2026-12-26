@@ -673,7 +673,7 @@ async fn the_push_hook_says_whether_its_push_is_the_whole_line() {
             let mut hook = match typed.filter(|_| cfg!(unix)) {
                 Some(line) => {
                     let mut shell = Command::new("/bin/sh");
-                    shell.args(["-c", &format!("true && eval '{line}' && pwd > /dev/null")]).env("PATH", path);
+                    shell.args(["-c", &format!("true && eval '{line}' && pwd -P >| /dev/null")]).env("PATH", path);
                     shell
                 }
                 None => {

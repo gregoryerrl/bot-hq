@@ -143,12 +143,19 @@ fn digest(line: &str) -> String {
 }
 
 /// The whole line that a shell of Claude Code's runs, from the shell's command
-/// line as `ps` prints it: `<shell> -c … eval '<line>' …`, every quote of the
-/// line written as `'"'"'` or `'\''`. `None` for any other process. Codex's
-/// shell has the line as its last argument, and it can become the last command
-/// of a longer line; that form proves nothing.
+/// line as `ps` prints it. The whole of it has to read as Claude Code writes
+/// it: `<shell> -c … && eval '<line>' < /dev/null && pwd -P >| <file>`, every
+/// quote of the line written as `'"'"'` or `'\''`, and nothing behind the file.
+/// What stands in front of the `eval` is Claude Code's and bot-hq's own. `None`
+/// for any other process. Codex's shell has the line as its last argument, and
+/// it can become the last command of a longer line; that form proves nothing.
 fn evaluated_line(args: &str) -> Option<String> {
-    let mut rest = args.split_once(" eval '")?.1;
+    let (shell, given) = args.split_once(' ')?;
+    let given = given.strip_prefix("-l ").unwrap_or(given).strip_prefix("-c ")?;
+    if !matches!(shell.rsplit('/').next()?, "zsh" | "bash" | "sh") {
+        return None;
+    }
+    let mut rest = given.split_once(" && eval '")?.1;
     let mut line = String::new();
     loop {
         let (text, behind) = rest.split_once('\'')?;
@@ -158,7 +165,10 @@ fn evaluated_line(args: &str) -> Option<String> {
                 line.push('\'');
                 rest = more;
             }
-            None => return (behind.is_empty() || behind.starts_with(' ')).then_some(line),
+            None => {
+                let file = behind.strip_prefix(" < /dev/null").unwrap_or(behind).strip_prefix(" && pwd -P >| /")?;
+                return (!file.is_empty() && !file.contains(char::is_whitespace)).then_some(line);
+            }
         }
     }
 }
@@ -4881,18 +4891,32 @@ mod tests {
         let push = noted("git push origin x");
         let runs = |line: &PushLine, all: &CommandLines| line.holds(last(all), all);
         assert!(runs(&push, &under("/bin/zsh -c source a.sh && eval 'git push origin x' && pwd -P >| /tmp/cwd", &[])));
-        assert!(runs(&push, &under("/bin/zsh -c source a.sh && eval 'git push origin x' < /dev/null && pwd -P", &["/bin/sh hook"])));
+        assert!(runs(&push, &under("/bin/zsh -c source a.sh && eval 'git push origin x' < /dev/null && pwd -P >| /tmp/cwd", &["/bin/sh hook"])));
+        // As it was read from a running shell, bot-hq's own step in front.
+        let whole = "/bin/zsh -c source /h/snapshot.sh 2>/dev/null || true && for __p in $('/a/bot-hq' policy-check private-env-names \
+             --data-dir '/h/.bot-hq' 2>/dev/null); do unset \"$__p\"; done; unset __p\\012: && \\builtin setopt NO_EXTENDED_GLOB \
+             2>/dev/null || true && eval 'git push origin x' < /dev/null && pwd -P >| /tmp/claude-1bf1-cwd";
+        assert!(runs(&push, &under(whole, &[])));
         let named = noted("cd '/srv/my app' && git push");
-        assert!(runs(&named, &under(r#"zsh -c true && eval 'cd '"'"'/srv/my app'"'"' && git push' && pwd"#, &[])));
+        assert!(runs(&named, &under(r#"zsh -c true && eval 'cd '"'"'/srv/my app'"'"' && git push' && pwd -P >| /tmp/cwd"#, &[])));
         for shell in [
-            "/bin/zsh -c source a.sh && eval './release.sh' && pwd",
-            "/bin/zsh -c source a.sh && eval 'git push origin x && ./deploy.sh' && pwd",
-            "/bin/zsh -c source a.sh && eval 'make && git push origin x' && pwd",
-            r#"/bin/zsh -c source a.sh && eval 'sh -c '"'"'git push origin x'"'"'; ./deploy.sh' && pwd"#,
-            "/bin/zsh -c source a.sh && eval 'git push origin xy' && pwd",
+            "/bin/zsh -c source a.sh && eval './release.sh' && pwd -P >| /tmp/cwd",
+            "/bin/zsh -c source a.sh && eval 'git push origin x && ./deploy.sh' && pwd -P >| /tmp/cwd",
+            "/bin/zsh -c source a.sh && eval 'make && git push origin x' && pwd -P >| /tmp/cwd",
+            r#"/bin/zsh -c source a.sh && eval 'sh -c '"'"'git push origin x'"'"'; ./deploy.sh' && pwd -P >| /tmp/cwd"#,
+            "/bin/zsh -c source a.sh && eval 'git push origin xy' && pwd -P >| /tmp/cwd",
+            // Not as Claude Code writes it, before or behind the line.
+            "/usr/bin/env zsh -c source a.sh && eval 'git push origin x' && pwd -P >| /tmp/cwd",
+            "/usr/bin/python3 -c source a.sh && eval 'git push origin x' && pwd -P >| /tmp/cwd",
+            "/bin/zsh ./tool -c source a.sh && eval 'git push origin x' && pwd -P >| /tmp/cwd",
+            "/bin/zsh -c source a.sh && eval 'git push origin x' && ./deploy.sh && pwd -P >| /tmp/cwd",
+            "/bin/zsh -c source a.sh && eval 'git push origin x' && pwd -P >| /tmp/cwd && ./deploy.sh",
+            "/bin/zsh -c source a.sh && eval 'git push origin x'; ./deploy.sh",
+            "/bin/zsh -c source a.sh && eval 'git push origin x' && pwd -P",
+            "/bin/zsh -c source a.sh && eval 'git push origin x'",
             // The noted line is only how this one begins.
-            r#"/bin/zsh -c source a.sh && eval 'git push origin x'"'"''"'"' && ./deploy.sh' && pwd"#,
-            r"/bin/bash -c eval 'git push origin x'\'''\'' && ./deploy.sh' && pwd",
+            r#"/bin/zsh -c source a.sh && eval 'git push origin x'"'"''"'"' && ./deploy.sh' && pwd -P >| /tmp/cwd"#,
+            r"/bin/bash -c eval 'git push origin x'\'''\'' && ./deploy.sh' && pwd -P >| /tmp/cwd",
             "/bin/zsh -c source a.sh && eval 'git push origin x",
             // A shell that can become the last command of a longer line.
             "/bin/zsh -lc git push origin x",
@@ -4901,7 +4925,7 @@ mod tests {
             assert!(!runs(&push, &under(shell, &[])), "{shell}");
             assert!(!runs(&push, &under(shell, &["/bin/sh ./release.sh"])), "{shell}");
         }
-        let line = "/bin/zsh -c source a.sh && eval 'git push origin x' && pwd";
+        let line = "/bin/zsh -c source a.sh && eval 'git push origin x' && pwd -P >| /tmp/cwd";
         // A shell that ran when the line was noted runs an earlier one.
         assert!(runs(&push, &under(line, &[])));
         assert!(!runs(&PushLine { older: vec![80], ..push.clone() }, &under(line, &[])));
@@ -4947,7 +4971,7 @@ mod tests {
         hook.wait().unwrap();
         for (typed, whole) in [("git push origin x", true), ("./release.sh", false), ("git push origin x && true", false)] {
             let mut shell = crate::process::command("sh")
-                .args(["-c", &format!("true && eval '{typed}' && pwd > /dev/null")])
+                .args(["-c", &format!("true && eval '{typed}' && pwd -P >| /dev/null")])
                 .current_dir(dir.path())
                 .env("PATH", &path)
                 .stdin(std::process::Stdio::piped())
