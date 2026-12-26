@@ -1981,7 +1981,10 @@ finding that will withdraw it (#283). **The refusal of the same command holds
 whoever is left to read it:** `refuse_if_withdrawn` stands where a new card or a
 new notice is written, where a queued gate's text is revised and where the
 reviewer is down, and compares every open finding of that command, not only the
-newest, with the body it is about to hold. Another body is another publish. An
+newest, with the body it is about to hold. Another body is another publish. A
+queued gate that such a finding names takes none (`refuse_a_named_gate`): the
+finding is held against the hash on that gate, so the new body waits until the
+gate is withdrawn or the finding is answered. An
 ordinary command that runs directly is not looked at; an automatic publish is.
 The same summary filed without a gate is a
 finding of its own. The gate is fail-CLOSED when the
@@ -2886,19 +2889,26 @@ three stays refused, and so does every form the check does not know.
   Since feedback #260 an edit parks on an earlier read only while the live
   text is the one a diff of the same edit was made against that the reviewer
   read (`Storage::edit_diff_rows`). Which text that was is kept per notice, in
-  memory (`ReviewReads::diff_shown`): a revision's notice has its own, one
+  memory (`ReviewReads::diff_shown`) and in the notice's envelope
+  (`Envelope.diff_against`, never shown): a revision's notice has its own, one
   without a diff has none, and an approval also refuses an edit whose last
   notice was made against another live text. Otherwise, also when the live text
-  cannot be read, it is queued for the reviewer again. After a relaunch the
-  record is empty: an edit asked for again is read again, and one that is parked
-  already is checked against the hash on its gate alone.
+  cannot be read, it is queued for the reviewer again. After a relaunch an edit
+  asked for again is read again, because nothing is known to be read, and one
+  that is parked already is checked against the text its notice names. A notice
+  an earlier build posted names none: there the hash on the gate decides alone.
   Every parked edit stores the live hash where it could be read, so approval
   re-checks a re-issue too.
 - **One reading of a body file.** What is judged as read, what a notice shows and
   the hash the card is tied to come from one reading of the file, at a park, at
   the queue and at a revision; the check for secrets before them reads by itself.
-  A file that changed since the read is refused at the approval, and a publish
-  whose file is gone before its notice is built is not queued. An automatic
+  A file that changed since the read is refused at the approval. The queue and a
+  revision hold their reading to the test of the check (`held_by_a_file`): with a
+  file that is gone by then, is empty or is no text, nothing is queued and a
+  queued gate keeps the text it has. Only a regular file is read
+  (`read_regular_file`), never a pipe or a device: up to 256 KiB for a review,
+  and up to 64 MiB where a card without a reviewer only ties itself to the hash.
+  Anything else is as a file that cannot be read. An automatic
   publish (`auto_allow`) has no approval: it keeps the checks it had, which are
   weaker than a card's for a file or a live text that changes after the read.
 
@@ -2935,7 +2945,8 @@ that reviewer first** (feedback #162; `after_whom`, `ReviewIntent::Named`).
 The name is resolved once, from the request's own line, and kept in the envelope
 of the gate's notice (`Envelope.named_reader`, host data that no agent is shown;
 `Storage::reader_a_gate_names`). **Of several named, the first in the roster's
-order reads.** Coverage, the checks for a reviewer that is down, settlement, a
+order reads.** Who issues the command again does not matter, also when it is
+that reviewer. Coverage, the checks for a reviewer that is down, settlement, a
 showing again, a revision, a relaunch and a changed roster all ask for that
 reviewer (`reader`); one that has left is replaced by the first reviewer of the
 roster, who has to read it. The card says who read it. An approved override for a
