@@ -5218,7 +5218,12 @@ blind_since: string | null; blind_error: string | null;
 /**
  * `met`, `expired` or `failed` once the condition's one event is written.
  */
-ended: string | null }
+ended: string | null; 
+/**
+ * When, and what that event says; both `None` while it waits, and once
+ * the journal has swept the event.
+ */
+ended_at: string | null; ended_detail: string | null }
 /**
  * How the watcher is doing.
  */

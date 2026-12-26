@@ -137,6 +137,8 @@ const watch = (over: Record<string, unknown>) => ({
   blind_since: null,
   blind_error: null,
   ended: null,
+  ended_at: null,
+  ended_detail: null,
   ...over,
 });
 
@@ -2401,6 +2403,19 @@ describe("the radio's Watches", () => {
     watches = [watch({ request_id: "done", condition: '{"kind":"time","at":"x"}', ended: "met" })];
     await openWatches();
     expect(await radio().findByText("It happened")).toBeInTheDocument();
+  });
+
+  it("says when and with what a condition ended", async () => {
+    const at = new Date();
+    const clock = `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+    const run = { condition: '{"kind":"ci_run","run_id":47}', ended_at: at.toISOString() };
+    watches = [
+      watch({ ...run, request_id: "ended", ended: "met", ended_detail: "CI run 47, attempt 1, completed: success", woke_at: at.toISOString() }),
+      watch({ ...run, request_id: "late", ended: "expired" }),
+    ];
+    await openWatches();
+    expect(await radio().findByText(`It happened at ${clock}: CI run 47, attempt 1, completed: success · last woke it ${clock}`)).toBeInTheDocument();
+    expect(radio().getByText(`Its time ran out first at ${clock}`)).toBeInTheDocument();
   });
 
   it("says each watch in one sentence", () => {

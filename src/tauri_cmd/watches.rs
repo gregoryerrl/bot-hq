@@ -10,7 +10,7 @@ use serde::Serialize;
 use specta::Type;
 
 use super::error::AppError;
-use crate::storage::{ControlWatch, Storage};
+use crate::storage::{ControlEvent, ControlWatch, Storage};
 
 /// One watch as stored. A condition watch carries its condition and what
 /// the host read at registration as the stored JSON text; an event watch
@@ -47,10 +47,16 @@ pub struct WatchView {
     pub blind_error: Option<String>,
     /// `met`, `expired` or `failed` once the condition's one event is written.
     pub ended: Option<String>,
+    /// When, and what that event says; both `None` while it waits, and once
+    /// the journal has swept the event.
+    pub ended_at: Option<String>,
+    pub ended_detail: Option<String>,
 }
 
-impl From<ControlWatch> for WatchView {
-    fn from(w: ControlWatch) -> Self {
+impl WatchView {
+    /// `end` is the event that ended it.
+    fn of(w: ControlWatch, end: Option<ControlEvent>) -> Self {
+        let (ended_at, ended_detail) = end.map_or((None, None), |e| (Some(e.at), e.detail));
         let blind = |field: &str| Some(w.condition_base.as_ref()?.get("blind")?.get(field)?.as_str()?.to_string());
         let (blind_since, blind_error) = (blind("since"), blind("error"));
         Self {
@@ -74,6 +80,8 @@ impl From<ControlWatch> for WatchView {
             blind_since,
             blind_error,
             ended: w.ended,
+            ended_at,
+            ended_detail,
         }
     }
 }
@@ -83,7 +91,13 @@ impl From<ControlWatch> for WatchView {
 pub(crate) async fn session_watches(storage: &Storage, session_id: &str) -> anyhow::Result<Vec<WatchView>> {
     let mut out = Vec::new();
     for (participant_id, _) in storage.controller_participants_of(session_id).await? {
-        out.extend(storage.control_watches_for(participant_id).await?.into_iter().map(WatchView::from));
+        for watch in storage.control_watches_for(participant_id).await? {
+            let end = match watch.ended_event {
+                Some(id) => storage.control_event_by_id(id).await?,
+                None => None,
+            };
+            out.push(WatchView::of(watch, end));
+        }
     }
     Ok(out)
 }
@@ -167,5 +181,52 @@ mod tests {
         assert_eq!((watches[1].blind_since.as_deref(), watches[1].blind_error.as_deref()), (Some("2026-12-22T04:38:00.000Z"), Some("no network")));
         assert_eq!((&watches[0].blind_since, &watches[0].blind_error), (&None, &None));
         assert!(session_watches(&db, "s-missing").await.unwrap().is_empty());
+    }
+
+    /// A watch that ended says when, and in the words of its one event how;
+    /// one whose event is swept says neither.
+    #[tokio::test]
+    async fn an_ended_watch_says_when_and_with_what() {
+        let db = Storage::memory().await.unwrap();
+        db.create_session("s-drv", "s-drv", None).await.unwrap();
+        db.ensure_session_roster("s-drv", 2).await.unwrap();
+        let hands = participant(&db, "s-drv", "hands").await;
+        grant(&db, hands).await;
+        let mut ids = Vec::new();
+        for request_id in ["waits", "ended"] {
+            let new = NewConditionWatch {
+                session_id: "s-drv",
+                participant_id: hands,
+                slug: "hands",
+                request_id,
+                condition: &serde_json::json!({"kind": "time", "at": "2026-12-22T06:00:00Z"}),
+                base: &serde_json::json!({}),
+                every_secs: 60,
+                deadline: "2026-12-22T07:00:00Z",
+                next_check_at: "2026-12-22T05:01:00Z",
+                wake: true,
+                initial_cursor: 0,
+            };
+            ids.push(db.upsert_condition_watch(&new).await.unwrap().id);
+        }
+        let event = crate::storage::NewControlEvent {
+            session_id: "condition:ended".into(),
+            kind: "condition_met".into(),
+            detail: Some("it is six".into()),
+            ..Default::default()
+        };
+        let written = db.end_condition_watch(ids[1], "met", &event).await.unwrap().unwrap();
+        let seen = async || {
+            let watches = session_watches(&db, "s-drv").await.unwrap();
+            let one = |w: &WatchView| {
+                let w = serde_json::to_value(w).unwrap();
+                [w["ended"].clone(), w["ended_at"].clone(), w["ended_detail"].clone()]
+            };
+            watches.iter().map(one).collect::<Vec<_>>()
+        };
+        use serde_json::{json, Value::Null};
+        assert_eq!(seen().await, [[Null, Null, Null], [json!("met"), json!(written.at), json!("it is six")]]);
+        sqlx::query("DELETE FROM control_events").execute(db.pool()).await.unwrap();
+        assert_eq!(seen().await[1], [json!("met"), Null, Null]);
     }
 }

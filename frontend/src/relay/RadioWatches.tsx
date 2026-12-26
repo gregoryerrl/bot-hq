@@ -70,7 +70,10 @@ const ENDED_WORDS: Record<string, string> = {
 function watchState(w: WatchView): string {
   const parts = [];
   if (w.condition) {
-    parts.push(w.ended ? (ENDED_WORDS[w.ended] ?? `Ended: ${w.ended}`) : "Still waiting");
+    // When and with what, as long as the journal holds the event.
+    const when = w.ended_at ? ` at ${formatShort(w.ended_at)}` : "";
+    const what = w.ended_detail ? `: ${w.ended_detail}` : "";
+    parts.push(w.ended ? (ENDED_WORDS[w.ended] ?? `Ended: ${w.ended}`) + when + what : "Still waiting");
     if (!w.ended && w.blind_since) parts.push(`could not read anything since ${formatShort(w.blind_since)}`);
     if (!w.ended && w.deadline) parts.push(`gives up ${formatShort(w.deadline)}`);
   } else {
