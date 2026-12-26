@@ -284,6 +284,13 @@ async fn a_hold_is_refused_during_a_meeting_and_before_a_staged_message() {
     h.f.state.broadcast("s1", "go on", Authored::ByUser).await.unwrap();
     h.f.ring.send(SequencerCommand::MessageStaged).await.unwrap();
     h.refused("s1", "the user's staged message is about to be delivered").await;
+    // On a dormant session its next start delivers the stored one. Answers
+    // staged without a message leave an empty one, which delivers nothing.
+    h.room("w").await;
+    h.f.state.storage.set_staged_message("w", Some("wait for me")).await.unwrap();
+    h.refused("w", "the user's staged message is about to be delivered").await;
+    h.f.state.storage.set_staged_message("w", Some("")).await.unwrap();
+    h.hold("w").await.unwrap();
     h.f.end().await;
 }
 
