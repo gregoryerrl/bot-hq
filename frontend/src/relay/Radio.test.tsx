@@ -303,7 +303,8 @@ describe("the Driver radio", () => {
     renderRelay();
     const station = await radio().findByRole("region", { name: "Driver of alpha" });
     // s-1's approval and the Driver's own question, named before its latest line.
-    expect(within(station).getByText("2 open cards · watching the queue")).toBeInTheDocument();
+    // The cards' part is one of its own: they wait on the user, the rest may not.
+    expect(within(station).getByText("2 open cards", { selector: ".rl-linecards" }).parentElement).toHaveTextContent(/^2 open cards · watching the queue$/);
     expect(within(station).getByRole("button", { name: "Yours 2" })).toBeInTheDocument();
     expect(within(station).getByRole("button", { name: "Watching 0" })).toBeInTheDocument();
     expect(radio().getByText("No Driver session open for beta")).toBeInTheDocument();
@@ -334,7 +335,7 @@ describe("the Driver radio", () => {
     act(() => fire("agent:messages:batch", [msg(10, "driver", "tool_use", '{"name":"Bash"}')]));
     expect(calls("list_controller_sessions")).toHaveLength(before);
     act(() => fire("agent:messages:batch", [halt]));
-    expect(await within(station).findByText("2 open cards · Install is in; watching.")).toBeInTheDocument();
+    await waitFor(() => expect(station).toHaveTextContent("2 open cards · Install is in; watching."));
     expect(station).toHaveTextContent("last said just now");
   });
 
@@ -357,7 +358,7 @@ describe("the Driver radio", () => {
     // By its own name: "No project" beside "No Driver" read as two of a kind.
     const station = await radio().findByRole("region", { name: "alpha driver, a Driver without a project" });
     expect(within(station).getByRole("button", { pressed: true })).toHaveTextContent(/^alpha driver.*no project/);
-    expect(within(station).getByText(/^1 open card · At rest since .+ — watching the queue$/)).toBeInTheDocument();
+    expect(within(station).getByText("1 open card").parentElement).toHaveTextContent(/^1 open card · At rest since .+ — watching the queue$/);
     fireEvent.click(within(station).getByRole("button", { name: "Yours 1" }));
     expect(await radio().findByRole("button", { name: /Which slice next\?/ })).toBeInTheDocument();
     expect(radio().queryByRole("region", { name: "Watching" })).toBeNull();
@@ -1140,7 +1141,7 @@ describe("the Driver radio", () => {
     pending = [tray("s-b", "choice", "Which colour?")];
     renderRelay();
     const none = within(await radio().findByRole("region", { name: "No Driver" }));
-    expect(none.getByText("1 open card · No Driver session open for beta")).toBeInTheDocument();
+    expect(none.getByText("1 open card").parentElement).toHaveTextContent(/^1 open card · No Driver session open for beta$/);
     fireEvent.click(none.getByRole("button", { name: "Yours 1" }));
     // Its line, cut in the entry, stands whole here, with what the entry is.
     expect(radio().getByText(/^1 open card · No Driver session open for beta\. Here stands what no Driver directed yet/)).toBeInTheDocument();

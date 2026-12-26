@@ -24,7 +24,7 @@ import { RadioChat } from "./RadioChat";
 import { RadioControl, RadioLog, UndrivenControl } from "./RadioControl";
 import { RadioWatches } from "./RadioWatches";
 import { RELAY_BASE } from "./shellSetting";
-import { NO_DRIVER, docsOf, waitingAt, wakesLater, type Station, type Undriven } from "./stations";
+import { NO_DRIVER, docsOf, lineParts, waitingAt, wakesLater, type Station, type Undriven } from "./stations";
 import { memberPath } from "./Tile";
 import { STATION_DOCS_MAX, useCritical, useDesk, type Desk, type StationDocsRead } from "./useRelayData";
 import { useStations } from "./useStations";
@@ -199,7 +199,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
               <Sprite shell={i} />
               <span>
                 <strong>{stationName(s)}</strong>
-                <small>{s.line}</small>
+                <PlaceLine place={s} />
                 {/* What the two rings mean, in words. */}
                 <small className="rl-ringwords">
                   {activity[s.sessionId] === "busy" && <b>working now · </b>}
@@ -229,7 +229,7 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
             >
               <span>
                 <strong>No Driver</strong>
-                <small>{rest.line}</small>
+                <PlaceLine place={rest} />
               </span>
             </button>
             <CountButtons place={rest} read={docs} onPick={(p) => tune(NO_DRIVER, p)} />
@@ -275,6 +275,18 @@ export function Radio({ onTuned }: { onTuned?: (project: string | null) => void 
         />
       )}
     </>
+  );
+}
+
+/** What a place says, on two lines: the cards in it stand in the colour of what
+ *  waits on the user, whatever the rest says. */
+function PlaceLine({ place }: { place: Station | Undriven }) {
+  const [cards, rest] = lineParts(place);
+  return (
+    <small>
+      {cards && <b className="rl-linecards">{cards}</b>}
+      {rest}
+    </small>
   );
 }
 

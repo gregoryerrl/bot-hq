@@ -84,9 +84,17 @@ export function stationLine(
   return { state: "open", line: line(said || (openCards > 0 ? null : "nothing said yet")) };
 }
 
+const openWords = (open: number) => (open > 0 ? `${open} open card${open === 1 ? "" : "s"}` : "");
+
 /** A station's line: its open cards first, then what else it says. */
-const withCards = (open: number, ...parts: (string | null)[]) =>
-  [open > 0 ? `${open} open card${open === 1 ? "" : "s"}` : null, ...parts].filter(Boolean).join(" · ");
+const withCards = (open: number, ...parts: (string | null)[]) => [openWords(open), ...parts].filter(Boolean).join(" · ");
+
+/** A line in two: the cards it names, which wait on the user, and the rest,
+ *  which may wait on nobody. */
+export function lineParts({ line, yours }: Pick<Station, "line" | "yours">): [cards: string, rest: string] {
+  const cards = openWords(yours.cards.length);
+  return [cards, line.slice(cards.length)];
+}
 
 /** The open Driver session that last instructed each open session, by session id
  *  (`list_session_drivers`), and each planner task, by {@link taskKey}

@@ -124,6 +124,12 @@ describe("relay.css", () => {
     expect(body(".relay .rl-onlymark")).toMatch(/white-space: nowrap/);
   });
 
+  it("draws what a station's cards ask in yellow, and a halt that wakes by itself in no colour of its own", () => {
+    const yellow = rules.filter((r) => /color: var\(--warn\)/.test(r.body)).flatMap((r) => selectorsOf(r.prelude));
+    expect(yellow).toContain(".relay .rl-tune .rl-linecards");
+    expect(rules.filter((r) => /waking/.test(r.prelude))).toEqual([]);
+  });
+
   it("keeps the outline of a card's waiting links inside the card's column, and Done to its own height", () => {
     const body = (selector: string) => rules.find((r) => selectorsOf(r.prelude).includes(selector))?.body ?? "";
     const px = (of: string, what: RegExp) => Number(what.exec(of)?.[1]);
