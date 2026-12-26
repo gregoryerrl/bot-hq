@@ -140,7 +140,7 @@ impl SignalingBridge {
                     done.wake |= self.summon(storage, session, message, &named).await.unwrap_or(false);
                 }
                 done.resumed = true;
-                done.why = failed.map(|e| format!("resumed, and a step after it failed: {e}"));
+                done.why = failed.map(|e| format!("resumed, and a step of it failed: {e}"));
                 return done;
             }
             None => done.why = Some("the session was told of the resume, and another halt was declared meanwhile and stands, so the message waits behind it: read session and decide again".into()),

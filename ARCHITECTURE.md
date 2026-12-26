@@ -1385,7 +1385,10 @@ or this controller's own Pause is resumed, each through its own function, with
 its own authority check and audit row. A refused step ends the call, and the
 reply says what was done, also when the step that failed came after the release.
 The resume clears the very halt that passed the check, or none: when another one
-stands by then it is refused and the message waits. Never released: a pending
+stands by then it is refused and the message waits. It clears it after its own
+row is stored, so a row that fails leaves the halt standing and the same `send`
+again resumes; a Pause lifted or a due wake fired by then is told to the ring all
+the same (`release_ring_if_free`). Never released: a pending
 approval gate, a Pause that
 is not this controller's (a held Pause with no row counts as somebody else's), a
 meeting's work hold, another controller's hold, a halt that waits for a restart

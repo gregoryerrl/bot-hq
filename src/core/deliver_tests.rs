@@ -416,7 +416,7 @@ async fn what_changes_during_the_start_is_seen_before_the_resume() {
 
 /// A halt placed after the check and before the release stands: the resume
 /// releases the halt that was checked, none at all where none stood, and none
-/// that came while it was under way. There the reply names what was released.
+/// that came while it was under way, the checked one replaced by then.
 #[tokio::test]
 async fn a_message_does_not_release_a_halt_that_came_after_the_check() {
     const PLACE: &str = "UPDATE sessions SET halt_declared_by = 'controller:second/hands', halt_reason = 'mine', \
@@ -446,7 +446,7 @@ async fn a_message_does_not_release_a_halt_that_came_after_the_check() {
         let (started, resumed, said) = did(&reply);
         let during = case == "during the resume";
         assert!(!started && !resumed, "{case}: {reply}");
-        assert_eq!(reply["released"]["halt"]["by"].as_str(), during.then_some("hands"), "{case}: {reply}");
+        assert!(reply["released"].is_null(), "{case}: {reply}");
         let why = if during { "another halt was declared meanwhile" } else { "not resumed: the session's halt changed" };
         assert!(said.unwrap().contains(why), "{case}: {reply}");
         assert_eq!(r.h.halt_of("w").await, Some(("controller:second/hands".into(), "mine".into())), "{case}");
@@ -508,7 +508,8 @@ async fn a_carried_pause_fires_the_wake_of_the_halt_that_was_checked() {
 }
 
 /// A resume that fails late says what it did by then: the row that tells of it
-/// was not taken, or the ring was released and a step after that failed.
+/// was not taken, or a step after the ring's release failed. The wake of the
+/// halt had fired either way, so the ring is told and its declarer summoned.
 #[tokio::test]
 async fn a_resume_that_fails_late_says_what_it_did() {
     for after_the_ring in [false, true] {
@@ -539,14 +540,60 @@ async fn a_resume_that_fails_late_says_what_it_did() {
         }
         let reply = r.deliver("w", "n1", "Go on.").await.unwrap();
         let (started, resumed, said) = did(&reply);
-        assert_eq!((started, resumed), (true, after_the_ring), "{reply}");
-        let why = if after_the_ring { "resumed, and a step after it failed" } else { "not resumed:" };
-        assert!(said.unwrap().starts_with(why), "{reply}");
+        assert_eq!((started, resumed), (true, true), "{reply}");
+        assert!(said.unwrap().starts_with("resumed, and a step of it failed"), "{reply}");
         assert_eq!((reply["released"]["pause"]["by"].as_str(), reply["released"]["halt"]["by"].as_str()), (Some("you"), Some("hands")), "{reply}");
         assert_eq!(r.h.halt_of("w").await, None, "{reply}");
         assert!(!bridge.halt_handoff_in_flight("w"), "the wake's handoff has ended: {reply}");
         let hands = r.seat_of("w", "hands").await;
-        assert_eq!(r.told(), [if after_the_ring { 0 } else { hands }], "{reply}");
+        let heard: Vec<_> = std::iter::from_fn(|| r.ring.try_recv().ok()).filter(|c| !matches!(c, SequencerCommand::HaltWake { .. })).collect();
+        assert!(matches!(&heard[..], [SequencerCommand::UserMessage { mentions, .. }] if *mentions == [hands]), "{heard:?}: {reply}");
+        r.h.f.end().await;
+    }
+}
+
+/// A resume whose own row is not taken leaves the halt standing, and the same
+/// message sent again resumes. A Pause lifted by then is told to the ring: no
+/// second resume would find it.
+#[tokio::test]
+async fn a_resume_whose_row_fails_can_be_repeated() {
+    for (halted, paused) in [(true, false), (true, true), (false, true)] {
+        let case = format!("halted {halted}, paused {paused}");
+        let mut r = Rooms::new().await;
+        r.h.room("w").await;
+        r.h.f.state.ensure_session_started("w").await.unwrap();
+        // The stub start leaves out what a real one registers.
+        let flag = Arc::clone(&r.h.f.state.sessions.lock().await["w"].awaiting);
+        r.h.f.state.bridge.register_session_awaiting("w".into(), flag).await;
+        if halted {
+            r.storage().declare_session_halt("w", "hands", "done").await.unwrap();
+        }
+        if paused {
+            r.activity("w").await.latch_pause();
+            r.storage().record_pause("w", &mine(), crate::core::activity::PAUSE_AT_REST).await.unwrap();
+            r.h.f.state.pause_records.note_stored("w");
+        }
+        let hands = r.seat_of("w", "hands").await;
+        r.told();
+        r.sql("CREATE TRIGGER lost BEFORE INSERT ON messages WHEN NEW.content LIKE '%Session resumed by%' BEGIN SELECT RAISE(ABORT, 'not taken'); END").await;
+        let reply = r.deliver("w", "n1", "Go on.").await.unwrap();
+        let (started, resumed, said) = did(&reply);
+        assert_eq!((started, resumed), (false, !halted), "{case}: {reply}");
+        let why = if halted { "not resumed:" } else { "resumed, and a step of it failed" };
+        assert!(said.unwrap().starts_with(why), "{case}: {reply}");
+        assert_eq!(reply["released"]["pause"]["by"].as_str(), paused.then_some("you"), "{case}: {reply}");
+        assert!(reply["released"]["halt"].is_null() && !r.activity("w").await.is_paused(), "{case}: {reply}");
+        assert_eq!(r.h.halt_of("w").await.is_some(), halted, "{case}: the halt stands");
+        let awaiting = r.h.f.state.sessions.lock().await["w"].awaiting.load(Ordering::Acquire);
+        assert_eq!(awaiting, halted, "{case}: and the session reads as halted");
+        assert_eq!(r.told(), if halted { vec![hands] } else { vec![hands, 0] }, "{case}: {reply}");
+
+        r.sql("DROP TRIGGER lost").await;
+        let reply = r.deliver("w", "n1", "Go on.").await.unwrap();
+        assert_eq!(did(&reply), (false, halted, None), "{case}: {reply}");
+        assert_eq!(reply["released"]["halt"]["by"].as_str(), halted.then_some("hands"), "{case}: {reply}");
+        assert_eq!(r.h.halt_of("w").await, None, "{case}");
+        assert_eq!(r.told(), if halted { vec![hands, 0] } else { vec![hands] }, "{case}: {reply}");
         r.h.f.end().await;
     }
 }
