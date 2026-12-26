@@ -8472,6 +8472,44 @@ mod tests {
         assert!(!card.prompt.contains("changed since"), "{}", card.prompt);
     }
 
+    /// #176: a corrected file with the same name and command must produce
+    /// its own preview and pin. The bracket is text, the removed quote is not.
+    #[tokio::test]
+    async fn a_corrected_publish_after_withdrawal_shows_the_new_bytes_and_pin() {
+        let data = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let (bridge, storage, eyes, path, _) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let file = repo.path().join("draft.md");
+        let command = format!("gh issue comment 5 --body-file {path}");
+        let old = "First line\n> [summary] corrected\n";
+        let new = "First line\n[summary] corrected\n";
+        std::fs::write(&file, old).unwrap();
+        let (first, _) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+        let prior = storage.get_tray_entry(&first).await.unwrap().unwrap();
+        let shown = wire_of(&storage, prior.body_row_id.unwrap()).await;
+        assert!(shown.contains("     2\t> [summary] corrected\n") && shown.contains(&sha256_hex(old)), "{shown}");
+        assert!(bridge.withdraw_question(&first, Some("hands")).await);
+
+        std::fs::write(&file, new).unwrap();
+        let (second, _) = queued(bridge.park_gated_command("s1", "hands", &command).await.unwrap());
+        assert_ne!(first, second);
+        let notice = body_row_of(&storage, &second).await;
+        assert_ne!(prior.body_row_id, Some(notice));
+        let wire = wire_of(&storage, notice).await;
+        let sha = sha256_hex(new);
+        assert!(wire.contains(" ===\n     1\tFirst line\n     2\t[summary] corrected\n=== end text "), "{wire}");
+        assert!(wire.contains(&sha) && !wire.contains(&sha256_hex(old)), "{wire}");
+        storage.commit_delivery(eyes, &[(notice, None)]).await.unwrap();
+        bridge.settle_after_a_read("s1", eyes).await;
+        let card = storage.get_tray_entry(&second).await.unwrap().unwrap();
+        assert_eq!(card.status, "pending");
+        assert!(card.prompt.contains(&format!("Publishes `{path}` ({} bytes, sha256 {sha}).", new.len())), "{}", card.prompt);
+        assert_ne!(card.body_sha256, prior.body_sha256);
+        assert_eq!(card.body_sha256, Some(bridge.body_files_digest("s1", &command).await.unwrap().unwrap()));
+        assert_eq!(status_of(&storage, &first).await, "withdrawn");
+    }
+
     /// A reviewer or a controller that reads the notice or the card gets no
     /// digest of a text whose values were masked, only that of the text shown.
     #[tokio::test]
