@@ -495,10 +495,10 @@ impl SignalingBridge {
         // an O(disk × index) linear scan (`existing.iter().find`) per on-disk file.
         let by_path: HashMap<&str, &_> =
             existing.iter().map(|e| (e.file_path.as_str(), e)).collect();
-        // Which indexed files already have atoms — one grouped query, so the
-        // unchanged-file arm below is a set lookup instead of a COUNT per file
-        // (round 10; this loop also runs from the fs-watcher).
-        let atomised = storage.files_with_atoms(project).await?;
+        // Which indexed files already have atoms, and of which time's text — one
+        // grouped query, so the unchanged-file arm below is a map lookup instead
+        // of a COUNT per file (round 10; this loop also runs from the fs-watcher).
+        let atomised = storage.atoms_read_at(project).await?;
         for (rel, walked) in &on_disk {
             let WalkedFile { mtime, snippet, body } = walked;
             match by_path.get(rel.as_str()) {
@@ -519,9 +519,11 @@ impl SignalingBridge {
                     report.touched.push(rel.clone());
                 }
                 _ => {
-                    if !atomised.contains(rel.as_str()) {
+                    // The row knows this file already: only its atoms are
+                    // written, so a description saved meanwhile stays.
+                    if atomised.get(rel).is_none_or(|of| disk_is_newer(of, mtime)) {
                         storage
-                            .index_file_text(project, rel, &by_path[rel.as_str()].description, &atoms_with_code_hash(body, repo_root.as_deref()), mtime)
+                            .replace_atoms_for_file(project, rel, &atoms_with_code_hash(body, repo_root.as_deref()), mtime)
                             .await?;
                         report.touched.push(rel.clone());
                     } else {
@@ -749,6 +751,51 @@ mod tests {
         assert_eq!((served("present").await, served("former").await), (0, 1));
         assert_eq!(bridge.cl_rescan("_globals").await.unwrap().touched, ["notes.md"]);
         assert_eq!((served("present").await, served("former").await), (1, 0));
+    }
+
+    /// A row can carry the file's time while the atoms are of an older text: an
+    /// earlier build wrote the two apart, and a description that is saved sets the
+    /// row's time as well. The atoms are replaced, and nothing in the row is.
+    #[tokio::test]
+    async fn atoms_of_an_older_text_are_replaced_under_a_current_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("library/notes.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let storage = Storage::memory().await.unwrap();
+        let bridge = SignalingBridge::new_with(None, Some(tmp.path().into()));
+        bridge.set_storage(storage.clone()).await;
+        let row = || async { storage.cl_index_search(Some("_globals"), None).await.unwrap().remove(0) };
+        let save = |description: &'static str| {
+            sqlx::query("UPDATE cl_index SET description = ?, updated_at = ?").bind(description).bind(crate::storage::now_utc()).execute(storage.pool())
+        };
+        for (text, word, ago) in [("# Notes\nthe former words\n", "former", 60), ("# Notes\nthe present words\n", "present", 30)] {
+            std::fs::write(&file, text).unwrap();
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(ago);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+            let mut saved = None;
+            if word == "present" {
+                save("saved by hand").await.unwrap();
+                saved = Some(row().await.updated_at);
+            }
+            let report = bridge.cl_rescan("_globals").await.unwrap();
+            assert_eq!([report.added, report.touched].concat(), ["notes.md"], "{word}");
+            assert_eq!(storage.cl_retrieve("_globals", word, None, 1000, false).await.unwrap().len(), 1, "{word}");
+            if let Some(saved) = saved {
+                let now = row().await;
+                assert_eq!((now.description.as_str(), now.updated_at), ("saved by hand", saved));
+            }
+            let again = bridge.cl_rescan("_globals").await.unwrap();
+            assert_eq!((again.unchanged, again.touched.len()), (1, 0), "{word}");
+        }
+        assert!(storage.cl_retrieve("_globals", "former", None, 1000, false).await.unwrap().is_empty());
+
+        // Without atoms the same: a file that is empty comes here at every look.
+        storage.delete_atoms_for_file("_globals", "notes.md").await.unwrap();
+        save("saved again").await.unwrap();
+        let saved = row().await;
+        assert_eq!(bridge.cl_rescan("_globals").await.unwrap().touched, ["notes.md"]);
+        let now = row().await;
+        assert_eq!((now.description, now.updated_at), (saved.description, saved.updated_at));
     }
 
     /// Only a held lock is worth another try.

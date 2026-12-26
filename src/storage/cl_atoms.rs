@@ -145,24 +145,23 @@ impl Storage {
         Ok(res.rows_affected())
     }
 
-    /// The files of `project_id` that have at least one atom — `cl_rescan`'s
-    /// backfill check for the derived FTS layer (`cl_index` rows that predate
-    /// `cl_atoms`, migration 0024). One grouped
-    /// query for the rescan's "unchanged file with no atoms yet" check (round
-    /// 10), which used to run a per-file `COUNT(*)` (`count_atoms_for_file`,
-    /// deleted with this) once per unchanged file on every rescan, including
-    /// the fs-watcher's.
-    pub async fn files_with_atoms(
+    /// The files of `project_id` that have at least one atom, each with the time
+    /// its text had when it was split. `cl_rescan` replaces the atoms of a file
+    /// that has none (a `cl_index` row that predates `cl_atoms`, migration 0024)
+    /// and those of an older text, which the row's own time does not show: a
+    /// description that is saved moves it too. One grouped query per rescan, the
+    /// fs-watcher's as well (round 10).
+    pub async fn atoms_read_at(
         &self,
         project_id: &str,
-    ) -> Result<std::collections::HashSet<String>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT file_path FROM cl_atoms WHERE project_id = ? GROUP BY file_path",
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT file_path, MIN(mtime) FROM cl_atoms WHERE project_id = ? GROUP BY file_path",
         )
         .bind(project_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(|(p,)| p).collect())
+        Ok(rows.into_iter().collect())
     }
 
     /// Ranked body retrieval over the FTS atom index — the read side of Phase 3.
