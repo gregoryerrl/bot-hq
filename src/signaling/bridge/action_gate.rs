@@ -1355,6 +1355,13 @@ impl SignalingBridge {
                     // agent's reply; since #256 for every publish, not only
                     // for a forced approval.
                     card_extra.push_str(&format!("\n\n{} — {n}.", crate::storage::REVIEW_SKIPPED_MARKER));
+                    if outward {
+                        if let Some(why) = super::outward_body::unknown_body_reason(command) {
+                            card_extra.push_str(&format!(
+                                "\n\n⚠ bot-hq cannot tell what this command will publish because {why}, so an Approve is tied to no text on this line."
+                            ));
+                        }
+                    }
                 }
                 // Every parked edit records the text it replaces (#260), also
                 // one no reviewer reads: approval refuses it if that moved.
@@ -11599,6 +11606,40 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             }
         }
         assert!(said.iter().all(|(_, _, right, _)| *right), "{said:#?}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_publication_warns_that_approval_pins_none_of_the_line() {
+        for overridden in [false, true] {
+            let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+            let (bridge, storage, _, path, _) = outward_fixture(&data, &repo).await;
+            if overridden {
+                bridge.notify_agent_health("s1".into(), "eyes", "dead");
+                bridge.reviewer_override.lock().unwrap().insert("s1".into(), "user-approved fixture".into());
+            } else {
+                bridge.register_session_reviewers("s1".into(), vec![]);
+            }
+            let file = format!("gh issue comment 5 --body-file {path}");
+            for (cmd, cause) in [
+                ("gh issue comment 5 --body \"$DRAFT\"".to_owned(), "the shell"),
+                ("gh issue comment 5 --body-file -".to_owned(), "standard input"),
+                (format!("{file} && gh issue comment 6 --body-file -"), "standard input"),
+                (format!("gh issue comment 6 --body \"$DRAFT\" && {file}"), "the shell"),
+            ] {
+                let id = parked(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap()).0;
+                let card = storage.get_tray_entry(&id).await.unwrap().unwrap();
+                assert_eq!(card.status, "pending");
+                assert!(card.body_sha256.is_none());
+                assert!(card.prompt.contains("cannot tell what this command will publish") && card.prompt.contains(cause), "{}", card.prompt);
+                assert_eq!(card.prompt.matches("an Approve is tied to no text").count(), 1, "{}", card.prompt);
+            }
+            for cmd in [&*file, "gh issue comment 5 --body 'plain text'", "gh issue close 5"] {
+                let id = parked(bridge.park_gated_command("s1", "hands", cmd).await.unwrap()).0;
+                let card = storage.get_tray_entry(&id).await.unwrap().unwrap();
+                assert!(!card.prompt.contains("an Approve is tied to no text"), "{}", card.prompt);
+                assert_eq!(card.body_sha256.is_some(), cmd == file);
+            }
+        }
     }
 
     /// Bodies the check refuses, whichever reading finds them.

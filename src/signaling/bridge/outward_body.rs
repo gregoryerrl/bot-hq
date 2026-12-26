@@ -1541,8 +1541,20 @@ const READ_ONLY_TOOLS: &[&str] = &[
 ];
 
 /// The content every outward simple command in `command` publishes, or the
-/// reason it cannot be known before the run (the caller refuses the park).
+/// reason it cannot be known before the run (a mandatory read refuses the park).
 pub(crate) fn extract(command: &str) -> Result<OutwardBodies, String> {
+    extract_with_cause(command).map_err(|(_, refusal)| refusal)
+}
+
+// Keep the card's explanation independent of the refusal's wording. Only
+// fixed text goes into this warning, never a shell value or a file name.
+type ExtractionError = (&'static str, String);
+
+pub(super) fn unknown_body_reason(command: &str) -> Option<&'static str> {
+    extract_with_cause(command).err().map(|(cause, _)| cause)
+}
+
+fn extract_with_cause(command: &str) -> Result<OutwardBodies, ExtractionError> {
     let mut walk = Walk::default();
     let commands = chained_commands(command, 0, &mut walk, &[]);
     let mut out = OutwardBodies::default();
@@ -1575,23 +1587,23 @@ pub(crate) fn extract(command: &str) -> Result<OutwardBodies, String> {
         };
         let given: Vec<Option<&str>> = written.iter().filter(|(w, _)| same(w)).map(|(_, program)| *program).collect();
         if given.contains(&None) {
-            return Err(format!(
+            return Err(("the same command writes a body file", format!(
                 "the body file `{file}` is written by this same command, so what publishes is \
                  not what is on disk now — write the file in one call, then publish in another"
-            ));
+            )));
         }
         if let Some(Some(program)) = given.first() {
-            return Err(format!(
+            return Err(("another step could change a body file", format!(
                 "the same command gives the body file `{file}` to `{program}`, and bot-hq cannot tell \
                  whether that writes it, so what publishes may not be what is on disk now — run \
                  `{program}` in a call of its own, also when it only checks the file, then publish in another"
-            ));
+            )));
         }
     }
     Ok(out)
 }
 
-fn extract_one(tool: &str, args: &[Word], out: &mut OutwardBodies) -> Result<(), String> {
+fn extract_one(tool: &str, args: &[Word], out: &mut OutwardBodies) -> Result<(), ExtractionError> {
     // A redirection may stand between an option and its value.
     let args = own_words(args);
     // `gh <group> <sub>`: the first two positionals.
@@ -1645,15 +1657,15 @@ fn extract_one(tool: &str, args: &[Word], out: &mut OutwardBodies) -> Result<(),
                 None => (text.to_string(), None),
             };
             if let Some((_, why)) = refused.iter().find(|(f, _)| *f == name) {
-                return Err(format!("`{name}` {why}"));
+                return Err(("an option supplies text bot-hq cannot inspect in advance", format!("`{name}` {why}")));
             }
             if takes_value(&name).is_some() {
                 Some((name, attached))
             } else if name.ends_with("-file") || name == "--input" {
-                return Err(format!(
+                return Err(("a file option is not recognized", format!(
                     "`{name}` carries a file this check does not know how to read — publish \
                      with --body-file / --notes-file so the reviewer can read it first"
-                ));
+                )));
             } else {
                 None // a boolean long flag
             }
@@ -1663,7 +1675,7 @@ fn extract_one(tool: &str, args: &[Word], out: &mut OutwardBodies) -> Result<(),
             for (k, c) in cluster.iter().enumerate() {
                 let flag = format!("-{c}");
                 if let Some((_, why)) = refused.iter().find(|(f, _)| *f == flag) {
-                    return Err(format!("`{flag}` {why}"));
+                    return Err(("an option supplies text bot-hq cannot inspect in advance", format!("`{flag}` {why}")));
                 }
                 if takes_value(&flag).is_some() {
                     let rest: String = cluster[k + 1..].iter().collect();
@@ -1697,23 +1709,23 @@ fn extract_one(tool: &str, args: &[Word], out: &mut OutwardBodies) -> Result<(),
     Ok(())
 }
 
-fn dynamic_refusal(what: &str) -> String {
-    format!(
+fn dynamic_refusal(what: &str) -> ExtractionError {
+    ("the shell supplies part of it at run time", format!(
         "the value of {what} is computed by the shell at run time ($VAR / $(…) / backticks), \
          so the reviewer cannot read it first — write the content to a file and pass it with a \
          file flag"
-    )
+    ))
 }
 
-fn stdin_refusal(what: &str) -> String {
-    format!(
+fn stdin_refusal(what: &str) -> ExtractionError {
+    ("part of it comes from standard input", format!(
         "`{what}` reads the body from stdin, which the reviewer cannot read first — write it to \
          a file and pass the path"
-    )
+    ))
 }
 
 /// Record what one content-carrying flag value publishes.
-fn publish_value(flag: &str, carries: Carries, value: String, out: &mut OutwardBodies) -> Result<(), String> {
+fn publish_value(flag: &str, carries: Carries, value: String, out: &mut OutwardBodies) -> Result<(), ExtractionError> {
     let field_value = |v: String| v.split_once('=').map(|(_, v)| v.to_string()).unwrap_or(v);
     match carries {
         Carries::File => {
