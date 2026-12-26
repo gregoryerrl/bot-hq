@@ -2626,6 +2626,10 @@ pub struct Envelope {
     /// ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     named_reader: Option<NamedReader>,
+    /// On the notice of an edit: the hash of the live text its diff was made
+    /// against. Never rendered; a build without this field ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    diff_against: Option<String>,
 }
 
 /// Which reviewer a gate was given to by name
@@ -2672,6 +2676,17 @@ impl Envelope {
     pub(crate) fn for_reader(envelope: Option<Self>, gate: &str, participant: i64) -> Self {
         let named_reader = Some(NamedReader { gate: gate.to_string(), participant });
         Self { named_reader, ..envelope.unwrap_or_default() }
+    }
+
+    /// `envelope` for a notice whose diff was made against the live text with the
+    /// hash `live`; as it is for one without a diff.
+    pub(crate) fn for_diff(envelope: Option<Self>, live: Option<&str>) -> Option<Self> {
+        let Some(live) = live else { return envelope };
+        Some(Self { diff_against: Some(live.to_string()), ..envelope.unwrap_or_default() })
+    }
+
+    pub(crate) fn diff_against(&self) -> Option<&str> {
+        self.diff_against.as_deref()
     }
 
     /// Whether this envelope writes lines of its own before the body, so that

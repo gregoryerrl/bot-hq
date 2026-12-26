@@ -2330,11 +2330,15 @@ impl SignalingBridge {
         // re-read that FAILS is not evidence of a change: the edit runs and
         // the result says it was not re-checked.
         if let Some(then) = row.as_ref().and_then(|r| r.live_body_sha256.clone()) {
-            match self.live_body_sha(session_id, command).await {
-                Ok(Some(now)) if now != then
+            let live = self.live_body_sha(session_id, command).await;
+            let another = match &live {
+                Ok(Some(now)) => *now != then
                     || (matches!(authority, GateRunAuthority::UserApproval)
-                        && self.last_diff_was_against_another(session_id, row.as_ref(), &now)) =>
-                {
+                        && self.last_diff_was_against_another(session_id, row.as_ref(), now).await),
+                _ => false,
+            };
+            match live {
+                Ok(_) if another => {
                     self.refuse_approved_run(
                         session_id,
                         choice_id,

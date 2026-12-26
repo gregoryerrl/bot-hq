@@ -152,12 +152,14 @@ impl ExactText {
     /// A stored row's text for a NEW row that shows it again: its blocks under
     /// a new code, because whoever can read the old row knows the old one.
     pub fn again(body: &str, envelope: Option<&super::Envelope>) -> (String, Option<super::Envelope>) {
+        let live = envelope.and_then(super::Envelope::diff_against);
         let Some(old) = envelope.and_then(super::Envelope::exact_text) else {
-            return (body.to_string(), None);
+            return (body.to_string(), super::Envelope::for_diff(None, live));
         };
         let new = Self::new(&[body]).code;
         // The old code stands in that row's marker lines and nowhere else.
-        (body.replace(old, &new), Some(super::Envelope::default().with_exact_text(new)))
+        let again = super::Envelope::default().with_exact_text(new.clone());
+        (body.replace(old, &new), super::Envelope::for_diff(Some(again), live))
     }
 
     /// The envelope that makes this row's blocks blocks; `None` when it has

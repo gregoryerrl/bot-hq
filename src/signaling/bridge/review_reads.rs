@@ -397,10 +397,21 @@ impl SignalingBridge {
     }
 
     /// Whether the notice a gate points at shows its edit against another live
-    /// text than `now`. A notice of which nothing is known says neither.
-    pub(super) fn last_diff_was_against_another(&self, session_id: &str, gate: Option<&SessionTrayEntry>, now: &str) -> bool {
+    /// text than `now`: from the record, or, after a relaunch, from the notice's
+    /// envelope. A notice of which nothing is known says neither.
+    pub(super) async fn last_diff_was_against_another(&self, session_id: &str, gate: Option<&SessionTrayEntry>, now: &str) -> bool {
         let Some(row) = gate.and_then(|gate| gate.body_row_id) else { return false };
-        self.review_reads_of(session_id, |reads| reads.diff_against(row).is_some_and(|live| live != now))
+        if let Some(live) = self.review_reads_of(session_id, |reads| reads.diff_against(row).map(str::to_string)) {
+            return live != now;
+        }
+        let Some(storage) = self.storage.lock().await.clone() else { return false };
+        match storage.row_with_envelope(session_id, row).await {
+            Ok(notice) => notice.and_then(|(_, envelope)| envelope).is_some_and(|e| e.diff_against().is_some_and(|live| live != now)),
+            Err(error) => {
+                tracing::warn!(session_id, row, %error, "which live text an edit's notice shows could not be read");
+                false
+            }
+        }
     }
 
     /// When the participant read message `row`: the end of the turn that

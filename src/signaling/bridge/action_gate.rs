@@ -3337,6 +3337,8 @@ impl SignalingBridge {
         if by_name {
             envelope = Some(crate::storage::Envelope::for_reader(envelope, &gate_id, reviewer_id));
         }
+        let diff_against = live_edit.as_ref().and_then(|edit| edit.shown_against());
+        envelope = crate::storage::Envelope::for_diff(envelope, diff_against);
         // The notice is rendered BEFORE the row exists and refused when it
         // would not reach the reviewer whole (test `0929fd7e`, EYES): delivery
         // clamps a row at `WIRE_BODY_CLAMP_BYTES` and settlement only knows
@@ -3387,7 +3389,7 @@ impl SignalingBridge {
                 .await;
             anyhow::bail!("outward publish could not be queued: the body row was not posted");
         };
-        self.note_diff_shown(session_id, row.message_id(), live_edit.as_ref().and_then(|edit| edit.shown_against()));
+        self.note_diff_shown(session_id, row.message_id(), diff_against);
         storage.set_tray_body_row(&gate_id, row.message_id()).await?;
         self.summon_participant(session_id, reviewer_id).await;
         Ok((gate_id, false))
@@ -3466,6 +3468,8 @@ impl SignalingBridge {
         if by_name {
             envelope = Some(crate::storage::Envelope::for_reader(envelope, gate_id, reviewer_id));
         }
+        let diff_against = live_edit.as_ref().and_then(|edit| edit.shown_against());
+        envelope = crate::storage::Envelope::for_diff(envelope, diff_against);
         // A revision the wire would cut is not re-posted (test `0929fd7e`): the
         // queued row keeps its reviewed body and hash, so the changed files are
         // refused at run time as before, and the channel says what to do.
@@ -3517,7 +3521,7 @@ impl SignalingBridge {
         else {
             return Ok(());
         };
-        self.note_diff_shown(session_id, posted.message_id(), live_edit.as_ref().and_then(|edit| edit.shown_against()));
+        self.note_diff_shown(session_id, posted.message_id(), diff_against);
         // Another text: how often the old one was shown says nothing about it.
         // Before the gate points at it, so that no settlement finds the old count.
         self.review_reads_of(session_id, |reads| reads.new_text(gate_id, posted.message_id()));
@@ -11116,6 +11120,31 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         };
         assert!(body.contains("NOT RUN: the live body this edit replaces changed"), "{body}");
         assert!(!edit.repo.path().join("published").exists(), "the edit did not run");
+    }
+
+    /// Also when bot-hq was started again in between, and when the notice the
+    /// gate points at is one that was shown again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approval_knows_the_live_text_of_the_last_diff_after_a_relaunch() {
+        for shown_again in [false, true] {
+            let edit = QueuedEdit::against("Text A.").await;
+            std::fs::write(&edit.draft, "A revised body.").unwrap();
+            edit.live("Text B.");
+            assert_eq!(edit.issued_and_queued().await, edit.gate);
+            if shown_again {
+                let first = body_row_of(&edit.storage, &edit.gate).await;
+                edit.turn(1, super::super::TurnEnd::Passed).await;
+                assert_ne!(body_row_of(&edit.storage, &edit.gate).await, first);
+            }
+            edit.read(2).await;
+            // What a relaunch leaves of the record.
+            edit.bridge.review_reads_of("s1", |reads| *reads = Default::default());
+            edit.live("Text A.");
+            let out = approve_oob(&edit.bridge, &edit.gate).await;
+            assert!(out.contains("NOT RUN: the live body this edit replaces changed"), "{shown_again}: {out}");
+            assert!(!edit.repo.path().join("published").exists(), "{shown_again}: the edit did not run");
+        }
     }
 
     /// That refusal is the approval's. An automatic edit that was read runs as
