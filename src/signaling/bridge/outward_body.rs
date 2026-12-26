@@ -597,7 +597,24 @@ pub(crate) enum ShellKind {
 /// `ssh host '…'` strings; and a shell's stdin script — its own heredoc or
 /// herestring, or a literal `cat <<EOF` / `echo` / `printf` piped into it.
 fn simple_commands(command: &str, depth: usize) -> Vec<Cmd> {
-    chained_commands(command, depth, &mut 0, &[])
+    chained_commands(command, depth, &mut Walk::default(), &[])
+}
+
+/// What one walk over a line and the scripts in it counts and collects.
+#[derive(Default)]
+struct Walk {
+    /// The number the last `&&` chain got.
+    last_chain: usize,
+    /// Every file a redirection may write: one in front of its command, behind
+    /// a group (`{ …; } >f`) or alone empties it as well.
+    written: Vec<String>,
+}
+
+impl Walk {
+    fn next_chain(&mut self) -> usize {
+        self.last_chain += 1;
+        self.last_chain
+    }
 }
 
 /// What a shell without `&>` (dash, a plain POSIX `sh`) runs behind it: to that
@@ -620,16 +637,17 @@ fn read_without_both_outputs(seg: &Segment) -> Vec<Segment> {
         .collect()
 }
 
-/// [`simple_commands`] in the shells `around`, numbering the `&&` chains from
-/// `last` on.
-fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Around]) -> Vec<Cmd> {
-    fn next(last: &mut usize) -> usize {
-        *last += 1;
-        *last
-    }
+/// [`simple_commands`] in the shells `around`, as a part of `walk`.
+fn chained_commands(command: &str, depth: usize, walk: &mut Walk, around: &[Around]) -> Vec<Cmd> {
     let segs = segments(command);
+    for words in segs.iter().map(|seg| &seg.words) {
+        // `>&2` names no file.
+        let writes = |w: &Word| w.op && w.operator_width() > 1 && (w.text.starts_with('>') || w.is_both_outputs());
+        let targets = (0..words.len()).filter(|&at| writes(&words[at])).filter_map(|at| words.get(at + 1));
+        walk.written.extend(targets.map(|target| target.text.clone()));
+    }
     let mut out = Vec::new();
-    let mut chain = next(last);
+    let mut chain = walk.next_chain();
     let readings = segs.iter().enumerate().flat_map(|(idx, seg)| {
         std::iter::once((idx, std::borrow::Cow::Borrowed(seg)))
             .chain(read_without_both_outputs(seg).into_iter().map(move |rest| (idx, std::borrow::Cow::Owned(rest))))
@@ -640,12 +658,12 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
         // Behind `||` a command may be skipped, and what follows its `&&` runs
         // all the same: it has a number of its own.
         if seg.behind_or {
-            chain = next(last);
+            chain = walk.next_chain();
         }
         // A part of a pipe can run in a shell of its own.
         let own_chain = chain;
         if seg.behind_or || seg.end != SegmentEnd::And || seg.piped_from_prev || words.iter().any(Word::is_both_outputs) {
-            chain = next(last);
+            chain = walk.next_chain();
         }
         if words.is_empty() {
             continue;
@@ -654,7 +672,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
         if depth < MAX_NESTING {
             for w in words.iter().filter(|w| w.dynamic) {
                 for inner in substitution_bodies(&w.text) {
-                    out.extend(chained_commands(&inner, depth + 1, last, around));
+                    out.extend(chained_commands(&inner, depth + 1, walk, around));
                 }
             }
         }
@@ -681,14 +699,14 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
         // `parallel 'cmd {}' ::: a b` runs its quoted command in a shell; the
         // shell's own words do not say that they come from `parallel`.
         if let Some(k) = parallel_at(words, primary).filter(|_| depth < MAX_NESTING) {
-            let shell = Around { words: own_texts(&words[..=k]), floor: *last, chain: own_chain, kind: ShellKind::Child };
+            let shell = Around { words: own_texts(&words[..=k]), floor: walk.last_chain, chain: own_chain, kind: ShellKind::Child };
             let around = [around, &[shell]].concat();
             let own = own_words(&words[k + 1..]);
             let commands = own.iter().take_while(|w| !w.text.starts_with(":::"));
             // Which of them is the command, and which an option's value
             // (`--colsep ' '`), is not told apart.
             for script in commands.filter(|w| w.text.contains(char::is_whitespace)) {
-                out.extend(chained_commands(&script.text, depth + 1, last, &around));
+                out.extend(chained_commands(&script.text, depth + 1, walk, &around));
             }
         }
         for (n, &k) in starts.iter().enumerate() {
@@ -703,7 +721,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
                 match tool.as_str() {
                     t if SHELLS.contains(&t) => {
                         match shell_script(&args, seg, idx, &segs) {
-                            ShellScript::Text(script) => out.extend(chained_commands(&script, depth + 1, last, &within(*last, ShellKind::Child))),
+                            ShellScript::Text(script) => out.extend(chained_commands(&script, depth + 1, walk, &within(walk.last_chain, ShellKind::Child))),
                             ShellScript::Opaque => opaque = true,
                             ShellScript::None => {}
                         }
@@ -713,7 +731,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
                             opaque = true;
                         } else {
                             let s = own_words(&args).iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                            out.extend(chained_commands(&s, depth + 1, last, &within(*last, ShellKind::Same)));
+                            out.extend(chained_commands(&s, depth + 1, walk, &within(walk.last_chain, ShellKind::Same)));
                         }
                     }
                     "ssh" => {
@@ -724,7 +742,7 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
                             opaque = true;
                         } else if !rest.is_empty() {
                             let s = rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-                            out.extend(chained_commands(&s, depth + 1, last, &within(*last, ShellKind::Remote)));
+                            out.extend(chained_commands(&s, depth + 1, walk, &within(walk.last_chain, ShellKind::Remote)));
                         }
                     }
                     _ => {}
@@ -1462,7 +1480,8 @@ const READ_ONLY_TOOLS: &[&str] = &[
 /// The content every outward simple command in `command` publishes, or the
 /// reason it cannot be known before the run (the caller refuses the park).
 pub(crate) fn extract(command: &str) -> Result<OutwardBodies, String> {
-    let commands = simple_commands(command, 0);
+    let mut walk = Walk::default();
+    let commands = chained_commands(command, 0, &mut walk, &[]);
     let mut out = OutwardBodies::default();
     // Paths a NON-outward simple command may write: every redirection target,
     // and every argument of a tool not known to be read-only. Shell wrappers
@@ -1470,17 +1489,8 @@ pub(crate) fn extract(command: &str) -> Result<OutwardBodies, String> {
     // on their own.
     // With the program an argument was given to: only of a redirection does
     // bot-hq know that it writes (#175).
-    let mut written: Vec<(String, Option<&str>)> = Vec::new();
+    let mut written: Vec<(String, Option<&str>)> = walk.written.into_iter().map(|file| (file, None)).collect();
     for Cmd { tool, args, .. } in &commands {
-        let mut i = 0;
-        while i < args.len() {
-            if args[i].op && (args[i].text.starts_with('>') || args[i].is_both_outputs()) {
-                if let Some(target) = args.get(i + 1) {
-                    written.push((target.text.clone(), None));
-                }
-            }
-            i += 1;
-        }
         if matches!(tool.as_str(), "gh" | "curl") {
             extract_one(tool, args, &mut out)?;
             continue;
@@ -1519,9 +1529,11 @@ pub(crate) fn extract(command: &str) -> Result<OutwardBodies, String> {
 }
 
 fn extract_one(tool: &str, args: &[Word], out: &mut OutwardBodies) -> Result<(), String> {
+    // A redirection may stand between an option and its value.
+    let args = own_words(args);
     // `gh <group> <sub>`: the first two positionals.
     let (group, sub) = if tool == "gh" {
-        let mut pos = args.iter().filter(|w| !w.op && !w.text.starts_with('-'));
+        let mut pos = args.iter().filter(|w| !w.text.starts_with('-'));
         (
             pos.next().map(|w| w.text.as_str()).unwrap_or(""),
             pos.next().map(|w| w.text.as_str()).unwrap_or(""),
@@ -1538,10 +1550,6 @@ fn extract_one(tool: &str, args: &[Word], out: &mut OutwardBodies) -> Result<(),
     let mut only_positionals = false;
     while i < args.len() {
         let w = &args[i];
-        if w.op {
-            i += w.operator_width(); // a redirection and its target
-            continue;
-        }
         let text = w.text.as_str();
         if only_positionals || !text.starts_with('-') || text == "-" {
             // For `gh gist create`, every positional after the subcommand is a
@@ -1610,8 +1618,8 @@ fn extract_one(tool: &str, args: &[Word], out: &mut OutwardBodies) -> Result<(),
         let (value, dynamic, consumed) = match attached {
             Some(v) => (v, w.dynamic, 1),
             None => match args.get(i + 1) {
-                Some(next) if !next.op => (next.text.clone(), next.dynamic, 2),
-                _ => (String::new(), false, 1),
+                Some(next) => (next.text.clone(), next.dynamic, 2),
+                None => (String::new(), false, 1),
             },
         };
         i += consumed;
@@ -2649,14 +2657,13 @@ pub(crate) fn gh_publish(command: &str) -> Result<GhPublish, String> {
     // Only the words BEFORE `gh` set its environment (`GH_TOKEN=… gh`, `env
     // GH_HOST=… gh`): a body that mentions `GH_TOKEN=` is not one.
     let sets_gh_env = segments(command).iter().any(|s| {
-        s.words
+        own_words(&s.words)
             .iter()
-            .take_while(|w| w.op || basename(&w.text) != "gh")
+            .take_while(|w| basename(&w.text) != "gh")
             .any(|w| {
-                !w.op
-                    && w.text.split_once('=').is_some_and(|(name, _)| {
-                        name.starts_with("GH_") || name.starts_with("GITHUB_")
-                    })
+                w.text.split_once('=').is_some_and(|(name, _)| {
+                    name.starts_with("GH_") || name.starts_with("GITHUB_")
+                })
             })
     });
     if sets_gh_env {
@@ -2666,8 +2673,8 @@ pub(crate) fn gh_publish(command: &str) -> Result<GhPublish, String> {
                 .to_string(),
         );
     }
-    let args = &cmd.args;
-    let mut positional = args.iter().filter(|w| !w.op && !w.text.starts_with('-'));
+    let args = own_words(&cmd.args);
+    let mut positional = args.iter().filter(|w| !w.text.starts_with('-'));
     let (group, sub) = (
         positional.next().map(|w| w.text.as_str()).unwrap_or(""),
         positional.next().map(|w| w.text.as_str()).unwrap_or(""),
@@ -2691,10 +2698,6 @@ pub(crate) fn gh_publish(command: &str) -> Result<GhPublish, String> {
     let mut i = 0;
     while i < args.len() {
         let w = &args[i];
-        if w.op {
-            i += w.operator_width();
-            continue;
-        }
         let text = w.text.as_str();
         if only_operands || !text.starts_with('-') || text == "-" {
             operands.push(w.text.clone());
@@ -2732,8 +2735,8 @@ pub(crate) fn gh_publish(command: &str) -> Result<GhPublish, String> {
         let (value, consumed) = match attached {
             Some(v) => (v, 1),
             None => match args.get(i + 1) {
-                Some(next) if !next.op => (next.text.clone(), 2),
-                _ => (String::new(), 1),
+                Some(next) => (next.text.clone(), 2),
+                None => (String::new(), 1),
             },
         };
         i += consumed;
@@ -2768,7 +2771,8 @@ pub(crate) fn gh_publish(command: &str) -> Result<GhPublish, String> {
 pub(crate) fn replaces_a_body(command: &str) -> bool {
     const BODY: [&str; 4] = ["--body", "--body-file", "-b", "-F"];
     simple_commands(command, 0).iter().filter(|cmd| cmd.tool == "gh").any(|cmd| {
-        let words: Vec<&str> = cmd.args.iter().filter(|w| !w.op).map(|w| w.text.as_str()).collect();
+        let words = own_texts(&cmd.args);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let named: Vec<&str> = words.iter().copied().filter(|w| !w.starts_with('-')).collect();
         named.windows(2).any(|w| matches!(w, ["issue" | "pr", "edit"]))
             && words.iter().any(|w| {
@@ -2940,6 +2944,45 @@ mod tests {
         assert_eq!(lines("sudo >log rm -r x"), [vec!["sudo", "log", "rm", "-r", "x"], vec!["sudo", "rm", "-r", "x"]]);
         assert_eq!(lines("<prod.list cat"), [vec!["prod.list", "cat"], vec!["cat"]]);
         assert!(!gate_surface("<prod.list cat").relaxable);
+    }
+
+    /// Wherever a redirection stands, the reviewer is shown what a call
+    /// publishes, and a body file that the line itself writes is refused.
+    #[test]
+    fn a_redirection_hides_nothing_that_is_published() {
+        let files = |command: &str| extract(command).unwrap().files;
+        for op in [">", "2>>", "&>"] {
+            // To a shell without `&>` the words behind it are a command of their
+            // own, which is given the file: refused.
+            let gist = extract(&format!("gh {op}issue gist create notes.txt"));
+            assert!(if op == "&>" { gist.is_err() } else { gist.is_ok_and(|b| b.files == ["notes.txt"]) }, "{op}");
+            assert_eq!(files(&format!("gh issue comment 5 --body-file {op}log notes.md")), ["notes.md"], "{op}");
+            assert_eq!(files(&format!("curl -d {op}log @notes.txt https://example.com")), ["notes.txt"], "{op}");
+            assert!(replaces_a_body(&format!("gh issue {op}log edit 5 --body-file notes.md")), "{op}");
+        }
+        assert_eq!(gh_publish("gh issue comment 5 -b >log text").unwrap().body, PublishedBody::Inline("text".into()));
+        assert!(gh_publish(">gh GH_HOST=x gh issue comment 5 -b text").unwrap_err().contains("own gh environment"));
+        for command in [
+            ">notes.md gh issue comment 5 --body-file notes.md",
+            "2>notes.md cat x && gh issue comment 5 --body-file notes.md",
+            "echo x >&notes.md && gh issue comment 5 --body-file notes.md",
+            "{ echo x; } >notes.md && gh issue comment 5 --body-file notes.md",
+            "(echo x) >>notes.md; gh issue comment 5 --body-file notes.md",
+            ">notes.md; gh issue comment 5 --body-file notes.md",
+            "sh -c '>notes.md' && gh issue comment 5 --body-file notes.md",
+            "echo $(>notes.md) && gh issue comment 5 --body-file notes.md",
+        ] {
+            assert!(extract(command).is_err_and(|why| why.contains("is written by this same command")), "{command}");
+        }
+        for command in [
+            ">log gh issue comment 5 --body-file notes.md",
+            "{ echo x; } >log && gh issue comment 5 --body-file notes.md",
+            "<notes.md wc -l && gh issue comment 5 --body-file notes.md",
+            "echo x >&2 notes.md; gh issue comment 5 --body-file notes.md",
+            "cat 2>&1 notes.md && gh issue comment 5 --body-file notes.md",
+        ] {
+            assert_eq!(files(command), ["notes.md"], "{command}");
+        }
     }
 
     /// Feedback #260: every edit that carries a body, whatever stands around
