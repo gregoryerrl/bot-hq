@@ -8,6 +8,7 @@
 import type { ControlEventView } from "../lib/bindings";
 import { heldBy } from "../lib/heldBy";
 import { stoppedWord } from "../lib/standing";
+import { formatTimestamp } from "../lib/time";
 import { HEALTH_WORDS } from "./agentState";
 
 /** What a journal kind says happened. One not listed here is shown as the
@@ -147,9 +148,16 @@ export function rowWords(
       return said(HEALTH_WORDS[detail as keyof typeof HEALTH_WORDS] ?? `${kindWords(e.kind)}: ${detail}`, null, detail === "stalled");
     case "halt_declared":
       return said(stoppedWord(e.at_rest), detail || null);
-    // Its text is the time the row already shows, and how it was measured.
-    case "paused_usage":
-      return said(kindWords(e.kind));
+    // `<time> (<source>)`: when the usage was seen, and by what.
+    case "paused_usage": {
+      const [, at, source] = /^(\S+) \(([^)]*)\)$/.exec(detail) ?? [];
+      if (!at) return said(kindWords(e.kind), detail || null);
+      const time = formatTimestamp(at);
+      return said(
+        kindWords(e.kind),
+        source === "arrival" ? `Its report arrived at ${time}; the call itself may be older than the Pause.` : `Seen at ${time} (${source}).`,
+      );
+    }
     case "phase_vote":
       return said(`voted to move to ${detail || "another phase"}`, null, true);
     case "user_action": {

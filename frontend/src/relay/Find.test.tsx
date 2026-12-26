@@ -331,6 +331,12 @@ describe("the list and the reader", () => {
     expect(await screen.findByText("Match 1 of 2")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Show the whole document" }));
     expect(await screen.findByText("Match 2 of 3")).toBeInTheDocument();
+    // The second of the part is the third of the whole.
+    fireEvent.click(screen.getByRole("button", { name: "Show only the part that matched" }));
+    expect(await screen.findByText("Match 1 of 2")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Next match" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show the whole document" }));
+    expect(await screen.findByText("Match 3 of 3")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Open source →" }));
     await waitFor(() => expect(where()).toBe("/relay/sessions/s-d?doc=plan"));
     expect(JSON.parse(screen.getByTestId("carried").textContent!)).toEqual({ docPlace: { heading: "Two", part: 1, parts: 2 } });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ControlEventView } from "../lib/bindings";
+import { formatTimestamp } from "../lib/time";
 import { detailWords, holderWords, journalParts, kindCounts, rowWords } from "./journalWords";
 
 let nextId = 100;
@@ -66,7 +67,16 @@ describe("rowWords", () => {
     expect(words("health", { detail: "dead:restart" })).toMatchObject({ what: "stopped for the restart", routine: true });
     expect(words("journal_restart", { detail: "journal restarted by a planned restart; events before …" }).what).toBe("bot-hq restarted, as planned");
     expect(words("journal_restart", { detail: "journal restarted; events before …" }).what).toBe("bot-hq started");
-    expect(words("paused_usage", { detail: "2026-12-21T11:00:00Z (arrival)" })).toEqual({ what: "usage while paused", text: null, routine: false });
+    // When it was seen, and by what: the call may have begun before the Pause.
+    expect(words("paused_usage", { detail: "2026-12-21T11:00:00Z (arrival)" })).toEqual({
+      what: "usage while paused",
+      text: `Its report arrived at ${formatTimestamp("2026-12-21T11:00:00Z")}; the call itself may be older than the Pause.`,
+      routine: false,
+    });
+    expect(words("paused_usage", { detail: "2026-12-21T11:00:00Z (other_source)" }).text).toBe(
+      `Seen at ${formatTimestamp("2026-12-21T11:00:00Z")} (other_source).`,
+    );
+    expect(words("paused_usage", { detail: "another form" }).text).toBe("another form");
   });
 
   it("shows a message for whoever wrote it, never its kind or number", () => {

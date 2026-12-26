@@ -104,19 +104,27 @@ export function FindReader({
 
   const { place } = source;
   const text = read.data?.sections[0]?.body;
-  // The part he was reading, to find his place in the whole of it.
-  const part = useRef("");
+  // The part he was reading, to find his match in the whole of it.
+  const part = useRef<FindText | null>(null);
   useLayoutEffect(() => {
     if (!box.current || !read.data) return;
+    const markAt = (n: number) => Number(matches.current[n]?.[0]?.dataset["mark"]);
+    let first = 0;
+    const was = all ? part.current : null;
+    // Read before the matches of the whole take their place.
+    const inPart = was?.marks[markAt(now.current)]?.from ?? 0;
     matches.current = matchesIn(box.current);
     setCount(matches.current.length);
-    let first = 0;
-    if (all && text) {
-      const from = text.text.indexOf(part.current);
-      const mark = text.marks.findIndex((m) => m.from >= from);
-      first = Math.max(0, matches.current.findIndex((els) => Number(els[0]?.dataset["mark"]) >= mark));
+    if (was && text) {
+      const from = text.text.indexOf(was.text);
+      const mark = text.marks.findIndex((m) => m.from >= from + (from < 0 ? 0 : inPart));
+      first = Math.max(0, matches.current.findIndex((_, n) => markAt(n) >= mark));
+      part.current = null;
+    } else if (all) {
+      // The whole of it, read again: he stays where he is.
+      first = now.current;
     } else {
-      part.current = text?.text ?? "";
+      part.current = text ?? null;
     }
     show(first);
   }, [read.data, all, text, show]);

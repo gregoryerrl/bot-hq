@@ -153,6 +153,11 @@ describe("the ledger", () => {
     expect(run({ exit_code: 124 })).toMatchObject({ ended: "It ran out of time (exit 124)", failed: true });
     expect(run({ review_state: "skipped" }).read).toMatch(/^Review skipped/);
     expect(run({ review_state: "not_applicable" }).read).toBe("No reviewer step (push gate)");
+    // A settled card waits for nobody.
+    for (const status of ["withdrawn", "superseded", "answered"])
+      expect(run({ status, picked_option: null, review_state: "queued_for_review" }).read).toBe(
+        "No reviewer's read was recorded before it was settled",
+      );
     // Neither is on record: that is not said to be "unread" or "not run".
     expect(run({ review_state: "unrecorded", exit_code: null })).toEqual({ read: null, ended: null, failed: false });
     // An allowed run's exit stands in its own words already.

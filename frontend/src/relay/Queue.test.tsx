@@ -672,6 +672,7 @@ describe("the queue's reads", () => {
       card({ choice_id: "a", prompt: "Now?", options, status: "answered", picked_option: options[0], decided_by: "the user", answered_at: "2026-12-21T12:00:00Z" }),
       card({ choice_id: "b", prompt: "Own words?", options, status: "answered", picked_option: "Ask me on Monday", decided_by: "the user", answered_at: "2026-12-21T11:00:00Z" }),
       gate({ choice_id: "g", status: "answered", picked_option: "Approve", decided_by: "the user", answered_at: "2026-12-21T10:00:00Z" }),
+      card({ choice_id: "r", kind: "request", prompt: "May I?", options: ["Approve", "Reject"], status: "answered", picked_option: "Approve", decided_by: "the user", answered_at: "2026-12-21T09:00:00Z" }),
     ];
     renderQueue();
     fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
@@ -685,7 +686,9 @@ describe("the queue's reads", () => {
     expect(within(rows[0]).getByText("Not picked")).toBeInTheDocument();
     expect(offered(rows[1])).toEqual(["Merge feature-x", "Wait", "Drop it"]);
     expect(within(rows[1]).getByText("What it offered")).toBeInTheDocument();
+    // A gate's two say nothing its answer does not; a plain request's do.
     expect(offered(rows[2])).toEqual([]);
+    expect(offered(rows[3])).toEqual(["Reject"]);
   });
 
   it("tells the reviewer's read once on an opened receipt, in the window's clock", async () => {
