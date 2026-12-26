@@ -263,7 +263,7 @@ impl SignalingBridge {
     /// ring holds neither, and an id it cannot resolve is a state it should not
     /// have to reason about. An unresolvable slug sends `None`, which the ring
     /// treats as "halt outright" — the old behaviour, and the safe direction.
-    pub(super) async fn set_session_awaiting(&self, session_id: &str, asker: &str, halt_ring: bool) {
+    pub(crate) async fn set_session_awaiting(&self, session_id: &str, asker: &str, halt_ring: bool) {
         {
             let flags = self.session_awaiting.lock().await;
             // Counted for a session with no flag too: a runtime registering

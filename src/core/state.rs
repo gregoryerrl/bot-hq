@@ -358,6 +358,49 @@ fn short_duration(ms: i64) -> String {
     }
 }
 
+/// A controller's own broadcast, a resume.
+#[derive(Clone, Copy)]
+struct Controlled<'a> {
+    claim: &'a crate::signaling::ControlClaim,
+    /// `None` releases whatever halt stands.
+    checked: Option<Checked<'a>>,
+}
+
+/// A resume bound to the halt its caller read.
+#[derive(Clone, Copy)]
+struct Checked<'a> {
+    /// The one it may release; `None`: none stood.
+    halt: Option<&'a crate::storage::HaltSnapshot>,
+    did: &'a std::sync::Mutex<Resumed>,
+}
+
+impl Checked<'_> {
+    fn did(&self, note: impl FnOnce(&mut Resumed)) {
+        note(&mut self.did.lock().unwrap());
+    }
+}
+
+/// What a checked resume did, also one that failed later.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Resumed {
+    /// It started the runtime itself: another caller's start is not one.
+    pub started: bool,
+    pub pause_lifted: bool,
+    pub halt_released: bool,
+    /// The ring was told, so a turn may be dealt. Not when a halt that came
+    /// meanwhile stands.
+    pub ring_released: bool,
+}
+
+/// What a resume says that found another halt than the one its caller read.
+const HALT_CHANGED: &str = "the session's halt changed after it was read; read session and decide again";
+
+/// Whether a temporary halt's wake instant has passed.
+fn halt_wake_due(halt: &crate::storage::HaltSnapshot) -> bool {
+    let at = halt.wake_at.as_deref().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+    at.is_some_and(|at| at <= chrono::Utc::now())
+}
+
 pub struct AppState {
     pub paths: Paths,
     pub storage: Storage,
@@ -1195,10 +1238,25 @@ impl AppState {
     /// Auto-heals a SIGKILLed (stale) session via broadcast's respawn loop.
     /// No-op when the session isn't live or isn't paused (stale click).
     pub(crate) async fn resume_session_controlled(&self, session_id: &str, claim: &crate::signaling::ControlClaim) -> Result<()> {
+        self.resume_controlled(session_id, Controlled { claim, checked: None }).await
+    }
+
+    /// [`Self::resume_session_controlled`] for a caller that looked at what
+    /// stands: it releases `halt` and no other. When another stands by now, or
+    /// one where none did, it is refused and that one stays. One that is placed
+    /// while this runs stays too: the session was told of the resume by then,
+    /// and `did` says that the ring was not released.
+    pub(crate) async fn resume_session_checked(&self, session_id: &str, claim: &crate::signaling::ControlClaim,
+        halt: Option<&crate::storage::HaltSnapshot>, did: &std::sync::Mutex<Resumed>) -> Result<()> {
+        self.resume_controlled(session_id, Controlled { claim, checked: Some(Checked { halt, did }) }).await
+    }
+
+    async fn resume_controlled(&self, session_id: &str, controlled: Controlled<'_>) -> Result<()> {
+        let claim = controlled.claim;
         let _admission = self.bridge.restart_barrier.admit()?;
         self.bridge.authorize_control_effect(claim).await?;
         let text = format!("Session resumed by delegated controller {} of {}. Continue the recorded task and queued directions.", claim.actor.slug, claim.actor.session_id);
-        self.broadcast_as_inner(session_id, &text, UserSend::Staged, Authored::ByController, Some(claim)).await?;
+        self.broadcast_as_inner(session_id, &text, UserSend::Staged, Authored::ByController, Some(controlled)).await?;
         #[cfg(unix)]
         self.bridge.release_restart_pause(session_id).await?;
         Ok(())
@@ -2328,6 +2386,18 @@ impl AppState {
         }
     }
 
+    /// Clear exactly the halt a caller read; `false` when it stands no more.
+    async fn clear_checked_halt(&self, session_id: &str, halt: &crate::storage::HaltSnapshot) -> Result<bool> {
+        let cleared = match &halt.halt_id {
+            Some(id) => self.storage.clear_session_halt_if_owned(session_id, id, &halt.by).await?,
+            None => self.storage.clear_session_halt_if_legacy(session_id, &halt.by, &halt.reason, &halt.at).await?,
+        };
+        if cleared {
+            self.bridge.notify_halts_cleared(session_id.to_string());
+        }
+        Ok(cleared)
+    }
+
     /// The participants a user message summons, in the order they were named
     /// (rc3 **D17**).
     ///
@@ -2414,7 +2484,7 @@ impl AppState {
     }
 
     async fn broadcast_as_inner(&self, session_id: &str, text: &str, send: UserSend, authored: Authored,
-        claim: Option<&crate::signaling::ControlClaim>) -> Result<()> {
+        controlled: Option<Controlled<'_>>) -> Result<()> {
         let _admission = self.bridge.restart_barrier.admit()?;
         // The paste gate, FIRST — before any respawn work is spent on a
         // message that will be refused. s-f6a441ff: a 2,977,078-byte paste of
@@ -2433,7 +2503,7 @@ impl AppState {
         // refuses the message and the Pause stands; a release that ends
         // without lowering the latch puts the row back.
         let mut release = self.pause_records.begin_release(&self.storage, session_id).await?;
-        let result = self.broadcast_as_released(session_id, text, send, authored, claim, &mut release).await;
+        let result = self.broadcast_as_released(session_id, text, send, authored, controlled, &mut release).await;
         let given_up = !release.lowered() && release.deleted_a_row();
         if release.finish().await {
             self.say_pause_not_stored(session_id).await;
@@ -2510,11 +2580,15 @@ impl AppState {
                 return None;
             }
         };
-        let wake_at = halt.wake_at.as_deref()?;
-        let due = chrono::DateTime::parse_from_rfc3339(wake_at).ok()?.with_timezone(&chrono::Utc) <= chrono::Utc::now();
-        if !due {
+        if !halt_wake_due(&halt) {
             return None;
         }
+        self.fire_halt_wake(session_id, &halt).await
+    }
+
+    /// The due wake of `halt` and of no other: its id is matched again.
+    async fn fire_halt_wake(&self, session_id: &str, halt: &crate::storage::HaltSnapshot) -> Option<(u64, Vec<i64>)> {
+        let wake_at = halt.wake_at.as_deref()?;
         match self.bridge.release_temporary_halt(session_id, &halt.by, wake_at, halt.halt_id.as_deref()).await {
             Ok(fired) => Some(fired),
             Err(outcome) => {
@@ -2539,7 +2613,9 @@ impl AppState {
     }
 
     async fn broadcast_as_released(&self, session_id: &str, text: &str, send: UserSend, authored: Authored,
-        claim: Option<&crate::signaling::ControlClaim>, release: &mut crate::core::pause_record::PauseRelease) -> Result<()> {
+        controlled: Option<Controlled<'_>>, release: &mut crate::core::pause_record::PauseRelease) -> Result<()> {
+        let claim = controlled.map(|c| c.claim);
+        let checked = controlled.and_then(|c| c.checked);
         // Auto-heal: if the session went stale (e.g. an agent's stdin pump died,
         // closing the public input channel — a now-deaf agent that would silently
         // drop this message), evict + respawn it before delivering so the user's
@@ -2595,6 +2671,9 @@ impl AppState {
                     // Started paused when this release lifts a stored Pause:
                     // nothing deals before the latch is lowered below.
                     started = self.ensure_session_started_inner(session_id, claim, true, release.deleted_a_row(), None).await?;
+                    if let Some(checked) = checked.filter(|_| started.is_some()) {
+                        checked.did(|did| did.started = true);
+                    }
                     #[cfg(test)]
                     {
                         let probe = self.release_start_probe.lock().unwrap().clone();
@@ -2613,6 +2692,23 @@ impl AppState {
             (Some(claim), Some(started)) => claim.with_started_target(started)?.check(&self.bridge)?,
             (Some(claim), None) => claim.check(&self.bridge)?,
             (None, _) => {}
+        }
+        // Before anything is lowered or posted: the halt its caller read is
+        // released, and any other refuses the resume. One whose wake fell due
+        // under a carried Pause is left to that wake (below).
+        let due = checked.and_then(|c| c.halt).filter(|halt| {
+            halt.halt_id.is_some() && halt_wake_due(halt) && release.deleted_row().is_some_and(|p| p.carried)
+        });
+        if let Some(checked) = checked {
+            let stands = match checked.halt {
+                Some(halt) if due.is_none() => {
+                    let cleared = self.clear_checked_halt(session_id, halt).await?;
+                    checked.did(|did| did.halt_released = cleared);
+                    !cleared
+                }
+                _ => self.storage.session_halt_snapshot(session_id).await?.as_ref() != checked.halt,
+            };
+            anyhow::ensure!(!stands, HALT_CHANGED);
         }
         // Clear the awaiting flag BEFORE posting the user's reply so the
         // activity state leaves `AwaitingUser`.
@@ -2645,6 +2741,9 @@ impl AppState {
         // Its stored row is already gone (`broadcast_as_inner`); from here on
         // a late write of the Pause just released is dropped (#199).
         release.lower(&self.pause_records);
+        if let Some(checked) = checked {
+            checked.did(|did| did.pause_lifted = true);
+        }
         let phase = handle.ipav.lock().await.current_phase;
         // Consume any queued post-cancel reconciliation directive for this
         // session (set by cancel_session_turn) — prepended wire-only so the
@@ -2699,12 +2798,26 @@ impl AppState {
         // …and a temporary halt whose wake fell due while the Pause was carried
         // fires now, once (#199: "an overdue wake fires once, on Resume"): its
         // own claim of the slot and its own row, its declarer summoned with
-        // this message's release — one ring command, so one deal each.
-        let halt_wake = match &carried {
-            Some(_) => self.fire_overdue_halt_wake(session_id).await,
-            None => None,
+        // this message's release — one ring command, so one deal each. A caller
+        // that named the halt it may release has that one's wake or none.
+        let halt_wake = match (&carried, checked, due) {
+            (Some(_), None, _) => self.fire_overdue_halt_wake(session_id).await,
+            (Some(_), Some(_), Some(halt)) => self.fire_halt_wake(session_id, halt).await,
+            _ => None,
         };
-        let id = broadcast_user_message(&self.storage, session_id, text, phase, reconcile, authored).await?;
+        if let Some(checked) = checked.filter(|_| halt_wake.is_some()) {
+            checked.did(|did| did.halt_released = true);
+        }
+        let id = match broadcast_user_message(&self.storage, session_id, text, phase, reconcile, authored).await {
+            Ok(id) => id,
+            Err(e) => {
+                // No release follows, so nothing else would end the handoff.
+                if let Some((token, _)) = halt_wake {
+                    self.bridge.end_halt_handoff(session_id, token);
+                }
+                return Err(e);
+            }
+        };
         // **Who did the user name?** (rc3 D17.) Resolved HERE, on the one path
         // that writes an `origin = "user"` row — which is what makes "only the
         // user may mention" structural rather than a rule agents are asked to
@@ -2727,7 +2840,32 @@ impl AppState {
         // to drain. Reversing these two hands out a turn over an empty backlog
         // and the message lands a turn late. Both halves of "the user responded"
         // ride this one call (rc3 D28).
-        self.user_responded(session_id, mentions, true, authored != Authored::ByController, None).await;
+        match checked {
+            None => self.user_responded(session_id, mentions, true, authored != Authored::ByController, None).await,
+            Some(checked) => {
+                // The checked halt again: its due wake may not have fired. What
+                // cannot be read or cleared stands.
+                let mut cleared = false;
+                if let Some(halt) = checked.halt {
+                    match self.clear_checked_halt(session_id, halt).await {
+                        Ok(now) => cleared |= now,
+                        Err(e) => tracing::warn!(session_id, ?e, "the halt a resume was to release could not be cleared"),
+                    }
+                }
+                let free = matches!(self.storage.session_halt_snapshot(session_id).await, Ok(None));
+                if free {
+                    self.bridge.notify_ring_user_message(session_id, mentions, authored != Authored::ByController, Vec::new()).await;
+                } else {
+                    // Declared while this resume was under way: it keeps the ring
+                    // at rest, and the row above tells the session of the resume only.
+                    self.bridge.set_session_awaiting(session_id, "", false).await;
+                }
+                checked.did(|did| {
+                    did.halt_released |= cleared;
+                    did.ring_released = free;
+                });
+            }
+        }
         if let Some((token, _)) = halt_wake {
             self.bridge.end_halt_handoff(session_id, token);
         }
