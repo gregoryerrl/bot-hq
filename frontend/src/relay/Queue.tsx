@@ -85,6 +85,7 @@ function Ledger({ sessions, titleOf }: { sessions: SessionInfo[]; titleOf: (id: 
           ))}
         </div>
       )}
+      <p className="rl-note">Only the cards of the open sessions; Find in record (the / key) looks through the closed ones too.</p>
       {reads.state === "failed" && (
         <p className="rl-alert" role="alert">
           No answer from {reads.what.join(", ")}; their cards are not listed.

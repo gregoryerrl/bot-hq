@@ -650,6 +650,8 @@ describe("the queue's reads", () => {
     ];
     renderQueue();
     fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
+    // "All" is not every card there ever was.
+    expect(await screen.findByText(/^Only the cards of the open sessions; Find in record/)).toBeInTheDocument();
     const shown = () => screen.getAllByRole("article").map((a) => a.getAttribute("aria-label"));
     await waitFor(() => expect(shown()).toEqual(["Its?", "Mine?", "Nobody's?"]));
     fireEvent.click(screen.getByRole("button", { name: "Answered by you · 1" }));
