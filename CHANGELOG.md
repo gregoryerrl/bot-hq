@@ -45,6 +45,14 @@ and in `docs/rebuild-archive/`.
 
 **A reviewer's git changes are refused in every spelling.** A role that may not edit files was refused `git push`, `git commit` and the like only where the command began with them; `git -C folder push` or `sh -c 'git commit …'` went through on Claude Code. They are refused now however they are written, as on Codex. Lists of tags (`git -C folder tag --contains …`) still pass.
 
+**A card that is yours alone also ends by your own press.** On a card marked "only you" the first press had to be yours, and a press that an agent makes through the window tools could still finish what you had begun: send or stage the answer you had picked, or press Confirm in the dialog that discards the card or cancels its run. That press must be yours too now, in both interfaces. When it is not, nothing is sent, a line says so, and your text and your picks stay. An answer that you had picked and not sent could also join a queued message when you picked another one later, or opened the page again; on a marked card it waits for your Stage or Send. Cards without the mark and plain messages are as before.
+
+**Relay: the tuned station stays in view when the stations change their order**, and no click of the mouse lands on a card that moved away under it because a line above grew or shrank. The mouse has to move first then, whatever made the change.
+
+**Relay: an answered card says once that no reviewer had read it.** Where a warning stood under bot-hq's own line about the review, that line stood there twice.
+
+**Relay: the ticker names a planner task on its own project's line.** When two projects changed at nearly the same time, the task of one could be named on the line of the other.
+
 **Relay: a Driver's Chat has room.** Between the stations and the message box about four lines of it stood in view. A station you are not tuned to takes one line now, or a few where its words are long: its name, whether a card is open there, its state and "Yours". All of the tuned one stays in view. At 1400 by 900 the Chat shows twice as much as before, and in a smaller window more than that. "Yours" is yellow only while something waits on you.
 
 **Relay: no halt hides a card.** In a station's Standing the Driver's halt stood first, and a long one pushed your cards out of view. While a card is open the cards stand first, and the halt stands whole under what waits on you. On a session's page an open card has its full height where the window has room for it, and the lines of the chat give way first; before, it scrolled by a few pixels.

@@ -3071,7 +3071,15 @@ replaces a marked one keeps the mark, with its own reason if it brings one.
 Nothing takes the mark off. The way out is the asker's: withdraw the card and ask again without it. A controller's answer is
 refused; in both interfaces a marked card is answered, discarded, or
 its scheduled run cancelled, by a real press alone (`useOnlyYou`, on
-`byHand.ts`), so a `webview_click` or `webview_press_key` does none of it. `prod_read`, `prod_read_configure`, a push gate, a close card and
+`byHand.ts`), so a `webview_click` or `webview_press_key` does none of it. That
+holds for the step that ends the action too: the Confirm of both dialogs
+(`CardConfirm`), and Send and Stage of the composer while an answer to a marked
+card is staged. The composer judges the button's click and the Enter key, never
+the form's `submit` event: WebKit calls that one trusted also after a script's
+`click()` or `requestSubmit()`, so a submit that comes by itself is refused
+there. A pick on a marked card joins a response that is already queued by the
+press that made the pick, or by Stage and Send; until then it is held
+(`stores/trayStaging.ts`), and no other pick or remount takes it along. `prod_read`, `prod_read_configure`, a push gate, a close card and
 the reviewer-down override take no mark, and the card that asks about a gate
 nobody read has none: it approves nothing. What this is not: a guard against a
 process that moves the machine's own pointer.
