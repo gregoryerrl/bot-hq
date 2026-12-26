@@ -57,8 +57,11 @@ const gate = (over: Partial<Card> = {}) =>
 
 let tray: Card[];
 let slot: { text: string; picks: unknown[] } | null;
+/** The backend takes no change of the slot. */
+let refused: boolean;
 let resolveReply: () => unknown;
 beforeEach(() => {
+  refused = false;
   hand = false;
   judged = false;
   tray = [];
@@ -71,7 +74,12 @@ beforeEach(() => {
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const { text, picks } = (args ?? {}) as { text: string; picks: unknown[] };
     if (command === "get_staged_response") return slot;
-    if (command === "stage_user_response") slot = { text, picks };
+    if (command === "stage_user_response") {
+      // The backend refuses a change of what is not there as it was read.
+      const { read } = args as { read?: { held: unknown } };
+      if (refused || (read && JSON.stringify(read.held) !== JSON.stringify(slot))) throw new Error("not staged");
+      slot = { text, picks };
+    }
     if (command === "unstage_user_response") slot = null;
     if (command === "resolve_choice") return resolveReply();
     if (command === "discard_choice") return true;
@@ -340,8 +348,8 @@ describe("the last step on a card for the user alone, in both interfaces", () =>
   });
 
   /** The composer of both session pages, over the store the tray stages in. */
-  function Composer({ rows, working }: { rows: Card[]; working: boolean }) {
-    const { inputProps } = useSessionComposer("s-1", rows as TrayRow[]);
+  function Composer({ rows, working, sessionId = "s-1" }: { rows: Card[]; working: boolean; sessionId?: string }) {
+    const { inputProps } = useSessionComposer(sessionId, rows as TrayRow[]);
     return <ChatInput {...inputProps} activity={working ? "busy" : "idle"} />;
   }
   const other = row({ id: 2, choice_id: "c-2", prompt: "And then?", user_only_reason: null });
@@ -441,6 +449,57 @@ describe("the last step on a card for the user alone, in both interfaces", () =>
       await waitFor(() => expect(picks("stage_user_response")).toEqual([["c-1"], ["c-1", "c-2"]]));
     });
 
+    /** What was staged is delivered, as the store hears of it. */
+    const delivered = () => act(() => useTrayStaging.getState().clear("s-1"));
+    const settled = () => act(() => new Promise((r) => setTimeout(r, 20)));
+
+    it("stays where the staged message did not take it", async () => {
+      queue();
+      compose({ working: true });
+      await screen.findByTestId("staged-caption");
+      refused = true;
+      stage("c-1", "Yes", true);
+      await waitFor(() => expect(picks("stage_user_response")).toEqual([["c-1"]]));
+      await settled();
+      delivered();
+      expect(useTrayStaging.getState().staged["s-1"]).toEqual({ "c-1": "Yes" });
+    });
+
+    it.each([
+      ["before it is read again", "get_staged_response"],
+      ["before it is written", "stage_user_response"],
+    ])("does not stage a message anew that was delivered %s", async (_, at) => {
+      queue();
+      compose({ working: true });
+      await screen.findByTestId("staged-caption");
+      const answer = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (command, args) => {
+        if (command === at) slot = null;
+        return answer(command, args);
+      });
+      stage("c-1", "Yes", true);
+      await settled();
+      expect(slot).toBeNull();
+      delivered();
+      expect(useTrayStaging.getState().staged["s-1"]).toEqual({ "c-1": "Yes" });
+    });
+
+    it("rides with a second pick made before the first is written, and leaves when it is undone", async () => {
+      queue();
+      compose({ working: true });
+      await screen.findByTestId("staged-caption");
+      stage("c-1", "Yes", true);
+      stage("c-2", "No", false);
+      await settled();
+      expect(slot).toMatchObject({ text: "later", picks: [{ choice_id: "c-1" }, { choice_id: "c-2" }] });
+      stage("c-1", "No", true);
+      act(() => useTrayStaging.getState().unstage("s-1", "c-1"));
+      await settled();
+      expect(slot).toMatchObject({ text: "later", picks: [{ choice_id: "c-2" }] });
+      delivered();
+      expect(useTrayStaging.getState().staged["s-1"] ?? {}).toEqual({});
+    });
+
     it("is not taken along by another pick, nor by the page opened again, and outlives the delivery", async () => {
       stage("c-1", "Yes", true);
       queue();
@@ -456,6 +515,27 @@ describe("the last step on a card for the user alone, in both interfaces", () =>
       await waitFor(() => expect(picks("stage_user_response")).toEqual([["c-2"], ["c-2"]]));
       act(() => useTrayStaging.getState().clear("s-1"));
       expect(useTrayStaging.getState().staged["s-1"]).toEqual({ "c-1": "Yes" });
+    });
+
+    it("does not join when the page comes to its session from another one", async () => {
+      stage("c-1", "Yes", true);
+      queue();
+      // Read before: what is staged is known as the page comes.
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      client.setQueryData(["get_staged_response", { sessionId: "s-1" }], slot);
+      const at = (sessionId: string) => (
+        <QueryClientProvider client={client}>
+          <Composer rows={[row(), other]} working sessionId={sessionId} />
+        </QueryClientProvider>
+      );
+      const { rerender } = render(at("s-2"));
+      await settled();
+      rerender(at("s-1"));
+      await settled();
+      stage("c-2", "No", false);
+      await settled();
+      expect(picks("stage_user_response")).toEqual([["c-2"]]);
+      expect(useTrayStaging.getState().held["s-1"]).toEqual(["c-1"]);
     });
 
     it("waits for the user's press again once what they staged was taken back", async () => {

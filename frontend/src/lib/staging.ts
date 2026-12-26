@@ -30,3 +30,17 @@ export function picksDiffer(
     (p, i) => staged[i]?.choice_id !== p.choice_id || staged[i]?.picked !== p.picked,
   );
 }
+
+const last = new Map<string, Promise<unknown>>();
+
+/** Runs `change` once the changes of this session's staged response that were
+ *  asked for before it have ended: each reads what is staged and writes the
+ *  whole of it, and two that both read first undo or refuse one another. */
+export function inTurn<T>(sessionId: string, change: () => Promise<T>): Promise<T> {
+  const mine = (last.get(sessionId) ?? Promise.resolve()).then(change);
+  last.set(
+    sessionId,
+    mine.catch(() => {}),
+  );
+  return mine;
+}

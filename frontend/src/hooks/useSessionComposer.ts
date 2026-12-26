@@ -7,7 +7,8 @@ import { useTauriEvent } from "./useTauriEvent";
 import { draftKeyFor } from "../components/ChatInput";
 import { isApproval, isTrayItem, type TrayRow } from "../components/HaltBanner";
 import { useTrayStaging, stagedFor } from "../stores/trayStaging";
-import { picksDiffer, stagedKey } from "../lib/staging";
+import type { StagedResponseView } from "../lib/bindings";
+import { inTurn, picksDiffer, stagedKey } from "../lib/staging";
 
 /** A staged answer as the backend records it (rc3 D34). */
 interface StagedPick {
@@ -170,21 +171,48 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
   // **Nobody pressed anything here**, so a pick on a card for the user alone
   // joins the staged response only by the press that made it just now. One they
   // left standing before waits for their own Send: another pick, or this page
-  // opened again, does not take it along.
-  const stagedBeforeRef = useRef<Record<string, string> | null>(null);
+  // opened again, does not take it along. It is held until the backend has it,
+  // and written only over what is still staged: a message delivered meanwhile
+  // is not staged anew, and the pick stays.
+  const stagedBeforeRef = useRef<Record<string, string>>({});
+  const joiningRef = useRef(new Set<string>());
+  // What stands when a session's page opens was not picked just now. The page
+  // can go from one session to another and stay.
+  useEffect(() => {
+    stagedBeforeRef.current = stagedMap;
+    joiningRef.current.clear();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
   useEffect(() => {
     const before = stagedBeforeRef.current;
     stagedBeforeRef.current = stagedMap;
     const justDelivered = deliveredAtRef.current !== deliveredTick;
     deliveredAtRef.current = deliveredTick;
+    const joining = joiningRef.current;
+    if (justDelivered || !stagedResp) joining.clear();
     if (justDelivered) return;
     if (!stagedResp) return;
     const held = useTrayStaging.getState().held[sessionId] ?? [];
-    const current = currentPicks().filter(
-      (p) => !held.includes(p.choice_id) || (before !== null && before[p.choice_id] !== p.picked),
-    );
+    const current = currentPicks().filter((p) => {
+      if (!held.includes(p.choice_id)) return true;
+      if (before[p.choice_id] !== p.picked) joining.add(p.choice_id);
+      return joining.has(p.choice_id);
+    });
+    const own = (p: StagedPick) => trayRows.some((r) => r.choice_id === p.choice_id && r.user_only_reason);
+    if (joining.size > 0 || current.some(own) || stagedResp.picks.some(own)) {
+      void inTurn(sessionId, async () => {
+        const now = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
+        if (!now) return;
+        if (picksDiffer(current, now.picks)) {
+          await invoke("stage_user_response", { sessionId, text: now.text, picks: current, read: { held: now } });
+        }
+        handOver(sessionId, current.map((p) => p.choice_id));
+      })
+        .catch(() => {})
+        .then(() => refetchStaged());
+      return;
+    }
     if (picksDiffer(current, stagedResp.picks)) {
-      handOver(sessionId, current.map((p) => p.choice_id));
       void invoke("stage_user_response", {
         sessionId,
         text: stagedResp.text,
@@ -230,6 +258,7 @@ export function useSessionComposer(sessionId: string, trayRows: TrayRow[]) {
     onUnstage: async () => {
       await invoke("unstage_user_response", { sessionId });
       handOver(sessionId, onlyYouIds, false);
+      joiningRef.current.clear();
       await refetchStaged();
     },
     onSend: async (text: string) => {
