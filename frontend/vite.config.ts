@@ -2,18 +2,29 @@
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { rmSync } from "fs";
+import { tmpdir } from "os";
 import path from "path";
+
+/** Is this the folder that vitest makes for one run: directly in the temp
+ *  folder, under a name as `nanoid()` gives it? */
+export function isTestRunFolder(folder: string, tmp: string): boolean {
+  const at = path.resolve(folder);
+  return path.dirname(at) === path.resolve(tmp) && /^[A-Za-z0-9_-]{21}$/.test(path.basename(at));
+}
 
 /** Vitest hands its workers each module it has transformed as a file, in a
  *  folder of the run's own under the system's temp folder, and does not remove
  *  it (feedback #297: 4.5 GiB of them in two days). It goes with the run. Which
- *  folder it is, vitest keeps to itself: `vite.config.test.ts` fails when
- *  another version keeps it elsewhere. */
+ *  folder it is, vitest keeps to itself: one that is not as expected is left
+ *  alone, and `vite.config.test.ts` fails when another version keeps it
+ *  elsewhere. */
 const removeTestRunFolder: Plugin = {
   name: "remove-test-run-folder",
   configureVitest({ vitest }) {
     const folder = (vitest as unknown as { _tmpDir?: string })._tmpDir;
-    if (folder) process.once("exit", () => rmSync(folder, { recursive: true, force: true }));
+    if (folder && isTestRunFolder(folder, tmpdir())) {
+      process.once("exit", () => rmSync(folder, { recursive: true, force: true }));
+    }
   },
 };
 
