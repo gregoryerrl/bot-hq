@@ -818,18 +818,18 @@ async fn a_second_stage_survives_both_endings_of_the_first_send() {
         drop(hold);
         send.await.unwrap();
         let mut ids = Vec::new();
-        let mut merges = 0;
+        let mut refreshes = 0;
         while let Ok(event) = delivered.try_recv() {
             match event {
                 crate::signaling::SignalingEvent::StageDelivered { session_id, id } => {
                     assert_eq!(session_id, "s1");
                     ids.push(id);
                 }
-                crate::signaling::SignalingEvent::StageMerged { session_id } if session_id == "s1" => merges += 1,
+                crate::signaling::SignalingEvent::StageMerged { session_id } if session_id == "s1" => refreshes += 1,
                 _ => {}
             }
         }
-        assert_eq!(merges, i32::from(fails && !unstage));
+        assert_eq!(refreshes, i32::from(fails), "even a lone restored stage needs a refresh");
         assert_eq!(ids, if fails { vec![] } else { vec![first.id.clone().unwrap()] });
         state.bridge.finish_staged_delivery("s1", finished).await;
         let slot = state.staged_response("s1").await;

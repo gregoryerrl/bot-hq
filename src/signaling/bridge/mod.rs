@@ -348,7 +348,8 @@ pub enum SignalingEvent {
         session_id: String,
         id: String,
     },
-    /// A failed delivery joined two responses. Re-read the slot without
+    /// A failed delivery restored a response, possibly joined with a newer
+    /// one. Re-read the slot without
     /// clearing the draft or transferring the words through the event.
     StageMerged { session_id: String },
     /// The declarer's own stream showed the tool RESULT of its `halt` /

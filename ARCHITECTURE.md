@@ -438,7 +438,8 @@ clears nothing. If the window already knew the slot was empty when the event
 arrived, the user owns the draft and the read clears nothing. Otherwise an
 empty slot clears the delivered draft, files and picks and advances the composer's
 delivery tick, preserving a draft taken back during the wait and picks held for
-the user's own press. A merge asks for another read.
+the user's own press. Every failed delivery asks for another read after
+restoring the stage, even when it stands alone.
 A restart restores the stored words as one response. **It loses the staged
 picks. A crash after posting but before clearing the stored text can deliver
 that text twice.** Only a pending card accepts an answer. A failed pick can

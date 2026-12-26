@@ -3238,17 +3238,15 @@ impl AppState {
                 self.bridge.notify_ring_stage(session_id, next.is_some()).await;
             }
             Err(e) => {
-                let (restored, merged) = match stages.slots.remove(session_id) {
-                    None => (staged, false),
-                    Some(newer) => (staged.followed_by(newer), true),
+                let restored = match stages.slots.remove(session_id) {
+                    None => staged,
+                    Some(newer) => staged.followed_by(newer),
                 };
                 if let Err(error) = self.storage.set_staged_message(session_id, Some(&restored.text)).await {
                     tracing::warn!(?error, session_id, "refreshing the restored stage failed");
                 }
                 stages.slots.insert(session_id.to_string(), restored);
-                if merged {
-                    self.bridge.notify_stage_merged(session_id);
-                }
+                self.bridge.notify_stage_merged(session_id);
                 let attempts = match self.staged_attempts.lock() {
                     Ok(mut a) => {
                         let n = a.entry(session_id.to_string()).or_insert(0);
