@@ -148,6 +148,7 @@ export const DocumentPane = memo(function DocumentPane({
     error: docsError,
     isLoading: docsLoading,
     isFetching: docsFetching,
+    isSuccess: docsRead,
   } = useTauriQuery<SessionDocumentView[]>("session_doc_search", { sessionId });
   const customDocs = useMemo(
     () =>
@@ -236,11 +237,12 @@ export const DocumentPane = memo(function DocumentPane({
     [trayEntries],
   );
 
-  // `openNewest`: the one choice, when the read has answered.
+  // `openNewest`: the one choice, when the read has answered. One that failed
+  // says nothing of what there is.
   const placed = useRef(false);
   const [landed, setLanded] = useState<number | null>(null);
   useEffect(() => {
-    if (!openNewest || placed.current || docsFetching) return;
+    if (!openNewest || placed.current || docsFetching || !docsRead) return;
     placed.current = true;
     if (chosen.current) return;
     const newest = newestDoc(allDocs);
@@ -249,7 +251,7 @@ export const DocumentPane = memo(function DocumentPane({
     setLanded(newest.id);
     if (newest.phase) setActivePhase(newest.phase as Phase);
     else setCustomSlug(newest.slug);
-  }, [openNewest, docsFetching, allDocs]);
+  }, [openNewest, docsFetching, docsRead, allDocs]);
   // `openDocPlace`: once for each request, when the document is there. First
   // its tab, then, drawn, its part.
   const scroller = useRef<HTMLDivElement>(null);

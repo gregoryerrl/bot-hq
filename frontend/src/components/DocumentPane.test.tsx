@@ -232,7 +232,7 @@ describe("opening on the newest document (openNewest)", () => {
       </QueryClientProvider>
     );
     const view = render(ui(first));
-    return { qc, set: (props: Props) => view.rerender(ui(props)) };
+    return { qc, set: (props: Props) => view.rerender(ui(props)), again: () => render(ui(first)) };
   };
   const DOCS = [doc("investigate", "investigate", 3), doc("plan@2", null, 28), doc("handoff-hands", null, 27), doc("plan", "plan", 9), doc("notes", null, 5)];
 
@@ -290,6 +290,22 @@ describe("opening on the newest document (openNewest)", () => {
     expect(await screen.findByText("B.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Newest part" })).toBeNull();
     expect(screen.queryByText(/the session has gone on/)).toBeNull();
+  });
+
+  it("chooses once the documents are read, not when their read has failed", async () => {
+    const pane = open(DOCS);
+    const answer = mockInvoke.getMockImplementation()!;
+    let fails = true;
+    mockInvoke.mockImplementation((cmd: string) =>
+      cmd === "session_doc_search" && fails ? Promise.reject({ kind: "DbError", message: "unreadable" }) : answer(cmd),
+    );
+    cleanup();
+    pane.qc.clear();
+    pane.again();
+    expect(await screen.findByText(/unreadable/)).toBeInTheDocument();
+    fails = false;
+    await pane.qc.invalidateQueries({ queryKey: ["session_doc_search"] });
+    expect(await screen.findByText("body of plan")).toBeInTheDocument();
   });
 
   it("does not open on the Tray for a card, which the page draws itself", async () => {
