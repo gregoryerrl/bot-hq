@@ -1998,15 +1998,22 @@ impl SignalingBridge {
     /// changes meanwhile is never taken for the one that was read.
     /// The first that cannot be read is the last one read.
     pub(super) async fn read_body_files(&self, session_id: &str, command: &str) -> Vec<BodyFile> {
-        self.read_body_files_until(session_id, command, |read| read.is_err()).await
+        self.read_body_files_until(session_id, command, PINNED_BODY_MAX, |read| read.is_err()).await
     }
 
-    /// [`Self::read_body_files`] up to and with the first one `ends` says ends it.
-    async fn read_body_files_until(&self, session_id: &str, command: &str, ends: impl Fn(&std::result::Result<Vec<u8>, String>) -> bool) -> Vec<BodyFile> {
+    /// [`Self::read_body_files`] for a reviewer: up to and with the first one the
+    /// coverage check refuses.
+    async fn read_reviewed_bodies(&self, session_id: &str, command: &str) -> Vec<BodyFile> {
+        self.read_body_files_until(session_id, command, REVIEWED_BODY_MAX, |read| body_text(read).is_err()).await
+    }
+
+    /// Up to and with the first one `ends` says ends it, each `most` bytes at the
+    /// most.
+    async fn read_body_files_until(&self, session_id: &str, command: &str, most: u64, ends: impl Fn(&std::result::Result<Vec<u8>, String>) -> bool) -> Vec<BodyFile> {
         let mut read = Vec::new();
         for path in super::outward_body::extract(command).unwrap_or_default().files {
             let resolved = self.resolve_body_path(session_id, command, &path).await;
-            let bytes = std::fs::read(&resolved).map_err(|e| e.to_string());
+            let bytes = read_regular_file(&resolved, most);
             let last = ends(&bytes);
             read.push((path, bytes));
             if last {
@@ -2733,9 +2740,37 @@ pub(super) fn body_text(bytes: &std::result::Result<Vec<u8>, String>) -> std::re
     std::str::from_utf8(bytes).map_err(|_| "stream did not contain valid UTF-8".to_string())
 }
 
-/// Whether a body file is a text the coverage check can compare.
-fn can_be_covered(bytes: &std::result::Result<Vec<u8>, String>) -> bool {
-    body_text(bytes).is_ok_and(|text| text.len() <= 256 * 1024)
+/// The most of a body file that the coverage check compares.
+const REVIEWED_BODY_MAX: u64 = 256 * 1024;
+
+/// The most of a body file that is read to hash it, also where nobody reviews it.
+const PINNED_BODY_MAX: u64 = 64 * 1024 * 1024;
+
+/// The most of a body file that is scanned for a secret.
+const SCANNED_BODY_MAX: u64 = 8 * 1024 * 1024;
+
+/// The bytes of the regular file `path`, or why there are none: it cannot be
+/// read, it holds more than `most`, or it is something else, such as a pipe or a
+/// device, which may never end.
+fn read_regular_file(path: &std::path::Path, most: u64) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
+    let said = |e: std::io::Error| e.to_string();
+    let regular = |is: std::fs::Metadata| if is.is_file() { Ok(()) } else { Err("it is not a regular file".to_string()) };
+    // Before it is opened, which can already do something to a device; and what
+    // was opened, because the path may name something else by then.
+    regular(std::fs::metadata(path).map_err(said)?)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path).map_err(said)?;
+    regular(file.metadata().map_err(said)?)?;
+    let mut bytes = Vec::new();
+    file.take(most + 1).read_to_end(&mut bytes).map_err(said)?;
+    if bytes.len() as u64 > most {
+        return Err(format!("it is too large: over {} KiB", most / 1024));
+    }
+    Ok(bytes)
 }
 
 /// What a refusal calls a command that publishes.
@@ -2864,18 +2899,15 @@ impl SignalingBridge {
     /// The first secret in what `command` would PUBLISH — its extracted inline
     /// bodies and readable body files — or `None`. A body that cannot be
     /// extracted or read is left to the review that follows, which refuses or
-    /// skips it exactly as before (F10, EYES cbbcab04); a file past 8 MiB is
-    /// not read here.
+    /// skips it exactly as before (F10, EYES cbbcab04); so is a file past
+    /// [`SCANNED_BODY_MAX`].
     async fn secret_in_published_bodies(&self, session_id: &str, command: &str) -> Option<&'static str> {
         let extracted = super::outward_body::extract(command).ok()?;
         let mut bodies = extracted.inline;
         for p in extracted.files {
             let resolved = self.resolve_body_path(session_id, command, &p).await;
-            let small = std::fs::metadata(&resolved).is_ok_and(|m| m.len() <= 8 * 1024 * 1024);
-            if small {
-                if let Ok(body) = std::fs::read_to_string(&resolved) {
-                    bodies.push(body);
-                }
+            if let Ok(body) = body_text(&read_regular_file(&resolved, SCANNED_BODY_MAX)) {
+                bodies.push(body.to_string());
             }
         }
         bodies.iter().find_map(|body| {
@@ -2981,16 +3013,10 @@ impl SignalingBridge {
         let mut bodies = extracted.inline;
         // One reading: what covers the text, what tells a revision, and what the
         // card pins are the same bytes. It ends at the first file refused below.
-        let files = self.read_body_files_until(session_id, command, |read| !can_be_covered(read)).await;
+        let files = self.read_reviewed_bodies(session_id, command).await;
         for (p, bytes) in &files {
             match body_text(bytes) {
-                Ok(s) if can_be_covered(bytes) => bodies.push(s.to_string()),
-                Ok(_) => {
-                    return Ok(OutwardReview::Refuse(format!(
-                        "outward publish held: {p} is too large to coverage-check — \
-                         post the body in the channel or a session doc first."
-                    )))
-                }
+                Ok(s) => bodies.push(s.to_string()),
                 Err(e) => {
                     return Ok(OutwardReview::Refuse(format!(
                         "outward publish held: cannot read {p} to check review \
@@ -11134,7 +11160,7 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             let first = repo.path().join(name);
             std::fs::write(&first, bytes).unwrap();
             let command = two(&posix_path(&first));
-            assert_eq!(bridge.read_body_files_until("s1", &command, |read| !can_be_covered(read)).await.len(), 1, "{name}");
+            assert_eq!(bridge.read_reviewed_bodies("s1", &command).await.len(), 1, "{name}");
             let OutwardReview::Refuse(said) = bridge.outward_review_check("s1", "hands", &command, None).await.unwrap() else { panic!("{name}") };
             assert!(said.contains(why) && said.contains(name), "{said}");
         }
@@ -11152,6 +11178,54 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
         let refused = bridge.park_gated_command("s1", "hands", &format!("gh issue comment 5 --body-file {path}")).await;
         assert!(refused.is_err_and(|e| e.to_string().contains("outward publish held: cannot read")));
         assert!(storage.queued_gates_for_session("s1").await.unwrap().is_empty());
+    }
+
+    /// A body path that names no regular file is refused as one that cannot be
+    /// read, and never waited for.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_path_that_is_no_regular_file_is_refused_at_once() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, _eyes, _path, _body) = outward_fixture(&data, &repo).await;
+        let pipe = repo.path().join("pipe");
+        assert!(crate::process::command("mkfifo").arg(&pipe).status().unwrap().success());
+        for file in [pipe.as_path(), std::path::Path::new("/dev/null"), repo.path()] {
+            let command = format!("gh issue comment 5 --body-file {}", posix_path(file));
+            let park = {
+                let (bridge, command) = (bridge.clone(), command.clone());
+                tokio::spawn(async move { bridge.park_gated_command("s1", "hands", &command).await.err().map(|e| e.to_string()) })
+            };
+            let at_once = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !park.is_finished() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }).await.is_ok();
+            // One that waits for a writer is let go, or the test would not end.
+            while !park.is_finished() {
+                let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&pipe);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(at_once, "{command}");
+            let refused = park.await.unwrap().expect("refused");
+            assert!(refused.contains("outward publish held: cannot read") && refused.contains("not a regular file"), "{refused}");
+            assert!(bridge.body_files_digest("s1", &command).await.unwrap().is_err(), "{command}");
+        }
+        assert!(storage.queued_gates_for_session("s1").await.unwrap().is_empty());
+    }
+
+    /// A file is read up to a bound also where nobody reviews it: a larger one
+    /// is as one that cannot be read.
+    #[tokio::test]
+    async fn a_body_file_is_read_up_to_a_bound() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, _storage, _eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let command = format!("gh issue comment 5 --body-file {path}");
+        let file = std::fs::File::create(repo.path().join("draft.md")).unwrap();
+        for (over, read) in [(0, true), (1, false)] {
+            file.set_len(64 * 1024 * 1024 + over).unwrap();
+            assert_eq!(bridge.body_files_digest("s1", &command).await.unwrap().is_ok(), read, "{over}");
+        }
     }
 
     /// A notice posted again, after a pass or for a changed roster, shows the
