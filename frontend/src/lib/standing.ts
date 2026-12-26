@@ -82,15 +82,19 @@ export function haltWords(n: NeedsYou | undefined, isDriver: boolean, now: numbe
   }
 }
 
-/** Everything a session waits on, in words: its cards by kind, then its halt.
- *  Beside a card, a halt that is not the user's is only named: "its Driver's
- *  move" next to "1 question" would say two things at once. */
+/** The halt in words where the session's cards are said with it. Beside a card,
+ *  a halt that is not the user's is only named: "its Driver's move" next to
+ *  "1 question" would say two things at once. */
+export function haltWordsBeside(n: NeedsYou | undefined, isDriver: boolean, now: number): string | null {
+  const named = { driver: stoppedWord(n?.halt?.atRest), held: "held at rest" } as Record<HaltStanding, string | undefined>;
+  return (openCards(n) > 0 && named[haltStanding(n, isDriver)]) || haltWords(n, isDriver, now);
+}
+
+/** Everything a session waits on, in words: its cards by kind, then its halt. */
 export function standingWords(n: NeedsYou | undefined, isDriver: boolean, now: number): string {
   if (!n) return "";
-  const cards = needsYouParts({ ...n, halt: null });
-  const beside = { driver: stoppedWord(n.halt?.atRest), held: "held at rest" } as Record<HaltStanding, string | undefined>;
-  const halt = (cards.length > 0 && beside[haltStanding(n, isDriver)]) || haltWords(n, isDriver, now);
-  return [...cards, ...(halt ? [halt] : [])].join(" · ");
+  const halt = haltWordsBeside(n, isDriver, now);
+  return [...needsYouParts({ ...n, halt: null }), ...(halt ? [halt] : [])].join(" · ");
 }
 
 /** A session's needs as the classic tile takes them, and what it does while

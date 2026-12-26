@@ -43,6 +43,7 @@ let phaseRefusal: string | null;
 let phaseNow: string;
 let docs: unknown[];
 let findings: unknown[];
+let halts: unknown[];
 const BODY_FILE_GATE = "gh issue comment 5 --body-file /tmp/x.md";
 
 beforeEach(() => {
@@ -56,6 +57,7 @@ beforeEach(() => {
   phaseNow = "apply";
   docs = [];
   findings = [];
+  halts = [];
   mockInvoke.mockReset();
   mockInvoke.mockImplementation(async (command: string, args?: unknown) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -93,6 +95,8 @@ beforeEach(() => {
         return docs;
       case "list_session_findings":
         return findings;
+      case "list_session_halts":
+        return halts;
       case "cl_index_search":
       case "get_session_messages":
         return [];
@@ -268,6 +272,19 @@ describe("Relay's session page", () => {
     expect(await screen.findByPlaceholderText(/^Message/)).toBeInTheDocument();
     // Drawn once: the documents pane does not open on the same card.
     expect(within(await screen.findByRole("region", { name: "Documents" })).getByRole("tab", { name: /Tray/ })).toHaveAttribute("aria-selected", "false");
+  });
+
+  it("says one answer to whose move it is: beside an open card a directed session's halt is only named", async () => {
+    halts = [
+      { session_id: "s-1", declared_by: "hands", reason: "r", declared_at: "2026-12-21T10:00:00Z", wake_at: null, driver: { session_id: "s-drv", held: false, cannot_be_woken: null } },
+    ];
+    rows = [tray("c-q", "choice", "Which slice next?")];
+    renderPage();
+    expect(await screen.findByText(/^1 open card waits for you\. Halted\./)).not.toHaveTextContent("its Driver's move");
+    // Without the card it is its Driver's.
+    rows = [];
+    act(() => mockListen.mock.calls.filter(([e]) => e === "session:choice_resolved").forEach(([event, cb]) => cb({ event, id: 0, payload: { session_id: "s-1", choice_id: "c-q" } } as never)));
+    expect(await screen.findByText(/^Halted · its Driver's move\./)).toBeInTheDocument();
   });
 
   it("draws one of several cards whole, and puts no other in its place when it is answered", async () => {

@@ -6,7 +6,7 @@ import { useNow } from "../hooks/useNow";
 import { HALT_REFRESH_MS, useSessionHalts } from "../hooks/useSessionHalts";
 import { useTauriQuery } from "../hooks/useInvoke";
 import { needsYouBySession, type NeedsYou } from "../lib/attention";
-import { docsCount, haltStanding, haltWords, openCards, waitingOf, type DocsCount, type Waiting } from "../lib/standing";
+import { docsCount, haltStanding, haltWordsBeside, openCards, waitingOf, type DocsCount, type Waiting } from "../lib/standing";
 import type {
   ActionItemView,
   ActionItemsCursor,
@@ -231,7 +231,7 @@ export function useStanding(sessionId: string) {
     standing: haltStanding(needs, isDriver),
     cards: openCards(needs),
     onlyYou: onlyYouWords(pending, sessionId),
-    halt: haltWords(needs, isDriver, now),
+    halt: haltWordsBeside(needs, isDriver, now),
   };
 }
 
@@ -363,8 +363,8 @@ export const askingIn = (tasks: Member[]): number => tasks.filter((t) => t.move 
 
 const someoneSpoke = (batch: AgentMessage[]) => batch.some(saysSomething);
 
-/** The Desk: every open non-Driver session and every running or held task,
- *  folded into work items. */
+/** The Desk: every open non-Driver session and every task that is running, held
+ *  or waits for the user (`onDesk`), folded into work items. */
 export function useDesk(): Desk {
   const sessionRead = useTauriQuery<SessionInfo[]>("list_sessions");
   const { data: projectRows } = useTauriQuery<ProjectView[]>("list_projects");
