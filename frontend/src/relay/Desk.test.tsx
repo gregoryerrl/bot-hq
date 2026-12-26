@@ -225,7 +225,8 @@ describe("the Desk", () => {
     cards = [];
     runtime = [{ session_id: "s-1", activity: "paused", pause_detail: "at_rest", slot0_busy: false, slot1_busy: false, busy_slots: [], slot0_health: null, slot1_health: null, attention: null }];
     renderDesk();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Session 2" })).toHaveAttribute("title", expect.stringMatching(/ — paused by the Driver “alpha driver” since /)));
+    // Its foot says it as well.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Session 2 · paused" })).toHaveAttribute("title", expect.stringMatching(/ — paused by the Driver “alpha driver” since /)));
   });
 
   it("opens a task's classic page by the task's id, which the route takes, not its number", async () => {

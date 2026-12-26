@@ -63,8 +63,8 @@ export type Member =
       reason: string;
       /** Its open cards (gates, close cards, questions, requests). */
       cards: number;
-      /** How it stands still, in a word; `null` without a halt. */
-      stopped: ReturnType<typeof stoppedWord> | null;
+      /** How it stands still, in a word; `null` without a halt or a Pause. */
+      stopped: ReturnType<typeof stoppedWord> | "paused" | null;
       /** When it was opened (`sessions.created_at`). */
       openedAt: string;
       /** Since when it is that move: its oldest open card, its halt, or its
@@ -118,7 +118,7 @@ export function sessionMember(
   const standing = haltStanding(needs, false);
   const halted = standing !== "none";
   const atRest = !!needs?.halt?.atRest;
-  const stopped = halted ? stoppedWord(standing === "held" || atRest) : null;
+  const stopped = halted ? stoppedWord(standing === "held" || atRest) : paused ? "paused" : null;
   const words = standingWords(needs, false, now);
   const said = newestLine(s);
   // A halt alone is told by its own reason, or by what was said last where the
@@ -132,7 +132,7 @@ export function sessionMember(
     const reason = told(!plain ? words : atRest ? stoppedWord(true) : "");
     return { ...base, cards, stopped, move: "yours", reason, since: cards > 0 ? times.asked : times.halted };
   }
-  if (paused) return { ...base, cards, stopped, move: "parked", reason: paused };
+  if (paused) return { ...base, cards, stopped: "paused", move: "parked", reason: paused };
   if (halted) return { ...base, cards, stopped, move: "parked", reason: told(words), since: times.halted };
   return { ...base, cards, stopped, move: "watching", reason: said.text, since: said.at };
 }

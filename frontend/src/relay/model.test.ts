@@ -130,7 +130,9 @@ describe("a session's move", () => {
   });
 
   it("is parked while paused or before a temporary halt's wake", () => {
-    expect(sessionMember(sess("s-1", "t"), "p", undefined, "paused by you since 09:00", NOW)).toMatchObject({ move: "parked", reason: "paused by you since 09:00" });
+    expect(sessionMember(sess("s-1", "t"), "p", undefined, "paused by you since 09:00", NOW)).toMatchObject({ move: "parked", reason: "paused by you since 09:00", stopped: "paused" });
+    // Halted under its Driver as well: the word of its line.
+    expect(sessionMember(sess("s-1", "t"), "p", halted(drv), "paused by you since 09:00", NOW)).toMatchObject({ reason: "paused by you since 09:00", stopped: "paused" });
     const wake = sessionMember(sess("s-1", "t"), "p", { ...none, wakesAt: "2026-12-21T12:30:00Z" }, null, NOW);
     expect(wake.move).toBe("parked");
     expect(wake.reason).toMatch(/^halted, wakes by itself at /);
