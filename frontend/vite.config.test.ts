@@ -37,8 +37,11 @@ it("leaves nothing of a test run in the temp folder", () => {
     const run = spawnSync(process.execPath, ["node_modules/vitest/vitest.mjs", "run", "src/lib/time.test.ts"], {
       env: { ...env, TMPDIR: tmp, TMP: tmp, TEMP: tmp },
       encoding: "utf8",
+      // This test's own limit cannot end a call that waits for the run.
+      timeout: 100_000,
     });
     expect(run.stdout + run.stderr).toMatch(/Test Files .*1 passed/);
+    expect(run.status).toBe(0);
     expect(readdirSync(tmp)).toEqual([]);
   } finally {
     rmSync(tmp, { recursive: true, force: true });

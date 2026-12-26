@@ -417,11 +417,12 @@ describe("the last step on a card for the user alone, in both interfaces", () =>
     await waitFor(() => expect(calls("broadcast_message")).toHaveLength(1));
   });
 
-  it.each<[string, () => void]>([
-    ["a script's click on Send", () => screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).click()],
-    ["a submit a script asked for", () => box().closest("form")!.requestSubmit()],
-    ["one asked for in the button's name", () => box().closest("form")!.requestSubmit(screen.getByRole("button", { name: "Send" }))],
-  ])("does not take the browser's own submit for a press: %s", async (_, go) => {
+  // Each with the submits that reach the form.
+  it.each<[string, boolean[], () => void]>([
+    ["a script's click on Send", [], () => screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).click()],
+    ["a submit a script asked for", [true], () => box().closest("form")!.requestSubmit()],
+    ["one asked for in the button's name", [true], () => box().closest("form")!.requestSubmit(screen.getByRole("button", { name: "Send" }))],
+  ])("does not take the browser's own submit for a press: %s", async (_, submits, go) => {
     judged = true;
     compose();
     stage("c-1", "Yes", true);
@@ -429,7 +430,7 @@ describe("the last step on a card for the user alone, in both interfaces", () =>
     const trusted: boolean[] = [];
     box().closest("form")!.addEventListener("submit", (e) => trusted.push(e.isTrusted));
     act(go);
-    expect(trusted.every(Boolean)).toBe(true);
+    expect(trusted).toEqual(submits);
     expect(refusal()).toBeInTheDocument();
     expect(sent()).toEqual([]);
   });
