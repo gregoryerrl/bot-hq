@@ -610,7 +610,8 @@ mod tests {
     /// session docs, findings, feedback, tray rows and questions, the name of
     /// a script a waiting card has lost, the halt reason and each read of its
     /// whole text, a line for a Driver, a hold's reason, the close card,
-    /// CL writes, violations, retrieval queries, a
+    /// CL writes, a library file's description and the atoms of one with a
+    /// long heading, violations, retrieval queries, a
     /// plugin's text, a library push's words, a relayed peer message, a
     /// task's report, last words, messages and fields, what its session is
     /// started with, review on call; a push line that a hook would note is not
@@ -714,7 +715,7 @@ mod tests {
             ("signaling/bridge/tell_driver.rs", 1),
             ("signaling/bridge/tray.rs", 15),
             ("signaling/bridge/turn_digest.rs", 2),
-            ("signaling/bridge/util.rs", 1),
+            ("signaling/bridge/util.rs", 3),
             ("signaling/jsonrpc.rs", 3),
             ("storage/application_control.rs", 1),
             ("storage/control_watches.rs", 1),
