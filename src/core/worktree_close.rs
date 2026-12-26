@@ -11,6 +11,8 @@
 //! - with the word of whoever decides the close ([`DeleteWord`]): the files
 //!   go with the worktree. The user's word is for the list a dialog showed: a
 //!   list that is another one by then deletes nothing;
+//!   What could not be read in time was not shown for what it is: no word
+//!   deletes it, and the worktree stays with it;
 //! - changed or untracked files, a lock, or a read that failed: nothing is
 //!   touched.
 //!
@@ -47,7 +49,14 @@ pub struct NamedFile {
     /// "12.0 KB", or that it was not read.
     pub size: String,
     #[serde(skip)]
-    exact: Option<Extent>,
+    exact: Result<Extent, Unread>,
+}
+
+/// Why an entry has no [`Extent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unread {
+    Late,
+    Failed,
 }
 
 /// What is in a file or a folder: how much, and a seal over every entry of it.
@@ -82,7 +91,7 @@ fn answered(files: &[NamedFile]) -> Value {
 pub enum DeleteWord {
     /// None was given: they stay, and the worktree with them.
     None,
-    /// A controller's: they go, whatever is there.
+    /// A controller's: they go, whatever is there that can be read.
     Unseen,
     /// The user's, for the list with this [`WorktreePreview::digest`].
     Shown(String),
@@ -102,6 +111,8 @@ pub struct WorktreePreview {
     /// name alone, because a build that runs changes its size all the time.
     /// The word to delete the files comes back with it. Empty when nothing
     /// is touched.
+    // Empty too when none of the files could be read: there is no word for
+    // them then, and the dialogs offer none.
     pub digest: String,
 }
 
@@ -289,28 +300,30 @@ fn is_build_output(path: &Path) -> bool {
 }
 
 /// How much a file holds, or all in a folder, sealed ([`seal_entry`]); a link
-/// counts as itself. `None` past `until`, or when something in it cannot be
+/// counts as itself. Not past `until`, nor when something in it cannot be
 /// read. The entries are taken in the order of their names, so the order the
 /// disk gives them in is no difference. No file is opened.
-fn extent_of(path: &Path, until: Instant) -> Option<Extent> {
+fn extent_of(path: &Path, until: Instant) -> Result<Extent, Unread> {
+    let failed = |_: std::io::Error| Unread::Failed;
     let mut bytes = 0u64;
     let mut seal = Sha256::new();
     let mut open = vec![path.to_path_buf()];
     while let Some(next) = open.pop() {
         if Instant::now() >= until {
-            return None;
+            return Err(Unread::Late);
         }
-        let meta = std::fs::symlink_metadata(&next).ok()?;
-        seal_entry(&mut seal, next.strip_prefix(path).ok()?, &meta);
+        let meta = std::fs::symlink_metadata(&next).map_err(failed)?;
+        seal_entry(&mut seal, next.strip_prefix(path).unwrap_or(&next), &meta);
         if meta.is_dir() {
-            let mut inside = std::fs::read_dir(&next).ok()?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>().ok()?;
+            let inside = std::fs::read_dir(&next).map_err(failed)?;
+            let mut inside = inside.map(|e| e.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>().map_err(failed)?;
             inside.sort_unstable();
             open.append(&mut inside);
         } else {
             bytes = bytes.saturating_add(meta.len());
         }
     }
-    Some(Extent { bytes, seal: format!("{:x}", seal.finalize()) })
+    Ok(Extent { bytes, seal: format!("{:x}", seal.finalize()) })
 }
 
 /// What tells one entry from another that took its place: its name, its kind,
@@ -335,8 +348,7 @@ fn seal_entry(seal: &mut Sha256, name: &Path, meta: &std::fs::Metadata) {
     seal.update([0]);
 }
 
-fn size_text(bytes: Option<u64>) -> String {
-    let Some(bytes) = bytes else { return "size not read".into() };
+fn size_text(bytes: u64) -> String {
     let mut size = bytes as f64;
     for unit in ["bytes", "KB", "MB"] {
         if size < 1024.0 {
@@ -370,26 +382,44 @@ fn short(name: &str) -> String {
     }
 }
 
-/// `paths` with their sizes, as far as they can be read before `until`.
-fn named(worktree: &Path, paths: &[PathBuf], until: Instant) -> Vec<NamedFile> {
+/// `paths` with their sizes, as far as they can be read before `until`;
+/// `unread` says of one that was not read what becomes of it.
+fn named(worktree: &Path, paths: &[PathBuf], until: Instant, unread: fn(Unread) -> &'static str) -> Vec<NamedFile> {
     paths
         .iter()
         .map(|path| {
             let at = worktree.join(path);
             let folder = std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir());
             let exact = extent_of(&at, until);
-            NamedFile { name: shown_name(path, folder), size: size_text(exact.as_ref().map(|e| e.bytes)), exact }
+            let size = exact.as_ref().map_or_else(|why| unread(*why).to_string(), |e| size_text(e.bytes));
+            NamedFile { name: shown_name(path, folder), size, exact }
         })
         .collect()
 }
 
+/// Somebody's files, each sealed or said to be kept.
+fn named_files(worktree: &Path, found: &Ignored, sizing: Duration) -> Vec<NamedFile> {
+    named(worktree, &found.files, Instant::now() + sizing, |why| match why {
+        Unread::Late => "could not be read in time, kept",
+        Unread::Failed => "could not be read, kept",
+    })
+}
+
+/// Build output goes by its name, read or not.
+fn named_build(worktree: &Path, found: &Ignored, sizing: Duration) -> Vec<NamedFile> {
+    named(worktree, &found.build, Instant::now() + sizing, |_| "size not read")
+}
+
 /// See [`WorktreePreview::digest`]: over the names as the disk has them.
 fn digest_of(found: &Ignored, files: &[NamedFile]) -> String {
+    if !files.is_empty() && files.iter().all(|f| f.exact.is_err()) {
+        return String::new();
+    }
     let mut hash = Sha256::new();
     for (path, said) in found.files.iter().zip(files) {
         hash.update(path.as_os_str().as_encoded_bytes());
         hash.update([0]);
-        hash.update(said.exact.as_ref().map_or("not read", |e| &e.seal));
+        hash.update(said.exact.as_ref().map_or("kept", |e| &e.seal));
         hash.update([0]);
     }
     for path in &found.build {
@@ -402,18 +432,21 @@ fn digest_of(found: &Ignored, files: &[NamedFile]) -> String {
 
 /// What closing would do with this worktree now. `None` when there is none.
 pub fn preview(worktree: &Path) -> Option<WorktreePreview> {
+    preview_within(worktree, SIZING)
+}
+
+fn preview_within(worktree: &Path, sizing: Duration) -> Option<WorktreePreview> {
     if !worktree.exists() {
         return None;
     }
     Some(match look(worktree) {
         Err(why) => WorktreePreview { kept_whole: Some(why), ..Default::default() },
         Ok(found) => {
-            let until = Instant::now() + SIZING;
-            let files = named(worktree, &found.files, until);
+            let files = named_files(worktree, &found, sizing);
             WorktreePreview {
                 kept_whole: None,
                 digest: digest_of(&found, &files),
-                build: named(worktree, &found.build, until),
+                build: named_build(worktree, &found, sizing),
                 files,
             }
         }
@@ -434,6 +467,10 @@ fn delete(path: &Path) -> std::io::Result<()> {
 /// Close the worktree: see the module's text. What is there is read here
 /// again, whatever a card or a dialog showed before.
 pub fn close_worktree(base_repo: &Path, worktree: &Path, word: &DeleteWord) -> WorktreeFate {
+    close_within(base_repo, worktree, word, SIZING)
+}
+
+fn close_within(base_repo: &Path, worktree: &Path, word: &DeleteWord, sizing: Duration) -> WorktreeFate {
     if !worktree.exists() {
         remove_worktree_if_clean(base_repo, worktree); // prunes git's record of it
         return WorktreeFate::Gone;
@@ -449,21 +486,36 @@ pub fn close_worktree(base_repo: &Path, worktree: &Path, word: &DeleteWord) -> W
         Err(why) => return kept(why, vec![], vec![]),
     };
     // The files last: what the word is held to is read as late as can be.
-    let build = named(worktree, &found.build, Instant::now() + SIZING);
-    let files = named(worktree, &found.files, Instant::now() + SIZING);
+    let build = named_build(worktree, &found, sizing);
+    let files = named_files(worktree, &found, sizing);
     if matches!(word, DeleteWord::Shown(shown) if *shown != digest_of(&found, &files)) {
         let there = files.into_iter().chain(build).collect();
         return kept("the files git ignores in it are not those that the dialog showed, so none was deleted".into(), there, vec![]);
     }
-    if !files.is_empty() && *word == DeleteWord::None {
-        let mut deleted = vec![];
-        for (path, said) in found.build.iter().zip(build) {
+    let stays = |file: &NamedFile| *word == DeleteWord::None || file.exact.is_err();
+    if files.iter().any(stays) {
+        // git would take the whole worktree: what goes is deleted here, one by one.
+        let (mut there, mut deleted) = (vec![], vec![]);
+        let files = found.files.iter().zip(files).map(|(path, said)| (path, stays(&said), said));
+        for (path, stays, said) in files.chain(found.build.iter().zip(build).map(|(path, said)| (path, false, said))) {
+            if stays {
+                there.push(said);
+                continue;
+            }
             match delete(&worktree.join(path)) {
                 Ok(()) => deleted.push(said),
-                Err(e) => tracing::warn!(?e, path = %path.display(), "close: build output not deleted"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(?e, path = %path.display(), "close: an ignored file was not deleted");
+                    there.push(said);
+                }
             }
         }
-        return kept("it holds files git ignores that are no build output".into(), files, deleted);
+        let why = match word {
+            DeleteWord::None => "it holds files git ignores that are no build output",
+            _ => "it holds files git ignores that could not be read, and those are not deleted",
+        };
+        return kept(why.into(), there, deleted);
     }
     match remove_worktree_if_clean(base_repo, worktree) {
         RemoveOutcome::Removed => WorktreeFate::Removed { deleted: files.into_iter().chain(build).collect() },
@@ -831,6 +883,61 @@ mod tests {
         }
     }
 
+    /// What was not read in time was not shown for what it is. The question
+    /// says that it is kept and has no word for it, and no word deletes it.
+    #[test]
+    fn what_was_not_read_in_time_is_kept_whatever_the_word() {
+        for word in ["shown", "unseen", "none"] {
+            let f = Fixture::new();
+            f.build_output();
+            f.put("notes/a.md", "a");
+            f.put("REPORT.md", "what I found");
+            let seen = preview_within(&f.wt, Duration::ZERO).unwrap();
+            assert!(seen.files.iter().all(|f| f.size == "could not be read in time, kept"), "{seen:?}");
+            assert!(seen.card_line().unwrap().contains("`notes/` (could not be read in time, kept)"), "{seen:?}");
+            assert_eq!(seen.digest, "", "nothing to offer a word for");
+            f.put("notes/late.md", "came between the question and the close");
+            let word = match word {
+                "shown" => DeleteWord::Shown(seen.digest),
+                "unseen" => DeleteWord::Unseen,
+                _ => DeleteWord::None,
+            };
+            let fate = close_within(&f.base, &f.wt, &word, Duration::ZERO);
+            let WorktreeFate::Kept { files, deleted, .. } = &fate else { panic!("{word:?}: {fate:?}") };
+            assert_eq!((names(files), names(deleted)), (vec!["REPORT.md", "notes/"], BUILD.to_vec()), "{word:?}");
+            for there in ["notes/a.md", "notes/late.md", "REPORT.md"] {
+                assert!(f.wt.join(there).exists(), "{word:?}: {there}");
+            }
+        }
+    }
+
+    /// Beside one that cannot be read, the word is for the others: they go.
+    #[cfg(unix)]
+    #[test]
+    fn the_word_deletes_what_was_read_and_keeps_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        f.build_output();
+        f.put("REPORT.md", "what I found");
+        f.put("notes/closed/a.md", "a");
+        f.put("notes/b.md", "without it git has nothing to list there");
+        let closed = f.wt.join("notes/closed");
+        let mode = |bits| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(bits)).unwrap();
+        mode(0o000);
+        if std::fs::read_dir(&closed).is_ok() {
+            return mode(0o755); // root reads everything
+        }
+        let seen = preview(&f.wt).unwrap();
+        assert!(!seen.digest.is_empty(), "REPORT.md was read");
+        let fate = f.close(DeleteWord::Shown(seen.digest));
+        mode(0o755);
+        let WorktreeFate::Kept { reason, files, deleted, .. } = &fate else { panic!("{fate:?}") };
+        assert!(reason.contains("could not be read"), "{reason}");
+        assert_eq!((names(files), files[0].size.as_str()), (vec!["notes/"], "could not be read, kept"));
+        assert!(names(deleted).contains(&"REPORT.md") && names(deleted).contains(&"target/"), "{deleted:?}");
+        assert!(f.wt.join("notes/closed/a.md").exists() && !f.wt.join("REPORT.md").exists());
+    }
+
     /// A dialog gets every name. A card and a chat row show ten and an answer
     /// 200, then a count; a name cannot break out of its line.
     #[test]
@@ -862,14 +969,16 @@ mod tests {
         std::fs::write(dir.path().join("b"), vec![0u8; 512]).unwrap();
         let later = Instant::now() + Duration::from_secs(60);
         let read = extent_of(dir.path(), later).unwrap();
-        assert_eq!(size_text(Some(read.bytes)), "2.0 KB");
+        assert_eq!(size_text(read.bytes), "2.0 KB");
         // Each entry is in the seal, one without a byte too.
         std::fs::write(dir.path().join("in/empty"), "").unwrap();
         let more = extent_of(dir.path(), later).unwrap();
         assert!(more.bytes == read.bytes && more.seal != read.seal);
-        assert_eq!(extent_of(dir.path(), Instant::now()), None);
-        assert_eq!(size_text(None), "size not read");
-        assert_eq!(size_text(Some(1023)), "1023 bytes");
-        assert_eq!(size_text(Some(3 << 30)), "3.0 GB");
+        assert_eq!(extent_of(dir.path(), Instant::now()), Err(Unread::Late));
+        assert_eq!(extent_of(&dir.path().join("none"), later), Err(Unread::Failed));
+        let found = Ignored { files: vec![], build: vec!["in".into()] };
+        assert_eq!(named_build(dir.path(), &found, Duration::ZERO)[0].size, "size not read");
+        assert_eq!(size_text(1023), "1023 bytes");
+        assert_eq!(size_text(3 << 30), "3.0 GB");
     }
 }
