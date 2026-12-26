@@ -1756,6 +1756,26 @@ impl Storage {
             .context("reading the recorded account addresses")
     }
 
+    /// Keep the addresses that only a participant's row or a limit mark holds:
+    /// what a build before the list wrote. Both can lose them, by a model switch
+    /// or a mark that is cleared, and the notices that name them stay. Nothing
+    /// is written when the list has them all.
+    pub(super) async fn keep_recorded_addresses(&self) -> Result<()> {
+        let missing: Vec<String> = sqlx::query_scalar(
+            "SELECT account_email_at_spawn FROM session_participants WHERE account_email_at_spawn IS NOT NULL \
+             UNION SELECT email FROM account_marks WHERE email IS NOT NULL \
+             EXCEPT SELECT each.value FROM app_settings held, json_each(held.value) each WHERE held.key = ?",
+        )
+        .bind(ACCOUNT_ADDRESSES_KEY)
+        .fetch_all(&self.pool)
+        .await
+        .context("reading the account addresses to keep")?;
+        for address in missing {
+            self.note_account_address(&address).await?;
+        }
+        Ok(())
+    }
+
     /// Keep an address a sign-in check read, for [`Self::recorded_account_emails`].
     /// The list only grows: a notice that names the address stays in its session.
     pub async fn note_account_address(&self, address: &str) -> Result<()> {

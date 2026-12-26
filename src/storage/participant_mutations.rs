@@ -418,7 +418,10 @@ mod tests {
     use super::*;
 
     async fn fixture() -> (Storage, Vec<Participant>) {
-        let s = Storage::memory().await.unwrap();
+        fixture_on(Storage::memory().await.unwrap()).await
+    }
+
+    async fn fixture_on(s: Storage) -> (Storage, Vec<Participant>) {
         for (id, runtime) in [("old", "claude_code"), ("new", "codex")] {
             s.upsert_model(&Model {
                 favorite: false,
@@ -622,6 +625,29 @@ mod tests {
         let next = s.prepare_participant_change("s1", "add-again").await.unwrap();
         assert_eq!(next.participant.slug, "hands-3", "a historical identity is never reused");
         assert!(s.finish_participant_change("s1", "add-again", None).await.unwrap());
+    }
+
+    /// An address that a build before the kept list recorded outlives the row
+    /// and the mark that held it: the session's notices still name it.
+    #[tokio::test]
+    async fn an_address_of_an_earlier_build_is_known_after_a_model_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let s = Storage::open(&path).await.unwrap();
+        s.install_role_preset().await.unwrap();
+        let (s, before) = fixture_on(s).await;
+        s.set_account_mark("/accounts/old", "org", "m", Some("mark@example.com"), None, "limited").await.unwrap();
+        s.pool().close().await;
+
+        let s = Storage::open(&path).await.unwrap();
+        for p in &before {
+            claim(&s, &p.slug, switch(p)).await;
+            s.prepare_participant_change("s1", &p.slug).await.unwrap();
+            assert!(s.finish_participant_change("s1", &p.slug, None).await.unwrap());
+        }
+        assert!(s.clear_account_mark("/accounts/old", "org", "m").await.unwrap());
+        assert!(s.participants_for_session("s1").await.unwrap().iter().all(|p| p.account_email_at_spawn.is_none()));
+        assert_eq!(s.recorded_account_emails().await.unwrap(), ["mark@example.com", "old@example.com"]);
     }
 
     #[tokio::test]
