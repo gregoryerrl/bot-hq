@@ -1837,17 +1837,18 @@ where
                 email: e,
                 ..
             } if method != SUBSCRIPTION_AUTH_METHOD => {
-                let who = e.as_deref().unwrap_or("an account");
                 let shown = if custom { dir.as_str() } else { "~/.claude" };
                 if first_spawn && custom {
+                    // The folder names the account: a refusal is logged.
                     anyhow::bail!(
-                        "{} can't start: {dir} is signed in as {who} with `{method}`, which bills \
+                        "{} can't start: {dir} is signed in with `{method}`, which bills \
                          API usage, not a subscription. Sign the subscription in and start again: {}",
                         p.slug,
                         login_command(&dir)
                     );
                 }
                 warn!(participant = %p.slug, dir = %shown, %method, "the dir's login is not a subscription login");
+                let who = e.as_deref().unwrap_or("an account");
                 console_login = Some(format!(
                     "⚠ [bot-hq] {} runs in {shown}, signed in as {who} with `{method}` — that bills API \
                      usage, not a subscription.",
@@ -1902,10 +1903,11 @@ where
             warn!(participant = %p.slug, ?e, "recording the runtime at spawn failed");
         }
     }
+    // Whether an account was read, never whose: the folder names it here.
     info!(
         participant = %p.slug,
         dir = %if custom { dir.as_str() } else { "~/.claude" },
-        email = email.as_deref().unwrap_or(if subscription { "unknown" } else { "gateway" }),
+        account = if email.is_some() { "read" } else if subscription { "unknown" } else { "gateway" },
         first_spawn,
         "participant account"
     );
@@ -2108,7 +2110,7 @@ async fn resolve_codex_account_with_persistence(
     info!(
         participant = %p.slug,
         %home,
-        email = email.as_deref().unwrap_or("unknown"),
+        account = if email.is_some() { "read" } else { "unknown" },
         first_spawn,
         version = %probed.version,
         "codex participant account"
@@ -6091,6 +6093,43 @@ mod tests {
         assert_eq!(account_mismatch_notice(&p, &resumed), None);
         let notice = resumed.console_login.expect("said once");
         assert!(notice.contains("hands runs in /tmp/bot-hq-acct-b") && notice.contains("`console`"), "{notice}");
+    }
+
+    /// Feedback #299: neither account check writes the account's address into
+    /// the app log, and a refused start, which its caller logs, has none. The
+    /// notice in the session's own channel keeps it: that one is the user's.
+    #[tokio::test]
+    async fn no_account_check_logs_an_address() {
+        const ADDRESS: &str = "first.last@example.com";
+        let s = Storage::memory().await.unwrap();
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("codex-home").to_str().unwrap().to_string();
+        let mut row = fable_row("m-b");
+        row.claude_config_dir = Some("/tmp/bot-hq-acct-b".into());
+        s.upsert_model(&row).await.unwrap();
+        s.upsert_model(&astra_row("m-astra", &home)).await.unwrap();
+        let p = seed_hands_on(&s, "m-b").await;
+        let cfg = resolve_participant_config(&s, &p).await;
+        let console = || crate::agents::spawn::AuthProbe::LoggedIn { auth_method: Some("console".into()), email: Some(ADDRESS.into()), org_id: None, subscription_type: None };
+
+        let (log, _guard) = crate::meeting::diag::tests::capture();
+        let refused = resolve_participant_account(&s, &p, &cfg, &fixed_probe(console()).0).await.expect_err("refused").to_string();
+        assert!(refused.contains("/tmp/bot-hq-acct-b is signed in with `console`") && !refused.contains(ADDRESS), "{refused}");
+        let first = resolve_participant_account(&s, &p, &cfg, &fixed_probe(logged_in(ADDRESS, "org-b")).0).await.unwrap();
+        assert_eq!(first.email.as_deref(), Some(ADDRESS));
+        let p = reread(&s).await;
+        let resumed = resolve_participant_account(&s, &p, &cfg, &fixed_probe(console()).0).await.unwrap();
+        assert!(resumed.console_login.unwrap().contains(ADDRESS), "the user is told whose it is");
+
+        s.set_participant_model(p.id, Some("m-astra")).await.unwrap();
+        let p = reread(&s).await;
+        let cfg = resolve_participant_config(&s, &p).await;
+        let codex = resolve_codex_account(&s, &p, &cfg, dir.path(), None, &*fixed_codex_probe(chatgpt_account(ADDRESS, "acct-1"), None).0).await.unwrap();
+        assert_eq!(codex.account.email.as_deref(), Some(ADDRESS));
+
+        let log = log.text();
+        assert_eq!(log.matches("participant account").count(), 3, "{log}");
+        assert!(log.contains("account=\"read\"") && !log.contains("first.last"), "{log}");
     }
 
     /// G3: a status the CLI could not give (launch error, timeout, not the

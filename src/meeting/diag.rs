@@ -314,8 +314,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// While one subscriber alone is registered, tracing asks the thread that
+    /// reaches a log line first whether anyone wants it, and keeps that answer:
+    /// another test's thread, which has no subscriber, says no for all. With a
+    /// second one it asks every subscriber. For a test that captures lines which
+    /// other tests write too.
+    pub(crate) fn ask_every_subscriber() {
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    }
+
     /// Capture every level of the `meeting` target for the current thread.
     pub(crate) fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+        ask_every_subscriber();
         let captured = Captured::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(captured.clone())
