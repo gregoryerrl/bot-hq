@@ -1192,10 +1192,15 @@ async fn driver_lifecycle_reopen_reports_startup_failure_without_reclosing() {
     let f = driver_fixture(false).await;
     f.state.storage.create_session("target", "target", None).await.unwrap();
     f.state.storage.close_session("target", true).await.unwrap();
-    f.state.set_session_starter(Arc::new(|_| Box::pin(async { anyhow::bail!("fixture could not restart") })));
+    f.state.set_session_starter(Arc::new(|_| Box::pin(async {
+        anyhow::bail!("fixture could not restart {}", crate::policy::secret_scan::CANARY_ASSIGNMENT)
+    })));
     let result = driver_rpc(&f.state, serde_json::json!({"action":"reopen","session_id":"target"})).await.unwrap();
     assert_eq!(result["result"]["status"], "reopened");
     assert_eq!(result["result"]["startup"]["status"], "failed");
+    let error = result["result"]["startup"]["error"].as_str().unwrap();
+    assert!(error.contains(crate::policy::secret_scan::CANARY_REDACTED), "{error}");
+    assert!(!error.contains(crate::policy::secret_scan::CANARY_VALUE));
     assert!(f.state.storage.get_session("target").await.unwrap().unwrap().closed_at.is_none());
     assert!(f.state.storage.session_halt("target").await.unwrap().is_some());
     f.end().await;

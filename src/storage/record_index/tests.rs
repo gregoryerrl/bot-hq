@@ -719,11 +719,12 @@ async fn a_session_named_like_a_project_is_not_its_library() {
 /// in two sections too.
 #[tokio::test]
 async fn a_file_of_the_library_is_masked_whole() {
+    use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED, CANARY_VALUE};
     let f = fixture().await;
     let secret = made_secret();
     let word = "Q9w8E7r6T5y4U3i2O1p0".repeat(3);
     let (begin, end) = (format!("-----BEGIN {} KEY-----", "RSA PRIVATE"), format!("-----END {} KEY-----", "RSA PRIVATE"));
-    f.file(2, "alpha", "a.md", &[("(intro)", &format!("zebra {secret}")), ("(intro)", &format!("{begin}\nProc-Type: 4")), ("(intro)", &format!("{word}\n{end}\nlion"))])
+    f.file(2, "alpha", "a.md", &[("(intro)", &format!("zebra {secret} {CANARY_ASSIGNMENT}")), ("(intro)", &format!("{begin}\nProc-Type: 4")), ("(intro)", &format!("{word}\n{end}\nlion"))])
         .await;
     let (index, _) = f.indexed().await;
     assert!(ask(&index, &question(&format!("{secret} "))).await.is_empty());
@@ -732,6 +733,7 @@ async fn a_file_of_the_library_is_masked_whole() {
     let whole = index.whole(f.db.pool(), &question("lion").words, found[0].row, true).await.unwrap().unwrap();
     let text = &whole.sections[0].1.text;
     assert!(text.contains("zebra") && !text.contains(&secret) && !text.contains(&word), "{text}");
+    assert!(text.contains(CANARY_REDACTED) && !text.contains(CANARY_VALUE), "{text}");
 }
 
 /// Who decided a card is the app's one derivation.

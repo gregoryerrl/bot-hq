@@ -386,6 +386,14 @@ mod tests {
         assert_eq!(one.status, "fixed");
         assert_eq!(one.disposed_by.as_deref(), Some("hands"));
         assert_eq!(one.disposition_reason.as_deref(), Some("fixed in abc123"));
+
+        // Exercise the storage boundary directly, before any bridge masking.
+        use crate::policy::secret_scan::{CANARY_ASSIGNMENT, CANARY_REDACTED};
+        s.insert_finding("s1", "f3", "eyes", FindingSeverity::Advisory, "reference", Some(CANARY_ASSIGNMENT)).await.unwrap();
+        s.disposition_finding("s1", "f3", FindingStatus::Fixed, Some(CANARY_ASSIGNMENT), "hands").await.unwrap();
+        let masked = s.get_finding("f3").await.unwrap().unwrap();
+        assert_eq!(masked.code_ref.as_deref(), Some(CANARY_REDACTED));
+        assert_eq!(masked.disposition_reason.as_deref(), Some(CANARY_REDACTED));
     }
 
     #[tokio::test]

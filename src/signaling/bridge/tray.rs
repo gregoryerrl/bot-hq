@@ -6711,9 +6711,10 @@ mod tests {
         storage.create_session("s-gates", "title", None).await.unwrap();
         let gate_opts = vec!["Approve".to_string(), "Reject".to_string()];
         // Two gates parked together (the merge pair from s-766f4ab9)…
+        let command = format!("merge-tool 529 --squash {CANARY}");
         for (cid, cmd) in [
             ("cid-merge-528", "merge-tool 528 --squash"),
-            ("cid-merge-529", "merge-tool 529 --squash"),
+            ("cid-merge-529", command.as_str()),
         ] {
             storage
                 .insert_tray_entry(
@@ -6748,6 +6749,9 @@ mod tests {
             "an approval's answer must not list its sibling gates as mooting: {body}"
         );
         assert!(!body.contains("merge-tool 528"), "the sibling is not named here: {body}");
+        assert!(body.contains(CANARY_RED) && !body.contains(CANARY), "{body}");
+        let row = storage.get_tray_entry("cid-merge-529").await.unwrap().unwrap();
+        assert_eq!(row.command_text.as_deref(), Some(command.as_str()));
     }
 
     #[tokio::test]

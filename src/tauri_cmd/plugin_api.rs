@@ -1231,14 +1231,14 @@ mod tests {
         let token = format!("{}{}", "ghp_", "1234567890abcdefghijABCDEF");
         // B4: an assignment canary too, found by its key alone.
         let canary = crate::policy::secret_scan::CANARY_ASSIGNMENT;
-        let args = serde_json::json!({ "text": format!("deploy with {token} {canary}"), "title": format!("{token} run") });
+        let args = serde_json::json!({ "text": format!("deploy with {token} {canary}"), "title": format!("{token} run {canary}") });
         assert_eq!(
             plugin_text(&args, "text").unwrap(),
             format!("deploy with [redacted: a GitHub access token] {}", crate::policy::secret_scan::CANARY_REDACTED)
         );
         assert_eq!(
             opt_plugin_text(&args, "title").as_deref(),
-            Some("[redacted: a GitHub access token] run")
+            Some(format!("[redacted: a GitHub access token] run {}", crate::policy::secret_scan::CANARY_REDACTED).as_str())
         );
         assert!(plugin_text(&args, "missing").is_err());
         assert_eq!(opt_plugin_text(&args, "missing"), None);

@@ -7814,10 +7814,11 @@ mod tests {
         assert!(notes.starts_with(&format!("user token: {marker} (rotated)\n")), "{notes}");
         assert!(!notes.contains(&token), "{notes}");
 
-        call("cl_register_folder_description", json!({"project": "bot-hq", "folder_path": "", "description": format!("keys live in {token}"), "tags": token.clone()})).await;
+        let tags = format!("{token} {}", crate::policy::secret_scan::CANARY_ASSIGNMENT);
+        call("cl_register_folder_description", json!({"project": "bot-hq", "folder_path": "", "description": format!("keys live in {token}"), "tags": tags})).await;
         let folders = storage.cl_folder_search(Some("bot-hq"), None).await.unwrap();
         assert_eq!(folders[0].description, format!("keys live in {marker}"));
-        assert_eq!(folders[0].tags.as_deref(), Some(marker));
+        assert_eq!(folders[0].tags, Some(format!("{marker} {}", crate::policy::secret_scan::CANARY_REDACTED)));
 
         // The Library tab's folder editor calls the bridge function directly:
         // what the user types there is kept.

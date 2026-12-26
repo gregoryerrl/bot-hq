@@ -599,8 +599,8 @@ mod tests {
         assert_eq!(super::redact_string(super::CANARY_ASSIGNMENT.to_string()), super::CANARY_REDACTED);
     }
 
-    /// B4 (#217): **the redaction doors, pinned.** Every production call of a
-    /// redacting function — `redact`, `redact_string`, `redact_json`,
+    /// B4 (#217): **the redaction doors, pinned.** Production calls and
+    /// function arguments — `redact`, `redact_with`, `redact_string`, `redact_json`,
     /// `redact_counting`, `mask_spans`, `find_redactable`, and `meeting::
     /// external::clip_chars`, which redacts before it cuts — counted per file. Each of
     /// them reaches [`find_redactable`], so each door takes assignments as
@@ -622,6 +622,55 @@ mod tests {
     /// followups`), and a gated command's text.
     #[test]
     fn every_redaction_door_is_named_here() {
+        const NAMES: &[&str] = &[
+            "redact", "redact_with", "redact_string", "redact_json",
+            "redact_counting", "mask_spans", "clip_chars", "find_redactable",
+        ];
+
+        // Rust tokens keep comments, literal text and whitespace from
+        // changing the count. A function argument ends at a comma or the
+        // end of its parenthesized group. Grouped imports use braces.
+        fn count(stream: proc_macro2::TokenStream, arguments: bool) -> usize {
+            use proc_macro2::{Delimiter, TokenTree::*};
+            let mut tokens = stream.into_iter().peekable();
+            let mut declaration = false;
+            let mut total = 0;
+            while let Some(token) = tokens.next() {
+                match &token {
+                    Group(g) => total += count(g.stream(), g.delimiter() == Delimiter::Parenthesis),
+                    Ident(id) if !declaration && NAMES.iter().any(|name| id == *name) => {
+                        let door = match tokens.peek() {
+                            Some(Group(g)) => g.delimiter() == Delimiter::Parenthesis,
+                            Some(Punct(p)) => arguments && p.as_char() == ',',
+                            None => arguments,
+                            _ => false,
+                        };
+                        total += usize::from(door);
+                    }
+                    _ => {}
+                }
+                declaration = matches!(&token, Ident(id) if id == "fn");
+            }
+            total
+        }
+
+        for name in NAMES {
+            let sample = format!(r#"
+                use scan::{{other, {name}, sibling}};
+                fn {name}(value: &str) {{}}
+                // {name}(text)
+                let note = "map({name})";
+                unrelated_{name}(text);
+                scan::{name} (text);
+                option.map(scan::{name});
+                with(other, {name} /* a function */, more);
+                option.map(
+                    {name}
+                );
+            "#);
+            assert_eq!(count(sample.parse().unwrap(), false), 4, "{name}");
+        }
+
         fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut std::collections::BTreeMap<String, usize>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -636,26 +685,15 @@ mod tests {
                 if rel == "policy/secret_scan.rs" {
                     continue;
                 }
-                let src = std::fs::read_to_string(&path).unwrap();
+                let src = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
                 let prod = src.find("\n#[cfg(test)]\nmod tests").map_or(&src[..], |at| &src[..at]);
-                for line in prod.lines() {
-                    let code = line.trim_start();
-                    if code.starts_with("//") {
-                        continue;
-                    }
-                    for name in ["redact", "redact_with", "redact_string", "redact_json", "redact_counting", "mask_spans", "clip_chars", "find_redactable"] {
-                        let call = format!("{name}(");
-                        let mut from = 0;
-                        while let Some(at) = code[from..].find(&call) {
-                            let start = from + at;
-                            let before = code[..start].chars().next_back();
-                            let word = before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-                            if word && !code[..start].trim_end().ends_with("fn") {
-                                *out.entry(rel.clone()).or_default() += 1;
-                            }
-                            from = start + call.len();
-                        }
-                    }
+                if path.file_name().is_some_and(|n| n == "tests.rs") || !NAMES.iter().any(|n| prod.contains(*n)) {
+                    continue;
+                }
+                let tokens = prod.parse().unwrap_or_else(|e| panic!("tokenizing {rel}: {e}"));
+                let n = count(tokens, false);
+                if n != 0 {
+                    out.insert(rel, n);
                 }
             }
         }
@@ -667,6 +705,7 @@ mod tests {
             ("core/participant_effort.rs", 1),
             ("core/participant_runtime.rs", 1),
             ("core/pump.rs", 3),
+            ("main.rs", 1),
             ("meeting/caption.rs", 1),
             ("meeting/external.rs", 4),
             ("meeting/github.rs", 19),
@@ -687,12 +726,12 @@ mod tests {
             ("native/tools.rs", 3),
             ("native/transcript.rs", 1),
             ("policy/hooks.rs", 2),
-            ("policy/violations.rs", 1),
+            ("policy/violations.rs", 2),
             ("restart/failure.rs", 1),
             ("restart/preflight.rs", 1),
             ("restart/record.rs", 1),
             ("signaling/bridge/action_gate.rs", 6),
-            ("signaling/bridge/application_control.rs", 1),
+            ("signaling/bridge/application_control.rs", 2),
             ("signaling/bridge/card_note.rs", 1),
             ("signaling/bridge/cl_push.rs", 1),
             ("signaling/bridge/cl_write.rs", 3),
@@ -713,18 +752,19 @@ mod tests {
             ("signaling/bridge/review_reads.rs", 1),
             ("signaling/bridge/session_docs.rs", 3),
             ("signaling/bridge/tell_driver.rs", 1),
-            ("signaling/bridge/tray.rs", 15),
+            ("signaling/bridge/tray.rs", 17),
             ("signaling/bridge/turn_digest.rs", 2),
             ("signaling/bridge/util.rs", 3),
-            ("signaling/jsonrpc.rs", 3),
+            ("signaling/jsonrpc.rs", 4),
             ("storage/application_control.rs", 1),
             ("storage/control_watches.rs", 1),
             ("storage/exact_text.rs", 3),
             ("storage/feedback.rs", 3),
-            ("storage/findings.rs", 2),
+            ("storage/findings.rs", 4),
             ("storage/participants.rs", 1),
             ("storage/retrieval_events.rs", 1),
             ("storage/tray.rs", 8),
+            ("tauri_cmd/plugin_api.rs", 2),
         ]
         .into_iter()
         .map(|(f, n)| (f.to_string(), n))
