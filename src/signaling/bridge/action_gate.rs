@@ -3801,14 +3801,14 @@ impl SignalingBridge {
         let finding = &veto.finding_uid[..veto.finding_uid.len().min(8)];
         let why = if veto.gate_id.is_some() {
             format!(
-                "the reviewer's blocking finding {finding} names this publish. Fix what it \
+                "{NAMING_THE_GATE}{finding} names this publish. Fix what it \
                  raises and disposition the finding `fixed` (or rebut it), then re-issue — a \
                  re-issue is refused while the finding is open, and after that it queues for a \
                  fresh review"
             )
         } else {
             format!(
-                "the reviewer filed blocking finding {finding} naming no gate, which withdraws \
+                "{NAMING_NO_GATE}{finding} naming no gate, which withdraws \
                  every queued publish. If it is about this content, fix it and re-issue; if it \
                  is about something else, re-issue unchanged — the re-issue queues for a fresh \
                  review and the earlier finding does not veto it, so there is no need to \
@@ -4101,6 +4101,18 @@ fn parked_gate_text(
          NOT re-issue the command or assume it ran — call gate_status(\"{gate_id}\") \
          if you need the current state before continuing."
     )
+}
+
+/// How the reason of a withdrawal begins, before the finding's short id.
+const NAMING_THE_GATE: &str = "the reviewer's blocking finding ";
+const NAMING_NO_GATE: &str = "the reviewer filed blocking finding ";
+
+/// The short id of the finding that `line`, bot-hq's line about the withdrawal
+/// of `gate`, gives as its reason ([`SignalingBridge::withdraw_vetoed_row`]).
+pub(super) fn finding_that_withdrew<'a>(line: &'a str, gate: &str) -> Option<&'a str> {
+    let (which, why) = line.split_once(" withdrawn — ")?;
+    let why = why.strip_prefix(NAMING_THE_GATE).or_else(|| why.strip_prefix(NAMING_NO_GATE))?;
+    which.ends_with(gate).then(|| why.split(' ').next())?.filter(|id| !id.is_empty())
 }
 
 /// Does this finding withdraw this queued publish at settlement? Only an OPEN
@@ -10150,6 +10162,65 @@ mod tests {
         bridge.settle_after_a_read("s1", eyes).await;
         assert_eq!(status_of(storage, gate).await, "withdrawn");
         finding
+    }
+
+    /// A card that a finding withdrew is told as such: it went through the
+    /// queue, and a reviewer had something against it (R111-F2). The states'
+    /// names stay what they are.
+    #[tokio::test]
+    async fn a_card_withdrawn_by_a_finding_is_explained_by_it() {
+        let (data, repo) = (tempdir().unwrap(), tempdir().unwrap());
+        let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+        let _ring = ring_for(&bridge).await;
+        let review = |gate: String| {
+            let (bridge, storage) = (bridge.clone(), storage.clone());
+            async move { bridge.explain_tray_row(&storage.get_tray_entry(&gate).await.unwrap().unwrap()).await["review"].take() }
+        };
+        let cmd = format!("gh issue comment 5 --body-file {path}");
+        let (named, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+        let finding = withdrawn_by_a_finding(&bridge, &storage, eyes, &named).await;
+        let said = review(named).await;
+        let note = said["note"].as_str().unwrap();
+        assert!(note.starts_with("a reviewer's blocking finding withdrew this card") && !note.contains("no reviewer was asked"), "{said}");
+        assert_eq!((&said["status"], &said["finding"]["id"]), (&"unrecorded".into(), &finding.as_str().into()), "{said}");
+        assert_eq!((&said["finding"]["by"], &said["finding"]["status"]), (&"eyes".into(), &"open".into()), "{said}");
+
+        // The finding is the one that did it, not one that was answered before
+        // the reviewer's turn ended. One that names no gate withdraws all that
+        // were queued before it, whatever was filed about the one or the other.
+        let blocking = crate::storage::FindingSeverity::Blocking;
+        let file = |what: &str, gate: Option<String>| bridge.eyes_flag_for_gate("s1".into(), "eyes".into(), blocking, what.into(), None, gate);
+        for (n, broad) in [(7, false), (8, true)] {
+            let (gate, _) = queued(bridge.park_gated_command("s1", "hands", &format!("gh issue close {n}")).await.unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let answered = file("answered in time", Some(gate.clone())).await.unwrap();
+            let fixed = crate::storage::FindingStatus::Fixed;
+            storage.disposition_finding("s1", &answered, fixed, Some("done"), "hands").await.unwrap();
+            let did_it = file(&format!("stop {n}"), (!broad).then(|| gate.clone())).await.unwrap();
+            storage.commit_delivery(eyes, &[(body_row_of(&storage, &gate).await, None)]).await.unwrap();
+            bridge.settle_after_a_read("s1", eyes).await;
+            assert_eq!(status_of(&storage, &gate).await, "withdrawn");
+            let said = review(gate.clone()).await;
+            assert_eq!(said["finding"]["id"], did_it.as_str(), "{said}");
+
+            // Without the line that names it, nobody is named for it.
+            sqlx::query("DELETE FROM messages WHERE content LIKE '%' || ? || ' withdrawn%'").bind(&gate).execute(storage.pool()).await.unwrap();
+            let said = review(gate).await;
+            assert!(said["finding"].is_null() && said["note"].as_str().unwrap().contains("which one is not known"), "{said}");
+            assert_eq!(said["related_findings"].as_array().map(Vec::len), Some(if broad { 1 } else { 2 }), "{said}");
+            storage.disposition_finding("s1", &did_it, fixed, Some("done"), "hands").await.unwrap();
+        }
+
+        // One its asker took back, and one that nobody was asked to read.
+        std::fs::write(&path, "Another text.").unwrap();
+        let (back, _) = queued(bridge.park_gated_command("s1", "hands", &cmd).await.unwrap());
+        assert!(bridge.withdraw_question(&back, Some("hands")).await);
+        bridge.register_session_reviewers("s1".into(), Vec::new());
+        let (unread, ..) = parked(bridge.park_gated_command("s1", "hands", "echo a-report").await.unwrap());
+        for gate in [back, unread] {
+            let said = review(gate).await;
+            assert!(!said["note"].as_str().unwrap().contains("finding") && said["finding"].is_null(), "{said}");
+        }
     }
 
     /// A finding that withdrew a card holds the same command until it is

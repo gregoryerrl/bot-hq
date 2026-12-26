@@ -783,6 +783,17 @@ impl Storage {
         Ok(res.rows_affected())
     }
 
+    /// bot-hq's line that says why it withdrew this queued gate.
+    pub(crate) async fn withdrawal_line(&self, session_id: &str, choice_id: &str) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT content FROM messages WHERE session_id = ? AND origin = 'system' AND kind = 'system_notice' \
+               AND instr(content, ?) = 1 AND instr(content, ?) > 0 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(session_id).bind(super::row_begins::WITHDRAWN).bind(format!(" {choice_id} withdrawn "))
+        .fetch_optional(&self.pool).await
+        .with_context(|| format!("reading why gate {choice_id} was withdrawn"))
+    }
+
     /// Record the SHA-256 of a gated command's body files (0084) — the content
     /// its review covered, re-checked when the user approves it.
     pub async fn set_tray_body_sha(&self, choice_id: &str, sha: &str) -> Result<()> {

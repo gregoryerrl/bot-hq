@@ -875,6 +875,29 @@ impl SignalingBridge {
             "note":"Agents are available or orienting. Send after start (retry the same message request_id if it was queued while dormant). Resume explicitly to release Pause or a declared halt."}))
     }
 
+    /// The finding that withdrew this gate, as the line in the channel says it,
+    /// and the blocking findings that name the gate. Those alone do not tell
+    /// which one did it: one may have been answered before the reviewer's turn
+    /// ended, and one that names no gate withdraws every gate.
+    async fn findings_behind_a_withdrawal(&self, row: &crate::storage::SessionTrayEntry) -> (Option<crate::storage::Finding>, Vec<crate::storage::Finding>) {
+        let Some(storage) = self.storage_handle().await else { return (None, Vec::new()) };
+        let read = async {
+            anyhow::Ok((storage.withdrawal_line(&row.session_id, &row.choice_id).await?, storage.findings_for_session(&row.session_id).await?))
+        };
+        let (line, findings) = read.await.unwrap_or_else(|e| {
+            tracing::warn!(gate = %row.choice_id, error = %e, "what withdrew a card could not be read");
+            (None, Vec::new())
+        });
+        let blocking = || findings.iter().filter(|f| f.severity == "blocking");
+        let id = line.as_deref().and_then(|line| super::action_gate::finding_that_withdrew(line, &row.choice_id));
+        let mut named = blocking().filter(|f| id.is_some_and(|id| f.finding_uid.starts_with(id)));
+        let did_it = match (named.next(), named.next()) {
+            (Some(one), None) => Some(one.clone()),
+            _ => None,
+        };
+        (did_it, blocking().filter(|f| f.gate_id.as_deref() == Some(row.choice_id.as_str())).cloned().collect())
+    }
+
     /// The tray row in plain words, for a controller reading a card (feedback
     /// #143): the reviewer's read as recorded (or why there is none), whether
     /// the body files the review covered still match, and the decision. A
@@ -894,7 +917,24 @@ impl SignalingBridge {
             ReviewState::Unrecorded => ("unrecorded", "no structured review provenance on this row (a card older than the column, or one that never went through the review queue); this is not evidence that it was unreviewed — read the prompt"),
         };
         let mut review = json!({"status": status, "by": row.reviewed_by, "at": row.reviewed_at, "note": note});
-        if state == ReviewState::Unrecorded {
+        // The gate had its place in the queue, and a reviewer's finding ended it
+        // there: no read is recorded, and "filed nothing blocking" is not so.
+        let withdrawn_by_a_finding =
+            row.status == "withdrawn" && row.picked_option.as_deref() == Some(crate::storage::FINDING_WITHDRAWAL_REASON);
+        if withdrawn_by_a_finding {
+            let (did_it, related) = self.findings_behind_a_withdrawal(row).await;
+            review["note"] = json!(match did_it {
+                Some(_) => "a reviewer's blocking finding withdrew this card, so it never reached the user; `finding` is the one",
+                None => "a reviewer's blocking finding withdrew this card, so it never reached the user; which one is not known, and `related_findings` are those that name this card",
+            });
+            let shown = |f: &crate::storage::Finding| json!({"id": f.finding_uid, "by": f.agent, "at": f.created_at, "status": f.status});
+            match did_it {
+                Some(f) => review["finding"] = shown(&f),
+                None => review["related_findings"] = related.iter().map(shown).collect(),
+            }
+        }
+        let unrecorded = state == ReviewState::Unrecorded && !withdrawn_by_a_finding;
+        if unrecorded {
             // Which of the two it is, by the row's date.
             let old = match self.storage_handle().await {
                 Some(storage) => storage.asked_before_reviews_were_recorded(&row.choice_id).await.unwrap_or_else(|e| {
@@ -910,7 +950,7 @@ impl SignalingBridge {
             }
         }
         // Feedback #256: this command as an earlier gate, and that gate's read.
-        if state == ReviewState::Unrecorded {
+        if unrecorded {
             if let Some(storage) = self.storage_handle().await {
                 match storage.earlier_read(&row.choice_id).await {
                     Ok(Some(read)) => {
