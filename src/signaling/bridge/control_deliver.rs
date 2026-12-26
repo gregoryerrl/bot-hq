@@ -271,6 +271,10 @@ impl SignalingBridge {
                 done.why = failed.map(|e| format!("resumed, and a step of it failed: {e}"));
                 return done;
             }
+            failed if did.halt_unreadable => {
+                let failed = failed.map(|e| format!(" A step of the resume failed too: {e}")).unwrap_or_default();
+                done.why = Some(format!("bot-hq could not read whether a halt stands. The message waits. Read session and call resume when it is free.{failed}"));
+            }
             // A second `send` would find nothing to release.
             failed if did.ring_missed => {
                 let failed = failed.map(|e| format!("; a step of the resume failed too: {e}")).unwrap_or_default();

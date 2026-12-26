@@ -437,6 +437,8 @@ pub(crate) struct Resumed {
     pub ring_released: bool,
     /// Nothing stands any more, and the ring did not take the release.
     pub ring_missed: bool,
+    /// The last halt read failed, so the ring was left at rest.
+    pub halt_unreadable: bool,
 }
 
 /// What a resume says that found another halt than the one its caller read.
@@ -2478,7 +2480,11 @@ impl AppState {
     /// has put aside the one it may. A halt that stands, or that cannot be
     /// read, keeps the ring at rest. `checked` hears what became of it.
     async fn release_ring_if_free(&self, session_id: &str, mentions: Vec<i64>, restarts_rotation: bool, checked: Option<Checked<'_>>) {
-        if !matches!(self.storage.session_halt_snapshot(session_id).await, Ok(None)) {
+        let standing = self.storage.session_halt_snapshot(session_id).await;
+        if !matches!(standing, Ok(None)) {
+            if let Some(checked) = checked.filter(|_| standing.is_err()) {
+                checked.did(|did| did.halt_unreadable = true);
+            }
             self.bridge.set_session_awaiting(session_id, "", false).await;
             return;
         }

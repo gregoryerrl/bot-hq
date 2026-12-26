@@ -456,6 +456,29 @@ async fn a_message_does_not_release_a_halt_that_came_after_the_check() {
     }
 }
 
+#[tokio::test]
+async fn an_unreadable_halt_after_release_keeps_the_ring_at_rest_without_claiming_a_new_halt() {
+    let mut r = Rooms::new().await;
+    r.h.room("w").await;
+    r.h.f.state.ensure_session_started("w").await.unwrap();
+    r.storage().declare_session_halt("w", "hands", "done").await.unwrap();
+    // The checked halt clears, but the next snapshot cannot decode its row.
+    r.sql("CREATE TRIGGER unreadable AFTER UPDATE OF halt_reason ON sessions \
+           WHEN NEW.id = 'w' AND NEW.halt_reason IS NULL BEGIN \
+           UPDATE sessions SET halt_reason = CAST(X'80' AS TEXT) WHERE id = 'w'; END").await;
+    r.told();
+    let reply = r.deliver("w", "n1", "Go on.").await.unwrap();
+    let (started, resumed, said) = did(&reply);
+    assert!(!started && !resumed, "{reply}");
+    assert_eq!(reply["released"]["halt"]["by"], "hands", "{reply}");
+    assert!(r.storage().session_halt_snapshot("w").await.is_err());
+    let why = said.unwrap();
+    assert!(why.contains("could not read whether a halt stands") && why.contains("call resume"), "{reply}");
+    assert!(!why.contains("another halt"), "{reply}");
+    assert_eq!(r.told(), [r.seat_of("w", "hands").await], "called, never released");
+    r.h.f.end().await;
+}
+
 /// A Pause carried across a relaunch, over a halt whose wake fell due: the
 /// resume fires that halt's wake and no other's. One that took its place after
 /// the check stands, also when its own wake is due. The reply says what this
