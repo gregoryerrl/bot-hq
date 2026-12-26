@@ -484,7 +484,7 @@ pub fn tool_descriptors() -> &'static [ToolDescriptor] {
                     },
                     "run_not_after": {
                         "type": "string",
-                        "description": "A RUN WINDOW's end, RFC3339 UTC (e.g. 2026-10-13T01:24:00Z), at most 24 h ahead. The command parks; the user approves any time; after this it is refused. Give it when the command may run only in a slot (a deploy window)."
+                        "description": "Run window end, RFC3339 UTC (e.g. 2026-10-13T01:24:00Z), up to 24 h ahead. Parks for approval. The window bounds only the start. Late starts are refused. Before a later step with this deadline, check UTC again."
                     },
                     "run_not_before": {
                         "type": "string",
@@ -1373,6 +1373,16 @@ mod tests {
         let registered: Vec<&str> = tool_descriptors().iter().map(|t| t.name).collect();
         for name in ALWAYS_LOADED_TOOLS {
             assert!(registered.contains(name), "`{name}` is in ALWAYS_LOADED_TOOLS but not registered");
+        }
+    }
+
+    #[test]
+    fn a_run_window_bounds_only_the_start() {
+        let gate = tool_descriptors().iter().find(|d| d.name == "action_gate").unwrap();
+        let example = gate.input_schema["properties"]["run_not_after"]["description"].as_str().unwrap();
+        for text in [example, crate::agents::GENERAL_RULES] {
+            assert!(text.contains("The window bounds only the start."));
+            assert!(text.contains("check UTC again"));
         }
     }
 

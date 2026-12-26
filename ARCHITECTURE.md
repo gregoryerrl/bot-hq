@@ -3150,6 +3150,7 @@ refusal — `is_scheduled` (`bridge/tray.rs`), the one predicate the tray view's
 `scheduled` flag, the Cancel and `gate_status` ("approved, SCHEDULED") share.
 The window bounds the START of the run: a run that started inside it may finish
 after its end, and the card says so (#170).
+For example, if a script checks a build and then deploys, check UTC again immediately before deploying and skip that step if its deadline has passed.
 `spawn_scheduled_gate_runner` (started by `main.rs` after storage is wired)
 calls `start_due_gate_lines` (`bridge/gate_lines.rs`) every
 `SCHEDULED_GATE_TICK` (10 s): `due_scheduled_gates` reads the approved windowed
