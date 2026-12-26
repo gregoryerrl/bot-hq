@@ -1533,7 +1533,10 @@ impl SignalingBridge {
                     Ok(()) => Ok(ResolveOutcome::Delivered),
                     Err(decision) => {
                         let picked = decision.picked;
-                        let end = ChoiceEnd::Answered { halted_by: decision.halted_by };
+                        let end = match flipped {
+                            true => ChoiceEnd::Answered { halted_by: decision.halted_by },
+                            false => ChoiceEnd::Unanswered,
+                        };
                         // Nobody is waiting on the oneshot. For `ask_user_choice`
                         // that is the NORMAL case — the tool is non-blocking (rc3
                         // D35) and dropped its receiver at park time — so this is the

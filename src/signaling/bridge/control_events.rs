@@ -824,6 +824,27 @@ mod tests {
         storage.control_events_page(0, None, None, 100).await.unwrap().events
     }
 
+    #[tokio::test]
+    async fn a_duplicate_answer_that_takes_the_park_is_not_journaled_twice() {
+        let (bridge, storage, journal) = fixture().await;
+        let mut events = bridge.subscribe();
+        bridge.park_question_as("q".into(), "t", "hands", "Next?".into(), vec!["Yes".into(), "No".into()]).await.unwrap();
+        // The second caller can take the park after the first one has flipped
+        // the durable row but before it looks for the park. Give the winner
+        // the stored-row path and the loser the parked path deterministically.
+        let park = bridge.pending.lock().await.remove("q").unwrap();
+        bridge.resolve_choice("q", "Yes".into()).await.unwrap();
+        bridge.pending.lock().await.insert("q".into(), park);
+        bridge.resolve_choice("q", "No".into()).await.unwrap();
+        while let Ok(event) = events.try_recv() {
+            journal.record(&event).await;
+        }
+        let rows = rows(&storage).await;
+        let answers: Vec<_> = rows.iter().filter(|r| r.kind == "decision_resolved" && r.ref_id.as_deref() == Some("q"))
+            .map(|r| crate::storage::answer_parts(r.detail.as_deref().unwrap()).0).collect();
+        assert_eq!(answers, ["Yes"]);
+    }
+
     /// The journal reads an answer some time after it was given. The row names
     /// who held the session at the answer, not who does then; an answer to a
     /// card that is settled already is no second one.
