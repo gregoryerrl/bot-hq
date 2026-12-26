@@ -707,6 +707,32 @@ describe("the queue's reads", () => {
     expect(rows[1]).toHaveTextContent(/Review completed by eyes at 10:01Z/);
   });
 
+  it("tells the read once also where bot-hq wrote a warning under it, and keeps the warning", async () => {
+    const read = (at: string) => `\n\n✅ Review completed by eyes at ${at} — they received the whole text in a turn they completed, and filed nothing blocking.`;
+    const warning = "⚠ the script `check.sh`, pinned when this parked, has changed (seen 10:05Z UTC). While that is so an Approve is refused and nothing runs.";
+    // The agent's own words can hold such a line too: only bot-hq's, the last, goes.
+    const asked = `Run gated command in this session's repo?\n\`sh check.sh\`\n\nIt checks the build.${read("09:00Z (its own words)")}`;
+    settled = [
+      gate({
+        choice_id: "a",
+        status: "answered",
+        picked_option: "Reject",
+        decided_by: "the user",
+        answered_at: "2026-12-21T12:00:00Z",
+        command_text: "sh check.sh",
+        prompt: `${asked}${read("10:01Z (Dec 21)")}\n\n${warning}`,
+      }),
+    ];
+    renderQueue();
+    fireEvent.click(await screen.findByRole("button", { name: "Answered" }));
+    const row = await screen.findByRole("article");
+    fireEvent.click(within(row).getByRole("button"), { detail: 1 });
+    expect(row).toHaveTextContent(/It checks the build\..*its own words/);
+    expect(row).toHaveTextContent(/pinned when this parked, has changed/);
+    expect(row).toHaveTextContent(/Reviewed by eyes · /);
+    expect(row).not.toHaveTextContent(/10:01Z/);
+  });
+
   it("goes back a step at a time until every answered card is drawn", async () => {
     settled = Array.from({ length: LEDGER_STEP + 3 }, (_, i) =>
       card({ choice_id: `c${i}`, prompt: `Ask ${i}?`, status: "answered", picked_option: "Yes", decided_by: "the user", answered_at: new Date(Date.UTC(2026, 11, 21, 10, i)).toISOString() }),

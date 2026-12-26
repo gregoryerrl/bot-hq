@@ -92,9 +92,12 @@ export function gateQuestion(c: Pick<Card, "prompt" | "command_text">): string {
 
 /** A settled card's question for a surface that says the reviewer's read in the
  *  window's clock itself: without the line bot-hq wrote of that same read under
- *  the text, in UTC (`review_completed_note`). */
+ *  the text, in UTC (`review_completed_note`). It is the last of its kind, and
+ *  not always the last line: a warning can follow it, which stays. */
 export const askedWithoutRead = (c: Pick<Card, "prompt" | "command_text" | "review_state">): string =>
-  c.review_state === "reviewed" ? gateQuestion(c).replace(/\n+✅ Review completed[^\n]*\s*$/, "") : gateQuestion(c);
+  c.review_state === "reviewed"
+    ? gateQuestion(c).replace(/\n+✅ Review completed[^\n]*(?![\s\S]*\n✅ Review completed)/, "")
+    : gateQuestion(c);
 
 /** What a card asks, on one line: its first line that says something, else its
  *  kind. The host asks the same thing over every gated command, so such a card
