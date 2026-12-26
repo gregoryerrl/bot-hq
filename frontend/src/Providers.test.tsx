@@ -197,6 +197,7 @@ describe("Providers — the slot-shaped runtime wire", () => {
     localStorage.setItem("bothq:draft:s2", newer.text);
     localStorage.setItem("bothq:draft:s2:files", "attached");
     useTrayStaging.getState().stage("s2", "pick", "Yes");
+    useTrayStaging.getState().stage("s2", "answered", "No");
     let release!: () => void;
     const pending = new Promise<void>((done) => { release = done; });
     let reads = 0;
@@ -210,7 +211,7 @@ describe("Providers — the slot-shaped runtime wire", () => {
       await pending;
       if (caseName === "taken back") localStorage.setItem("bothq:draft:s2", "now mine");
     });
-    emit("session:stage_delivered", { session_id: "s2", id: "A" });
+    emit("session:stage_delivered", { session_id: "s2", id: "A", choice_ids: ["answered"] });
     await Promise.resolve();
     expect(reads).toBe(0);
     release();
@@ -220,7 +221,9 @@ describe("Providers — the slot-shaped runtime wire", () => {
     if (caseName === "newer") expect(client.getQueryData(key)).toEqual(newer);
     expect(localStorage.getItem("bothq:draft:s2")).toBe(caseName === "taken back" ? "now mine" : newer.text);
     expect(localStorage.getItem("bothq:draft:s2:files")).toBe("attached");
-    expect(useTrayStaging.getState().staged.s2).toEqual({ pick: "Yes" });
+    expect(useTrayStaging.getState().staged.s2).toEqual(
+      caseName === "failed" ? { pick: "Yes", answered: "No" } : { pick: "Yes" },
+    );
     expect(useTrayStaging.getState().delivered.s2).toBe(tick);
     localStorage.removeItem("bothq:draft:s2");
     localStorage.removeItem("bothq:draft:s2:files");
@@ -234,7 +237,8 @@ describe("Providers — the slot-shaped runtime wire", () => {
       const key = ["get_staged_response", { sessionId }];
       const draft = "bothq:draft:fast";
       const files = draft + ":files";
-      const fire = () => emit("session:stage_delivered", { session_id: sessionId, id: "A", choice_ids: ["q"] });
+      const sent = scenario === "sent" || scenario === "before reply";
+      const fire = () => emit("session:stage_delivered", { session_id: sessionId, id: "A", choice_ids: sent ? ["q"] : [] });
       const held = { id: "A", text: "queued", picks: [] };
       let slot: typeof held | null = null;
       let client!: import("@tanstack/react-query").QueryClient;
@@ -292,7 +296,6 @@ describe("Providers — the slot-shaped runtime wire", () => {
           if (scenario !== "before reply") fire();
           await inTurn(sessionId, async () => {});
         });
-        const sent = scenario === "sent" || scenario === "before reply";
         expect(localStorage.getItem(draft)).toBe(sent ? null : scenario === "refused" ? held.text : "typing again");
         expect(localStorage.getItem(files)).toBe(sent ? null : "attached");
         expect(state().staged[sessionId]).toEqual(sent ? undefined : { q: "Yes" });

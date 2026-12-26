@@ -34,7 +34,7 @@ interface TrayStagingStore {
   handOver: (sessionId: string, choiceIds: readonly string[], over?: boolean) => void;
   /** Send clears unheld picks. A stage delivery consumes only the named
    *  answers, even when a later press changed the pick for that card. */
-  clear: (sessionId: string, delivered?: readonly string[]) => void;
+  clear: (sessionId: string, delivery?: { choiceIds: readonly string[]; clearBox: boolean }) => void;
   delivered: Record<string, number>;
   /** An outstanding Stage press outlives the page that made it. */
   staging: Record<string, boolean>;
@@ -92,18 +92,19 @@ export const useTrayStaging = create<TrayStagingStore>((set) => ({
     set((s) => ({
       held: { ...s.held, [sessionId]: [...without(s.held[sessionId], choiceIds), ...(over ? [] : choiceIds)] },
     })),
-  clear: (sessionId, delivered) =>
+  clear: (sessionId, delivery) =>
     set((s) => {
-      if (!s.staged[sessionId] && !delivered) return s;
+      if (!s.staged[sessionId] && !delivery?.clearBox) return s;
+      const delivered = delivery?.choiceIds;
       const staged = { ...s.staged };
       const kept = Object.entries(s.staged[sessionId] ?? {}).filter(([id]) =>
         delivered ? !delivered.includes(id) : s.held[sessionId]?.includes(id),
       );
       if (kept.length > 0) staged[sessionId] = Object.fromEntries(kept);
       else delete staged[sessionId];
-      // Advance the live composer's tick together with clearing the picks.
+      // The tick also empties a mounted composer, which may hold newer words.
       const held = delivered ? { ...s.held, [sessionId]: without(s.held[sessionId], delivered) } : s.held;
-      return { staged, held, delivered: delivered
+      return { staged, held, delivered: delivery?.clearBox
         ? { ...s.delivered, [sessionId]: (s.delivered[sessionId] ?? 0) + 1 }
         : s.delivered };
     }),

@@ -437,17 +437,20 @@ The delivery event carries the session and stage ids and the ids of the
 response's answered cards. It carries no answer text. One listener for both
 shells (`StageDeliverySync`) reads the slot in order with changes to it, even
 when the session page is closed. A newer stage stays in view. A failed read
-clears nothing. A null cache entry when the event arrives usually means the
-user owns the draft. But the ring can take a response before the first read
+clears nothing. After a successful read, the window removes picks on those
+answered cards even if a newer stage or draft stays.
+
+A null cache entry when the event arrives usually means the user owns the
+draft. But the ring can take a response before the first read
 after staging. The session composer keeps the box read-only during the Stage
 call and its refetch, even if the turn ends or the page is reopened. The
-pending flag belongs to that session. It marks a successful Stage in the same
+pending flag belongs to that session. The composer marks a successful Stage in the same
 queue as the delivery handler. An edit or take-back, even one too late,
 removes the mark. If the cache was null and no mark stands, the draft stays.
-Otherwise an empty slot clears the delivered draft, files and only the picks
-on those answered cards. It advances the composer's delivery tick. A draft
-taken back during the wait stays. Every failed delivery asks for another read after
-restoring the stage, even when it stands alone.
+Otherwise an empty slot clears the delivered draft and files and advances
+the composer's delivery tick. A draft taken back during the wait stays. Every
+failed delivery asks for another read after restoring the stage, even when
+it stands alone.
 A restart restores the stored words as one response. **It loses the staged
 picks. A crash after posting but before clearing the stored text can deliver
 that text twice.** Only a pending card accepts an answer. A failed pick can

@@ -69,17 +69,20 @@ export function StageDeliverySync() {
       const slot = await invoke<StagedResponseView | null>("get_staged_response", { sessionId });
       await client.cancelQueries({ queryKey: key });
       client.setQueryData(key, slot);
-      if (!delivered || slot) return;
+      if (!delivered) return;
       const { stagedBox, markBox } = useTrayStaging.getState();
       const ours = stagedBox[sessionId];
-      if (ours) markBox(sessionId, false);
-      if ((empty && !ours) || before !== returned() || attachments !== files()) return;
+      if (!slot && ours) markBox(sessionId, false);
       // ChatInput itself drops the draft key once the press succeeds.
       const current = draft();
-      if (words !== current && !(ours && current === null)) return;
-      localStorage.removeItem(draftKeyFor(sessionId));
-      localStorage.removeItem(draftFilesKeyFor(sessionId));
-      useTrayStaging.getState().clear(sessionId, delivered);
+      const clearBox = !slot && (!empty || !!ours) && before === returned() && attachments === files()
+        && (words === current || (!!ours && current === null));
+      if (clearBox) {
+        localStorage.removeItem(draftKeyFor(sessionId));
+        localStorage.removeItem(draftFilesKeyFor(sessionId));
+      }
+      // An answered card is settled even when the draft belongs to a later press.
+      useTrayStaging.getState().clear(sessionId, { choiceIds: delivered, clearBox });
       void client.invalidateQueries({ queryKey: ["list_session_tray", { sessionId }] });
     }).catch(() => {}); // A failed read authorizes no cleanup.
   };
