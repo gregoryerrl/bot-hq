@@ -598,6 +598,36 @@ async fn a_resume_whose_row_fails_can_be_repeated() {
     }
 }
 
+/// A ring that does not take the release deals nothing: the reply says so and
+/// names the call that tells it again.
+#[tokio::test]
+async fn a_resume_the_ring_does_not_take_is_not_told_as_one() {
+    for full in [true, false] {
+        let mut r = Rooms::new().await;
+        r.h.room("w").await;
+        r.h.f.state.ensure_session_started("w").await.unwrap();
+        r.storage().declare_session_halt("w", "hands", "done").await.unwrap();
+        r.told();
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(SequencerCommand::Resume).unwrap();
+        let _kept = full.then_some(rx);
+        let bridge = r.h.f.state.bridge.clone();
+        bridge.register_session_sequencer("w".into(), tx).await;
+        let reply = r.deliver("w", "n1", "Go on.").await.unwrap();
+        let (started, resumed, said) = did(&reply);
+        assert!(!started && !resumed, "full {full}: {reply}");
+        assert!(said.unwrap().contains("did not take the release") && said.unwrap().ends_with("call resume"), "full {full}: {reply}");
+        assert_eq!(reply["released"]["halt"]["by"], "hands", "full {full}: {reply}");
+        assert_eq!(r.h.halt_of("w").await, None, "full {full}");
+
+        let (tx, mut heard) = mpsc::channel(8);
+        bridge.register_session_sequencer("w".into(), tx).await;
+        r.h.rpc(json!({"action": "resume", "session_id": "w"})).await.unwrap();
+        assert!(matches!(heard.try_recv(), Ok(SequencerCommand::UserMessage { .. })), "full {full}: the resume it names releases the ring");
+        r.h.f.end().await;
+    }
+}
+
 /// A real ring at rest with no halt deals the message at once, and its turn
 /// is not told as one the message waits for.
 #[tokio::test]

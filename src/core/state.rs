@@ -387,9 +387,11 @@ pub(crate) struct Resumed {
     pub started: bool,
     pub pause_lifted: bool,
     pub halt_released: bool,
-    /// The ring was told, so a turn may be dealt. Not when a halt that came
-    /// meanwhile stands.
+    /// The ring took the release, so a turn may be dealt. Not when a halt that
+    /// came meanwhile stands.
     pub ring_released: bool,
+    /// Nothing stands any more, and the ring did not take the release.
+    pub ring_missed: bool,
 }
 
 /// What a resume says that found another halt than the one its caller read.
@@ -2385,24 +2387,26 @@ impl AppState {
     }
 
     /// The one call that releases the ring. Its two callers see to the halt:
-    /// [`Self::user_responded`] and [`Self::release_ring_if_free`].
-    async fn release_ring(&self, session_id: &str, mentions: Vec<i64>, restarts_rotation: bool, answer_for: Option<String>) {
+    /// [`Self::user_responded`] and [`Self::release_ring_if_free`]. Returns
+    /// whether the ring took it.
+    async fn release_ring(&self, session_id: &str, mentions: Vec<i64>, restarts_rotation: bool, answer_for: Option<String>) -> bool {
         self.bridge
             .notify_ring_user_message(session_id, mentions, restarts_rotation, answer_for.into_iter().collect())
-            .await;
+            .await
     }
 
     /// Release the ring unless a halt stands, which clears nothing: the caller
     /// has put aside the one it may. A halt that stands, or that cannot be
-    /// read, keeps the ring at rest. Returns whether the ring was told.
-    async fn release_ring_if_free(&self, session_id: &str, mentions: Vec<i64>, restarts_rotation: bool) -> bool {
-        let free = matches!(self.storage.session_halt_snapshot(session_id).await, Ok(None));
-        if free {
-            self.release_ring(session_id, mentions, restarts_rotation, None).await;
-        } else {
+    /// read, keeps the ring at rest. `checked` hears what became of it.
+    async fn release_ring_if_free(&self, session_id: &str, mentions: Vec<i64>, restarts_rotation: bool, checked: Option<Checked<'_>>) {
+        if !matches!(self.storage.session_halt_snapshot(session_id).await, Ok(None)) {
             self.bridge.set_session_awaiting(session_id, "", false).await;
+            return;
         }
-        free
+        let taken = self.release_ring(session_id, mentions, restarts_rotation, None).await;
+        if let Some(checked) = checked {
+            checked.did(|did| (did.ring_released, did.ring_missed) = (taken, !taken));
+        }
     }
 
     /// Clear exactly the halt a caller read; `false` when it stands no more.
@@ -2843,10 +2847,7 @@ impl AppState {
                 if checked.is_some() || halt_wake.is_some() {
                     let mut mentions = Vec::new();
                     summon_too(&mut mentions);
-                    let released = self.release_ring_if_free(session_id, mentions, restarts_rotation).await;
-                    if let Some(checked) = checked {
-                        checked.did(|did| did.ring_released = released);
-                    }
+                    self.release_ring_if_free(session_id, mentions, restarts_rotation, checked).await;
                 }
                 // No other release follows, so nothing else would end the handoff.
                 if let Some((token, _)) = halt_wake {
@@ -2871,21 +2872,16 @@ impl AppState {
             Some(checked) => {
                 // The checked halt and no other; a wake that fired has cleared
                 // it. What cannot be cleared stands.
-                let mut cleared = false;
                 if let Some(halt) = checked.halt {
                     match self.clear_checked_halt(session_id, halt).await {
-                        Ok(now) => cleared |= now,
+                        Ok(cleared) => checked.did(|did| did.halt_released |= cleared),
                         Err(e) => tracing::warn!(session_id, ?e, "the halt a resume was to release could not be cleared"),
                     }
                 }
                 // Another one, declared while this resume was under way, keeps
                 // the ring at rest: the row above tells the session of the
                 // resume only.
-                let released = self.release_ring_if_free(session_id, mentions, restarts_rotation).await;
-                checked.did(|did| {
-                    did.halt_released |= cleared;
-                    did.ring_released = released;
-                });
+                self.release_ring_if_free(session_id, mentions, restarts_rotation, Some(checked)).await;
             }
         }
         if let Some((token, _)) = halt_wake {

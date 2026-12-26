@@ -1388,8 +1388,9 @@ The resume clears the very halt that passed the check, or none: when another one
 stands by then it is refused and the message waits. It clears it after its own
 row is stored, so a row that fails leaves the halt standing and the same `send`
 again resumes; a Pause lifted or a due wake fired by then is told to the ring all
-the same (`release_ring_if_free`). Never released: a pending
-approval gate, a Pause that
+the same (`release_ring_if_free`). A ring that does not take it (its channel full
+or closed) is not told as `resumed`: `why` says so and names `resume`. Never
+released: a pending approval gate, a Pause that
 is not this controller's (a held Pause with no row counts as somebody else's), a
 meeting's work hold, another controller's hold, a halt that waits for a restart
 or whose link cannot be read, and a provider limit's halt whose countdown still runs. A
