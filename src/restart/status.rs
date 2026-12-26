@@ -341,19 +341,14 @@ pub(crate) struct Trouble {
     pub needs_you: bool,
 }
 
-/// The newest restart's [`Trouble`]; `None` when it went well, was cancelled,
-/// gave up waiting, still runs, or when there was none. `launched_by`: the
-/// restart whose supervisor launched this process. What a restart left bot-hq
-/// short of is true of the process it launched, and of no later start.
-pub(crate) fn last_trouble(local: &Path, launched_by: Option<&str>) -> Result<Option<Trouble>> {
-    let Some(record) = records(local)?.into_iter().next() else { return Ok(None) };
-    let steps = record.milestones()?;
-    let Some(end) = outcome(&steps) else { return Ok(None) };
-    let (short, what) = match end.step.as_str() {
-        "window-passed" | "candidate-serving-unsupervised" | "cancelled" | "gave-up" => return Ok(None),
+/// What an outcome says to the user, and whether it leaves the process that
+/// the restart launched short of something; `None` when it is no trouble.
+fn said_of(outcome: &str) -> Option<(bool, &'static str)> {
+    Some(match outcome {
+        "window-passed" | "candidate-serving-unsupervised" | "cancelled" | "gave-up" => return None,
         // Nothing is started after it: a window that reads this stands on
         // what a person decided since.
-        "db-kept-for-decision" => return Ok(None),
+        "db-kept-for-decision" => return None,
         "build-failed" => (false, "its build failed, and bot-hq went on with the build it ran"),
         "candidate-refused" => (false, "the new build did not pass its checks, and bot-hq went on with the build it ran"),
         "handover-failed" | "stop-failed" => (false, "bot-hq could not be stopped for it, and the new build was not started"),
@@ -362,7 +357,31 @@ pub(crate) fn last_trouble(local: &Path, launched_by: Option<&str>) -> Result<Op
         "schemas-unexpected" => (true, "the new build runs, but its databases are not at the versions it declared"),
         "crashed-after-window" => (false, "the new build started, and then ended unexpectedly"),
         _ => (false, "it did not end with the new build running"),
-    };
+    })
+}
+
+/// What the restart `id` left the process it launched short of, where its
+/// record is there and says so.
+fn left_short(local: &Path, id: &str) -> Option<Trouble> {
+    let steps = Record::open(local, id).ok()?.milestones().ok()?;
+    let end = outcome(&steps)?;
+    let (short, what) = said_of(&end.step)?;
+    short.then(|| Trouble { at: end.at.clone(), what: what.to_owned(), needs_you: true })
+}
+
+/// The [`Trouble`] of the restart whose supervisor launched this process
+/// (`launched_by`) while it left bot-hq short of something: that is true of
+/// this process whatever a newer restart came to, and of no later start.
+/// Otherwise the newest restart's; `None` when it went well, was cancelled,
+/// gave up waiting, still runs, or when there was none.
+pub(crate) fn last_trouble(local: &Path, launched_by: Option<&str>) -> Result<Option<Trouble>> {
+    if let Some(trouble) = launched_by.and_then(|id| left_short(local, id)) {
+        return Ok(Some(trouble));
+    }
+    let Some(record) = records(local)?.into_iter().next() else { return Ok(None) };
+    let steps = record.milestones()?;
+    let Some(end) = outcome(&steps) else { return Ok(None) };
+    let Some((short, what)) = said_of(&end.step) else { return Ok(None) };
     let needs_you = short && launched_by == Some(record.id.as_str());
     if short && !needs_you {
         return Ok(None);
@@ -687,6 +706,34 @@ mod tests {
         assert_eq!(said(&["schemas-unexpected"]), Some(true));
         assert_eq!(read(&["old-degraded"], false), None, "a start since then is another process");
         assert_eq!(read(&["db-kept-for-decision"], false), None);
+    }
+
+    /// What a restart left the running process short of stands while that
+    /// process runs, whatever a newer restart came to; a process that another
+    /// restart launched is not short of it.
+    #[test]
+    fn what_this_process_is_short_of_outlasts_newer_restarts() {
+        for left in ["old-degraded", "schemas-unexpected"] {
+            let local = tempfile::tempdir().unwrap();
+            let owner = Owner::take(local.path()).unwrap();
+            let ended = |step: &str| {
+                // Their ids are in the order of their milliseconds.
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                let record = owner.schedule(&crate::restart::record::tests::request()).unwrap();
+                record.mark(step, "").unwrap();
+                record.id
+            };
+            let seen = |launched_by: &str| last_trouble(local.path(), Some(launched_by)).unwrap().map(|t| (t.needs_you, t.what));
+            let launched = ended(left);
+            let short = seen(&launched).unwrap();
+            assert!(short.0);
+            for (newer, of_that_one) in [("waiting", None), ("cancelled", None), ("build-failed", Some(false)), ("window-passed", None)] {
+                let id = ended(newer);
+                assert_eq!(seen(&launched).as_ref(), Some(&short), "{newer}");
+                assert_eq!(seen(&id).map(|t| t.0), of_that_one, "{newer}");
+            }
+            assert_eq!(seen("r-gone"), None, "without its record the newest one is judged");
+        }
     }
 
     #[test]
