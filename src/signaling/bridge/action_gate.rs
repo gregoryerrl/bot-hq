@@ -2963,7 +2963,9 @@ impl SignalingBridge {
         // An edit replaces a text, so its body alone does not say what it does
         // (feedback #260). It is covered only while the live text is the one a
         // delivered diff of this same edit was made against. A live text that
-        // moved, cannot be read, or was never shown goes to the reviewer.
+        // moved, cannot be read, or was never shown goes to the reviewer. The
+        // gate's own hash is that of the text it was first queued against, so
+        // which text a notice's diff shows is asked of the notice.
         let mut live_sha = None;
         if super::outward_body::replaces_a_body(command) {
             let queued = OutwardReview::Queued { reviewer_id: reviewer.id };
@@ -2974,10 +2976,10 @@ impl SignalingBridge {
                 Some(Err(_)) => return Ok(queued),
             };
             let shown = storage.edit_diff_rows(session_id, command, body_sha.as_deref(), &live, cursor).await?;
-            if !shown.iter().any(|row| matches!(
-                self.review_reads_of(session_id, |reads| reads.seen(reviewer.id, *row)),
-                super::review_reads::Seen::Read { .. }
-            )) {
+            if !shown.iter().any(|row| self.review_reads_of(session_id, |reads| {
+                reads.diff_against(*row) == Some(live.as_str())
+                    && matches!(reads.seen(reviewer.id, *row), super::review_reads::Seen::Read { .. })
+            })) {
                 return Ok(queued);
             }
             live_sha = Some(live);
@@ -3089,11 +3091,10 @@ impl SignalingBridge {
         // against the live body, not only the full new text (that diff is what
         // caught an undisclosed change, finding 79aa827f) — and the live body's
         // hash is re-checked before the approved edit runs (EYES, s-3158eb35).
-        let mut live_sha = None;
-        if let Some((section, sha)) = self.live_edit_section(session_id, command).await {
+        let live_edit = self.live_edit_section(session_id, command).await;
+        if let Some(edit) = &live_edit {
             body.push_str("\n\n");
-            body.push_str(&section);
-            live_sha = sha;
+            body.push_str(&edit.section);
         }
         let after_review = if approval_required { "park for the user" } else { "run automatically under auto_allow, with no user approval card" };
         let mut notice = match subject {
@@ -3187,8 +3188,8 @@ impl SignalingBridge {
             .await?;
         if let Some(secs) = run_timeout_secs { storage.set_tray_run_timeout_secs(&gate_id, secs).await?; }
         self.record_body_digest(session_id, &gate_id, command).await;
-        if let Some(sha) = live_sha {
-            if let Err(e) = storage.set_tray_live_body_sha(&gate_id, &sha).await {
+        if let Some(sha) = live_edit.as_ref().and_then(|edit| edit.live_sha.as_deref()) {
+            if let Err(e) = storage.set_tray_live_body_sha(&gate_id, sha).await {
                 tracing::warn!(%gate_id, error = %e, "could not record the live body's hash");
             }
         }
@@ -3209,6 +3210,7 @@ impl SignalingBridge {
                 .await;
             anyhow::bail!("outward publish could not be queued: the body row was not posted");
         };
+        self.note_diff_shown(session_id, row.message_id(), live_edit.as_ref().and_then(|edit| edit.shown_against()));
         storage.set_tray_body_row(&gate_id, row.message_id()).await?;
         self.summon_participant(session_id, reviewer_id).await;
         Ok((gate_id, false))
@@ -3249,12 +3251,11 @@ impl SignalingBridge {
         // gate keeps the live text it was queued against: a text that moved
         // since is refused at approval, whatever this notice shows. A gate
         // whose first notice could not read it records the one shown here.
-        let mut first_live = None;
-        if let Some((section, now)) = self.live_edit_section(session_id, command).await {
+        let live_edit = self.live_edit_section(session_id, command).await;
+        if let Some(edit) = &live_edit {
             body.push_str("\n\n");
-            body.push_str(&section);
-            first_live = now.clone().filter(|_| row.live_body_sha256.is_none());
-            if let (Some(then), Some(now)) = (&row.live_body_sha256, &now) {
+            body.push_str(&edit.section);
+            if let (Some(then), Some(now)) = (&row.live_body_sha256, &edit.live_sha) {
                 if then != now {
                     body.push_str(
                         "\n\n⚠ The live body changed after this gate was queued, so an approval refuses \
@@ -3299,8 +3300,9 @@ impl SignalingBridge {
         }
         // Before the notice: a revision whose live text is not on record is not
         // shown, because its approval would check nothing.
+        let first_live = live_edit.as_ref().and_then(|edit| edit.live_sha.as_deref()).filter(|_| row.live_body_sha256.is_none());
         if let Some(sha) = first_live {
-            if let Err(e) = storage.set_tray_live_body_sha(gate_id, &sha).await {
+            if let Err(e) = storage.set_tray_live_body_sha(gate_id, sha).await {
                 tracing::warn!(%gate_id, error = %e, "could not record the live body's hash of a revision");
                 return;
             }
@@ -3321,6 +3323,7 @@ impl SignalingBridge {
         else {
             return;
         };
+        self.note_diff_shown(session_id, posted.message_id(), live_edit.as_ref().and_then(|edit| edit.shown_against()));
         match storage.set_tray_body_row(gate_id, posted.message_id()).await {
             Ok(1) => {}
             Ok(_) => return,
@@ -3610,6 +3613,7 @@ impl SignalingBridge {
                             crate::storage::MessageKind::SystemNotice,
                             format!("{AGENT_CHANGE} this outstanding decision again ({}).\n\n{body}", row.choice_id), envelope)
                             .await.ok_or_else(|| anyhow::anyhow!("could not deliver the outstanding decision to the new roster"))?;
+                        self.review_reads_of(session, |reads| reads.same_diff(body_id, message.message_id()));
                         storage.set_tray_body_row(&row.choice_id, message.message_id()).await?;
                     }
                 }
@@ -9936,6 +9940,182 @@ exit "$(cat "$d/exit.txt" 2>/dev/null || echo 0)"
             assert!(notice.contains(&format!("-{now}")) && notice.contains(&format!("+{text}")), "{notice}");
             assert_eq!(notice.contains("an approval refuses this edit"), moved, "{notice}");
             assert_eq!(row.live_body_sha256, first.live_body_sha256);
+        }
+    }
+
+    /// A stand-in repository, its live text, and an edit queued against it.
+    #[cfg(unix)]
+    struct QueuedEdit {
+        bridge: Arc<SignalingBridge>,
+        storage: crate::storage::Storage,
+        eyes: i64,
+        repo: tempfile::TempDir,
+        draft: std::path::PathBuf,
+        command: String,
+        gate: String,
+        _ring: tokio::sync::mpsc::Receiver<crate::core::sequencer::SequencerCommand>,
+        _data: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl QueuedEdit {
+        async fn against(live: &str) -> Self {
+            let data = tempdir().unwrap();
+            let repo = tempdir().unwrap();
+            let (bridge, storage, eyes, path, _body) = outward_fixture(&data, &repo).await;
+            let _ring = ring_for(&bridge).await;
+            bridge.set_gh_program(fake_gh(repo.path()));
+            std::fs::write(repo.path().join("on-publish.sh"), "touch \"$d/published\"\n").unwrap();
+            let command = format!("./gh pr edit 5 --body-file {path}");
+            let draft = bridge.resolve_body_path("s1", "", &path).await;
+            let mut edit = Self { bridge, storage, eyes, repo, draft: draft.into(), command, gate: String::new(), _ring, _data: data };
+            edit.live(live);
+            edit.gate = edit.issued_and_queued().await;
+            edit
+        }
+
+        fn live(&self, body: &str) {
+            let json = serde_json::json!({"body": body, "url": "https://github.com/o/r/pull/5"}).to_string();
+            std::fs::write(self.repo.path().join("live.json"), json).unwrap();
+        }
+
+        fn live_unreadable(&self) {
+            std::fs::write(self.repo.path().join("live.json"), "not json").unwrap();
+        }
+
+        async fn issued_and_queued(&self) -> String {
+            queued(self.bridge.park_gated_command("s1", "hands", &self.command).await.unwrap()).0
+        }
+
+        async fn notice(&self) -> String {
+            message_by_id(&self.storage, body_row_of(&self.storage, &self.gate).await).await.content
+        }
+
+        async fn turn(&self, epoch: u64, end: super::super::TurnEnd) {
+            deal(&self.bridge, &self.storage, self.eyes, body_row_of(&self.storage, &self.gate).await, epoch).await;
+            self.bridge.reviewer_turn_ended("s1", self.eyes, epoch, end, false).await;
+        }
+
+        async fn read(&self, epoch: u64) {
+            self.turn(epoch, super::super::TurnEnd::Completed).await;
+            assert_eq!(status_of(&self.storage, &self.gate).await, "pending");
+        }
+
+        async fn rejected(&self) {
+            self.bridge.resolve_choice(&self.gate, "Reject".into()).await.unwrap();
+        }
+    }
+
+    /// What was read is one notice: its body AND the diff it showed. The edit is
+    /// revised while the live text is `other` (`None`: it cannot be read), read
+    /// there, rejected, and issued again with the first live text back.
+    #[cfg(unix)]
+    async fn revised_against_another_is_shown_again(other: Option<&str>) {
+        let edit = QueuedEdit::against("Text A.").await;
+        std::fs::write(&edit.draft, "A revised body.").unwrap();
+        match other {
+            Some(text) => edit.live(text),
+            None => edit.live_unreadable(),
+        }
+        assert_eq!(edit.issued_and_queued().await, edit.gate, "the revision of the same gate");
+        let notice = edit.notice().await;
+        assert_eq!((notice.contains("-Text B."), notice.contains("-Text A.")), (other.is_some(), false), "{notice}");
+        edit.read(1).await;
+        edit.rejected().await;
+
+        edit.live("Text A.");
+        let again = edit.issued_and_queued().await;
+        assert_ne!(again, edit.gate);
+        let shown = message_by_id(&edit.storage, body_row_of(&edit.storage, &again).await).await.content;
+        assert!(shown.contains("-Text A.") && shown.contains("+A revised body."), "{shown}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revision_shown_against_another_live_text_covers_nothing_for_the_first() {
+        revised_against_another_is_shown_again(Some("Text B.")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revision_shown_without_a_diff_covers_nothing_for_the_first_live_text() {
+        revised_against_another_is_shown_again(None).await;
+    }
+
+    /// The same at the user's card: the reviewer saw what the revised edit does
+    /// to another text than the one it would replace now, so nothing runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approval_refuses_an_edit_last_shown_against_another_live_text() {
+        let edit = QueuedEdit::against("Text A.").await;
+        std::fs::write(&edit.draft, "A revised body.").unwrap();
+        edit.live("Text B.");
+        assert_eq!(edit.issued_and_queued().await, edit.gate);
+        edit.read(1).await;
+        edit.live("Text A.");
+        let ResolveOutcome::DeliveredOutOfBand { body, .. } = edit.bridge.resolve_choice(&edit.gate, "Approve".into()).await.unwrap() else {
+            panic!("expected the result row");
+        };
+        assert!(body.contains("NOT RUN: the live body this edit replaces changed"), "{body}");
+        assert!(!edit.repo.path().join("published").exists(), "the edit did not run");
+    }
+
+    /// That refusal is the approval's. An automatic edit that was read runs as
+    /// before, and stops only for a live text that is not the first one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reviewed_automatic_edit_keeps_its_one_check_of_the_live_text() {
+        for (last, runs) in [("Text A.", true), ("Text C.", false)] {
+            let mut edit = QueuedEdit::against("Text A.").await;
+            edit.bridge.withdraw_question(&edit.gate, None).await;
+            tool_gate::save(edit._data.path(), &[gk("gh", GateMode::AutoAllow)]).unwrap();
+            let issue = || edit.bridge.action_gate("s1".into(), "hands".into(), edit.command.clone(), false);
+            let reply = issue().await.unwrap();
+            assert!(reply.contains("QUEUED for review under auto_allow"), "{reply}");
+            std::fs::write(&edit.draft, "A revised body.").unwrap();
+            edit.live("Text B.");
+            issue().await.unwrap();
+            edit.gate = edit.storage.queued_gate_for_command("s1", &edit.command).await.unwrap().unwrap();
+            assert!(edit.notice().await.contains("-Text B."));
+            edit.turn(1, super::super::TurnEnd::Completed).await;
+            edit.live(last);
+            edit.bridge.run_reviewed_auto_publications().await;
+            assert_eq!(edit.repo.path().join("published").exists(), runs, "{last}");
+        }
+    }
+
+    /// A notice posted again, after a pass or for a changed roster, shows the
+    /// same diff: once that row is read, the same edit is covered. While it is
+    /// not read it covers nothing, and neither does it after a relaunch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_diff_posted_again_covers_the_edit_once_it_is_read() {
+        for changed_roster in [false, true] {
+            let mut edit = QueuedEdit::against("Text A.").await;
+            std::fs::write(&edit.draft, "A revised body.").unwrap();
+            assert_eq!(edit.issued_and_queued().await, edit.gate);
+            let before = body_row_of(&edit.storage, &edit.gate).await;
+            if changed_roster {
+                edit.bridge.reconcile_roster_publications("s1").await.unwrap();
+            } else {
+                edit.turn(1, super::super::TurnEnd::Passed).await;
+            }
+            assert!(body_row_of(&edit.storage, &edit.gate).await > before, "posted again");
+            assert!(edit.notice().await.contains("-Text A."));
+            edit.read(2).await;
+            edit.rejected().await;
+            let (gate, existing, note) = parked(edit.bridge.park_gated_command("s1", "hands", &edit.command).await.unwrap());
+            assert!(!existing && note.unwrap().starts_with("coverage:"), "read against the live text as it is");
+            edit.gate = gate;
+            edit.rejected().await;
+
+            // Nothing is known after a relaunch: read once more.
+            edit.bridge.review_reads.lock().unwrap().clear();
+            edit.gate = edit.issued_and_queued().await;
+            // Shown, and not read.
+            edit.turn(1, super::super::TurnEnd::CutOff).await;
+            edit.bridge.withdraw_question(&edit.gate, None).await;
+            edit.issued_and_queued().await;
         }
     }
 

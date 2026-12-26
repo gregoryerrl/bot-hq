@@ -21,6 +21,8 @@ use crate::storage::{ExactText, MessageKind, Participant, SessionTrayEntry, Stor
 
 /// How many turns of one participant are kept.
 const KEPT_TURNS: usize = 64;
+/// How many notices are kept with the live text their diff was made against.
+const KEPT_DIFFS: usize = 256;
 /// After this many passes a gate is not shown again by itself.
 const PASSES: u32 = 2;
 /// After this many turns that were cut off or failed, neither.
@@ -107,6 +109,9 @@ pub(super) enum Next {
 pub(super) struct ReviewReads {
     turns: HashMap<i64, VecDeque<Turn>>,
     tries: HashMap<String, Tries>,
+    /// A posted notice of an edit, and the hash of the live text its diff was
+    /// made against. A row that is not here showed no diff that is known of.
+    diffs: VecDeque<(i64, String)>,
 }
 
 impl ReviewReads {
@@ -148,6 +153,26 @@ impl ReviewReads {
     /// before it says anything about the participants there are now.
     pub(super) fn forget_turns(&mut self) {
         self.turns.clear();
+    }
+
+    /// The notice `row` shows what an edit does to the live text `live`.
+    pub(super) fn diff_shown(&mut self, row: i64, live: String) {
+        self.diffs.push_back((row, live));
+        while self.diffs.len() > KEPT_DIFFS {
+            self.diffs.pop_front();
+        }
+    }
+
+    /// The notice `from` was posted again, word for word, as `to`.
+    pub(super) fn same_diff(&mut self, from: i64, to: i64) {
+        if let Some(live) = self.diff_against(from).map(str::to_string) {
+            self.diff_shown(to, live);
+        }
+    }
+
+    /// The live text the diff in the notice `row` was made against.
+    pub(super) fn diff_against(&self, row: i64) -> Option<&str> {
+        self.diffs.iter().rev().find(|(of, _)| *of == row).map(|(_, live)| live.as_str())
     }
 
     pub(super) fn seen(&self, participant: i64, row: i64) -> Seen {
@@ -343,6 +368,21 @@ impl SignalingBridge {
     /// The ring handed `rows` to a participant in the turn numbered `epoch`.
     pub(crate) fn note_rows_dealt(&self, session_id: &str, participant_id: i64, epoch: u64, rows: impl IntoIterator<Item = i64>) {
         self.review_reads_of(session_id, |reads| reads.dealt(participant_id, epoch, rows, crate::storage::now_utc()));
+    }
+
+    /// The notice `row` was posted with a diff against the live text `live`.
+    /// Called before a gate points at the row, so before it can be judged.
+    pub(super) fn note_diff_shown(&self, session_id: &str, row: i64, live: Option<&str>) {
+        if let Some(live) = live {
+            self.review_reads_of(session_id, |reads| reads.diff_shown(row, live.to_string()));
+        }
+    }
+
+    /// Whether the notice a gate points at shows its edit against another live
+    /// text than `now`. A notice of which nothing is known says neither.
+    pub(super) fn last_diff_was_against_another(&self, session_id: &str, gate: Option<&SessionTrayEntry>, now: &str) -> bool {
+        let Some(row) = gate.and_then(|gate| gate.body_row_id) else { return false };
+        self.review_reads_of(session_id, |reads| reads.diff_against(row).is_some_and(|live| live != now))
     }
 
     /// When the participant read message `row`: the end of the turn that
@@ -550,6 +590,7 @@ impl SignalingBridge {
         else {
             return;
         };
+        self.review_reads_of(session_id, |reads| reads.same_diff(body_row, posted.message_id()));
         match storage.move_queued_body_row(gate, body_row, posted.message_id()).await {
             Ok(true) => {}
             Ok(false) => return,
@@ -722,6 +763,23 @@ mod tests {
         assert_eq!(reads.seen(2, 20), Seen::Unknown, "another participant's turn says nothing");
         reads.forget_turns();
         assert_eq!(reads.seen(1, 20), Seen::Unknown);
+    }
+
+    #[test]
+    fn a_notice_keeps_the_live_text_its_diff_was_made_against() {
+        let mut reads = ReviewReads::default();
+        reads.diff_shown(10, "a".into());
+        reads.same_diff(10, 12);
+        reads.same_diff(11, 13);
+        let known = |reads: &ReviewReads| [10, 11, 12, 13].map(|row| reads.diff_against(row).map(str::to_string));
+        let a = || Some("a".to_string());
+        assert_eq!(known(&reads), [a(), None, a(), None], "a row without a diff passes none on");
+        reads.forget_turns();
+        assert_eq!(known(&reads), [a(), None, a(), None], "another ring changes no posted row");
+        for row in 0..KEPT_DIFFS as i64 {
+            reads.diff_shown(100 + row, "b".into());
+        }
+        assert_eq!((known(&reads), reads.diffs.len()), ([None, None, None, None], KEPT_DIFFS));
     }
 
     #[test]

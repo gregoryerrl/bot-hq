@@ -274,6 +274,42 @@ fn sha256_hex(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
 }
 
+/// What a queued edit's notice says about the text it replaces.
+pub(super) struct LiveEdit {
+    pub(super) section: String,
+    /// The hash of the live text, when it could be read: re-checked before the
+    /// approved edit runs.
+    pub(super) live_sha: Option<String>,
+    /// Whether the section shows what the edit does to that text. A live text
+    /// that was read and a diff that failed shows nobody anything.
+    pub(super) shown: bool,
+}
+
+impl LiveEdit {
+    fn unread(section: String) -> Self {
+        Self { section, live_sha: None, shown: false }
+    }
+
+    fn of(live_sha: String, url: &str, diff: Result<Option<String>, String>) -> Self {
+        let shown = diff.is_ok();
+        let section = match diff {
+            Ok(None) => format!("--- (this edit changes nothing in the live body of {url}) ---"),
+            Ok(Some(diff)) => format!(
+                "--- what this edit changes against the live body of {url} (read at queue \
+                 time) ---\n{}",
+                diff.trim_end()
+            ),
+            Err(why) => format!("--- (the diff against the live body of {url} failed: {why}) ---"),
+        };
+        Self { section, live_sha: Some(live_sha), shown }
+    }
+
+    /// The live text this notice's diff was made against, when it shows one.
+    pub(super) fn shown_against(&self) -> Option<&str> {
+        self.live_sha.as_deref().filter(|_| self.shown)
+    }
+}
+
 /// The unified diff of `old` → `new` from its first hunk, through `git diff
 /// --no-index` (exact, and git is a prerequisite), capped for the message.
 /// `Ok(None)` when they are the same.
@@ -500,13 +536,13 @@ impl SignalingBridge {
 
     /// For a queued EDIT (feedback #60's first point): the section the
     /// reviewer's message gains — the diff of the approved body against the
-    /// live one — and the live body's hash, re-checked before the approved
-    /// edit runs. `None` for anything that is not such an edit.
+    /// live one — with the live body's hash. `None` for anything that is not
+    /// such an edit.
     pub(super) async fn live_edit_section(
         &self,
         session_id: &str,
         command: &str,
-    ) -> Option<(String, Option<String>)> {
+    ) -> Option<LiveEdit> {
         let publish = gh_publish(command).ok()?;
         if !matches!(publish.kind, GhPublishKind::IssueEdit | GhPublishKind::PrEdit) {
             return None;
@@ -519,26 +555,13 @@ impl SignalingBridge {
             }
         };
         match self.live_body(session_id, command).await {
-            Ok(None) => Some((
+            Ok(None) => Some(LiveEdit::unread(
                 "--- (the live body was not read: the edit's target is not an issue or pull \
                  request number or URL bot-hq can check) ---"
                     .to_string(),
-                None,
             )),
-            Err(why) => Some((format!("--- (the live body could not be read: {why}) ---"), None)),
-            Ok(Some((live, url))) => {
-                let sha = Some(sha256_hex(&live));
-                let section = match unified_diff(&live, &approved) {
-                    Ok(None) => format!("--- (this edit changes nothing in the live body of {url}) ---"),
-                    Ok(Some(diff)) => format!(
-                        "--- what this edit changes against the live body of {url} (read at queue \
-                         time) ---\n{}",
-                        diff.trim_end()
-                    ),
-                    Err(why) => format!("--- (the diff against the live body of {url} failed: {why}) ---"),
-                };
-                Some((section, sha))
-            }
+            Err(why) => Some(LiveEdit::unread(format!("--- (the live body could not be read: {why}) ---"))),
+            Ok(Some((live, url))) => Some(LiveEdit::of(sha256_hex(&live), &url, unified_diff(&live, &approved))),
         }
     }
 
@@ -556,6 +579,17 @@ mod tests {
 
     fn obj(url: &str) -> ObjectRef {
         parse_object_url(url).unwrap_or_else(|| panic!("{url} parses"))
+    }
+
+    /// A diff that failed leaves the hash for the check at approval, and is no
+    /// evidence that anybody was shown what the edit does.
+    #[test]
+    fn a_failed_diff_pins_the_live_text_and_shows_nothing() {
+        for (diff, shown) in [(Ok(Some("-a\n+b".to_string())), true), (Ok(None), true), (Err("git diff: gone".to_string()), false)] {
+            let edit = LiveEdit::of("sha".into(), "https://github.com/o/r/pull/5", diff);
+            assert_eq!((edit.live_sha.as_deref(), edit.shown_against()), (Some("sha"), shown.then_some("sha")), "{}", edit.section);
+        }
+        assert_eq!(LiveEdit::unread("--- (not read) ---".into()).shown_against(), None);
     }
 
     #[test]

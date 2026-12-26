@@ -2319,12 +2319,17 @@ impl SignalingBridge {
         // An approved EDIT replaces a live body. If that body changed after the
         // edit was queued or parked against it, running the edit would
         // overwrite the change with a body whose diff nobody saw — refused,
-        // the same shape as the body-file check (EYES, s-3158eb35; 0088). A
+        // the same shape as the body-file check (EYES, s-3158eb35; 0088). So
+        // is one the user approved whose last notice showed its diff against
+        // another live text than there is now, be it the first one again. A
         // re-read that FAILS is not evidence of a change: the edit runs and
         // the result says it was not re-checked.
         if let Some(then) = row.as_ref().and_then(|r| r.live_body_sha256.clone()) {
             match self.live_body_sha(session_id, command).await {
-                Ok(Some(now)) if now != then => {
+                Ok(Some(now)) if now != then
+                    || (matches!(authority, GateRunAuthority::UserApproval)
+                        && self.last_diff_was_against_another(session_id, row.as_ref(), &now)) =>
+                {
                     self.refuse_approved_run(
                         session_id,
                         choice_id,
