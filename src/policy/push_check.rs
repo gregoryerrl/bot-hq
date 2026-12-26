@@ -1011,6 +1011,33 @@ mod tests {
         }
     }
 
+    /// The command behind `||` is skipped when the one before it succeeds, and
+    /// what follows its `&&` runs then too.
+    #[test]
+    fn a_folder_change_behind_an_or_may_not_have_happened() {
+        let at = place();
+        let inner = at.own.join("inner").display().to_string();
+        let own = at.own.display();
+        for command in [
+            format!("cd inner && true || cd {own} && git push"),
+            format!("cd inner; true || cd {own} && git push"),
+            format!("cd inner && true ||\ncd {own} && git push"),
+            format!("cd inner && true || # else\n\ncd {own} && git push"),
+            format!("cd inner && true || cd {own} && git fetch && git push"),
+            format!("cd inner && true || cd {own} && sh -c 'git push'"),
+            format!("cd inner && true || cd {own} && sh -c 'git fetch && git push'"),
+            format!("sh -c 'cd inner && true || cd {own} && git push'"),
+            "export GIT_DIR=inner/.git; true || export GIT_DIR=.git && git push".to_string(),
+            "false || cd inner && git push".to_string(),
+        ] {
+            let why = held(at.judge(&asks(), &command), &command);
+            assert!(why.contains(&inner), "{command}: {why}");
+        }
+        for command in ["git fetch || true && git push", "cd sub || true && git push", "true || (cd sub && git push)", "git push || echo failed"] {
+            assert_eq!(at.judge(&asks(), command), None, "{command}");
+        }
+    }
+
     #[test]
     fn a_submodule_and_a_worktree_of_another_repository_are_held() {
         let at = place();

@@ -85,6 +85,8 @@ struct Segment {
     words: Vec<Word>,
     heredocs: Vec<String>,
     piped_from_prev: bool,
+    /// It stands behind `||`, a line's end between them or not.
+    behind_or: bool,
     end: SegmentEnd,
 }
 
@@ -120,6 +122,7 @@ fn segments(command: &str) -> Vec<Segment> {
     // (delimiter, strip leading tabs, index of the declaring segment)
     let mut pending_heredocs: Vec<(String, bool, usize)> = Vec::new();
     let mut next_piped = false;
+    let mut next_or = false;
     let mut i = 0;
 
     #[derive(Default)]
@@ -200,9 +203,10 @@ fn segments(command: &str) -> Vec<Segment> {
             _ => i, // `$NAME` — the name reads as ordinary word chars
         }
     }
-    let end_segment = |seg: &mut Segment, segs: &mut Vec<Segment>, piped_next: bool, next_piped: &mut bool| {
+    let end_segment = |seg: &mut Segment, segs: &mut Vec<Segment>, piped_next: bool, next_piped: &mut bool, next_or: &mut bool| {
         let mut done = std::mem::take(seg);
         done.piped_from_prev = *next_piped;
+        done.behind_or = std::mem::take(next_or);
         segs.push(done);
         *next_piped = piped_next;
     };
@@ -216,7 +220,10 @@ fn segments(command: &str) -> Vec<Segment> {
             }
             '\n' => {
                 finish(&mut cur, &mut word, &mut started, &mut seg);
-                end_segment(&mut seg, &mut segs, false, &mut next_piped);
+                // `||` at a line's end goes on in the next one.
+                let or_goes_on = next_or && seg.words.is_empty();
+                end_segment(&mut seg, &mut segs, false, &mut next_piped, &mut next_or);
+                next_or = or_goes_on;
                 i += 1;
                 // Heredoc bodies start on the line after their operator; each
                 // is captured onto the segment that declared it.
@@ -267,7 +274,8 @@ fn segments(command: &str) -> Vec<Segment> {
                 if c == '&' {
                     seg.end = if chars.get(i + 1) == Some(&'&') { SegmentEnd::And } else { SegmentEnd::Background };
                 }
-                end_segment(&mut seg, &mut segs, pipe, &mut next_piped);
+                end_segment(&mut seg, &mut segs, pipe, &mut next_piped, &mut next_or);
+                next_or = c == '|' && !pipe;
                 i += 1;
                 if c == '&' || c == '|' {
                     while i < chars.len() && matches!(chars[i], '&' | '|') {
@@ -408,7 +416,7 @@ fn segments(command: &str) -> Vec<Segment> {
         }
     }
     finish(&mut cur, &mut word, &mut started, &mut seg);
-    end_segment(&mut seg, &mut segs, false, &mut next_piped);
+    end_segment(&mut seg, &mut segs, false, &mut next_piped, &mut next_or);
     segs
 }
 
@@ -629,9 +637,14 @@ fn chained_commands(command: &str, depth: usize, last: &mut usize, around: &[Aro
     for (idx, seg) in readings {
         let seg = seg.as_ref();
         let words = &seg.words;
+        // Behind `||` a command may be skipped, and what follows its `&&` runs
+        // all the same: it has a number of its own.
+        if seg.behind_or {
+            chain = next(last);
+        }
         // A part of a pipe can run in a shell of its own.
         let own_chain = chain;
-        if seg.end != SegmentEnd::And || seg.piped_from_prev || words.iter().any(Word::is_both_outputs) {
+        if seg.behind_or || seg.end != SegmentEnd::And || seg.piped_from_prev || words.iter().any(Word::is_both_outputs) {
             chain = next(last);
         }
         if words.is_empty() {
