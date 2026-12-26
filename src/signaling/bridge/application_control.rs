@@ -336,22 +336,14 @@ impl SignalingBridge {
         request: AppControlRequest,
         proof: Option<&McpTokenProof>,
     ) -> Result<Value> {
-        // Read first: a read that fails must not hide what a change did.
+        // Read first: while it can't be read, nothing is begun whose answer
+        // could not be shown.
         let storage = self.storage_handle().await.context("storage is unavailable")?;
-        let mask = super::account_mask::AccountMask::read(&storage).await?;
+        super::account_mask::AccountMask::read(&storage).await?;
         // Boxed: a request's futures stay out of this frame.
-        let mut result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
+        let result = Box::pin(self.app_control_unmasked(source_session, source_slug, request, proof)).await;
         // And again: a start in between may have read an address and named it.
-        let mask = super::account_mask::AccountMask::read(&storage).await.unwrap_or(mask);
-        match &mut result {
-            Ok(reply) => mask.value(reply),
-            Err(error) => {
-                if let Some(masked) = mask.text(&format!("{error:#}")) {
-                    *error = anyhow::Error::msg(masked);
-                }
-            }
-        }
-        result
+        super::account_mask::masked(result, super::account_mask::AccountMask::read(&storage).await)
     }
 
     async fn app_control_unmasked(

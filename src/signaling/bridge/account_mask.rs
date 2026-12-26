@@ -56,6 +56,31 @@ impl AccountMask {
     }
 }
 
+/// What an `app_control` call answers, with `mask` as it is read after the
+/// call. When that can't be read the answer is not shown, since it may hold an
+/// address: what is said instead is whether the request went through.
+pub(super) fn masked(result: Result<Value>, mask: Result<AccountMask>) -> Result<Value> {
+    const UNREAD: &str = "the accounts' addresses, which are masked in every answer, could not be read. \
+                          Read the state before you send a change again";
+    match (result, mask) {
+        (Ok(mut reply), Ok(mask)) => {
+            mask.value(&mut reply);
+            Ok(reply)
+        }
+        (Err(error), Ok(mask)) => Err(match mask.text(&format!("{error:#}")) {
+            Some(masked) => anyhow::Error::msg(masked),
+            None => error,
+        }),
+        (result, Err(e)) => {
+            tracing::warn!(?e, went_through = result.is_ok(), "an app_control answer is held back");
+            match result {
+                Ok(_) => anyhow::bail!("the request went through, but its answer is not shown: {UNREAD}"),
+                Err(_) => anyhow::bail!("the request ended in an error, but the error is not shown: {UNREAD}"),
+            }
+        }
+    }
+}
+
 /// `text` for a controller, before it is cut into pages: a page that ends
 /// inside an address shows a half that no mask knows.
 pub(super) async fn without_addresses(storage: &Storage, text: String) -> Result<String> {
@@ -133,5 +158,19 @@ mod tests {
         let mut value = json!({"a": ["me@example.com", 4, null], "b": {"c": "[\"me@example.com\"]"}});
         mask.value(&mut value);
         assert_eq!(value, json!({"a": [MASK, 4, null], "b": {"c": format!("[\"{MASK}\"]")}}));
+    }
+
+    /// An answer whose mask can't be read is held back, and a change that went
+    /// through is still told from a request that did not.
+    #[test]
+    fn an_answer_is_not_shown_without_its_mask() {
+        let address = "me@example.com";
+        let mask = || Ok(AccountMask(vec![address.into()]));
+        assert_eq!(masked(Ok(json!({"a": address})), mask()).unwrap(), json!({"a": MASK}));
+        assert_eq!(masked(Err(anyhow::anyhow!("no {address}")), mask()).unwrap_err().to_string(), format!("no {MASK}"));
+        for (result, said) in [(Ok(json!({"a": address})), "the request went through"), (Err(anyhow::anyhow!("no {address}")), "the request ended in an error")] {
+            let shown = format!("{:#}", masked(result, Err(anyhow::anyhow!("disk I/O error"))).unwrap_err());
+            assert!(shown.starts_with(said) && !shown.contains('@') && !shown.contains("disk"), "{shown}");
+        }
     }
 }
