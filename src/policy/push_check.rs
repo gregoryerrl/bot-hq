@@ -98,8 +98,9 @@ pub fn held_places(command: &str, place: &PushPlace) -> Result<Vec<(String, Stri
 
 /// What tells the repository in `folder` from another one that lies there
 /// later: its git folder (the folder itself, not only its path), its working
-/// folder, and where `remote` (every remote, for `None`) pushes to. `None` when
-/// git finds no repository there.
+/// folder, and where `remote` pushes to; for `None` where every remote does, and
+/// which one a push of the current branch goes to when it names none. `None`
+/// when git finds no repository there. What is pushed is no part of it.
 pub fn repository_mark(folder: &Path, remote: Option<&str>) -> Option<String> {
     use sha2::{Digest, Sha256};
     let git_dir = git_says(folder, &["rev-parse", "--absolute-git-dir"])?;
@@ -107,7 +108,13 @@ pub fn repository_mark(folder: &Path, remote: Option<&str>) -> Option<String> {
     let pushes_to = match remote {
         // A push can name a place in the remote's stead.
         Some(remote) => git_says(folder, &["remote", "get-url", "--push", "--all", remote]).unwrap_or_else(|| remote.to_string()),
-        None => git_says(folder, &["remote", "-v"])?,
+        None => {
+            let branch = git_says(folder, &["symbolic-ref", "-q", "HEAD"]);
+            // From `branch.<name>.pushRemote`, `remote.pushDefault` and
+            // `branch.<name>.remote`, in git's own order.
+            let chosen = branch.and_then(|branch| git_says(folder, &["for-each-ref", "--format=%(push:remotename)", &branch]));
+            format!("{}\0{}", git_says(folder, &["remote", "-v"])?, chosen.unwrap_or_default())
+        }
     };
     #[cfg(unix)]
     let itself = {
@@ -1412,6 +1419,30 @@ mod tests {
             assert!(why.starts_with("NOT RUN: git finds no repository in ") && why.contains("Nothing was parked"), "{command}: {why}");
         }
         assert_eq!(marked("git -C \"$d\" push"), Err(WRITE_IT_OUT.to_string()));
+    }
+
+    /// A push that names no remote goes where the repository's settings say.
+    #[test]
+    fn a_repositorys_mark_changes_with_the_remote_a_push_would_take() {
+        let at = place();
+        let inner = at.own.join("inner");
+        git(&inner, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&inner, &["branch", "-M", "work"]);
+        for name in ["origin", "other"] {
+            git(&inner, &["remote", "add", name, &format!("../{name}")]);
+        }
+        let mark = || repository_mark(&inner, None).unwrap();
+        let named = || repository_mark(&inner, Some("origin")).unwrap();
+        let (first, origin) = (mark(), named());
+        // Another branch's setting is none of this push's.
+        git(&inner, &["config", "branch.idle.remote", "other"]);
+        assert_eq!(mark(), first);
+        for (setting, to) in [("branch.work.remote", "other"), ("remote.pushDefault", "origin"), ("branch.work.pushRemote", "other")] {
+            let before = mark();
+            git(&inner, &["config", setting, to]);
+            assert_ne!(mark(), before, "{setting}");
+        }
+        assert_eq!(named(), origin, "a push that names its remote");
     }
 
     #[test]
