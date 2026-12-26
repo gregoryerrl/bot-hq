@@ -1,7 +1,7 @@
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { SessionView } from "./SessionView";
 import { useActivityStore } from "../stores/activity";
 import { useHealthStore } from "../stores/health";
@@ -85,7 +85,7 @@ const APPROVAL_ROW = {
 };
 
 // What the close dialog reads, and what the close was asked with.
-const closing = vi.hoisted(() => ({ seen: null as unknown, changed: null as unknown, asked: [] as Record<string, unknown>[] }));
+const closing = vi.hoisted(() => ({ of: {} as Record<string, unknown>, seen: null as unknown, changed: null as unknown, asked: [] as Record<string, unknown>[] }));
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn((cmd: string, args?: Record<string, unknown>) => {
@@ -120,7 +120,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "list_session_tray":
         return Promise.resolve(tray.rows);
       case "check_session_dirty":
-        return Promise.resolve(closing.seen);
+        return Promise.resolve(closing.of[args!["sessionId"] as string] ?? closing.seen);
       case "close_session":
         closing.asked.push(args ?? {});
         return Promise.resolve(closing.changed);
@@ -159,6 +159,13 @@ vi.mock("@tauri-apps/api/event", () => {
   };
 });
 
+/** Goes to another session's page, as a link does: the view stays. */
+let goTo: (path: string) => void;
+function Elsewhere() {
+  goTo = useNavigate();
+  return null;
+}
+
 function renderSessionView() {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -166,6 +173,7 @@ function renderSessionView() {
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={["/session/s1"]}>
+        <Elsewhere />
         <Routes>
           <Route path="/session/:sessionId" element={<SessionView />} />
         </Routes>
@@ -708,6 +716,71 @@ describe("SessionView close", () => {
     closing.changed = null;
     fireEvent.click(screen.getByRole("button", { name: "Close and delete these too" }));
     await waitFor(() => expect(closing.asked.map((a) => a.deleteShown)).toEqual(["d1", "d2"]));
+  });
+
+  describe("when another session is shown meanwhile", () => {
+    const list = (name: string, digest: string) => ({
+      has_repo: true,
+      dirty_count: 0,
+      worktree: { kept_whole: null, files: [{ name, size: "12 bytes" }], build: [], digest },
+    });
+    const ask = async () => fireEvent.click(await screen.findByRole("button", { name: "Close session" }));
+    const settled = () => act(() => new Promise((r) => setTimeout(r, 20)));
+    beforeEach(() => {
+      closing.asked = [];
+      closing.changed = null;
+      closing.of = { s2: list("second.log", "d2") };
+    });
+    afterEach(() => {
+      closing.of = {};
+    });
+
+    it("drops the list of the one before that comes late", async () => {
+      let answer = () => {};
+      closing.of["s1"] = new Promise((done) => (answer = () => done(list("first.log", "d1"))));
+      renderSessionView();
+      await ask();
+      act(() => goTo("/session/s2"));
+      await settled();
+      answer();
+      await settled();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.queryByText(/first\.log/)).toBeNull();
+      await ask();
+      expect(await screen.findByText("second.log (12 bytes)")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Close and delete these too" }));
+      await waitFor(() => expect(closing.asked).toEqual([{ sessionId: "s2", archive: true, deleteShown: "d2" }]));
+    });
+
+    it("puts the question of the one before away", async () => {
+      closing.of["s1"] = list("first.log", "d1");
+      renderSessionView();
+      await ask();
+      expect(await screen.findByText("first.log (12 bytes)")).toBeInTheDocument();
+      act(() => goTo("/session/s2"));
+      await settled();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      act(() => goTo("/session/s1"));
+      await settled();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(closing.asked).toEqual([]);
+    });
+
+    it("drops the new list of the one before, and leaves the other's Close free", async () => {
+      closing.of["s1"] = list("first.log", "d1");
+      let answer = () => {};
+      closing.changed = new Promise((done) => (answer = () => done(list("late.log", "d3"))));
+      renderSessionView();
+      await ask();
+      fireEvent.click(await screen.findByRole("button", { name: "Close and delete these too" }));
+      act(() => goTo("/session/s2"));
+      await settled();
+      expect(screen.getByRole("button", { name: "Close session" })).toBeEnabled();
+      answer();
+      await settled();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(closing.asked).toEqual([{ sessionId: "s1", archive: true, deleteShown: "d1" }]);
+    });
   });
 
   it("keeps the old dialog where nothing is ignored", async () => {

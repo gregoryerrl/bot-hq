@@ -303,13 +303,22 @@ export function SessionView() {
     }
   };
 
-  const [closing, setClosing] = useState(false);
+  // This view stays while the route goes from one session to another, so all of
+  // a close carries its session: what the dialog lists is what it closes, and
+  // an answer about a session that is not shown any more is dropped.
+  const [closingId, setClosingId] = useState<string | null>(null);
   const [closeError, setCloseError] = useState<string | null>(null);
-  const [showCloseConfirm, setShowCloseConfirm] = useState(false);
-  // B4: # of uncommitted entries in the session's working tree, probed when the
-  // user opens the close-confirm so the dialog can warn the work will be kept.
-  const [atClose, setAtClose] = useState<AtClose | null>(null);
-  const [listChanged, setListChanged] = useState(false);
+  // `seen`, B4: # of uncommitted entries in the session's working tree, probed
+  // when the user opens the close-confirm so the dialog can warn the work will
+  // be kept. `changed`: another list than the one the user pressed on.
+  const [closeAsked, setCloseAsked] = useState<{ of: string; seen: AtClose | null; changed?: boolean } | null>(null);
+  const shownRef = useRef(sessionId);
+  useEffect(() => {
+    shownRef.current = sessionId;
+    setCloseAsked(null);
+    setCloseError(null);
+  }, [sessionId]);
+  const atClose = closeAsked?.seen ?? null;
   const dirtyCount = atClose?.dirty_count ?? 0;
   const deleteShown = deleteWord(atClose);
   // B2: live agent health for this session (drives the header dots).
@@ -346,26 +355,26 @@ export function SessionView() {
   // `word`: the dialog's second button, the word that the files it lists
   // go with the worktree. An answer is another list: nothing was closed.
   const onCloseSession = async (word: string | null = null) => {
-    setShowCloseConfirm(false);
-    setClosing(true);
+    if (!closeAsked) return;
+    const { of } = closeAsked;
+    setCloseAsked(null);
+    setClosingId(of);
     setCloseError(null);
     try {
       // On success the `session:closed` event (listener below) navigates back
       // to the dashboard, so this component unmounts — no need to reset state.
       const now = await invoke<AtClose | null>("close_session", {
-        sessionId,
+        sessionId: of,
         archive: true,
         ...(word ? { deleteShown: word } : {}),
       });
       if (now) {
-        setAtClose(now);
-        setListChanged(true);
-        setClosing(false);
-        setShowCloseConfirm(true);
+        setClosingId((id) => (id === of ? null : id));
+        if (shownRef.current === of) setCloseAsked({ of, seen: now, changed: true });
       }
     } catch (e) {
-      setCloseError(errorMessage(e));
-      setClosing(false);
+      setClosingId((id) => (id === of ? null : id));
+      if (shownRef.current === of) setCloseError(errorMessage(e));
     }
   };
 
@@ -374,14 +383,13 @@ export function SessionView() {
   // git ignores, so it can say which stay and which go. Best-effort — the
   // dialog opens regardless if the probe fails.
   const onCloseClick = async () => {
-    setAtClose(null);
-    setListChanged(false);
+    let seen: AtClose | null = null;
     try {
-      setAtClose(await invoke<AtClose>("check_session_dirty", { sessionId }));
+      seen = await invoke<AtClose>("check_session_dirty", { sessionId });
     } catch {
       // ignore — show the dialog without the warning
     }
-    setShowCloseConfirm(true);
+    if (shownRef.current === sessionId) setCloseAsked({ of: sessionId, seen });
   };
 
   // Round 10 (B4): a CLOSED session is read-only history — no respawn on
@@ -588,10 +596,10 @@ export function SessionView() {
               size="sm"
               title="Ends the session's agents and archives it (asks first)"
               aria-label="Close session"
-              disabled={closing}
+              disabled={closingId === sessionId}
               onClick={onCloseClick}
             >
-              {closing ? "Closing…" : "Close session…"}
+              {closingId === sessionId ? "Closing…" : "Close session…"}
             </Button>
           </div>
         </div>
@@ -685,7 +693,7 @@ export function SessionView() {
       <MeetingDialog key={sessionId} sessionId={sessionId} open={meetingOpen} onClose={() => setMeetingOpen(false)} />
 
       <ConfirmDialog
-        open={showCloseConfirm}
+        open={closeAsked?.of === sessionId}
         title="Force-close session?"
         message={
           <>
@@ -701,7 +709,7 @@ export function SessionView() {
                 in this session's working tree will be kept, not committed.
               </span>
             )}
-            {listChanged && <span className="mt-2 block">{LIST_CHANGED}</span>}
+            {closeAsked?.changed && <span className="mt-2 block">{LIST_CHANGED}</span>}
             {worktreeLines(atClose).map((line) => (
               <span key={line.text} className="mt-2 block">
                 {line.text}
@@ -719,7 +727,7 @@ export function SessionView() {
         confirmVariant="danger"
         also={deleteShown ? { label: DELETE_TOO, onClick: () => void onCloseSession(deleteShown) } : undefined}
         onConfirm={() => void onCloseSession()}
-        onCancel={() => setShowCloseConfirm(false)}
+        onCancel={() => setCloseAsked(null)}
       />
 
       {/* rc3 P1: ~48 KB of standing instruction that nothing could display
