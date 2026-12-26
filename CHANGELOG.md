@@ -45,13 +45,19 @@ and in `docs/rebuild-archive/`.
 
 **A reviewer's git changes are refused in every spelling.** A role that may not edit files was refused `git push`, `git commit` and the like only where the command began with them; `git -C folder push` or `sh -c 'git commit …'` went through on Claude Code. They are refused now however they are written, as on Codex. Lists of tags (`git -C folder tag --contains …`) still pass.
 
+**Relay: every row says which card is yours alone.** The words "only you" stood on the opened card only. They stand now on each row that leads to one: at a station, in the Queue's list, on Day, on a session's page and on the Desk, and in the critical line. A tile also says when another of its cards carries them, and an answered card that it did.
+
+**Relay: a session says one thing about itself in Agents.** A session that rests stood under "Its Driver's move" with the words "at rest; not running". It stands under "At rest" now, also when nothing of it runs. A station and its Control say that the Driver is working whenever the message box under its Chat does. Yellow at a station is only for what waits on you: a halt that wakes by itself is not yellow any more.
+
+**Relay: small things that misled or stood in the way.** The answered cards are those of the open sessions, and the Queue says so. An opened one tells the reviewer's read once, in your own time, and gives the options that were not picked their bullets. "↓ Jump to latest" stands under the Chat's lines, not over them. The arrow of an opened row is at its first line. The head of a tile keeps its age and its mark on one line. Records lists the projects of the sessions that a Driver directs among those with an open Driver. A session's page no longer draws a line under an open question that only counts it.
+
 **Relay: an answered card tells the whole of it.** Its line begins with who answered: "You answered: …" or "The Driver “…” answered: …". Under a command it says who read it and when, and how it ended: well, with an error, or out of time, with its exit code. What the record does not hold is not said. An opened question lists the options that were not picked, or all of them where you answered in your own words.
 
 **Relay: a halt that wakes by itself is not shown as one that waits.** A session halted until a time stood in Agents among the idle ones, and elsewhere as "halted". The Desk, the stations and Agents say "halted, wakes by itself at 14:05" now, and Agents has a group for them. bot-hq wakes no session that is paused or does not run: there they say "halted, its wake set for 14:05".
 
 **Relay: Pause and "Close…" on a session's page wait for the mouse.** They do so at a Driver's station; on a session's own page Pause acted at once. Both take a click there only once the mouse has moved. When the files that a close would delete have changed, the question with the new list is a new one: it waits again, and a second press of Return does not answer it.
 
-**Relay: the Desk's "Your move" is in order.** What your Drivers ask stands first, then the work items, and the documents, which hold nothing up, last. A work item that is there only for a document says "1 document for you" in place of its move. The critical line, there and over the stations, says what is wrong before the title, so that a long title no longer hides it.
+**Relay: the Desk's "Your move" is in order.** What your Drivers ask stands first, then the work items, and the documents, which hold nothing up, last. A work item that is there only for a document says "1 document" in place of its move. The critical line, there and over the stations, says what is wrong before the title, so that a long title no longer hides it.
 
 **Relay: "+ Session" starts with the project of the Driver you are tuned to.** Pick another, or none, as before. The role's own model and effort have one name there, "Role default".
 
