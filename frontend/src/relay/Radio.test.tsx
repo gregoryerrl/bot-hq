@@ -1040,6 +1040,12 @@ describe("the Driver radio", () => {
     pending = [...pending, { ...tray("s-drv", "choice", "Which day?"), choice_id: "c-day" }];
     act(() => fire("session:pending_choice", { session_id: "s-drv" }));
     expect(await radio().findByRole("heading", { name: /^2 open cards \(1 only you\) wait for you\./ })).toBeInTheDocument();
+    // So does the row of a session under it.
+    const under = within(radio().getByRole("region", { name: "Sessions here" }));
+    expect(under.getByRole("button", { name: /fix the parser #7/ })).not.toHaveTextContent("only you");
+    pending = [{ ...tray("s-1", "choice", "Which colour?"), user_only_reason: "it spends money" }];
+    act(() => fire("session:pending_choice", { session_id: "s-1" }));
+    await waitFor(() => expect(under.getByRole("button", { name: /fix the parser #7/ })).toHaveTextContent(/only you · 1 question/));
   });
 
   it("says Sent after an answer and opens nothing by itself, and keeps the open card through a refetch", async () => {
@@ -1335,6 +1341,21 @@ describe("the Driver radio", () => {
     act(() => fire("agent:messages:batch", [msg(1, "driver", "text", "x")]));
     await waitFor(() => expect(radio().queryByRole("region", { name: "No Driver" })).toBeNull(), { timeout: 4000 });
     expect(within(radio().getByRole("region", { name: "Driver of alpha" })).getByRole("button", { pressed: true })).toBeInTheDocument();
+  });
+
+  it("says once how many documents wait where nothing else does", async () => {
+    cardless = true;
+    forYou = [forYouDoc(9, "s-1", "deploy-command"), forYouDoc(8, "s-drv", "a-draft")];
+    renderRelay();
+    const alpha = within(await radio().findByRole("region", { name: "Driver of alpha" }));
+    fireEvent.click(await alpha.findByRole("button", { name: "Yours 2" }));
+    const mine = within(radio().getByRole("region", { name: "Your move" }));
+    expect(mine.getAllByText(/2 documents for you/)).toHaveLength(1);
+    expect(mine.getByRole("button", { name: /^2 documents for you/ })).toBeInTheDocument();
+    // With nothing there the line stays: it says so.
+    forYou = [];
+    act(() => fire("session:doc_changed", { session_id: "s-1", slug: "deploy-command" }));
+    expect(await mine.findByText("Nothing here.")).toBeInTheDocument();
   });
 
   it("counts the documents for the user in Yours, says how many they are, and reads them in place", async () => {

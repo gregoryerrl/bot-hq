@@ -1,4 +1,4 @@
-import { cardRow, type Card } from "./cards";
+import { cardRow, onlyYouWords, type Card } from "./cards";
 import { once } from "./once";
 
 /** The mark of a card only the user in person may answer (`user_only_reason`),
@@ -6,6 +6,19 @@ import { once } from "./once";
  *  colour. The row answers nothing; the card says why and where. `words`: where
  *  a line counts cards, how many of them (`onlyYouWords`). */
 export const OnlyYouMark = ({ words = "only you" }: { words?: string }) => <b className="rl-onlymark">{words}</b>;
+
+/** Before what a session waits on: how many of its cards are the user's alone. */
+export function OnlyYouOf({ rows, sessionId }: { rows: readonly Card[]; sessionId: string }) {
+  const words = onlyYouWords(rows, sessionId);
+  return (
+    words && (
+      <>
+        <OnlyYouMark words={words} />
+        {" · "}
+      </>
+    )
+  );
+}
 
 /** What a card is, as every row of it says it, its mark included. */
 export function CardWhat({ card }: { card: Card }) {

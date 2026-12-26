@@ -10,6 +10,7 @@ import type { ContextReadingView, SessionDocumentView, SessionTrayView } from ".
 import { cn } from "../lib/cn";
 import { authorLabel, participantRuntime, useParticipantLabels } from "../lib/participants";
 import { useContextStore } from "../stores/context";
+import { OnlyYouOf } from "./CardRow";
 import { rowToTop } from "./inView";
 import { once } from "./once";
 import { newestPart, RelayMarkdown } from "./RelayMarkdown";
@@ -144,7 +145,7 @@ function Scheduled({ sessionId, rows }: { sessionId: string; rows: SessionTrayVi
  *  that session's Pause, Resume and Close, one at a time, its name at the top
  *  of the pane; an approved run that waits for its window stands under its row
  *  without a click. */
-function SessionsUnder({ place, own, above }: { place: Pick<Station, "items">; own?: string; above: string }) {
+function SessionsUnder({ place, own, above }: { place: Pick<Station, "items" | "yours">; own?: string; above: string }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const list = useRef<HTMLElement>(null);
   useLayoutEffect(() => rowToTop(list.current?.querySelector('.rl-opens[aria-expanded="true"]')), [openId]);
@@ -183,7 +184,12 @@ function SessionsUnder({ place, own, above }: { place: Pick<Station, "items">; o
           >
             {s.title}
             {/* Two lines of it: whole, a few halts pushed Context out of reach. */}
-            {s.id !== openId && <span className={cn("rl-clamp2", s.move === "watching" && "rl-live")}>{s.reason}</span>}
+            {s.id !== openId && (
+              <span className={cn("rl-clamp2", s.move === "watching" && "rl-live")}>
+                <OnlyYouOf rows={place.yours.cards} sessionId={s.id} />
+                {s.reason}
+              </span>
+            )}
           </button>
           {gatesOf(s.id).length > 0 && <Scheduled sessionId={s.id} rows={gatesOf(s.id)} />}
           {s.id === openId && (

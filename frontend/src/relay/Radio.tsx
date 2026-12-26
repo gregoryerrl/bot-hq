@@ -364,13 +364,11 @@ function OpenCards({ place }: { place: Station | Undriven }) {
   );
 }
 
-/** The parts of a place's "Yours", in words. Without an answer about the
+/** The parts of a place's "Yours", and in words. Without an answer about the
  *  documents its number may be short of some, which they say. */
-const yoursWords = (place: Station | Undriven, docs: StationDocsRead) =>
-  waitingWords(
-    waitingAt(place.yours, docsCount(docs.items && place.yours.docs.length, docs.failed && !docs.items)),
-    true,
-  );
+const yoursAt = (place: Station | Undriven, docs: StationDocsRead) =>
+  waitingAt(place.yours, docsCount(docs.items && place.yours.docs.length, docs.failed && !docs.items));
+const yoursWords = (place: Station | Undriven, docs: StationDocsRead) => waitingWords(yoursAt(place, docs), true);
 
 /** A place's counts, and beside them how many of "Yours" are documents, while
  *  there is one: they are no card and hold nothing up. Where the user is not
@@ -655,6 +653,10 @@ function Moves({
   const own = place.yours.docs;
   const unread = docs.failed && !docs.items;
   const cardsFirst = place.yours.cards.length > 0;
+  // Of one kind, what waits is said by its number and its rows; a line for it
+  // said "2 documents for you" twice.
+  const { cards, halted: halts, asking, docs: papers } = yoursAt(place, docs);
+  const oneKind = typeof papers === "number" && [cards, halts, asking, papers].filter((n) => n > 0).length === 1;
   return (
     <div ref={list}>
       {!cardsFirst && record}
@@ -664,9 +666,11 @@ function Moves({
             {MOVE_LABEL[m]} · {place.counts[m]}
           </h3>
           {m === "yours" ? (
-            <p className={unread ? "rl-alert" : "rl-note"} role={unread ? "alert" : undefined}>
-              {yoursWords(place, docs)}
-            </p>
+            !oneKind && (
+              <p className={unread ? "rl-alert" : "rl-note"} role={unread ? "alert" : undefined}>
+                {yoursWords(place, docs)}
+              </p>
+            )
           ) : (
             place.counts[m] === 0 && <p className="rl-empty">Nothing here.</p>
           )}
