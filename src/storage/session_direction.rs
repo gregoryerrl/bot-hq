@@ -437,17 +437,18 @@ mod tests {
         assert_eq!(newest().await, Some(sent));
         delegated(&s, "driver", "watch:1", "w", &at(10)).await;
         delegated(&s, "w", "to-the-driver", "driver", &at(10)).await;
-        let words = |text: &'static str| {
+        // What a row holds, and what is recorded of it as the user's words.
+        let words = |row: &'static str, text: &'static str| {
             let s = &s;
             async move {
-                let row = s.post_to_channel("w", "user", None, "text", text, None).await.unwrap().message_id();
+                let row = s.post_to_channel("w", "user", None, "text", row, None).await.unwrap().message_id();
                 s.record_user_words("w", row, text).await.unwrap();
                 row
             }
         };
-        words("Q: which? → Picked: a").await;
+        words("Tray answer c6f79538 — Q: which?\nPicked: a\n", "Q: which? → Picked: a").await;
         assert_eq!(newest().await, Some(sent), "neither a notice, nor another session's, nor an answer");
-        let typed = words("go on").await;
+        let typed = words("go on", "go on").await;
         assert_eq!(newest().await, Some(typed));
     }
 

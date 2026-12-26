@@ -754,8 +754,9 @@ mod tests {
         );
     }
 
-    /// `session_led_by` tells an answer from typed words by the text alone:
-    /// every form written here is known as one, and typed words are not.
+    /// `session_led_by` tells an answer from typed words by the text where the
+    /// channel row does not say it: every form written here is known as one,
+    /// and typed words are not.
     #[tokio::test]
     async fn an_answers_words_are_told_from_typed_ones() {
         use super::user_words_of_answer;

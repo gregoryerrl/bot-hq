@@ -211,6 +211,43 @@ async fn the_users_answer_to_a_card_leaves_the_session_its_drivers() {
     h.f.end().await;
 }
 
+/// Words the user typed are an instruction also when they read like the record
+/// of an answer, a card's own words quoted back above all: the row they came
+/// in says that they were typed.
+#[tokio::test]
+async fn words_typed_like_an_answer_take_the_session_from_its_driver() {
+    use crate::storage::{QuestionKind, GATE_OPTIONS_JSON};
+    let h = Held::new().await;
+    let (s, bridge) = (&h.f.state.storage, &h.f.state.bridge);
+    let driver_of = async |session: &str| {
+        s.declare_session_halt(session, "hands", "Done; what next?").await.unwrap();
+        bridge.halt_drivers(s, &[(session, "hands")]).await.unwrap().remove(0).map(|d| d.session_id)
+    };
+    let gate: Vec<String> = serde_json::from_str(GATE_OPTIONS_JSON).unwrap();
+    let mut seen = Vec::new();
+    for (id, kind, options, command, picked, words) in [
+        ("question", QuestionKind::Choice, vec!["Wait".to_string()], None, "Wait", "Q: Next step? → Picked: Wait"),
+        ("approval", QuestionKind::Approval, gate, Some("git status"), "Reject", "Gate approval rejected: `git status`"),
+    ] {
+        h.room(id).await;
+        let card = format!("{id}-card");
+        s.insert_tray_entry(id, &card, "hands", kind, "Next step?", Some(&options), None, command).await.unwrap();
+        let brief = s.newest_message_from_outside(id).await.unwrap();
+        h.f.state.resolve_choice(&card, picked.into(), false).await.unwrap();
+        let recorded = s.user_words(id, 1000).await.unwrap().pop().unwrap().text;
+        assert_eq!(recorded, words);
+        assert_eq!(s.newest_message_from_outside(id).await.unwrap(), brief, "{id}: the answer is none");
+        assert_eq!(driver_of(id).await.as_deref(), Some("driver"), "{id}");
+        let typed = crate::core::broadcast::broadcast_user_message(s, id, &recorded, crate::core::ipav::IpavPhase::Investigate, None, Authored::ByUser).await.unwrap();
+        seen.push((id, s.newest_message_from_outside(id).await.unwrap() == Some(typed), driver_of(id).await));
+        h.send(id, "again").await;
+        assert_eq!(driver_of(id).await.as_deref(), Some("driver"), "{id}: the Driver's next word counts");
+    }
+    // Typed, it is the newest message, and the halt after it is the user's.
+    assert_eq!(seen, [("question", true, None), ("approval", true, None)]);
+    h.f.end().await;
+}
+
 /// What a hold never takes the place of.
 #[tokio::test]
 async fn a_hold_does_not_replace_a_halt_with_a_release_of_its_own() {
